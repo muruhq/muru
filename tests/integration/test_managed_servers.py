@@ -102,6 +102,18 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
     assert "} 1\n" in metrics.split('muru_upstream_health{upstream="legacy@r1"')[1]
     assert 'muru_workers_ready{app="legacy",release="r1",group="http"} 1' in metrics
 
+    # Issue 996: the instance's process group is measured, shown and a
+    # metric.
+
+    wait_for(lambda: (instances(daemon, "legacy@r1")[0]["memory_bytes"] or 0) > 0, 20)
+    measured = instances(daemon, "legacy@r1")[0]
+    assert measured["memory_measure"] == ("pss" if sys.platform == "linux" else "rss")
+    assert re.search(
+        r'muru_server_memory_bytes\{app="legacy",release="r1",instance="0",'
+        r'measure="[pr]ss"\} [1-9]',
+        daemon.muructl("metrics").stdout,
+    )
+
     # The server's X-Muru-Redirect is honoured, as an application's is.
 
     assert report(daemon, "/redirect")["path"] == "/info"

@@ -158,6 +158,9 @@ pub struct InstanceStatus {
     pub next_start_unix_ms: u64,
     /// Its quick exits and failed starts in a row.
     pub quick_exits: u32,
+    /// What its process group held when it was last measured, by
+    /// [`crate::instance_memory::MEASURE`]; none before it has been.
+    pub memory: Option<u64>,
 }
 
 /// How the daemon has each instance's log relay started: from `executable`,
@@ -288,6 +291,9 @@ pub struct Servers {
     liveness: Option<crate::model::LivenessSpec>,
     /// Each instance's liveness, in the supervisor's order.
     alive: Vec<Alive>,
+    /// What each instance's process group held when it was last
+    /// measured, in the supervisor's order (issue 996).
+    memory: Vec<Option<crate::instance_memory::Measured>>,
     /// How long an instance stopped for failing its liveness check has
     /// before it is killed: the release's shutdown timeout.
     stop_grace: Duration,
@@ -364,6 +370,7 @@ impl Servers {
             starting: binds.iter().map(|_| Starting::default()).collect(),
             liveness: spec.liveness.clone(),
             alive: binds.iter().map(|_| Alive::default()).collect(),
+            memory: binds.iter().map(|_| None).collect(),
             stop_grace: grace,
             dirs: dirs.clone(),
             binds,
@@ -465,6 +472,7 @@ impl Servers {
             starting,
             liveness: spec.liveness.clone(),
             alive: binds.iter().map(|_| Alive::default()).collect(),
+            memory: binds.iter().map(|_| None).collect(),
             stop_grace: grace,
             dirs: dirs.clone(),
             binds,
@@ -1111,7 +1119,8 @@ impl Servers {
             .instances()
             .zip(&self.binds)
             .zip(&self.starting)
-            .map(|((instance, bind), starting)| {
+            .zip(&self.memory)
+            .map(|(((instance, bind), starting), measured)| {
                 let (state, next_start_unix_ms) = match instance.state() {
                     supervisor::State::Running | supervisor::State::Stopping if starting.marked => {
                         ("starting", 0)
@@ -1136,7 +1145,38 @@ impl Servers {
                     state,
                     next_start_unix_ms,
                     quick_exits: instance.quick_exits(),
+                    memory: crate::instance_memory::current(*measured, instance.pid()),
                 }
+            })
+            .collect()
+    }
+
+    /// The pids of the instances that have a process, each the leader
+    /// of the group that is measured for it.
+    pub fn pids(&self) -> Vec<u32> {
+        self.supervisor
+            .instances()
+            .filter_map(supervisor::Instance::pid)
+            .collect()
+    }
+
+    /// Take a measure of the instances' process groups (issue 996).
+    pub fn measured(&mut self, sizes: &std::collections::HashMap<u32, u64>) {
+        for (slot, instance) in self.memory.iter_mut().zip(self.supervisor.instances()) {
+            *slot = crate::instance_memory::take(instance.pid(), sizes);
+        }
+    }
+
+    /// What each instance with a process holds as last measured: its
+    /// index, its pid and its size, 0 before it has been measured.
+    pub fn memory(&self) -> Vec<(u32, u32, u64)> {
+        self.supervisor
+            .instances()
+            .zip(&self.memory)
+            .filter_map(|(instance, measured)| {
+                let pid = instance.pid()?;
+                let size = crate::instance_memory::current(*measured, Some(pid)).unwrap_or(0);
+                Some((instance.index(), pid, size))
             })
             .collect()
     }

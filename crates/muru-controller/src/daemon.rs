@@ -1660,8 +1660,13 @@ impl Running {
     fn usage_with(&self, fallback: Option<u64>, surge: bool) -> crate::budget::Usage {
         let mut usage = crate::budget::Usage::default();
 
-        if matches!(self.backend, Backend::Servers(_)) {
+        // Issue 996: a managed server's instances count as workers, each
+        // at what its process group measures, nothing before it has been
+        // measured.
+
+        if let Backend::Servers(servers) = &self.backend {
             usage.workers = self.workers() as u32;
+            usage.memory = servers.memory().iter().map(|(_, _, size)| size).sum();
             return usage;
         }
 
@@ -2192,6 +2197,9 @@ struct Daemon {
     cgroup: Option<crate::cgroup::Limits>,
     guard: crate::guard::Guard,
     guard_checked: Option<(Instant, Duration)>,
+    /// When the managed server instances and the services were last
+    /// measured (issues 996 and 1008).
+    supervised_measured: Option<Instant>,
     locations: Locations,
     edge: EdgeProcess,
     info: Arc<Info>,
@@ -2909,6 +2917,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         cgroup: crate::cgroup::Limits::read(),
         guard: crate::guard::Guard::default(),
         guard_checked: None,
+        supervised_measured: None,
     };
 
     if let Some(limits) = &daemon.cgroup {
@@ -3183,6 +3192,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.sample_history(samples.as_deref()).await;
                 daemon.evaluate_conditions(samples.as_deref());
                 daemon.advance_rollouts(samples.as_deref()).await;
+                daemon.measure_supervised();
                 daemon.grant_surges();
                 daemon.autoscale(samples.as_deref()).await;
                 daemon.guard_memory();
@@ -6489,6 +6499,26 @@ impl Daemon {
                             ("outcome", outcome),
                         ],
                         count as f64,
+                    ));
+                }
+
+                // Issue 996: what each instance's process group holds.
+
+                for (index, _, size) in servers.memory() {
+                    if size == 0 {
+                        continue;
+                    }
+
+                    let index = index.to_string();
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_memory_bytes",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("instance", index.as_str()),
+                            ("measure", crate::instance_memory::MEASURE),
+                        ],
+                        size as f64,
                     ));
                 }
             }
@@ -13519,6 +13549,36 @@ impl Daemon {
         }
     }
 
+    /// Issues 996 and 1008: every `instance_memory::INTERVAL`, measure
+    /// the process group of each managed server instance, in one reading
+    /// of the system for them all.
+    fn measure_supervised(&mut self) {
+        let now = Instant::now();
+
+        if self
+            .supervised_measured
+            .is_some_and(|at| now.saturating_duration_since(at) < crate::instance_memory::INTERVAL)
+        {
+            return;
+        }
+
+        self.supervised_measured = Some(now);
+
+        let pids: Vec<u32> = self
+            .running
+            .values()
+            .filter_map(|running| running.backend.servers())
+            .flat_map(Servers::pids)
+            .collect();
+        let sizes = crate::instance_memory::measure(&pids);
+
+        for running in self.running.values_mut() {
+            if let Backend::Servers(servers) = &mut running.backend {
+                servers.measured(&sizes);
+            }
+        }
+    }
+
     /// Section 7.4: the mean proportional set size of every worker that
     /// reported one, standing in for a group's that is not known.
     fn node_mean_pss(&self) -> Option<u64> {
@@ -14058,11 +14118,33 @@ impl Daemon {
             }
         }
 
+        // Issue 996: the managed server instances, by what their process
+        // groups measure.
+
+        let mut holders = Vec::new();
+
+        for ((app, id), running) in &self.running {
+            let Some(servers) = running.backend.servers() else {
+                continue;
+            };
+
+            for (index, pid, size) in servers.memory() {
+                holders.push(crate::guard::Holder {
+                    kind: crate::guard::HolderKind::Server,
+                    owner: format!("{app}@{id}"),
+                    index,
+                    pid,
+                    size,
+                    measure: crate::instance_memory::MEASURE,
+                });
+            }
+        }
+
         self.guard_checked = Some((now, Duration::from_millis(interval.max(250))));
         let memory = read.memory();
 
         let action = match memory {
-            Some(memory) => self.guard.check(memory, &workers, hosts),
+            Some(memory) => self.guard.check(memory, &workers, &holders, hosts),
             None => crate::guard::Action::Nothing,
         };
 
@@ -14070,6 +14152,7 @@ impl Daemon {
             &read,
             memory,
             workers.iter().map(|worker| worker.size).sum(),
+            holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
         ));

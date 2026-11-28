@@ -332,6 +332,11 @@ pub const FAMILIES: &[Family] = &[
         help: "Instances of a managed HTTP server release that exited, by outcome: clean or failed.",
     },
     Family {
+        name: "muru_server_memory_bytes",
+        kind: Kind::Gauge,
+        help: "What the process group of a managed HTTP server's instance holds, by measure: pss on Linux, rss elsewhere.",
+    },
+    Family {
         name: "muru_service_instances",
         kind: Kind::Gauge,
         help: "Instances of a service in each state: stopped, starting, running, backoff, stopping, exited or failed.",

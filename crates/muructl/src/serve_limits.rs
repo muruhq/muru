@@ -175,7 +175,7 @@ impl Watch {
         let hosts = self.host_rss.unwrap_or(0);
 
         let action = match memory {
-            Some(memory) => self.guard.check(memory, &workers, hosts),
+            Some(memory) => self.guard.check(memory, &workers, &[], hosts),
             None => Action::Nothing,
         };
 
@@ -183,6 +183,7 @@ impl Watch {
             &self.limits,
             memory,
             workers.iter().map(|worker| worker.size).sum(),
+            0,
             hosts,
             Some(&self.guard),
         ));

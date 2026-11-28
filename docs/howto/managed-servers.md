@@ -262,6 +262,35 @@ release that fails that way in a deploy stays failed. One that fails
 when the daemon starts it after a reboot is [tried
 again](daemon.md#stopping-and-restarting) with the table's waits.
 
+### Memory
+
+The daemon measures each instance every five seconds: what its process
+group holds, the instance's own process and every process it starts,
+such as a gunicorn arbiter's workers. On Linux the measure is the
+proportional set size, each page shared between processes counted in
+part by every process that maps it, so pages the server's workers share
+are counted once over the group. On macOS it is the resident size, and
+is shown as `rss`.
+
+`muructl release show` gives each instance's measure after its pid, and
+`muru_server_memory_bytes` gives it as a metric by application,
+release, instance and measure:
+
+```
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
+```
+
+The node's [memory budget](scaling.md#the-nodes-budget) counts each
+instance at what it measures, and as nothing before it has been
+measured. In a container with a memory limit, the [memory
+guard](containers.md#the-memory-guard) counts the instances among what holds
+the container's memory, and when an instance holds more than any worker
+while the container is short, its warning names the instance:
+
+```
+warning: the container is short of memory, 96MB left under memory.max 2.0GB, less than the headroom of 205MB, and its largest holder is managed server api@r3 instance 0, pss 1.4GB, which the guard does not stop: ...
+```
+
 ### Restarting the instances
 
 `muructl restart APP --all` restarts every instance of the application's
@@ -439,7 +468,7 @@ address:
 
 ```
 command      .venv/bin/gunicorn shop.wsgi:application
-instance 0   pid 48213, unix:/run/muru/h/7/server-0.sock
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
 instance 1   backoff, starting again in 8s after 4 quick exits in a row, unix:/run/muru/h/7/server-1.sock
 ```
 
@@ -447,7 +476,7 @@ An instance is in one of five states:
 
 | State | Shown as | Meaning |
 | --- | --- | --- |
-| `running` | `pid 48213` | Its process runs and takes requests. |
+| `running` | `pid 48213, 412MB pss` | Its process runs and takes requests. Its memory follows once it has been measured. |
 | `starting` | `pid 48213, starting` | Its process was started again and has not answered the readiness probe. |
 | `backoff` | `backoff, starting again in 8s` | It exited, or could not be started, and waits for its next start. |
 | `exited` | `exited, not started again` | It exited cleanly and the restart policy leaves it so. |
@@ -456,7 +485,9 @@ An instance is in one of five states:
 With `--json` the instances are `server_instances`, each with `index`,
 `pid` (0 without a process), `address`, `started_unix_ms`, `state`,
 `next_start_unix_ms` (for an instance in `backoff`, when its next start
-is due) and `quick_exits`, its quick exits in a row.
+is due), `quick_exits`, its quick exits in a row, `memory_bytes`, what
+its process group holds as last measured (null before it has been), and
+`memory_measure`, `pss` or `rss`.
 
 ## Cutting over
 

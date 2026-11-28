@@ -5510,6 +5510,8 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
                     state: instance.state.to_owned(),
                     next_start_unix_ms: instance.next_start_unix_ms,
                     quick_exits: instance.quick_exits,
+                    memory_bytes: instance.memory,
+                    memory_measure: crate::instance_memory::MEASURE.to_owned(),
                 })
                 .collect()
         })

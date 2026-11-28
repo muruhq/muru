@@ -15,7 +15,8 @@ use crate::model::ReleaseSpec;
 pub struct Budget {
     /// Worker processes and managed server instances.
     pub workers: Option<u32>,
-    /// Bytes of memory for the hosts and workers.
+    /// Bytes of memory for the hosts, the workers and managed server
+    /// instances.
     pub memory: Option<u64>,
     /// CPU cores for the workers.
     pub cpu: Option<f64>,
@@ -430,7 +431,8 @@ impl View {
     /// release measures, else the soft limit, else
     /// the node's mean, and the host at what the serving host measures,
     /// else a worker's. None when nothing is known, and for a managed
-    /// server, whose memory is not measured.
+    /// server, whose instances count as nothing before they have been
+    /// measured (issue 996).
     pub fn release_memory(&self, app: &str, spec: &ReleaseSpec) -> Option<u64> {
         if spec.http.is_some() {
             return None;
