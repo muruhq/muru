@@ -848,7 +848,7 @@ run table, turns that off, and `--services worker` picks some.
   session of its own leaves nothing the daemon can find.
 
 - A process an instance starts in a session of its own is not stopped
-  with it.
+  with it, and is not counted in its memory.
 
 - Services start in no stated order, and one cannot name another that
   it needs.
