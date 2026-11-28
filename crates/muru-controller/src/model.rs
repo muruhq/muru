@@ -1652,6 +1652,33 @@ impl MemoryPolicy {
             check_interval: Some(duration(self.check_interval_ms)),
         }
     }
+
+    /// The limits of a managed server's instances as a `memory` table,
+    /// the three keys that apply to them spelled out; none when neither
+    /// limit is set (issue 1014).
+    pub fn instance_table(&self) -> Option<muru_config::Memory> {
+        if self.soft_limit.is_none() && self.hard_limit.is_none() {
+            return None;
+        }
+
+        Some(muru_config::Memory {
+            soft_limit: self.soft_limit.map(muru_config::format_size),
+            soft_for: Some(muru_config::format_duration(
+                std::time::Duration::from_millis(self.soft_for_ms),
+            )),
+            hard_limit: self.hard_limit.map(muru_config::format_size),
+            ..muru_config::Memory::default()
+        })
+    }
+
+    /// The limits as the instances of a managed server hold them.
+    pub fn instance_limits(&self) -> crate::instance_memory::Limits {
+        crate::instance_memory::Limits {
+            soft_limit: self.soft_limit,
+            soft_for: std::time::Duration::from_millis(self.soft_for_ms),
+            hard_limit: self.hard_limit,
+        }
+    }
 }
 
 fn default_hard_drain_grace_ms() -> u64 {

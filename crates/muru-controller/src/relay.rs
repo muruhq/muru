@@ -1336,6 +1336,11 @@ async fn exec_loop(args: RelayArgs, exec: Exec, shared: Arc<Shared>) -> anyhow::
         .stderr(std::process::Stdio::piped());
     crate::host::own_session(&mut command, None);
 
+    // Issue 1014: the process raises its own oom_score_adj before it
+    // execs, as a worker does, and the relay keeps its own.
+
+    crate::host::raise_oom_score(command.as_std_mut());
+
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

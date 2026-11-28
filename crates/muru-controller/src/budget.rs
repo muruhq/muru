@@ -385,6 +385,9 @@ pub struct View {
     pub groups: BTreeMap<(String, String), (u32, Cost)>,
     /// The memory of each application's serving host.
     pub hosts: BTreeMap<String, u64>,
+    /// The mean of what the instances of each application's serving
+    /// managed server release measure, where any have been (issue 1014).
+    pub servers: BTreeMap<String, u64>,
     /// The mean memory of every worker on the node, when any reported.
     pub fallback: Option<u64>,
     /// The memory the retained releases hold, which they give back to
@@ -430,12 +433,20 @@ impl View {
     /// limit when one is set, else what the application's serving
     /// release measures, else the soft limit, else
     /// the node's mean, and the host at what the serving host measures,
-    /// else a worker's. None when nothing is known, and for a managed
-    /// server, whose instances count as nothing before they have been
-    /// measured (issue 996).
+    /// else a worker's. None when nothing is known.
+    ///
+    /// A managed server's instances each count at their hard limit, else
+    /// what the instances of the application's serving release measure,
+    /// else the soft limit, and as nothing before any of those is known
+    /// (issues 996 and 1014): the node's mean is a worker's.
     pub fn release_memory(&self, app: &str, spec: &ReleaseSpec) -> Option<u64> {
-        if spec.http.is_some() {
-            return None;
+        if let Some(http) = &spec.http {
+            let each = spec
+                .memory
+                .hard_limit
+                .or(self.servers.get(app).copied())
+                .or(spec.memory.soft_limit)?;
+            return Some(each * u64::from(http.instances));
         }
 
         let soft_limit = spec.memory.soft_limit;
@@ -582,6 +593,41 @@ mod tests {
         spec.initial_processes = Some(1);
         assert_eq!(view.release_memory("shop", &spec), Some(400 * MB));
         assert_eq!(view.release_fits("shop", &spec, 0), Ok(()));
+    }
+
+    // Issue 1014: a managed server's instances are sized by their hard
+    // limit, else what the serving release's instances measure, else the
+    // soft limit, else nothing; never by the node's mean of workers.
+
+    #[test]
+    fn a_managed_servers_instances_count_at_their_limits_or_measure() {
+        let mut view = View {
+            fallback: Some(200 * MB),
+            ..View::default()
+        };
+        let mut spec = crate::store::tests::spec();
+        spec.http = Some(crate::model::HttpServerSpec {
+            profile: muru_config::ServerProfile::Generic,
+            command: vec!["server".to_owned()],
+            bind: muru_config::ServerBind::Unix,
+            instances: 2,
+            readiness_path: None,
+            readiness_timeout_ms: 1000,
+            stop_signal: None,
+            restart: crate::model::RestartSpec::default(),
+            liveness: None,
+        });
+
+        assert_eq!(view.release_memory("shop", &spec), None);
+
+        spec.memory.soft_limit = Some(100 * MB);
+        assert_eq!(view.release_memory("shop", &spec), Some(200 * MB));
+
+        view.servers.insert("shop".to_owned(), 150 * MB);
+        assert_eq!(view.release_memory("shop", &spec), Some(300 * MB));
+
+        spec.memory.hard_limit = Some(250 * MB);
+        assert_eq!(view.release_memory("shop", &spec), Some(500 * MB));
     }
 
     fn ask(key: &str, priority: i32, from: u32, to: u32, memory: u64) -> Ask<String> {

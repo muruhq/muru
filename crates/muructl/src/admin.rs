@@ -9451,6 +9451,23 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
                     instance.address
                 ),
             ));
+
+            // Issue 1014: its last exit, which says why it was stopped
+            // when it was; the JSON has the last five.
+
+            if let Some(exit) = instance.exits.last() {
+                let seconds = exit.unix_ms / 1000 % 86_400;
+                lines.push((
+                    String::new(),
+                    format!(
+                        "last exit at {:02}:{:02}:{:02} UTC: {}",
+                        seconds / 3600,
+                        seconds % 3600 / 60,
+                        seconds % 60,
+                        exit.message
+                    ),
+                ));
+            }
         }
 
         if let Some(restart) = &release.restart {

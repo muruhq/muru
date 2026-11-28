@@ -280,8 +280,7 @@ impl RunServices {
     /// take each one's readiness, with what happened, by service. A
     /// service that was removed is forgotten once nothing of it runs.
     pub async fn check(&mut self) -> Vec<(String, Report)> {
-        let mut reports = Vec::new();
-        self.measure();
+        let mut reports = self.measure();
 
         for (name, service) in &mut self.services {
             reports.extend(
@@ -299,24 +298,33 @@ impl RunServices {
 
     /// Measure the process groups of every service's instances, in one
     /// reading of the system for them all, every
-    /// `instance_memory::INTERVAL` (issue 1008).
-    fn measure(&mut self) {
+    /// `instance_memory::INTERVAL` (issue 1008), with the stops of those
+    /// over their limits (issue 1014).
+    fn measure(&mut self) -> Vec<(String, Report)> {
         let now = std::time::Instant::now();
 
         if self.measured_at.is_some_and(|at| {
             now.saturating_duration_since(at) < muru_controller::instance_memory::INTERVAL
         }) {
-            return;
+            return Vec::new();
         }
 
         self.measured_at = Some(now);
 
         let pids: Vec<u32> = self.services.values().flat_map(Service::pids).collect();
         let sizes = muru_controller::instance_memory::measure(&pids);
+        let mut reports = Vec::new();
 
-        for service in self.services.values_mut() {
-            service.measured(&sizes);
+        for (name, service) in &mut self.services {
+            reports.extend(
+                service
+                    .measured(&sizes)
+                    .into_iter()
+                    .map(|report| (name.clone(), report)),
+            );
         }
+
+        reports
     }
 
     /// The services' instances as the memory guard sees them.

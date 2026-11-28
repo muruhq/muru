@@ -411,8 +411,9 @@ CPU it uses, and before any has reported at the group's
 `memory.soft_limit`, else at the mean of the node's workers.
 On Linux each host counts at its own memory too. A [managed
 server](managed-servers.md#memory)'s instance and a
-[service](services.md#memory)'s count at what their process groups
-measure, and as nothing before they have been measured.
+[service](services.md#memory)'s count at their `memory.hard_limit` when
+one is set, else at what their process groups measure, else at their
+`memory.soft_limit`, and as nothing before any of those is known.
 `muructl daemon status` shows what is held:
 
 ```console

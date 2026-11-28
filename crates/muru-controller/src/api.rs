@@ -5514,6 +5514,14 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
                     quick_exits: instance.quick_exits,
                     memory_bytes: instance.memory,
                     memory_measure: crate::instance_memory::MEASURE.to_owned(),
+                    exits: instance
+                        .exits
+                        .iter()
+                        .map(|(unix_ms, message)| pb::ServiceExit {
+                            unix_ms: *unix_ms,
+                            message: message.clone(),
+                        })
+                        .collect(),
                 })
                 .collect()
         })

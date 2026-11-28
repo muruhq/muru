@@ -954,7 +954,18 @@ enum Why {
     Remove,
     /// The process failed in a way it did not show by exiting, with what
     /// it was: the exit is judged as a failure by the policy.
-    Fail(String),
+    Fail(Failure),
+}
+
+/// A failure a process did not show by exiting, for which it is stopped.
+struct Failure {
+    /// What the instance did: "was not ready within 60s".
+    what: String,
+    /// Whether the exit counts as a quick one however long the run was,
+    /// as a failure to be ready or to answer does; one for memory is
+    /// quick only as any exit is, within `stable_after` of the start
+    /// (issue 1014).
+    always_quick: bool,
 }
 
 impl Instance {
@@ -1160,6 +1171,166 @@ pub struct InstanceRecord {
     /// The relay's start time, which with its pid names it.
     #[serde(default)]
     pub relay_start_time: u64,
+}
+
+/// How many of an instance's exits are kept for its status.
+const HISTORY: usize = 5;
+
+/// The file among an instance's runtime files its last exits are kept
+/// in, for the daemon that takes the instances over.
+pub const EXITS: &str = "exits.toml";
+
+/// The last exits as kept in [`EXITS`].
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct KeptExits {
+    #[serde(default)]
+    instance: Vec<KeptInstance>,
+}
+
+/// One instance's last exits, oldest first.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptInstance {
+    index: u32,
+    exits: Vec<KeptExit>,
+}
+
+/// One exit: when, Unix milliseconds, and what happened.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptExit {
+    at_unix_ms: u64,
+    what: String,
+}
+
+/// The last exits of each instance, for `service status` and `release
+/// show` (issues 1010 and 1014), kept in [`EXITS`] in a directory of
+/// runtime files so that the daemon that takes the instances over has
+/// them too. Each is the exit's report up to what follows it, with how
+/// long the instance ran: "went over its hard limit of 200MB (pss 230MB)
+/// and was stopped (exited with signal: 15 (SIGTERM)) after 2h 10m".
+#[derive(Debug, Default)]
+pub struct History {
+    exits: std::collections::BTreeMap<u32, std::collections::VecDeque<(u64, String)>>,
+    files: PathBuf,
+}
+
+impl History {
+    /// The exits kept in `files`; none when the file is not there or
+    /// cannot be read, since they are only shown.
+    pub fn read(files: &Path) -> Self {
+        let kept: KeptExits = std::fs::read_to_string(files.join(EXITS))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+
+        let exits = kept
+            .instance
+            .into_iter()
+            .map(|instance| {
+                let skip = instance.exits.len().saturating_sub(HISTORY);
+                (
+                    instance.index,
+                    instance
+                        .exits
+                        .into_iter()
+                        .skip(skip)
+                        .map(|exit| (exit.at_unix_ms, exit.what))
+                        .collect(),
+                )
+            })
+            .collect();
+
+        Self {
+            exits,
+            files: files.to_owned(),
+        }
+    }
+
+    /// No exits, for instances started from nothing: what was kept in
+    /// `files` before is removed.
+    pub fn fresh(files: &Path) -> Self {
+        let _ = std::fs::remove_file(files.join(EXITS));
+
+        Self {
+            exits: Default::default(),
+            files: files.to_owned(),
+        }
+    }
+
+    /// Add the exits among a check's reports, and keep them when there
+    /// were any.
+    pub fn record(&mut self, reports: &[Report]) {
+        let now_unix_ms = crate::model::now_unix_ms();
+        let mut exited = false;
+
+        for report in reports {
+            let (Some(index), Change::Exited(ran)) = (report.index, report.change) else {
+                continue;
+            };
+
+            let said = report.message.split(';').next().unwrap_or_default();
+            let said = said
+                .strip_prefix(&format!("instance {index} "))
+                .unwrap_or(said);
+            let ran = Duration::from_millis((ran.as_millis() as u64).div_ceil(100) * 100);
+            let exits = self.exits.entry(index).or_default();
+            exits.push_back((
+                now_unix_ms,
+                format!("{said} after {}", muru_config::format_duration(ran)),
+            ));
+
+            while exits.len() > HISTORY {
+                exits.pop_front();
+            }
+
+            exited = true;
+        }
+
+        if exited {
+            self.write();
+        }
+    }
+
+    /// The last exits of the instance with `index`, oldest first: when,
+    /// Unix milliseconds, and what was said.
+    pub fn of(&self, index: u32) -> Vec<(u64, String)> {
+        self.exits
+            .get(&index)
+            .map(|exits| exits.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Keep the exits, written beside the file and renamed over it. A
+    /// failure is not reported: the exits are in the events, and this
+    /// copy is only for a status.
+    fn write(&self) {
+        let kept = KeptExits {
+            instance: self
+                .exits
+                .iter()
+                .map(|(index, exits)| KeptInstance {
+                    index: *index,
+                    exits: exits
+                        .iter()
+                        .map(|(at_unix_ms, what)| KeptExit {
+                            at_unix_ms: *at_unix_ms,
+                            what: what.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+
+        let Ok(text) = toml::to_string(&kept) else {
+            return;
+        };
+
+        let path = self.files.join(EXITS);
+        let beside = self.files.join(format!("{EXITS}.new"));
+
+        if std::fs::write(&beside, text).is_ok() {
+            let _ = std::fs::rename(&beside, &path);
+        }
+    }
 }
 
 /// The instances of one supervised program.
@@ -1420,6 +1591,7 @@ impl Supervisor {
             .envs(instance.spec.env.iter().cloned())
             .envs(crate::instance::variables());
         crate::host::own_session(&mut command, self.spec.identity);
+        crate::host::raise_oom_score(command.as_std_mut());
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", program.display()))?;
@@ -1628,11 +1800,15 @@ impl Supervisor {
                 match instance.asked.take() {
                     None => reports.extend(self.exited(position, exit, left_behind, now, None)),
                     Some(Asked {
-                        why: Why::Fail(reason),
+                        why: Why::Fail(failure),
                         ..
-                    }) => {
-                        reports.extend(self.exited(position, exit, left_behind, now, Some(&reason)))
-                    }
+                    }) => reports.extend(self.exited(
+                        position,
+                        exit,
+                        left_behind,
+                        now,
+                        Some(&failure),
+                    )),
                     Some(asked) => {
                         reports.extend(self.stopped(position, exit, left_behind, now, &asked));
                     }
@@ -1724,15 +1900,16 @@ impl Supervisor {
                         }
                     };
 
+                    let said = format!("could not be started: {error:#}");
                     reports.push(
                         Report::new(
                             self.spec.events.failed,
                             "error",
-                            format!("instance {index} could not be started: {error:#}; {what}"),
+                            format!("instance {index} {said}; {what}"),
                         )
                         .of(index, Change::None),
                     );
-                    reports.extend(self.loop_report(position, verdict));
+                    reports.extend(self.loop_report(position, verdict, &said));
                 }
             }
         }
@@ -1829,15 +2006,16 @@ impl Supervisor {
     ///
     /// With `failure`, the process was stopped for a failure it did not
     /// show by exiting, such as not being ready in time: the exit is a
-    /// failure and a quick one, whatever its status and however long the
-    /// run, and the report says what the failure was.
+    /// failure whatever its status, a quick one however long the run
+    /// unless it was for memory (issue 1014), and the report says what
+    /// the failure was.
     fn exited(
         &mut self,
         position: usize,
         exit: Exit,
         left_behind: Option<u32>,
         now: Instant,
-        failure: Option<&str>,
+        failure: Option<&Failure>,
     ) -> Vec<Report> {
         let instance = &mut self.instances[position];
         let index = instance.index;
@@ -1845,8 +2023,8 @@ impl Supervisor {
         let clean = failure.is_none() && self.policy.clean(&exit);
 
         instance.quick_exits = match failure {
-            Some(_) => instance.quick_exits.saturating_add(1),
-            None => self.policy.count(instance.quick_exits, ran),
+            Some(failure) if failure.always_quick => instance.quick_exits.saturating_add(1),
+            Some(_) | None => self.policy.count(instance.quick_exits, ran),
         };
 
         // A program that put itself in the background: its leader left
@@ -1927,15 +2105,16 @@ impl Supervisor {
             kill_at: instance.due.unwrap_or(now + self.policy.delay),
         });
 
+        let said = match failure {
+            Some(failure) => format!("{} and was stopped ({exit})", failure.what),
+            None => exit.to_string(),
+        };
+
         let mut reports = vec![Report {
             kind: self.spec.events.exited,
             level,
             message: format!(
-                "instance {index} {}{}; {what}",
-                match failure {
-                    Some(failure) => format!("{failure} and was stopped ({exit})"),
-                    None => exit.to_string(),
-                },
+                "instance {index} {said}{}; {what}",
                 if left_behind.is_some() {
                     ", leaving processes behind that are being stopped"
                 } else {
@@ -1946,7 +2125,7 @@ impl Supervisor {
             index: Some(index),
             change: Change::Exited(ran),
         }];
-        reports.extend(self.loop_report(position, verdict));
+        reports.extend(self.loop_report(position, verdict, &said));
         reports
     }
 
@@ -2072,6 +2251,25 @@ impl Supervisor {
     /// policy judges a failure and a quick exit.
     pub fn fail(&mut self, position: usize, kill_at: Instant, failure: String) {
         if self.instances[position].process.is_some() {
+            let failure = Failure {
+                what: failure,
+                always_quick: true,
+            };
+            self.ask(position, kill_at, Why::Fail(failure));
+        }
+    }
+
+    /// Stop the process of the instance at `position` for its memory, as
+    /// `fail` does, with `failure` naming what it held (issue 1014): the
+    /// policy judges a failure, which counts as a quick exit only as any
+    /// exit does, within `stable_after` of the start, so one that leaks
+    /// slowly is started again after the first wait.
+    pub fn fail_for_memory(&mut self, position: usize, kill_at: Instant, failure: String) {
+        if self.instances[position].process.is_some() {
+            let failure = Failure {
+                what: failure,
+                always_quick: false,
+            };
             self.ask(position, kill_at, Why::Fail(failure));
         }
     }
@@ -2161,10 +2359,13 @@ impl Supervisor {
     }
 
     /// What makes a crash loop loud, after the quick exit or failed start
-    /// that `verdict` was given for: that the instance is crash looping,
-    /// once, when its quick exits in a row reach `CRASH_LOOP_AFTER` and
-    /// it is still to be started again, or that it has been given up on.
-    fn loop_report(&self, position: usize, verdict: Verdict) -> Option<Report> {
+    /// that `verdict` was given for, which `last` says as the exit's
+    /// report does: that the instance is crash looping, once, when its
+    /// quick exits in a row reach `CRASH_LOOP_AFTER` and it is still to
+    /// be started again, or that it has been given up on. Either names
+    /// the last exit, so that one stopped for memory or for not
+    /// answering says so there too (issue 1014).
+    fn loop_report(&self, position: usize, verdict: Verdict, last: &str) -> Option<Report> {
         let instance = &self.instances[position];
         let within = muru_config::format_duration(self.policy.stable_after);
 
@@ -2174,8 +2375,8 @@ impl Supervisor {
                 "error",
                 format!(
                     "instance {} is crash looping: it has exited or failed to start {} times in \
-                     a row, each within {within} of starting; it is started again after waits \
-                     of up to {}{}",
+                     a row, each within {within} of starting, the last time because it {last}; it \
+                     is started again after waits of up to {}{}",
                     instance.index,
                     instance.quick_exits,
                     muru_config::format_duration(self.policy.max_delay),
@@ -2190,8 +2391,8 @@ impl Supervisor {
                 "error",
                 format!(
                     "instance {} is left failed after exiting or failing to start {} times in a \
-                     row, each within {within} of starting (give_up_after = {}); a restart by \
-                     hand starts it again",
+                     row, each within {within} of starting (give_up_after = {}), the last time \
+                     because it {last}; a restart by hand starts it again",
                     instance.index,
                     instance.quick_exits,
                     self.policy.give_up_after.unwrap_or(instance.quick_exits)
@@ -2522,8 +2723,9 @@ mod tests {
                     exited[1..],
                     [
                         "thing.crash_looping error: instance 0 is crash looping: it has exited \
-                      or failed to start 3 times in a row, each within 60s of starting; it \
-                      is started again after waits of up to 60s until it stays up"
+                      or failed to start 3 times in a row, each within 60s of starting, the \
+                      last time because it exited with exit status: 3; it is started again \
+                      after waits of up to 60s until it stays up"
                     ]
                 ),
                 _ => assert_eq!(exited.len(), 1, "{exited:?}"),
@@ -3110,6 +3312,62 @@ mod tests {
         supervisor.stop_until(Instant::now()).await;
     }
 
+    // Issue 1014: a stop for memory is a failure that counts as a quick
+    // exit only within stable_after of the start.
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_stopped_for_memory_is_a_quick_exit_only_when_it_was_quick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        let failed = async |supervisor: &mut Supervisor| loop {
+            let reports = supervisor.check().await;
+
+            if !reports.is_empty() {
+                break reports;
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // One that leaks slowly is started again after the first wait,
+        // with no quick exit counted.
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let failure = "went over its hard limit of 200MB (pss 230MB)";
+        supervisor.fail_for_memory(0, Instant::now() + STOP_WITHIN, failure.to_owned());
+        let reports = failed(&mut supervisor).await;
+        assert_eq!(
+            reports[0].message,
+            format!(
+                "instance 0 {failure} and was stopped (exited with signal: 15 (SIGTERM)); \
+                 starting it again in 1s"
+            )
+        );
+        assert_eq!(reports[0].outcome, Some(Outcome::Failed));
+        assert_eq!(supervisor.instances().next().unwrap().quick_exits(), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            supervisor.check().await[0].change,
+            Change::Started { again: true }
+        );
+
+        // One that reaches its limit soon after it starts is a quick exit.
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        supervisor.fail_for_memory(0, Instant::now() + STOP_WITHIN, failure.to_owned());
+        failed(&mut supervisor).await;
+        assert_eq!(supervisor.instances().next().unwrap().quick_exits(), 1);
+        supervisor.stop_until(Instant::now()).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn instances_are_added_after_the_last_and_removed_from_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3295,8 +3553,9 @@ mod tests {
                 "thing.exited error: instance 0 exited with exit status: 3; \
                  it is not started again",
                 "thing.gave_up error: instance 0 is left failed after exiting or failing to \
-                 start 2 times in a row, each within 60s of starting (give_up_after = 2); a \
-                 restart by hand starts it again",
+                 start 2 times in a row, each within 60s of starting (give_up_after = 2), the \
+                 last time because it exited with exit status: 3; a restart by hand starts it \
+                 again",
             ]
         );
         tokio::time::advance(Duration::from_secs(3600)).await;

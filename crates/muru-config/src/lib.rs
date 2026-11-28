@@ -1567,7 +1567,9 @@ pub struct Scaling {
 }
 
 /// The `[memory]` table of a release or a `[tool.muru]` table (section
-/// 7.7): the limits a worker's memory is held to.
+/// 7.7): the limits a worker's memory is held to. A managed HTTP release
+/// (`kind = 'http'`) takes `soft_limit`, `soft_for` and `hard_limit`
+/// alone, which hold each instance's process group to them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Memory {
@@ -5328,6 +5330,10 @@ pub struct Service {
     /// runs; one that fails it is stopped and started again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness: Option<ServiceLiveness>,
+    /// What an instance's process group may hold in memory; one over a
+    /// limit is stopped and started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<InstanceMemory>,
     /// The signal that asks an instance to stop: TERM, INT, QUIT, HUP,
     /// USR1, USR2 or WINCH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5492,6 +5498,65 @@ pub struct ServiceReadiness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "500ms"))]
     pub interval: Option<String>,
+}
+
+/// The `memory` table of a service (section 9.17): the limits an
+/// instance's memory is held to, as a worker's are, measured as the
+/// proportional set size of its process group. Over one, the instance is
+/// stopped as a stop stops it and the restart policy judges the exit as a
+/// failure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceMemory {
+    /// Over this for soft_for, the instance is stopped and started again,
+    /// for example 800MB; off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_limit: Option<String>,
+    /// How long an instance may stay over the soft limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "2m"))]
+    pub soft_for: Option<String>,
+    /// Over this the instance is stopped at once and started again, for
+    /// example 1200MB; off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_limit: Option<String>,
+}
+
+/// Check the memory limits of a service's or a managed HTTP release's
+/// instances (issue 1014): sizes and a duration that parse, and a hard
+/// limit no lower than the soft one.
+pub fn check_instance_memory(
+    soft_limit: Option<&String>,
+    soft_for: Option<&String>,
+    hard_limit: Option<&String>,
+) -> Result<(), String> {
+    let size = |key: &str, text: Option<&String>| {
+        text.map(|text| parse_size(text).map_err(|error| format!("memory.{key}: {error}")))
+            .transpose()
+    };
+
+    let soft = size("soft_limit", soft_limit)?;
+    let hard = size("hard_limit", hard_limit)?;
+
+    if [soft, hard].contains(&Some(0)) {
+        return Err("memory: a limit must be more than nothing".to_owned());
+    }
+
+    if let (Some(soft), Some(hard)) = (soft, hard)
+        && hard < soft
+    {
+        return Err("memory.hard_limit must not be below memory.soft_limit".to_owned());
+    }
+
+    if let Some(text) = soft_for {
+        let duration = parse_duration(text).map_err(|error| format!("memory.soft_for: {error}"))?;
+
+        if duration.is_zero() {
+            return Err("memory.soft_for must be longer than nothing".to_owned());
+        }
+    }
+
+    Ok(())
 }
 
 /// The `liveness` table of a service: a check that a running instance
@@ -5686,6 +5751,14 @@ pub fn check_service(table: &Service) -> Result<(), String> {
     };
 
     wait("stop_timeout", &table.stop_timeout)?;
+
+    if let Some(memory) = &table.memory {
+        check_instance_memory(
+            memory.soft_limit.as_ref(),
+            memory.soft_for.as_ref(),
+            memory.hard_limit.as_ref(),
+        )?;
+    }
 
     // What a probe is made of, for readiness and for liveness.
 
@@ -5996,7 +6069,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 29] = [
+    let worker_keys: [(&str, bool); 28] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -6021,7 +6094,6 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("max_lifetime", table.max_lifetime.is_some()),
         ("max_surge", table.max_surge.is_some()),
         ("max_unavailable", table.max_unavailable.is_some()),
-        ("memory", table.memory.is_some()),
         ("accel_redirect", table.accel_redirect.is_some()),
         ("cgi_local_redirect", table.cgi_local_redirect.is_some()),
         ("commands", !table.commands.is_empty()),
@@ -6043,6 +6115,30 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         return Err(format!(
             "{key} does not apply to a managed HTTP release; only shutdown_timeout of the timeouts does"
         ));
+    }
+
+    // Issue 1014: a managed server's instances take the limits of the
+    // memory table, measured by their process groups.
+
+    if let Some(memory) = &table.memory {
+        let worker_only = [
+            ("measure", memory.measure.is_some()),
+            ("reclaim_first", memory.reclaim_first.is_some()),
+            ("check_interval", memory.check_interval.is_some()),
+        ];
+
+        if let Some((key, _)) = worker_only.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "memory.{key} does not apply to a managed HTTP release; only soft_limit, \
+                 soft_for and hard_limit of the memory table do"
+            ));
+        }
+
+        check_instance_memory(
+            memory.soft_limit.as_ref(),
+            memory.soft_for.as_ref(),
+            memory.hard_limit.as_ref(),
+        )?;
     }
 
     let Some(profile) = table.profile else {
@@ -10266,6 +10362,44 @@ mod restart_tests {
             Err("liveness applies to a managed HTTP release (kind = 'http')".to_owned())
         );
     }
+
+    // Issue 1014: a managed server's instances take the memory limits,
+    // and none of the worker's other memory keys.
+
+    #[test]
+    fn a_managed_servers_memory_table_takes_the_limits_alone() {
+        let server = |memory: &str| {
+            let release: Release = toml::from_str(&format!(
+                "kind = 'http'\nprofile = 'gunicorn'\ncommand = ['gunicorn', 'shop:app']\n\
+                 cwd = '/srv'\nmemory = {memory}\n"
+            ))
+            .unwrap();
+            check_release_kind(&release)
+        };
+
+        assert_eq!(
+            server("{ soft_limit = '800MB', soft_for = '1m', hard_limit = '1GB' }"),
+            Ok(())
+        );
+        assert_eq!(
+            server("{ measure = 'pss' }").unwrap_err(),
+            "memory.measure does not apply to a managed HTTP release; only soft_limit, \
+             soft_for and hard_limit of the memory table do"
+        );
+        assert_eq!(
+            server("{ soft_limit = '1GB', hard_limit = '800MB' }").unwrap_err(),
+            "memory.hard_limit must not be below memory.soft_limit"
+        );
+        assert!(
+            server("{ hard_limit = 'lots' }")
+                .unwrap_err()
+                .starts_with("memory.hard_limit: ")
+        );
+        assert_eq!(
+            server("{ soft_for = '0s' }").unwrap_err(),
+            "memory.soft_for must be longer than nothing"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10420,6 +10554,22 @@ mod service_tests {
         );
         assert!(toml::from_str::<Service>("command = ['x']\nliveness = { after = '1s' }").is_err());
         assert!(toml::from_str::<Service>("command = ['x']\nports = 1").is_err());
+
+        // Issue 1014: the memory table takes a worker's limits.
+
+        assert_eq!(
+            check_service(&service(&format!(
+                "{base}memory = {{ soft_limit = '100MB', hard_limit = '200MB' }}"
+            ))),
+            Ok(())
+        );
+        assert_eq!(
+            refused(&format!("{base}memory = {{ hard_limit = '0MB' }}")),
+            "memory: a limit must be more than nothing"
+        );
+        assert!(
+            toml::from_str::<Service>("command = ['x']\nmemory = { measure = 'uss' }").is_err()
+        );
     }
 
     #[test]

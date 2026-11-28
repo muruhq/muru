@@ -2,14 +2,16 @@
 //! 0061): wherever the workers run in a cgroup with a `memory.max`, the
 //! controller reads what is left under it at every memory check and,
 //! with less than the headroom left, has the largest worker replaced,
-//! one at a time. It stops, with a warning, while replacing workers
+//! or the largest managed server instance or service instance stopped
+//! (issue 1014), one at a time. It stops, with a warning, while acting
 //! cannot bring the cgroup back, and warns again only once the cgroup
 //! has been above the headroom.
 //!
 //! The decision is here, apart from where the readings come from, so
 //! `muructl serve` and the daemon make it the same way: each passes its
 //! cgroup's reading, the workers it supervises with their size by their
-//! own policy's measure, and what its hosts hold.
+//! own policy's measure, the instances with what their process groups
+//! hold, and what its hosts hold.
 //!
 //! Also here, the warnings a configuration gets when it does not fit the
 //! limits, given at start and again when a check finds them changed.
@@ -76,6 +78,13 @@ pub struct Holder {
     pub size: u64,
     /// The measure `size` is in: `pss` or `rss`.
     pub measure: &'static str,
+    /// Whether it is its managed server release's only instance in
+    /// service, which is acted on last (issue 1014): only once nothing
+    /// else the guard could act on would bring the cgroup back.
+    pub last: bool,
+    /// Whether it is being stopped already, which leaves it out of the
+    /// guard's choice.
+    pub stopping: bool,
 }
 
 impl Holder {
@@ -108,7 +117,24 @@ pub enum Action {
         /// Why, for the event.
         reason: String,
     },
-    /// Replacing workers would not help: log this warning.
+    /// Stop this managed server instance or service instance, with this
+    /// reason, as one over its hard limit is stopped (issue 1014).
+    Stop {
+        /// What it is.
+        kind: HolderKind,
+        /// Whose it is: the release, as `app@release`, or the service.
+        owner: String,
+        /// Its index.
+        index: u32,
+        /// Its pid, so that an instance started again since is left
+        /// alone.
+        pid: u32,
+        /// What its process group holds.
+        size: u64,
+        /// Why, for the event.
+        reason: String,
+    },
+    /// Acting would not help: log this warning.
     Hold(String),
 }
 
@@ -117,7 +143,8 @@ pub enum Action {
 enum State {
     /// Nothing is being done.
     Watching,
-    /// A worker is being replaced; the next waits until it has been.
+    /// A worker is being replaced, or an instance stopped; the next
+    /// waits until it has been.
     Replacing {
         owner: String,
         group: String,
@@ -127,8 +154,12 @@ enum State {
         left_before: u64,
         since: Instant,
         /// Whether a successor takes its place: not when its group is
-        /// scaled in by it instead (issue 623).
+        /// scaled in by it instead (issue 623), nor for an instance, which
+        /// is done with once its process has gone.
         successor: bool,
+        /// What it is, when it is a managed server or service instance
+        /// rather than a worker; `name` then names it whole.
+        holder: Option<HolderKind>,
     },
     /// A replacement left no more room than there was, so none is
     /// replaced until the cgroup has been above the headroom again.
@@ -214,9 +245,14 @@ impl Guard {
             left_before,
             since,
             successor,
+            holder,
         } = &self.state
         {
-            let gone = !workers.iter().any(|worker| worker.pid == *pid);
+            let gone = match holder {
+                Some(_) => !holders.iter().any(|held| held.pid == *pid),
+                None => !workers.iter().any(|worker| worker.pid == *pid),
+            };
+
             let succeeded = !successor
                 || workers.iter().any(|worker| {
                     worker.owner == *owner
@@ -230,7 +266,7 @@ impl Guard {
             // at a time (issue 662), and the guard judges again once it
             // has finished.
 
-            if !gone && replacing.iter().any(|worker| worker.pid != *pid) {
+            if holder.is_none() && !gone && replacing.iter().any(|worker| worker.pid != *pid) {
                 self.state = State::Watching;
                 return Action::Nothing;
             }
@@ -240,10 +276,14 @@ impl Guard {
             }
 
             if left < headroom && left <= *left_before {
+                let what = match holder {
+                    Some(_) => format!("{name} was stopped"),
+                    None => format!("worker {name} of {owner} was replaced"),
+                };
+
                 let warning = format!(
-                    "the container is still short of memory after worker {name} of {owner} was \
-                     replaced: {} left under memory.max {}, less than the headroom of {}, no \
-                     more than before; {}",
+                    "the container is still short of memory after {what}: {} left under \
+                     memory.max {}, less than the headroom of {}, no more than before; {}",
                     size(left),
                     size(memory.limit),
                     size(headroom),
@@ -274,54 +314,45 @@ impl Guard {
             return Action::Nothing;
         }
 
-        // Until a worker has reported its memory, as just after a start,
-        // there is nothing to judge by.
+        // Until a worker or an instance has been measured, as just after
+        // a start, there is nothing to judge by.
 
-        if !workers.is_empty() && workers.iter().all(|worker| worker.size == 0) {
+        let candidates: Vec<&Holder> = holders.iter().filter(|held| !held.stopping).collect();
+
+        if !(workers.is_empty() && candidates.is_empty())
+            && workers.iter().all(|worker| worker.size == 0)
+            && candidates.iter().all(|held| held.size == 0)
+        {
             return Action::Nothing;
         }
 
-        // Issue 996: a managed server instance or a service that holds
-        // more than any worker is named, since replacing workers would
-        // not bring the cgroup back while it grows.
-
-        let largest_holder = holders
-            .iter()
-            .filter(|holder| holder.size > 0)
-            .max_by_key(|holder| holder.size);
-        let largest_worker = workers.iter().map(|worker| worker.size).max().unwrap_or(0);
-
-        if let Some(holder) = largest_holder.filter(|holder| holder.size > largest_worker) {
-            if matches!(self.state, State::Waiting(_)) {
-                return Action::Nothing;
-            }
-
-            let warning = format!(
-                "the container is short of memory, {} left under memory.max {}, less than the \
-                 headroom of {}, and its largest holder is {}, {} {}, which the guard does not \
-                 stop: {}",
-                size(left),
-                size(memory.limit),
-                size(headroom),
-                holder.describe(),
-                holder.measure,
-                size(holder.size),
-                held(workers)
-            );
-            self.state = State::Waiting(warning.clone());
-            return Action::Hold(warning);
-        }
-
-        // Replacing workers can free at most their own memory.
+        // Issue 1014: the largest of the workers and the instances is
+        // acted on, a worker replaced and an instance stopped, each of
+        // which can free at most its own memory. A managed server
+        // release's only instance in service comes in only when nothing
+        // else would make up the shortfall.
 
         let shortfall = headroom - left;
-        let own: u64 = workers.iter().map(|worker| worker.size).sum();
-        let largest = workers
-            .iter()
-            .filter(|worker| worker.size > 0)
-            .max_by_key(|worker| worker.size);
+        let first: u64 = workers.iter().map(|worker| worker.size).sum::<u64>()
+            + candidates
+                .iter()
+                .filter(|held| !held.last)
+                .map(|held| held.size)
+                .sum::<u64>();
+        let all = first
+            + candidates
+                .iter()
+                .filter(|held| held.last)
+                .map(|held| held.size)
+                .sum::<u64>();
 
-        let Some(largest) = largest.filter(|_| own >= shortfall) else {
+        let with_last = match (first >= shortfall, all >= shortfall) {
+            (true, _) => Some(false),
+            (false, true) => Some(true),
+            (false, false) => None,
+        };
+
+        let Some(with_last) = with_last else {
             if matches!(self.state, State::Waiting(_)) {
                 return Action::Nothing;
             }
@@ -331,9 +362,14 @@ impl Guard {
                 return Action::Nothing;
             }
 
+            let what = match holders.is_empty() {
+                true => "replacing workers would not help",
+                false => "neither replacing workers nor stopping instances would help",
+            };
+
             let warning = format!(
                 "the container is short of memory, {} left under memory.max {}, less than the \
-                 headroom of {}, and replacing workers would not help: {}",
+                 headroom of {}, and {what}: {}",
                 size(left),
                 size(memory.limit),
                 size(headroom),
@@ -343,12 +379,71 @@ impl Guard {
             return Action::Hold(warning);
         };
 
-        let reason = format!(
+        let largest_worker = workers
+            .iter()
+            .filter(|worker| worker.size > 0)
+            .max_by_key(|worker| worker.size);
+        let largest_holder = candidates
+            .iter()
+            .filter(|held| held.size > 0 && (with_last || !held.last))
+            .max_by_key(|held| held.size);
+        let short = format!(
             "the container was short of memory, {} left under memory.max {}, less than the \
-             headroom of {}; it was the largest worker, {} {}",
+             headroom of {}",
             size(left),
             size(memory.limit),
-            size(headroom),
+            size(headroom)
+        );
+
+        if let Some(held) = largest_holder
+            .filter(|held| largest_worker.is_none_or(|worker| held.size > worker.size))
+        {
+            let reason = match held.last {
+                true => format!(
+                    "{short}; it was the largest holder, {} {}, and its release's only instance \
+                     in service, stopped as nothing else would make up the shortfall",
+                    held.measure,
+                    size(held.size)
+                ),
+                false => format!(
+                    "{short}; it was the largest holder, {} {}",
+                    held.measure,
+                    size(held.size)
+                ),
+            };
+
+            self.state = State::Replacing {
+                owner: held.owner.clone(),
+                group: String::new(),
+                index: held.index,
+                name: held.describe(),
+                pid: held.pid,
+                left_before: left,
+                since: now,
+                successor: false,
+                holder: Some(held.kind),
+            };
+            self.last = Some(Replaced {
+                worker: format!("{} (pid {})", held.describe(), held.pid),
+                at_unix_ms: crate::model::now_unix_ms(),
+            });
+
+            return Action::Stop {
+                kind: held.kind,
+                owner: held.owner.clone(),
+                index: held.index,
+                pid: held.pid,
+                size: held.size,
+                reason,
+            };
+        }
+
+        let Some(largest) = largest_worker else {
+            return Action::Nothing;
+        };
+
+        let reason = format!(
+            "{short}; it was the largest worker, {} {}",
             largest.measure,
             size(largest.size)
         );
@@ -362,6 +457,7 @@ impl Guard {
             left_before: left,
             since: now,
             successor: true,
+            holder: None,
         };
         self.last = Some(Replaced {
             worker: format!(
@@ -390,13 +486,14 @@ impl Guard {
                 name,
                 pid,
                 successor,
+                holder,
                 ..
             } => (
                 "replacing",
-                if *successor {
-                    format!("replacing {owner} worker {name} (pid {pid})")
-                } else {
-                    format!("scaling in by {owner} worker {name} (pid {pid})")
+                match (holder, successor) {
+                    (Some(_), _) => format!("stopping {name} (pid {pid})"),
+                    (None, true) => format!("replacing {owner} worker {name} (pid {pid})"),
+                    (None, false) => format!("scaling in by {owner} worker {name} (pid {pid})"),
                 },
             ),
             State::Holding(why) | State::Waiting(why) => ("holding", why.clone()),
@@ -416,7 +513,8 @@ impl Guard {
         self.last.as_ref()
     }
 
-    /// Whether the guard is acting: replacing a worker or holding off.
+    /// Whether the guard is acting: replacing a worker, stopping an
+    /// instance or holding off.
     pub fn acting(&self) -> bool {
         !matches!(self.state, State::Watching)
     }
@@ -903,47 +1001,143 @@ mod tests {
         assert_eq!(guard.state().0, "watching");
     }
 
-    // Issue 996: a managed server instance or a service that holds more
-    // than any worker is named, and no worker is replaced for it.
+    fn holder(kind: HolderKind, owner: &str, pid: u32, size: u64, last: bool) -> Holder {
+        Holder {
+            kind,
+            owner: owner.to_owned(),
+            index: 0,
+            pid,
+            size,
+            measure: "pss",
+            last,
+            stopping: false,
+        }
+    }
+
+    // Issue 1014: the largest holder of either kind is acted on, an
+    // instance stopped as a worker is replaced, one at a time.
 
     #[test]
-    fn a_server_or_service_that_holds_the_most_is_named_and_no_worker_replaced() {
+    fn the_largest_holder_is_stopped_when_it_is_a_server_or_a_service() {
+        let mut guard = Guard::default();
+        let start = Instant::now();
+        let workers = [worker(0, 10, 100 * MB), worker(1, 11, 80 * MB)];
+        let holders = [
+            holder(HolderKind::Service, "redis", 30, 400 * MB, false),
+            holder(HolderKind::Server, "api@r2", 40, 300 * MB, false),
+        ];
+
+        let action = guard.check_at(reading(GB - 50 * MB), &workers, &holders, 100 * MB, start);
+        let Action::Stop {
+            kind,
+            owner,
+            pid,
+            size: held,
+            reason,
+            ..
+        } = action
+        else {
+            panic!("expected a stop, got {action:?}");
+        };
+
+        assert_eq!(
+            (kind, owner.as_str(), pid, held),
+            (HolderKind::Service, "redis", 30, 400 * MB)
+        );
+        assert!(
+            reason.ends_with("it was the largest holder, pss 400MB"),
+            "{reason}"
+        );
+        assert_eq!(
+            guard.state(),
+            (
+                "replacing",
+                "stopping service redis instance 0 (pid 30)".to_owned()
+            )
+        );
+
+        // Nothing more while it stops; once its process has gone, with room
+        // again, back to watching.
+
+        let later = start + Duration::from_secs(5);
+        assert_eq!(
+            guard.check_at(reading(GB - 60 * MB), &workers, &holders, 100 * MB, later),
+            Action::Nothing
+        );
+        let gone = [holders[1].clone()];
+        assert_eq!(
+            guard.check_at(reading(600 * MB), &workers, &gone, 100 * MB, later),
+            Action::Nothing
+        );
+        assert_eq!(guard.state().0, "watching");
+        assert_eq!(
+            guard.last().map(|last| last.worker.as_str()),
+            Some("service redis instance 0 (pid 30)")
+        );
+
+        // A worker larger than every instance is replaced as before.
+
+        let mut guard = Guard::default();
+        let small = [holder(HolderKind::Service, "redis", 30, 50 * MB, false)];
+        assert!(matches!(
+            guard.check(reading(GB - 50 * MB), &workers, &small, 100 * MB),
+            Action::Replace { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_servers_only_instance_in_service_is_stopped_last() {
         let mut guard = Guard::default();
         let workers = [worker(0, 10, 100 * MB), worker(1, 11, 80 * MB)];
-        let holders = [Holder {
-            kind: HolderKind::Server,
-            owner: "api@r2".to_owned(),
-            index: 0,
-            pid: 30,
-            size: 600 * MB,
-            measure: "pss",
-        }];
+        let only = [holder(HolderKind::Server, "api@r2", 40, 600 * MB, true)];
 
-        let action = guard.check(reading(GB - 50 * MB), &workers, &holders, 100 * MB);
+        // 78MB short: the workers can make it up, so the largest of them
+        // is replaced, though the instance holds more.
+
+        assert!(matches!(
+            guard.check(reading(GB - 50 * MB), &workers, &only, 100 * MB),
+            Action::Replace { index: 0, .. }
+        ));
+
+        // With smaller workers only the instance can, and it is stopped,
+        // saying why.
+
+        let mut guard = Guard::default();
+        let workers = [worker(0, 10, 30 * MB), worker(1, 11, 20 * MB)];
+        let action = guard.check(reading(GB - 50 * MB), &workers, &only, 100 * MB);
+        let Action::Stop { pid, reason, .. } = action else {
+            panic!("expected a stop, got {action:?}");
+        };
+        assert_eq!(pid, 40);
+        assert!(
+            reason.contains("its release's only instance in service, stopped as nothing else"),
+            "{reason}"
+        );
+
+        // One already being stopped is left out, and nothing else would
+        // help: a warning, at the second check.
+
+        let mut guard = Guard::default();
+        let stopping = [Holder {
+            stopping: true,
+            ..only[0].clone()
+        }];
+        let short = reading(GB - 50 * MB);
+        assert_eq!(
+            guard.check(short, &workers, &stopping, 100 * MB),
+            Action::Nothing
+        );
+        let action = guard.check(short, &workers, &stopping, 100 * MB);
         let Action::Hold(warning) = action else {
             panic!("expected a hold, got {action:?}");
         };
         assert!(
-            warning.contains(
-                "its largest holder is managed server api@r2 instance 0, pss 600MB, which the \
-                 guard does not stop"
-            ),
+            warning.contains("neither replacing workers nor stopping instances would help"),
             "{warning}"
         );
         assert!(
             warning.contains("managed server and service instances hold 600MB"),
             "{warning}"
-        );
-        assert!(
-            warning.contains("most of it is the managed server and service instances'"),
-            "{warning}"
-        );
-
-        // Warned of once while it lasts.
-
-        assert_eq!(
-            guard.check(reading(GB - 50 * MB), &workers, &holders, 100 * MB),
-            Action::Nothing
         );
     }
 

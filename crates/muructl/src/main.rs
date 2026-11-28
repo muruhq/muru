@@ -6058,6 +6058,22 @@ async fn run_with(
                     muru_controller::guard::Action::Hold(warning) => {
                         muru_common::muru_println!("warning: {warning}");
                     }
+                    muru_controller::guard::Action::Stop { owner, index, pid, size, reason, .. } => {
+                        // Issue 1014: a service holding the most is stopped
+                        // as one over its hard limit is.
+
+                        let over = muru_controller::instance_memory::Over::Container { size, reason };
+                        let report = services
+                            .lock()
+                            .await
+                            .service(&owner)
+                            .ok()
+                            .and_then(|service| service.stop_for_memory(index, pid, over));
+
+                        if let Some(report) = report {
+                            muru_common::muru_println!("warning: service {owner} {}", report.message);
+                        }
+                    }
                     muru_controller::guard::Action::Nothing => {}
                 }
             }

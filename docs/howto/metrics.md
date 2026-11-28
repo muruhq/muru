@@ -86,11 +86,13 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_worker_exits_total` | counter | app, release, group, reason | workers that exited since the release started: `scaled_in` by the autoscaler, `crashed` (exited on their own and were restarted), `oom_killed` (killed by the kernel for memory, under [`muructl serve`](containers.md#container-limits)) or `start_failed` (a replacement or a worker of an optional group that never became ready) |
 | `muru_server_exits_total` | counter | app, release, outcome | instances of a managed HTTP server release that exited since the daemon started or took the release over: `clean` (a status the release's `restart.success_exit_codes` names) or `failed` (any other status, or killed by a signal) |
 | `muru_server_memory_bytes` | gauge | app, release, instance, measure | what the process group of a managed HTTP server's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
+| `muru_server_memory_stops_total` | counter | app, release, reason | instances of a managed HTTP server release stopped for their memory since the daemon started or took the release over: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
 | `muru_service_instances` | gauge | service, state | instances of a [service](services.md) in each state: `stopped`, `starting`, `running`, `backoff`, `stopping`, `exited` or `failed` |
 | `muru_service_up` | gauge | service | 1 when every instance of the service is `running`, else 0 |
 | `muru_service_restarts_total` | counter | service | starts of the service's instances that followed an exit the program made, since the daemon started or took the service over |
 | `muru_service_exits_total` | counter | service, outcome | exits the service's instances made themselves: `clean` (a status its `restart.success_exit_codes` names) or `failed` |
 | `muru_service_memory_bytes` | gauge | service, instance, measure | what the process group of a service's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
+| `muru_service_memory_stops_total` | counter | service, reason | instances of a service stopped for their memory since the daemon started: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |

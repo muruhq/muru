@@ -6379,7 +6379,18 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
-        memory: memory_given.then(muru_config::Memory::default),
+        memory: match memory_given {
+            true => Some(muru_config::Memory {
+                measure: parse_optional(&request.memory_measure)
+                    .map_err(|error| format!("memory.measure: {error}"))?,
+                soft_limit: request.memory_soft_limit.map(|bytes| bytes.to_string()),
+                soft_for: request.memory_soft_for_ms.map(format_ms),
+                reclaim_first: request.memory_reclaim_first,
+                hard_limit: request.memory_hard_limit.map(|bytes| bytes.to_string()),
+                check_interval: request.memory_check_interval_ms.map(format_ms),
+            }),
+            false => None,
+        },
         env: BTreeMap::new(),
         accel_redirect: request.accel_redirect,
         cgi_local_redirect: request.cgi_local_redirect,
@@ -6447,6 +6458,18 @@ fn resolve_http_spec(
         );
     }
 
+    // Issue 1014: the limits each instance's process group is held to,
+    // the kind check having refused the worker's other memory keys.
+
+    let memory = crate::model::MemoryPolicy {
+        soft_limit: request.memory_soft_limit,
+        soft_for_ms: request
+            .memory_soft_for_ms
+            .unwrap_or(crate::model::MemoryPolicy::default().soft_for_ms),
+        hard_limit: request.memory_hard_limit,
+        ..crate::model::MemoryPolicy::default()
+    };
+
     let (env, env_layers) = resolve_env_specs(&BTreeMap::new(), "", &request.env)?;
     let (error_pages, error_override, maintenance) =
         resolve_error_tables(tables, &BTreeMap::new(), None, None, &source)?;
@@ -6499,7 +6522,7 @@ fn resolve_http_spec(
             exit_grace_ms: 0,
             ..crate::model::WorkerTimeouts::default()
         },
-        memory: crate::model::MemoryPolicy::default(),
+        memory,
         env,
         scaling: ScalingSpec::default(),
         error_pages,
@@ -7103,6 +7126,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             }),
             restart: Some(restart_table_of(&http.restart)),
             liveness: http.liveness.as_ref().map(liveness_table_of),
+            memory: spec.memory.instance_table(),
             stop_signal: http.stop_signal.clone(),
             max_body_size: spec.limits.max_body_size_text(),
             timeouts: with_served(

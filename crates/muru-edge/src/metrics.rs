@@ -332,6 +332,11 @@ pub const FAMILIES: &[Family] = &[
         help: "Instances of a managed HTTP server release that exited, by outcome: clean or failed.",
     },
     Family {
+        name: "muru_server_memory_stops_total",
+        kind: Kind::Counter,
+        help: "Instances of a managed HTTP server release stopped for their memory, by reason: hard_limit, soft_limit or container_memory.",
+    },
+    Family {
         name: "muru_server_memory_bytes",
         kind: Kind::Gauge,
         help: "What the process group of a managed HTTP server's instance holds, by measure: pss on Linux, rss elsewhere.",
@@ -355,6 +360,11 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_service_exits_total",
         kind: Kind::Counter,
         help: "Exits a service's instances made themselves, by outcome: clean or failed.",
+    },
+    Family {
+        name: "muru_service_memory_stops_total",
+        kind: Kind::Counter,
+        help: "Instances of a service stopped for their memory, by reason: hard_limit, soft_limit or container_memory.",
     },
     Family {
         name: "muru_service_memory_bytes",
