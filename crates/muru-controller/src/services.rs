@@ -4,7 +4,7 @@
 //! servers share (`supervisor.rs`), under the one restart policy (ADR
 //! 0090), each instance with a log relay of its own as its parent.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +35,9 @@ const EVENTS: EventNames = EventNames {
 /// The event of an instance that failed its liveness check.
 const UNRESPONSIVE_EVENT: &str = "service.unresponsive";
 
+/// The event of an instance stopped for its memory (issue 1014).
+const MEMORY_EVENT: &str = "service.memory_stopped";
+
 /// The event of an instance that passed its readiness check.
 const READY_EVENT: &str = "service.ready";
 
@@ -44,92 +47,6 @@ const NOT_READY_EVENT: &str = "service.not_ready";
 /// The record a service's instances are kept in for the next daemon,
 /// among the service's runtime files.
 pub const RECORD: &str = "service.toml";
-
-/// How many of an instance's exits are kept for `service status`.
-const HISTORY: usize = 5;
-
-/// The file in a service's runtime directory its instances' last exits
-/// are kept in, for the daemon that takes the service over.
-pub const EXITS: &str = "exits.toml";
-
-/// The last exits of a service's instances as kept in [`EXITS`].
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct KeptExits {
-    #[serde(default)]
-    instance: Vec<KeptInstance>,
-}
-
-/// One instance's last exits, oldest first.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct KeptInstance {
-    index: u32,
-    exits: Vec<KeptExit>,
-}
-
-/// One exit: when, Unix milliseconds, and what happened.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct KeptExit {
-    at_unix_ms: u64,
-    what: String,
-}
-
-/// The exits kept in a service's runtime directory, by instance; none
-/// when the file is not there or cannot be read, since they are only
-/// shown.
-fn read_exits(files: &std::path::Path) -> BTreeMap<u32, VecDeque<(u64, String)>> {
-    let Ok(text) = std::fs::read_to_string(files.join(EXITS)) else {
-        return BTreeMap::new();
-    };
-
-    let kept: KeptExits = toml::from_str(&text).unwrap_or_default();
-    kept.instance
-        .into_iter()
-        .map(|instance| {
-            let skip = instance.exits.len().saturating_sub(HISTORY);
-            (
-                instance.index,
-                instance
-                    .exits
-                    .into_iter()
-                    .skip(skip)
-                    .map(|exit| (exit.at_unix_ms, exit.what))
-                    .collect(),
-            )
-        })
-        .collect()
-}
-
-/// Keep the exits in a service's runtime directory, written beside the
-/// file and renamed over it. A failure is not reported: the exits are
-/// in the events, and this copy is only for `service status`.
-fn write_exits(files: &std::path::Path, history: &BTreeMap<u32, VecDeque<(u64, String)>>) {
-    let kept = KeptExits {
-        instance: history
-            .iter()
-            .map(|(index, exits)| KeptInstance {
-                index: *index,
-                exits: exits
-                    .iter()
-                    .map(|(at_unix_ms, what)| KeptExit {
-                        at_unix_ms: *at_unix_ms,
-                        what: what.clone(),
-                    })
-                    .collect(),
-            })
-            .collect(),
-    };
-
-    let Ok(text) = toml::to_string(&kept) else {
-        return;
-    };
-
-    let path = files.join(EXITS);
-    let beside = files.join(format!("{EXITS}.new"));
-
-    if std::fs::write(&beside, text).is_ok() {
-        let _ = std::fs::rename(&beside, &path);
-    }
-}
 
 /// How long one readiness probe may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -193,6 +110,7 @@ impl Difference {
             ("reload_signal", old.reload_signal != new.reload_signal),
             ("description", old.description != new.description),
             ("liveness", old.liveness != new.liveness),
+            ("memory", old.memory != new.memory),
         ] {
             if changed {
                 difference.in_place.push(key);
@@ -805,6 +723,9 @@ pub struct InstanceStatus {
     /// Its last exits, oldest first: when, Unix milliseconds, and what
     /// was said.
     pub exits: Vec<(u64, String)>,
+    /// What its process group held when it was last measured, by
+    /// [`crate::instance_memory::MEASURE`]; none before it has been.
+    pub memory: Option<u64>,
 }
 
 /// A service as `service list` and `status` give it.
@@ -867,8 +788,14 @@ pub struct Service {
     overlap_until: Option<Instant>,
     /// Each instance's readiness, by index.
     probes: BTreeMap<u32, Probe>,
-    /// Each instance's last exits, by index.
-    history: BTreeMap<u32, VecDeque<(u64, String)>>,
+    /// Each instance's last exits.
+    history: supervisor::History,
+    /// What each instance's process group held when it was last
+    /// measured, by index (issue 1008), and since when it has been over
+    /// its soft limit.
+    memory: BTreeMap<u32, crate::instance_memory::Watch>,
+    /// The instances stopped for memory, by reason (issue 1014).
+    memory_stops: BTreeMap<&'static str, u64>,
     /// The instances a restart one at a time has still to reach, and the
     /// one it is at.
     rolling: VecDeque<u32>,
@@ -903,11 +830,8 @@ impl Service {
         // one started from nothing has none, whatever was left behind.
 
         let history = match begin {
-            Begin::Adopt(_) => read_exits(&setting.dirs.files),
-            Begin::Start | Begin::Idle => {
-                let _ = std::fs::remove_file(setting.dirs.files.join(EXITS));
-                BTreeMap::new()
-            }
+            Begin::Adopt(_) => supervisor::History::read(&setting.dirs.files),
+            Begin::Start | Begin::Idle => supervisor::History::fresh(&setting.dirs.files),
         };
 
         let supervisor = match begin {
@@ -967,6 +891,8 @@ impl Service {
             overlap_until: None,
             probes,
             history,
+            memory: BTreeMap::new(),
+            memory_stops: BTreeMap::new(),
             rolling: VecDeque::new(),
             rolling_at: None,
             held,
@@ -1477,43 +1403,18 @@ impl Service {
         self.roll();
         let seen = self.supervisor.check().await;
         let now_unix_ms = crate::model::now_unix_ms();
-        let mut exited = false;
 
         for report in &seen {
             if let Some(outcome) = report.outcome {
                 *self.exits.entry(outcome).or_default() += 1;
             }
 
-            let Some(index) = report.index else {
-                continue;
-            };
-
-            match report.change {
-                Change::Exited(ran) => {
-                    let exits = self.history.entry(index).or_default();
-                    let said = report.message.split(';').next().unwrap_or_default();
-                    let said = said
-                        .strip_prefix(&format!("instance {index} "))
-                        .unwrap_or(said);
-                    exits.push_back((
-                        now_unix_ms,
-                        format!("{said} after {}", muru_config::format_duration(round(ran))),
-                    ));
-
-                    while exits.len() > HISTORY {
-                        exits.pop_front();
-                    }
-
-                    exited = true;
-                }
-                Change::Started { again: true } => self.restarts += 1,
-                Change::Started { again: false } | Change::None => {}
+            if let Change::Started { again: true } = report.change {
+                self.restarts += 1;
             }
         }
 
-        if exited {
-            write_exits(&self.setting.dirs.files, &self.history);
-        }
+        self.history.record(&seen);
 
         reports.extend(seen);
         reports.extend(self.probe());
@@ -1800,11 +1701,11 @@ impl Service {
                     _ => 0,
                 },
                 quick_exits: instance.quick_exits(),
-                exits: self
-                    .history
+                exits: self.history.of(instance.index()),
+                memory: self
+                    .memory
                     .get(&instance.index())
-                    .map(|exits| exits.iter().cloned().collect())
-                    .unwrap_or_default(),
+                    .and_then(|watch| watch.current(instance.pid())),
             })
             .collect();
 
@@ -1828,6 +1729,147 @@ impl Service {
                 .unwrap_or_default(),
             instances,
         }
+    }
+
+    /// The pids of the instances that have a process, each the leader
+    /// of the group that is measured for it.
+    pub fn pids(&self) -> Vec<u32> {
+        self.supervisor
+            .instances()
+            .filter_map(supervisor::Instance::pid)
+            .collect()
+    }
+
+    /// The limits the instances' process groups are held to (issue
+    /// 1014), as the definition in force says.
+    fn limits(&self) -> crate::instance_memory::Limits {
+        crate::instance_memory::Limits::of(self.setting.table.memory.as_ref())
+    }
+
+    /// Take a measure of the instances' process groups (issue 1008), and
+    /// stop one over its limits (issue 1014), with what that did for the
+    /// event stream.
+    pub fn measured(&mut self, sizes: &std::collections::HashMap<u32, u64>) -> Vec<Report> {
+        let now = std::time::Instant::now();
+        let limits = self.limits();
+        let indexes: BTreeSet<u32> = self
+            .supervisor
+            .instances()
+            .map(supervisor::Instance::index)
+            .collect();
+        self.memory.retain(|index, _| indexes.contains(index));
+
+        let mut over = Vec::new();
+
+        for instance in self.supervisor.instances() {
+            let watch = self.memory.entry(instance.index()).or_default();
+            let found = watch.take(instance.pid(), sizes, &limits, instance.stopping(), now);
+
+            if let (Some(found), Some(pid)) = (found, instance.pid()) {
+                over.push((instance.index(), pid, found));
+            }
+        }
+
+        over.into_iter()
+            .filter_map(|(index, pid, found)| self.stop_for_memory(index, pid, found))
+            .collect()
+    }
+
+    /// Stop the instance with `index` for its memory, when its process
+    /// still has `pid` and is not already being stopped: it is stopped
+    /// as a stop stops it, with its stop timeout, and the restart policy
+    /// judges the exit as a failure (issue 1014). The memory guard asks
+    /// this too.
+    pub fn stop_for_memory(
+        &mut self,
+        index: u32,
+        pid: u32,
+        over: crate::instance_memory::Over,
+    ) -> Option<Report> {
+        let position = self
+            .supervisor
+            .instances()
+            .position(|instance| instance.index() == index && instance.pid() == Some(pid))?;
+
+        if self.supervisor.instances().nth(position)?.stopping() {
+            return None;
+        }
+
+        *self.memory_stops.entry(over.label()).or_default() += 1;
+        self.supervisor.fail_for_memory(
+            position,
+            Instant::now() + stop_timeout_of(&self.setting.table),
+            over.failure(),
+        );
+        Some(Report::new(MEMORY_EVENT, "warning", over.event(index)))
+    }
+
+    /// The instances stopped for memory since the daemon started, by
+    /// reason: `hard_limit`, `soft_limit` or `container_memory`.
+    pub fn memory_stops(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.memory_stops
+            .iter()
+            .map(|(reason, count)| (*reason, *count))
+    }
+
+    /// What each instance with a process holds as last measured: its
+    /// index, its pid and its size, 0 before it has been measured.
+    pub fn memory(&self) -> Vec<(u32, u32, u64)> {
+        self.supervisor
+            .instances()
+            .filter_map(|instance| {
+                let pid = instance.pid()?;
+                let size = self
+                    .memory
+                    .get(&instance.index())
+                    .and_then(|watch| watch.current(Some(pid)))
+                    .unwrap_or(0);
+                Some((instance.index(), pid, size))
+            })
+            .collect()
+    }
+
+    /// What the node's budget counts the instances at (issue 1014): each
+    /// with a process at its hard limit, else what it measures, else its
+    /// soft limit, else nothing until it has been measured.
+    pub fn budget_memory(&self) -> u64 {
+        let limits = self.limits();
+
+        self.supervisor
+            .instances()
+            .filter(|instance| instance.pid().is_some())
+            .map(|instance| {
+                let measured = self
+                    .memory
+                    .get(&instance.index())
+                    .and_then(|watch| watch.current(instance.pid()));
+                limits.budget_size(measured)
+            })
+            .sum()
+    }
+
+    /// The instances as the memory guard sees them.
+    pub fn holders(&self) -> Vec<crate::guard::Holder> {
+        let stopping: Vec<u32> = self
+            .supervisor
+            .instances()
+            .filter(|instance| instance.stopping())
+            .map(supervisor::Instance::index)
+            .collect();
+
+        self.memory()
+            .into_iter()
+            .map(|(index, pid, size)| crate::guard::Holder {
+                kind: crate::guard::HolderKind::Service,
+                owner: self.setting.name.clone(),
+                index,
+                pid,
+                size,
+                measure: crate::instance_memory::MEASURE,
+                last: false,
+                stopping: stopping.contains(&index),
+            })
+            .collect()
     }
 
     /// The exits the instances made themselves that this daemon has
@@ -2517,7 +2559,7 @@ mod tests {
 
         std::fs::create_dir_all(dir.path().join("files")).unwrap();
         std::fs::write(
-            dir.path().join("files").join(EXITS),
+            dir.path().join("files").join(supervisor::EXITS),
             "[[instance]]\nindex = 0\nexits = [{ at_unix_ms = 1, what = 'exited' }]\n",
         )
         .unwrap();

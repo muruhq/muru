@@ -102,6 +102,18 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
     assert "} 1\n" in metrics.split('muru_upstream_health{upstream="legacy@r1"')[1]
     assert 'muru_workers_ready{app="legacy",release="r1",group="http"} 1' in metrics
 
+    # Issue 996: the instance's process group is measured, shown and a
+    # metric.
+
+    wait_for(lambda: (instances(daemon, "legacy@r1")[0]["memory_bytes"] or 0) > 0, 20)
+    measured = instances(daemon, "legacy@r1")[0]
+    assert measured["memory_measure"] == ("pss" if sys.platform == "linux" else "rss")
+    assert re.search(
+        r'muru_server_memory_bytes\{app="legacy",release="r1",instance="0",'
+        r'measure="[pr]ss"\} [1-9]',
+        daemon.muructl("metrics").stdout,
+    )
+
     # The server's X-Muru-Redirect is honoured, as an application's is.
 
     assert report(daemon, "/redirect")["path"] == "/info"
@@ -290,6 +302,67 @@ def test_an_instance_that_fails_its_liveness_check_is_started_again(
     assert daemon.releases("legacy") == [
         {"release": "legacy@r1", "state": "ready", "serving": "yes"}
     ]
+
+
+def test_an_instance_over_its_hard_limit_is_stopped_and_started_again(daemon: Daemon) -> None:
+    # Issue 1014: a worker's memory keys but measure, reclaim_first and
+    # check_interval apply to a managed server's instances.
+
+    refused = daemon.muructl(
+        "deploy",
+        "legacy",
+        str(LEGACY),
+        "--server",
+        "generic",
+        "--stop-signal",
+        "TERM",
+        "--memory",
+        "measure=uss",
+        "--",
+        *SERVER,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "memory.measure does not apply to a managed HTTP release" in refused.stderr
+
+    deploy_server(daemon, "legacy", "--memory", "hard_limit=80MB")
+    before = report(daemon)
+
+    # The instance raised its own oom_score_adj before it ran, as a worker
+    # does, on Linux.
+
+    if sys.platform == "linux":
+        assert before["oom_score_adj"] == 500
+
+    exported = tomllib.loads(daemon.muructl("deployment", "export").stdout)
+    assert exported["app"]["legacy"]["release"]["r1"]["memory"] == {
+        "soft_for": "120s",
+        "hard_limit": "80MB",
+    }
+
+    def events() -> str:
+        return daemon.muructl("events").stdout
+
+    # Past its hard limit it is stopped within a measure, and started
+    # again by the restart policy; its exit says why.
+
+    assert report(daemon, "/grow?mb=120")["pid"] == before["pid"]
+    wait_for(lambda: "server.memory_stopped" in events(), 20)
+    wait_for(
+        lambda: daemon.request("/").status == 200 and report(daemon)["pid"] != before["pid"], 20
+    )
+    said = events()
+    assert "instance 0 is stopped for memory: its process group holds " in said
+    assert "over its hard limit of 80MB" in said
+    assert "instance 0 went over its hard limit of 80MB (" in said
+    assert "and was stopped (exited with signal: 15 (SIGTERM)); starting it again in 1s" in said
+    (instance,) = instances(daemon, "legacy@r1")
+    assert "went over its hard limit of 80MB" in instance["exits"][-1]["message"]
+    assert "last exit at " in daemon.muructl("release", "show", "legacy@r1").stdout
+    assert (
+        'muru_server_memory_stops_total{app="legacy",release="r1",reason="hard_limit"} 1'
+        in daemon.muructl("metrics").stdout
+    )
 
 
 def test_a_crash_loop_is_loud_and_ends_as_the_restart_table_says(

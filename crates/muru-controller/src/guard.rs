@@ -2,14 +2,16 @@
 //! 0061): wherever the workers run in a cgroup with a `memory.max`, the
 //! controller reads what is left under it at every memory check and,
 //! with less than the headroom left, has the largest worker replaced,
-//! one at a time. It stops, with a warning, while replacing workers
+//! or the largest managed server instance or service instance stopped
+//! (issue 1014), one at a time. It stops, with a warning, while acting
 //! cannot bring the cgroup back, and warns again only once the cgroup
 //! has been above the headroom.
 //!
 //! The decision is here, apart from where the readings come from, so
 //! `muructl serve` and the daemon make it the same way: each passes its
 //! cgroup's reading, the workers it supervises with their size by their
-//! own policy's measure, and what its hosts hold.
+//! own policy's measure, the instances with what their process groups
+//! hold, and what its hosts hold.
 //!
 //! Also here, the warnings a configuration gets when it does not fit the
 //! limits, given at start and again when a check finds them changed.
@@ -49,6 +51,53 @@ pub struct Worker {
     pub replacing: bool,
 }
 
+/// What a [`Holder`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HolderKind {
+    /// An instance of a managed HTTP server release.
+    Server,
+    /// An instance of a service.
+    Service,
+}
+
+/// A managed server instance or a service instance as the guard sees it
+/// (issue 996): what its process group holds, measured by whoever
+/// supervises it rather than reported, as a worker's is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// What it is.
+    pub kind: HolderKind,
+    /// Whose it is: the release, as `app@release`, of a server; the
+    /// service's name.
+    pub owner: String,
+    /// Its index.
+    pub index: u32,
+    /// The pid of its process, which leads the group measured.
+    pub pid: u32,
+    /// What its process group holds, 0 before it has been measured.
+    pub size: u64,
+    /// The measure `size` is in: `pss` or `rss`.
+    pub measure: &'static str,
+    /// Whether it is its managed server release's only instance in
+    /// service, which is acted on last (issue 1014): only once nothing
+    /// else the guard could act on would bring the cgroup back.
+    pub last: bool,
+    /// Whether it is being stopped already, which leaves it out of the
+    /// guard's choice.
+    pub stopping: bool,
+}
+
+impl Holder {
+    /// What it is, as a warning names it: `managed server shop@r2
+    /// instance 0` or `service redis instance 0`.
+    pub fn describe(&self) -> String {
+        match self.kind {
+            HolderKind::Server => format!("managed server {} instance {}", self.owner, self.index),
+            HolderKind::Service => format!("service {} instance {}", self.owner, self.index),
+        }
+    }
+}
+
 /// What the guard asks for after a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -68,7 +117,24 @@ pub enum Action {
         /// Why, for the event.
         reason: String,
     },
-    /// Replacing workers would not help: log this warning.
+    /// Stop this managed server instance or service instance, with this
+    /// reason, as one over its hard limit is stopped (issue 1014).
+    Stop {
+        /// What it is.
+        kind: HolderKind,
+        /// Whose it is: the release, as `app@release`, or the service.
+        owner: String,
+        /// Its index.
+        index: u32,
+        /// Its pid, so that an instance started again since is left
+        /// alone.
+        pid: u32,
+        /// What its process group holds.
+        size: u64,
+        /// Why, for the event.
+        reason: String,
+    },
+    /// Acting would not help: log this warning.
     Hold(String),
 }
 
@@ -77,7 +143,8 @@ pub enum Action {
 enum State {
     /// Nothing is being done.
     Watching,
-    /// A worker is being replaced; the next waits until it has been.
+    /// A worker is being replaced, or an instance stopped; the next
+    /// waits until it has been.
     Replacing {
         owner: String,
         group: String,
@@ -87,8 +154,12 @@ enum State {
         left_before: u64,
         since: Instant,
         /// Whether a successor takes its place: not when its group is
-        /// scaled in by it instead (issue 623).
+        /// scaled in by it instead (issue 623), nor for an instance, which
+        /// is done with once its process has gone.
         successor: bool,
+        /// What it is, when it is a managed server or service instance
+        /// rather than a worker; `name` then names it whole.
+        holder: Option<HolderKind>,
     },
     /// A replacement left no more room than there was, so none is
     /// replaced until the cgroup has been above the headroom again.
@@ -133,12 +204,27 @@ impl Default for Guard {
 
 impl Guard {
     /// One check: `memory` is the cgroup's reading now, `workers` every
-    /// worker in it, `hosts` what the hosts hold, added up.
-    pub fn check(&mut self, memory: Memory, workers: &[Worker], hosts: u64) -> Action {
-        self.check_at(memory, workers, hosts, Instant::now())
+    /// worker in it, `holders` every managed server instance and service
+    /// instance, `hosts` what the hosts hold, added up.
+    pub fn check(
+        &mut self,
+        memory: Memory,
+        workers: &[Worker],
+        holders: &[Holder],
+        hosts: u64,
+    ) -> Action {
+        self.check_at(memory, workers, holders, hosts, Instant::now())
     }
 
-    fn check_at(&mut self, memory: Memory, all: &[Worker], hosts: u64, now: Instant) -> Action {
+    fn check_at(
+        &mut self,
+        memory: Memory,
+        all: &[Worker],
+        holders: &[Holder],
+        hosts: u64,
+        now: Instant,
+    ) -> Action {
+        let held = |workers: &[Worker]| held(memory, workers, holders, hosts);
         let left = memory.left();
         let headroom = memory.headroom();
         let (replacing, workers): (Vec<Worker>, Vec<Worker>) =
@@ -159,9 +245,14 @@ impl Guard {
             left_before,
             since,
             successor,
+            holder,
         } = &self.state
         {
-            let gone = !workers.iter().any(|worker| worker.pid == *pid);
+            let gone = match holder {
+                Some(_) => !holders.iter().any(|held| held.pid == *pid),
+                None => !workers.iter().any(|worker| worker.pid == *pid),
+            };
+
             let succeeded = !successor
                 || workers.iter().any(|worker| {
                     worker.owner == *owner
@@ -175,7 +266,7 @@ impl Guard {
             // at a time (issue 662), and the guard judges again once it
             // has finished.
 
-            if !gone && replacing.iter().any(|worker| worker.pid != *pid) {
+            if holder.is_none() && !gone && replacing.iter().any(|worker| worker.pid != *pid) {
                 self.state = State::Watching;
                 return Action::Nothing;
             }
@@ -185,14 +276,18 @@ impl Guard {
             }
 
             if left < headroom && left <= *left_before {
+                let what = match holder {
+                    Some(_) => format!("{name} was stopped"),
+                    None => format!("worker {name} of {owner} was replaced"),
+                };
+
                 let warning = format!(
-                    "the container is still short of memory after worker {name} of {owner} was \
-                     replaced: {} left under memory.max {}, less than the headroom of {}, no \
-                     more than before; {}",
+                    "the container is still short of memory after {what}: {} left under \
+                     memory.max {}, less than the headroom of {}, no more than before; {}",
                     size(left),
                     size(memory.limit),
                     size(headroom),
-                    held(memory, workers, hosts)
+                    held(workers)
                 );
                 self.state = State::Holding(warning.clone());
                 return Action::Hold(warning);
@@ -219,23 +314,45 @@ impl Guard {
             return Action::Nothing;
         }
 
-        // Until a worker has reported its memory, as just after a start,
-        // there is nothing to judge by.
+        // Until a worker or an instance has been measured, as just after
+        // a start, there is nothing to judge by.
 
-        if !workers.is_empty() && workers.iter().all(|worker| worker.size == 0) {
+        let candidates: Vec<&Holder> = holders.iter().filter(|held| !held.stopping).collect();
+
+        if !(workers.is_empty() && candidates.is_empty())
+            && workers.iter().all(|worker| worker.size == 0)
+            && candidates.iter().all(|held| held.size == 0)
+        {
             return Action::Nothing;
         }
 
-        // Replacing workers can free at most their own memory.
+        // Issue 1014: the largest of the workers and the instances is
+        // acted on, a worker replaced and an instance stopped, each of
+        // which can free at most its own memory. A managed server
+        // release's only instance in service comes in only when nothing
+        // else would make up the shortfall.
 
         let shortfall = headroom - left;
-        let own: u64 = workers.iter().map(|worker| worker.size).sum();
-        let largest = workers
-            .iter()
-            .filter(|worker| worker.size > 0)
-            .max_by_key(|worker| worker.size);
+        let first: u64 = workers.iter().map(|worker| worker.size).sum::<u64>()
+            + candidates
+                .iter()
+                .filter(|held| !held.last)
+                .map(|held| held.size)
+                .sum::<u64>();
+        let all = first
+            + candidates
+                .iter()
+                .filter(|held| held.last)
+                .map(|held| held.size)
+                .sum::<u64>();
 
-        let Some(largest) = largest.filter(|_| own >= shortfall) else {
+        let with_last = match (first >= shortfall, all >= shortfall) {
+            (true, _) => Some(false),
+            (false, true) => Some(true),
+            (false, false) => None,
+        };
+
+        let Some(with_last) = with_last else {
             if matches!(self.state, State::Waiting(_)) {
                 return Action::Nothing;
             }
@@ -245,24 +362,88 @@ impl Guard {
                 return Action::Nothing;
             }
 
+            let what = match holders.is_empty() {
+                true => "replacing workers would not help",
+                false => "neither replacing workers nor stopping instances would help",
+            };
+
             let warning = format!(
                 "the container is short of memory, {} left under memory.max {}, less than the \
-                 headroom of {}, and replacing workers would not help: {}",
+                 headroom of {}, and {what}: {}",
                 size(left),
                 size(memory.limit),
                 size(headroom),
-                held(memory, workers, hosts)
+                held(workers)
             );
             self.state = State::Waiting(warning.clone());
             return Action::Hold(warning);
         };
 
-        let reason = format!(
+        let largest_worker = workers
+            .iter()
+            .filter(|worker| worker.size > 0)
+            .max_by_key(|worker| worker.size);
+        let largest_holder = candidates
+            .iter()
+            .filter(|held| held.size > 0 && (with_last || !held.last))
+            .max_by_key(|held| held.size);
+        let short = format!(
             "the container was short of memory, {} left under memory.max {}, less than the \
-             headroom of {}; it was the largest worker, {} {}",
+             headroom of {}",
             size(left),
             size(memory.limit),
-            size(headroom),
+            size(headroom)
+        );
+
+        if let Some(held) = largest_holder
+            .filter(|held| largest_worker.is_none_or(|worker| held.size > worker.size))
+        {
+            let reason = match held.last {
+                true => format!(
+                    "{short}; it was the largest holder, {} {}, and its release's only instance \
+                     in service, stopped as nothing else would make up the shortfall",
+                    held.measure,
+                    size(held.size)
+                ),
+                false => format!(
+                    "{short}; it was the largest holder, {} {}",
+                    held.measure,
+                    size(held.size)
+                ),
+            };
+
+            self.state = State::Replacing {
+                owner: held.owner.clone(),
+                group: String::new(),
+                index: held.index,
+                name: held.describe(),
+                pid: held.pid,
+                left_before: left,
+                since: now,
+                successor: false,
+                holder: Some(held.kind),
+            };
+            self.last = Some(Replaced {
+                worker: format!("{} (pid {})", held.describe(), held.pid),
+                at_unix_ms: crate::model::now_unix_ms(),
+            });
+
+            return Action::Stop {
+                kind: held.kind,
+                owner: held.owner.clone(),
+                index: held.index,
+                pid: held.pid,
+                size: held.size,
+                reason,
+            };
+        }
+
+        let Some(largest) = largest_worker else {
+            return Action::Nothing;
+        };
+
+        let reason = format!(
+            "{short}; it was the largest worker, {} {}",
             largest.measure,
             size(largest.size)
         );
@@ -276,6 +457,7 @@ impl Guard {
             left_before: left,
             since: now,
             successor: true,
+            holder: None,
         };
         self.last = Some(Replaced {
             worker: format!(
@@ -304,13 +486,14 @@ impl Guard {
                 name,
                 pid,
                 successor,
+                holder,
                 ..
             } => (
                 "replacing",
-                if *successor {
-                    format!("replacing {owner} worker {name} (pid {pid})")
-                } else {
-                    format!("scaling in by {owner} worker {name} (pid {pid})")
+                match (holder, successor) {
+                    (Some(_), _) => format!("stopping {name} (pid {pid})"),
+                    (None, true) => format!("replacing {owner} worker {name} (pid {pid})"),
+                    (None, false) => format!("scaling in by {owner} worker {name} (pid {pid})"),
                 },
             ),
             State::Holding(why) | State::Waiting(why) => ("holding", why.clone()),
@@ -330,7 +513,8 @@ impl Guard {
         self.last.as_ref()
     }
 
-    /// Whether the guard is acting: replacing a worker or holding off.
+    /// Whether the guard is acting: replacing a worker, stopping an
+    /// instance or holding off.
     pub fn acting(&self) -> bool {
         !matches!(self.state, State::Watching)
     }
@@ -342,6 +526,7 @@ pub fn report(
     limits: &Limits,
     memory: Option<Memory>,
     workers: u64,
+    holders: u64,
     hosts: u64,
     guard: Option<&Guard>,
 ) -> muru_proto::admin::v1::CgroupLimits {
@@ -359,6 +544,7 @@ pub fn report(
         memory_left: memory.map_or(0, |memory| memory.left()),
         headroom: limits.headroom().unwrap_or(0),
         workers_memory: workers,
+        instances_memory: holders,
         host_memory: hosts,
         guard: if limits.memory_max.is_some() {
             state.to_owned()
@@ -371,25 +557,38 @@ pub fn report(
     }
 }
 
-/// What holds the memory, for a warning: the workers' own, the hosts',
-/// and the rest of the cgroup's.
-fn held(memory: Memory, workers: &[Worker], hosts: u64) -> String {
+/// What holds the memory, for a warning: the workers' own, the managed
+/// server and service instances', the hosts', and the rest of the
+/// cgroup's.
+fn held(memory: Memory, workers: &[Worker], holders: &[Holder], hosts: u64) -> String {
     let own: u64 = workers.iter().map(|worker| worker.size).sum();
-    let outside = memory.used.saturating_sub(own).saturating_sub(hosts);
+    let instances: u64 = holders.iter().map(|holder| holder.size).sum();
+    let outside = memory
+        .used
+        .saturating_sub(own)
+        .saturating_sub(instances)
+        .saturating_sub(hosts);
 
-    let most = if outside >= hosts && outside >= own {
-        "most of it is outside the workers and the hosts"
+    let most = if outside >= hosts && outside >= own && outside >= instances {
+        "most of it is outside the workers, the instances and the hosts"
+    } else if instances >= hosts && instances >= own {
+        "most of it is the managed server and service instances'"
     } else if hosts >= own {
         "most of it is the hosts'"
     } else {
         "most of it is the workers'"
     };
 
+    let instances = match instances {
+        0 => String::new(),
+        held => format!(", managed server and service instances hold {}", size(held)),
+    };
+
     format!(
-        "the workers' own memory comes to {}, the hosts hold {}, and {} is outside them \
-         (muructl, the edge, the page cache and files on memory-backed mounts such as a tmpfs \
-         /tmp); {most}; no worker is replaced until the container has been above the headroom \
-         again; see {GUIDE}",
+        "the workers' own memory comes to {}{instances}, the hosts hold {}, and {} is outside \
+         them (muructl, the edge, the page cache and files on memory-backed mounts such as a \
+         tmpfs /tmp); {most}; no worker is replaced until the container has been above the \
+         headroom again; see {GUIDE}",
         size(own),
         size(hosts),
         size(outside)
@@ -527,7 +726,7 @@ mod tests {
         let workers = [worker(0, 10, 300 * MB), worker(1, 11, 280 * MB)];
 
         assert_eq!(
-            guard.check(reading(800 * MB), &workers, 250 * MB),
+            guard.check(reading(800 * MB), &workers, &[], 250 * MB),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
@@ -539,7 +738,7 @@ mod tests {
         let start = Instant::now();
         let workers = [worker(0, 10, 330 * MB), worker(1, 11, 280 * MB)];
 
-        let action = guard.check_at(reading(900 * MB), &workers, 250 * MB, start);
+        let action = guard.check_at(reading(900 * MB), &workers, &[], 250 * MB, start);
         let Action::Replace {
             index, pid, reason, ..
         } = action
@@ -560,7 +759,7 @@ mod tests {
         let replacing = [worker(1, 11, 300 * MB)];
         let later = start + Duration::from_secs(5);
         assert_eq!(
-            guard.check_at(reading(950 * MB), &replacing, 250 * MB, later),
+            guard.check_at(reading(950 * MB), &replacing, &[], 250 * MB, later),
             Action::Nothing
         );
 
@@ -569,7 +768,7 @@ mod tests {
         let replaced = [worker(0, 20, 15 * MB), worker(1, 11, 300 * MB)];
         let later = start + Duration::from_secs(10);
         assert_eq!(
-            guard.check_at(reading(600 * MB), &replaced, 250 * MB, later),
+            guard.check_at(reading(600 * MB), &replaced, &[], 250 * MB, later),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
@@ -592,10 +791,10 @@ mod tests {
         // not yet show what took the room.
 
         assert_eq!(
-            guard.check(reading(GB - 28 * MB), &workers, 100 * MB),
+            guard.check(reading(GB - 28 * MB), &workers, &[], 100 * MB),
             Action::Nothing
         );
-        let action = guard.check(reading(GB - 28 * MB), &workers, 100 * MB);
+        let action = guard.check(reading(GB - 28 * MB), &workers, &[], 100 * MB);
         let Action::Hold(warning) = action else {
             panic!("expected a hold, got {action:?}");
         };
@@ -604,7 +803,7 @@ mod tests {
             "{warning}"
         );
         assert!(
-            warning.contains("most of it is outside the workers and the hosts"),
+            warning.contains("most of it is outside the workers, the instances and the hosts"),
             "{warning}"
         );
         assert_eq!(guard.state().0, "holding");
@@ -612,23 +811,23 @@ mod tests {
         // Still short: no second warning, no replacement.
 
         assert_eq!(
-            guard.check(reading(GB - 20 * MB), &workers, 100 * MB),
+            guard.check(reading(GB - 20 * MB), &workers, &[], 100 * MB),
             Action::Nothing
         );
 
         // Back above the headroom, then short again: it acts again.
 
         assert_eq!(
-            guard.check(reading(500 * MB), &workers, 100 * MB),
+            guard.check(reading(500 * MB), &workers, &[], 100 * MB),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
         assert_eq!(
-            guard.check(reading(GB - 28 * MB), &workers, 100 * MB),
+            guard.check(reading(GB - 28 * MB), &workers, &[], 100 * MB),
             Action::Nothing
         );
         assert!(matches!(
-            guard.check(reading(GB - 28 * MB), &workers, 100 * MB),
+            guard.check(reading(GB - 28 * MB), &workers, &[], 100 * MB),
             Action::Hold(_)
         ));
     }
@@ -642,7 +841,7 @@ mod tests {
 
         let stale = [worker(0, 10, 4 * MB)];
         assert_eq!(
-            guard.check(reading(GB - 75 * MB), &stale, 33 * MB),
+            guard.check(reading(GB - 75 * MB), &stale, &[], 33 * MB),
             Action::Nothing
         );
 
@@ -650,7 +849,7 @@ mod tests {
 
         let fresh = [worker(0, 10, 404 * MB)];
         assert!(matches!(
-            guard.check(reading(GB - 75 * MB), &fresh, 33 * MB),
+            guard.check(reading(GB - 75 * MB), &fresh, &[], 33 * MB),
             Action::Replace { index: 0, .. }
         ));
 
@@ -659,15 +858,15 @@ mod tests {
 
         let mut guard = Guard::default();
         assert_eq!(
-            guard.check(reading(GB - 75 * MB), &stale, 33 * MB),
+            guard.check(reading(GB - 75 * MB), &stale, &[], 33 * MB),
             Action::Nothing
         );
         assert!(matches!(
-            guard.check(reading(GB - 75 * MB), &stale, 33 * MB),
+            guard.check(reading(GB - 75 * MB), &stale, &[], 33 * MB),
             Action::Hold(_)
         ));
         assert!(matches!(
-            guard.check(reading(GB - 75 * MB), &fresh, 33 * MB),
+            guard.check(reading(GB - 75 * MB), &fresh, &[], 33 * MB),
             Action::Replace { index: 0, .. }
         ));
     }
@@ -679,7 +878,7 @@ mod tests {
         let workers = [worker(0, 10, 200 * MB), worker(1, 11, 100 * MB)];
 
         assert!(matches!(
-            guard.check_at(reading(950 * MB), &workers, 300 * MB, start),
+            guard.check_at(reading(950 * MB), &workers, &[], 300 * MB, start),
             Action::Replace { .. }
         ));
 
@@ -689,6 +888,7 @@ mod tests {
         let action = guard.check_at(
             reading(960 * MB),
             &replaced,
+            &[],
             300 * MB,
             start + Duration::from_secs(10),
         );
@@ -708,7 +908,7 @@ mod tests {
         let workers = [worker(0, 10, 330 * MB), worker(1, 11, 280 * MB)];
 
         assert!(matches!(
-            guard.check_at(reading(900 * MB), &workers, 250 * MB, start),
+            guard.check_at(reading(900 * MB), &workers, &[], 250 * MB, start),
             Action::Replace { .. }
         ));
 
@@ -716,7 +916,13 @@ mod tests {
         // the room came back.
 
         let gone = [worker(1, 11, 280 * MB)];
-        let action = guard.check_at(reading(600 * MB), &gone, 250 * MB, start + REPLACEMENT_WAIT);
+        let action = guard.check_at(
+            reading(600 * MB),
+            &gone,
+            &[],
+            250 * MB,
+            start + REPLACEMENT_WAIT,
+        );
         assert_eq!(action, Action::Nothing);
         assert_eq!(guard.state().0, "watching");
     }
@@ -729,7 +935,7 @@ mod tests {
 
         let workers = [worker(0, 10, 379 * MB), being_replaced(1, 11)];
         assert_eq!(
-            guard.check(reading(GB - 122 * MB), &workers, 100 * MB),
+            guard.check(reading(GB - 122 * MB), &workers, &[], 100 * MB),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
@@ -738,7 +944,7 @@ mod tests {
 
         let replaced = [worker(0, 10, 379 * MB), worker(1, 20, 15 * MB)];
         assert!(matches!(
-            guard.check(reading(GB - 122 * MB), &replaced, 100 * MB),
+            guard.check(reading(GB - 122 * MB), &replaced, &[], 100 * MB),
             Action::Replace { index: 0, .. }
         ));
     }
@@ -750,7 +956,7 @@ mod tests {
         let workers = [worker(0, 10, 379 * MB), worker(1, 11, 300 * MB)];
 
         assert!(matches!(
-            guard.check_at(reading(GB - 122 * MB), &workers, 100 * MB, start),
+            guard.check_at(reading(GB - 122 * MB), &workers, &[], 100 * MB, start),
             Action::Replace { index: 0, .. }
         ));
 
@@ -760,7 +966,7 @@ mod tests {
         let refused = [worker(0, 10, 379 * MB), being_replaced(1, 11)];
         let later = start + Duration::from_secs(5);
         assert_eq!(
-            guard.check_at(reading(GB - 122 * MB), &refused, 100 * MB, later),
+            guard.check_at(reading(GB - 122 * MB), &refused, &[], 100 * MB, later),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
@@ -773,7 +979,7 @@ mod tests {
         let workers = [worker(0, 10, 330 * MB), worker(1, 11, 280 * MB)];
 
         assert!(matches!(
-            guard.check_at(reading(900 * MB), &workers, 250 * MB, start),
+            guard.check_at(reading(900 * MB), &workers, &[], 250 * MB, start),
             Action::Replace { .. }
         ));
         guard.scaled_in();
@@ -789,10 +995,150 @@ mod tests {
         let gone = [worker(1, 11, 280 * MB)];
         let later = start + Duration::from_secs(5);
         assert_eq!(
-            guard.check_at(reading(570 * MB), &gone, 250 * MB, later),
+            guard.check_at(reading(570 * MB), &gone, &[], 250 * MB, later),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");
+    }
+
+    fn holder(kind: HolderKind, owner: &str, pid: u32, size: u64, last: bool) -> Holder {
+        Holder {
+            kind,
+            owner: owner.to_owned(),
+            index: 0,
+            pid,
+            size,
+            measure: "pss",
+            last,
+            stopping: false,
+        }
+    }
+
+    // Issue 1014: the largest holder of either kind is acted on, an
+    // instance stopped as a worker is replaced, one at a time.
+
+    #[test]
+    fn the_largest_holder_is_stopped_when_it_is_a_server_or_a_service() {
+        let mut guard = Guard::default();
+        let start = Instant::now();
+        let workers = [worker(0, 10, 100 * MB), worker(1, 11, 80 * MB)];
+        let holders = [
+            holder(HolderKind::Service, "redis", 30, 400 * MB, false),
+            holder(HolderKind::Server, "api@r2", 40, 300 * MB, false),
+        ];
+
+        let action = guard.check_at(reading(GB - 50 * MB), &workers, &holders, 100 * MB, start);
+        let Action::Stop {
+            kind,
+            owner,
+            pid,
+            size: held,
+            reason,
+            ..
+        } = action
+        else {
+            panic!("expected a stop, got {action:?}");
+        };
+
+        assert_eq!(
+            (kind, owner.as_str(), pid, held),
+            (HolderKind::Service, "redis", 30, 400 * MB)
+        );
+        assert!(
+            reason.ends_with("it was the largest holder, pss 400MB"),
+            "{reason}"
+        );
+        assert_eq!(
+            guard.state(),
+            (
+                "replacing",
+                "stopping service redis instance 0 (pid 30)".to_owned()
+            )
+        );
+
+        // Nothing more while it stops; once its process has gone, with room
+        // again, back to watching.
+
+        let later = start + Duration::from_secs(5);
+        assert_eq!(
+            guard.check_at(reading(GB - 60 * MB), &workers, &holders, 100 * MB, later),
+            Action::Nothing
+        );
+        let gone = [holders[1].clone()];
+        assert_eq!(
+            guard.check_at(reading(600 * MB), &workers, &gone, 100 * MB, later),
+            Action::Nothing
+        );
+        assert_eq!(guard.state().0, "watching");
+        assert_eq!(
+            guard.last().map(|last| last.worker.as_str()),
+            Some("service redis instance 0 (pid 30)")
+        );
+
+        // A worker larger than every instance is replaced as before.
+
+        let mut guard = Guard::default();
+        let small = [holder(HolderKind::Service, "redis", 30, 50 * MB, false)];
+        assert!(matches!(
+            guard.check(reading(GB - 50 * MB), &workers, &small, 100 * MB),
+            Action::Replace { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn a_servers_only_instance_in_service_is_stopped_last() {
+        let mut guard = Guard::default();
+        let workers = [worker(0, 10, 100 * MB), worker(1, 11, 80 * MB)];
+        let only = [holder(HolderKind::Server, "api@r2", 40, 600 * MB, true)];
+
+        // 78MB short: the workers can make it up, so the largest of them
+        // is replaced, though the instance holds more.
+
+        assert!(matches!(
+            guard.check(reading(GB - 50 * MB), &workers, &only, 100 * MB),
+            Action::Replace { index: 0, .. }
+        ));
+
+        // With smaller workers only the instance can, and it is stopped,
+        // saying why.
+
+        let mut guard = Guard::default();
+        let workers = [worker(0, 10, 30 * MB), worker(1, 11, 20 * MB)];
+        let action = guard.check(reading(GB - 50 * MB), &workers, &only, 100 * MB);
+        let Action::Stop { pid, reason, .. } = action else {
+            panic!("expected a stop, got {action:?}");
+        };
+        assert_eq!(pid, 40);
+        assert!(
+            reason.contains("its release's only instance in service, stopped as nothing else"),
+            "{reason}"
+        );
+
+        // One already being stopped is left out, and nothing else would
+        // help: a warning, at the second check.
+
+        let mut guard = Guard::default();
+        let stopping = [Holder {
+            stopping: true,
+            ..only[0].clone()
+        }];
+        let short = reading(GB - 50 * MB);
+        assert_eq!(
+            guard.check(short, &workers, &stopping, 100 * MB),
+            Action::Nothing
+        );
+        let action = guard.check(short, &workers, &stopping, 100 * MB);
+        let Action::Hold(warning) = action else {
+            panic!("expected a hold, got {action:?}");
+        };
+        assert!(
+            warning.contains("neither replacing workers nor stopping instances would help"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("managed server and service instances hold 600MB"),
+            "{warning}"
+        );
     }
 
     #[test]
@@ -801,7 +1147,7 @@ mod tests {
         let unmeasured = [worker(0, 10, 0), worker(1, 11, 0)];
 
         assert_eq!(
-            guard.check(reading(GB - 50 * MB), &unmeasured, 0),
+            guard.check(reading(GB - 50 * MB), &unmeasured, &[], 0),
             Action::Nothing
         );
         assert_eq!(guard.state().0, "watching");

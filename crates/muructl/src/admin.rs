@@ -4664,8 +4664,17 @@ fn limits_lines(limits: &pb::CgroupLimits) -> String {
         size(limits.memory_left),
         size(limits.headroom)
     ));
+
+    // Issues 996 and 1008: managed server and service instances, when
+    // there are any.
+
+    let instances = match limits.instances_memory {
+        0 => String::new(),
+        held => format!(", instances {}", size(held)),
+    };
+
     text.push_str(&format!(
-        "         workers {}, host {}\n",
+        "         workers {}{instances}, host {}\n",
         size(limits.workers_memory),
         size(limits.host_memory)
     ));
@@ -9228,8 +9237,19 @@ fn instance_standing(instance: &pb::ServerInstance, now_unix_ms: u64) -> String 
         count => format!(" after {count} quick exits in a row"),
     };
 
+    // Issue 996: what its process group holds, once it has been measured.
+
+    let memory = match instance.memory_bytes {
+        Some(bytes) if instance.pid != 0 => format!(
+            ", {} {}",
+            muru_config::format_size_approx(bytes),
+            instance.memory_measure
+        ),
+        _ => String::new(),
+    };
+
     match instance.state.as_str() {
-        "starting" => format!("pid {}, starting", instance.pid),
+        "starting" => format!("pid {}, starting{memory}", instance.pid),
         "backoff" => {
             let wait = Duration::from_secs(
                 instance
@@ -9248,7 +9268,7 @@ fn instance_standing(instance: &pb::ServerInstance, now_unix_ms: u64) -> String 
         // A daemon from before the state was given says only whether
         // the instance has a process.
         _ if instance.pid == 0 => "waiting to start again".to_owned(),
-        _ => format!("pid {}", instance.pid),
+        _ => format!("pid {}{memory}", instance.pid),
     }
 }
 
@@ -9431,6 +9451,23 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
                     instance.address
                 ),
             ));
+
+            // Issue 1014: its last exit, which says why it was stopped
+            // when it was; the JSON has the last five.
+
+            if let Some(exit) = instance.exits.last() {
+                let seconds = exit.unix_ms / 1000 % 86_400;
+                lines.push((
+                    String::new(),
+                    format!(
+                        "last exit at {:02}:{:02}:{:02} UTC: {}",
+                        seconds / 3600,
+                        seconds % 3600 / 60,
+                        seconds % 60,
+                        exit.message
+                    ),
+                ));
+            }
         }
 
         if let Some(restart) = &release.restart {
@@ -13952,6 +13989,7 @@ tls = { ca = "ca.pem" }
             guard_note: String::new(),
             last_replaced: "shop@r1 worker 0 (pid 52)".to_owned(),
             last_replaced_unix_ms: (7 * 3600 + 40 * 60 + 12) * 1000,
+            instances_memory: 0,
         };
 
         assert_eq!(
@@ -13960,6 +13998,16 @@ tls = { ca = "ca.pem" }
              memory   memory.max 1.0GB, 586MB used, 438MB left, headroom 128MB\n\
              \x20        workers 296MB, host 250MB\n\
              guard    watching; it last replaced shop@r1 worker 0 (pid 52) at 07:40:12 UTC\n"
+        );
+
+        let limits = pb::CgroupLimits {
+            instances_memory: 120 << 20,
+            ..limits
+        };
+        assert!(
+            limits_lines(&limits).contains("workers 296MB, instances 120MB, host 250MB"),
+            "{}",
+            limits_lines(&limits)
         );
     }
 
@@ -14298,6 +14346,15 @@ tls = { ca = "ca.pem" }
 
         assert_eq!(shown(&instance("", 0, 0)), "waiting to start again");
         assert_eq!(shown(&instance("", 7, 0)), "pid 7");
+
+        // What its process group holds, once it has been measured.
+
+        let measured = pb::ServerInstance {
+            memory_bytes: Some(120 * 1024 * 1024),
+            memory_measure: "pss".to_owned(),
+            ..instance("running", 7, 0)
+        };
+        assert_eq!(shown(&measured), "pid 7, 120MB pss");
     }
 
     #[tokio::test]

@@ -381,6 +381,15 @@ headroom is left, it replaces the largest worker, by the memory policy's
   enough. When a replacement leaves no more room than there was before
   it, it replaces no more workers until the container has been back
   above the headroom. It warns again only after that.
+- **Managed servers and services.** The guard counts what each managed
+  server instance and service instance holds, the proportional set size
+  of its process group, among what holds the container's memory, and
+  acts on the largest holder of either kind: a worker is replaced, and
+  an instance is stopped as one over its hard limit is, then started
+  again by its restart policy, with a `server.memory_stopped` or
+  `service.memory_stopped` event that says the container was short. A
+  managed server release's only instance in service is stopped last,
+  once nothing else would bring the container back.
 - **Reported.** A worker the guard replaces is a `worker.recycled` event
   that says the container was short of memory, counted in
   `muru_worker_recycles_total` with the reason `container_memory`, apart

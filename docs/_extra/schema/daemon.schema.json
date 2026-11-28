@@ -10,7 +10,7 @@
           "type": "number"
         },
         "memory": {
-          "description": "Memory for the hosts and workers, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one.",
+          "description": "Memory for the hosts, the workers, managed server instances and services, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one.",
           "type": "string"
         },
         "workers": {

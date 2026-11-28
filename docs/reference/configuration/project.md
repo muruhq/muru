@@ -242,7 +242,7 @@ What maintenance mode lets through, the `maintenance` table of a release.
 (config-project-tool-muru-memory)=
 ## `[tool.muru.memory]`
 
-The `[memory]` table of a release or a `[tool.muru]` table: the limits a worker's memory is held to.
+The `[memory]` table of a release or a `[tool.muru]` table: the limits a worker's memory is held to. A managed HTTP release (`kind = 'http'`) takes `soft_limit`, `soft_for` and `hard_limit` alone, which hold each instance's process group to them.
 
 The same keys apply at `[tool.muru.groups.NAME.memory]`.
 
@@ -413,6 +413,7 @@ A service, one of the `[service.NAME]` tables: a named command the daemon keeps 
 | `group` | string | the user's primary group | The group the instances run as. |
 | `instances` | integer | `1` | How many copies of the command run. |
 | `liveness` | table, {ref}`[tool.muru.services.NAME.liveness] <config-project-tool-muru-services-name-liveness>` |  | A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again. |
+| `memory` | table, {ref}`[tool.muru.services.NAME.memory] <config-project-tool-muru-services-name-memory>` |  | What an instance's process group may hold in memory; one over a limit is stopped and started again. |
 | `on_idle` | string | `"run"` | For a project's service, whether it runs on while the application's host is stopped for idleness (`run`) or stops with it and starts when a request wakes it (`stop`). `run`: It runs on. `stop`: It stops with the host and starts when a request wakes it. |
 | `readiness` | table, {ref}`[tool.muru.services.NAME.readiness] <config-project-tool-muru-services-name-readiness>` |  | How an instance is known to be up. |
 | `reload_signal` | string |  | The signal `muructl service signal NAME reload` sends. |
@@ -439,6 +440,17 @@ The `liveness` table of a service: a check that a running instance still answers
 | `tcp` | string |  | Alive while a TCP connection to this `host:port` is accepted. |
 | `timeout` | string | `"2s"` | How long one check may take. |
 | `unix` | string |  | Alive while a connection to this Unix socket is accepted. |
+
+(config-project-tool-muru-services-name-memory)=
+## `[tool.muru.services.NAME.memory]`
+
+The `memory` table of a service: the limits an instance's memory is held to, as a worker's are, measured as the proportional set size of its process group. Over one, the instance is stopped as a stop stops it and the restart policy judges the exit as a failure.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hard_limit` | string |  | Over this the instance is stopped at once and started again, for example 1200MB; off when absent. |
+| `soft_for` | string | `"2m"` | How long an instance may stay over the soft limit. |
+| `soft_limit` | string |  | Over this for soft_for, the instance is stopped and started again, for example 800MB; off when absent. |
 
 (config-project-tool-muru-services-name-readiness)=
 ## `[tool.muru.services.NAME.readiness]`

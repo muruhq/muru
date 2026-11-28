@@ -203,7 +203,7 @@ wait, so a loop is made hard to miss in three places:
   `error` level, once for each loop:
 
   ```
-  instance 1 is crash looping: it has exited or failed to start 3 times in a row, each within 60s of starting; it is started again after waits of up to 60s until it stays up
+  instance 1 is crash looping: it has exited or failed to start 3 times in a row, each within 60s of starting, the last time because it exited with exit status: 3; it is started again after waits of up to 60s until it stays up
   ```
 
 - `muructl release show` gives the instance as in `backoff`, with when
@@ -222,7 +222,7 @@ reaches the count is the last. The instance is left `failed`, with a
 `server.gave_up` event:
 
 ```
-instance 1 is left failed after exiting or failing to start 5 times in a row, each within 60s of starting (give_up_after = 5); a restart by hand starts it again
+instance 1 is left failed after exiting or failing to start 5 times in a row, each within 60s of starting (give_up_after = 5), the last time because it exited with exit status: 3; a restart by hand starts it again
 ```
 
 A daemon that restarts or upgrades leaves an `exited` or `failed`
@@ -261,6 +261,93 @@ release is still starting fails the release, whatever the policy. A
 release that fails that way in a deploy stays failed. One that fails
 when the daemon starts it after a reboot is [tried
 again](daemon.md#stopping-and-restarting) with the table's waits.
+
+### Memory
+
+The daemon measures each instance every five seconds: what its process
+group holds, the instance's own process and every process it starts,
+such as a gunicorn arbiter's workers. On Linux the measure is the
+proportional set size, each page shared between processes counted in
+part by every process that maps it, so pages the server's workers share
+are counted once over the group. On macOS it is the resident size, and
+is shown as `rss`.
+
+`muructl release show` gives each instance's measure after its pid, and
+`muru_server_memory_bytes` gives it as a metric by application,
+release, instance and measure:
+
+```
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
+```
+
+The release's `memory` table holds each instance to limits, as a
+worker's memory policy holds a worker. Of a worker's keys it takes
+`soft_limit`, `soft_for` and `hard_limit`:
+
+```toml
+[app.api.release.r3.memory]
+soft_limit = '1GB'
+soft_for = '2m'
+hard_limit = '1500MB'
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `soft_limit` | off | Over this for `soft_for`, the instance is stopped and started again. |
+| `soft_for` | `2m` | How long an instance may stay over the soft limit. |
+| `hard_limit` | off | Over this, the instance is stopped at once and started again. |
+
+With `muructl deploy` each key is a `--memory KEY=VALUE` flag, and the
+table is exported with the release. `measure`, `reclaim_first` and
+`check_interval` are refused for a managed server.
+
+An instance over a limit is a `server.memory_stopped` warning that
+gives what it holds and the limit:
+
+```
+instance 0 is stopped for memory: its process group holds pss 1.6GB, over its hard limit of 1.5GB
+```
+
+It is taken out of service, stopped with `shutdown_timeout` to stop in,
+and started again by the restart policy, which judges the exit as a
+failure. Its exit says why, in `server.exited` and as the instance's
+last exit in `muructl release show`:
+
+```
+instance 0   pid 48377, starting, unix:/run/muru/h/7/server-0.sock
+             last exit at 09:41:20 UTC: went over its hard limit of 1.5GB (pss 1.6GB) and was stopped (exited with signal: 15 (SIGTERM)) after 6h 12m
+```
+
+With `--json` each instance's last five exits are `exits`, each with
+`unix_ms` and `message`, and they are kept when the daemon restarts.
+
+The stop counts as a quick exit only when it comes within the restart
+table's `stable_after` of the start, as any exit does. An instance that
+reaches its limit soon after every start is crash looping, backs off and
+is given up on as `give_up_after` says, and its `server.crash_looping`
+and `server.gave_up` events name the limit. One that grows slowly and
+reaches its limit hours after its start is started again after the
+first wait. `muru_server_memory_stops_total` counts the stops by reason:
+`hard_limit`, `soft_limit`, or `container_memory` for the memory
+guard's.
+
+The node's [memory budget](scaling.md#the-nodes-budget) counts each
+instance at its `hard_limit` when one is set, else at what it measures,
+else at its `soft_limit`, and as nothing before any of those is known;
+a new release is counted by what the serving release's instances
+measure. In a container with a memory limit, the [memory
+guard](containers.md#the-memory-guard) counts the instances among what
+holds the container's memory and, when an instance holds the most while
+the container is short, stops it as one over its hard limit is stopped,
+whether or not limits are set. A release's only instance in service is
+stopped last, once no worker, service or other instance would bring the
+container back, since the release has nothing in service until it is
+started again.
+
+On Linux each instance raises its own `oom_score_adj` to 500 before the
+command runs, as a worker does, so when memory runs out the kernel
+kills an instance, which is started again, before a host, the edge or
+the daemon.
 
 ### Restarting the instances
 
@@ -439,7 +526,7 @@ address:
 
 ```
 command      .venv/bin/gunicorn shop.wsgi:application
-instance 0   pid 48213, unix:/run/muru/h/7/server-0.sock
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
 instance 1   backoff, starting again in 8s after 4 quick exits in a row, unix:/run/muru/h/7/server-1.sock
 ```
 
@@ -447,7 +534,7 @@ An instance is in one of five states:
 
 | State | Shown as | Meaning |
 | --- | --- | --- |
-| `running` | `pid 48213` | Its process runs and takes requests. |
+| `running` | `pid 48213, 412MB pss` | Its process runs and takes requests. Its memory follows once it has been measured. |
 | `starting` | `pid 48213, starting` | Its process was started again and has not answered the readiness probe. |
 | `backoff` | `backoff, starting again in 8s` | It exited, or could not be started, and waits for its next start. |
 | `exited` | `exited, not started again` | It exited cleanly and the restart policy leaves it so. |
@@ -456,7 +543,9 @@ An instance is in one of five states:
 With `--json` the instances are `server_instances`, each with `index`,
 `pid` (0 without a process), `address`, `started_unix_ms`, `state`,
 `next_start_unix_ms` (for an instance in `backoff`, when its next start
-is due) and `quick_exits`, its quick exits in a row.
+is due), `quick_exits`, its quick exits in a row, `memory_bytes`, what
+its process group holds as last measured (null before it has been), and
+`memory_measure`, `pss` or `rss`.
 
 ## Cutting over
 

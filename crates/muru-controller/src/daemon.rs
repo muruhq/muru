@@ -1660,8 +1660,13 @@ impl Running {
     fn usage_with(&self, fallback: Option<u64>, surge: bool) -> crate::budget::Usage {
         let mut usage = crate::budget::Usage::default();
 
-        if matches!(self.backend, Backend::Servers(_)) {
+        // Issues 996 and 1014: a managed server's instances count as
+        // workers, each at its hard limit, else what its process group
+        // measures, else its soft limit, else nothing.
+
+        if let Backend::Servers(servers) = &self.backend {
             usage.workers = self.workers() as u32;
+            usage.memory = servers.budget_memory();
             return usage;
         }
 
@@ -2192,6 +2197,9 @@ struct Daemon {
     cgroup: Option<crate::cgroup::Limits>,
     guard: crate::guard::Guard,
     guard_checked: Option<(Instant, Duration)>,
+    /// When the managed server instances and the services were last
+    /// measured (issues 996 and 1008).
+    supervised_measured: Option<Instant>,
     locations: Locations,
     edge: EdgeProcess,
     info: Arc<Info>,
@@ -2909,6 +2917,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         cgroup: crate::cgroup::Limits::read(),
         guard: crate::guard::Guard::default(),
         guard_checked: None,
+        supervised_measured: None,
     };
 
     if let Some(limits) = &daemon.cgroup {
@@ -3183,6 +3192,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.sample_history(samples.as_deref()).await;
                 daemon.evaluate_conditions(samples.as_deref());
                 daemon.advance_rollouts(samples.as_deref()).await;
+                daemon.measure_supervised();
                 daemon.grant_surges();
                 daemon.autoscale(samples.as_deref()).await;
                 daemon.guard_memory();
@@ -6491,6 +6501,40 @@ impl Daemon {
                         count as f64,
                     ));
                 }
+
+                // Issue 1014: the instances stopped for memory.
+
+                for (reason, count) in servers.memory_stops() {
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_memory_stops_total",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("reason", reason),
+                        ],
+                        count as f64,
+                    ));
+                }
+
+                // Issue 996: what each instance's process group holds.
+
+                for (index, _, size) in servers.memory() {
+                    if size == 0 {
+                        continue;
+                    }
+
+                    let index = index.to_string();
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_memory_bytes",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("instance", index.as_str()),
+                            ("measure", crate::instance_memory::MEASURE),
+                        ],
+                        size as f64,
+                    ));
+                }
             }
 
             // Section 7.8: the swaps waiting their turn in each group.
@@ -6548,6 +6592,25 @@ impl Daemon {
                 }
             }
 
+            // Issue 1008: what each instance's process group holds.
+
+            for instance in &status.instances {
+                let Some(size) = instance.memory else {
+                    continue;
+                };
+
+                let index = instance.index.to_string();
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_memory_bytes",
+                    &[
+                        ("service", name.as_str()),
+                        ("instance", index.as_str()),
+                        ("measure", crate::instance_memory::MEASURE),
+                    ],
+                    size as f64,
+                ));
+            }
+
             for (state, count) in states {
                 samples.push(muru_edge::metrics::Sample::new(
                     "muru_service_instances",
@@ -6571,6 +6634,16 @@ impl Daemon {
                 samples.push(muru_edge::metrics::Sample::new(
                     "muru_service_exits_total",
                     &[("service", name.as_str()), ("outcome", outcome)],
+                    count as f64,
+                ));
+            }
+
+            // Issue 1014: the instances stopped for memory.
+
+            for (reason, count) in service.memory_stops() {
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_memory_stops_total",
+                    &[("service", name.as_str()), ("reason", reason)],
                     count as f64,
                 ));
             }
@@ -7832,7 +7905,8 @@ impl Daemon {
         .await;
 
         match adopted {
-            Ok(servers) => {
+            Ok(mut servers) => {
+                servers.set_limits(release.spec.memory.instance_limits());
                 let retained_until = matches!(release.state, ReleaseState::Retained)
                     .then(|| Instant::now() + RETENTION);
                 let message = adoption_message(&servers.adopted());
@@ -9832,6 +9906,8 @@ impl Daemon {
                         return Err(format!("the server could not be started: {error:#}"));
                     }
                 };
+
+                servers.set_limits(release.spec.memory.instance_limits());
 
                 context.set_state(&release, ReleaseState::Warming, "waiting for the instances");
                 let timeout = Duration::from_millis(task_http.readiness_timeout_ms);
@@ -13519,6 +13595,58 @@ impl Daemon {
         }
     }
 
+    /// Issues 996 and 1008: every `instance_memory::INTERVAL`, measure
+    /// the process group of each managed server instance and each
+    /// service instance, in one reading of the system for them all.
+    fn measure_supervised(&mut self) {
+        let now = Instant::now();
+
+        if self
+            .supervised_measured
+            .is_some_and(|at| now.saturating_duration_since(at) < crate::instance_memory::INTERVAL)
+        {
+            return;
+        }
+
+        self.supervised_measured = Some(now);
+
+        let pids: Vec<u32> = self
+            .running
+            .values()
+            .filter_map(|running| running.backend.servers())
+            .flat_map(Servers::pids)
+            .chain(
+                self.services
+                    .values()
+                    .flat_map(crate::services::Service::pids),
+            )
+            .collect();
+        let sizes = crate::instance_memory::measure(&pids);
+
+        // Issue 1014: an instance over its limits is stopped, which the
+        // events say.
+
+        for ((app, id), running) in &mut self.running {
+            if let Backend::Servers(servers) = &mut running.backend {
+                for report in servers.measured(&sizes) {
+                    self.events.emit(
+                        report.kind,
+                        &format!("{app}@{id}"),
+                        report.level,
+                        &report.message,
+                    );
+                }
+            }
+        }
+
+        for (name, service) in &mut self.services {
+            for report in service.measured(&sizes) {
+                self.events
+                    .emit(report.kind, name, report.level, &report.message);
+            }
+        }
+    }
+
     /// Section 7.4: the mean proportional set size of every worker that
     /// reported one, standing in for a group's that is not known.
     fn node_mean_pss(&self) -> Option<u64> {
@@ -13546,7 +13674,18 @@ impl Daemon {
             used.memory += starting.reserved;
         }
 
+        used.memory += self.services_memory();
         used
+    }
+
+    /// Issues 1008 and 1014: what the services hold against the node's
+    /// memory budget, each instance at its hard limit, else what its
+    /// process group measures, else its soft limit, else nothing.
+    fn services_memory(&self) -> u64 {
+        self.services
+            .values()
+            .map(crate::services::Service::budget_memory)
+            .sum()
     }
 
     /// Section 7.9: grant each group of each release with a host its
@@ -13593,6 +13732,8 @@ impl Daemon {
         for starting in self.starting.values() {
             used.memory += starting.reserved;
         }
+
+        used.memory += self.services_memory();
 
         let mut granted: HashMap<(String, String), BTreeMap<String, crate::budget::Surge>> =
             HashMap::new();
@@ -13681,6 +13822,23 @@ impl Daemon {
 
             if let Some(pss) = running.host_pss {
                 view.hosts.insert(app.clone(), pss);
+            }
+
+            // Issue 1014: what the serving managed server's instances
+            // measure, for a new release of its application.
+
+            if let Some(servers) = running.backend.servers() {
+                let sizes: Vec<u64> = servers
+                    .memory()
+                    .into_iter()
+                    .map(|(_, _, size)| size)
+                    .filter(|size| *size > 0)
+                    .collect();
+
+                if !sizes.is_empty() {
+                    view.servers
+                        .insert(app.clone(), sizes.iter().sum::<u64>() / sizes.len() as u64);
+                }
             }
 
             for group in &running.scalers {
@@ -14058,11 +14216,28 @@ impl Daemon {
             }
         }
 
+        // Issue 996: the managed server instances, by what their process
+        // groups measure.
+
+        let mut holders = Vec::new();
+
+        for ((app, id), running) in &self.running {
+            if let Some(servers) = running.backend.servers() {
+                holders.extend(servers.holders(&format!("{app}@{id}")));
+            }
+        }
+
+        // Issue 1008: the services, likewise.
+
+        for service in self.services.values() {
+            holders.extend(service.holders());
+        }
+
         self.guard_checked = Some((now, Duration::from_millis(interval.max(250))));
         let memory = read.memory();
 
         let action = match memory {
-            Some(memory) => self.guard.check(memory, &workers, hosts),
+            Some(memory) => self.guard.check(memory, &workers, &holders, hosts),
             None => crate::guard::Action::Nothing,
         };
 
@@ -14070,6 +14245,7 @@ impl Daemon {
             &read,
             memory,
             workers.iter().map(|worker| worker.size).sum(),
+            holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
         ));
@@ -14084,6 +14260,51 @@ impl Daemon {
                 pid,
                 reason,
             } => self.guard_replace(&owner, &group, index, pid, &reason, &workers),
+            crate::guard::Action::Stop {
+                kind,
+                owner,
+                index,
+                pid,
+                size,
+                reason,
+            } => self.guard_stop(kind, &owner, index, pid, size, reason),
+        }
+    }
+
+    /// Issue 1014: the guard chose a managed server instance or a service
+    /// instance, which is stopped as one over its hard limit is, with the
+    /// guard's reason in its event.
+    fn guard_stop(
+        &mut self,
+        kind: crate::guard::HolderKind,
+        owner: &str,
+        index: u32,
+        pid: u32,
+        size: u64,
+        reason: String,
+    ) {
+        let over = crate::instance_memory::Over::Container { size, reason };
+
+        let report = match kind {
+            crate::guard::HolderKind::Server => owner.split_once('@').and_then(|(app, id)| {
+                match &mut self
+                    .running
+                    .get_mut(&(app.to_owned(), id.to_owned()))?
+                    .backend
+                {
+                    Backend::Servers(servers) => servers.stop_for_memory(index, pid, over),
+                    Backend::Host(_) | Backend::Dormant => None,
+                }
+            }),
+            crate::guard::HolderKind::Service => self
+                .services
+                .get_mut(owner)
+                .and_then(|service| service.stop_for_memory(index, pid, over)),
+        };
+
+        if let Some(report) = report {
+            self.events
+                .emit(report.kind, owner, report.level, &report.message);
         }
     }
 

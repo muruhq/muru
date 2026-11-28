@@ -85,7 +85,18 @@ holds a lot once it is imported. The kernel's out-of-memory killer
 remains the last resort. On Linux each worker raises its own
 `oom_score_adj` to 500 as it starts, so when memory runs out the kernel
 kills a worker, which its host replaces, before a host, the edge or
-another service on the machine.
+another service on the machine. A managed server's instances and a
+service's raise theirs to 500 too.
+
+## Managed servers and services
+
+A [managed server](managed-servers.md#memory)'s instances and a
+[service](services.md#memory)'s take `soft_limit`, `soft_for` and
+`hard_limit`, measured as the proportional set size of each instance's
+process group. An instance over a limit is stopped and started again by
+its restart policy rather than recycled, since nothing inside it can be
+replaced with no break, and the memory guard acts on whichever holds the
+most, a worker or an instance.
 
 ## Metrics
 

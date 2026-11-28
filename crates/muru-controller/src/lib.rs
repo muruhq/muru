@@ -28,6 +28,7 @@ pub mod fdpass;
 pub mod guard;
 pub mod host;
 pub mod instance;
+pub mod instance_memory;
 pub mod locations;
 pub mod log_files;
 pub mod logs;

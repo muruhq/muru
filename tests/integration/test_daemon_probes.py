@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -156,6 +157,87 @@ max_workers = 2
             time.sleep(0.5)
 
         assert daemon.muructl("probe", "ready", check=False).returncode == 0
+    finally:
+        if daemon is not None:
+            daemon.stop()
+
+        subprocess.run(["sudo", "-n", "rmdir", str(cgroup)], check=False)
+
+
+@pytest.mark.requires_root
+@pytest.mark.requires_linux
+def test_the_daemons_guard_stops_a_service_that_holds_the_most(tmp_path: Path) -> None:
+    """Issue 1014: short of memory, the guard acts on the largest holder of
+    either kind, and a service instance that holds more than any worker is
+    stopped as one over its hard limit is, then started again. Needs a
+    cgroup v2 root can write, as in the Linux virtual machine; not in CI."""
+
+    root = Path("/sys/fs/cgroup")
+    assert (root / "cgroup.controllers").is_file(), "cgroup v2 is needed"
+    cgroup = root / f"muru-test-{os.getpid()}-{tmp_path.name}"
+    subprocess.run(["sudo", "-n", "mkdir", str(cgroup)], check=True)
+    hungry = "import time\nheld = b'x' * (120 << 20)\ntime.sleep(600)\n"
+    node = tmp_path / "node.toml"
+    node.write_text(
+        "[service.hungry]\n"
+        f"command = [{json.dumps(sys.executable)}, '-c', {json.dumps(hungry)}]\n"
+        "restart = { delay = '200ms' }\n"
+    )
+
+    def write(path: Path, text: str) -> None:
+        subprocess.run(
+            ["sudo", "-n", "tee", str(path)],
+            input=text,
+            text=True,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    def into_cgroup(command: list[str]) -> list[str]:
+        joined = " ".join(f"'{part}'" for part in command)
+        return [
+            "sh",
+            "-c",
+            f"echo $$ | sudo -n tee {cgroup}/cgroup.procs >/dev/null && exec {joined}",
+        ]
+
+    daemon: Daemon | None = None
+
+    def limits() -> dict[str, Any]:
+        assert daemon is not None
+        status = json.loads(daemon.muructl("status", "--json").stdout)
+        return dict(status["limits"] or {})
+
+    try:
+        write(cgroup / "memory.max", str(1 << 30))
+        (tmp_path / "daemon").mkdir()
+        daemon = start_daemon(tmp_path / "daemon", wrap=into_cgroup)
+        daemon.muructl("apply", "-f", str(node))
+        deadline = time.monotonic() + 30
+
+        while limits().get("instances_memory", 0) < 120 << 20:
+            assert time.monotonic() < deadline, limits()
+            time.sleep(0.2)
+
+        # Less than the headroom left, and the service the largest holder.
+
+        write(cgroup / "memory.max", str(limits()["memory_used"] + (60 << 20)))
+        deadline = time.monotonic() + 30
+
+        while "service.memory_stopped" not in daemon.muructl("events").stdout:
+            assert time.monotonic() < deadline, daemon.muructl("events").stdout + daemon.log()
+            time.sleep(0.5)
+
+        events = daemon.muructl("events").stdout
+        assert "the container was short of memory" in events, events
+        assert "it was the largest holder, pss " in events, events
+
+        # Its exit says why, once it has stopped.
+
+        while "held the most memory while the container was short of it" not in events:
+            assert time.monotonic() < deadline, events
+            time.sleep(0.5)
+            events = daemon.muructl("events").stdout
     finally:
         if daemon is not None:
             daemon.stop()

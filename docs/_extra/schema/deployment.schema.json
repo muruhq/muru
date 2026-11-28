@@ -1208,6 +1208,26 @@
       ],
       "type": "object"
     },
+    "InstanceMemory": {
+      "additionalProperties": false,
+      "description": "The `memory` table of a service: the limits an instance's memory is held to, as a worker's are, measured as the proportional set size of its process group. Over one, the instance is stopped as a stop stops it and the restart policy judges the exit as a failure.",
+      "properties": {
+        "hard_limit": {
+          "description": "Over this the instance is stopped at once and started again, for example 1200MB; off when absent.",
+          "type": "string"
+        },
+        "soft_for": {
+          "default": "2m",
+          "description": "How long an instance may stay over the soft limit.",
+          "type": "string"
+        },
+        "soft_limit": {
+          "description": "Over this for soft_for, the instance is stopped and started again, for example 800MB; off when absent.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "Instrumentation": {
       "additionalProperties": false,
       "description": "One instrumentation module of a release: a tool such as an import timer or an APM agent, imported before the application and set up apart from it, with settings that only it is given.",
@@ -1373,7 +1393,7 @@
     },
     "Memory": {
       "additionalProperties": false,
-      "description": "The `[memory]` table of a release or a `[tool.muru]` table: the limits a worker's memory is held to.",
+      "description": "The `[memory]` table of a release or a `[tool.muru]` table: the limits a worker's memory is held to. A managed HTTP release (`kind = 'http'`) takes `soft_limit`, `soft_for` and `hard_limit` alone, which hold each instance's process group to them.",
       "properties": {
         "check_interval": {
           "default": "5s",
@@ -2775,6 +2795,10 @@
         "liveness": {
           "$ref": "#/$defs/ServiceLiveness",
           "description": "A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again."
+        },
+        "memory": {
+          "$ref": "#/$defs/InstanceMemory",
+          "description": "What an instance's process group may hold in memory; one over a limit is stopped and started again."
         },
         "on_idle": {
           "$ref": "#/$defs/ServiceIdle",

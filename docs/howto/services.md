@@ -43,6 +43,7 @@ is stopped with `TERM`.
 | `restart` | `always`, see below | What happens when an instance exits. |
 | `readiness` | `{ after = '1s' }` | How an instance is known to be up. |
 | `liveness` | none | A check that an instance still answers, which restarts one that does not. |
+| `memory` | none | Limits on what an instance holds, which restart one over them. |
 | `stop_signal` | `TERM` | The signal that asks an instance to stop: `TERM`, `INT`, `QUIT`, `HUP`, `USR1`, `USR2` or `WINCH`. |
 | `stop_timeout` | `10s` | How long an instance asked to stop has before it is killed. |
 | `stop_group` | `false` | Send the stop signal to the instance's whole process group, not its leader alone. The kill after `stop_timeout` always goes to the group. |
@@ -218,6 +219,73 @@ stopped as a stop stops it, and that counts as a failure and a quick
 exit, so the restart policy decides what follows, as for an instance
 that was not ready in time.
 
+## Memory
+
+Every five seconds each instance is measured: what its process group
+holds, the instance's own process and every process it starts in its
+group. On Linux the measure is the proportional set size, each page
+shared between processes counted in part by every process that maps it,
+so pages a service's own processes share are counted once over the
+group. On macOS it is the resident size, shown as `rss`.
+
+`muructl service status` gives each instance's memory, `memory_bytes`
+and `memory_measure` in its JSON, and `muru_service_memory_bytes` gives
+it as a metric.
+
+The `memory` table holds each instance to limits, as a worker's memory
+policy holds a worker:
+
+```toml
+[service.indexer]
+command = ['indexer', '--queue', 'incoming']
+memory = { soft_limit = '800MB', soft_for = '2m', hard_limit = '1200MB' }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `soft_limit` | off | Over this for `soft_for`, the instance is stopped and started again. |
+| `soft_for` | `2m` | How long an instance may stay over the soft limit. |
+| `hard_limit` | off | Over this, the instance is stopped at once and started again. |
+
+An instance over a limit is a `service.memory_stopped` warning that
+gives what it holds and the limit:
+
+```
+instance 0 is stopped for memory: its process group holds pss 1.3GB, over its hard limit of 1.2GB
+```
+
+It is stopped as `muructl service stop` stops it, with the stop signal
+and `stop_timeout` to stop in, and the restart policy judges the exit as
+a failure, so `on-failure` and `always` start it again. Its exit says
+why, in `service.exited` and among its last exits in `service status`:
+
+```
+went over its hard limit of 1.2GB (pss 1.3GB) and was stopped (exited with signal: 15 (SIGTERM)) after 6h 12m
+```
+
+The stop counts as a quick exit only when it comes within the policy's
+`stable_after` of the start, as any exit does. One that reaches its
+limit soon after every start is crash looping, backs off and is given up
+on as `give_up_after` says, and its `service.crash_looping` and
+`service.gave_up` events name the limit. One that grows slowly and
+reaches its limit hours after its start is started again after the
+first wait. `muru_service_memory_stops_total` counts the stops by
+reason: `hard_limit`, `soft_limit`, or `container_memory` for the memory
+guard's.
+
+The node's [memory budget](scaling.md#the-nodes-budget) counts each
+instance at its `hard_limit` when it has one, else at what it measures,
+else at its `soft_limit`, and as nothing before any of those is known.
+In a container with a memory limit, the [memory
+guard](containers.md#the-memory-guard) counts the instances among what
+holds the container's memory and, when an instance holds the most while
+the container is short, stops it as one over its hard limit is stopped,
+whether or not it has limits of its own. On Linux each instance raises
+its own `oom_score_adj` to 500 before its command runs, as a worker
+does, so when memory runs out the kernel kills an instance, which is
+started again, before a host, the edge or the daemon. This is the same
+under `muructl serve` and `muructl run`.
+
 ## When an instance exits
 
 The `restart` table says what happens. It is the table a [managed HTTP
@@ -327,10 +395,10 @@ restart      always, 1s to 60s, stable after 60s
 readiness    tcp 127.0.0.1:91{index}0 within 60s
 stop         INT, killed after 10s
 log          /var/log/muru/services/thumbnailer.log
-instance 0   running, pid 61002, up 2d 1h
-instance 1   running, pid 61003, up 2d 1h
+instance 0   running, pid 61002, up 2d 1h, 38MB pss
+instance 1   running, pid 61003, up 2d 1h, 41MB pss
 instance 2   backoff, starting again in 22s after 7 quick exits in a row
-instance 3   running, pid 61005, up 2d 1h
+instance 3   running, pid 61005, up 2d 1h, 37MB pss
 
 last exits of instance 2
   09:39:16  exited with exit status: 1 after 1s
@@ -341,7 +409,8 @@ last exits of instance 2
 
 The `user` line is there when the table names one. The times an
 instance ran for are as the daemon saw them, which it does once a
-second.
+second. An instance's memory is given once it has been
+[measured](#memory).
 
 The last five exits of each instance are listed, and are kept when the
 daemon restarts. The [events](events.md) have every one.
@@ -475,7 +544,7 @@ node match them.
 | A removed table, with `--prune` | stopped and removed; its log is left |
 | `command`, `cwd`, `env`, `user`, `group`, `umask`, `readiness`, `stop_signal` or `stop_group` changed | every instance stopped and started again |
 | `instances` raised or lowered | instances started, or the highest numbered stopped; the others are not touched |
-| `restart`, `liveness`, `stop_timeout`, `reload_signal` or `description` changed | in force at once, nothing restarted |
+| `restart`, `liveness`, `memory`, `stop_timeout`, `reload_signal` or `description` changed | in force at once, nothing restarted |
 | `autostart` turned on | started, unless it was stopped by hand |
 | `autostart` turned off | nothing: a running service keeps running until it is stopped |
 
@@ -549,6 +618,7 @@ The subject of each event is the service's name.
 | `service.failed` | error | the command could not be started |
 | `service.not_ready` | warning | an instance was not ready in time and was stopped |
 | `service.unresponsive` | warning | an instance failed its liveness check and is stopped |
+| `service.memory_stopped` | warning | an instance went over a memory limit, or held the most memory while the container was short, and is stopped |
 | `service.crash_looping` | error | the third quick exit in a row |
 | `service.gave_up` | error | `give_up_after` was reached, and the instance is `failed` |
 | `service.daemonised` | error | the program put itself in the background |
@@ -569,6 +639,8 @@ The subject of each event is the service's name.
 | `muru_service_restarts_total` | counter | service | starts that followed an exit |
 | `muru_service_exits_total` | counter | service, outcome | exits the program made: `clean` or `failed` |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the instance's process started |
+| `muru_service_memory_bytes` | gauge | service, instance, measure | what the instance's process group holds: `pss` on Linux, `rss` elsewhere |
+| `muru_service_memory_stops_total` | counter | service, reason | instances stopped for memory: `hard_limit`, `soft_limit` or `container_memory` |
 
 ## A project's services
 
@@ -776,10 +848,7 @@ run table, turns that off, and `--services worker` picks some.
   session of its own leaves nothing the daemon can find.
 
 - A process an instance starts in a session of its own is not stopped
-  with it.
-
-- Nothing limits a service's memory or counts it against the node's
-  budget.
+  with it, and is not counted in its memory.
 
 - Services start in no stated order, and one cannot name another that
   it needs.

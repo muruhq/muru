@@ -141,6 +141,24 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     kinds = {log["name"]: (log["kind"], log["orphaned"]) for log in logs}
     assert kinds["services/worker.log"] == ("service", False)
 
+    # Issue 1008: each instance's process group is measured, and shown.
+
+    def measured() -> list[int]:
+        return [
+            instance["memory_bytes"] or 0
+            for instance in services(daemon)["worker"]["instance_list"]
+        ]
+
+    wait_for(lambda: all(size > 0 for size in measured()))
+    measure = "pss" if sys.platform == "linux" else "rss"
+    shown = daemon.muructl("service", "status", "worker").stdout
+    assert f" {measure}\n" in shown, shown
+    metrics = daemon.muructl("metrics").stdout
+    assert (
+        f'muru_service_memory_bytes{{service="worker",instance="0",measure="{measure}"}} '
+        in metrics
+    )
+
     # A rotation of the log is followed: what is written next is in the
     # new file.
 
@@ -282,6 +300,58 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     changes = events(daemon, "service.changed")
     assert changes[0].startswith("defined: ")
     assert changes[-1] == "no longer declared; its instances are stopped"
+
+
+def test_a_service_over_its_hard_limit_is_stopped_and_started_again(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    # Issue 1014: the instance raises its oom_score_adj before it runs, as
+    # a worker does, and is held to the limits of its memory table.
+
+    hungry = (
+        "import time\n"
+        "try:\n"
+        "    print('oom_score_adj', open('/proc/self/oom_score_adj').read().strip(), flush=True)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "held = b'x' * (80 << 20)\n"
+        "time.sleep(600)\n"
+    )
+    node = tmp_path / "node.toml"
+    node.write_text(
+        "[service.hungry]\n"
+        f"command = [{json.dumps(sys.executable)}, '-c', {json.dumps(hungry)}]\n"
+        "memory = { hard_limit = '40MB' }\n"
+        "restart = { delay = '200ms' }\n"
+    )
+    bad = apply(
+        daemon, tmp_path / "bad.toml", table("bad", "true", "memory = { hard_limit = 'x' }\n")
+    )
+    assert bad.returncode != 0 and "memory.hard_limit: " in bad.stdout + bad.stderr
+    daemon.muructl("apply", "-f", str(node))
+    wait_for(lambda: states(daemon, "hungry") == ["running"])
+    first = pids(daemon, "hungry")[0]
+
+    # Over its hard limit it is stopped within a measure and started
+    # again, and its last exit says why.
+
+    wait_for(lambda: bool(events(daemon, "service.memory_stopped")))
+    stopped = events(daemon, "service.memory_stopped")[0]
+    assert stopped.startswith("instance 0 is stopped for memory: its process group holds ")
+    assert stopped.endswith("over its hard limit of 40MB")
+    wait_for(lambda: pids(daemon, "hungry")[0] not in (0, first))
+    (instance,) = services(daemon)["hungry"]["instance_list"]
+    assert instance["exits"][-1]["message"].startswith("went over its hard limit of 40MB (")
+    shown = daemon.muructl("service", "status", "hungry", check=False).stdout
+    assert "went over its hard limit of 40MB" in shown
+    assert (
+        'muru_service_memory_stops_total{service="hungry",reason="hard_limit"} '
+        in daemon.muructl("metrics").stdout
+    )
+
+    if sys.platform == "linux":
+        log = daemon.muructl("service", "logs", "hungry").stdout
+        assert "oom_score_adj 500" in log, log
 
 
 def test_a_service_that_keeps_exiting_backs_off_and_gives_up(

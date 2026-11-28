@@ -301,9 +301,21 @@ fn standing(instance: &pb::ServiceInstance) -> String {
         count => format!(" after {count} quick exits in a row"),
     };
 
+    // Issue 1008: what its process group holds, once it has been
+    // measured.
+
+    let memory = match instance.memory_bytes {
+        Some(bytes) if instance.pid != 0 => format!(
+            ", {} {}",
+            muru_config::format_size_approx(bytes),
+            instance.memory_measure
+        ),
+        _ => String::new(),
+    };
+
     match instance.state.as_str() {
         "running" | "starting" | "stopping" => format!(
-            "{}, pid {}, up {}",
+            "{}, pid {}, up {}{memory}",
             instance.state,
             instance.pid,
             uptime(instance.started_unix_ms)
@@ -890,6 +902,8 @@ mod tests {
                     pid: 61002,
                     state: "running".to_owned(),
                     started_unix_ms: now - 3_600_000,
+                    memory_bytes: Some(38 << 20),
+                    memory_measure: "pss".to_owned(),
                     ..Default::default()
                 },
                 pb::ServiceInstance {
@@ -914,7 +928,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.contains(&"stop        INT, killed after 10s".to_owned()));
-        assert!(lines.contains(&"instance 0  running, pid 61002, up 1h 0m".to_owned()));
+        assert!(lines.contains(&"instance 0  running, pid 61002, up 1h 0m, 38MB pss".to_owned()));
         assert!(
             lines.iter().any(|line| line.starts_with(
                 "instance 1  backoff, starting again in 22s after 7 quick exits in a row"

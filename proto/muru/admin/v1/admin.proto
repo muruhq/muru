@@ -396,8 +396,9 @@ message CgroupLimits {
   uint64 host_memory = 9;           // what the hosts hold, added up
   string guard = 10;                // watching, replacing or holding; empty without a memory limit
   string guard_note = 11;           // what the guard is doing, in words; empty while watching
-  string last_replaced = 12;        // the worker it last replaced, app@release worker NAME (pid N); empty for none
-  uint64 last_replaced_unix_ms = 13;
+  string last_replaced = 12;        // what it last acted on: app@release worker NAME (pid N), or the managed server or service instance it stopped; empty for none
+  uint64 last_replaced_unix_ms = 13;  // when the guard last replaced a worker or stopped an instance
+  uint64 instances_memory = 14;     // what the managed server and service instances' process groups hold, added up
 }
 
 message InstanceFigures {
@@ -1388,6 +1389,9 @@ message ServerInstance {
   string state = 5;                 // running, starting (not yet answering its readiness probe), backoff (waiting to be started again), exited or failed (not started again)
   uint64 next_start_unix_ms = 6;    // for an instance in backoff, when its next start is due; 0 otherwise
   uint32 quick_exits = 7;           // its exits and failed starts in a row, each within stable_after of its start
+  optional uint64 memory_bytes = 8; // what its process group holds, as last measured; absent before it has been
+  string memory_measure = 9;        // the measure memory_bytes is in: pss on Linux, rss elsewhere
+  repeated ServiceExit exits = 10;  // its last exits, oldest first, kept across daemons
 }
 
 // A named mount of a release: a path served by another entrypoint in
@@ -1764,9 +1768,13 @@ message ServiceInstance {
   uint64 next_start_unix_ms = 5;    // for an instance in backoff, when its next start is due; 0 otherwise
   uint32 quick_exits = 6;           // its exits and failed starts in a row, each within stable_after of its start
   repeated ServiceExit exits = 7;   // its last exits, oldest first, as the daemon has seen them since it started
+  optional uint64 memory_bytes = 8; // what its process group holds, as last measured; absent before it has been
+  string memory_measure = 9;        // the measure memory_bytes is in: pss on Linux, rss elsewhere
 }
 
-// An exit an instance made by itself.
+// An exit of a service's or a managed server's instance: one it made by
+// itself, or one for which it was stopped, for not answering or for its
+// memory.
 message ServiceExit {
   uint64 unix_ms = 1;
   string message = 2;               // how it ended and after how long

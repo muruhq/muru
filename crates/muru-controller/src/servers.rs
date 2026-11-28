@@ -158,6 +158,12 @@ pub struct InstanceStatus {
     pub next_start_unix_ms: u64,
     /// Its quick exits and failed starts in a row.
     pub quick_exits: u32,
+    /// What its process group held when it was last measured, by
+    /// [`crate::instance_memory::MEASURE`]; none before it has been.
+    pub memory: Option<u64>,
+    /// Its last exits, oldest first: when, Unix milliseconds, and what
+    /// was said (issue 1014).
+    pub exits: Vec<(u64, String)>,
 }
 
 /// How the daemon has each instance's log relay started: from `executable`,
@@ -230,6 +236,9 @@ impl Drop for Alive {
 /// The event of an instance that failed its liveness check.
 const UNRESPONSIVE_EVENT: &str = "server.unresponsive";
 
+/// The event of an instance stopped for its memory (issue 1014).
+const MEMORY_EVENT: &str = "server.memory_stopped";
+
 /// A restart of every instance by hand (issue 393), one at a time: each
 /// is taken out of service, stopped, started again and waited for until
 /// it answers its readiness probe before the next is touched.
@@ -288,6 +297,16 @@ pub struct Servers {
     liveness: Option<crate::model::LivenessSpec>,
     /// Each instance's liveness, in the supervisor's order.
     alive: Vec<Alive>,
+    /// What each instance's process group held when it was last
+    /// measured, in the supervisor's order (issue 996), and since when it
+    /// has been over its soft limit.
+    memory: Vec<crate::instance_memory::Watch>,
+    /// The limits each instance's process group is held to (issue 1014).
+    limits: crate::instance_memory::Limits,
+    /// The instances stopped for memory, by reason.
+    memory_stops: std::collections::BTreeMap<&'static str, u64>,
+    /// Each instance's last exits.
+    history: supervisor::History,
     /// How long an instance stopped for failing its liveness check has
     /// before it is killed: the release's shutdown timeout.
     stop_grace: Duration,
@@ -364,6 +383,10 @@ impl Servers {
             starting: binds.iter().map(|_| Starting::default()).collect(),
             liveness: spec.liveness.clone(),
             alive: binds.iter().map(|_| Alive::default()).collect(),
+            memory: binds.iter().map(|_| Default::default()).collect(),
+            limits: crate::instance_memory::Limits::default(),
+            memory_stops: std::collections::BTreeMap::new(),
+            history: supervisor::History::fresh(&dirs.files),
             stop_grace: grace,
             dirs: dirs.clone(),
             binds,
@@ -465,6 +488,10 @@ impl Servers {
             starting,
             liveness: spec.liveness.clone(),
             alive: binds.iter().map(|_| Alive::default()).collect(),
+            memory: binds.iter().map(|_| Default::default()).collect(),
+            limits: crate::instance_memory::Limits::default(),
+            memory_stops: std::collections::BTreeMap::new(),
+            history: supervisor::History::read(&dirs.files),
             stop_grace: grace,
             dirs: dirs.clone(),
             binds,
@@ -554,6 +581,8 @@ impl Servers {
         for outcome in reports.iter().filter_map(|report| report.outcome) {
             *self.exits.entry(outcome).or_default() += 1;
         }
+
+        self.history.record(&reports);
 
         let pids: Vec<Option<u32>> = self
             .supervisor
@@ -1111,7 +1140,8 @@ impl Servers {
             .instances()
             .zip(&self.binds)
             .zip(&self.starting)
-            .map(|((instance, bind), starting)| {
+            .zip(&self.memory)
+            .map(|(((instance, bind), starting), measured)| {
                 let (state, next_start_unix_ms) = match instance.state() {
                     supervisor::State::Running | supervisor::State::Stopping if starting.marked => {
                         ("starting", 0)
@@ -1136,7 +1166,170 @@ impl Servers {
                     state,
                     next_start_unix_ms,
                     quick_exits: instance.quick_exits(),
+                    memory: measured.current(instance.pid()),
+                    exits: self.history.of(instance.index()),
                 }
+            })
+            .collect()
+    }
+
+    /// The pids of the instances that have a process, each the leader
+    /// of the group that is measured for it.
+    pub fn pids(&self) -> Vec<u32> {
+        self.supervisor
+            .instances()
+            .filter_map(supervisor::Instance::pid)
+            .collect()
+    }
+
+    /// Hold each instance's process group to these limits from now on.
+    pub fn set_limits(&mut self, limits: crate::instance_memory::Limits) {
+        self.limits = limits;
+    }
+
+    /// Take a measure of the instances' process groups (issue 996), and
+    /// stop one over its limits (issue 1014), with what that did for
+    /// the event stream.
+    pub fn measured(&mut self, sizes: &std::collections::HashMap<u32, u64>) -> Vec<Report> {
+        let now = std::time::Instant::now();
+        let mut over = Vec::new();
+
+        for (position, (watch, instance)) in self
+            .memory
+            .iter_mut()
+            .zip(self.supervisor.instances())
+            .enumerate()
+        {
+            let pid = instance.pid();
+
+            if let Some(found) = watch.take(pid, sizes, &self.limits, instance.stopping(), now) {
+                over.push((position, found));
+            }
+        }
+
+        over.into_iter()
+            .filter_map(|(position, found)| self.stop_at(position, found))
+            .collect()
+    }
+
+    /// Stop the instance with `index` for its memory, as the memory guard
+    /// asks (issue 1014), when its process still has `pid`: it is taken
+    /// out of service and stopped with the shutdown timeout, and the
+    /// restart policy judges the exit as a failure.
+    pub fn stop_for_memory(
+        &mut self,
+        index: u32,
+        pid: u32,
+        over: crate::instance_memory::Over,
+    ) -> Option<Report> {
+        let position = self
+            .supervisor
+            .instances()
+            .position(|instance| instance.index() == index && instance.pid() == Some(pid))?;
+
+        self.stop_at(position, over)
+    }
+
+    /// Stop the instance at `position` for its memory, unless it is
+    /// already being stopped.
+    fn stop_at(&mut self, position: usize, over: crate::instance_memory::Over) -> Option<Report> {
+        let instance = self.supervisor.instances().nth(position)?;
+        let (index, pid) = (instance.index(), instance.pid());
+
+        if pid.is_none() || instance.stopping() {
+            return None;
+        }
+
+        *self.memory_stops.entry(over.label()).or_default() += 1;
+        self.alive[position] = Alive::default();
+
+        // Out of service at once, with no probe until its next process
+        // is there.
+
+        self.starting[position] = Starting {
+            marked: true,
+            pid,
+            probe: None,
+        };
+        self.supervisor
+            .fail_for_memory(position, Instant::now() + self.stop_grace, over.failure());
+
+        Some(Report {
+            kind: MEMORY_EVENT,
+            level: "warning",
+            message: over.event(index),
+            outcome: None,
+            index: Some(index),
+            change: supervisor::Change::None,
+        })
+    }
+
+    /// The instances stopped for memory since the daemon started or took
+    /// the release over, by reason: `hard_limit`, `soft_limit` or
+    /// `container_memory`.
+    pub fn memory_stops(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.memory_stops
+            .iter()
+            .map(|(reason, count)| (*reason, *count))
+    }
+
+    /// What the node's budget counts the instances at (issue 1014): each
+    /// with a process at its hard limit, else what it measures, else its
+    /// soft limit, else nothing until it has been measured.
+    pub fn budget_memory(&self) -> u64 {
+        self.supervisor
+            .instances()
+            .zip(&self.memory)
+            .filter(|(instance, _)| instance.pid().is_some())
+            .map(|(instance, watch)| self.limits.budget_size(watch.current(instance.pid())))
+            .sum()
+    }
+
+    /// What each instance with a process holds as last measured: its
+    /// index, its pid and its size, 0 before it has been measured.
+    pub fn memory(&self) -> Vec<(u32, u32, u64)> {
+        self.supervisor
+            .instances()
+            .zip(&self.memory)
+            .filter_map(|(instance, watch)| {
+                let pid = instance.pid()?;
+                let size = watch.current(Some(pid)).unwrap_or(0);
+                Some((instance.index(), pid, size))
+            })
+            .collect()
+    }
+
+    /// The instances as the memory guard sees them, `owner` being the
+    /// release as `app@release`. The only instance in service, when
+    /// there is one, is marked as the last to be stopped (issue 1014).
+    pub fn holders(&self, owner: &str) -> Vec<crate::guard::Holder> {
+        let in_service: Vec<u32> = self
+            .supervisor
+            .instances()
+            .zip(&self.starting)
+            .filter(|(instance, starting)| {
+                instance.pid().is_some() && !instance.stopping() && !starting.marked
+            })
+            .map(|(instance, _)| instance.index())
+            .collect();
+        let stopping: Vec<u32> = self
+            .supervisor
+            .instances()
+            .filter(|instance| instance.stopping())
+            .map(supervisor::Instance::index)
+            .collect();
+
+        self.memory()
+            .into_iter()
+            .map(|(index, pid, size)| crate::guard::Holder {
+                kind: crate::guard::HolderKind::Server,
+                owner: owner.to_owned(),
+                index,
+                pid,
+                size,
+                measure: crate::instance_memory::MEASURE,
+                last: in_service == [index],
+                stopping: stopping.contains(&index),
             })
             .collect()
     }
