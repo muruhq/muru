@@ -357,6 +357,11 @@ pub const FAMILIES: &[Family] = &[
         help: "Exits a service's instances made themselves, by outcome: clean or failed.",
     },
     Family {
+        name: "muru_service_memory_bytes",
+        kind: Kind::Gauge,
+        help: "What the process group of a service's instance holds, by measure: pss on Linux, rss elsewhere.",
+    },
+    Family {
         name: "muru_service_start_time_seconds",
         kind: Kind::Gauge,
         help: "When the process of a service's instance was started, in seconds since the epoch.",

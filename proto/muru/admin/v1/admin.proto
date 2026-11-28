@@ -1767,6 +1767,8 @@ message ServiceInstance {
   uint64 next_start_unix_ms = 5;    // for an instance in backoff, when its next start is due; 0 otherwise
   uint32 quick_exits = 6;           // its exits and failed starts in a row, each within stable_after of its start
   repeated ServiceExit exits = 7;   // its last exits, oldest first, as the daemon has seen them since it started
+  optional uint64 memory_bytes = 8; // what its process group holds, as last measured; absent before it has been
+  string memory_measure = 9;        // the measure memory_bytes is in: pss on Linux, rss elsewhere
 }
 
 // An exit an instance made by itself.

@@ -15,8 +15,8 @@ use crate::model::ReleaseSpec;
 pub struct Budget {
     /// Worker processes and managed server instances.
     pub workers: Option<u32>,
-    /// Bytes of memory for the hosts, the workers and managed server
-    /// instances.
+    /// Bytes of memory for the hosts, the workers, managed server
+    /// instances and services.
     pub memory: Option<u64>,
     /// CPU cores for the workers.
     pub cpu: Option<f64>,

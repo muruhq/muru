@@ -68,7 +68,7 @@ impl Watch {
             spool,
             report,
         };
-        watch.refresh(&[], &[]);
+        watch.refresh(&[], &[], &[]);
         watch
     }
 
@@ -124,9 +124,14 @@ impl Watch {
     }
 
     /// One memory check: the limits read again, a change said, and the
-    /// guard's decision on the workers' last reports and the
-    /// replacements for memory under way.
-    pub fn check(&mut self, workers: &[WorkerStatus], replacing: &[MemoryReplacement]) -> Action {
+    /// guard's decision on the workers' last reports, the replacements
+    /// for memory under way and the services' instances.
+    pub fn check(
+        &mut self,
+        workers: &[WorkerStatus],
+        replacing: &[MemoryReplacement],
+        holders: &[guard::Holder],
+    ) -> Action {
         let now = self.limits.again();
         let changes = now.changes(&self.limits);
 
@@ -148,12 +153,17 @@ impl Watch {
             }
         }
 
-        self.refresh(workers, replacing)
+        self.refresh(workers, replacing, holders)
     }
 
     /// Read what is used, run the guard when there is a memory limit,
     /// and update the report.
-    fn refresh(&mut self, workers: &[WorkerStatus], replacing: &[MemoryReplacement]) -> Action {
+    fn refresh(
+        &mut self,
+        workers: &[WorkerStatus],
+        replacing: &[MemoryReplacement],
+        holders: &[guard::Holder],
+    ) -> Action {
         let memory = self.limits.memory();
         let mut workers = self.workers(workers);
 
@@ -175,7 +185,7 @@ impl Watch {
         let hosts = self.host_rss.unwrap_or(0);
 
         let action = match memory {
-            Some(memory) => self.guard.check(memory, &workers, &[], hosts),
+            Some(memory) => self.guard.check(memory, &workers, holders, hosts),
             None => Action::Nothing,
         };
 
@@ -183,7 +193,7 @@ impl Watch {
             &self.limits,
             memory,
             workers.iter().map(|worker| worker.size).sum(),
-            0,
+            holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
         ));

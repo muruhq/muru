@@ -393,7 +393,7 @@ cpu = 6
 | Key | Limit |
 | --- | --- |
 | `workers` | Worker processes, and managed server instances, across every release |
-| `memory` | Memory for the hosts, their workers and managed server instances |
+| `memory` | Memory for the hosts, their workers, managed server instances and services |
 | `cpu` | CPU cores the workers use |
 
 Each limit is off when it is left out, except that `memory` and `cpu`
@@ -410,8 +410,9 @@ at what its group's workers measure, its proportional set size and the
 CPU it uses, and before any has reported at the group's
 `memory.soft_limit`, else at the mean of the node's workers.
 On Linux each host counts at its own memory too. A [managed
-server](managed-servers.md#memory)'s instance counts at what its process
-group measures, and as nothing before it has been measured.
+server](managed-servers.md#memory)'s instance and a
+[service](services.md#memory)'s count at what their process groups
+measure, and as nothing before they have been measured.
 `muructl daemon status` shows what is held:
 
 ```console

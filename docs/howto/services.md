@@ -218,6 +218,25 @@ stopped as a stop stops it, and that counts as a failure and a quick
 exit, so the restart policy decides what follows, as for an instance
 that was not ready in time.
 
+## Memory
+
+Every five seconds each instance is measured: what its process group
+holds, the instance's own process and every process it starts in its
+group. On Linux the measure is the proportional set size, each page
+shared between processes counted in part by every process that maps it,
+so pages a service's own processes share are counted once over the
+group. On macOS it is the resident size, shown as `rss`.
+
+`muructl service status` gives each instance's memory, `memory_bytes`
+and `memory_measure` in its JSON, and `muru_service_memory_bytes` gives
+it as a metric. The node's [memory budget](scaling.md#the-nodes-budget)
+counts each instance at what it measures, and as nothing before it has
+been measured. In a container with a memory limit, the [memory
+guard](containers.md#the-memory-guard) counts the instances among what
+holds the container's memory, and when an instance holds more than any
+worker while the container is short, its warning names the instance.
+This is the same under `muructl serve` and `muructl run`.
+
 ## When an instance exits
 
 The `restart` table says what happens. It is the table a [managed HTTP
@@ -327,10 +346,10 @@ restart      always, 1s to 60s, stable after 60s
 readiness    tcp 127.0.0.1:91{index}0 within 60s
 stop         INT, killed after 10s
 log          /var/log/muru/services/thumbnailer.log
-instance 0   running, pid 61002, up 2d 1h
-instance 1   running, pid 61003, up 2d 1h
+instance 0   running, pid 61002, up 2d 1h, 38MB pss
+instance 1   running, pid 61003, up 2d 1h, 41MB pss
 instance 2   backoff, starting again in 22s after 7 quick exits in a row
-instance 3   running, pid 61005, up 2d 1h
+instance 3   running, pid 61005, up 2d 1h, 37MB pss
 
 last exits of instance 2
   09:39:16  exited with exit status: 1 after 1s
@@ -341,7 +360,8 @@ last exits of instance 2
 
 The `user` line is there when the table names one. The times an
 instance ran for are as the daemon saw them, which it does once a
-second.
+second. An instance's memory is given once it has been
+[measured](#memory).
 
 The last five exits of each instance are listed, and are kept when the
 daemon restarts. The [events](events.md) have every one.
@@ -569,6 +589,7 @@ The subject of each event is the service's name.
 | `muru_service_restarts_total` | counter | service | starts that followed an exit |
 | `muru_service_exits_total` | counter | service, outcome | exits the program made: `clean` or `failed` |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the instance's process started |
+| `muru_service_memory_bytes` | gauge | service, instance, measure | what the instance's process group holds: `pss` on Linux, `rss` elsewhere |
 
 ## A project's services
 
@@ -777,9 +798,6 @@ run table, turns that off, and `--services worker` picks some.
 
 - A process an instance starts in a session of its own is not stopped
   with it.
-
-- Nothing limits a service's memory or counts it against the node's
-  budget.
 
 - Services start in no stated order, and one cannot name another that
   it needs.

@@ -1909,8 +1909,8 @@ pub struct Budget {
     /// Worker processes and managed server instances; off when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
-    /// Memory for the hosts, the workers and managed server instances, as
-    /// a size such as 12GB. Omitted,
+    /// Memory for the hosts, the workers, managed server instances and
+    /// services, as a size such as 12GB. Omitted,
     /// it is the daemon's cgroup's memory.max less a headroom of 10% (at
     /// least 128MB), read at each decision, and off without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5440,6 +5440,8 @@ pub fn service_status(
                         message: message.clone(),
                     })
                     .collect(),
+                memory_bytes: instance.memory,
+                memory_measure: crate::instance_memory::MEASURE.to_owned(),
             })
             .collect(),
     }

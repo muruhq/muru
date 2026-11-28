@@ -100,7 +100,7 @@ The `[daemon.budget]` table: what the releases on the node may hold between them
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `cpu` | number |  | CPU cores the workers use, as measured. Omitted, it is the quota of the daemon's cgroup's cpu.max, read at each decision, and off without one. |
-| `memory` | string |  | Memory for the hosts, the workers and managed server instances, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
+| `memory` | string |  | Memory for the hosts, the workers, managed server instances and services, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
 | `workers` | integer |  | Worker processes and managed server instances; off when omitted. |
 
 (config-daemon-dashboard)=

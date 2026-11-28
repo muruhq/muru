@@ -107,6 +107,8 @@ pub struct RunServices {
     /// Whether a name given by the choice starts a service that does not
     /// start automatically.
     named: Vec<String>,
+    /// When the services' instances were last measured (issue 1008).
+    measured_at: Option<std::time::Instant>,
 }
 
 /// The services as the loop and the admin socket share them.
@@ -279,6 +281,7 @@ impl RunServices {
     /// service that was removed is forgotten once nothing of it runs.
     pub async fn check(&mut self) -> Vec<(String, Report)> {
         let mut reports = Vec::new();
+        self.measure();
 
         for (name, service) in &mut self.services {
             reports.extend(
@@ -292,6 +295,33 @@ impl RunServices {
 
         self.services.retain(|_, service| !service.gone());
         reports
+    }
+
+    /// Measure the process groups of every service's instances, in one
+    /// reading of the system for them all, every
+    /// `instance_memory::INTERVAL` (issue 1008).
+    fn measure(&mut self) {
+        let now = std::time::Instant::now();
+
+        if self.measured_at.is_some_and(|at| {
+            now.saturating_duration_since(at) < muru_controller::instance_memory::INTERVAL
+        }) {
+            return;
+        }
+
+        self.measured_at = Some(now);
+
+        let pids: Vec<u32> = self.services.values().flat_map(Service::pids).collect();
+        let sizes = muru_controller::instance_memory::measure(&pids);
+
+        for service in self.services.values_mut() {
+            service.measured(&sizes);
+        }
+    }
+
+    /// The services' instances as the memory guard sees them.
+    pub fn holders(&self) -> Vec<muru_controller::guard::Holder> {
+        self.services.values().flat_map(Service::holders).collect()
     }
 
     /// Each service as `muructl service list` gives it.

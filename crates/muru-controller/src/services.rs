@@ -805,6 +805,9 @@ pub struct InstanceStatus {
     /// Its last exits, oldest first: when, Unix milliseconds, and what
     /// was said.
     pub exits: Vec<(u64, String)>,
+    /// What its process group held when it was last measured, by
+    /// [`crate::instance_memory::MEASURE`]; none before it has been.
+    pub memory: Option<u64>,
 }
 
 /// A service as `service list` and `status` give it.
@@ -869,6 +872,9 @@ pub struct Service {
     probes: BTreeMap<u32, Probe>,
     /// Each instance's last exits, by index.
     history: BTreeMap<u32, VecDeque<(u64, String)>>,
+    /// What each instance's process group held when it was last
+    /// measured, by index (issue 1008).
+    memory: BTreeMap<u32, crate::instance_memory::Measured>,
     /// The instances a restart one at a time has still to reach, and the
     /// one it is at.
     rolling: VecDeque<u32>,
@@ -967,6 +973,7 @@ impl Service {
             overlap_until: None,
             probes,
             history,
+            memory: BTreeMap::new(),
             rolling: VecDeque::new(),
             rolling_at: None,
             held,
@@ -1805,6 +1812,10 @@ impl Service {
                     .get(&instance.index())
                     .map(|exits| exits.iter().cloned().collect())
                     .unwrap_or_default(),
+                memory: crate::instance_memory::current(
+                    self.memory.get(&instance.index()).copied(),
+                    instance.pid(),
+                ),
             })
             .collect();
 
@@ -1828,6 +1839,59 @@ impl Service {
                 .unwrap_or_default(),
             instances,
         }
+    }
+
+    /// The pids of the instances that have a process, each the leader
+    /// of the group that is measured for it.
+    pub fn pids(&self) -> Vec<u32> {
+        self.supervisor
+            .instances()
+            .filter_map(supervisor::Instance::pid)
+            .collect()
+    }
+
+    /// Take a measure of the instances' process groups (issue 1008).
+    pub fn measured(&mut self, sizes: &std::collections::HashMap<u32, u64>) {
+        self.memory = self
+            .supervisor
+            .instances()
+            .filter_map(|instance| {
+                crate::instance_memory::take(instance.pid(), sizes)
+                    .map(|measured| (instance.index(), measured))
+            })
+            .collect();
+    }
+
+    /// What each instance with a process holds as last measured: its
+    /// index, its pid and its size, 0 before it has been measured.
+    pub fn memory(&self) -> Vec<(u32, u32, u64)> {
+        self.supervisor
+            .instances()
+            .filter_map(|instance| {
+                let pid = instance.pid()?;
+                let size = crate::instance_memory::current(
+                    self.memory.get(&instance.index()).copied(),
+                    Some(pid),
+                )
+                .unwrap_or(0);
+                Some((instance.index(), pid, size))
+            })
+            .collect()
+    }
+
+    /// The instances as the memory guard sees them.
+    pub fn holders(&self) -> Vec<crate::guard::Holder> {
+        self.memory()
+            .into_iter()
+            .map(|(index, pid, size)| crate::guard::Holder {
+                kind: crate::guard::HolderKind::Service,
+                owner: self.setting.name.clone(),
+                index,
+                pid,
+                size,
+                measure: crate::instance_memory::MEASURE,
+            })
+            .collect()
     }
 
     /// The exits the instances made themselves that this daemon has

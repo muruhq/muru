@@ -1181,6 +1181,22 @@ impl Servers {
             .collect()
     }
 
+    /// The instances as the memory guard sees them, `owner` being the
+    /// release as `app@release`.
+    pub fn holders(&self, owner: &str) -> Vec<crate::guard::Holder> {
+        self.memory()
+            .into_iter()
+            .map(|(index, pid, size)| crate::guard::Holder {
+                kind: crate::guard::HolderKind::Server,
+                owner: owner.to_owned(),
+                index,
+                pid,
+                size,
+                measure: crate::instance_memory::MEASURE,
+            })
+            .collect()
+    }
+
     /// The instances as a record for the next daemon.
     pub fn record(&self) -> ServersRecord {
         ServersRecord {

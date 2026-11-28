@@ -6025,7 +6025,9 @@ async fn run_with(
                     continue;
                 };
 
-                match watch.check(&last_workers, &last_replacing) {
+                let holders = services.lock().await.holders();
+
+                match watch.check(&last_workers, &last_replacing, &holders) {
                     muru_controller::guard::Action::Replace { group, index, pid, reason, .. } => {
                         // Section 13.9: a group with a policy above its
                         // fewest workers is scaled in by the worker.

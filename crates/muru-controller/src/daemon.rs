@@ -6578,6 +6578,25 @@ impl Daemon {
                 }
             }
 
+            // Issue 1008: what each instance's process group holds.
+
+            for instance in &status.instances {
+                let Some(size) = instance.memory else {
+                    continue;
+                };
+
+                let index = instance.index.to_string();
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_memory_bytes",
+                    &[
+                        ("service", name.as_str()),
+                        ("instance", index.as_str()),
+                        ("measure", crate::instance_memory::MEASURE),
+                    ],
+                    size as f64,
+                ));
+            }
+
             for (state, count) in states {
                 samples.push(muru_edge::metrics::Sample::new(
                     "muru_service_instances",
@@ -13550,8 +13569,8 @@ impl Daemon {
     }
 
     /// Issues 996 and 1008: every `instance_memory::INTERVAL`, measure
-    /// the process group of each managed server instance, in one reading
-    /// of the system for them all.
+    /// the process group of each managed server instance and each
+    /// service instance, in one reading of the system for them all.
     fn measure_supervised(&mut self) {
         let now = Instant::now();
 
@@ -13569,6 +13588,11 @@ impl Daemon {
             .values()
             .filter_map(|running| running.backend.servers())
             .flat_map(Servers::pids)
+            .chain(
+                self.services
+                    .values()
+                    .flat_map(crate::services::Service::pids),
+            )
             .collect();
         let sizes = crate::instance_memory::measure(&pids);
 
@@ -13576,6 +13600,10 @@ impl Daemon {
             if let Backend::Servers(servers) = &mut running.backend {
                 servers.measured(&sizes);
             }
+        }
+
+        for service in self.services.values_mut() {
+            service.measured(&sizes);
         }
     }
 
@@ -13606,7 +13634,18 @@ impl Daemon {
             used.memory += starting.reserved;
         }
 
+        used.memory += self.services_memory();
         used
+    }
+
+    /// Issue 1008: what the services hold against the node's memory
+    /// budget, each instance at what its process group measures.
+    fn services_memory(&self) -> u64 {
+        self.services
+            .values()
+            .flat_map(crate::services::Service::memory)
+            .map(|(_, _, size)| size)
+            .sum()
     }
 
     /// Section 7.9: grant each group of each release with a host its
@@ -13653,6 +13692,8 @@ impl Daemon {
         for starting in self.starting.values() {
             used.memory += starting.reserved;
         }
+
+        used.memory += self.services_memory();
 
         let mut granted: HashMap<(String, String), BTreeMap<String, crate::budget::Surge>> =
             HashMap::new();
@@ -14124,20 +14165,15 @@ impl Daemon {
         let mut holders = Vec::new();
 
         for ((app, id), running) in &self.running {
-            let Some(servers) = running.backend.servers() else {
-                continue;
-            };
-
-            for (index, pid, size) in servers.memory() {
-                holders.push(crate::guard::Holder {
-                    kind: crate::guard::HolderKind::Server,
-                    owner: format!("{app}@{id}"),
-                    index,
-                    pid,
-                    size,
-                    measure: crate::instance_memory::MEASURE,
-                });
+            if let Some(servers) = running.backend.servers() {
+                holders.extend(servers.holders(&format!("{app}@{id}")));
             }
+        }
+
+        // Issue 1008: the services, likewise.
+
+        for service in self.services.values() {
+            holders.extend(service.holders());
         }
 
         self.guard_checked = Some((now, Duration::from_millis(interval.max(250))));

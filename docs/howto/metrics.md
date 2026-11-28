@@ -90,6 +90,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_service_up` | gauge | service | 1 when every instance of the service is `running`, else 0 |
 | `muru_service_restarts_total` | counter | service | starts of the service's instances that followed an exit the program made, since the daemon started or took the service over |
 | `muru_service_exits_total` | counter | service, outcome | exits the service's instances made themselves: `clean` (a status its `restart.success_exit_codes` names) or `failed` |
+| `muru_service_memory_bytes` | gauge | service, instance, measure | what the process group of a service's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |

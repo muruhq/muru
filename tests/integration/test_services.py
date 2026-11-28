@@ -141,6 +141,24 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     kinds = {log["name"]: (log["kind"], log["orphaned"]) for log in logs}
     assert kinds["services/worker.log"] == ("service", False)
 
+    # Issue 1008: each instance's process group is measured, and shown.
+
+    def measured() -> list[int]:
+        return [
+            instance["memory_bytes"] or 0
+            for instance in services(daemon)["worker"]["instance_list"]
+        ]
+
+    wait_for(lambda: all(size > 0 for size in measured()))
+    measure = "pss" if sys.platform == "linux" else "rss"
+    shown = daemon.muructl("service", "status", "worker").stdout
+    assert f" {measure}\n" in shown, shown
+    metrics = daemon.muructl("metrics").stdout
+    assert (
+        f'muru_service_memory_bytes{{service="worker",instance="0",measure="{measure}"}} '
+        in metrics
+    )
+
     # A rotation of the log is followed: what is written next is in the
     # new file.
 
