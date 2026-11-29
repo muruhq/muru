@@ -2,9 +2,10 @@
 sections 14.5 and 15.2).
 
 Client threads send requests on kept-alive connections, as real clients do,
-for as long as a scenario deploys, rolls back, drains or restarts the daemon
-underneath them, and count what came back: every status, every connection
-error and the slowest request. A scenario then asserts that nothing failed.
+with a body when one is given, for as long as a scenario deploys, rolls
+back, drains or restarts the daemon underneath them, and count what came
+back: every status, every connection error and the slowest request. A
+scenario then asserts that nothing failed.
 
 A kept-alive connection the server has closed between requests is retried
 once on a new connection, as browsers, curl and most HTTP libraries do
@@ -40,10 +41,14 @@ class Load:
         path: str = "/",
         clients: int = 4,
         headers: dict[str, str] | None = None,
+        method: str = "GET",
+        body: bytes | None = None,
     ) -> None:
         self.port = port
         self.path = path
         self.headers = headers or {}
+        self.method = method
+        self.body = body
         self.statuses: Counter[int] = Counter()
         self.errors: Counter[str] = Counter()
         self.retried = 0
@@ -154,7 +159,7 @@ class Load:
                 started = time.monotonic()
 
                 try:
-                    connection.request("GET", self.path, headers=self.headers)
+                    connection.request(self.method, self.path, self.body, headers=self.headers)
                     response = connection.getresponse()
                     response.read()
                     self._record(response.status, None, time.monotonic() - started)

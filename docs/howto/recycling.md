@@ -132,7 +132,10 @@ workers' sockets, gives them to the edge, and the host removes the
 second names. A request the edge sends the old worker, over a connection
 it already had to it, at the moment that worker is told to stop is not
 started by the worker, which says so, and the edge sends it to the new
-worker.
+worker. That includes a request whose body the edge was sending as it
+arrived, and a gRPC call, while what had been sent of the body or the
+call's messages was no more than 1 MiB; one with more is answered 502
+`worker_unavailable`, or UNAVAILABLE for a gRPC call.
 
 A worker whose request runs past the [hard timeout](timeouts.md) takes
 the same path, except that it leaves routing before its replacement is

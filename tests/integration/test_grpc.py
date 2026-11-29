@@ -18,6 +18,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Iterator
 from concurrent import futures
 from dataclasses import dataclass
@@ -478,3 +480,58 @@ upstream = 'grpcio'
     finally:
         daemon.stop()
         upstream.stop(None)
+
+
+def test_calls_fail_none_while_workers_are_replaced_with_the_daemon_stopped(
+    service: Service, tmp_path: Path
+) -> None:
+    """Issue 993: a call a worker did not start, because it closed the
+    connection as it stopped or answered that it is stopping, goes again
+    to the worker that replaces it, unary and client streaming alike."""
+
+    daemon = start_daemon(tmp_path)
+
+    try:
+        assert (
+            daemon.deploy("svc", service.project, "--processes", "2", "--max-requests", "300")
+            == "muru: release svc@r1 is ready and serving"
+        )
+        assert "detached" in daemon.muructl("daemon", "stop").stdout
+        daemon.process.wait(timeout=30)
+        log = daemon.base / "logs" / "apps" / "svc" / "r1.log"
+        failed: list[str] = []
+        stop = threading.Event()
+
+        def calls(streaming: bool) -> None:
+            stub = service.rpc.GreeterStub(grpc.insecure_channel(f"127.0.0.1:{daemon.port}"))
+
+            while not stop.is_set():
+                names = [service.pb.Hello(name="a" * 2000), service.pb.Hello(name="b")]
+
+                try:
+                    if streaming:
+                        stub.Total(iter(names), timeout=10)
+                    else:
+                        stub.SayHello(names[1], timeout=10)
+                except grpc.RpcError as error:
+                    failed.append(f"{error.code().name}: {error.details()}")
+
+        clients = [threading.Thread(target=calls, args=(index % 2 == 0,)) for index in range(4)]
+
+        for client in clients:
+            client.start()
+
+        deadline = time.monotonic() + 60
+
+        while log.read_text(errors="replace").count("worker.recycled: ") < 6:
+            assert time.monotonic() < deadline, "the workers were not replaced"
+            time.sleep(0.1)
+
+        stop.set()
+
+        for client in clients:
+            client.join()
+
+        assert failed == []
+    finally:
+        start_daemon(tmp_path, run_dir=daemon.run_dir, port=daemon.port).stop(shutdown=True)
