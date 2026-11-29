@@ -22,7 +22,8 @@ use crate::host::Identity;
 use crate::model::{CommandRun, CommandSpec, now_unix_ms};
 
 /// How long a command told to stop, at its timeout or when its caller
-/// goes away, gets before its session is killed.
+/// goes away, gets before its session is killed, unless it declares its
+/// own `stop_timeout` or the run names one (issue 997).
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// How often a stopping command's session is checked for processes left
@@ -105,6 +106,12 @@ impl CommandRequest {
     }
 }
 
+/// The grace a run's request names in place of the command's own, from
+/// `--stop-timeout` (issue 997); none when it names none.
+pub fn requested_stop_timeout(request: &pb::RunCommandRequest) -> Option<Duration> {
+    (request.stop_timeout_ms > 0).then(|| Duration::from_millis(request.stop_timeout_ms))
+}
+
 /// The declared commands running now that run one at a time, by
 /// application and name.
 static EXCLUSIVE: LazyLock<Mutex<BTreeSet<(String, String)>>> =
@@ -170,6 +177,10 @@ pub struct Prepared {
     pub log: Option<PathBuf>,
     /// How long it may run before it is stopped; no limit when absent.
     pub timeout: Option<Duration>,
+    /// How long its session has after SIGTERM, however it is stopped,
+    /// before it is killed: `STOP_GRACE` unless the command or the run
+    /// names another.
+    pub stop_timeout: Duration,
     /// The declared command's name, whose last run is recorded; none for
     /// a one-off command.
     pub declared: Option<String>,
@@ -489,6 +500,9 @@ pub fn declared(
         argv,
         env,
         timeout: command.timeout_ms.map(Duration::from_millis),
+        stop_timeout: command
+            .stop_timeout_ms
+            .map_or(STOP_GRACE, Duration::from_millis),
         declared: Some(command.name.clone()),
         exclusive: command.exclusive,
         inputs: describe_inputs(command, values),
@@ -793,28 +807,19 @@ impl Stopper {
 }
 
 /// Start the command and stream what it writes. An exclusive command
-/// already running for the application is refused.
+/// already running for the application is refused. A stopped command's
+/// session gets its `stop_timeout` before it is killed.
 pub fn run(prepared: Prepared, record: Arc<dyn Record>) -> Result<Running, String> {
-    run_with_grace(prepared, record, STOP_GRACE)
+    start(prepared, record).map(|(running, _, _)| running)
 }
 
-/// `run`, with the grace period a stopped command's session gets before
-/// it is killed.
-fn run_with_grace(
-    prepared: Prepared,
-    record: Arc<dyn Record>,
-    grace: Duration,
-) -> Result<Running, String> {
-    start(prepared, record, grace).map(|(running, _, _)| running)
-}
-
-/// `run_with_grace`, and the task that runs the command to its end, with
-/// the run's id where runs are kept.
+/// `run`, and the task that runs the command to its end, with the run's
+/// id where runs are kept.
 fn start(
     prepared: Prepared,
     record: Arc<dyn Record>,
-    grace: Duration,
 ) -> Result<(Running, tokio::task::JoinHandle<()>, Option<u64>), String> {
+    let grace = prepared.stop_timeout;
     let secrets = SecretFiles(prepared.secrets.clone());
     let run = record.begin(&prepared)?;
 
@@ -869,12 +874,20 @@ const KILLED_WAIT: Duration = Duration::from_secs(3);
 #[derive(Clone, Default)]
 pub struct Underway(Arc<Mutex<Runs>>);
 
+/// A command under way: its stopper, the task that runs it to its end,
+/// its run's id where runs are kept, and its grace after SIGTERM.
+struct Kept {
+    stopper: Stopper,
+    supervised: tokio::task::JoinHandle<()>,
+    run: Option<u64>,
+    grace: Duration,
+}
+
 /// The commands under way, and whether the shutdown has begun.
 #[derive(Default)]
 struct Runs {
-    /// Each command's stopper and the task that runs it to its end, with
-    /// its run's id where runs are kept.
-    runs: Vec<(Stopper, tokio::task::JoinHandle<()>, Option<u64>)>,
+    /// Each command under way.
+    runs: Vec<Kept>,
     /// The stoppers of the commands `stop_all` is stopping, for
     /// `kill_all`.
     stopping: Vec<Stopper>,
@@ -896,10 +909,15 @@ impl Underway {
             return Err("commands are not started while shutting down".to_owned());
         }
 
-        let (running, supervised, run) = start(prepared, record, STOP_GRACE)?;
-        runs.runs
-            .retain(|(_, supervised, _)| !supervised.is_finished());
-        runs.runs.push((running.stopper, supervised, run));
+        let grace = prepared.stop_timeout;
+        let (running, supervised, run) = start(prepared, record)?;
+        runs.runs.retain(|kept| !kept.supervised.is_finished());
+        runs.runs.push(Kept {
+            stopper: running.stopper,
+            supervised,
+            run,
+            grace,
+        });
         Ok(running.output)
     }
 
@@ -911,11 +929,11 @@ impl Underway {
         let found = underway
             .runs
             .iter()
-            .find(|(_, supervised, id)| *id == Some(run) && !supervised.is_finished());
+            .find(|kept| kept.run == Some(run) && !kept.supervised.is_finished());
 
         match found {
-            Some((stopper, _, _)) => {
-                stopper.stop(why);
+            Some(kept) => {
+                kept.stopper.stop(why);
                 true
             }
             None => false,
@@ -924,31 +942,38 @@ impl Underway {
 
     /// Stop every command under way because of `why`, such as "muructl
     /// serve shut down", and wait for them to end. Each session gets
-    /// SIGTERM, and SIGKILL at the end of the grace period or at
-    /// `deadline`, whichever comes first.
-    pub async fn stop_all(&self, why: &str, deadline: tokio::time::Instant) {
+    /// SIGTERM, and SIGKILL at the end of its own grace period or at
+    /// `deadline`, whichever comes first; with no deadline, a shutdown
+    /// with no budget, each has its whole grace period.
+    pub async fn stop_all(&self, why: &str, deadline: Option<tokio::time::Instant>) {
         let mut runs = {
             let mut underway = self.0.lock().expect("commands under way poisoned");
             underway.closed = true;
             let runs = std::mem::take(&mut underway.runs);
-            underway.stopping = runs.iter().map(|(stopper, _, _)| stopper.clone()).collect();
+            underway.stopping = runs.iter().map(|kept| kept.stopper.clone()).collect();
             runs
         };
 
-        for (stopper, _, _) in &runs {
-            stopper.stop(why);
+        // Each command's own grace ends its stop; the deadline is past
+        // the longest of them when nothing else bounds the shutdown.
+
+        let longest = runs.iter().map(|kept| kept.grace).max().unwrap_or_default();
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + longest);
+
+        for kept in &runs {
+            kept.stopper.stop(why);
         }
 
-        for (_, supervised, _) in &mut runs {
-            let _ = tokio::time::timeout_at(deadline, supervised).await;
+        for kept in &mut runs {
+            let _ = tokio::time::timeout_at(deadline, &mut kept.supervised).await;
         }
 
         // What is still running at the deadline is killed, and given a
         // moment to end.
 
-        for (stopper, supervised, _) in &runs {
-            if !supervised.is_finished() {
-                stopper.kill();
+        for kept in &runs {
+            if !kept.supervised.is_finished() {
+                kept.stopper.kill();
             }
         }
 
@@ -957,9 +982,9 @@ impl Underway {
 
         let killed_by = tokio::time::Instant::now() + KILLED_WAIT;
 
-        for (_, supervised, _) in &mut runs {
-            if !supervised.is_finished() {
-                let _ = tokio::time::timeout_at(killed_by, supervised).await;
+        for kept in &mut runs {
+            if !kept.supervised.is_finished() {
+                let _ = tokio::time::timeout_at(killed_by, &mut kept.supervised).await;
             }
         }
     }
@@ -972,7 +997,7 @@ impl Underway {
         for stopper in underway
             .runs
             .iter()
-            .map(|(stopper, _, _)| stopper)
+            .map(|kept| &kept.stopper)
             .chain(&underway.stopping)
         {
             stopper.kill();
@@ -1220,8 +1245,9 @@ async fn supervise(
             _ = child.wait(), if !exited && (stopping.is_some() || !streams_open) => {
                 exited = true;
 
-                if stopping.is_none() {
-                    break;
+                match &stopping {
+                    Some(stopping) => stopping.leader_gone(pid),
+                    None => break,
                 }
             }
             () = sleep_until(kill_at), if kill_at.is_some() => {
@@ -1309,9 +1335,12 @@ fn command_run(
     }
 }
 
-/// A stop of the command under way: its session has been sent SIGTERM,
-/// and is sent SIGKILL at the end of the grace period if anything is left
-/// of it by then.
+/// A stop of the command under way (issue 1016): its own process has
+/// been sent SIGTERM, what is left of its session is sent SIGTERM once
+/// that process has gone, and the session is sent SIGKILL at the end of
+/// the grace period if anything is left of it by then. A worker's main
+/// process so stops its pool itself, as it would as a container's only
+/// process, and a shell's children are still asked to stop.
 struct Stopping {
     /// When the session is sent SIGKILL.
     kill_at: tokio::time::Instant,
@@ -1320,13 +1349,25 @@ struct Stopping {
 }
 
 impl Stopping {
-    /// Send the command's session SIGTERM and start the grace period.
+    /// Send the command's own process SIGTERM and start the grace period.
     fn start(pid: u32, child: &mut tokio::process::Child, grace: Duration) -> Self {
-        signal_session(pid, child, libc::SIGTERM);
+        if pid == 0 {
+            let _ = child.start_kill();
+        } else {
+            crate::host::signal_process(pid, libc::SIGTERM);
+        }
 
         Stopping {
             kill_at: tokio::time::Instant::now() + grace,
             killed_at: None,
+        }
+    }
+
+    /// The command's own process has been reaped: send what is left of
+    /// its session SIGTERM, unless it has been killed already.
+    fn leader_gone(&self, pid: u32) {
+        if self.killed_at.is_none() && session_left(pid) {
+            crate::host::signal_group(pid, libc::SIGTERM);
         }
     }
 
@@ -1606,6 +1647,7 @@ mod tests {
             identity: None,
             log: Some(log),
             timeout: None,
+            stop_timeout: STOP_GRACE,
             declared: None,
             exclusive: false,
             inputs: String::new(),
@@ -1804,6 +1846,7 @@ mod tests {
                 input("note"),
             ],
             timeout_ms: None,
+            stop_timeout_ms: None,
             exclusive: false,
             schedule: None,
             before_fork: false,
@@ -1938,6 +1981,7 @@ mod tests {
         ];
         command.env = vec![("PASSWORD".to_owned(), "{password}".to_owned())];
         command.timeout_ms = Some(5_000);
+        command.stop_timeout_ms = Some(40_000);
         let given = BTreeMap::from([
             ("username".to_owned(), "bob".to_owned()),
             ("password".to_owned(), "correcthorse".to_owned()),
@@ -1949,6 +1993,7 @@ mod tests {
         assert_eq!(ready.label, "add-user");
         assert_eq!(ready.declared.as_deref(), Some("add-user"));
         assert_eq!(ready.timeout, Some(Duration::from_secs(5)));
+        assert_eq!(ready.stop_timeout, Duration::from_secs(40));
         assert!(
             ready
                 .env
@@ -2145,6 +2190,21 @@ mod tests {
     /// Long enough for a run to end that should, short of LONG_GRACE.
     const ENDS_IN: Duration = Duration::from_secs(10);
 
+    /// Start the command with this grace after SIGTERM.
+    fn run_with_grace(
+        prepared: Prepared,
+        record: Arc<dyn Record>,
+        grace: Duration,
+    ) -> Result<Running, String> {
+        run(
+            Prepared {
+                stop_timeout: grace,
+                ..prepared
+            },
+            record,
+        )
+    }
+
     #[tokio::test]
     async fn a_command_that_ignores_sigterm_is_killed_when_its_caller_asks() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -2304,6 +2364,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sigterm_goes_to_the_command_first_and_to_its_session_once_it_has_gone() {
+        // Issue 1016: a worker's main process stops its pool itself, so a
+        // member of its session hears of the stop only once it has gone.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let heard = dir.path().join("heard");
+        let member = dir.path().join("member.pid");
+        let script = format!(
+            "trap 'echo command >> {heard}; sleep 0.5; echo command-done >> {heard}; exit 0' TERM; \
+             sh -c 'trap \"echo member >> {heard}; exit 0\" TERM; echo $$ > {member}; \
+             while :; do sleep 0.1; done' & \
+             while :; do sleep 0.1; done",
+            heard = heard.display(),
+            member = member.display(),
+        );
+        let running = run_with_grace(
+            prepared(&["sh", "-c", &script], dir.path().join("r1.log")),
+            recorded(),
+            LONG_GRACE,
+        )
+        .expect("started");
+        let pid = pid_in(&member).await;
+
+        running.stopper.stop("muructl got SIGTERM");
+        let messages = tokio::time::timeout(ENDS_IN, collect(running.output))
+            .await
+            .expect("the run ended before the grace period did");
+
+        let last = messages.last().expect("a last message");
+        assert_eq!(last.exit_code, 0, "{}", last.message);
+        assert_eq!(
+            std::fs::read_to_string(&heard).expect("what was heard"),
+            "command\ncommand-done\nmember\n"
+        );
+        assert!(gone(pid).await);
+    }
+
+    #[tokio::test]
     async fn a_process_that_left_the_session_does_not_hold_up_the_run() {
         let dir = tempfile::tempdir().expect("a directory");
         let escaped = dir.path().join("escaped.pid");
@@ -2374,7 +2472,7 @@ mod tests {
         underway
             .stop_all(
                 "muructl serve shut down",
-                tokio::time::Instant::now() + Duration::from_millis(300),
+                Some(tokio::time::Instant::now() + Duration::from_millis(300)),
             )
             .await;
         assert!(stopping.elapsed() < STOP_GRACE, "{:?}", stopping.elapsed());
@@ -2424,7 +2522,7 @@ mod tests {
                 underway
                     .stop_all(
                         "muructl run shut down",
-                        tokio::time::Instant::now() + LONG_GRACE,
+                        Some(tokio::time::Instant::now() + LONG_GRACE),
                     )
                     .await;
             })

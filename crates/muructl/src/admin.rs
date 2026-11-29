@@ -10857,6 +10857,11 @@ pub struct RunExecArgs {
     #[arg(long, requires = "target")]
     detach: bool,
 
+    /// How long the command has after SIGTERM, when it is stopped, before
+    /// it is killed (default: 10s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
+    stop_timeout: Option<std::time::Duration>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -10874,6 +10879,7 @@ pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
         release,
         argv: args.command,
         detach: args.detach,
+        stop_timeout_ms: stop_timeout_ms(args.stop_timeout),
         ..Default::default()
     };
 
@@ -11294,11 +11300,34 @@ pub struct CommandRunArgs {
     #[arg(long, requires = "target")]
     detach: bool,
 
+    /// How long the command has after SIGTERM, when it is stopped, before
+    /// it is killed, in place of the command's stop_timeout.
+    #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
+    stop_timeout: Option<std::time::Duration>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
     #[command(flatten)]
     project: crate::project_commands::ProjectArgs,
+}
+
+/// Parse a run's --stop-timeout: a duration longer than nothing.
+fn parse_stop_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let grace = muru_config::parse_duration(text)?;
+
+    if grace.is_zero() {
+        return Err("the stop timeout must be longer than nothing".to_owned());
+    }
+
+    Ok(grace)
+}
+
+/// A run's --stop-timeout as its request carries it: 0 for none.
+fn stop_timeout_ms(grace: Option<std::time::Duration>) -> u64 {
+    grace.map_or(0, |grace| {
+        u64::try_from(grace.as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 /// Parse NAME=VALUE for --input and --secret-input.
@@ -11483,6 +11512,7 @@ pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
         inputs,
         secret_inputs,
         detach: args.detach,
+        stop_timeout_ms: stop_timeout_ms(args.stop_timeout),
         ..Default::default()
     };
 
@@ -11629,11 +11659,16 @@ async fn run_own(
 ) -> anyhow::Result<i32> {
     use tokio::signal::unix::{SignalKind, signal};
 
+    let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
     let request = muru_controller::commands::CommandRequest::from_message(request)
         .map_err(anyhow::Error::msg)?;
     let context = crate::project_commands::own(project, &request).await?;
-    let prepared =
+    let mut prepared =
         crate::project_commands::prepare(&context, request).map_err(anyhow::Error::msg)?;
+
+    if let Some(grace) = stop_timeout {
+        prepared.stop_timeout = grace;
+    }
 
     // The signals are taken before the command starts, so none that comes
     // once it has is missed.
@@ -14378,6 +14413,7 @@ tls = { ca = "ca.pem" }
                 identity: None,
                 log: None,
                 timeout: None,
+                stop_timeout: muru_controller::commands::STOP_GRACE,
                 declared: None,
                 exclusive: false,
                 inputs: String::new(),

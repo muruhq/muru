@@ -185,6 +185,7 @@ A command an application declares, the `[tool.muru.commands.NAME]` or `[app.NAME
 | `inputs` | table of tables, {ref}`[app.NAME.release.ID.commands.NAME.inputs.NAME] <config-deployment-app-name-release-id-commands-name-inputs-name>` |  | The values the command takes, by name. |
 | `run` | array of strings |  | The program and its arguments, run without a shell, with `{name}` where an input's value goes; `python` is the release's interpreter. |
 | `schedule` | table, {ref}`[app.NAME.release.ID.commands.NAME.schedule] <config-deployment-app-name-release-id-commands-name-schedule>` |  | When the daemon runs the command by itself, with the application's current release: by a cron expression, when the daemon starts from nothing, or both. A command with a schedule needs a `timeout`. |
+| `stop_timeout` | string | `"10s"` | How long a run that is stopped, at its `timeout`, by a signal or by what runs it shutting down, has after SIGTERM before it is killed. |
 | `timeout` | string |  | How long it may run before it is stopped, for example 10m; no limit when absent. |
 
 (config-deployment-app-name-release-id-commands-name-inputs-name)=

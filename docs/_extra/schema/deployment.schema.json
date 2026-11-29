@@ -684,6 +684,11 @@
           "$ref": "#/$defs/CommandSchedule",
           "description": "When the daemon runs the command by itself, with the application's current release: by a cron expression, when the daemon starts from nothing, or both. A command with a schedule needs a `timeout`."
         },
+        "stop_timeout": {
+          "default": "10s",
+          "description": "How long a run that is stopped, at its `timeout`, by a signal or by what runs it shutting down, has after SIGTERM before it is killed.",
+          "type": "string"
+        },
         "timeout": {
           "description": "How long it may run before it is stopped, for example 10m; no limit when absent.",
           "type": "string"

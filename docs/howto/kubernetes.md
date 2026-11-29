@@ -363,6 +363,92 @@ spec:
 the daemon does. As for a migration's Job, give the CronJob the
 environment variables and secrets the Deployment's containers have.
 
+## A background worker
+
+A background worker, such as Celery, RQ or Dramatiq, runs as a
+Deployment of its own from the application's image. Declare it as a
+[command](commands.md) of the project, with no `timeout`, so that it
+runs until it is stopped:
+
+```toml
+[tool.muru.commands.worker]
+description = "Process background tasks"
+run = ["celery", "-A", "shop", "worker", "--loglevel", "info"]
+stop_timeout = "25s"
+```
+
+The Deployment runs the command as its container's command:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-worker
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: shop-worker}
+  template:
+    metadata:
+      labels: {app: shop-worker}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: registry.example.com/shop:1.4.2
+          command: ["muructl", "command", "run", "worker"]
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - muructl exec -- celery -A shop inspect ping --destination celery@$HOSTNAME
+            periodSeconds: 60
+            timeoutSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+```
+
+The pieces, in turn:
+
+- **The command.** With no application named and nothing serving in the
+  pod, `muructl` runs the command itself, with the image's interpreter
+  and the project's `[tool.muru.env]` variables, as it runs a
+  [migration](#migrations), for as long as the command runs. A worker
+  that exits ends the container with its status, and Kubernetes starts
+  it again.
+
+- **The same settings as the web side.** Give the worker the environment
+  variables, secrets and volumes the web Deployment's containers have:
+  it reads the same settings, reaches the same broker and database and,
+  with `MURU_SERVE_DATA_DIR`, uses the same [data
+  directory](#keeping-data). The shutdown delay and budget of `muructl
+  serve` do not apply to it; its stop is the command's own, below.
+
+- **Probes.** The worker takes no requests, so it has no readiness or
+  startup probe, and nothing in `muructl` answers on a port in its pod.
+  A liveness probe, if it has one, is the worker's own check as an exec
+  probe. `muructl exec` runs the check with the worker's interpreter and
+  environment, here Celery's `inspect ping` of this pod's worker, which
+  Celery names after the pod's host name.
+
+- **Stopping.** On SIGTERM, `muructl` sends SIGTERM to the worker's own
+  process, which stops its pool itself: Celery's warm shutdown lets the
+  tasks under way finish. What is left once the command's
+  `stop_timeout` has passed is killed, after 10 seconds when the command
+  sets none. Set it inside `terminationGracePeriodSeconds`, here 25
+  seconds of 30, since the kubelet's SIGKILL at the end of the pod's
+  grace ends `muructl` and the worker together. [Stopping a
+  command](commands.md#stopping-a-command) has the details.
+
+- **Scaling.** `replicas` sets how many workers run, apart from the web
+  Deployment's: `kubectl scale deployment/shop-worker --replicas 5`
+  changes it without touching the web side.
+
 ## Looking inside a pod
 
 `muructl` in the container reaches `muructl serve` through its run

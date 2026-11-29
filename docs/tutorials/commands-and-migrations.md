@@ -345,7 +345,8 @@ run 7 of backup for catalog@r2
 ```
 
 `command stop` sends the run SIGTERM, then SIGKILL ten seconds later if
-it is still there.
+it is still there, or once the command's `stop_timeout` has passed when
+it sets one.
 
 ## It outlives the daemon
 

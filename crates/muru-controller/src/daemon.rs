@@ -3285,17 +3285,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let (why, commands_deadline) = if drain_on_exit {
         (
             "the daemon shut down",
-            Instant::now() + daemon.shutdown.budget,
+            Some(Instant::now() + daemon.shutdown.budget),
         )
     } else {
-        (
-            "the daemon stopped",
-            Instant::now() + crate::commands::STOP_GRACE,
-        )
+        ("the daemon stopped", None)
     };
 
     let stopping_commands = tokio::spawn(async move {
-        underway.stop_all(why, commands_deadline.into()).await;
+        underway
+            .stop_all(why, commands_deadline.map(Into::into))
+            .await;
     });
 
     if drain_on_exit {
@@ -9131,6 +9130,7 @@ impl Daemon {
             identity,
             log: Some(self.host_log(app, id)),
             timeout: None,
+            stop_timeout: crate::commands::STOP_GRACE,
             declared: None,
             exclusive: false,
             inputs: String::new(),

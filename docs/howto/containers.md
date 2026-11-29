@@ -886,6 +886,11 @@ docker run --rm --env-file shop.env registry.example.com/shop:1.0.0 \
     muructl command run migrate
 ```
 
+A background worker for a queue runs the same way, as a container's
+command for as long as it runs: [a background
+worker](kubernetes.md#a-background-worker) shows one as a Kubernetes
+Deployment of its own.
+
 ## Stopping
 
 muructl is the container's process 1 and runs as an init of its own, as

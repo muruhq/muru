@@ -454,7 +454,8 @@ struct RelayRunArgs {
     #[arg(long, value_name = "NUMBER", default_value_t = libc::SIGTERM)]
     stop_signal: i32,
 
-    /// Send the stop signal to the process's whole group.
+    /// Send the stop signal to the process's whole group, rather than to
+    /// the process and, once it has gone, to what is left of its group.
     #[arg(long)]
     stop_group: bool,
 
@@ -6295,15 +6296,12 @@ async fn run_with(
     // and none is left running.
 
     let (verb, commands_deadline) = match &serve {
-        Some(mode) => ("serve", Instant::now() + mode.shutdown.budget),
+        Some(mode) => ("serve", Some(Instant::now() + mode.shutdown.budget)),
         None if muru_controller::shutdown::is_main_process() => (
             "run",
-            Instant::now() + muru_controller::shutdown::DEFAULT_BUDGET,
+            Some(Instant::now() + muru_controller::shutdown::DEFAULT_BUDGET),
         ),
-        None => (
-            "run",
-            Instant::now() + muru_controller::commands::STOP_GRACE,
-        ),
+        None => ("run", None),
     };
 
     let mut stopping_commands = {
@@ -6313,7 +6311,7 @@ async fn run_with(
             commands
                 .stop_all(
                     &format!("muructl {verb} shut down"),
-                    commands_deadline.into(),
+                    commands_deadline.map(Into::into),
                 )
                 .await;
         })

@@ -808,6 +808,10 @@ pub struct CommandSpec {
     /// How long it may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// How long a run that is stopped has after SIGTERM before it is
+    /// killed; the default grace when absent (issue 997).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_ms: Option<u64>,
     /// One run at a time for the application.
     #[serde(default)]
     pub exclusive: bool,
@@ -960,6 +964,10 @@ pub struct RunRecord {
     pub inputs: String,
     /// How long it may run, in milliseconds; 0 for no limit.
     pub timeout_ms: u64,
+    /// How long it has after SIGTERM before it is killed, in
+    /// milliseconds; 0 for the default grace, as a run recorded before
+    /// the store kept it has (issue 997).
+    pub stop_timeout_ms: u64,
     /// When it started.
     pub started_unix_ms: u64,
     /// When it ended; 0 while it is under way.

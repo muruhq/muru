@@ -121,7 +121,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | bytecode | release, variant | redirect | 8.2 |
-| commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, not exclusive; inputs optional and not secret | 9.12 |
+| commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 
 ## C.3 Error statuses and reasons
 

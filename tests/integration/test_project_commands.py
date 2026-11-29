@@ -46,6 +46,11 @@ exclusive = true
 [tool.muru.commands.slow]
 run = ['python', 'tasks.py', 'hold', 'tidy']
 timeout = '1s'
+
+[tool.muru.commands.stubborn]
+run = ['python', 'tasks.py', 'hold', 'stubborn']
+timeout = '1s'
+stop_timeout = '3s'
 """
 
 TASKS = """import os
@@ -74,13 +79,17 @@ if __name__ == "__main__":
         sys.exit(int(sys.argv[3]))
 
     # A stop is noted before the signal does what it would have done, or,
-    # tidying up, before the command exits with 0.
+    # tidying up, before the command exits with 0; a stubborn command
+    # holds on until it is killed.
 
     def stopped(signum, frame):
         Path("hold.stopped").write_text(signal.Signals(signum).name)
 
         if "tidy" in sys.argv:
             sys.exit(0)
+
+        if "stubborn" in sys.argv:
+            return
 
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
@@ -186,7 +195,13 @@ def test_a_command_runs_on_its_own_when_nothing_serves_the_project(
     assert listed.stdout.startswith(f"app, the project in {project.resolve()}"), listed.stdout
     assert "greet: Say something" in listed.stdout and "last run" not in listed.stdout
     as_json = json.loads(muructl(runtime, project, "command", "list", "--json").stdout)
-    assert [entry["name"] for entry in as_json["commands"]] == ["greet", "hold", "report", "slow"]
+    assert [entry["name"] for entry in as_json["commands"]] == [
+        "greet",
+        "hold",
+        "report",
+        "slow",
+        "stubborn",
+    ]
 
     # A declared command runs with the project's interpreter, its
     # environment and its directory, and muructl exits with its status.
@@ -266,6 +281,22 @@ def test_a_command_runs_on_its_own_when_nothing_serves_the_project(
     assert (project / "hold.stopped").read_text() == "SIGTERM"
     (project / "hold.pid").unlink()
     (project / "hold.stopped").unlink()
+
+    # Issue 997: a command past SIGTERM is killed once its stop_timeout
+    # has passed, here three seconds after its timeout, and a run's
+    # --stop-timeout takes the place of the command's.
+
+    def killed_after(*flags: str) -> int:
+        ran = muructl(runtime, project, "command", "run", "stubborn", *flags, *python)
+        assert ran.returncode == 128 + signal.SIGKILL, ran.stderr
+        assert "ran past its timeout of 1s; it was killed by signal 9 after " in ran.stderr
+        assert (project / "hold.stopped").read_text() == "SIGTERM"
+        (project / "hold.pid").unlink()
+        (project / "hold.stopped").unlink()
+        return int(ran.stderr.rsplit(" after ", 1)[1].strip().removesuffix("s"))
+
+    assert 4 <= killed_after() <= 6
+    assert 2 <= killed_after("--stop-timeout", "1s") <= 3
 
     held = subprocess.Popen(
         command(runtime, project, "command", "run", "hold", *python),

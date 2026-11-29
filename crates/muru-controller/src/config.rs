@@ -5032,6 +5032,23 @@ pub fn resolve_commands(
             .map_err(|error| format!("{what}: timeout: {error}"))?
             .map(|timeout| timeout.as_millis() as u64);
 
+        // Issue 997: the grace a run has after SIGTERM, whatever stops
+        // it. None at all would be a kill at once, so it is refused.
+
+        let stop_timeout_ms = match table.stop_timeout.as_deref() {
+            Some(text) => {
+                let grace = muru_config::parse_duration(text)
+                    .map_err(|error| format!("{what}: stop_timeout: {error}"))?;
+
+                if grace.is_zero() {
+                    return Err(format!("{what}: stop_timeout must be longer than nothing"));
+                }
+
+                Some(grace.as_millis() as u64)
+            }
+            None => None,
+        };
+
         let schedule = table
             .schedule
             .as_ref()
@@ -5074,6 +5091,7 @@ pub fn resolve_commands(
             env: table.env.clone().into_iter().collect(),
             inputs,
             timeout_ms,
+            stop_timeout_ms,
             exclusive: table.exclusive.unwrap_or(false) || before_fork || before_promote,
             schedule,
             before_fork,
@@ -5212,6 +5230,9 @@ fn commands_table_from(
                     .collect(),
                 timeout: command
                     .timeout_ms
+                    .map(|ms| muru_config::format_duration(Duration::from_millis(ms))),
+                stop_timeout: command
+                    .stop_timeout_ms
                     .map(|ms| muru_config::format_duration(Duration::from_millis(ms))),
                 exclusive: command.exclusive.then_some(true),
                 schedule: command
@@ -10372,6 +10393,7 @@ inputs.pw = { secret = true }
             description = "Apply migrations"
             run = ["python", "manage.py", "migrate"]
             timeout = "10m"
+            stop_timeout = "45s"
             exclusive = true
 
             [add-user]
@@ -10392,6 +10414,8 @@ inputs.pw = { secret = true }
             .collect();
         assert_eq!(names, ["add-user", "backup", "migrate"]);
         assert_eq!(commands[2].timeout_ms, Some(600_000));
+        assert_eq!(commands[2].stop_timeout_ms, Some(45_000));
+        assert_eq!(commands[1].stop_timeout_ms, None);
         assert!(commands[2].exclusive);
         assert_eq!(commands[1].call.as_deref(), Some("shop.ops:backup"));
 
@@ -10405,6 +10429,10 @@ inputs.pw = { secret = true }
         assert!(refused("[m]\ndescription = 'nothing'").contains("give run"));
         assert!(refused("[m]\ncall = 'shop.ops'").contains("is not module:function"));
         assert!(refused("[m]\nrun = ['x']\ntimeout = 'soon'").contains("timeout"));
+        assert!(
+            refused("[m]\nrun = ['x']\nstop_timeout = '0s'")
+                .contains("stop_timeout must be longer than nothing")
+        );
         assert!(refused("[m]\nrun = ['x', '{who}']").contains("{who} names no input"));
         assert!(
             refused("[m]\nrun = ['x', '{pw}']\ninputs.pw = { secret = true }")

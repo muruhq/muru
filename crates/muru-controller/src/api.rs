@@ -1736,6 +1736,7 @@ impl Admin for Service {
         let requested_by = requested_by(&request);
         let request = request.into_inner();
         let detach = request.detach;
+        let stop_timeout = crate::commands::requested_stop_timeout(&request);
         let app = request.app.clone();
         let release = self.current_release(&app, &request.release)?;
         let command = crate::commands::CommandRequest::from_message(request)
@@ -1756,10 +1757,14 @@ impl Admin for Service {
             })
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?;
-        let prepared = done_rx
+        let mut prepared = done_rx
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::failed_precondition)?;
+
+        if let Some(grace) = stop_timeout {
+            prepared.stop_timeout = grace;
+        }
 
         // Issue 688: a detached run is started under a relay of its own
         // and answered with its id at once.
