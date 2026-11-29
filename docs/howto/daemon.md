@@ -1433,7 +1433,8 @@ a terminal; SIGTERM or an interrupt detaches it the same way, and
 daemon to exit. The [systemd
 guide](systemd.md) has the unit and what it does. Commands find the
 daemon through its admin socket: `--socket` or `MURU_SOCKET`, else a
-development run whose project is the current directory, else one started
+`muructl serve` in the run directory, else a development run or a
+`muructl serve` whose project is the current directory, else one started
 from the current directory, else the daemon's socket in the runtime
 directory, else the one development run listening; with several runs and
 no daemon the command lists them, each with the `--instance` value that

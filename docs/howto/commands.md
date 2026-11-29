@@ -451,14 +451,21 @@ the exit status and stopping work as they do for a release's command.
 Where the command runs depends on what is running:
 
 - **Through `muructl run` or `muructl serve`.** When a development run
-  of the project is up, or `muructl serve` is running in the container,
-  the command runs through it. Its output joins that process's output,
-  prefixed `[command NAME]`, so the terminal, the container's log and
-  `muructl logs` show it, and its start and end are printed as
+  of the project is up, or `muructl serve` is running in the container
+  or for the project, the command runs through it. A serve is found in
+  the run directory (`MURU_RUN_DIR`, else `/run/muru`), and, from the
+  project's directory or the directory it was started from, wherever
+  its own run directory is. `--instance NAME` or `MURU_INSTANCE` runs the
+  command through the instance it names, as `--socket` or `MURU_SOCKET`
+  does, and is refused when that instance is not running. Its output
+  joins that process's output, prefixed `[command NAME]`, so the
+  terminal, the container's log and `muructl logs` show it, and its
+  start and end are printed as
   `command.started`, `command.finished` and `command.failed` lines.
   Under `muructl serve --log-format json` each line is a record of kind
   `command`, with the command's name in its `command` field.
   `MURU_RELEASE` names the release that serves, `r1` and so on.
+
 - **By `muructl` itself.** When nothing serves the project, `muructl`
   starts the command and waits for it. Nothing else needs to be running,
   which is what a Kubernetes Job, an init container, a Helm hook or a
@@ -468,7 +475,10 @@ Where the command runs depends on what is running:
   a migration run beside `muructl run` migrates the database it serves,
   unless `MURU_SERVE_DATA_DIR`, `MURU_SERVE_MEDIA_DIR`,
   `MURU_SERVE_UPLOADS_DIR` or `MURU_SERVE_STATIC_DIR` names another, as
-  in a container where they name its volumes.
+  in a container where they name its volumes. When a serve or
+  development run of the project is running but does not answer,
+  `muructl` says so on standard error, with the `--instance` value that
+  reaches it, and runs the command itself.
 
 `--chdir DIR` names the project from another directory, as it does for
 `muructl run`. A command `muructl` runs itself finds the rest as

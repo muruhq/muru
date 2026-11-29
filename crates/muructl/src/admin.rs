@@ -466,6 +466,47 @@ pub fn running_instances() -> Vec<muru_controller::registry::Record> {
     records
 }
 
+/// The live serves and development runs of `project`, or started from
+/// `here`, in the instance registries (issue 1019), wherever their run
+/// directories are, the newest last.
+fn project_instances(
+    project: &Path,
+    here: Option<&Path>,
+) -> Vec<muru_controller::registry::Record> {
+    running_instances()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                muru_controller::registry::Kind::Serve
+                    | muru_controller::registry::Kind::Run
+                    | muru_controller::registry::Kind::Detour
+            )
+        })
+        .filter(|record| {
+            record.project.as_deref() == Some(project)
+                || here.is_some_and(|here| record.started_from.as_deref() == Some(here))
+        })
+        .collect()
+}
+
+/// The serves of `project`, or started from `here`, as discovery takes
+/// them beside the development runs (issue 1019).
+fn project_serves(project: &Path, here: Option<&Path>) -> Vec<crate::run_admin::RunInfo> {
+    project_instances(project, here)
+        .iter()
+        .filter(|record| record.kind == muru_controller::registry::Kind::Serve)
+        .filter_map(crate::run_admin::RunInfo::from_record)
+        .collect()
+}
+
+/// The directory a command runs in, as discovery compares it.
+fn current_directory() -> Option<PathBuf> {
+    std::env::current_dir()
+        .and_then(|directory| directory.canonicalize())
+        .ok()
+}
+
 /// The running instance `wanted` selects (section 13.8, issue 868): by
 /// its name, tag, the start of its ID, its label or its application, as
 /// [`muru_controller::selector`] decides, with its endpoint and the value
@@ -541,6 +582,14 @@ fn not_running(wanted: &str) -> Option<String> {
 }
 
 impl SocketArgs {
+    /// Whether the command line or the environment names what to reach:
+    /// `--socket`, `--instance`, `MURU_SOCKET` or `MURU_INSTANCE`.
+    pub fn names_what_to_reach(&self) -> bool {
+        self.given_socket().is_some()
+            || self.locations.instance.is_some()
+            || instance_variable().is_some()
+    }
+
     /// The socket the command line or `MURU_SOCKET` names, if either does.
     pub fn given_socket(&self) -> Option<PathBuf> {
         self.socket.clone().or_else(|| {
@@ -762,6 +811,23 @@ impl SocketArgs {
             return Some(serve_socket);
         }
 
+        // Issue 1019: a serve of the project wherever its run directory
+        // is, the newest that answers, as the registry has it; started
+        // from the current directory counts when no project is named.
+
+        let here = current_directory().filter(|_| !named);
+
+        let mut serves = project_serves(project, here.as_deref());
+        serves.sort_by_key(|serve| serve.started_unix_ms);
+
+        if let Some(serve) = serves
+            .into_iter()
+            .rev()
+            .find(|serve| answers(&serve.socket))
+        {
+            return Some(serve.socket);
+        }
+
         crate::run_admin::runs(&self.locations.resolve().run.path)
             .into_iter()
             .find(|run| run.project == project && answers(&run.socket))
@@ -865,10 +931,16 @@ impl SocketArgs {
         let locations = self.locations.resolve();
         let daemon = locations.admin_socket();
         let daemon_listening = daemon.exists() && !muru_controller::client::left_behind(&daemon);
-        let runs = crate::run_admin::runs(&locations.run.path);
-        let here = std::env::current_dir()
-            .and_then(|directory| directory.canonicalize())
-            .ok();
+        let here = current_directory();
+        let mut runs = crate::run_admin::runs(&locations.run.path);
+
+        // Issue 1019: a serve of this directory's project, or started
+        // from it, is found through the registry wherever its run
+        // directory came from, and taken as a run of the project is.
+
+        if let Some(here) = &here {
+            runs.extend(project_serves(here, Some(here)));
+        }
 
         let records = running_instances();
         let reach = |run: &crate::run_admin::RunInfo| reach_run(&run.socket, &records);
@@ -992,9 +1064,16 @@ fn discovered(
         let note = (!others.is_empty()).then(|| {
             let others: Vec<String> = others.iter().rev().map(|run| reach(run)).collect();
 
+            // A serve among them makes them instances rather than runs.
+
+            let what = if mine.iter().any(|run| run.serve) {
+                "instances"
+            } else {
+                "development runs"
+            };
+
             format!(
-                "{} development runs of this project are listening; reaching the newest, {} \
-                 {}; {} {}",
+                "{} {what} of this project are listening; reaching the newest, {} {}; {} {}",
                 mine.len(),
                 newest.app,
                 newest.on(),
@@ -10904,9 +10983,9 @@ enum Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    /// With an application named, the daemon; with none, the socket
-    /// given, else a muructl serve or development run of the project
-    /// that answers, else this command itself.
+    /// With an application named, the daemon; with none, the socket or
+    /// instance given, else a muructl serve or development run of the
+    /// project that answers, else this command itself.
     fn find(
         target: Option<&'a str>,
         socket: &SocketArgs,
@@ -10926,22 +11005,44 @@ impl<'a> Place<'a> {
             });
         }
 
-        if let Some(given) = socket.given_socket() {
+        // Issue 1020: --instance and MURU_INSTANCE choose where the
+        // command runs as --socket and MURU_SOCKET do, and one that is not
+        // running is an error.
+
+        if socket.names_what_to_reach() {
             return Ok(Self::Socket {
-                socket: client::Endpoint::unix(given),
+                socket: socket.choose()?,
                 target: None,
             });
         }
 
-        Ok(
-            match socket.serving(&project.project(), project.chdir.is_some()) {
-                Some(socket) => Self::Socket {
-                    socket: client::Endpoint::unix(socket),
-                    target: None,
-                },
-                None => Self::Own(project),
-            },
-        )
+        let directory = project.project();
+
+        if let Some(socket) = socket.serving(&directory, project.chdir.is_some()) {
+            return Ok(Self::Socket {
+                socket: client::Endpoint::unix(socket),
+                target: None,
+            });
+        }
+
+        // Issue 1019: a serve or run of the project that is running but
+        // could not be reached is said, since the command then runs here,
+        // outside it.
+
+        let here = current_directory().filter(|_| project.chdir.is_none());
+
+        if let Some(record) = project_instances(&directory, here.as_deref()).last() {
+            let handle = muru_controller::selector::handle(record, &running_instances());
+
+            muru_common::muru_eprintln!(
+                "{} is running for this project but did not answer; running the command here, \
+                 outside it; pass --instance {handle}, or --socket with its admin socket, to run \
+                 it there",
+                record.describe()
+            );
+        }
+
+        Ok(Self::Own(project))
     }
 
     /// The application and release to ask for: those named, or none,
@@ -14061,6 +14162,7 @@ tls = { ca = "ca.pem" }
             started_from: None,
             listen: "127.0.0.1:8080".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from(socket),
             runtime: Vec::new(),
             started_unix_ms: 0,
@@ -14109,6 +14211,7 @@ tls = { ca = "ca.pem" }
             started_from: None,
             listen: format!("127.0.0.1:{port}"),
             detour: false,
+            serve: false,
             socket: PathBuf::from(format!("/user/runs/{port}/admin.sock")),
             runtime: Vec::new(),
             started_unix_ms,
@@ -14140,6 +14243,31 @@ tls = { ca = "ca.pem" }
             "{note}"
         );
 
+        // A serve of the project among them is an instance, not a run
+        // (issue 1019).
+
+        let beside = [
+            RunInfo {
+                serve: true,
+                ..run(8080, 1_000)
+            },
+            run(8090, 2_000),
+        ];
+        let found = super::discovered(
+            &beside,
+            Some(Path::new("/work/shop")),
+            PathBuf::from("/user/admin.sock"),
+            true,
+            None,
+            &reach,
+        )
+        .expect("found");
+        let note = found.note.expect("a note");
+        assert!(
+            note.starts_with("2 instances of this project are listening;"),
+            "{note}"
+        );
+
         // One run is reached quietly.
 
         let one = super::discovered(
@@ -14167,6 +14295,7 @@ tls = { ca = "ca.pem" }
             started_from: Some(PathBuf::from("/work")),
             listen: "127.0.0.1:18380".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from("/user/runs/18380/admin.sock"),
             runtime: Vec::new(),
             started_unix_ms: 0,
@@ -14177,6 +14306,7 @@ tls = { ca = "ca.pem" }
             started_from: Some(PathBuf::from("/elsewhere")),
             listen: "127.0.0.1:18381".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from("/user/runs/18381/admin.sock"),
             ..shop.clone()
         };
