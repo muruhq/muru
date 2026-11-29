@@ -1044,6 +1044,10 @@ pub struct RunInfo {
     /// (section 13.12).
     #[serde(default)]
     pub detour: bool,
+    /// Whether it is a muructl serve's, which discovery finds beside the
+    /// development runs of its project (issue 1019).
+    #[serde(default)]
+    pub serve: bool,
     /// The admin socket.
     pub socket: PathBuf,
     /// The runtime library directories the run uses, which `muructl
@@ -1086,6 +1090,7 @@ impl RunInfo {
 
         Some(Self {
             detour,
+            serve: record.kind == muru_controller::registry::Kind::Serve,
             pid: record.pid,
             app: record.app.clone()?,
             project: record.project.clone()?,
@@ -1259,13 +1264,20 @@ impl Registration {
             .map(|listener| listener.configured.clone())
             .unwrap_or_default();
 
+        // Issue 1019: the directory it was started from finds it, as a
+        // run's does, wherever its run directory is.
+
+        let started_from = std::env::current_dir()
+            .and_then(|directory| directory.canonicalize())
+            .ok();
         let info = RunInfo {
             pid: std::process::id(),
             app: app.to_owned(),
             project: project.to_path_buf(),
-            started_from: None,
+            started_from: started_from.clone(),
             listen,
             detour: false,
+            serve: true,
             socket: socket.to_path_buf(),
             runtime: Vec::new(),
             started_unix_ms: crate::admin::now_unix_ms(),
@@ -1288,6 +1300,7 @@ impl Registration {
         );
         record.app = Some(app.to_owned());
         record.project = Some(project.to_path_buf());
+        record.started_from = started_from;
         record.listeners = listeners;
 
         Ok(Self {

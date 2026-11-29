@@ -30,6 +30,12 @@ development run alone.
 request records as one tree. The others are left to a framework's own
 instrumentation, whose request boundary keeps its own settings.
 
+``grpc_boundary`` gives the gRPC dispatcher a boundary to open around
+each call (issue 856), with the data keys of wrapture-instrumentation's
+gRPC server aspect, since grpcio's server, which the aspect hooks, never
+runs in a worker. It is recorded whenever tracing is on: gRPC under Muru
+has no framework of its own to own the boundary instead.
+
 Shutdown is wrapture's own: its atexit hook delivers what is owed, and
 Muru runs the atexit callbacks in each worker as it stops.
 """
@@ -39,10 +45,11 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from typing import Any
 
-__all__ = ["configure", "load_started", "worker_started", "wrap_application"]
+__all__ = ["configure", "grpc_boundary", "load_started", "worker_started", "wrap_application"]
 
 # The settings Muru gives the module: the configuration file, if named,
 # and the entry points to wrap.
@@ -208,6 +215,69 @@ def wrap_application(context: Any, target: Any, application: Any, interface: str
         return wrapture.WSGIMiddleware(application, label=target.spec)
 
     return wrapture.ASGIMiddleware(application, label=target.spec)
+
+
+class GrpcBoundary:
+    """The ``server`` block one gRPC call records as, the root of its tree.
+
+    ``block`` is wrapture's block, which the dispatcher enters itself, so
+    the event's path names the dispatcher's function that runs the call.
+    Its label is the method's path without the leading slash, its data
+    the aspect's keys (``system``, ``service``, ``operation`` and
+    ``client``), and the call's string metadata is joined, so a
+    ``traceparent`` there makes the call part of the caller's trace.
+    ``ended`` records the status the call ends with as ``code``.
+    """
+
+    def __init__(
+        self,
+        wrapture: Any,
+        path: str,
+        metadata: Iterable[tuple[str, str | bytes]],
+        client: str | None,
+    ) -> None:
+        service, _, operation = path.lstrip("/").rpartition("/")
+        data: dict[str, Any] = {"system": "grpc", "operation": operation or path}
+
+        if service:
+            data["service"] = service
+
+        if client:
+            data["client"] = client
+
+        joins = {str(name): value for name, value in metadata if isinstance(value, str)}
+        self._wrapture = wrapture
+        self.block: AbstractContextManager[Any] = wrapture.block(
+            path.lstrip("/"), category="server", data=data, joins=joins
+        )
+
+    def ended(self, code: str) -> None:
+        """Record the status the call ends with, by its name."""
+
+        self._wrapture.annotate(code=code)
+
+
+GrpcBoundaries = Callable[[str, Iterable[tuple[str, str | bytes]], str | None], GrpcBoundary]
+
+
+def grpc_boundary() -> GrpcBoundaries | None:
+    """Return what opens each gRPC call's boundary.
+
+    None when the release is not traced or its configuration was not
+    applied.
+    """
+
+    if _applied is None:
+        return None
+
+    wrapture = _wrapture()
+
+    def boundary(
+        path: str, metadata: Iterable[tuple[str, str | bytes]], client: str | None
+    ) -> GrpcBoundary:
+        return GrpcBoundary(wrapture, path, metadata, client)
+
+    return boundary
 
 
 def _wrapture() -> Any:

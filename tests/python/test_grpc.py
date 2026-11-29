@@ -9,6 +9,8 @@ import argparse
 import asyncio
 import os
 import sysconfig
+import threading
+import types
 from typing import Any
 
 import pytest
@@ -106,7 +108,12 @@ def test_metadata_and_messages_follow_the_wire_formats() -> None:
 
 
 def run_call(
-    server: _grpc.Server, path: str, messages: list[bytes], kind: str = "grpc"
+    server: _grpc.Server,
+    path: str,
+    messages: list[bytes],
+    kind: str = "grpc",
+    boundary: Any = None,
+    headers: list[tuple[bytes, bytes]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one call through a dispatcher and return what it sent."""
 
@@ -124,8 +131,10 @@ def run_call(
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
-    scope = {"type": kind, "path": path, "headers": [], "client": ("192.0.2.7", 5)}
-    asyncio.run(_grpc.Dispatcher(server, 2)(scope, receive, send))
+    scope = {"type": kind, "path": path, "headers": headers or [], "client": ("192.0.2.7", 5)}
+    dispatcher = _grpc.Dispatcher(server, 2)
+    dispatcher.boundary = boundary
+    asyncio.run(dispatcher(scope, receive, send))
     return sent
 
 
@@ -165,3 +174,111 @@ def test_the_dispatcher_runs_calls_and_ends_them_with_a_status() -> None:
 
     start, _ = run_call(server, "/", [], kind="http")
     assert start["status"] == 404
+
+
+class Boundaries:
+    """Stand-in boundaries that record what each call said of itself."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, path: str, metadata: Any, client: str | None) -> Any:
+        call: dict[str, Any] = {"path": path, "client": client, "metadata": tuple(metadata)}
+        self.calls.append(call)
+
+        class Block:
+            def __enter__(self) -> None:
+                call["thread"] = threading.current_thread().name
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                call["escaped"] = exc_type.__name__ if exc_type else None
+
+        def ended(code: str) -> None:
+            call["code"] = code
+
+        return types.SimpleNamespace(block=Block(), ended=ended)
+
+
+@pytest.mark.usefixtures("native")
+def test_each_call_is_recorded_with_the_status_it_ends_with() -> None:
+    # Issue 856: an abort is control flow and a client's cancellation is
+    # no failure; an exception the handler lets escape is.
+
+    def aborts(request: bytes, context: Any) -> bytes:
+        context.abort(grpc.StatusCode.NOT_FOUND, "no such thing")
+
+    def raises(request: bytes, context: Any) -> bytes:
+        raise ValueError("boom")
+
+    async def counts(request: bytes, context: Any) -> Any:
+        for number in range(2):
+            yield str(number).encode()
+
+    server = _grpc.Server()
+    server.add_registered_method_handlers(
+        "demo.Svc",
+        {
+            **handlers(),
+            "Aborts": grpc.unary_unary_rpc_method_handler(aborts),
+            "Raises": grpc.unary_unary_rpc_method_handler(raises),
+            "Counts": grpc.unary_stream_rpc_method_handler(counts),
+        },
+    )
+    boundaries = Boundaries()
+    headers = [(b"traceparent", b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")]
+
+    for method in ("Echo", "Stream", "Aborts", "Raises", "Counts", "Nope"):
+        run_call(server, f"/demo.Svc/{method}", [b"hi"], boundary=boundaries, headers=headers)
+
+    seen = [(call["path"], call["code"], call["escaped"]) for call in boundaries.calls]
+    assert seen == [
+        ("/demo.Svc/Echo", "OK", None),
+        ("/demo.Svc/Stream", "OK", None),
+        ("/demo.Svc/Aborts", "NOT_FOUND", None),
+        ("/demo.Svc/Raises", "UNKNOWN", "ValueError"),
+        ("/demo.Svc/Counts", "OK", None),
+        ("/demo.Svc/Nope", "UNIMPLEMENTED", None),
+    ]
+    assert boundaries.calls[0]["client"] == "192.0.2.7"
+    assert boundaries.calls[0]["metadata"] == ((headers[0][0].decode(), headers[0][1].decode()),)
+
+    # A synchronous handler's boundary is opened on its own thread, an
+    # asynchronous one's on the loop.
+
+    assert boundaries.calls[0]["thread"].startswith("muru-grpc")
+    assert not boundaries.calls[4]["thread"].startswith("muru-grpc")
+
+
+@pytest.mark.usefixtures("native")
+def test_a_call_the_client_cancels_is_recorded_as_cancelled() -> None:
+    async def waits(request: bytes, context: Any) -> bytes:
+        await asyncio.sleep(3600)
+        return b""
+
+    server = _grpc.Server()
+    server.add_registered_method_handlers(
+        "demo.Svc", {"Waits": grpc.unary_unary_rpc_method_handler(waits)}
+    )
+    boundaries = Boundaries()
+    events: list[dict[str, Any]] = [
+        {"type": "grpc.message", "message": b"hi"},
+        {"type": "grpc.end"},
+    ]
+
+    async def receive() -> dict[str, Any]:
+        if events:
+            return events.pop(0)
+
+        await asyncio.sleep(0.05)
+        return {"type": "grpc.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        pass
+
+    scope = {"type": "grpc", "path": "/demo.Svc/Waits", "headers": [], "client": None}
+    dispatcher = _grpc.Dispatcher(server, 1)
+    dispatcher.boundary = boundaries
+    asyncio.run(dispatcher(scope, receive, send))
+    assert [(call["code"], call["escaped"], call["client"]) for call in boundaries.calls] == [
+        ("CANCELLED", None, None)
+    ]

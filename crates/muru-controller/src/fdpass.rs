@@ -88,6 +88,8 @@ pub fn recv_fd(socket: &UnixStream) -> io::Result<OwnedFd> {
 pub fn inherit_at(command: &mut std::process::Command, fd: RawFd, target: RawFd) {
     use std::os::unix::process::CommandExt as _;
 
+    crate::host::before_fork();
+
     // SAFETY: dup2 and fcntl are async-signal-safe and the closure runs
     // in the child between fork and exec, touching nothing else. `dup2`
     // of a descriptor onto itself leaves its close-on-exec flag, so that

@@ -108,11 +108,16 @@ context has the grpc.aio forms, with `read`, `write`, `cancelled` and
 | A unary call runs past the request deadline or the soft timeout | DEADLINE_EXCEEDED |
 | A streaming call's worker sends nothing for the idle timeout | DEADLINE_EXCEEDED |
 | No worker takes the call within the queue timeout | UNAVAILABLE |
+| A worker that is stopping did not start the call, and the call could not go to another: its messages came to more than 1 MiB before the worker answered, or the next worker did not start it either | UNAVAILABLE |
 | A request message is over `max_body_size` | RESOURCE_EXHAUSTED |
 
 When the client cancels a call or goes away, an asynchronous handler's
 task is cancelled and a synchronous handler's `context.is_active()`
 becomes false.
+
+With `tracing = true`, each call is recorded by wrapture as the root of
+its tree, joining a `traceparent` the client sends in its metadata (see
+the [tracing guide](tracing.md#grpc-calls)).
 
 ## Health and reflection
 

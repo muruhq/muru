@@ -626,15 +626,17 @@ inputs.name = { default = 'pod' }
     )
     serve = start(tmp_path, "--chdir", str(project), "--log-format", "json", app=None)
 
-    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        *arguments: str, cwd: Path = tmp_path, run_dir: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(muructl), *arguments],
             capture_output=True,
             text=True,
             timeout=60,
-            cwd=tmp_path,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
-            env={**os.environ, "MURU_RUN_DIR": str(serve.run_dir)},
+            env={**os.environ, "MURU_RUN_DIR": str(run_dir or serve.run_dir)},
         )
 
     try:
@@ -663,6 +665,24 @@ inputs.name = { default = 'pod' }
 
         one_off = run("exec", "--", "python", "-c", "import sys; sys.exit(7)")
         assert one_off.returncode == 7, one_off.stderr
+
+        # Issue 1019: from the project's directory the serve is found
+        # through the instance registry, wherever its run directory is.
+        # Issue 1020: elsewhere, --instance chooses it, and an instance
+        # that is not running is an error.
+
+        elsewhere = support.short_dir("muru-none-")
+        status = json.loads(run("status", "--json").stdout)
+        own = ["--", "python", "-c", "import os; print(os.environ.get('MURU_INSTANCE_ID'))"]
+        here = run("exec", *own, cwd=project, run_dir=elsewhere)
+        assert (here.returncode, here.stdout) == (0, f"{status['instance_id']}\n"), here.stderr
+        chosen = run("exec", "--instance", status["instance_id"][:12], *own, run_dir=elsewhere)
+        assert (chosen.returncode, chosen.stdout) == (0, here.stdout), chosen.stderr
+        missing = run(
+            "command", "run", "--instance", "no-such-instance", "greet", run_dir=elsewhere
+        )
+        assert missing.returncode != 0
+        assert "no-such-instance" in missing.stderr, missing.stderr
     finally:
         assert serve.stop() == 0
 

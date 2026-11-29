@@ -25,9 +25,22 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 rm -rf "$work/target/debug/incremental" "$work/target/release/incremental"
 
+# Builds and docker images need about 5 GB. When less is free, the dev
+# profile's build output in the copy goes (issue 991), at the cost of a
+# full rebuild; if that is not enough, the run stops.
+
+min_free_kb=$((5 * 1024 * 1024))
 free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
-if [ "$free_kb" -lt $((5 * 1024 * 1024)) ]; then
-    echo "warning: the VM has $((free_kb / 1024))MB free; builds and docker images may not fit" >&2
+
+if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
+    echo "the VM has $((free_kb / 1024))MB free; running cargo clean --profile dev in $work" >&2
+    (cd "$work" && cargo clean --profile dev)
+    free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
+fi
+
+if [ "$free_kb" -lt "$min_free_kb" ]; then
+    echo "error: the VM has $((free_kb / 1024))MB free, less than the 5GB builds and docker images need" >&2
+    exit 1
 fi
 
 need_packages=()

@@ -102,9 +102,24 @@ entry point as the table names it, `feed.asgi:app` here. Where a framework's
 instrumentation records the request too, the middleware's boundary is the
 outer one and records it, and the framework's passes through, so a
 framework's request settings no longer apply; leave `tracing_middleware`
-off for those. A gRPC entry point is not wrapped. While tracing is off,
-`tracing_middleware` has no effect, so a project can say which entry
-points to wrap and leave tracing itself to each developer.
+off for those. While tracing is off, `tracing_middleware` has no effect,
+so a project can say which entry points to wrap and leave tracing itself
+to each developer.
+
+## gRPC calls
+
+With tracing on, each call to a [gRPC](grpc.md) entry point or mount is
+recorded as the root of its tree, with no `tracing_middleware` needed. The
+event is a `server` block labelled with the method's path,
+`package.Service/Method`, with the keys wrapture's gRPC server
+instrumentation records: `system` (`grpc`), `service`, `operation`,
+`client`, and `code`, the status the call ended with. A `traceparent` in
+the call's metadata is joined, so a traced client and the call's events
+are one trace. A streaming call's event lasts as long as its stream. A
+call the handler ends with `abort()` records the code it gave, an exception
+the handler raises marks the event failed, a call the client cancels
+records `CANCELLED`, and a call to a method no mount registered records
+`UNIMPLEMENTED`.
 
 ## In the toolbar
 

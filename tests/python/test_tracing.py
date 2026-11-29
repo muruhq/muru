@@ -168,3 +168,39 @@ def test_no_configuration_or_no_wrapture_is_said_plainly(
         _tracing.wrap_application(Context(), Target("entrypoint", "", "a:b"), object(), "wsgi")
         is None
     )
+
+
+def test_a_grpc_call_records_as_a_server_block_that_joins_the_callers_trace() -> None:
+    # Issue 856: the real wrapture, where the environment has it.
+
+    real = pytest.importorskip("wrapture")
+    traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    metadata = (("traceparent", traceparent), ("x-data-bin", b"\x00"))
+
+    with real.timeline() as tape:
+        boundary = _tracing.GrpcBoundary(real, "/demo.Svc/Echo", metadata, "192.0.2.7")
+
+        with boundary.block:
+            trace = real.current_trace()
+            boundary.ended("NOT_FOUND")
+
+    (event,) = tape.all
+    assert (event.kind, event.label, event.category) == ("block", "demo.Svc/Echo", "server")
+    assert event.data == {
+        "system": "grpc",
+        "service": "demo.Svc",
+        "operation": "Echo",
+        "client": "192.0.2.7",
+        "code": "NOT_FOUND",
+    }
+    assert trace.slots["w3c"].trace_id == "0af7651916cd43dd8448eb211c80319c"
+
+
+def test_grpc_calls_have_no_boundary_until_the_configuration_is_applied(
+    wrapture: types.SimpleNamespace,
+) -> None:
+    assert _tracing.grpc_boundary() is None
+
+    _tracing.configure({})
+    _tracing.load_started(Context())
+    assert _tracing.grpc_boundary() is not None
