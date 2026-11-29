@@ -54,6 +54,26 @@ and refuse those that need the daemon, such as deploying a release.
 Whoever can open the socket can use the API, so a client runs as a user
 the socket admits, as `muructl` does.
 
+To find a daemon's socket, give `muructl daemon status --json` the
+location options the daemon is started with, `--run-dir`, `--instance` or
+`--system`, or the same `MURU_RUN_DIR`. It reports `socket` and `run_dir`
+whether or not the daemon is running:
+
+```console
+$ muructl daemon status --json --run-dir /srv/site/run
+{
+  ...
+  "run_dir": "/srv/site/run",
+  "socket": "/srv/site/run/admin.sock",
+  ...
+}
+```
+
+A process the instance started, such as a release, a command or
+`muructl exec`, reaches its own instance with no options, so
+`muructl status --json` run there reports that instance's socket. The
+socket is the file `admin.sock` in the instance's run directory.
+
 With grpcio, a client over a Unix socket sets the authority it sends,
 since the one grpcio makes up from the socket's path is refused:
 
