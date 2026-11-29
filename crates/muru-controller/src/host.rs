@@ -2523,9 +2523,39 @@ fn parse_score(text: &[u8]) -> Option<i32> {
     Some(if negative { -value } else { value })
 }
 
+/// Make this process safe to fork from another thread: call before
+/// spawning a command that has a `pre_exec` closure, which the standard
+/// library starts by fork and exec rather than `posix_spawn`.
+///
+/// On macOS a child runs libSystem's fork handlers, and libnotify's
+/// aborts the child with SIGKILL ("os_once_t is corrupt") when another
+/// thread was setting libnotify up at the moment of the fork, as the
+/// first account lookup does (issue 1005). Setting it up here first, once,
+/// waits out such a thread and leaves nothing for a later fork to catch
+/// half done. Elsewhere it does nothing.
+pub fn before_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+
+        unsafe extern "C" {
+            fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+
+        // SAFETY: notify_is_valid_token takes a token number and touches
+        // only libnotify's own state, which it sets up on first use.
+
+        SET_UP.call_once(|| unsafe {
+            notify_is_valid_token(0);
+        });
+    }
+}
+
 /// `own_session` for a standard library command, as a build runs.
 pub(crate) fn own_session_std(command: &mut std::process::Command, identity: Option<Identity>) {
     use std::os::unix::process::CommandExt;
+
+    before_fork();
 
     // SAFETY: setsid, setgroups, setgid, setuid and umask are
     // async-signal-safe and the closure runs in the child between fork

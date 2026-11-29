@@ -713,6 +713,7 @@ fn start(spec: &EdgeSpec, worker_sockets: &[String]) -> anyhow::Result<Child> {
 
     let count = spec.listeners.len();
     let identity = spec.identity;
+    crate::host::before_fork();
 
     // SAFETY: dup2, fcntl, close, setsid, setgroups, setgid and setuid are
     // async-signal-safe and the closure runs in the child between fork and

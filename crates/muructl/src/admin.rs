@@ -1533,6 +1533,8 @@ pub async fn daemon_start(args: DaemonRunArgs) -> anyhow::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
 
+    muru_controller::host::before_fork();
+
     // SAFETY: setsid is async-signal-safe and the closure runs in the
     // child between fork and exec, where it touches nothing else.
 
