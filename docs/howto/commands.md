@@ -234,7 +234,8 @@ budget, if that comes first. When `muructl command run` is a container's
 main process, keep the grace inside what the platform gives the container
 to stop after its SIGTERM, such as a Kubernetes pod's
 `terminationGracePeriodSeconds` (30 seconds by default), since the
-platform's SIGKILL ends `muructl` and the command together.
+platform's SIGKILL ends `muructl` and the command together (see [a
+background worker](kubernetes.md#a-background-worker)).
 
 When `muructl` runs the command itself, because nothing serves the
 project, Ctrl-C, SIGTERM or the SIGHUP of its terminal closing stops the
