@@ -434,6 +434,15 @@ pub struct Upgrade {
     pub restart: bool,
 }
 
+/// Issue 393: a restored release whose start failed and is to be tried
+/// again.
+struct RestoreRetry {
+    /// Which attempt the next start is, counting the restore's own as 1.
+    attempt: u32,
+    /// When it is due.
+    due: tokio::time::Instant,
+}
+
 /// What to do with an active rollout (section 9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolloutAction {
@@ -797,6 +806,36 @@ pub enum Command {
         id: String,
         /// What it said.
         message: HostMessage,
+    },
+    /// Start, stop, restart or signal a service, or one instance of it,
+    /// by hand (section 9.17).
+    Service {
+        /// The service.
+        name: String,
+        /// One instance, or every one.
+        index: Option<u32>,
+        /// What to do.
+        action: ServiceAction,
+        /// Answered with the index of each instance it was done to, and
+        /// for a signal the pid it went to, or why it could not be done.
+        done: oneshot::Sender<Result<Vec<(u32, u32)>, String>>,
+    },
+    /// Restart every instance of a managed server release by hand, one
+    /// at a time, or end such a restart (section 9.9, issue 393).
+    RestartServers {
+        /// The application.
+        app: String,
+        /// The release.
+        id: String,
+        /// End the restart under way instead of beginning one.
+        cancel: bool,
+        /// One instance, by its index; every instance when none.
+        index: Option<u32>,
+        /// Kill the instances at once, with no time to stop in.
+        force: bool,
+        /// Answered with the index and pid of each instance to restart,
+        /// or for a cancel of each left as it was, or why not.
+        done: oneshot::Sender<Result<Vec<(u32, u32)>, String>>,
     },
     /// Ask a release's workers something (section 11.7).
     Debug {
@@ -1179,7 +1218,14 @@ pub struct Info {
     pub interfaces: Interfaces,
     /// The instances of each managed server release (section 9.9), by
     /// application and release, as the daemon last checked them.
-    pub servers: std::sync::Mutex<HashMap<(String, String), Vec<crate::servers::InstanceRecord>>>,
+    pub servers: std::sync::Mutex<HashMap<(String, String), Vec<crate::servers::InstanceStatus>>>,
+    /// The services (section 9.17), by name, as the daemon last checked
+    /// them.
+    pub services: std::sync::Mutex<Vec<crate::services::Status>>,
+    /// The restart by hand of each managed server release's instances
+    /// (issue 393): how far the one under way has got, or why the last
+    /// stopped early, as the daemon last checked them.
+    pub server_restarts: std::sync::Mutex<HashMap<(String, String), ServerRestart>>,
     /// Section 9.10 (issue 123): the conditions and their states, as of the
     /// last evaluation.
     pub conditions: std::sync::Mutex<Vec<crate::conditions::Status>>,
@@ -1230,6 +1276,17 @@ pub struct LiveRelease {
     pub surge: BTreeMap<String, crate::budget::Surge>,
     /// The restart of every worker under way, if one is (section 10.14).
     pub restart: Option<RestartProgress>,
+}
+
+pub use crate::services::Action as ServiceAction;
+
+/// The restart by hand of a managed server release's instances.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerRestart {
+    /// How far the one under way has got; none when none is.
+    pub progress: Option<RestartProgress>,
+    /// Why the last one stopped before every instance was restarted.
+    pub failure: Option<String>,
 }
 
 /// How far a restart of every worker of a release has got (section
@@ -1442,6 +1499,7 @@ impl Backend {
             name: format!("{app}@{id}"),
             addresses: servers.addresses(),
             starting: servers.starting(),
+            down: servers.down(),
             protocol: "http1".to_owned(),
             trust_muru_headers: true,
             eject_after: 3,
@@ -1602,8 +1660,13 @@ impl Running {
     fn usage_with(&self, fallback: Option<u64>, surge: bool) -> crate::budget::Usage {
         let mut usage = crate::budget::Usage::default();
 
-        if matches!(self.backend, Backend::Servers(_)) {
+        // Issues 996 and 1014: a managed server's instances count as
+        // workers, each at its hard limit, else what its process group
+        // measures, else its soft limit, else nothing.
+
+        if let Backend::Servers(servers) = &self.backend {
             usage.workers = self.workers() as u32;
+            usage.memory = servers.budget_memory();
             return usage;
         }
 
@@ -1714,8 +1777,14 @@ enum AfterStop {
 /// with how the start went: what each operation that starts a release
 /// did after its start, before the start ran beside the loop.
 enum AfterStart {
-    /// The daemon's restore: the release serves again.
-    Restore { app: String, id: String },
+    /// The daemon's restore: the release serves again. `attempt` is 1
+    /// for the start the restore makes and one more for each retry of a
+    /// start that failed (issue 393).
+    Restore {
+        app: String,
+        id: String,
+        attempt: u32,
+    },
     /// A deploy: held, or serving with the release before it drained.
     Deploy {
         app: String,
@@ -2128,6 +2197,9 @@ struct Daemon {
     cgroup: Option<crate::cgroup::Limits>,
     guard: crate::guard::Guard,
     guard_checked: Option<(Instant, Duration)>,
+    /// When the managed server instances and the services were last
+    /// measured (issues 996 and 1008).
+    supervised_measured: Option<Instant>,
     locations: Locations,
     edge: EdgeProcess,
     info: Arc<Info>,
@@ -2286,6 +2358,15 @@ struct Daemon {
     /// Issue 693: the starts waiting for another of their application's
     /// to end, in the order they were asked for.
     start_queue: HashMap<String, std::collections::VecDeque<(String, AfterStart)>>,
+    /// Issue 393: the releases restored at the daemon's start whose
+    /// start failed and is to be tried again, by application and release.
+    restores: HashMap<(String, String), RestoreRetry>,
+    /// Section 9.17: the services, by name: a node's by its own, and a
+    /// project's as `APP/NAME`.
+    services: BTreeMap<String, crate::services::Service>,
+    /// Section 9.17: why a project's service could not be brought up for
+    /// its release, as last said, so that it is said once.
+    service_failures: BTreeMap<String, String>,
     /// Issue 693: the applications whose rollout is being promoted.
     promoting: BTreeSet<String>,
     /// Issue 699: the releases being stopped beside the loop.
@@ -2479,6 +2560,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             ..crate::budget::View::default()
         },
         conditions: settings.conditions.clone(),
+        services: settings.services,
         ..client_rules.defined()
     };
 
@@ -2590,6 +2672,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         pass_env: std::sync::RwLock::new(settings.pass_env.clone()),
         service,
         servers: std::sync::Mutex::new(HashMap::new()),
+        services: std::sync::Mutex::new(Vec::new()),
+        server_restarts: std::sync::Mutex::new(HashMap::new()),
         conditions: std::sync::Mutex::new(Vec::new()),
         provisioning,
         started: std::sync::atomic::AtomicBool::new(false),
@@ -2824,12 +2908,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         condition_skips: BTreeSet::new(),
         starting: HashMap::new(),
         start_queue: HashMap::new(),
+        restores: HashMap::new(),
+        services: BTreeMap::new(),
+        service_failures: BTreeMap::new(),
         promoting: BTreeSet::new(),
         stops: HashMap::new(),
         booted,
         cgroup: crate::cgroup::Limits::read(),
         guard: crate::guard::Guard::default(),
         guard_checked: None,
+        supervised_measured: None,
     };
 
     if let Some(limits) = &daemon.cgroup {
@@ -3084,6 +3172,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
                 daemon.check_edge().await;
                 daemon.check_hosts().await;
+                daemon.sync_app_services().await;
+                daemon.check_services().await;
                 daemon.run_schedules().await;
                 daemon.expire_sticky().await;
                 daemon.expire_retained().await;
@@ -3102,6 +3192,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.sample_history(samples.as_deref()).await;
                 daemon.evaluate_conditions(samples.as_deref());
                 daemon.advance_rollouts(samples.as_deref()).await;
+                daemon.measure_supervised();
                 daemon.grant_surges();
                 daemon.autoscale(samples.as_deref()).await;
                 daemon.guard_memory();
@@ -3194,17 +3285,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let (why, commands_deadline) = if drain_on_exit {
         (
             "the daemon shut down",
-            Instant::now() + daemon.shutdown.budget,
+            Some(Instant::now() + daemon.shutdown.budget),
         )
     } else {
-        (
-            "the daemon stopped",
-            Instant::now() + crate::commands::STOP_GRACE,
-        )
+        ("the daemon stopped", None)
     };
 
     let stopping_commands = tokio::spawn(async move {
-        underway.stop_all(why, commands_deadline.into()).await;
+        underway
+            .stop_all(why, commands_deadline.map(Into::into))
+            .await;
     });
 
     if drain_on_exit {
@@ -3224,6 +3314,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             );
         daemon.drain_edge(&policy, deadline).await;
         daemon.stop_all_until(deadline).await;
+        daemon.stop_services(deadline).await;
         let _ = stopping_runs.await;
         daemon
             .edge
@@ -4099,9 +4190,23 @@ fn adoption_message(adopted: &[(u32, crate::supervisor::Adopted)]) -> String {
     for (index, found) in adopted {
         match found {
             Adopted::Kept(pid) => pids.push(pid.to_string()),
-            Adopted::Ended { exit, wait } => ended.push(format!(
+            Adopted::Ended {
+                exit,
+                wait: Some(wait),
+            } => ended.push(format!(
                 "instance {index} {exit} while no daemon ran and is started again in {}",
                 muru_config::format_duration(*wait)
+            )),
+            Adopted::Ended { exit, wait: None } => ended.push(format!(
+                "instance {index} {exit} while no daemon ran and is not started again"
+            )),
+            Adopted::Left(left) => ended.push(format!(
+                "instance {index} had {} before and is not started again",
+                match left {
+                    crate::supervisor::Left::Exited => "exited",
+                    crate::supervisor::Left::Failed => "failed",
+                    crate::supervisor::Left::Stopped => "been stopped",
+                }
             )),
             Adopted::Gone => gone.push(index.to_string()),
         }
@@ -4607,6 +4712,34 @@ impl Daemon {
             routes,
             scaling,
             rollouts,
+            services: self
+                .services
+                .values()
+                .filter(|service| !service.removing())
+                .map(|service| {
+                    let status = service.status();
+                    let running = status
+                        .instances
+                        .iter()
+                        .filter(|instance| instance.state == "running")
+                        .count();
+
+                    muru_dashboard::ServiceRow {
+                        name: status.name.clone(),
+                        state: status.state.to_owned(),
+                        up: format!("{running}/{}", status.instances.len()),
+                        pid: match status.instances.as_slice() {
+                            [only] if only.pid != 0 => only.pid.to_string(),
+                            _ => String::new(),
+                        },
+                        since: muru_common::log::full(
+                            std::time::UNIX_EPOCH + Duration::from_millis(status.since_unix_ms),
+                        ),
+                        restarts: status.restarts,
+                        command: status.table.command.join(" "),
+                    }
+                })
+                .collect(),
             requests,
             websockets: crate::dashboard::websockets_view(websockets),
             events,
@@ -4733,7 +4866,22 @@ impl Daemon {
         let mut defined = self.client_rules.defined();
         defined.budget = self.budget_view(self.budget_usage());
         defined.conditions = self.file_conditions.clone();
-        *self.info.defined.write().expect("defined names poisoned") = defined;
+        defined.services = settings.services;
+        let services_was = std::mem::replace(
+            &mut *self.info.defined.write().expect("defined names poisoned"),
+            defined,
+        )
+        .services;
+
+        if services_was != settings.services {
+            report.changed(
+                "[daemon] services",
+                "for what is applied or deployed from now on",
+            );
+        } else {
+            report.unchanged("[daemon] services");
+        }
+
         let pass_env_was = std::mem::replace(
             &mut *self.info.pass_env.write().expect("pass_env poisoned"),
             settings.pass_env.clone(),
@@ -6338,6 +6486,56 @@ impl Daemon {
                 ));
             }
 
+            // Section 9.9: a managed server's instances that exited.
+
+            if let Backend::Servers(servers) = &running.backend {
+                for (outcome, count) in servers.exits() {
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_exits_total",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("outcome", outcome),
+                        ],
+                        count as f64,
+                    ));
+                }
+
+                // Issue 1014: the instances stopped for memory.
+
+                for (reason, count) in servers.memory_stops() {
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_memory_stops_total",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("reason", reason),
+                        ],
+                        count as f64,
+                    ));
+                }
+
+                // Issue 996: what each instance's process group holds.
+
+                for (index, _, size) in servers.memory() {
+                    if size == 0 {
+                        continue;
+                    }
+
+                    let index = index.to_string();
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_server_memory_bytes",
+                        &[
+                            ("app", app.as_str()),
+                            ("release", id.as_str()),
+                            ("instance", index.as_str()),
+                            ("measure", crate::instance_memory::MEASURE),
+                        ],
+                        size as f64,
+                    ));
+                }
+            }
+
             // Section 7.8: the swaps waiting their turn in each group.
 
             for (group, waiting) in &running.swaps_waiting {
@@ -6373,6 +6571,83 @@ impl Daemon {
             }
         }
 
+        // Section 9.17: the services, each by its name.
+
+        for (name, service) in &self.services {
+            let status = service.status();
+            let label = [("service", name.as_str())];
+            let mut states: BTreeMap<&str, u32> = BTreeMap::new();
+
+            for instance in &status.instances {
+                *states.entry(instance.state).or_default() += 1;
+
+                if instance.started_unix_ms != 0 {
+                    let index = instance.index.to_string();
+                    samples.push(muru_edge::metrics::Sample::new(
+                        "muru_service_start_time_seconds",
+                        &[("service", name.as_str()), ("instance", index.as_str())],
+                        instance.started_unix_ms as f64 / 1000.0,
+                    ));
+                }
+            }
+
+            // Issue 1008: what each instance's process group holds.
+
+            for instance in &status.instances {
+                let Some(size) = instance.memory else {
+                    continue;
+                };
+
+                let index = instance.index.to_string();
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_memory_bytes",
+                    &[
+                        ("service", name.as_str()),
+                        ("instance", index.as_str()),
+                        ("measure", crate::instance_memory::MEASURE),
+                    ],
+                    size as f64,
+                ));
+            }
+
+            for (state, count) in states {
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_instances",
+                    &[("service", name.as_str()), ("state", state)],
+                    f64::from(count),
+                ));
+            }
+
+            samples.push(muru_edge::metrics::Sample::new(
+                "muru_service_up",
+                &label,
+                f64::from(u8::from(status.state == "running")),
+            ));
+            samples.push(muru_edge::metrics::Sample::new(
+                "muru_service_restarts_total",
+                &label,
+                status.restarts as f64,
+            ));
+
+            for (outcome, count) in service.exits() {
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_exits_total",
+                    &[("service", name.as_str()), ("outcome", outcome)],
+                    count as f64,
+                ));
+            }
+
+            // Issue 1014: the instances stopped for memory.
+
+            for (reason, count) in service.memory_stops() {
+                samples.push(muru_edge::metrics::Sample::new(
+                    "muru_service_memory_stops_total",
+                    &[("service", name.as_str()), ("reason", reason)],
+                    count as f64,
+                ));
+            }
+        }
+
         muru_edge::metrics::render(&muru_edge::metrics::aggregate(samples))
     }
 
@@ -6383,6 +6658,12 @@ impl Daemon {
 
         self.runs.adopt();
         self.load_conditions();
+
+        // Section 9.17: the services start before the applications that
+        // use them, and are not waited for: a release that needs one at
+        // its start and does not find it is tried again (issue 393).
+
+        self.begin_services().await;
 
         self.maintenance = self
             .store
@@ -6464,6 +6745,901 @@ impl Daemon {
                 AfterStart::Restore {
                     app: app.name.clone(),
                     id: current.clone(),
+                    attempt: 1,
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Section 9.17: whom a service's instances run as. A user the table
+    /// names is used when the daemon can switch to it, and warned about
+    /// when it is root; without one they run as the service user.
+    fn service_identity(
+        &self,
+        name: &str,
+        table: &muru_config::Service,
+    ) -> Result<Option<crate::host::Identity>, String> {
+        let Some(user) = &table.user else {
+            return Ok(self.service);
+        };
+
+        if !crate::host::Identity::can_switch() {
+            self.events.emit(
+                "service.user_not_applied",
+                name,
+                "warning",
+                &format!("user {user} not applied: the daemon is not root"),
+            );
+            return Ok(None);
+        }
+
+        let mask = table
+            .umask
+            .as_deref()
+            .and_then(|text| u32::from_str_radix(text, 8).ok());
+        let identity = crate::host::Identity::lookup(user, table.group.as_deref(), mask)
+            .map_err(|error| format!("the service's user cannot be used: {error:#}"))?;
+
+        if identity.is_root() {
+            self.events.emit(
+                "service.user_is_root",
+                name,
+                "warning",
+                &format!(
+                    "user {user}: the service runs as root, which is not recommended; a \
+                     compromised service would have the node"
+                ),
+            );
+        }
+
+        Ok(Some(identity))
+    }
+
+    /// Section 9.17: what a service's instances start from: its
+    /// directories made and given to its user, the directory its command
+    /// runs in, the daemon's clean environment, its own variables with
+    /// their secrets resolved, and its log.
+    async fn service_setting(
+        &self,
+        stored: &crate::store::StoredService,
+    ) -> Result<crate::services::Setting, String> {
+        let name = &stored.name;
+        let table = &stored.service;
+        let identity = self.service_identity(name, table)?;
+        let dirs = self.locations.service_dirs(stored.number);
+        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let log = self.locations.service_log(name);
+
+        // A directory the table names is the operator's; the one a
+        // service has by default is made here.
+
+        let cwd = match &table.cwd {
+            Some(cwd) => PathBuf::from(cwd),
+            None => self.locations.service_cwd(name),
+        };
+
+        let mut owned = vec![
+            dirs.sockets.clone(),
+            dirs.files.clone(),
+            secrets_dir.clone(),
+        ];
+
+        if table.cwd.is_none() {
+            owned.push(cwd.clone());
+        }
+
+        for path in &owned {
+            std::fs::create_dir_all(path)
+                .map_err(|error| format!("creating {}: {error}", path.display()))?;
+        }
+
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log);
+
+        let specs = table
+            .env
+            .iter()
+            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let env = resolve_env(&self.secrets, &specs, &secrets_dir).await?;
+
+        if let Some(identity) = identity {
+            owned.push(log.clone());
+
+            if let Ok(entries) = std::fs::read_dir(&secrets_dir) {
+                owned.extend(entries.flatten().map(|entry| entry.path()));
+            }
+
+            for path in &owned {
+                identity.own(path).map_err(|error| {
+                    format!(
+                        "giving {} to the service's user failed: {error}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+
+        Ok(crate::services::Setting {
+            name: name.clone(),
+            table: table.clone(),
+            dirs,
+            cwd,
+            base: self.daemon_base(None, identity),
+            env,
+            identity,
+            log,
+            relays: Some(self.server_relays(name)?),
+            owner: None,
+            sink: None,
+        })
+    }
+
+    /// Section 9.17: bring a recorded service under this daemon. With
+    /// `fresh`, nothing of it can be running, as when the daemon starts
+    /// from nothing or the service was just defined: what an earlier run
+    /// left among its files is removed, and it is started when it starts
+    /// automatically and was not stopped by hand. Otherwise the
+    /// instances a previous daemon recorded are taken over.
+    async fn begin_service(&mut self, stored: crate::store::StoredService, fresh: bool) {
+        let name = stored.name.clone();
+        let dirs = self.locations.service_dirs(stored.number);
+        let record_path = dirs.files.join(crate::services::RECORD);
+
+        if fresh {
+            dirs.remove();
+        }
+
+        let record = read_record::<crate::supervisor::Record>(&record_path)
+            .filter(|record| !record.instances.is_empty());
+
+        let setting = match self.service_setting(&stored).await {
+            Ok(setting) => setting,
+            Err(error) => {
+                self.events.emit(
+                    "service.failed",
+                    &name,
+                    "error",
+                    &format!("the service could not be started: {error}"),
+                );
+                return;
+            }
+        };
+
+        // A stop that outlasts the shutdown's budget is cut short by it.
+
+        let stop_timeout = crate::services::stop_timeout_of(&stored.service);
+
+        if stop_timeout > self.shutdown.budget {
+            tracing::warn!(
+                "service {name}: its stop_timeout of {} is longer than the shutdown budget of \
+                 {}, which is all it has when the daemon shuts down",
+                muru_config::format_duration(stop_timeout),
+                muru_config::format_duration(self.shutdown.budget)
+            );
+        }
+
+        let begin = match &record {
+            Some(record) => crate::services::Begin::Adopt(record),
+            None if crate::services::autostart_of(&stored.service) && !stored.held => {
+                crate::services::Begin::Start
+            }
+            None => crate::services::Begin::Idle,
+        };
+
+        match crate::services::Service::begin(setting, stored.held, begin) {
+            Ok(service) => {
+                if record.is_some() {
+                    self.events.emit(
+                        "service.adopted",
+                        &name,
+                        "info",
+                        &crate::services::adoption_message(&service.adopted()),
+                    );
+                }
+
+                write_record(&record_path, &service.record());
+                self.services.insert(name, service);
+            }
+            Err(error) => self.events.emit(
+                "service.failed",
+                &name,
+                "error",
+                &format!("the service could not be started: {error}"),
+            ),
+        }
+    }
+
+    /// Section 9.17: what a project's service starts from, for the
+    /// release it is of. It runs with what a command of the release runs
+    /// with (ADR 0040): the release's environment and secrets, its
+    /// interpreter first on `PATH`, the application's user, in the
+    /// release's source directory, with `python` as its first word
+    /// standing for the release's interpreter. A managed server
+    /// release's service has that release's environment and no
+    /// interpreter. Its directories are numbered for the service and,
+    /// under that, for the release, since two releases' instances run
+    /// side by side in a changeover that starts first.
+    async fn app_service_setting(
+        &self,
+        release: &Release,
+        name: &str,
+        table: &muru_config::Service,
+        number: u64,
+    ) -> Result<crate::services::Setting, String> {
+        let (app, id) = (release.app.as_str(), release.id.as_str());
+        let spec = &release.spec;
+        let subject = format!("{app}@{id}");
+        let address = format!("{app}/{name}");
+        let identity = self.resolve_identity(app, &subject)?;
+        let of_service = self.locations.service_dirs(number);
+        let own = format!("r{}", release.number);
+        let dirs = HostDirs {
+            sockets: of_service.sockets.join(&own),
+            files: of_service.files.join(&own),
+        };
+        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let log = self.locations.app_service_log(app, name);
+        let owned = [
+            dirs.sockets.clone(),
+            dirs.files.clone(),
+            secrets_dir.clone(),
+        ];
+
+        for path in &owned {
+            std::fs::create_dir_all(path)
+                .map_err(|error| format!("creating {}: {error}", path.display()))?;
+        }
+
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log);
+
+        // The release's own variables and the service's are resolved
+        // apart: the first are what everything of the release starts
+        // from, and the second go over them.
+
+        let release_env = resolve_env(&self.secrets, &spec.env, &secrets_dir).await?;
+        let specs = table
+            .env
+            .iter()
+            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let env = resolve_env(&self.secrets, &specs, &secrets_dir).await?;
+
+        if let Some(identity) = identity {
+            for path in owned.iter().chain([&log]) {
+                identity.own(path).map_err(|error| {
+                    format!(
+                        "giving {} to the application's user failed: {error}",
+                        path.display()
+                    )
+                })?;
+            }
+
+            own_secret_files(identity, &secrets_dir)?;
+        }
+
+        let mut table = table.clone();
+
+        let base = if spec.http.is_some() {
+            self.server_environment(release_env, app, id, spec, identity)
+        } else {
+            // A release that builds its environment has it once it has
+            // started.
+
+            let python = if spec.build.builds {
+                let python = crate::provision::Provisioning::environment_dir(
+                    &self.locations.state.path,
+                    app,
+                    id,
+                )
+                .join("bin")
+                .join("python");
+
+                if !python.is_file() {
+                    return Err(format!("{subject} has no environment built yet"));
+                }
+
+                python
+            } else {
+                spec.python.clone()
+            };
+
+            let library = self.runtime_library(&python).await?;
+            let pycache = self.pycache_prefix(app, id, spec, identity);
+            let places = self.places(app, id, identity);
+            self.make_places(spec, &places, identity)
+                .map_err(|message| format!("{subject}: {message}"))?;
+            let bytecode = Some(spec.bytecode.effective());
+            let base = self.daemon_base(bytecode, identity);
+            table.command = crate::commands::with_interpreter(table.command, &python);
+
+            crate::commands::environment(
+                release_env,
+                &crate::commands::Interpreter {
+                    python: &python,
+                    runtime: library.pythonpath.as_deref(),
+                    pycache: pycache.as_deref(),
+                    bytecode,
+                    base: Some(&base),
+                    places: &places.variables(),
+                },
+                app,
+                id,
+                &spec.source,
+            )
+        };
+
+        let cwd = match &table.cwd {
+            Some(inside) => spec.source.join(inside),
+            None => spec.source.clone(),
+        };
+
+        Ok(crate::services::Setting {
+            name: address.clone(),
+            table,
+            dirs,
+            cwd,
+            base,
+            env,
+            identity,
+            log,
+            relays: Some(self.server_relays(&address)?),
+            owner: Some((app.to_owned(), id.to_owned())),
+            sink: None,
+        })
+    }
+
+    /// Section 9.17: make each application's services those of its
+    /// serving release, the one the store names as current. A release
+    /// that becomes current brings its services with it: one the release
+    /// before also had changes over as its `switch` says, one that is
+    /// new is started, and one the new release does not declare, or
+    /// whose application has no serving release any more, is stopped.
+    /// A release that is held, retained or a rollout's candidate is not
+    /// current and runs none; one whose host is being started again is
+    /// still current, so its services run on. This is called on every
+    /// check, so the services follow a switch within a second.
+    async fn sync_app_services(&mut self) {
+        let mut wanted: BTreeMap<String, (Release, String, muru_config::Service)> = BTreeMap::new();
+
+        for app in self.store.apps().unwrap_or_default() {
+            let Some(current) = &app.current else {
+                continue;
+            };
+
+            let Ok(release) = self.store.release(&app.name, current) else {
+                continue;
+            };
+
+            for (name, table) in &release.spec.services {
+                wanted.insert(
+                    format!("{}/{name}", app.name),
+                    (release.clone(), name.clone(), table.clone()),
+                );
+            }
+        }
+
+        // What no serving release declares any more is stopped, and
+        // forgotten once nothing of it runs.
+
+        for (address, service) in &mut self.services {
+            let Some((app, _)) = service.owner().cloned() else {
+                continue;
+            };
+
+            if wanted.contains_key(address) || service.removing() {
+                continue;
+            }
+
+            service.remove();
+            self.events.emit(
+                "service.changed",
+                address,
+                "info",
+                "its application's serving release does not declare it; its instances are stopped",
+            );
+
+            if let Some((_, name)) = address.split_once('/') {
+                let _ = self.store.forget_app_service(&app, name);
+            }
+
+            self.service_failures.remove(address);
+        }
+
+        for (address, (release, name, table)) in wanted {
+            let of_same = self
+                .services
+                .get(&address)
+                .and_then(|service| service.owner().cloned())
+                .is_some_and(|(_, id)| id == release.id);
+            let removing = self
+                .services
+                .get(&address)
+                .is_some_and(crate::services::Service::removing);
+
+            if of_same && !removing {
+                continue;
+            }
+
+            let (number, held) = match self.store.app_service(&release.app, &name) {
+                Ok(kept) => kept,
+                Err(error) => {
+                    tracing::error!(%error, "reading what is kept of {address} failed");
+                    continue;
+                }
+            };
+
+            let setting = match self
+                .app_service_setting(&release, &name, &table, number)
+                .await
+            {
+                Ok(setting) => setting,
+                Err(error) => {
+                    // Said once for each reason: the next check tries
+                    // again, which is how a release whose environment is
+                    // still being built gets its services.
+
+                    if self.service_failures.get(&address) != Some(&error) {
+                        self.events.emit(
+                            "service.failed",
+                            &address,
+                            "error",
+                            &format!("the service could not be started: {error}"),
+                        );
+                        self.service_failures.insert(address.clone(), error);
+                    }
+
+                    continue;
+                }
+            };
+
+            self.service_failures.remove(&address);
+            let record_path = setting.dirs.files.join(crate::services::RECORD);
+            let start_first = table.switch == Some(muru_config::ServiceSwitch::StartFirst);
+            let subject = format!("{}@{}", release.app, release.id);
+
+            if let Some(service) = self.services.get_mut(&address) {
+                // Another release's instances run: they change over.
+
+                service.replace(setting, start_first);
+                write_record(&record_path, &service.record());
+                self.events.emit(
+                    "service.changed",
+                    &address,
+                    "info",
+                    &format!(
+                        "{subject} takes over; {}",
+                        match start_first {
+                            true =>
+                                "its instances are started, and the old ones stopped once \
+                                     they are ready",
+                            false => "the old instances are stopped, and its own started then",
+                        }
+                    ),
+                );
+                continue;
+            }
+
+            // Nothing of it runs under this daemon: what a daemon before
+            // recorded for this release is taken over, and it is started
+            // otherwise unless it is held or started only by hand. One
+            // whose host is stopped for idleness waits to be woken, when
+            // that is what it asks for.
+
+            let record = read_record::<crate::supervisor::Record>(&record_path)
+                .filter(|record| !record.instances.is_empty());
+            let idle = table.on_idle == Some(muru_config::ServiceIdle::Stop)
+                && matches!(
+                    self.running
+                        .get(&(release.app.clone(), release.id.clone()))
+                        .map(|running| &running.backend),
+                    Some(Backend::Dormant)
+                );
+
+            let begin = match &record {
+                Some(record) => crate::services::Begin::Adopt(record),
+                None if crate::services::autostart_of(&table) && !held && !idle => {
+                    crate::services::Begin::Start
+                }
+                None => crate::services::Begin::Idle,
+            };
+
+            match crate::services::Service::begin(setting, held, begin) {
+                Ok(service) => {
+                    let (kind, message) = match record.is_some() {
+                        true => (
+                            "service.adopted",
+                            crate::services::adoption_message(&service.adopted()),
+                        ),
+                        false => (
+                            "service.changed",
+                            format!(
+                                "{subject} serves: {}",
+                                crate::services::describe_change(None, service.table())
+                            ),
+                        ),
+                    };
+
+                    self.events.emit(kind, &address, "info", &message);
+                    write_record(&record_path, &service.record());
+                    self.services.insert(address, service);
+                }
+                Err(error) => self.events.emit(
+                    "service.failed",
+                    &address,
+                    "error",
+                    &format!("the service could not be started: {error}"),
+                ),
+            }
+        }
+    }
+
+    /// Section 9.17: the services of an application that follow its host
+    /// when it stops for idleness (`on_idle = 'stop'`) are stopped with
+    /// it, or started as it is woken.
+    fn idle_app_services(&mut self, app: &str, woken: bool) {
+        for service in self.services.values_mut() {
+            let follows = service.owner().is_some_and(|(owner, _)| owner == app)
+                && service.table().on_idle == Some(muru_config::ServiceIdle::Stop);
+
+            if !follows {
+                continue;
+            }
+
+            match woken {
+                true => service.resume(),
+                false => service.pause(),
+            }
+        }
+    }
+
+    /// Section 9.17: every recorded service, as the daemon starts.
+    async fn begin_services(&mut self) {
+        let fresh = self.booted;
+
+        if fresh {
+            // What a shutdown or a reboot left of services no longer
+            // recorded goes with the rest.
+
+            let _ = std::fs::remove_dir_all(
+                self.locations.files().join(crate::locations::SERVICES_DIR),
+            );
+        }
+
+        for stored in self.store.services().unwrap_or_default() {
+            self.begin_service(stored, fresh).await;
+        }
+
+        self.publish_services();
+    }
+
+    /// Section 9.17: reap the services' instances that exited, start
+    /// those that are due, and take each one's readiness, with what
+    /// happened as events. A service that was removed is done with once
+    /// nothing of it runs.
+    async fn check_services(&mut self) {
+        let mut gone = Vec::new();
+
+        for (name, service) in &mut self.services {
+            let reports = service.check().await;
+
+            if !reports.is_empty() {
+                write_record(
+                    &service.dirs().files.join(crate::services::RECORD),
+                    &service.record(),
+                );
+            }
+
+            for report in reports {
+                self.events
+                    .emit(report.kind, name, report.level, &report.message);
+            }
+
+            if service.gone() {
+                gone.push(name.clone());
+            }
+        }
+
+        for name in gone {
+            if let Some(service) = self.services.remove(&name) {
+                service.dirs().remove();
+            }
+        }
+
+        self.publish_services();
+    }
+
+    /// Section 9.17: make the services match what is recorded, after an
+    /// apply: one newly declared is begun, one whose definition changed
+    /// takes the change up, and one no longer declared is stopped.
+    async fn reconcile_services(&mut self) {
+        let stored = self.store.services().unwrap_or_default();
+        let declared: BTreeSet<&str> = stored.iter().map(|stored| stored.name.as_str()).collect();
+
+        for (name, service) in &mut self.services {
+            // A project's service follows its release, not the files.
+
+            if service.owner().is_some() {
+                continue;
+            }
+
+            if !declared.contains(name.as_str()) && !service.removing() {
+                service.remove();
+                self.events.emit(
+                    "service.changed",
+                    name,
+                    "info",
+                    "no longer declared; its instances are stopped",
+                );
+            }
+        }
+
+        for stored in stored {
+            let name = stored.name.clone();
+
+            let Some(running) = self.services.get(&name) else {
+                let detail = crate::services::describe_change(None, &stored.service);
+                self.begin_service(stored, true).await;
+                self.events.emit(
+                    "service.changed",
+                    &name,
+                    "info",
+                    &format!("defined: {detail}"),
+                );
+                continue;
+            };
+
+            if running.table() == &stored.service && !running.removing() {
+                continue;
+            }
+
+            match self.service_setting(&stored).await {
+                Ok(setting) => {
+                    if let Some(service) = self.services.get_mut(&name) {
+                        let difference = service.update(setting);
+                        self.events.emit(
+                            "service.changed",
+                            &name,
+                            "info",
+                            &difference.describe(&stored.service),
+                        );
+                    }
+                }
+                Err(error) => self.events.emit(
+                    "service.failed",
+                    &name,
+                    "error",
+                    &format!("the changed definition could not be taken up: {error}"),
+                ),
+            }
+        }
+
+        self.publish_services();
+    }
+
+    /// Section 9.17: work a service's setting out again, its secrets
+    /// resolved afresh, for the processes it starts from now on. One
+    /// whose setting cannot be worked out keeps the one it has, and says
+    /// why.
+    async fn refresh_service(&mut self, name: &str) {
+        let Some(stored) = self
+            .store
+            .services()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|stored| stored.name == name)
+        else {
+            return;
+        };
+
+        match self.service_setting(&stored).await {
+            Ok(setting) => {
+                if let Some(service) = self.services.get_mut(name) {
+                    service.refresh(setting);
+                }
+            }
+            Err(error) => self.events.emit(
+                "service.failed",
+                name,
+                "warning",
+                &format!(
+                    "its environment could not be worked out afresh, and is as it was: {error}"
+                ),
+            ),
+        }
+    }
+
+    /// Section 9.17: do to a service, or one instance of it, what a
+    /// command asks. A service stopped whole is held from then on, and
+    /// one started is no longer.
+    fn act_on_service(
+        &mut self,
+        name: &str,
+        index: Option<u32>,
+        action: ServiceAction,
+    ) -> Result<Vec<(u32, u32)>, String> {
+        let Some(service) = self
+            .services
+            .get_mut(name)
+            .filter(|service| !service.removing())
+        else {
+            return Err(format!("there is no service named {name}"));
+        };
+
+        let done = service.act(index, action)?;
+
+        let held = service.held();
+        write_record(
+            &service.dirs().files.join(crate::services::RECORD),
+            &service.record(),
+        );
+
+        let recorded = match name.split_once('/') {
+            Some((app, service)) => self.store.set_app_service_held(app, service, held),
+            None => self.store.set_service_held(name, held),
+        };
+
+        if let Err(error) = recorded {
+            tracing::error!(%error, "recording whether a service is held failed");
+        }
+
+        self.publish_services();
+        Ok(done)
+    }
+
+    /// Section 9.17: stop every service as the daemon shuts down, after
+    /// the applications, which use them until their last request. Each
+    /// has its own `stop_timeout` or what is left of the budget,
+    /// whichever ends first.
+    async fn stop_services(&mut self, deadline: Instant) {
+        let stops = std::mem::take(&mut self.services)
+            .into_values()
+            .map(|service| {
+                let grace = crate::services::stop_timeout_of(service.table());
+                let kill_at = deadline.min(Instant::now() + grace);
+                service.stop_until(kill_at)
+            });
+        futures::future::join_all(stops).await;
+        let _ =
+            std::fs::remove_dir_all(self.locations.files().join(crate::locations::SERVICES_DIR));
+        self.publish_services();
+    }
+
+    /// Publish the services for the commands that show them.
+    fn publish_services(&self) {
+        *self.info.services.lock().expect("services poisoned") = self
+            .services
+            .values()
+            .filter(|service| !service.removing())
+            .map(crate::services::Service::status)
+            .collect();
+    }
+
+    /// Section 9.9 (issue 393): the release the daemon's restore started
+    /// did not start. A deploy that fails is final, since whoever made it
+    /// is there to hear, but a restore has nobody waiting: after a reboot
+    /// a database a few seconds late would leave the application down
+    /// until someone acted. So the start is tried again with the waits
+    /// of the restart policy, a managed server's own table or the
+    /// defaults for a release of workers, until it succeeds, the policy
+    /// gives up, or the release is no longer the one to serve. The start
+    /// has said why it failed, as release.failed; each attempt that is
+    /// to be followed by another is release.restarting, with the wait.
+    fn restore_failed(&mut self, app: &str, id: &str, attempt: u32, error: &str) {
+        let subject = format!("{app}@{id}");
+        let release = self.store.release(app, id).ok();
+
+        let policy = release
+            .as_ref()
+            .and_then(|release| release.spec.http.as_ref())
+            .map(|http| http.restart.policy())
+            .unwrap_or_default();
+
+        let stopping = self
+            .info
+            .stopping
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let wait = match stopping {
+            true => None,
+            false => policy.retry_after(attempt),
+        };
+
+        let Some(wait) = wait else {
+            let tried = match attempt {
+                1 => String::new(),
+                attempts => format!(", and is not tried again after {attempts} attempts"),
+            };
+
+            self.events.emit(
+                "release.failed",
+                &subject,
+                "error",
+                &format!("could not restart after the daemon restarted: {error}{tried}"),
+            );
+            return;
+        };
+
+        let message = format!(
+            "could not restart after the daemon restarted (attempt {attempt}): {error}; \
+             trying again in {}",
+            muru_config::format_duration(wait)
+        );
+
+        // The release's own message says a start is still to come, so
+        // that `release show` does not read as the end of it.
+
+        if let Some(release) = release.filter(|release| release.state == ReleaseState::Failed) {
+            self.set_state(&release, ReleaseState::Failed, &message);
+        }
+
+        self.events
+            .emit("release.restarting", &subject, "warning", &message);
+        self.restores.insert(
+            (app.to_owned(), id.to_owned()),
+            RestoreRetry {
+                attempt: attempt + 1,
+                due: tokio::time::Instant::now() + wait,
+            },
+        );
+    }
+
+    /// Issue 393: start again the restored releases whose wait has
+    /// passed. One that is no longer its application's serving release,
+    /// or no longer failed, has been dealt with by hand, with a deploy
+    /// or a rollback, and is left alone.
+    async fn retry_restores(&mut self) {
+        let now = tokio::time::Instant::now();
+        let due: Vec<(String, String)> = self
+            .restores
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+
+        for (app, id) in due {
+            let Some(retry) = self.restores.remove(&(app.clone(), id.clone())) else {
+                continue;
+            };
+
+            let serving = self
+                .store
+                .app(&app)
+                .ok()
+                .and_then(|record| record.current)
+                .as_deref()
+                == Some(id.as_str());
+
+            let failed = self
+                .store
+                .release(&app, &id)
+                .is_ok_and(|release| release.state == ReleaseState::Failed);
+
+            if !serving || !failed || self.running.contains_key(&(app.clone(), id.clone())) {
+                continue;
+            }
+
+            self.start_then(
+                &app,
+                &id,
+                AfterStart::Restore {
+                    app: app.clone(),
+                    id: id.clone(),
+                    attempt: retry.attempt,
                 },
             )
             .await;
@@ -6723,11 +7899,13 @@ impl Daemon {
             &self.host_log(app, id),
             Some(relays),
             record,
+            Duration::from_millis(release.spec.timeouts.shutdown_timeout_ms),
         )
         .await;
 
         match adopted {
-            Ok(servers) => {
+            Ok(mut servers) => {
+                servers.set_limits(release.spec.memory.instance_limits());
                 let retained_until = matches!(release.state, ReleaseState::Retained)
                     .then(|| Instant::now() + RETENTION);
                 let message = adoption_message(&servers.adopted());
@@ -7036,6 +8214,17 @@ impl Daemon {
         for (_, running) in running {
             running.backend.release();
         }
+
+        // Section 9.17: the services run on too, each with its record as
+        // it stands for the next daemon.
+
+        for (_, service) in std::mem::take(&mut self.services) {
+            write_record(
+                &service.dirs().files.join(crate::services::RECORD),
+                &service.record(),
+            );
+            service.release();
+        }
     }
 
     async fn carry_out(&mut self, command: Command) {
@@ -7312,6 +8501,68 @@ impl Daemon {
             } => {
                 let _ = done.send(self.prepare_command(&app, &id, request).await);
             }
+            Command::Service {
+                name,
+                index,
+                action,
+                done,
+            } => {
+                // A start or a restart begins from the service's secrets
+                // as they are now, which is how a changed one reaches it.
+
+                if matches!(action, ServiceAction::Start | ServiceAction::Restart { .. }) {
+                    self.refresh_service(&name).await;
+                }
+
+                let answer = self.act_on_service(&name, index, action);
+
+                // What was asked for is begun now, not at the next check.
+
+                if answer.is_ok() {
+                    self.check_services().await;
+                }
+
+                let _ = done.send(answer);
+            }
+            Command::RestartServers {
+                app,
+                id,
+                cancel,
+                index,
+                force,
+                done,
+            } => {
+                let grace = match force {
+                    true => Duration::ZERO,
+                    false => self
+                        .store
+                        .release(&app, &id)
+                        .map_or(Duration::from_secs(10), |release| {
+                            Duration::from_millis(release.spec.timeouts.shutdown_timeout_ms)
+                        }),
+                };
+
+                let answer = match self.running.get_mut(&(app.clone(), id.clone())) {
+                    Some(Running {
+                        backend: Backend::Servers(servers),
+                        ..
+                    }) if cancel => servers.cancel_restart(),
+                    Some(Running {
+                        backend: Backend::Servers(servers),
+                        ..
+                    }) => servers.restart_all(index, grace),
+                    Some(_) => Err(format!(
+                        "release {app}@{id} runs workers, not a managed HTTP server"
+                    )),
+                    None if self.starting.contains_key(&(app.clone(), id.clone())) => {
+                        Err(starting_refusal(&app, &id))
+                    }
+                    None => Err(format!("release {app}@{id} is not running")),
+                };
+
+                self.publish_servers();
+                let _ = done.send(answer.map_err(|why| format!("release {app}@{id}: {why}")));
+            }
             Command::Debug {
                 app,
                 id,
@@ -7392,6 +8643,17 @@ impl Daemon {
                     }
                     None if self.starting.contains_key(&(app.clone(), id.clone())) => {
                         let _ = done.send(Err(starting_refusal(&app, &id)));
+                    }
+                    None if self
+                        .running
+                        .get(&(app.clone(), id.clone()))
+                        .is_some_and(|running| running.backend.servers().is_some()) =>
+                    {
+                        let _ = done.send(Err(format!(
+                            "release {app}@{id} runs a managed HTTP server, which has no workers \
+                             to ask; muructl restart --all restarts its instances, one at a \
+                             time, and --index N one of them"
+                        )));
                     }
                     None => {
                         let _ = done.send(Err(format!(
@@ -7868,6 +9130,7 @@ impl Daemon {
             identity,
             log: Some(self.host_log(app, id)),
             timeout: None,
+            stop_timeout: crate::commands::STOP_GRACE,
             declared: None,
             exclusive: false,
             inputs: String::new(),
@@ -8644,6 +9907,8 @@ impl Daemon {
                     }
                 };
 
+                servers.set_limits(release.spec.memory.instance_limits());
+
                 context.set_state(&release, ReleaseState::Warming, "waiting for the instances");
                 let timeout = Duration::from_millis(task_http.readiness_timeout_ms);
 
@@ -8852,14 +10117,9 @@ impl Daemon {
     /// operation that started it, with how the start went.
     async fn after_start(&mut self, then: AfterStart, started: Result<(), String>) {
         match then {
-            AfterStart::Restore { app, id } => match started {
+            AfterStart::Restore { app, id, attempt } => match started {
                 Ok(()) => self.switch_to(&app, &id).await,
-                Err(error) => self.events.emit(
-                    "release.failed",
-                    &format!("{app}@{id}"),
-                    "error",
-                    &format!("could not restart after the daemon restarted: {error}"),
-                ),
+                Err(error) => self.restore_failed(&app, &id, attempt, &error),
             },
             AfterStart::Deploy {
                 app,
@@ -8931,6 +10191,7 @@ impl Daemon {
                         }
 
                         self.mark_ready(&app, &id, "woken by a request");
+                        self.idle_app_services(&app, true);
                         self.make_worker_room(&subject).await;
                     }
                     Err(error) => {
@@ -11318,6 +12579,8 @@ impl Daemon {
         }
 
         self.load_conditions();
+        self.reconcile_services().await;
+        self.check_services().await;
 
         self.start_referenced().await;
         self.refresh_certificates(true);
@@ -12123,6 +13386,7 @@ impl Daemon {
             );
         }
 
+        self.idle_app_services(app, false);
         self.events.emit(
             "release.idle",
             &format!("{app}@{id}"),
@@ -12331,6 +13595,58 @@ impl Daemon {
         }
     }
 
+    /// Issues 996 and 1008: every `instance_memory::INTERVAL`, measure
+    /// the process group of each managed server instance and each
+    /// service instance, in one reading of the system for them all.
+    fn measure_supervised(&mut self) {
+        let now = Instant::now();
+
+        if self
+            .supervised_measured
+            .is_some_and(|at| now.saturating_duration_since(at) < crate::instance_memory::INTERVAL)
+        {
+            return;
+        }
+
+        self.supervised_measured = Some(now);
+
+        let pids: Vec<u32> = self
+            .running
+            .values()
+            .filter_map(|running| running.backend.servers())
+            .flat_map(Servers::pids)
+            .chain(
+                self.services
+                    .values()
+                    .flat_map(crate::services::Service::pids),
+            )
+            .collect();
+        let sizes = crate::instance_memory::measure(&pids);
+
+        // Issue 1014: an instance over its limits is stopped, which the
+        // events say.
+
+        for ((app, id), running) in &mut self.running {
+            if let Backend::Servers(servers) = &mut running.backend {
+                for report in servers.measured(&sizes) {
+                    self.events.emit(
+                        report.kind,
+                        &format!("{app}@{id}"),
+                        report.level,
+                        &report.message,
+                    );
+                }
+            }
+        }
+
+        for (name, service) in &mut self.services {
+            for report in service.measured(&sizes) {
+                self.events
+                    .emit(report.kind, name, report.level, &report.message);
+            }
+        }
+    }
+
     /// Section 7.4: the mean proportional set size of every worker that
     /// reported one, standing in for a group's that is not known.
     fn node_mean_pss(&self) -> Option<u64> {
@@ -12358,7 +13674,18 @@ impl Daemon {
             used.memory += starting.reserved;
         }
 
+        used.memory += self.services_memory();
         used
+    }
+
+    /// Issues 1008 and 1014: what the services hold against the node's
+    /// memory budget, each instance at its hard limit, else what its
+    /// process group measures, else its soft limit, else nothing.
+    fn services_memory(&self) -> u64 {
+        self.services
+            .values()
+            .map(crate::services::Service::budget_memory)
+            .sum()
     }
 
     /// Section 7.9: grant each group of each release with a host its
@@ -12405,6 +13732,8 @@ impl Daemon {
         for starting in self.starting.values() {
             used.memory += starting.reserved;
         }
+
+        used.memory += self.services_memory();
 
         let mut granted: HashMap<(String, String), BTreeMap<String, crate::budget::Surge>> =
             HashMap::new();
@@ -12493,6 +13822,23 @@ impl Daemon {
 
             if let Some(pss) = running.host_pss {
                 view.hosts.insert(app.clone(), pss);
+            }
+
+            // Issue 1014: what the serving managed server's instances
+            // measure, for a new release of its application.
+
+            if let Some(servers) = running.backend.servers() {
+                let sizes: Vec<u64> = servers
+                    .memory()
+                    .into_iter()
+                    .map(|(_, _, size)| size)
+                    .filter(|size| *size > 0)
+                    .collect();
+
+                if !sizes.is_empty() {
+                    view.servers
+                        .insert(app.clone(), sizes.iter().sum::<u64>() / sizes.len() as u64);
+                }
             }
 
             for group in &running.scalers {
@@ -12870,11 +14216,28 @@ impl Daemon {
             }
         }
 
+        // Issue 996: the managed server instances, by what their process
+        // groups measure.
+
+        let mut holders = Vec::new();
+
+        for ((app, id), running) in &self.running {
+            if let Some(servers) = running.backend.servers() {
+                holders.extend(servers.holders(&format!("{app}@{id}")));
+            }
+        }
+
+        // Issue 1008: the services, likewise.
+
+        for service in self.services.values() {
+            holders.extend(service.holders());
+        }
+
         self.guard_checked = Some((now, Duration::from_millis(interval.max(250))));
         let memory = read.memory();
 
         let action = match memory {
-            Some(memory) => self.guard.check(memory, &workers, hosts),
+            Some(memory) => self.guard.check(memory, &workers, &holders, hosts),
             None => crate::guard::Action::Nothing,
         };
 
@@ -12882,6 +14245,7 @@ impl Daemon {
             &read,
             memory,
             workers.iter().map(|worker| worker.size).sum(),
+            holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
         ));
@@ -12896,6 +14260,51 @@ impl Daemon {
                 pid,
                 reason,
             } => self.guard_replace(&owner, &group, index, pid, &reason, &workers),
+            crate::guard::Action::Stop {
+                kind,
+                owner,
+                index,
+                pid,
+                size,
+                reason,
+            } => self.guard_stop(kind, &owner, index, pid, size, reason),
+        }
+    }
+
+    /// Issue 1014: the guard chose a managed server instance or a service
+    /// instance, which is stopped as one over its hard limit is, with the
+    /// guard's reason in its event.
+    fn guard_stop(
+        &mut self,
+        kind: crate::guard::HolderKind,
+        owner: &str,
+        index: u32,
+        pid: u32,
+        size: u64,
+        reason: String,
+    ) {
+        let over = crate::instance_memory::Over::Container { size, reason };
+
+        let report = match kind {
+            crate::guard::HolderKind::Server => owner.split_once('@').and_then(|(app, id)| {
+                match &mut self
+                    .running
+                    .get_mut(&(app.to_owned(), id.to_owned()))?
+                    .backend
+                {
+                    Backend::Servers(servers) => servers.stop_for_memory(index, pid, over),
+                    Backend::Host(_) | Backend::Dormant => None,
+                }
+            }),
+            crate::guard::HolderKind::Service => self
+                .services
+                .get_mut(owner)
+                .and_then(|service| service.stop_for_memory(index, pid, over)),
+        };
+
+        if let Some(report) = report {
+            self.events
+                .emit(report.kind, owner, report.level, &report.message);
         }
     }
 
@@ -13785,9 +15194,9 @@ impl Daemon {
             // it answers (issue 917), which the edge hears in a snapshot.
 
             if let Backend::Servers(servers) = &mut running.backend {
-                let marked = servers.starting();
+                let marked = (servers.starting(), servers.down());
                 let changes = servers.check(&probed(&self.commands, &key.0, &key.1)).await;
-                marks_changed |= servers.starting() != marked;
+                marks_changed |= (servers.starting(), servers.down()) != marked;
 
                 if !changes.is_empty() {
                     write_record(
@@ -13860,6 +15269,7 @@ impl Daemon {
         }
 
         self.publish_servers();
+        self.retry_restores().await;
     }
 
     /// Issue 922: an instance's relay reports its end, which marks the
@@ -14005,11 +15415,35 @@ impl Daemon {
             .running
             .iter()
             .filter_map(|(key, running)| match &running.backend {
-                Backend::Servers(servers) => Some((key.clone(), servers.record().instances)),
+                Backend::Servers(servers) => Some((key.clone(), servers.status())),
                 _ => None,
             })
             .collect();
         *self.info.servers.lock().expect("servers poisoned") = servers;
+
+        let restarts = self
+            .running
+            .iter()
+            .filter_map(|(key, running)| {
+                let servers = running.backend.servers()?;
+                let restart = ServerRestart {
+                    progress: servers.restart().map(|progress| RestartProgress {
+                        total: progress.total,
+                        left: progress.left,
+                        started_unix_ms: progress.started_unix_ms,
+                        group: String::new(),
+                    }),
+                    failure: servers.restart_failure().map(str::to_owned),
+                };
+
+                (restart != ServerRestart::default()).then(|| (key.clone(), restart))
+            })
+            .collect();
+        *self
+            .info
+            .server_restarts
+            .lock()
+            .expect("server restarts poisoned") = restarts;
     }
 
     /// Push a snapshot without the application's workers: its serving
@@ -14820,6 +16254,48 @@ impl Daemon {
             }
         }
 
+        // Section 9.17: each service's instances, each under the relay
+        // that carries its output.
+
+        for (name, service) in &self.services {
+            let shown = service
+                .log()
+                .strip_prefix(&self.locations.logs.path)
+                .unwrap_or(service.log())
+                .display()
+                .to_string();
+            let program =
+                crate::processes::program_of(&service.table().command).unwrap_or_default();
+
+            for instance in service.record().instances {
+                if instance.pid == 0 {
+                    continue;
+                }
+
+                let parent = if instance.relay_pid == 0 {
+                    daemon
+                } else {
+                    known.push(Known {
+                        pid: instance.relay_pid,
+                        parent: daemon,
+                        role: "relay",
+                        what: format!("service {name} output to {shown}"),
+                        ..Known::default()
+                    });
+                    instance.relay_pid
+                };
+
+                known.push(Known {
+                    pid: instance.pid,
+                    parent,
+                    role: "service",
+                    what: format!("service {name} instance {}: {program}", instance.index),
+                    index: Some(instance.index),
+                    ..Known::default()
+                });
+            }
+        }
+
         for command in crate::commands::running() {
             known.push(Known {
                 pid: command.pid,
@@ -14920,6 +16396,11 @@ impl Daemon {
             writers.push(self.locations.release_log(app, id));
         }
 
+        writers.extend(
+            self.services
+                .values()
+                .map(|service| service.log().to_path_buf()),
+        );
         writers
     }
 
@@ -15024,6 +16505,10 @@ impl Daemon {
 
         for running in self.running.values() {
             running.backend.reopen_log(false);
+        }
+
+        for service in self.services.values() {
+            service.reopen_log();
         }
 
         self.runs.reopen();
@@ -15670,6 +17155,7 @@ fn upstream_message(name: &str, table: &muru_config::Upstream) -> anyhow::Result
         sendfile_header: table.sendfile_header.clone().unwrap_or_default(),
         detour: false,
         starting: Vec::new(),
+        down: Vec::new(),
         connect_timeout_ms: millis(table.connect_timeout.as_deref()),
         probe: health.map(|health| pb::UpstreamProbe {
             path: health.path.clone().unwrap_or_default(),
@@ -15844,7 +17330,7 @@ mod tests {
 
         let killed = Adopted::Ended {
             exit: crate::supervisor::Exit::Status(std::process::ExitStatus::from_raw(9)),
-            wait: Duration::from_secs(1),
+            wait: Some(Duration::from_secs(1)),
         };
         assert_eq!(
             adoption_message(&adopted(&[Adopted::Kept(41), killed])),

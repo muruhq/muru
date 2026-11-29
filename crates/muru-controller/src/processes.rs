@@ -109,6 +109,62 @@ pub fn all() -> Vec<OsProcess> {
         .collect()
 }
 
+/// The measure [`group_memory`] gives: `pss` on Linux, `rss` elsewhere.
+pub const GROUP_MEASURE: &str = if cfg!(target_os = "linux") {
+    "pss"
+} else {
+    "rss"
+};
+
+/// What each of `groups`, process groups named by their leaders' pids,
+/// holds in memory (issues 996 and 1008): the proportional set size of
+/// every process in the group, added up, from /proc. A group none of
+/// whose processes could be read is left out.
+#[cfg(target_os = "linux")]
+pub fn group_memory(groups: &[u32]) -> HashMap<u32, u64> {
+    let mut sizes = HashMap::new();
+    let wanted: HashSet<u32> = groups.iter().copied().filter(|group| *group != 0).collect();
+
+    if wanted.is_empty() {
+        return sizes;
+    }
+
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return sizes;
+    };
+
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+
+        let Some(group) = process_group(pid).filter(|group| wanted.contains(group)) else {
+            continue;
+        };
+
+        if let Some(pss) = crate::budget::process_pss(pid) {
+            *sizes.entry(group).or_default() += pss;
+        }
+    }
+
+    sizes
+}
+
+/// The process group a process is in, from /proc.
+#[cfg(target_os = "linux")]
+fn process_group(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+
+    // After the name come the state, the parent and the group.
+
+    stat[close + 1..].split_whitespace().nth(2)?.parse().ok()
+}
+
 #[cfg(target_os = "linux")]
 fn clock_ticks() -> u64 {
     // SAFETY: sysconf has no preconditions.
@@ -188,6 +244,12 @@ pub fn read(pid: u32) -> Option<OsProcess> {
 /// Every process the operating system lists.
 #[cfg(target_os = "macos")]
 pub fn all() -> Vec<OsProcess> {
+    all_pids().into_iter().filter_map(read).collect()
+}
+
+/// The pid of every process the operating system lists.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
     let mut pids = vec![0 as libc::pid_t; 8192];
     let size = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
 
@@ -200,8 +262,37 @@ pub fn all() -> Vec<OsProcess> {
     pids[..count]
         .iter()
         .filter_map(|pid| u32::try_from(*pid).ok().filter(|pid| *pid > 0))
-        .filter_map(read)
         .collect()
+}
+
+/// What each of `groups`, process groups named by their leaders' pids,
+/// holds in memory (issues 996 and 1008): the resident size of every
+/// process in the group, added up, since macOS gives no proportional
+/// set size. A group none of whose processes could be read is left out.
+#[cfg(target_os = "macos")]
+pub fn group_memory(groups: &[u32]) -> HashMap<u32, u64> {
+    let mut sizes = HashMap::new();
+    let wanted: HashSet<u32> = groups.iter().copied().filter(|group| *group != 0).collect();
+
+    if wanted.is_empty() {
+        return sizes;
+    }
+
+    for pid in all_pids() {
+        let Some(bsd) = pid_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) else {
+            continue;
+        };
+
+        if !wanted.contains(&bsd.pbi_pgid) {
+            continue;
+        }
+
+        if let Some(task) = pid_info::<libc::proc_taskinfo>(pid, libc::PROC_PIDTASKINFO) {
+            *sizes.entry(bsd.pbi_pgid).or_default() += task.pti_resident_size;
+        }
+    }
+
+    sizes
 }
 
 /// One flavour of a process's information from proc_pidinfo.
@@ -362,6 +453,11 @@ pub fn read(_pid: u32) -> Option<OsProcess> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn all() -> Vec<OsProcess> {
     Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn group_memory(_groups: &[u32]) -> HashMap<u32, u64> {
+    HashMap::new()
 }
 
 /// A user's name, by uid, or the uid as a number when it has none.
@@ -814,7 +910,7 @@ fn rank(role: &str) -> u8 {
         "relay" => 1,
         "host" => 2,
         "worker" => 3,
-        "server" => 4,
+        "server" | "service" => 4,
         "command" => 5,
         _ => 6,
     }
@@ -1742,6 +1838,21 @@ mod tests {
         assert!(me.rss.is_some_and(|rss| rss > 0));
         assert!(me.started_unix_ms.is_some_and(|ms| ms > 1_600_000_000_000));
         assert!(all().iter().any(|found| found.pid == std::process::id()));
+    }
+
+    #[test]
+    fn a_process_group_is_measured_with_every_process_in_it() {
+        // SAFETY: getpgrp has no preconditions.
+
+        let group = unsafe { libc::getpgrp() } as u32;
+        let sizes = group_memory(&[group, 0]);
+
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(sizes.get(&group).is_some_and(|size| *size > 0), "{sizes:?}");
+        }
+
+        assert!(!sizes.contains_key(&0));
+        assert!(group_memory(&[]).is_empty());
     }
 
     #[test]

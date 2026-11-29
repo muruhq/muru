@@ -452,6 +452,7 @@ fn workers(
     writer.whole("error_override", table.error_override.is_some());
     writer.whole("maintenance", table.maintenance.is_some());
     writer.whole("commands", !table.commands.is_empty());
+    writer.whole("services", !table.services.is_empty());
     writer.whole("instrumentation", !table.instrumentation.is_empty());
     writer.whole("preload_modules", !table.preload_modules.is_empty());
     writer.whole("lazy_imports", table.lazy_imports.is_some());
@@ -464,6 +465,8 @@ fn workers(
         command: Vec::new(),
         cwd: None,
         bind: None,
+        restart: None,
+        liveness: None,
         instances: None,
         readiness: None,
         stop_signal: None,
@@ -578,6 +581,7 @@ fn workers(
         error_override: table.error_override,
         maintenance: table.maintenance,
         commands: table.commands,
+        services: table.services,
     }
 }
 
@@ -622,6 +626,69 @@ fn managed(
         None,
         Some(format_ms(spec.timeouts.shutdown_timeout_ms)),
     );
+
+    // The restart table: each key the flags gave, and the defaults of
+    // the rest when every setting is written.
+
+    let asked = given.restart.clone().unwrap_or_default();
+    let resolved = &http.restart;
+    let restart = muru_config::Restart {
+        policy: writer.one("restart.policy", asked.policy, None, Some(resolved.policy)),
+        success_exit_codes: writer.one(
+            "restart.success_exit_codes",
+            asked.success_exit_codes,
+            None,
+            Some(resolved.success_exit_codes.clone()),
+        ),
+        delay: writer.one(
+            "restart.delay",
+            asked.delay,
+            None,
+            Some(format_ms(resolved.delay_ms)),
+        ),
+        max_delay: writer.one(
+            "restart.max_delay",
+            asked.max_delay,
+            None,
+            Some(format_ms(resolved.max_delay_ms)),
+        ),
+        stable_after: writer.one(
+            "restart.stable_after",
+            asked.stable_after,
+            None,
+            Some(format_ms(resolved.stable_after_ms)),
+        ),
+        give_up_after: writer.given("restart.give_up_after", asked.give_up_after, None),
+    };
+
+    // The liveness table, when the release has one: each key the flags
+    // gave, and the defaults of the rest when every setting is written.
+
+    let liveness = http.liveness.as_ref().map(|resolved| {
+        let asked = given.liveness.clone().unwrap_or_default();
+
+        muru_config::Liveness {
+            path: writer.given("liveness.path", asked.path, None),
+            interval: writer.one(
+                "liveness.interval",
+                asked.interval,
+                None,
+                Some(format_ms(resolved.interval_ms)),
+            ),
+            timeout: writer.one(
+                "liveness.timeout",
+                asked.timeout,
+                None,
+                Some(format_ms(resolved.timeout_ms)),
+            ),
+            failures: writer.one(
+                "liveness.failures",
+                asked.failures,
+                None,
+                Some(resolved.failures),
+            ),
+        }
+    });
     let mut env = BTreeMap::new();
 
     for (name, value) in env_from(request) {
@@ -638,6 +705,8 @@ fn managed(
         instances: writer.one("instances", given.instances, None, Some(http.instances)),
         readiness: (path.is_some() || timeout.is_some())
             .then_some(muru_config::Readiness { path, timeout }),
+        restart: (restart != muru_config::Restart::default()).then_some(restart),
+        liveness,
         stop_signal: given.stop_signal,
         timeouts: shutdown_timeout.map(|shutdown_timeout| muru_config::Timeouts {
             shutdown_timeout: Some(shutdown_timeout),

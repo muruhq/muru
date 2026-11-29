@@ -469,7 +469,19 @@ impl Admin for Service {
             (described, view.budget.memory, from.to_owned())
         };
 
+        let services = info
+            .services
+            .lock()
+            .expect("services poisoned")
+            .iter()
+            .map(|status| pb::ServiceBrief {
+                name: status.name.clone(),
+                state: status.state.to_owned(),
+            })
+            .collect();
+
         Ok(Response::new(pb::Status {
+            services,
             budget_memory,
             budget_memory_from,
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -917,6 +929,13 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::failed_precondition)?;
         await_host_report(&self.handle, &release).await;
+
+        if request.wait_services {
+            await_services(&self.handle, &release)
+                .await
+                .map_err(Status::failed_precondition)?;
+        }
+
         Ok(Response::new(noticed(release)))
     }
 
@@ -1550,7 +1569,43 @@ impl Admin for Service {
         // a release's output is its host's file, the current release's
         // when none is named.
 
-        let (app, release, path) = if request.edge {
+        let (app, release, path) = if !request.service.is_empty() {
+            // Section 9.17: a service's output is one file, every instance's.
+
+            // A node's is named by itself, and a project's as APP/NAME.
+
+            let path = match request.service.split_once('/') {
+                Some((app, name)) => {
+                    let known = self
+                        .handle
+                        .info
+                        .services
+                        .lock()
+                        .expect("services poisoned")
+                        .iter()
+                        .any(|status| status.name == request.service);
+
+                    known.then(|| locations.app_service_log(app, name))
+                }
+                None => self
+                    .handle
+                    .store
+                    .services()
+                    .map_err(internal)?
+                    .iter()
+                    .any(|stored| stored.name == request.service)
+                    .then(|| locations.service_log(&request.service)),
+            };
+
+            let Some(path) = path else {
+                return Err(Status::not_found(format!(
+                    "there is no service named {}",
+                    request.service
+                )));
+            };
+
+            (String::new(), String::new(), path)
+        } else if request.edge {
             (String::new(), String::new(), locations.edge_log())
         } else if request.daemon {
             (String::new(), String::new(), locations.daemon_log())
@@ -1681,6 +1736,7 @@ impl Admin for Service {
         let requested_by = requested_by(&request);
         let request = request.into_inner();
         let detach = request.detach;
+        let stop_timeout = crate::commands::requested_stop_timeout(&request);
         let app = request.app.clone();
         let release = self.current_release(&app, &request.release)?;
         let command = crate::commands::CommandRequest::from_message(request)
@@ -1701,10 +1757,14 @@ impl Admin for Service {
             })
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?;
-        let prepared = done_rx
+        let mut prepared = done_rx
             .await
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::failed_precondition)?;
+
+        if let Some(grace) = stop_timeout {
+            prepared.stop_timeout = grace;
+        }
 
         // Issue 688: a detached run is started under a relay of its own
         // and answered with its id at once.
@@ -2423,6 +2483,22 @@ impl Admin for Service {
     ) -> Result<Response<pb::RestartReleaseResponse>, Status> {
         let request = request.into_inner();
         let release = self.current_release(&request.app, &request.release)?;
+
+        // Section 9.9 (issue 393): a managed server has no host to ask,
+        // and its instances are restarted by the daemon's supervisor.
+
+        if self.is_managed(&request.app, &release) {
+            return self.restart_servers(request, release).await;
+        }
+
+        if request.index.is_some() {
+            return Err(Status::invalid_argument(format!(
+                "release {}@{release} runs workers: one is named with --worker, and --index \
+                 names an instance of a managed HTTP server",
+                request.app
+            )));
+        }
+
         let marked = self
             .ask_host(
                 &request.app,
@@ -2450,6 +2526,7 @@ impl Admin for Service {
             app: request.app,
             release,
             workers: marked,
+            instances: false,
         }))
     }
 
@@ -2459,20 +2536,30 @@ impl Admin for Service {
     ) -> Result<Response<pb::RestartReleaseResponse>, Status> {
         let request = request.into_inner();
         let release = self.current_release(&request.app, &request.release)?;
-        let left = self
-            .ask_host(
-                &request.app,
-                &release,
-                "restart_cancel",
-                serde_json::json!({}),
-            )
-            .await?;
+        let instances = self.is_managed(&request.app, &release);
+
+        let left = match instances {
+            true => {
+                self.ask_servers(&request.app, &release, true, None, false)
+                    .await?
+            }
+            false => {
+                self.ask_host(
+                    &request.app,
+                    &release,
+                    "restart_cancel",
+                    serde_json::json!({}),
+                )
+                .await?
+            }
+        };
 
         Ok(Response::new(pb::RestartReleaseResponse {
             restart: self.restart_of(&request.app, &release),
             app: request.app,
             release,
             workers: left,
+            instances,
         }))
     }
 
@@ -3211,6 +3298,97 @@ impl Admin for Service {
         }))
     }
 
+    async fn list_services(
+        &self,
+        request: Request<pb::ListServicesRequest>,
+    ) -> Result<Response<pb::ListServicesResponse>, Status> {
+        let request = request.into_inner();
+        let owners = self.handle.store.ownership().map_err(internal)?;
+        let services: Vec<pb::ServiceStatus> = self
+            .handle
+            .info
+            .services
+            .lock()
+            .expect("services poisoned")
+            .iter()
+            .filter(|status| request.names.is_empty() || request.names.contains(&status.name))
+            .filter(|status| {
+                request.app.is_empty()
+                    || status
+                        .owner
+                        .as_ref()
+                        .is_some_and(|(app, _)| app == &request.app)
+            })
+            .map(|status| service_status(status, &owners))
+            .collect();
+        let missing = request
+            .names
+            .iter()
+            .filter(|name| !services.iter().any(|service| &service.name == *name))
+            .cloned()
+            .collect();
+
+        Ok(Response::new(pb::ListServicesResponse {
+            services,
+            missing,
+        }))
+    }
+
+    async fn act_on_service(
+        &self,
+        request: Request<pb::ActOnServiceRequest>,
+    ) -> Result<Response<pb::ActOnServiceResponse>, Status> {
+        let request = request.into_inner();
+
+        let action = crate::services::Action::parse(
+            &request.action,
+            request.timeout_ms.map(Duration::from_millis),
+            request.kill,
+            request.rolling,
+            &request.signal,
+        )
+        .map_err(Status::invalid_argument)?;
+
+        let (done_tx, done_rx) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::Service {
+                name: request.name.clone(),
+                index: request.index,
+                action,
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?;
+        let touched = done_rx
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?
+            .map_err(|why| match why.starts_with("there is no service") {
+                true => Status::not_found(why),
+                false => Status::failed_precondition(why),
+            })?;
+
+        let owners = self.handle.store.ownership().map_err(internal)?;
+        let service = self
+            .handle
+            .info
+            .services
+            .lock()
+            .expect("services poisoned")
+            .iter()
+            .find(|status| status.name == request.name)
+            .map(|status| service_status(status, &owners));
+
+        Ok(Response::new(pb::ActOnServiceResponse {
+            name: request.name,
+            instances: touched
+                .into_iter()
+                .map(|(index, pid)| pb::ServiceTouched { index, pid })
+                .collect(),
+            service,
+        }))
+    }
+
     async fn list_routes(
         &self,
         _: Request<pb::ListRoutesRequest>,
@@ -3691,14 +3869,27 @@ impl Service {
             .map(|app| app.settings)
             .unwrap_or_default();
         let resolving = request.clone();
+        let defined = self
+            .handle
+            .info
+            .defined
+            .read()
+            .expect("defined names poisoned")
+            .clone();
 
         tokio::task::spawn_blocking(move || {
-            crate::app_settings::resolve(
+            let spec = crate::app_settings::resolve(
                 &resolving,
                 &settings,
                 &config::Tables::default(),
                 &provisioning,
-            )
+            )?;
+
+            // Issue 1009: a node may run no services of a project.
+
+            config::refuse_project_services(defined.services, &spec.services)
+                .map_err(|error| format!("the release is refused: {error}"))?;
+            Ok(spec)
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))
@@ -4635,6 +4826,109 @@ impl Service {
         Ok(release)
     }
 
+    /// Whether a release runs a managed HTTP server.
+    fn is_managed(&self, app: &str, release: &str) -> bool {
+        self.handle
+            .store
+            .release(app, release)
+            .is_ok_and(|release| release.spec.http.is_some())
+    }
+
+    /// Ask the daemon to restart a managed server release's instances
+    /// one at a time, or to end such a restart, and answer with the
+    /// instances it names as workers of the group `http`.
+    async fn ask_servers(
+        &self,
+        app: &str,
+        release: &str,
+        cancel: bool,
+        index: Option<u32>,
+        force: bool,
+    ) -> Result<Vec<pb::Worker>, Status> {
+        let (done_tx, done_rx) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::RestartServers {
+                app: app.to_owned(),
+                id: release.to_owned(),
+                cancel,
+                index,
+                force,
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?;
+        let instances = done_rx
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?
+            .map_err(Status::failed_precondition)?;
+
+        Ok(instances
+            .into_iter()
+            .map(|(index, pid)| pb::Worker {
+                index,
+                pid,
+                group: "http".to_owned(),
+                ..pb::Worker::default()
+            })
+            .collect())
+    }
+
+    /// Section 9.9 (issue 393): every instance of a managed server
+    /// release restarted in turn by the daemon's supervisor, each
+    /// waiting for its readiness probe. A restart that stops early, an
+    /// instance not coming back, fails the call that waited for it.
+    async fn restart_servers(
+        &self,
+        request: pb::RestartReleaseRequest,
+        release: String,
+    ) -> Result<Response<pb::RestartReleaseResponse>, Status> {
+        if !request.group.is_empty() {
+            return Err(Status::invalid_argument(format!(
+                "release {}@{release} runs a managed HTTP server, which has no worker groups",
+                request.app
+            )));
+        }
+
+        let marked = self
+            .ask_servers(&request.app, &release, false, request.index, request.force)
+            .await?;
+
+        if request.wait {
+            let deadline = tokio::time::Instant::now() + restart_wait(request.wait_timeout_ms);
+
+            while self.restart_of(&request.app, &release).is_some()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(RESTART_POLL).await;
+            }
+
+            let failure = self
+                .handle
+                .info
+                .server_restarts
+                .lock()
+                .expect("server restarts poisoned")
+                .get(&(request.app.clone(), release.clone()))
+                .and_then(|restart| restart.failure.clone());
+
+            if let Some(why) = failure {
+                return Err(Status::aborted(format!(
+                    "the restart of {}@{release} stopped: {why}",
+                    request.app
+                )));
+            }
+        }
+
+        Ok(Response::new(pb::RestartReleaseResponse {
+            restart: self.restart_of(&request.app, &release),
+            app: request.app,
+            release,
+            workers: marked,
+            instances: true,
+        }))
+    }
+
     /// Ask a release's host something of its own (section 10.14), and
     /// answer with the workers it names.
     async fn ask_host(
@@ -4682,12 +4976,29 @@ impl Service {
     /// The restart of every worker a release's host has under way, as
     /// the daemon last published it.
     fn restart_of(&self, app: &str, release: &str) -> Option<pb::RestartStatus> {
+        let key = (app.to_owned(), release.to_owned());
+
+        // A managed server's restart is the daemon's own to report.
+
+        let servers = self
+            .handle
+            .info
+            .server_restarts
+            .lock()
+            .expect("server restarts poisoned")
+            .get(&key)
+            .and_then(|restart| restart.progress.as_ref().map(restart_status));
+
+        if servers.is_some() {
+            return servers;
+        }
+
         self.handle
             .info
             .live
             .lock()
             .expect("live poisoned")
-            .get(&(app.to_owned(), release.to_owned()))
+            .get(&key)
             .and_then(|live| live.restart.as_ref())
             .map(restart_status)
     }
@@ -4925,6 +5236,77 @@ fn planned_identity(app: &str, handle: &Handle) -> Option<crate::host::Identity>
     }
 }
 
+/// Section 9.17: wait until the services of a release that start
+/// automatically are running, each within its readiness timeout from
+/// now and a little more for the changeover, and say which is not when
+/// one is not. A service stopped by hand is not waited for.
+async fn await_services(handle: &Handle, release: &Release) -> Result<(), String> {
+    let wanted: Vec<(String, Duration)> = release
+        .spec
+        .services
+        .iter()
+        .filter(|(_, table)| crate::services::autostart_of(table))
+        .map(|(name, table)| {
+            let readiness = table
+                .readiness
+                .as_ref()
+                .and_then(|readiness| readiness.timeout.as_deref())
+                .and_then(|text| muru_config::parse_duration(text).ok())
+                .unwrap_or(muru_config::DEFAULT_SERVICE_READINESS_TIMEOUT);
+            (
+                format!("{}/{name}", release.app),
+                readiness + crate::services::stop_timeout_of(table) + Duration::from_secs(5),
+            )
+        })
+        .collect();
+    let began = tokio::time::Instant::now();
+
+    loop {
+        let waiting: Vec<(String, String, bool)> = {
+            let services = handle.info.services.lock().expect("services poisoned");
+
+            wanted
+                .iter()
+                .filter_map(|(address, within)| {
+                    let status = services.iter().find(|status| &status.name == address);
+                    let of_release = status
+                        .and_then(|status| status.owner.as_ref())
+                        .is_some_and(|(_, id)| id == &release.id);
+
+                    match status {
+                        Some(status) if status.held => None,
+                        Some(status) if of_release && status.state == "running" => None,
+                        Some(status) if of_release => Some((
+                            address.clone(),
+                            status.state.to_owned(),
+                            began.elapsed() >= *within || status.state == "failed",
+                        )),
+                        _ => Some((
+                            address.clone(),
+                            "not started".to_owned(),
+                            began.elapsed() >= *within,
+                        )),
+                    }
+                })
+                .collect()
+        };
+
+        if waiting.is_empty() {
+            return Ok(());
+        }
+
+        if let Some((address, state, _)) = waiting.iter().find(|(_, _, late)| *late) {
+            return Err(format!(
+                "release {}@{} is serving, and its service {address} is not running ({state}); \
+                 muructl service status {address} says where it stands",
+                release.app, release.id
+            ));
+        }
+
+        tokio::time::sleep(RESTART_POLL).await;
+    }
+}
+
 /// How long a deploy's answer waits for what the host has to say.
 const HOST_REPORT_WAIT: Duration = Duration::from_secs(2);
 
@@ -4998,6 +5380,78 @@ pub fn refuse_host_request(op: &str) -> Result<(), String> {
     }
 }
 
+/// A service as the admin API gives it.
+pub fn service_status(
+    status: &crate::services::Status,
+    owners: &crate::deployments::Owners,
+) -> pb::ServiceStatus {
+    let table = &status.table;
+
+    pb::ServiceStatus {
+        name: status.name.clone(),
+        description: table.description.clone().unwrap_or_default(),
+        state: status.state.to_owned(),
+        since_unix_ms: status.since_unix_ms,
+        autostart: crate::services::autostart_of(table),
+        held: status.held,
+        instances: crate::services::instances_of(table),
+        running: status
+            .instances
+            .iter()
+            .filter(|instance| instance.state == "running")
+            .count() as u32,
+        restarts: status.restarts,
+        command: table.command.clone(),
+        cwd: status.cwd.display().to_string(),
+        user: table.user.clone().unwrap_or_default(),
+        restart: status.restart.clone(),
+        readiness: status.readiness.clone(),
+        liveness: status.liveness.clone(),
+        stop_signal: table
+            .stop_signal
+            .clone()
+            .unwrap_or_else(|| "TERM".to_owned()),
+        stop_timeout_ms: crate::services::stop_timeout_of(table).as_millis() as u64,
+        log: status.log.display().to_string(),
+        deployment: match &status.owner {
+            Some((app, _)) => owner_of(owners, Kind::App, app),
+            None => owner_of(owners, Kind::Service, &status.name),
+        },
+        app: status
+            .owner
+            .as_ref()
+            .map(|(app, _)| app.clone())
+            .unwrap_or_default(),
+        release: status
+            .owner
+            .as_ref()
+            .map(|(_, release)| release.clone())
+            .unwrap_or_default(),
+        instance_list: status
+            .instances
+            .iter()
+            .map(|instance| pb::ServiceInstance {
+                index: instance.index,
+                pid: instance.pid,
+                state: instance.state.to_owned(),
+                started_unix_ms: instance.started_unix_ms,
+                next_start_unix_ms: instance.next_start_unix_ms,
+                quick_exits: instance.quick_exits,
+                exits: instance
+                    .exits
+                    .iter()
+                    .map(|(unix_ms, message)| pb::ServiceExit {
+                        unix_ms: *unix_ms,
+                        message: message.clone(),
+                    })
+                    .collect(),
+                memory_bytes: instance.memory,
+                memory_measure: crate::instance_memory::MEASURE.to_owned(),
+            })
+            .collect(),
+    }
+}
+
 /// A restart's progress as the admin API gives it.
 pub fn restart_status(progress: &crate::daemon::RestartProgress) -> pb::RestartStatus {
     pb::RestartStatus {
@@ -5060,6 +5514,19 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
                     pid: instance.pid,
                     address: instance.address.clone(),
                     started_unix_ms: instance.started_unix_ms,
+                    state: instance.state.to_owned(),
+                    next_start_unix_ms: instance.next_start_unix_ms,
+                    quick_exits: instance.quick_exits,
+                    memory_bytes: instance.memory,
+                    memory_measure: crate::instance_memory::MEASURE.to_owned(),
+                    exits: instance
+                        .exits
+                        .iter()
+                        .map(|(unix_ms, message)| pb::ServiceExit {
+                            unix_ms: *unix_ms,
+                            message: message.clone(),
+                        })
+                        .collect(),
                 })
                 .collect()
         })
@@ -5120,8 +5587,18 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         release.spec.swap()
     };
 
+    // A managed server's restart by hand is the daemon's own to report.
+
+    let server_restart = handle
+        .info
+        .server_restarts
+        .lock()
+        .expect("server restarts poisoned")
+        .get(&(release.app.clone(), release.id.clone()))
+        .and_then(|restart| restart.progress.as_ref().map(restart_status));
+
     pb::Release {
-        restart: live.restart.as_ref().map(restart_status),
+        restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,
         max_unavailable,
         surge_allowance: live

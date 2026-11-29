@@ -333,7 +333,9 @@ def test_recycling_under_the_daemon_moves_traffic_with_no_request_failed(
 
 def test_recycling_with_the_daemon_stopped_fails_no_request(tmp_path: Path) -> None:
     """Issue 986: workers replaced under load with no daemon to tell the
-    edge, which goes on sending to the worker that is leaving."""
+    edge, which goes on sending to the worker that is leaving. Issue 993:
+    a request whose body the edge passes on as it arrives, as one with a
+    Content-Length is, is sent again as well."""
 
     first = start_daemon(tmp_path)
 
@@ -346,7 +348,9 @@ def test_recycling_with_the_daemon_stopped_fails_no_request(tmp_path: Path) -> N
         first.process.wait(timeout=30)
         log = first.base / "logs" / "apps" / "shop" / "r1.log"
 
-        with Load(first.port, path="/info") as load:
+        posting = Load(first.port, path="/info", clients=2, method="POST", body=b"x" * 4096)
+
+        with Load(first.port, path="/info", clients=2) as load, posting:
             wait_for(
                 lambda: log.read_text(errors="replace").count("worker.recycled: ") >= 6,
                 timeout=60,
@@ -354,6 +358,7 @@ def test_recycling_with_the_daemon_stopped_fails_no_request(tmp_path: Path) -> N
             time.sleep(0.3)
 
         load.check("recycling with the daemon stopped")
+        posting.check("recycling with the daemon stopped, with request bodies")
     finally:
         start_daemon(tmp_path, run_dir=first.run_dir, port=first.port).stop(shutdown=True)
 

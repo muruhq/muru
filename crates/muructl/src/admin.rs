@@ -466,6 +466,47 @@ pub fn running_instances() -> Vec<muru_controller::registry::Record> {
     records
 }
 
+/// The live serves and development runs of `project`, or started from
+/// `here`, in the instance registries (issue 1019), wherever their run
+/// directories are, the newest last.
+fn project_instances(
+    project: &Path,
+    here: Option<&Path>,
+) -> Vec<muru_controller::registry::Record> {
+    running_instances()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                muru_controller::registry::Kind::Serve
+                    | muru_controller::registry::Kind::Run
+                    | muru_controller::registry::Kind::Detour
+            )
+        })
+        .filter(|record| {
+            record.project.as_deref() == Some(project)
+                || here.is_some_and(|here| record.started_from.as_deref() == Some(here))
+        })
+        .collect()
+}
+
+/// The serves of `project`, or started from `here`, as discovery takes
+/// them beside the development runs (issue 1019).
+fn project_serves(project: &Path, here: Option<&Path>) -> Vec<crate::run_admin::RunInfo> {
+    project_instances(project, here)
+        .iter()
+        .filter(|record| record.kind == muru_controller::registry::Kind::Serve)
+        .filter_map(crate::run_admin::RunInfo::from_record)
+        .collect()
+}
+
+/// The directory a command runs in, as discovery compares it.
+fn current_directory() -> Option<PathBuf> {
+    std::env::current_dir()
+        .and_then(|directory| directory.canonicalize())
+        .ok()
+}
+
 /// The running instance `wanted` selects (section 13.8, issue 868): by
 /// its name, tag, the start of its ID, its label or its application, as
 /// [`muru_controller::selector`] decides, with its endpoint and the value
@@ -541,6 +582,14 @@ fn not_running(wanted: &str) -> Option<String> {
 }
 
 impl SocketArgs {
+    /// Whether the command line or the environment names what to reach:
+    /// `--socket`, `--instance`, `MURU_SOCKET` or `MURU_INSTANCE`.
+    pub fn names_what_to_reach(&self) -> bool {
+        self.given_socket().is_some()
+            || self.locations.instance.is_some()
+            || instance_variable().is_some()
+    }
+
     /// The socket the command line or `MURU_SOCKET` names, if either does.
     pub fn given_socket(&self) -> Option<PathBuf> {
         self.socket.clone().or_else(|| {
@@ -762,6 +811,23 @@ impl SocketArgs {
             return Some(serve_socket);
         }
 
+        // Issue 1019: a serve of the project wherever its run directory
+        // is, the newest that answers, as the registry has it; started
+        // from the current directory counts when no project is named.
+
+        let here = current_directory().filter(|_| !named);
+
+        let mut serves = project_serves(project, here.as_deref());
+        serves.sort_by_key(|serve| serve.started_unix_ms);
+
+        if let Some(serve) = serves
+            .into_iter()
+            .rev()
+            .find(|serve| answers(&serve.socket))
+        {
+            return Some(serve.socket);
+        }
+
         crate::run_admin::runs(&self.locations.resolve().run.path)
             .into_iter()
             .find(|run| run.project == project && answers(&run.socket))
@@ -865,10 +931,16 @@ impl SocketArgs {
         let locations = self.locations.resolve();
         let daemon = locations.admin_socket();
         let daemon_listening = daemon.exists() && !muru_controller::client::left_behind(&daemon);
-        let runs = crate::run_admin::runs(&locations.run.path);
-        let here = std::env::current_dir()
-            .and_then(|directory| directory.canonicalize())
-            .ok();
+        let here = current_directory();
+        let mut runs = crate::run_admin::runs(&locations.run.path);
+
+        // Issue 1019: a serve of this directory's project, or started
+        // from it, is found through the registry wherever its run
+        // directory came from, and taken as a run of the project is.
+
+        if let Some(here) = &here {
+            runs.extend(project_serves(here, Some(here)));
+        }
 
         let records = running_instances();
         let reach = |run: &crate::run_admin::RunInfo| reach_run(&run.socket, &records);
@@ -992,9 +1064,16 @@ fn discovered(
         let note = (!others.is_empty()).then(|| {
             let others: Vec<String> = others.iter().rev().map(|run| reach(run)).collect();
 
+            // A serve among them makes them instances rather than runs.
+
+            let what = if mine.iter().any(|run| run.serve) {
+                "instances"
+            } else {
+                "development runs"
+            };
+
             format!(
-                "{} development runs of this project are listening; reaching the newest, {} \
-                 {}; {} {}",
+                "{} {what} of this project are listening; reaching the newest, {} {}; {} {}",
                 mine.len(),
                 newest.app,
                 newest.on(),
@@ -1532,6 +1611,8 @@ pub async fn daemon_start(args: DaemonRunArgs) -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+
+    muru_controller::host::before_fork();
 
     // SAFETY: setsid is async-signal-safe and the closure runs in the
     // child between fork and exec, where it touches nothing else.
@@ -4595,6 +4676,11 @@ pub async fn show_status(
         "apps     {} ({} releases)",
         status.app_count, status.release_count
     );
+
+    if !status.services.is_empty() {
+        println!("services {}", services_line(&status.services));
+    }
+
     println!("websockets {} open", status.websockets);
 
     if !status.no_host.is_empty() {
@@ -4659,8 +4745,17 @@ fn limits_lines(limits: &pb::CgroupLimits) -> String {
         size(limits.memory_left),
         size(limits.headroom)
     ));
+
+    // Issues 996 and 1008: managed server and service instances, when
+    // there are any.
+
+    let instances = match limits.instances_memory {
+        0 => String::new(),
+        held => format!(", instances {}", size(held)),
+    };
+
     text.push_str(&format!(
-        "         workers {}, host {}\n",
+        "         workers {}{instances}, host {}\n",
         size(limits.workers_memory),
         size(limits.host_memory)
     ));
@@ -4844,6 +4939,21 @@ pub struct ReleaseArgs {
     #[arg(long, value_name = "NAME")]
     pub(crate) stop_signal: Option<String>,
 
+    /// What happens when a managed server's instance exits, as
+    /// KEY=VALUE: policy (always, on-failure or never), success_exit_codes
+    /// (the statuses of a clean exit, for example 0,3), delay (1s),
+    /// max_delay (1m), stable_after (1m) or give_up_after (a count of
+    /// quick exits in a row). Repeatable.
+    #[arg(long = "restart", value_name = "KEY=VALUE", value_parser = crate::parse_restart_setting)]
+    pub(crate) restart: Vec<(String, String)>,
+
+    /// A check made of each running instance of a managed server, which
+    /// restarts one that fails it, as KEY=VALUE: path (the path asked
+    /// for, the readiness path when not given), interval (10s), timeout
+    /// (2s) or failures (3, how many in a row). Repeatable.
+    #[arg(long = "liveness", value_name = "KEY=VALUE", value_parser = crate::parse_liveness_setting)]
+    pub(crate) liveness: Vec<(String, String)>,
+
     /// A directory a path in an X-Muru-Sendfile response header must lie
     /// in for the file to be served, relative to the source unless
     /// absolute; repeatable (default the table's).
@@ -4909,6 +5019,12 @@ pub struct DeployArgs {
     /// with muructl preview or a rollout.
     #[arg(long)]
     hold: bool,
+
+    /// Wait as well for the release's services that start automatically
+    /// to be running, and fail when one is not within its readiness
+    /// timeout; the release is serving all the same.
+    #[arg(long, conflicts_with_all = ["no_wait", "hold"])]
+    wait_services: bool,
 
     /// With --hold, open an entry link to the release's preview in the
     /// browser once it is ready.
@@ -5175,6 +5291,58 @@ fn memory_setting(settings: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
+/// The --restart settings as a request carries them, each already
+/// checked as it was parsed; none when no setting was given.
+fn restart_settings(settings: &[(String, String)]) -> Option<pb::RestartSettings> {
+    if settings.is_empty() {
+        return None;
+    }
+
+    let wait = |key: &str| {
+        memory_setting(settings, key)
+            .and_then(|value| muru_config::parse_duration(&value).ok())
+            .map(|duration| duration.as_millis() as u64)
+    };
+
+    Some(pb::RestartSettings {
+        policy: memory_setting(settings, "policy").unwrap_or_default(),
+        success_exit_codes: memory_setting(settings, "success_exit_codes")
+            .map(|codes| {
+                codes
+                    .split(',')
+                    .filter_map(|code| code.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        delay_ms: wait("delay"),
+        max_delay_ms: wait("max_delay"),
+        stable_after_ms: wait("stable_after"),
+        give_up_after: memory_setting(settings, "give_up_after")
+            .and_then(|count| count.parse().ok()),
+    })
+}
+
+/// The --liveness settings as a request carries them, each already
+/// checked as it was parsed; none when no setting was given.
+fn liveness_settings(settings: &[(String, String)]) -> Option<pb::LivenessSettings> {
+    if settings.is_empty() {
+        return None;
+    }
+
+    let wait = |key: &str| {
+        memory_setting(settings, key)
+            .and_then(|value| muru_config::parse_duration(&value).ok())
+            .map(|duration| duration.as_millis() as u64)
+    };
+
+    Some(pb::LivenessSettings {
+        path: memory_setting(settings, "path"),
+        interval_ms: wait("interval"),
+        timeout_ms: wait("timeout"),
+        failures: memory_setting(settings, "failures").and_then(|count| count.parse().ok()),
+    })
+}
+
 /// The last value given for a named timeout, in milliseconds.
 fn timeout_ms(timeouts: &[(String, Duration)], name: &str) -> Option<u64> {
     timeouts
@@ -5266,6 +5434,9 @@ impl ReleaseArgs {
                 .readiness_timeout
                 .map(|timeout| timeout.as_millis() as u64),
             stop_signal: self.stop_signal.unwrap_or_default(),
+            restart: restart_settings(&self.restart),
+            liveness: liveness_settings(&self.liveness),
+            wait_services: false,
             entrypoint: self.entrypoint.unwrap_or_default(),
             interface: self
                 .interface
@@ -5409,6 +5580,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         release: args.release.unwrap_or_default(),
         wait: !args.no_wait,
         hold: args.hold,
+        wait_services: args.wait_services,
         override_freeze: args.override_freeze,
         retain_ms: args.retain.map(|retain| retain.as_millis() as u64),
         retain_workers: args.retain_workers,
@@ -5891,9 +6063,17 @@ pub struct RestartArgs {
     /// Every worker of the release, each in its turn: as many at once
     /// as the max_surge and max_unavailable of its group allow, one at a
     /// time by default, so capacity holds. The release's host takes the
-    /// turns, so the restart carries on if the daemon is stopped.
-    #[arg(long, required_unless_present_any = ["worker", "pid", "group", "cancel"])]
+    /// turns, so the restart carries on if the daemon is stopped. For a
+    /// managed HTTP server release, every instance, one at a time, each
+    /// answering its readiness probe before the next is stopped.
+    #[arg(long, required_unless_present_any = ["worker", "pid", "group", "cancel", "index"])]
     all: bool,
+
+    /// One instance of a managed HTTP server release, by its index: it
+    /// is taken out of service, stopped, started and waited for until it
+    /// answers its readiness probe. With --force it is killed at once.
+    #[arg(long, value_name = "N", conflicts_with_all = ["worker", "pid", "all", "group", "cancel"])]
+    index: Option<u32>,
 
     /// Every worker of one worker group, each in its turn.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["worker", "pid"])]
@@ -5932,7 +6112,7 @@ const RESTART_POLL: Duration = Duration::from_millis(250);
 
 /// Replace one worker of a release, or each in turn, with a fresh one.
 pub async fn restart(args: RestartArgs) -> anyhow::Result<()> {
-    if args.cancel || args.all || args.group.is_some() {
+    if args.cancel || args.all || args.group.is_some() || args.index.is_some() {
         return restart_release(args).await;
     }
 
@@ -6081,10 +6261,15 @@ async fn restart_release(args: RestartArgs) -> anyhow::Result<()> {
             return print_answer(&answer);
         }
 
+        let (one, many) = match answer.instances {
+            true => ("instance", "instances"),
+            false => ("worker", "workers"),
+        };
+
         println!(
             "muru: the restart of {} is cancelled: {} left as {} {}",
             release_name(&answer.app, &answer.release),
-            counted(answer.workers.len(), "worker", "workers"),
+            counted(answer.workers.len(), one, many),
             if answer.workers.len() == 1 {
                 "it"
             } else {
@@ -6106,6 +6291,8 @@ async fn restart_release(args: RestartArgs) -> anyhow::Result<()> {
             group: args.group.clone().unwrap_or_default(),
             wait: !args.no_wait,
             wait_timeout_ms: 0,
+            index: args.index,
+            force: args.force && args.index.is_some(),
         })
         .await
         .map_err(explain)?
@@ -6121,12 +6308,27 @@ async fn restart_release(args: RestartArgs) -> anyhow::Result<()> {
         anyhow::bail!("{name} has no worker{scope} to restart");
     }
 
+    // A managed server's instances are restarted one at a time by the
+    // daemon, each answering its readiness probe before the next.
+
+    let (one, many) = match answer.instances {
+        true => ("instance", "instances"),
+        false => ("worker", "workers"),
+    };
+
     if args.output.json {
         print_answer(&answer)?;
+    } else if let (true, Some(index)) = (answer.instances, args.index) {
+        println!("muru: instance {index} of {name} to be restarted");
+    } else if answer.instances {
+        println!(
+            "muru: {} of {name} to be restarted, one at a time",
+            counted(answer.workers.len(), one, many),
+        );
     } else {
         println!(
             "muru: {}{scope} of {name} marked to be replaced, each in its turn",
-            counted(answer.workers.len(), "worker", "workers"),
+            counted(answer.workers.len(), one, many),
         );
     }
 
@@ -6134,7 +6336,7 @@ async fn restart_release(args: RestartArgs) -> anyhow::Result<()> {
         (Some(restart), false) => anyhow::bail!(
             "the restart of {name} is still under way: {} of {} left; muructl release show \
              says how far it has got, and muructl restart --cancel ends it",
-            counted(restart.left as usize, "worker", "workers"),
+            counted(restart.left as usize, one, many),
             restart.total
         ),
         (None, false) if !args.output.json => {
@@ -6946,6 +7148,13 @@ pub struct AppSetArgs {
     #[arg(long = "secret", value_name = "NAME=STORE:KEY[:file]", value_parser = parse_secret_setting)]
     secrets: Vec<(String, String, String, bool)>,
 
+    /// What this node changes of a service the releases declare, as
+    /// SERVICE.KEY=VALUE: autostart (true or false), instances,
+    /// stop_timeout, on_idle (run or stop), restart.KEY as a restart
+    /// table's keys, or env.NAME for a variable. Repeatable.
+    #[arg(long = "service", value_name = "SERVICE.KEY=VALUE", value_parser = parse_service_setting)]
+    service: Vec<(String, String, String)>,
+
     /// Remove every setting the application has first, so it holds only
     /// those given here.
     #[arg(long)]
@@ -7036,9 +7245,130 @@ impl AppSetArgs {
             memory_check_interval_ms: memory_setting(&self.memory, "check_interval")
                 .and_then(|text| muru_config::parse_duration(&text).ok())
                 .map(|duration| duration.as_millis() as u64),
+            services: service_settings(&self.service),
             notice: String::new(),
         }
     }
+}
+
+/// A --service setting as SERVICE.KEY=VALUE, checked as the key of that
+/// name in an application's service table is: the service, the key and
+/// the value.
+fn parse_service_setting(text: &str) -> Result<(String, String, String), String> {
+    let (target, value) = text.split_once('=').ok_or_else(|| {
+        format!("{text:?} is not SERVICE.KEY=VALUE, for example worker.instances=8")
+    })?;
+    let (service, key) = target
+        .split_once('.')
+        .ok_or_else(|| format!("{target:?} is not SERVICE.KEY, for example worker.instances"))?;
+    let (service, key, value) = (service.trim(), key.trim(), value.trim());
+
+    if !muru_config::valid_name(service) {
+        return Err(format!("{service:?} is not a service's name"));
+    }
+
+    match key {
+        "autostart" => {
+            if !["true", "false"].contains(&value) {
+                return Err(format!("autostart must be true or false, not {value:?}"));
+            }
+        }
+        "instances" => {
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| format!("instances: {value:?} is not a count of at least 1"))?;
+        }
+        "stop_timeout" => {
+            muru_config::parse_duration(value)?;
+        }
+        "on_idle" => {
+            value
+                .parse::<muru_config::ServiceIdle>()
+                .map_err(|error| error.to_string())?;
+        }
+        other => match (other.strip_prefix("restart."), other.strip_prefix("env.")) {
+            (Some(inner), _) => {
+                crate::parse_restart_setting(&format!("{inner}={value}"))?;
+            }
+            (_, Some(variable)) => {
+                if !muru_config::valid_env_name(variable) {
+                    return Err(format!("{variable:?} is not a variable name"));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{other:?} is not a service's setting: autostart, instances, stop_timeout, \
+                     on_idle, restart.KEY or env.NAME"
+                ));
+            }
+        },
+    }
+
+    Ok((service.to_owned(), key.to_owned(), value.to_owned()))
+}
+
+/// The --service settings as a request carries them: for each service a
+/// JSON object with the keys of an application's service table.
+fn service_settings(
+    given: &[(String, String, String)],
+) -> std::collections::BTreeMap<String, String> {
+    let mut services: std::collections::BTreeMap<
+        String,
+        serde_json::Map<String, serde_json::Value>,
+    > = std::collections::BTreeMap::new();
+
+    for (service, key, value) in given {
+        let table = services.entry(service.clone()).or_default();
+
+        match key.as_str() {
+            "autostart" => {
+                table.insert(key.clone(), serde_json::json!(value == "true"));
+            }
+            "instances" => {
+                table.insert(
+                    key.clone(),
+                    serde_json::json!(value.parse::<u32>().unwrap_or(1)),
+                );
+            }
+            "stop_timeout" | "on_idle" => {
+                table.insert(key.clone(), serde_json::json!(value));
+            }
+            other => {
+                let (inner, name) = match other.split_once('.') {
+                    Some((inner, name)) => (inner, name),
+                    None => continue,
+                };
+
+                let entry = table
+                    .entry(inner.to_owned())
+                    .or_insert_with(|| serde_json::json!({}));
+
+                let value = match (inner, name) {
+                    ("restart", "success_exit_codes") => serde_json::json!(
+                        value
+                            .split(',')
+                            .filter_map(|code| code.trim().parse::<u8>().ok())
+                            .collect::<Vec<_>>()
+                    ),
+                    ("restart", "give_up_after") => {
+                        serde_json::json!(value.parse::<u32>().unwrap_or(1))
+                    }
+                    _ => serde_json::json!(value),
+                };
+
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.insert(name.to_owned(), value);
+                }
+            }
+        }
+    }
+
+    services
+        .into_iter()
+        .map(|(service, table)| (service, serde_json::Value::Object(table).to_string()))
+        .collect()
 }
 
 /// Set an application's release settings.
@@ -8950,6 +9280,79 @@ fn finish_removal(answer: &pb::RemoveReleasesResponse, json: bool) -> anyhow::Re
     }
 }
 
+/// The services as one line of the status: how many are in each state,
+/// healthiest first, with the names of those that are not running or
+/// stopped, since those are the ones to look at.
+fn services_line(services: &[pb::ServiceBrief]) -> String {
+    let order = [
+        "running", "starting", "stopping", "backoff", "failed", "exited", "stopped",
+    ];
+
+    order
+        .iter()
+        .filter_map(|state| {
+            let names: Vec<&str> = services
+                .iter()
+                .filter(|service| service.state == *state)
+                .map(|service| service.name.as_str())
+                .collect();
+
+            if names.is_empty() {
+                return None;
+            }
+
+            Some(match *state {
+                "running" | "stopped" => format!("{} {state}", names.len()),
+                _ => format!("{} {state} ({})", names.len(), names.join(", ")),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Where a managed server's instance stands, for `release show`: its
+/// process, or why it has none and when it is started again.
+fn instance_standing(instance: &pb::ServerInstance, now_unix_ms: u64) -> String {
+    let in_a_row = match instance.quick_exits {
+        0 | 1 => String::new(),
+        count => format!(" after {count} quick exits in a row"),
+    };
+
+    // Issue 996: what its process group holds, once it has been measured.
+
+    let memory = match instance.memory_bytes {
+        Some(bytes) if instance.pid != 0 => format!(
+            ", {} {}",
+            muru_config::format_size_approx(bytes),
+            instance.memory_measure
+        ),
+        _ => String::new(),
+    };
+
+    match instance.state.as_str() {
+        "starting" => format!("pid {}, starting{memory}", instance.pid),
+        "backoff" => {
+            let wait = Duration::from_secs(
+                instance
+                    .next_start_unix_ms
+                    .saturating_sub(now_unix_ms)
+                    .div_ceil(1000),
+            );
+            format!(
+                "backoff, starting again in {}{in_a_row}",
+                muru_config::format_duration(wait)
+            )
+        }
+        "exited" => "exited, not started again".to_owned(),
+        "failed" => format!("failed, not started again{in_a_row}"),
+
+        // A daemon from before the state was given says only whether
+        // the instance has a process.
+        _ if instance.pid == 0 => "waiting to start again".to_owned(),
+        _ => format!("pid {}{memory}", instance.pid),
+    }
+}
+
 /// The WORKERS column of `release list`: what runs now, or `-` when
 /// nothing does, and the shape the release asks for in brackets.
 fn workers_column(release: &pb::Release) -> String {
@@ -9121,14 +9524,42 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
         lines.push(("command".to_owned(), release.command.join(" ")));
 
         for instance in &release.server_instances {
-            let process = if instance.pid == 0 {
-                "waiting to start again".to_owned()
-            } else {
-                format!("pid {}", instance.pid)
-            };
             lines.push((
                 format!("instance {}", instance.index),
-                format!("{process}, {}", instance.address),
+                format!(
+                    "{}, {}",
+                    instance_standing(instance, now_unix_ms()),
+                    instance.address
+                ),
+            ));
+
+            // Issue 1014: its last exit, which says why it was stopped
+            // when it was; the JSON has the last five.
+
+            if let Some(exit) = instance.exits.last() {
+                let seconds = exit.unix_ms / 1000 % 86_400;
+                lines.push((
+                    String::new(),
+                    format!(
+                        "last exit at {:02}:{:02}:{:02} UTC: {}",
+                        seconds / 3600,
+                        seconds % 3600 / 60,
+                        seconds % 60,
+                        exit.message
+                    ),
+                ));
+            }
+        }
+
+        if let Some(restart) = &release.restart {
+            lines.push((
+                "restart".to_owned(),
+                format!(
+                    "{} of {} still to be restarted, one at a time; muructl restart --cancel \
+                     leaves them",
+                    restart.left,
+                    counted(restart.total as usize, "instance", "instances"),
+                ),
             ));
         }
 
@@ -10131,6 +10562,10 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
         }
     }
 
+    for service in document.service.values_mut() {
+        resolve(&mut service.cwd);
+    }
+
     for class in &mut document.client_class {
         resolve(&mut class.user_agent_list);
         resolve(&mut class.address_list);
@@ -10503,6 +10938,11 @@ pub struct RunExecArgs {
     #[arg(long, requires = "target")]
     detach: bool,
 
+    /// How long the command has after SIGTERM, when it is stopped, before
+    /// it is killed (default: 10s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
+    stop_timeout: Option<std::time::Duration>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -10520,6 +10960,7 @@ pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
         release,
         argv: args.command,
         detach: args.detach,
+        stop_timeout_ms: stop_timeout_ms(args.stop_timeout),
         ..Default::default()
     };
 
@@ -10542,9 +10983,9 @@ enum Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    /// With an application named, the daemon; with none, the socket
-    /// given, else a muructl serve or development run of the project
-    /// that answers, else this command itself.
+    /// With an application named, the daemon; with none, the socket or
+    /// instance given, else a muructl serve or development run of the
+    /// project that answers, else this command itself.
     fn find(
         target: Option<&'a str>,
         socket: &SocketArgs,
@@ -10564,22 +11005,44 @@ impl<'a> Place<'a> {
             });
         }
 
-        if let Some(given) = socket.given_socket() {
+        // Issue 1020: --instance and MURU_INSTANCE choose where the
+        // command runs as --socket and MURU_SOCKET do, and one that is not
+        // running is an error.
+
+        if socket.names_what_to_reach() {
             return Ok(Self::Socket {
-                socket: client::Endpoint::unix(given),
+                socket: socket.choose()?,
                 target: None,
             });
         }
 
-        Ok(
-            match socket.serving(&project.project(), project.chdir.is_some()) {
-                Some(socket) => Self::Socket {
-                    socket: client::Endpoint::unix(socket),
-                    target: None,
-                },
-                None => Self::Own(project),
-            },
-        )
+        let directory = project.project();
+
+        if let Some(socket) = socket.serving(&directory, project.chdir.is_some()) {
+            return Ok(Self::Socket {
+                socket: client::Endpoint::unix(socket),
+                target: None,
+            });
+        }
+
+        // Issue 1019: a serve or run of the project that is running but
+        // could not be reached is said, since the command then runs here,
+        // outside it.
+
+        let here = current_directory().filter(|_| project.chdir.is_none());
+
+        if let Some(record) = project_instances(&directory, here.as_deref()).last() {
+            let handle = muru_controller::selector::handle(record, &running_instances());
+
+            muru_common::muru_eprintln!(
+                "{} is running for this project but did not answer; running the command here, \
+                 outside it; pass --instance {handle}, or --socket with its admin socket, to run \
+                 it there",
+                record.describe()
+            );
+        }
+
+        Ok(Self::Own(project))
     }
 
     /// The application and release to ask for: those named, or none,
@@ -10940,11 +11403,34 @@ pub struct CommandRunArgs {
     #[arg(long, requires = "target")]
     detach: bool,
 
+    /// How long the command has after SIGTERM, when it is stopped, before
+    /// it is killed, in place of the command's stop_timeout.
+    #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
+    stop_timeout: Option<std::time::Duration>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
     #[command(flatten)]
     project: crate::project_commands::ProjectArgs,
+}
+
+/// Parse a run's --stop-timeout: a duration longer than nothing.
+fn parse_stop_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let grace = muru_config::parse_duration(text)?;
+
+    if grace.is_zero() {
+        return Err("the stop timeout must be longer than nothing".to_owned());
+    }
+
+    Ok(grace)
+}
+
+/// A run's --stop-timeout as its request carries it: 0 for none.
+fn stop_timeout_ms(grace: Option<std::time::Duration>) -> u64 {
+    grace.map_or(0, |grace| {
+        u64::try_from(grace.as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 /// Parse NAME=VALUE for --input and --secret-input.
@@ -11129,6 +11615,7 @@ pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
         inputs,
         secret_inputs,
         detach: args.detach,
+        stop_timeout_ms: stop_timeout_ms(args.stop_timeout),
         ..Default::default()
     };
 
@@ -11275,11 +11762,16 @@ async fn run_own(
 ) -> anyhow::Result<i32> {
     use tokio::signal::unix::{SignalKind, signal};
 
+    let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
     let request = muru_controller::commands::CommandRequest::from_message(request)
         .map_err(anyhow::Error::msg)?;
     let context = crate::project_commands::own(project, &request).await?;
-    let prepared =
+    let mut prepared =
         crate::project_commands::prepare(&context, request).map_err(anyhow::Error::msg)?;
+
+    if let Some(grace) = stop_timeout {
+        prepared.stop_timeout = grace;
+    }
 
     // The signals are taken before the command starts, so none that comes
     // once it has is missed.
@@ -13635,6 +14127,7 @@ tls = { ca = "ca.pem" }
             guard_note: String::new(),
             last_replaced: "shop@r1 worker 0 (pid 52)".to_owned(),
             last_replaced_unix_ms: (7 * 3600 + 40 * 60 + 12) * 1000,
+            instances_memory: 0,
         };
 
         assert_eq!(
@@ -13643,6 +14136,16 @@ tls = { ca = "ca.pem" }
              memory   memory.max 1.0GB, 586MB used, 438MB left, headroom 128MB\n\
              \x20        workers 296MB, host 250MB\n\
              guard    watching; it last replaced shop@r1 worker 0 (pid 52) at 07:40:12 UTC\n"
+        );
+
+        let limits = pb::CgroupLimits {
+            instances_memory: 120 << 20,
+            ..limits
+        };
+        assert!(
+            limits_lines(&limits).contains("workers 296MB, instances 120MB, host 250MB"),
+            "{}",
+            limits_lines(&limits)
         );
     }
 
@@ -13659,6 +14162,7 @@ tls = { ca = "ca.pem" }
             started_from: None,
             listen: "127.0.0.1:8080".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from(socket),
             runtime: Vec::new(),
             started_unix_ms: 0,
@@ -13707,6 +14211,7 @@ tls = { ca = "ca.pem" }
             started_from: None,
             listen: format!("127.0.0.1:{port}"),
             detour: false,
+            serve: false,
             socket: PathBuf::from(format!("/user/runs/{port}/admin.sock")),
             runtime: Vec::new(),
             started_unix_ms,
@@ -13738,6 +14243,31 @@ tls = { ca = "ca.pem" }
             "{note}"
         );
 
+        // A serve of the project among them is an instance, not a run
+        // (issue 1019).
+
+        let beside = [
+            RunInfo {
+                serve: true,
+                ..run(8080, 1_000)
+            },
+            run(8090, 2_000),
+        ];
+        let found = super::discovered(
+            &beside,
+            Some(Path::new("/work/shop")),
+            PathBuf::from("/user/admin.sock"),
+            true,
+            None,
+            &reach,
+        )
+        .expect("found");
+        let note = found.note.expect("a note");
+        assert!(
+            note.starts_with("2 instances of this project are listening;"),
+            "{note}"
+        );
+
         // One run is reached quietly.
 
         let one = super::discovered(
@@ -13765,6 +14295,7 @@ tls = { ca = "ca.pem" }
             started_from: Some(PathBuf::from("/work")),
             listen: "127.0.0.1:18380".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from("/user/runs/18380/admin.sock"),
             runtime: Vec::new(),
             started_unix_ms: 0,
@@ -13775,6 +14306,7 @@ tls = { ca = "ca.pem" }
             started_from: Some(PathBuf::from("/elsewhere")),
             listen: "127.0.0.1:18381".to_owned(),
             detour: false,
+            serve: false,
             socket: PathBuf::from("/user/runs/18381/admin.sock"),
             ..shop.clone()
         };
@@ -13929,6 +14461,69 @@ tls = { ca = "ca.pem" }
         assert_eq!(super::workers_column(&running), "1 (2 gunicorn)");
     }
 
+    #[test]
+    fn the_status_counts_the_services_and_names_those_in_trouble() {
+        let brief = |name: &str, state: &str| pb::ServiceBrief {
+            name: name.to_owned(),
+            state: state.to_owned(),
+        };
+        assert_eq!(
+            super::services_line(&[
+                brief("exporter", "running"),
+                brief("pgbouncer-debug", "stopped"),
+                brief("redis", "running"),
+                brief("beat", "failed"),
+                brief("thumbnailer", "backoff"),
+            ]),
+            "2 running, 1 backoff (thumbnailer), 1 failed (beat), 1 stopped"
+        );
+    }
+
+    #[test]
+    fn an_instance_is_shown_by_where_it_stands() {
+        let instance = |state: &str, pid: u32, quick_exits: u32| pb::ServerInstance {
+            pid,
+            state: state.to_owned(),
+            next_start_unix_ms: 61_500,
+            quick_exits,
+            ..Default::default()
+        };
+        let shown = |instance: &pb::ServerInstance| super::instance_standing(instance, 50_000);
+
+        assert_eq!(shown(&instance("running", 7, 0)), "pid 7");
+        assert_eq!(shown(&instance("starting", 7, 1)), "pid 7, starting");
+        assert_eq!(
+            shown(&instance("backoff", 0, 1)),
+            "backoff, starting again in 12s"
+        );
+        assert_eq!(
+            shown(&instance("backoff", 0, 4)),
+            "backoff, starting again in 12s after 4 quick exits in a row"
+        );
+        assert_eq!(
+            shown(&instance("exited", 0, 0)),
+            "exited, not started again"
+        );
+        assert_eq!(
+            shown(&instance("failed", 0, 5)),
+            "failed, not started again after 5 quick exits in a row"
+        );
+
+        // A daemon that names no state.
+
+        assert_eq!(shown(&instance("", 0, 0)), "waiting to start again");
+        assert_eq!(shown(&instance("", 7, 0)), "pid 7");
+
+        // What its process group holds, once it has been measured.
+
+        let measured = pb::ServerInstance {
+            memory_bytes: Some(120 * 1024 * 1024),
+            memory_measure: "pss".to_owned(),
+            ..instance("running", 7, 0)
+        };
+        assert_eq!(shown(&measured), "pid 7, 120MB pss");
+    }
+
     #[tokio::test]
     async fn output_that_cannot_be_written_stops_the_command_and_waits_for_it() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -13950,6 +14545,7 @@ tls = { ca = "ca.pem" }
                 identity: None,
                 log: None,
                 timeout: None,
+                stop_timeout: muru_controller::commands::STOP_GRACE,
                 declared: None,
                 exclusive: false,
                 inputs: String::new(),

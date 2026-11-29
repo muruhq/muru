@@ -56,6 +56,18 @@ const DISCARD_DELAY: Duration = Duration::from_secs(2);
 /// writing to the worker when the response ended.
 const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
+/// How much of a request body passed on as it arrives the edge keeps,
+/// once written to a worker, until the response head arrives (section
+/// 4.8, ADR 0095): a request a stopping worker answers STOPPING is sent
+/// again with it while all that was written is kept. A body only flows
+/// to a worker that holds a slot for it, so what is kept is bounded by
+/// the workers' capacity, and the limit is the discard's.
+pub(crate) const REPLAY_LIMIT: usize = DISCARD_LIMIT;
+
+/// How long a request answered STOPPING waits for its body pump to stop
+/// and leave what it has not read.
+const RECALL_WAIT: Duration = Duration::from_secs(1);
+
 /// How long a worker has to answer HELLO on a new connection. A worker
 /// that is stopped or frozen accepts the connection but never answers, and
 /// without a bound a snapshot naming it would never be applied (section
@@ -799,6 +811,7 @@ impl LinkPool {
 
     /// Take a connection from the worker with the most free slots for the
     /// mount, waiting for one if every worker is busy.
+    #[cfg(test)]
     pub(crate) async fn acquire(&self, mount: &str) -> io::Result<Lease> {
         self.acquire_avoiding(mount, None, false).await
     }
@@ -913,7 +926,7 @@ impl LinkPool {
     /// Close the idle connections kept to a worker: one of them has
     /// shown the worker to be stopping or gone, and the rest lead to the
     /// same process (issue 986).
-    fn forget_idle(&self, worker: usize) {
+    pub(crate) fn forget_idle(&self, worker: usize) {
         self.workers[worker]
             .idle
             .lock()
@@ -2077,6 +2090,11 @@ async fn handle_inner(
     let mut avoid: Option<usize> = None;
     let mut retried = false;
 
+    // Issue 993: what a worker that did not start the request was sent of
+    // a body passed on as it arrives, sent first to the next.
+
+    let mut replayed: Vec<Bytes> = Vec::new();
+
     // Section 5.3 (issue 986): a worker that is stopping says so in
     // place of a response to a request it did not start, and that
     // request goes once more as well, when all of it is still here to
@@ -2181,7 +2199,7 @@ async fn handle_inner(
 
             let end = upgrading
                 || buffered.as_ref().map_or_else(
-                    || body.as_ref().is_none_or(|body| body.is_end_stream()),
+                    || replayed.is_empty() && body.as_ref().is_none_or(|body| body.is_end_stream()),
                     Bytes::is_empty,
                 );
             let frame_flags = if end { flag::END } else { 0 };
@@ -2244,9 +2262,10 @@ async fn handle_inner(
         // The stored files stay until the request ends: an unnamed one
         // vanishes with its last descriptor, a named one is removed. The
         // request can be sent again while all of it is still here, which a
-        // body passed on as it arrives is not.
+        // body passed on as it arrives is while what was written of it is
+        // kept (issue 993).
 
-        let mut resendable = true;
+        let mut pumping: Option<Arc<Replay<crate::body::RequestBody>>> = None;
 
         if let Some(upload) = received.take() {
             back.hold(upload);
@@ -2265,20 +2284,20 @@ async fn handle_inner(
             }
             Some(_) => back.give_writer(Some(writer)),
             None if end => back.give_writer(Some(writer)),
-            None => match body.take() {
-                Some(body) => {
-                    resendable = false;
-                    back.body_pending();
-                    tokio::spawn(pump_body(
-                        body,
-                        writer,
-                        Arc::clone(&back),
-                        expect_continue,
-                        limits.body_idle_timeout,
-                    ));
-                }
-                None => back.give_writer(Some(writer)),
-            },
+            None => {
+                let replay = Replay::new();
+                back.body_pending();
+                tokio::spawn(pump_body(
+                    std::mem::take(&mut replayed),
+                    body.take(),
+                    writer,
+                    Arc::clone(&back),
+                    Arc::clone(&replay),
+                    expect_continue,
+                    limits.body_idle_timeout,
+                ));
+                pumping = Some(replay);
+            }
         }
 
         let request_mount = head.mount.clone();
@@ -2322,6 +2341,10 @@ async fn handle_inner(
                     }
                 }
                 Ok(Some(next)) if next.kind == kind::RESPONSE => {
+                    if let Some(replay) = &pumping {
+                        replay.release();
+                    }
+
                     if back.client_stalled.load(Ordering::Relaxed) {
                         // The client stopped sending its body; what the worker
                         // produced for a partial request is not delivered.
@@ -2351,7 +2374,19 @@ async fn handle_inner(
                     // closed, so they go, and the next one made to its path
                     // reaches whatever listens there now.
 
-                    let again = resendable && !retried;
+                    let again = match &pumping {
+                        _ if retried => false,
+                        None => true,
+                        Some(replay) => match replay.take().await {
+                            Some((sent, rest)) => {
+                                replayed = sent;
+                                body = rest;
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+
                     let record = back.record.lock().expect("record poisoned").take();
                     pool.forget_idle(back.worker);
                     back.abort_request();
@@ -3598,13 +3633,133 @@ async fn read_range(range: &mut FileRange) -> Result<Option<Bytes>, BoxError> {
     Ok(Some(chunk))
 }
 
-/// Send the request body as BODY frames, then END. If the response ends
-/// first, or the client goes away, send ABORT instead and discard what
-/// remains of the body.
+/// What a body pump has written of a request body to a worker, kept
+/// until the response head arrives, so that a request the worker answers
+/// STOPPING can be sent again with it (section 4.8, issue 993). `R` is
+/// what the pump has still to read: the client's body, and for a gRPC
+/// call its decoder too.
+pub(crate) struct Replay<R> {
+    state: Mutex<ReplayState<R>>,
+    /// Asks the pump to stop and leave what it has not read.
+    recall: Notify,
+    /// Whether the pump has stopped.
+    stopped: watch::Sender<bool>,
+}
+
+struct ReplayState<R> {
+    /// The payloads written, in order.
+    sent: Vec<Bytes>,
+    size: usize,
+    /// Whether all that was written is kept: not once it passed the
+    /// limit, the response head arrived or the pump gave the body up.
+    whole: bool,
+    /// What the pump left unread when it stopped, none when it read the
+    /// body to its end.
+    rest: Option<R>,
+}
+
+impl<R> Replay<R> {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReplayState {
+                sent: Vec::new(),
+                size: 0,
+                whole: true,
+                rest: None,
+            }),
+            recall: Notify::new(),
+            stopped: watch::Sender::new(false),
+        })
+    }
+
+    /// Keep a payload about to be written; past the limit nothing is
+    /// kept any more.
+    pub(crate) fn wrote(&self, data: &Bytes) {
+        let mut state = self.state.lock().expect("replay poisoned");
+
+        if !state.whole {
+            return;
+        }
+
+        state.size += data.len();
+
+        if state.size > REPLAY_LIMIT {
+            state.whole = false;
+            state.sent = Vec::new();
+            return;
+        }
+
+        state.sent.push(data.clone());
+    }
+
+    /// The response head arrived, so the request is never sent again.
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().expect("replay poisoned");
+        state.whole = false;
+        state.sent = Vec::new();
+        state.rest = None;
+    }
+
+    /// The pump has stopped. `rest` is what it left unread, none when it
+    /// read the body to its end; `intact` is false when it gave the body
+    /// up, which cannot then be sent again.
+    pub(crate) fn stop(&self, rest: Option<R>, intact: bool) {
+        let mut state = self.state.lock().expect("replay poisoned");
+
+        if intact && state.whole {
+            state.rest = rest;
+        } else {
+            state.whole = false;
+            state.sent = Vec::new();
+        }
+
+        drop(state);
+        self.stopped.send_replace(true);
+    }
+
+    /// Wait until the pump is asked to stop.
+    pub(crate) async fn recalled(&self) {
+        self.recall.notified().await;
+    }
+
+    /// Stop the pump and take what it wrote and what it left unread, when
+    /// all that it wrote is still kept.
+    pub(crate) async fn take(&self) -> Option<(Vec<Bytes>, Option<R>)> {
+        if !self.state.lock().expect("replay poisoned").whole {
+            return None;
+        }
+
+        self.recall.notify_one();
+        let mut stopped = self.stopped.subscribe();
+        let waited = tokio::time::timeout(RECALL_WAIT, stopped.wait_for(|stopped| *stopped)).await;
+
+        if !matches!(waited, Ok(Ok(_))) {
+            return None;
+        }
+
+        let mut state = self.state.lock().expect("replay poisoned");
+
+        if !state.whole {
+            return None;
+        }
+
+        state.whole = false;
+        Some((std::mem::take(&mut state.sent), state.rest.take()))
+    }
+}
+
+/// Send the request body as BODY frames, then END: first `replayed`,
+/// what was written of it to a worker that did not start the request,
+/// then what `body` still has, none when the client has sent it all. If
+/// the response ends first, or the client goes away, send ABORT instead
+/// and discard what remains of the body. What is written is kept in
+/// `replay`, which can stop the pump to send the request again.
 async fn pump_body(
-    mut body: crate::body::RequestBody,
+    replayed: Vec<Bytes>,
+    body: Option<crate::body::RequestBody>,
     mut writer: Writer,
     back: Arc<Return>,
+    replay: Arc<Replay<crate::body::RequestBody>>,
     expect: bool,
     idle_timeout: Duration,
 ) {
@@ -3616,12 +3771,47 @@ async fn pump_body(
 
         tokio::select! {
             _ = back.proceed.notified() => {}
+            _ = replay.recalled() => {
+                back.give_writer(None);
+                back.body_settled(false);
+                replay_stopped(&replay, replayed, body);
+                return;
+            }
             _ = back.abort.notified() => {
-                abort(body, writer, back, false).await;
+                replay.stop(None, false);
+
+                match body {
+                    Some(body) => abort(body, writer, back, false).await,
+                    None => abort_written(writer, &back, true).await,
+                }
+
                 return;
             }
         }
     }
+
+    // What an earlier worker was sent goes first, and is kept again.
+
+    for data in replayed {
+        replay.wrote(&data);
+
+        if frame::write(&mut writer, kind::BODY, 0, data)
+            .await
+            .is_err()
+        {
+            back.give_writer(None);
+            back.body_settled(false);
+            replay.stop(body, true);
+            return;
+        }
+    }
+
+    let Some(mut body) = body else {
+        replay.stop(None, true);
+        back.body_settled(true);
+        end_body(writer, &back).await;
+        return;
+    };
 
     loop {
         let next = tokio::select! {
@@ -3633,11 +3823,19 @@ async fn pump_body(
                     // worker has not responded yet.
 
                     back.client_stalled.store(true, Ordering::Relaxed);
+                    replay.stop(None, false);
                     abort(body, writer, back, false).await;
                     return;
                 }
             },
+            _ = replay.recalled() => {
+                back.give_writer(None);
+                back.body_settled(false);
+                replay.stop(Some(body), true);
+                return;
+            }
             _ = back.abort.notified() => {
+                replay.stop(None, false);
                 abort(body, writer, back, true).await;
                 return;
             }
@@ -3645,14 +3843,26 @@ async fn pump_body(
 
         match next {
             Some(Ok(next)) => {
-                if let Ok(data) = next.into_data()
-                    && !data.is_empty()
-                    && frame::write(&mut writer, kind::BODY, 0, data)
-                        .await
-                        .is_err()
+                let Ok(data) = next.into_data() else {
+                    continue;
+                };
+
+                if data.is_empty() {
+                    continue;
+                }
+
+                // Kept before it is written: a worker that answers
+                // STOPPING started nothing, whatever it read.
+
+                replay.wrote(&data);
+
+                if frame::write(&mut writer, kind::BODY, 0, data)
+                    .await
+                    .is_err()
                 {
                     back.give_writer(None);
                     back.body_settled(false);
+                    replay.stop(Some(body), true);
                     return;
                 }
             }
@@ -3660,6 +3870,7 @@ async fn pump_body(
                 // The client went away mid-body. The worker learns by ABORT
                 // and the connection stays in the pool.
 
+                replay.stop(None, false);
                 abort(body, writer, back, true).await;
                 return;
             }
@@ -3669,9 +3880,28 @@ async fn pump_body(
 
     // The client has sent the whole body, whatever becomes of the link.
 
+    replay.stop(None, true);
     back.body_settled(true);
+    end_body(writer, &back).await;
+}
 
+/// A pump recalled before it wrote anything leaves all it was given.
+fn replay_stopped(
+    replay: &Replay<crate::body::RequestBody>,
+    replayed: Vec<Bytes>,
+    body: Option<crate::body::RequestBody>,
+) {
+    for data in &replayed {
+        replay.wrote(data);
+    }
+
+    replay.stop(body, true);
+}
+
+/// End the request direction with END and return the writer.
+async fn end_body(mut writer: Writer, back: &Return) {
     let end = pb::End::default().encode_to_vec();
+
     if frame::write(&mut writer, kind::END, 0, end.into())
         .await
         .is_err()
@@ -3679,7 +3909,21 @@ async fn pump_body(
         back.give_writer(None);
         return;
     }
+
     back.give_writer(Some(writer));
+}
+
+/// End the request direction with ABORT and return the writer, for a
+/// body the client has already sent in full.
+async fn abort_written(mut writer: Writer, back: &Return, read: bool) {
+    let payload = pb::Abort::default().encode_to_vec();
+
+    match frame::write(&mut writer, kind::ABORT, 0, payload.into()).await {
+        Ok(()) => back.give_writer(Some(writer)),
+        Err(_) => back.give_writer(None),
+    }
+
+    back.body_settled(read);
 }
 
 /// End the request direction with ABORT and return the writer. When the
@@ -3758,7 +4002,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{Kept, LinkPool, Slot, busier};
+    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier};
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -4102,5 +4346,52 @@ mod tests {
         crate::wake::wakes().publish(&[(key, back)]);
 
         assert!(request.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn what_was_sent_of_a_body_is_taken_back_with_the_rest_until_the_head_arrives() {
+        let replay = Replay::<&str>::new();
+        replay.wrote(&bytes::Bytes::from_static(b"one"));
+        replay.wrote(&bytes::Bytes::from_static(b"two"));
+
+        // A pump asked to stop leaves what it has not read.
+
+        let pump = Arc::clone(&replay);
+
+        tokio::spawn(async move {
+            pump.recalled().await;
+            pump.stop(Some("rest"), true);
+        });
+
+        let (sent, rest) = replay.take().await.expect("all of it is kept");
+        assert_eq!(sent, [&b"one"[..], &b"two"[..]]);
+        assert_eq!(rest, Some("rest"));
+        assert!(replay.take().await.is_none(), "taken once");
+
+        // A body read to its end comes back whole, with nothing left.
+
+        let ended = Replay::<&str>::new();
+        ended.wrote(&bytes::Bytes::from_static(b"all"));
+        ended.stop(None, true);
+        assert_eq!(ended.take().await.expect("kept").1, None);
+
+        // Nothing comes back once the head has arrived, once the pump gave
+        // the body up, or past the limit.
+
+        let answered = Replay::<&str>::new();
+        answered.wrote(&bytes::Bytes::from_static(b"some"));
+        answered.release();
+        assert!(answered.take().await.is_none());
+
+        let given_up = Replay::<&str>::new();
+        given_up.wrote(&bytes::Bytes::from_static(b"some"));
+        given_up.stop(Some("rest"), false);
+        assert!(given_up.take().await.is_none());
+
+        let long = Replay::<&str>::new();
+        long.wrote(&bytes::Bytes::from(vec![0; REPLAY_LIMIT]));
+        long.wrote(&bytes::Bytes::from_static(b"over"));
+        long.stop(None, true);
+        assert!(long.take().await.is_none());
     }
 }

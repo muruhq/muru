@@ -78,6 +78,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | max_requests, max_lifetime | release, group | off, off | 7.7 |
 | max_surge, max_unavailable (how many workers a group may run over and under its count while workers are swapped) | release, group | 1, 0 | 7.8 |
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |
+| memory.soft_limit, soft_for, hard_limit | managed server release, service | off, 2m, off | 7.7, 9.9, 9.17 |
 | timeouts (soft_timeout, hard_timeout, hard_drain_grace, shutdown_timeout, websocket_drain_grace, exit_grace, loop_stall_timeout, gil_stall_timeout, idle_timeout) | release, group, except shutdown_timeout, websocket_drain_grace and exit_grace, which are the release's | off, off, 10s, 5s, 0s, 2s, 10s, 30s, 60s | 7.6 |
 | timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | host, release, group, route | 5s, 300s, 60s, 60s, from `[limits]` | 4.6 |
 | response.flush, coalesce_min_bytes, coalesce_max_delay, first_block | release, route | coalesce, 16KiB, 10ms, immediate | 5.4 |
@@ -120,7 +121,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | bytecode | release, variant | redirect | 8.2 |
-| commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, not exclusive; inputs optional and not secret | 9.12 |
+| commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 
 ## C.3 Error statuses and reasons
 
@@ -132,7 +133,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | 429 | rate_limited |
 | 500 | app_error, redirect_loop, sendfile_refused |
 | 502 | worker_crashed, worker_stalled, worker_unavailable, upstream_failed |
-| 503 | queue_full, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded |
+| 503 | queue_full, no_workers, cold_start_timeout, release_failed, draining, maintenance, read_only, auth_unavailable, edge_overloaded, mount_not_loaded, upstream_starting, upstream_down |
 | 504 | deadline, soft_timeout, hard_timeout |
 | 507 | upload_spool_full |
 | 403, 405 | blocked (client class or rule), method_not_allowed |
@@ -145,7 +146,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | --- | --- |
 | Configuration | config.applied, config.apply_failed, route.changed, traffic_policy.changed, maintenance.changed, access_log.changed, access_log.reverted |
 | Releases | release.created, release.building, release.built, release.build_failed, release.loaded, release.state_changed, release.removed, rollout.started, rollout.step, rollout.capacity, rollout.gate_failed, rollout.completed, rollout.rolled_back, deploy.freeze_overridden, release.idle, release.woken |
-| Processes | host.started, host.exited, worker.started, worker.ready, worker.exited, worker.oom_killed, worker.recycled, worker.timeout_killed, worker.loop_stalled, worker.gil_stalled, worker.restarted, worker.swap_waiting, restart.started, restart.finished, host.events_dropped, server.started, server.ready, server.exited, server.failed |
+| Processes | host.started, host.exited, worker.started, worker.ready, worker.exited, worker.oom_killed, worker.recycled, worker.timeout_killed, worker.loop_stalled, worker.gil_stalled, worker.restarted, worker.swap_waiting, restart.started, restart.finished, host.events_dropped, server.started, server.ready, server.exited, server.failed, server.crash_looping, server.gave_up, server.unresponsive, server.memory_stopped, service.started, service.ready, service.exited, service.failed, service.not_ready, service.unresponsive, service.memory_stopped, service.crash_looping, service.gave_up, service.daemonised, service.stopped, service.killed, service.restart_stopped, service.adopted, service.changed, service.user_is_root, service.user_not_applied |
 | Capacity | scaling.decision, scaling.denied_by_budget, churn_budget.exhausted, schedule.activated, schedule.expired, schedule.end_refused, schedule.over_budget |
 | Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronised, clock.synchronised |
 | Warnings | preload.unsafe_import, preload.fell_back, release.import_failed, memory.leak_suspected, upload_spool.full, upstream.unhealthy, upstream.unusable, output.dropping, output.held, output.failing, output.caught_up, output.relay_restarting |

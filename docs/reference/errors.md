@@ -28,7 +28,7 @@ precisely than the status, appears in the access log line as
 | 500 | `redirect_loop` | The application redirected internally more than 5 times for one request |
 | 502 | `upstream_failed` | No address of the [HTTP upstream](../howto/upstreams.md) could be reached, or the one that took the request did not answer it, or a WebSocket upgrade was asked of an HTTP/2 upstream |
 | 502 | `worker_crashed` | The worker's connection ended before a response head, or it sent something invalid |
-| 502 | `worker_unavailable` | The worker chosen closed its connection before reading the request, as a worker that is stopping does, and so did the worker the request was sent to next; a request one worker never read goes to another before this is answered |
+| 502 | `worker_unavailable` | The worker chosen closed its connection before reading the request, as a worker that is stopping does, and so did the worker the request was sent to next; a request one worker never read goes to another before this is answered. A request whose body is sent to the worker as it arrives goes again only while the part already sent is no more than 1 MiB, so one with a longer body is answered this way at once |
 | 503 | `auth_unavailable` | The route's [authentication handler](../howto/auth-subrequests.md) could not decide: it failed, answered something other than 2xx, 3xx, 401 or 403, redirected internally, or did not answer within its timeout |
 | 503 | `maintenance` | The application is in maintenance mode (`muructl maintenance on`) and nothing exempted the request; `Retry-After` is the release's `retry_after`, 60 s by default (see the [error pages guide](../howto/error-pages.md)) |
 | 503 | `read_only` | The route refuses the method while its site is read-only (see the [client classes guide](../howto/client-classes.md#method-restrictions-and-site-modes)) |
@@ -36,6 +36,7 @@ precisely than the status, appears in the access log line as
 | 503 | `queue_full` | Every worker thread was busy for longer than the queue timeout, with `Retry-After: 1` |
 | 503 | `cold_start_timeout` | The request's group had no worker, because it was [scaled to zero](../howto/scaling.md#scale-to-zero), its host was starting or its workers were on their way, and none started within the queue timeout, with `Retry-After: 1` |
 | 503 | `upstream_starting` | Every instance of a [managed server](../howto/managed-servers.md) was starting again and too many requests were already waiting for one to answer, with `Retry-After: 1` |
+| 503 | `upstream_down` | Every instance of a [managed server](../howto/managed-servers.md) had exited and none was going to be started again, until one is restarted by hand |
 | 503 | `mount_not_loaded` | The worker the request reached does not serve the request's mount, which a [worker group's `mounts` list](../howto/worker-groups.md#mounts-a-group-serves) left out |
 | 504 | `deadline` | The application or upstream did not produce a response head within the request deadline |
 | 504 | `soft_timeout` | The request ran past the soft timeout and was interrupted in the worker before it produced a response head; development mode includes the traceback of where it was (see the [timeouts guide](../howto/timeouts.md)) |

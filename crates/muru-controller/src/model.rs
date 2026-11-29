@@ -693,6 +693,11 @@ pub struct ReleaseSpec {
     /// Section 9.12: the commands the application declares, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<CommandSpec>,
+    /// Section 9.17: the services the application declares, by name, as
+    /// their tables, checked: they run beside the release while it is
+    /// its application's serving release.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, muru_config::Service>,
     /// Section 9.14: what the deploy recorded of where the code came
     /// from, as checked against the limits; never in the environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -803,6 +808,10 @@ pub struct CommandSpec {
     /// How long it may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// How long a run that is stopped has after SIGTERM before it is
+    /// killed; the default grace when absent (issue 997).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout_ms: Option<u64>,
     /// One run at a time for the application.
     #[serde(default)]
     pub exclusive: bool,
@@ -955,6 +964,10 @@ pub struct RunRecord {
     pub inputs: String,
     /// How long it may run, in milliseconds; 0 for no limit.
     pub timeout_ms: u64,
+    /// How long it has after SIGTERM before it is killed, in
+    /// milliseconds; 0 for the default grace, as a run recorded before
+    /// the store kept it has (issue 997).
+    pub stop_timeout_ms: u64,
     /// When it started.
     pub started_unix_ms: u64,
     /// When it ended; 0 while it is under way.
@@ -1197,6 +1210,118 @@ pub struct HttpServerSpec {
     /// names one; the profile's otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// What happens when an instance exits.
+    #[serde(default)]
+    pub restart: RestartSpec,
+    /// The check made of each running instance, when the release has
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<LivenessSpec>,
+}
+
+/// The `liveness` table of a managed HTTP release as resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LivenessSpec {
+    /// The path asked for, which passes with a 2xx or 3xx answer; any
+    /// HTTP response passes when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// How often an instance is asked, in milliseconds.
+    pub interval_ms: u64,
+    /// How long one answer may take, in milliseconds.
+    pub timeout_ms: u64,
+    /// How many failures in a row stop the instance.
+    pub failures: u32,
+}
+
+impl LivenessSpec {
+    /// The check as a phrase, for a plan and a status.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} every {}, restarted after {} in a row",
+            self.path.as_deref().unwrap_or("any answer"),
+            muru_config::format_duration(std::time::Duration::from_millis(self.interval_ms)),
+            match self.failures {
+                1 => "1 failure".to_owned(),
+                failures => format!("{failures} failures"),
+            }
+        )
+    }
+}
+
+/// The `restart` table of a managed HTTP release as resolved: when an
+/// instance that exited is started again, and after what wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartSpec {
+    /// When an instance is started again.
+    pub policy: muru_config::RestartMode,
+    /// The exit statuses that count as a clean exit.
+    pub success_exit_codes: Vec<u8>,
+    /// The wait before the next start, in milliseconds.
+    pub delay_ms: u64,
+    /// The longest that wait gets, in milliseconds.
+    pub max_delay_ms: u64,
+    /// How long a run lasts to clear the count of quick exits, in
+    /// milliseconds.
+    pub stable_after_ms: u64,
+    /// Quick exits in a row after which the instance is left failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub give_up_after: Option<u32>,
+}
+
+impl Default for RestartSpec {
+    fn default() -> Self {
+        Self {
+            policy: muru_config::RestartMode::Always,
+            success_exit_codes: vec![0],
+            delay_ms: muru_config::DEFAULT_RESTART_DELAY.as_millis() as u64,
+            max_delay_ms: muru_config::DEFAULT_RESTART_MAX_DELAY.as_millis() as u64,
+            stable_after_ms: muru_config::DEFAULT_RESTART_STABLE_AFTER.as_millis() as u64,
+            give_up_after: None,
+        }
+    }
+}
+
+impl RestartSpec {
+    /// The table as the supervisor takes it.
+    pub fn policy(&self) -> crate::supervisor::RestartPolicy {
+        crate::supervisor::RestartPolicy {
+            mode: self.policy,
+            success_exit_codes: self
+                .success_exit_codes
+                .iter()
+                .map(|code| i32::from(*code))
+                .collect(),
+            delay: std::time::Duration::from_millis(self.delay_ms),
+            max_delay: std::time::Duration::from_millis(self.max_delay_ms),
+            stable_after: std::time::Duration::from_millis(self.stable_after_ms),
+            give_up_after: self.give_up_after,
+            jitter: 0.0,
+            foreground: false,
+        }
+    }
+
+    /// The table as one phrase: `always, 1s to 60s, stable after 60s`.
+    pub fn describe(&self) -> String {
+        let wait = |ms| muru_config::format_duration(std::time::Duration::from_millis(ms));
+        let mut text = format!(
+            "{}, {} to {}, stable after {}",
+            self.policy.as_str(),
+            wait(self.delay_ms),
+            wait(self.max_delay_ms),
+            wait(self.stable_after_ms)
+        );
+
+        if self.success_exit_codes != [0] {
+            text.push_str(&format!(", clean exits {:?}", self.success_exit_codes));
+        }
+
+        if let Some(count) = self.give_up_after {
+            text.push_str(&format!(", gives up after {count}"));
+        }
+
+        text
+    }
 }
 
 impl HttpServerSpec {
@@ -1533,6 +1658,33 @@ impl MemoryPolicy {
             reclaim_first: Some(self.reclaim_first),
             hard_limit: self.hard_limit.map(muru_config::format_size),
             check_interval: Some(duration(self.check_interval_ms)),
+        }
+    }
+
+    /// The limits of a managed server's instances as a `memory` table,
+    /// the three keys that apply to them spelled out; none when neither
+    /// limit is set (issue 1014).
+    pub fn instance_table(&self) -> Option<muru_config::Memory> {
+        if self.soft_limit.is_none() && self.hard_limit.is_none() {
+            return None;
+        }
+
+        Some(muru_config::Memory {
+            soft_limit: self.soft_limit.map(muru_config::format_size),
+            soft_for: Some(muru_config::format_duration(
+                std::time::Duration::from_millis(self.soft_for_ms),
+            )),
+            hard_limit: self.hard_limit.map(muru_config::format_size),
+            ..muru_config::Memory::default()
+        })
+    }
+
+    /// The limits as the instances of a managed server hold them.
+    pub fn instance_limits(&self) -> crate::instance_memory::Limits {
+        crate::instance_memory::Limits {
+            soft_limit: self.soft_limit,
+            soft_for: std::time::Duration::from_millis(self.soft_for_ms),
+            hard_limit: self.hard_limit,
         }
     }
 }

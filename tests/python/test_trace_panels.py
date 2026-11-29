@@ -238,3 +238,12 @@ def test_a_paths_id_like_segments_are_one_endpoint() -> None:
     assert templated("/blobs/9f86d081884c7d659a2feaa0c55ad015") == "/blobs/{id}"
     assert templated("/v2/stock") == "/v2/stock"
     assert templated("/stock/deadbeef") == "/stock/deadbeef"
+
+
+def test_a_grpc_calls_boundary_reads_as_its_service_and_method(recorded: str) -> None:
+    # Issue 856: the server block the gRPC dispatcher records.
+
+    trees = _trace_panels._Trees()
+    data = {"system": "grpc", "service": "demo.Svc", "operation": "Echo", "code": "OK"}
+    run(trees, Event("block", "muru._grpc:Call.invoke", label="x", category="server", data=data))
+    assert taken(recorded)["trace"][2][0][0] == "demo.Svc/Echo"

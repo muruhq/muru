@@ -53,12 +53,29 @@ run = [
     "python", "-c",
     "import sys, time; print('first', flush=True); time.sleep(8); print('last'); sys.exit(3)",
 ]
+
+[tool.muru.commands.pool]
+run = ["sh", "pool.sh", "{file}"]
+inputs.file = { required = true }
+
+[tool.muru.commands.stubborn]
+run = ["sh", "-c", "trap 'echo stopping' TERM; echo up; while :; do sleep 0.1; done"]
+stop_timeout = "3s"
 """
 
 APP = """
 def application(environ, start_response):
     start_response("200 OK", [("Content-Type", "text/plain")])
     return [b"ok"]
+"""
+
+# A worker's main process with a member of its session: each notes the
+# SIGTERM it gets, the main process taking half a second to stop.
+
+POOL = """trap 'echo command >> "$1"; sleep 0.5; echo command-done >> "$1"; exit 0' TERM
+sh -c 'trap "echo member >> \\"$1\\"; exit 0" TERM; echo up >> "$1"; while :; do sleep 0.1; done' \\
+    member "$1" &
+while :; do sleep 0.1; done
 """
 
 OPS = """
@@ -77,6 +94,7 @@ def deployed(tmp_path: Path) -> Daemon:
     (project / "pyproject.toml").write_text(textwrap.dedent(PYPROJECT))
     (project / "app.py").write_text(APP)
     (project / "ops.py").write_text(OPS)
+    (project / "pool.sh").write_text(POOL)
     (tmp_path / "daemon").mkdir()
     daemon = start_daemon(
         tmp_path / "daemon",
@@ -119,8 +137,8 @@ def test_declared_commands_run_with_their_inputs(tmp_path: Path) -> None:
 
         unknown = daemon.muructl("command", "run", "ops", "nothing", check=False)
         assert (
-            "ops@r1 has no command named nothing; it declares backup, greet, hold, long, slow"
-            in (unknown.stderr)
+            "ops@r1 has no command named nothing; it declares backup, greet, hold, long, pool, "
+            "slow, stubborn" in (unknown.stderr)
         )
 
         # A value can come from standard input, or from a secret store
@@ -298,6 +316,54 @@ def test_a_detached_run_outlives_its_caller_and_a_daemon_restart(tmp_path: Path)
         release_log = daemon.muructl("logs", "ops").stdout
         assert "[command long] last" in release_log, release_log
         assert "[command long] first" not in release_log, release_log
+
+        # Issue 1016: a stopped detached run's own process gets SIGTERM,
+        # and the rest of its session only once it has gone.
+
+        def detached(*arguments: str) -> int:
+            started = daemon.muructl("command", "run", "ops", *arguments, "--detach").stdout
+            return int(started.split("started run ")[1].split(";")[0])
+
+        def ended(run: int) -> tuple[float, dict[str, object]]:
+            stopped = time.monotonic()
+            daemon.muructl("command", "stop", str(run))
+
+            while True:
+                status = json.loads(daemon.muructl("command", "status", str(run), "--json").stdout)
+
+                if not status["under_way"]:
+                    return time.monotonic() - stopped, status
+
+                assert time.monotonic() < stopped + 30, status
+                time.sleep(0.2)
+
+        heard = tmp_path / "heard"
+        pool = detached("pool", "--input", f"file={heard}")
+        deadline = time.monotonic() + 30
+
+        while "up" not in (heard.read_text() if heard.exists() else ""):
+            assert time.monotonic() < deadline, "the pool never started"
+            time.sleep(0.1)
+
+        _, status = ended(pool)
+        assert status["exit_code"] == 0, status
+        assert heard.read_text() == "up\ncommand\ncommand-done\nmember\n"
+
+        # Issue 997: a detached run past SIGTERM is killed once its own
+        # stop_timeout has passed, which its record keeps.
+
+        stubborn = detached("stubborn")
+        deadline = time.monotonic() + 30
+
+        while (
+            "[command stubborn] up" not in daemon.muructl("command", "logs", str(stubborn)).stdout
+        ):
+            assert time.monotonic() < deadline, "the stubborn command never started"
+            time.sleep(0.1)
+
+        took, status = ended(stubborn)
+        assert status["exit_code"] == 137, status
+        assert 2.9 <= took < 9, (took, status)
 
         # Removing the application takes the runs' output with it.
 

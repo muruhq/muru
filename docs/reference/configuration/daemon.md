@@ -2,7 +2,7 @@
 
 # The daemon's configuration
 
-The keys of the daemon's own configuration file, `muru.toml` in its configuration directory, which say how the daemon runs: its listeners, limits, the proxy, compression, secret stores, logs, shutdown, metrics, events, the dashboard and the overlay webhook. It is read when the daemon starts and on `muructl daemon reload`. What the daemon serves is not in this file: an application, a host, a route, an upstream or an overlay here is refused, with a message that says to give it to `muructl apply`. Client classes, rate limits and conditions defined here are the node's: every applied file may use them, and none may define one of the same name. The client classes' list files are taken from this file's directory, and every other path is absolute.
+The keys of the daemon's own configuration file, `muru.toml` in its configuration directory, which say how the daemon runs: its listeners, limits, the proxy, compression, secret stores, logs, shutdown, metrics, events, the dashboard and the overlay webhook. It is read when the daemon starts and on `muructl daemon reload`. What the daemon serves is not in this file: an application, a host, a route, an upstream, a service or an overlay here is refused, with a message that says to give it to `muructl apply`. Client classes, rate limits and conditions defined here are the node's: every applied file may use them, and none may define one of the same name. The client classes' list files are taken from this file's directory, and every other path is absolute.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/daemon.schema.json`.
 
@@ -89,6 +89,7 @@ The `[daemon]` table of the daemon's file: how the daemon itself runs.
 | `detours` | boolean | `false` | Let `muructl detour run` put a development run behind this daemon's edge as a release of an application; off unless set, read when the daemon starts, and refused by a system daemon. |
 | `keep_command_runs` | integer | `20` | How many runs of each of an application's commands are kept, with their output, once they have ended; at least 1. |
 | `pass_env` | array of strings |  | Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them. |
+| `services` | string | `"all"` | Which services this node runs: `all`, those of applied files and those its applications' projects declare; `node`, only those of applied files; or `none`. What is not run is refused when it is applied or deployed. `all`: The node's own and those its applications' projects declare. `node`: Only the node's own, from `[service.NAME]` in applied files. `none`: None. |
 | `user` | string | `"muru"` | The service user: whom a daemon that runs as root starts the edge, and the applications that name no user of their own, as. Never root. |
 
 (config-daemon-daemon-budget)=
@@ -99,7 +100,7 @@ The `[daemon.budget]` table: what the releases on the node may hold between them
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `cpu` | number |  | CPU cores the workers use, as measured. Omitted, it is the quota of the daemon's cgroup's cpu.max, read at each decision, and off without one. |
-| `memory` | string |  | Memory for the hosts and workers, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
+| `memory` | string |  | Memory for the hosts, the workers, managed server instances and services, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
 | `workers` | integer |  | Worker processes and managed server instances; off when omitted. |
 
 (config-daemon-dashboard)=

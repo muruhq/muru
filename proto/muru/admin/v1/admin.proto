@@ -110,6 +110,12 @@ service Admin {
   // HTTP upstreams, as applied.
   rpc ListUpstreams(ListUpstreamsRequest) returns (ListUpstreamsResponse);
 
+  // Services, as applied, with what runs of each now.
+  rpc ListServices(ListServicesRequest) returns (ListServicesResponse);
+
+  // Start, stop, restart or signal a service, or one instance of it.
+  rpc ActOnService(ActOnServiceRequest) returns (ActOnServiceResponse);
+
   // Declarative configuration: apply a document, compare
   // one with desired state, or export desired state as one.
   rpc ApplyConfig(ApplyConfigRequest) returns (ConfigReport);
@@ -390,8 +396,9 @@ message CgroupLimits {
   uint64 host_memory = 9;           // what the hosts hold, added up
   string guard = 10;                // watching, replacing or holding; empty without a memory limit
   string guard_note = 11;           // what the guard is doing, in words; empty while watching
-  string last_replaced = 12;        // the worker it last replaced, app@release worker NAME (pid N); empty for none
-  uint64 last_replaced_unix_ms = 13;
+  string last_replaced = 12;        // what it last acted on: app@release worker NAME (pid N), or the managed server or service instance it stopped; empty for none
+  uint64 last_replaced_unix_ms = 13;  // when the guard last replaced a worker or stopped an instance
+  uint64 instances_memory = 14;     // what the managed server and service instances' process groups hold, added up
 }
 
 message InstanceFigures {
@@ -476,6 +483,13 @@ message Status {
   uint64 snapshot_version = 28;     // the version of the routing the daemon last gave its edge, which the edge's own status repeats once it has applied it (issue 950); 0 for a run
   optional uint64 budget_memory = 29; // the memory limit of the node's budget in bytes; absent when the node has none
   string budget_memory_from = 30;   // where that limit comes from: file (the daemon's configuration file) or cgroup (the daemon's own cgroup); empty with none
+  repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
+}
+
+// A service's name and state, for the status.
+message ServiceBrief {
+  string name = 1;
+  string state = 2;                 // failed, backoff, starting, stopping, exited, stopped or running
 }
 
 message ListWebSocketsRequest {
@@ -821,6 +835,7 @@ message AppSettings {
   string notice = 22;                        // on a change's answer: what its caller should be told, as that applied files last wrote these settings (issue 936)
   optional uint32 max_surge = 23;            // workers a group may run over its count while workers are swapped
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
+  map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
 }
 
 // Set some of an application's settings and remove others. The settings
@@ -904,6 +919,29 @@ message DeployRequest {
   optional uint32 max_unavailable = 62;     // workers a group may run under its count while workers are swapped; the table's, else 0, when absent
   optional uint32 initial_processes = 63;   // the workers each group starts with and keeps while the release takes no traffic, where that is fewer than its processes (issue 964); its processes when absent
   map<string, uint32> group_initial_processes = 64; // the same for one named worker group, over initial_processes
+  RestartSettings restart = 65;             // what happens when an http release's instance exits; the defaults when absent
+  LivenessSettings liveness = 67;           // the check made of each running instance of an http release; none when absent
+  bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
+}
+
+// The restart table of an http release: when an instance that exited is
+// started again, and after what wait.
+message RestartSettings {
+  string policy = 1;                        // always (the default), on-failure or never
+  repeated uint32 success_exit_codes = 2;   // exit statuses that count as a clean exit; 0 alone when empty
+  optional uint64 delay_ms = 3;             // the wait before the next start; 1 s when absent
+  optional uint64 max_delay_ms = 4;         // the longest wait, which doubles with each quick exit in a row; 1 min when absent
+  optional uint64 stable_after_ms = 5;      // a run this long clears the count of quick exits; 1 min when absent
+  optional uint32 give_up_after = 6;        // quick exits in a row after which the instance is left failed; never when absent
+}
+
+// The liveness table of an http release: the check made of each
+// instance for as long as it runs.
+message LivenessSettings {
+  optional string path = 1;                 // the path asked for; the readiness path when absent
+  optional uint64 interval_ms = 2;          // how often an instance is asked; 10 s when absent
+  optional uint64 timeout_ms = 3;           // how long one answer may take; 2 s when absent
+  optional uint32 failures = 4;             // failures in a row that stop the instance; 3 when absent
 }
 
 // What a deploy would do. With refusals nothing would be deployed.
@@ -1348,6 +1386,12 @@ message ServerInstance {
   uint32 pid = 2;                   // 0 while it waits to be started again
   string address = 3;               // where it listens, as an upstream names it
   uint64 started_unix_ms = 4;       // when its process was started; 0 when not known
+  string state = 5;                 // running, starting (not yet answering its readiness probe), backoff (waiting to be started again), exited or failed (not started again)
+  uint64 next_start_unix_ms = 6;    // for an instance in backoff, when its next start is due; 0 otherwise
+  uint32 quick_exits = 7;           // its exits and failed starts in a row, each within stable_after of its start
+  optional uint64 memory_bytes = 8; // what its process group holds, as last measured; absent before it has been
+  string memory_measure = 9;        // the measure memory_bytes is in: pss on Linux, rss elsewhere
+  repeated ServiceExit exits = 10;  // its last exits, oldest first, kept across daemons
 }
 
 // A named mount of a release: a path served by another entrypoint in
@@ -1428,6 +1472,8 @@ message RestartReleaseRequest {
   string group = 3;                 // one worker group; every group when empty
   bool wait = 4;                    // answer once every marked worker has been replaced, or the wait is over
   uint64 wait_timeout_ms = 5;       // how long to wait; ten minutes when 0
+  optional uint32 index = 6;        // for a managed server release: one instance, by its index; every instance when absent
+  bool force = 7;                   // for a managed server release: kill the instances at once, with no time to stop in
 }
 
 message CancelRestartRequest {
@@ -1441,12 +1487,13 @@ message RestartReleaseResponse {
   string release = 2;
   repeated Worker workers = 3;      // the workers this call marked; for a cancel, those left as they were
   RestartStatus restart = 4;        // the restart under way as the answer is given; absent when none is
+  bool instances = 5;               // the release runs a managed HTTP server: the workers are its instances, restarted one at a time, with pid 0 for one that had no process
 }
 
 // A restart of every worker under way: how far it has got.
 message RestartStatus {
-  uint32 total = 1;                 // the workers marked
-  uint32 left = 2;                  // those not yet replaced
+  uint32 total = 1;                 // the workers marked, or a managed server's instances
+  uint32 left = 2;                  // those not yet replaced, or not yet restarted and answering
   uint64 started_unix_ms = 3;
   string group = 4;                 // the one group it restarts; every group when empty
 }
@@ -1676,6 +1723,85 @@ message Route {
   string deployment = 23;           // the deployment that owns it (issue 943)
 }
 
+message ListServicesRequest {
+  repeated string names = 1;        // only these; every service when empty
+  string app = 2;                   // only this application's services; every service when empty
+}
+
+message ListServicesResponse {
+  repeated ServiceStatus services = 1;
+  repeated string missing = 2;      // the names asked for that no service has
+}
+
+// A service: a named command the daemon keeps running.
+message ServiceStatus {
+  string name = 1;
+  string description = 2;
+  string state = 3;                 // the least healthy of its instances' states: failed, backoff, starting, stopping, exited, stopped or running
+  uint64 since_unix_ms = 4;         // when it came to be in that state
+  bool autostart = 5;               // whether it starts with the daemon
+  bool held = 6;                    // stopped by hand: it stays stopped until it is started by hand
+  uint32 instances = 7;             // the instances declared
+  uint32 running = 8;               // those running and ready
+  uint64 restarts = 9;              // starts that followed an exit the program made, since the daemon took the service up
+  repeated string command = 10;
+  string cwd = 11;
+  string user = 12;                 // whom the table names; empty for the service user
+  string restart = 13;              // the restart policy as a phrase
+  string readiness = 14;            // how an instance is known to be up, as a phrase
+  string stop_signal = 15;
+  uint64 stop_timeout_ms = 16;
+  string log = 17;                  // the file its instances' output is written to
+  string deployment = 18;           // the deployment that owns it
+  repeated ServiceInstance instance_list = 19;
+  string app = 20;                  // for a project's service, its application; the name is then APP/NAME
+  string release = 21;              // for a project's service, the release whose service runs
+  string liveness = 22;             // the check that a running instance still answers, as a phrase; empty when it has none
+}
+
+// One instance of a service.
+message ServiceInstance {
+  uint32 index = 1;
+  uint32 pid = 2;                   // 0 without a process
+  string state = 3;                 // stopped, starting, running, backoff, stopping, exited or failed
+  uint64 started_unix_ms = 4;       // when its process was started; 0 without one
+  uint64 next_start_unix_ms = 5;    // for an instance in backoff, when its next start is due; 0 otherwise
+  uint32 quick_exits = 6;           // its exits and failed starts in a row, each within stable_after of its start
+  repeated ServiceExit exits = 7;   // its last exits, oldest first, as the daemon has seen them since it started
+  optional uint64 memory_bytes = 8; // what its process group holds, as last measured; absent before it has been
+  string memory_measure = 9;        // the measure memory_bytes is in: pss on Linux, rss elsewhere
+}
+
+// An exit of a service's or a managed server's instance: one it made by
+// itself, or one for which it was stopped, for not answering or for its
+// memory.
+message ServiceExit {
+  uint64 unix_ms = 1;
+  string message = 2;               // how it ended and after how long
+}
+
+message ActOnServiceRequest {
+  string name = 1;
+  optional uint32 index = 2;        // one instance; every instance when absent
+  string action = 3;                // start, stop, restart or signal
+  optional uint64 timeout_ms = 4;   // for a stop: how long each instance has, in place of its stop_timeout
+  bool kill = 5;                    // for a stop: skip the stop signal
+  bool rolling = 6;                 // for a restart: one instance at a time, each ready before the next
+  string signal = 7;                // for a signal: its name, or reload for the service's reload_signal
+}
+
+message ActOnServiceResponse {
+  string name = 1;
+  repeated ServiceTouched instances = 2; // the instances it was done to
+  ServiceStatus service = 3;        // the service as the answer is given
+}
+
+// An instance a command acted on.
+message ServiceTouched {
+  uint32 index = 1;
+  uint32 pid = 2;                   // for a signal, the process it was sent to; 0 otherwise
+}
+
 message ListUpstreamsRequest {}
 
 message ListUpstreamsResponse {
@@ -1710,6 +1836,7 @@ message TailLogsRequest {
   string host = 6;                  // with access: the file a virtual host names for its own records, when it names one
   bool edge = 7;                    // the edge process's own log, edge.log, instead of a release
   bool daemon = 8;                  // the daemon's own log, daemon.log, instead of a release
+  string service = 9;               // a service's log instead of a release
 }
 
 message LogLine {
@@ -1726,6 +1853,7 @@ message RunCommandRequest {
   map<string, string> inputs = 5;   // the declared command's inputs, by name
   map<string, string> secret_inputs = 6;  // inputs taken from a secret store, as STORE/KEY
   bool detach = 7;                  // start the run and answer with its id at once; it outlives the caller
+  uint64 stop_timeout_ms = 8;       // the grace after SIGTERM before a stopped run is killed; 0: the command's own
 }
 
 message ListCommandsRequest {
@@ -1883,7 +2011,7 @@ message LogArchive {
 
 message LogInfo {
   string name = 1;                  // its path relative to the log directory
-  string kind = 2;                  // access, edge, daemon, host, release, or commands for a command's runs' files
+  string kind = 2;                  // access, edge, daemon, host, release, service (with the service's name as release), or commands for a command's runs' files
   string app = 3;                   // the application of a release's log or a command's runs
   string release = 4;               // the release of a release's log; the command, for a command's runs
   repeated string hosts = 5;        // the virtual hosts that name this file

@@ -5,7 +5,9 @@ answers every path with JSON about the request and itself. A few paths
 do something else: ``/healthz`` answers 503 until the file named by
 ``LEGACY_READY`` exists (200 when the variable is unset), ``/crash``
 answers and then exits, ``/redirect`` asks the edge for an internal
-redirect to ``/info``, and ``/slow`` waits two seconds.
+redirect to ``/info``, ``/slow`` waits two seconds, and ``/grow?mb=N``
+takes N more megabytes of memory and keeps them. The report gives the
+process's ``oom_score_adj`` where there is one.
 """
 
 from __future__ import annotations
@@ -17,6 +19,19 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+# What /grow has taken, kept for as long as the process runs.
+
+HELD: list[bytes] = []
+
+
+def oom_score_adj() -> int | None:
+    try:
+        with open("/proc/self/oom_score_adj") as score:
+            return int(score.read())
+    except OSError:
+        return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,6 +64,10 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, b"redirect", [("X-Muru-Redirect", "/info")])
             return
 
+        if path == "/grow":
+            megabytes = int(parse_qs(urlsplit(self.path).query).get("mb", ["1"])[0])
+            HELD.append(b"x" * (megabytes << 20))
+
         report = {
             "server": "legacy",
             "pid": os.getpid(),
@@ -57,6 +76,7 @@ class Handler(BaseHTTPRequestHandler):
             "headers": {name.lower(): value for name, value in self.headers.items()},
             "body": body.decode("utf-8", "replace"),
             "cwd": os.getcwd(),
+            "oom_score_adj": oom_score_adj(),
             "env": {
                 name: os.environ.get(name)
                 for name in (

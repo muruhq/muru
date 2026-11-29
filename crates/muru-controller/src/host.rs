@@ -2434,9 +2434,128 @@ pub(crate) fn leads_group(pid: u32) -> bool {
     pid != 0 && unsafe { libc::getpgid(pid as libc::pid_t) == pid as libc::pid_t }
 }
 
+/// The `oom_score_adj` a managed server instance or a service instance
+/// raises its own to before it execs (issue 1014), a worker's (issue
+/// 624), so the kernel's OOM killer takes one of them, which its
+/// supervisor starts again, before a host, a relay, the edge or the
+/// daemon.
+pub const INSTANCE_OOM_SCORE_ADJ: i32 = 500;
+
+/// Have the program `command` starts raise its own `oom_score_adj` to
+/// [`INSTANCE_OOM_SCORE_ADJ`] between the fork and the exec, keeping a
+/// higher score it inherited; raising needs no privilege. Linux only.
+pub(crate) fn raise_oom_score(command: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: the closure runs in the child between fork and exec and
+        // calls only open, read, lseek, write and close, which are
+        // async-signal-safe, on buffers on its own stack.
+
+        unsafe {
+            command.pre_exec(|| {
+                raise_own_oom_score();
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
+}
+
+/// Raise this process's own `oom_score_adj`, between a fork and an exec,
+/// so with no allocation; a failure leaves it as it was.
+#[cfg(target_os = "linux")]
+fn raise_own_oom_score() {
+    const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
+    const RAISED: &[u8] = b"500";
+
+    // SAFETY: the path is a NUL-terminated string, the buffers are on the
+    // stack and outlive the calls, which are given their sizes, and the
+    // descriptor opened is the one closed.
+
+    unsafe {
+        let fd = libc::open(PATH.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC);
+
+        if fd < 0 {
+            return;
+        }
+
+        let mut buffer = [0u8; 16];
+        let read = libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len());
+        let score = usize::try_from(read)
+            .ok()
+            .and_then(|read| parse_score(&buffer[..read]));
+
+        if score.is_some_and(|score| score < INSTANCE_OOM_SCORE_ADJ) {
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            libc::write(fd, RAISED.as_ptr().cast(), RAISED.len());
+        }
+
+        libc::close(fd);
+    }
+}
+
+/// An `oom_score_adj` as /proc gives it, a signed number and a newline,
+/// read without allocating.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_score(text: &[u8]) -> Option<i32> {
+    let (negative, digits) = match text.first() {
+        Some(b'-') => (true, &text[1..]),
+        _ => (false, text),
+    };
+
+    let digits = match digits.iter().position(|byte| !byte.is_ascii_digit()) {
+        Some(end) => &digits[..end],
+        None => digits,
+    };
+
+    if digits.is_empty() || digits.len() > 5 {
+        return None;
+    }
+
+    let value = digits
+        .iter()
+        .fold(0i32, |value, digit| value * 10 + i32::from(digit - b'0'));
+
+    Some(if negative { -value } else { value })
+}
+
+/// Make this process safe to fork from another thread: call before
+/// spawning a command that has a `pre_exec` closure, which the standard
+/// library starts by fork and exec rather than `posix_spawn`.
+///
+/// On macOS a child runs libSystem's fork handlers, and libnotify's
+/// aborts the child with SIGKILL ("os_once_t is corrupt") when another
+/// thread was setting libnotify up at the moment of the fork, as the
+/// first account lookup does (issue 1005). Setting it up here first, once,
+/// waits out such a thread and leaves nothing for a later fork to catch
+/// half done. Elsewhere it does nothing.
+pub fn before_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+
+        unsafe extern "C" {
+            fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+
+        // SAFETY: notify_is_valid_token takes a token number and touches
+        // only libnotify's own state, which it sets up on first use.
+
+        SET_UP.call_once(|| unsafe {
+            notify_is_valid_token(0);
+        });
+    }
+}
+
 /// `own_session` for a standard library command, as a build runs.
 pub(crate) fn own_session_std(command: &mut std::process::Command, identity: Option<Identity>) {
     use std::os::unix::process::CommandExt;
+
+    before_fork();
 
     // SAFETY: setsid, setgroups, setgid, setuid and umask are
     // async-signal-safe and the closure runs in the child between fork
@@ -3452,6 +3571,28 @@ fn tagged(source: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oom_score_is_read_without_allocating() {
+        assert_eq!(parse_score(b"0\n"), Some(0));
+        assert_eq!(parse_score(b"-1000\n"), Some(-1000));
+        assert_eq!(parse_score(b"500"), Some(500));
+        assert_eq!(parse_score(b""), None);
+        assert_eq!(parse_score(b"x"), None);
+    }
+
+    // Issue 1014: what an instance runs raises its own score before it
+    // execs.
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_started_for_an_instance_raises_its_oom_score() {
+        let mut command = std::process::Command::new("cat");
+        command.arg("/proc/self/oom_score_adj");
+        raise_oom_score(&mut command);
+        let output = command.output().expect("cat runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "500");
+    }
 
     #[test]
     fn the_start_time_is_read_past_a_command_name_with_spaces_and_parentheses() {

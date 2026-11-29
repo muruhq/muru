@@ -179,9 +179,128 @@ words!(ServerProfile {
     Generic => "generic",
 });
 words!(ServerBind { Unix => "unix", Port => "port" });
+words!(ServiceSwitch { StopFirst => "stop-first", StartFirst => "start-first" });
+words!(ServiceIdle { Run => "run", Stop => "stop" });
+words!(RestartMode {
+    Always => "always",
+    OnFailure => "on-failure",
+    Never => "never",
+});
 
 /// The signals a `stop_signal` may name.
 pub const STOP_SIGNALS: [&str; 7] = ["TERM", "INT", "QUIT", "HUP", "USR1", "USR2", "WINCH"];
+
+/// When a supervised process that exited is started again (section
+/// 9.9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartMode {
+    /// After any exit.
+    #[default]
+    Always,
+    /// After a failure; a clean exit is left alone.
+    OnFailure,
+    /// Never.
+    Never,
+}
+
+/// The wait before a process that exited is started again, when the
+/// `restart` table gives none.
+pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_secs(1);
+
+/// The longest wait before a start, when the `restart` table gives none.
+pub const DEFAULT_RESTART_MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// How long a run lasts to count as a recovery, when the `restart` table
+/// does not say.
+pub const DEFAULT_RESTART_STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// The `restart` table of a managed HTTP release (section 9.9): what
+/// happens when an instance exits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Restart {
+    /// When an instance that exited is started again: `always`, after
+    /// any exit; `on-failure`, after a failure, with a clean exit left
+    /// alone; or `never`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "always"))]
+    pub policy: Option<RestartMode>,
+    /// The exit statuses that count as a clean exit. Any other status,
+    /// and death by a signal, is a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = [0]))]
+    pub success_exit_codes: Option<Vec<u8>>,
+    /// The wait before the next start after a run that lasted, and after
+    /// the first quick exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1s"))]
+    pub delay: Option<String>,
+    /// The longest wait: the wait doubles with each quick exit in a row
+    /// up to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1m"))]
+    pub max_delay: Option<String>,
+    /// A run this long was not a quick exit, and clears the count of
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1m"))]
+    pub stable_after: Option<String>,
+    /// Quick exits in a row after which the instance is left failed
+    /// until it is restarted by hand. Without it the instance is started
+    /// again every `max_delay`, without end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub give_up_after: Option<u32>,
+}
+
+/// Check a `restart` table: waits that are longer than nothing, a
+/// longest wait no shorter than the first, at least one clean status and
+/// a count of at least one.
+pub fn check_restart(table: &Restart) -> Result<(), String> {
+    let wait = |key: &str, text: &Option<String>, default: Duration| match text {
+        Some(text) => {
+            let duration =
+                parse_duration(text).map_err(|error| format!("restart.{key}: {error}"))?;
+
+            if duration.is_zero() {
+                return Err(format!("restart.{key} must be longer than nothing"));
+            }
+
+            Ok(duration)
+        }
+        None => Ok(default),
+    };
+
+    let delay = wait("delay", &table.delay, DEFAULT_RESTART_DELAY)?;
+    let max_delay = wait("max_delay", &table.max_delay, DEFAULT_RESTART_MAX_DELAY)?;
+    wait(
+        "stable_after",
+        &table.stable_after,
+        DEFAULT_RESTART_STABLE_AFTER,
+    )?;
+
+    if max_delay < delay {
+        return Err(format!(
+            "restart.max_delay ({}) must not be shorter than restart.delay ({})",
+            format_duration(max_delay),
+            format_duration(delay)
+        ));
+    }
+
+    if table.success_exit_codes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(
+            "restart.success_exit_codes must name at least one exit status; \
+             policy = 'always' starts an instance again whatever its status"
+                .to_owned(),
+        );
+    }
+
+    if table.give_up_after == Some(0) {
+        return Err("restart.give_up_after must be at least 1".to_owned());
+    }
+
+    Ok(())
+}
 
 /// The `readiness` table of a managed HTTP release (section 9.9): how
 /// an instance is known to be ready.
@@ -196,6 +315,30 @@ pub struct Readiness {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "60s"))]
     pub timeout: Option<String>,
+}
+
+/// The `liveness` table of a managed HTTP release (section 9.9): a
+/// check made of each instance for as long as it runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Liveness {
+    /// The path asked for with a GET, which passes with a 2xx or 3xx
+    /// answer: the readiness `path` when absent, and without either any
+    /// HTTP response passes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// How often an instance is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10s"))]
+    pub interval: Option<String>,
+    /// How long one answer may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "2s"))]
+    pub timeout: Option<String>,
+    /// How many failures in a row stop the instance; at least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 3))]
+    pub failures: Option<u32>,
 }
 
 /// A Python logging level (section 11.4).
@@ -970,6 +1113,13 @@ pub struct Release {
     /// How an `http` release's instances are known to be ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness: Option<Readiness>,
+    /// What happens when an `http` release's instance exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+    /// A check that each running instance of an `http` release still
+    /// answers; one that fails it is stopped and started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<Liveness>,
     /// The signal that stops an `http` release's instance gracefully:
     /// TERM, INT, QUIT, HUP, USR1, USR2 or WINCH. Required by the generic
     /// profile; the other profiles know their server's.
@@ -1160,6 +1310,11 @@ pub struct Release {
     /// with the release on request, with inputs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub commands: BTreeMap<String, CommandTable>,
+    /// Services the application declares (section 9.17), by name:
+    /// commands kept running beside the release while it serves, in
+    /// place of the source's own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, Service>,
     /// What the deploy recorded about where the release's code came from
     /// (section 9.14): string keys to string values, `commit`, `ref`,
     /// `url`, `description` and `dirty` among them, which the release
@@ -1412,7 +1567,9 @@ pub struct Scaling {
 }
 
 /// The `[memory]` table of a release or a `[tool.muru]` table (section
-/// 7.7): the limits a worker's memory is held to.
+/// 7.7): the limits a worker's memory is held to. A managed HTTP release
+/// (`kind = 'http'`) takes `soft_limit`, `soft_for` and `hard_limit`
+/// alone, which hold each instance's process group to them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Memory {
@@ -1671,6 +1828,13 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub detours: Option<bool>,
+    /// Which services this node runs (section 9.17): `all`, those of
+    /// applied files and those its applications' projects declare;
+    /// `node`, only those of applied files; or `none`. What is not run
+    /// is refused when it is applied or deployed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "all"))]
+    pub services: Option<ServicesAccepted>,
     /// The node's budget across every application (section 7.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
@@ -1747,7 +1911,8 @@ pub struct Budget {
     /// Worker processes and managed server instances; off when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<u32>,
-    /// Memory for the hosts and workers, as a size such as 12GB. Omitted,
+    /// Memory for the hosts, the workers, managed server instances and
+    /// services, as a size such as 12GB. Omitted,
     /// it is the daemon's cgroup's memory.max less a headroom of 10% (at
     /// least 128MB), read at each decision, and off without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5108,6 +5273,637 @@ pub fn check_maintenance(table: &Maintenance) -> Result<(), String> {
     Ok(())
 }
 
+/// A service (section 9.17), one of the `[service.NAME]` tables: a named
+/// command the daemon keeps running, which takes no requests from the
+/// edge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// One line shown by `muructl service list` and `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The program and its arguments, run without a shell. A bare name
+    /// is found on `PATH`, and a relative path with a directory in it is
+    /// taken from `cwd`. `{index}` is the instance's index and
+    /// `{run_dir}` its own directory under the runtime directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The directory the command runs in. A relative path is taken from
+    /// the file's directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "a directory of the service's own under the state directory"))]
+    pub cwd: Option<String>,
+    /// Environment variables: a value, or a secret reference resolved
+    /// each time an instance starts. `{index}` and `{run_dir}` are
+    /// filled in a value as in `command`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, EnvValue>,
+    /// The user the instances run as, when the daemon runs as root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the service user"))]
+    pub user: Option<String>,
+    /// The group the instances run as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the user's primary group"))]
+    pub group: Option<String>,
+    /// The umask of the instances, in octal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the daemon's"))]
+    pub umask: Option<String>,
+    /// Whether the service starts with the daemon. With `false` it is
+    /// defined and listed, and runs only between `muructl service start`
+    /// and a stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub autostart: Option<bool>,
+    /// How many copies of the command run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 1))]
+    pub instances: Option<u32>,
+    /// What happens when an instance exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+    /// How an instance is known to be up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<ServiceReadiness>,
+    /// A check that an instance still answers, made for as long as it
+    /// runs; one that fails it is stopped and started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liveness: Option<ServiceLiveness>,
+    /// What an instance's process group may hold in memory; one over a
+    /// limit is stopped and started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<InstanceMemory>,
+    /// The signal that asks an instance to stop: TERM, INT, QUIT, HUP,
+    /// USR1, USR2 or WINCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "TERM"))]
+    pub stop_signal: Option<String>,
+    /// How long an instance asked to stop has before it is killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10s"))]
+    pub stop_timeout: Option<String>,
+    /// Send the stop signal to the instance's whole process group, not
+    /// its leader alone. The kill after `stop_timeout` always goes to
+    /// the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub stop_group: Option<bool>,
+    /// The signal `muructl service signal NAME reload` sends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_signal: Option<String>,
+    /// For a project's service, what happens when another release takes
+    /// over: `stop-first` stops the old release's instances before the
+    /// new release's are started, and `start-first` starts the new and
+    /// stops the old once the new are ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "stop-first"))]
+    pub switch: Option<ServiceSwitch>,
+    /// For a project's service, whether it runs on while the
+    /// application's host is stopped for idleness (`run`) or stops with
+    /// it and starts when a request wakes it (`stop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "run"))]
+    pub on_idle: Option<ServiceIdle>,
+    /// For a project's service under `muructl serve`: the container is
+    /// not ready while the service is not running, and muructl exits
+    /// when it has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub required: Option<bool>,
+}
+
+/// Which services a node runs: the daemon's `services` setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServicesAccepted {
+    /// The node's own and those its applications' projects declare.
+    #[default]
+    All,
+    /// Only the node's own, from `[service.NAME]` in applied files.
+    Node,
+    /// None.
+    None,
+}
+
+impl ServicesAccepted {
+    /// The setting as it is written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Node => "node",
+            Self::None => "none",
+        }
+    }
+}
+
+/// How a project's service changes over when another release takes over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceSwitch {
+    /// The old release's instances stop before the new release's start.
+    #[default]
+    StopFirst,
+    /// The new release's instances are ready before the old ones stop.
+    StartFirst,
+}
+
+/// What a project's service does while its application's host is stopped
+/// for idleness.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceIdle {
+    /// It runs on.
+    #[default]
+    Run,
+    /// It stops with the host and starts when a request wakes it.
+    Stop,
+}
+
+/// Check a node's `[service.NAME]` table: as [`check_service`], and none
+/// of the keys that are for a project's service.
+pub fn check_node_service(table: &Service) -> Result<(), String> {
+    for (key, set) in [
+        ("switch", table.switch.is_some()),
+        ("on_idle", table.on_idle.is_some()),
+        ("required", table.required.is_some()),
+    ] {
+        if set {
+            return Err(format!(
+                "{key} is for a service a project declares, which follows its releases"
+            ));
+        }
+    }
+
+    check_service(table)
+}
+
+/// Check a project's service, `[tool.muru.services.NAME]` or a declared
+/// release's: as [`check_service`], with no user of its own, since it
+/// runs as its application does, and a `cwd` inside the release's source.
+pub fn check_project_service(table: &Service) -> Result<(), String> {
+    for (key, set) in [
+        ("user", table.user.is_some()),
+        ("group", table.group.is_some()),
+        ("umask", table.umask.is_some()),
+    ] {
+        if set {
+            return Err(format!(
+                "{key} is not set on a project's service, which runs as its application does"
+            ));
+        }
+    }
+
+    if let Some(cwd) = &table.cwd
+        && (Path::new(cwd).is_absolute()
+            || Path::new(cwd)
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir)))
+    {
+        return Err(format!(
+            "cwd {cwd:?} must be a path inside the release's source directory"
+        ));
+    }
+
+    check_service(table)
+}
+
+/// The `readiness` table of a service: how an instance is known to be
+/// up. One of `after`, `tcp`, `unix`, `http` and `command` says how;
+/// `after = '1s'` when none does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceReadiness {
+    /// Ready once the process has stayed up this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Ready once a TCP connection to this `host:port` is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    /// Ready once a connection to this Unix socket is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix: Option<String>,
+    /// Ready once a GET of this `http://` URL answers 2xx or 3xx.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    /// Ready once this command, run as the service's user with its
+    /// environment, exits 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// How long an instance has to be ready before it is stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "60s"))]
+    pub timeout: Option<String>,
+    /// How often a form that probes tries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "500ms"))]
+    pub interval: Option<String>,
+}
+
+/// The `memory` table of a service (section 9.17): the limits an
+/// instance's memory is held to, as a worker's are, measured as the
+/// proportional set size of its process group. Over one, the instance is
+/// stopped as a stop stops it and the restart policy judges the exit as a
+/// failure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceMemory {
+    /// Over this for soft_for, the instance is stopped and started again,
+    /// for example 800MB; off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_limit: Option<String>,
+    /// How long an instance may stay over the soft limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "2m"))]
+    pub soft_for: Option<String>,
+    /// Over this the instance is stopped at once and started again, for
+    /// example 1200MB; off when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_limit: Option<String>,
+}
+
+/// Check the memory limits of a service's or a managed HTTP release's
+/// instances (issue 1014): sizes and a duration that parse, and a hard
+/// limit no lower than the soft one.
+pub fn check_instance_memory(
+    soft_limit: Option<&String>,
+    soft_for: Option<&String>,
+    hard_limit: Option<&String>,
+) -> Result<(), String> {
+    let size = |key: &str, text: Option<&String>| {
+        text.map(|text| parse_size(text).map_err(|error| format!("memory.{key}: {error}")))
+            .transpose()
+    };
+
+    let soft = size("soft_limit", soft_limit)?;
+    let hard = size("hard_limit", hard_limit)?;
+
+    if [soft, hard].contains(&Some(0)) {
+        return Err("memory: a limit must be more than nothing".to_owned());
+    }
+
+    if let (Some(soft), Some(hard)) = (soft, hard)
+        && hard < soft
+    {
+        return Err("memory.hard_limit must not be below memory.soft_limit".to_owned());
+    }
+
+    if let Some(text) = soft_for {
+        let duration = parse_duration(text).map_err(|error| format!("memory.soft_for: {error}"))?;
+
+        if duration.is_zero() {
+            return Err("memory.soft_for must be longer than nothing".to_owned());
+        }
+    }
+
+    Ok(())
+}
+
+/// The `liveness` table of a service: a check that a running instance
+/// still answers. One of `tcp`, `unix`, `http` and `command` says how.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceLiveness {
+    /// Alive while a TCP connection to this `host:port` is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<String>,
+    /// Alive while a connection to this Unix socket is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix: Option<String>,
+    /// Alive while a GET of this `http://` URL answers 2xx or 3xx.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<String>,
+    /// Alive while this command, run as the service's user with its
+    /// environment, exits 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// How often the check is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10s"))]
+    pub interval: Option<String>,
+    /// How long one check may take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "2s"))]
+    pub timeout: Option<String>,
+    /// How many checks in a row fail before the instance is stopped; at
+    /// least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 3))]
+    pub failures: Option<u32>,
+}
+
+/// How often liveness is checked, when the table does not say.
+pub const DEFAULT_LIVENESS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long one liveness check may take, when the table does not say.
+pub const DEFAULT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many liveness checks in a row fail before an instance is
+/// stopped, when the table does not say.
+pub const DEFAULT_LIVENESS_FAILURES: u32 = 3;
+
+/// How long a service's instance asked to stop has, when its table does
+/// not say.
+pub const DEFAULT_SERVICE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a service's instance has to be ready, when its table does
+/// not say.
+pub const DEFAULT_SERVICE_READINESS_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often a service's readiness is probed, when its table does not
+/// say.
+pub const DEFAULT_SERVICE_READINESS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long a service's process stays up to be ready, when its table
+/// names no readiness.
+pub const DEFAULT_SERVICE_READY_AFTER: Duration = Duration::from_secs(1);
+
+/// The placeholders a service's command, environment values and
+/// readiness addresses may use.
+pub const SERVICE_PLACEHOLDERS: [&str; 2] = ["index", "run_dir"];
+
+/// Fill the placeholders of a text: `{NAME}` becomes the value given for
+/// NAME, and `{{` and `}}` are literal braces. A placeholder no value is
+/// given for, and a brace that opens or closes nothing, is an error.
+pub fn fill_placeholders(text: &str, values: &[(&str, &str)]) -> Result<String, String> {
+    let mut filled = String::with_capacity(text.len());
+    let mut rest = text;
+
+    while let Some(at) = rest.find(['{', '}']) {
+        filled.push_str(&rest[..at]);
+        let tail = &rest[at..];
+
+        if let Some(after) = tail.strip_prefix("{{") {
+            filled.push('{');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            filled.push('}');
+            rest = after;
+        } else if tail.starts_with('}') {
+            return Err(format!(
+                "{text:?} has a }} that closes nothing; write }}}} for a brace"
+            ));
+        } else {
+            let Some(end) = tail.find('}') else {
+                return Err(format!(
+                    "{text:?} has a {{ that is not closed; write {{{{ for a brace"
+                ));
+            };
+
+            let name = &tail[1..end];
+
+            let Some((_, value)) = values.iter().find(|(known, _)| *known == name) else {
+                return Err(format!(
+                    "{text:?} uses {{{name}}}, which is not one of {}",
+                    values
+                        .iter()
+                        .map(|(known, _)| format!("{{{known}}}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            };
+
+            filled.push_str(value);
+            rest = &tail[end + 1..];
+        }
+    }
+
+    filled.push_str(rest);
+    Ok(filled)
+}
+
+/// Check a `[service.NAME]` table: a command, placeholders that are
+/// known, a user's keys that go together, a count of at least one, the
+/// restart table, one form of readiness, signals that can be sent and
+/// waits that are longer than nothing.
+pub fn check_service(table: &Service) -> Result<(), String> {
+    let known: Vec<(&str, &str)> = SERVICE_PLACEHOLDERS
+        .iter()
+        .map(|name| (*name, ""))
+        .collect();
+    let filled = |key: &str, text: &str| {
+        fill_placeholders(text, &known)
+            .map(|_| ())
+            .map_err(|error| format!("{key}: {error}"))
+    };
+
+    if table.command.is_empty() || table.command[0].is_empty() {
+        return Err("command: a service needs the command it runs".to_owned());
+    }
+
+    for argument in &table.command {
+        filled("command", argument)?;
+    }
+
+    for (name, value) in &table.env {
+        if !valid_env_name(name) {
+            return Err(format!("env: {name:?} is not a variable name"));
+        }
+
+        if let EnvValue::Plain(value) = value {
+            filled(&format!("env.{name}"), value)?;
+        }
+    }
+
+    if table.user.is_none() && table.group.is_some() {
+        return Err("group: a group needs the user it goes with".to_owned());
+    }
+
+    if let Some(umask) = &table.umask
+        && (umask.is_empty() || u32::from_str_radix(umask, 8).map_or(true, |mask| mask > 0o777))
+    {
+        return Err(format!("umask {umask:?} is not an octal mode such as 027"));
+    }
+
+    if table.instances == Some(0) {
+        return Err("instances must be at least 1".to_owned());
+    }
+
+    if let Some(restart) = &table.restart {
+        check_restart(restart)?;
+    }
+
+    for (key, signal) in [
+        ("stop_signal", &table.stop_signal),
+        ("reload_signal", &table.reload_signal),
+    ] {
+        if let Some(signal) = signal
+            && !STOP_SIGNALS.contains(&signal.as_str())
+        {
+            return Err(format!(
+                "{key} must be one of {}, not {signal:?}",
+                STOP_SIGNALS.join(", ")
+            ));
+        }
+    }
+
+    let wait = |key: &str, text: &Option<String>| match text {
+        Some(text) => {
+            let duration = parse_duration(text).map_err(|error| format!("{key}: {error}"))?;
+
+            if duration.is_zero() {
+                return Err(format!("{key} must be longer than nothing"));
+            }
+
+            Ok(())
+        }
+        None => Ok(()),
+    };
+
+    wait("stop_timeout", &table.stop_timeout)?;
+
+    if let Some(memory) = &table.memory {
+        check_instance_memory(
+            memory.soft_limit.as_ref(),
+            memory.soft_for.as_ref(),
+            memory.hard_limit.as_ref(),
+        )?;
+    }
+
+    // What a probe is made of, for readiness and for liveness.
+
+    let targets = |key: &str,
+                   tcp: &Option<String>,
+                   unix: &Option<String>,
+                   http: &Option<String>,
+                   command: &Option<Vec<String>>|
+     -> Result<(), String> {
+        if let Some(address) = tcp {
+            filled(&format!("{key}.tcp"), address)?;
+            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
+                .unwrap_or_default();
+
+            match parse_upstream_address(&address) {
+                Ok(UpstreamAddress::Tcp(..)) => {}
+                _ => return Err(format!("{key}.tcp {address:?} is not host:port")),
+            }
+        }
+
+        if let Some(path) = unix {
+            filled(&format!("{key}.unix"), path)?;
+
+            if !path.starts_with('/') && !path.starts_with("{run_dir}") {
+                return Err(format!(
+                    "{key}.unix {path:?} must be an absolute path, or start with {{run_dir}}"
+                ));
+            }
+        }
+
+        if let Some(url) = http {
+            filled(&format!("{key}.http"), url)?;
+            let rest = url.strip_prefix("http://").unwrap_or_default();
+            let address = rest.split('/').next().unwrap_or_default();
+            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
+                .unwrap_or_default();
+
+            if !matches!(
+                parse_upstream_address(&address),
+                Ok(UpstreamAddress::Tcp(..))
+            ) {
+                return Err(format!(
+                    "{key}.http {url:?} is not a URL such as http://127.0.0.1:9187/metrics"
+                ));
+            }
+        }
+
+        if let Some(command) = command {
+            if command.is_empty() || command[0].is_empty() {
+                return Err(format!("{key}.command: the command is empty"));
+            }
+
+            for argument in command {
+                filled(&format!("{key}.command"), argument)?;
+            }
+        }
+
+        Ok(())
+    };
+
+    if let Some(liveness) = &table.liveness {
+        let forms: Vec<&str> = [
+            ("tcp", liveness.tcp.is_some()),
+            ("unix", liveness.unix.is_some()),
+            ("http", liveness.http.is_some()),
+            ("command", liveness.command.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, given)| *given)
+        .map(|(form, _)| form)
+        .collect();
+
+        match forms.len() {
+            0 => {
+                return Err(
+                    "liveness needs the check it makes: tcp, unix, http or command".to_owned(),
+                );
+            }
+            1 => {}
+            _ => {
+                return Err(format!(
+                    "liveness: {} are given, and an instance is checked one way",
+                    forms.join(" and ")
+                ));
+            }
+        }
+
+        wait("liveness.interval", &liveness.interval)?;
+        wait("liveness.timeout", &liveness.timeout)?;
+
+        if liveness.failures == Some(0) {
+            return Err("liveness.failures must be at least 1".to_owned());
+        }
+
+        targets(
+            "liveness",
+            &liveness.tcp,
+            &liveness.unix,
+            &liveness.http,
+            &liveness.command,
+        )?;
+    }
+
+    let Some(readiness) = &table.readiness else {
+        return Ok(());
+    };
+
+    let forms: Vec<&str> = [
+        ("after", readiness.after.is_some()),
+        ("tcp", readiness.tcp.is_some()),
+        ("unix", readiness.unix.is_some()),
+        ("http", readiness.http.is_some()),
+        ("command", readiness.command.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, given)| *given)
+    .map(|(form, _)| form)
+    .collect();
+
+    if forms.len() > 1 {
+        return Err(format!(
+            "readiness: {} are given, and an instance is ready one way",
+            forms.join(" and ")
+        ));
+    }
+
+    wait("readiness.after", &readiness.after)?;
+    wait("readiness.timeout", &readiness.timeout)?;
+    wait("readiness.interval", &readiness.interval)?;
+
+    if readiness.interval.is_some() && (forms.is_empty() || forms == ["after"]) {
+        return Err(
+            "readiness.interval is for a form that probes: tcp, unix, http or command".to_owned(),
+        );
+    }
+
+    targets(
+        "readiness",
+        &readiness.tcp,
+        &readiness.unix,
+        &readiness.http,
+        &readiness.command,
+    )
+}
+
 /// An HTTP upstream (section 4.13), one of the `[upstream.NAME]` tables:
 /// an unmanaged HTTP server that routes, fallbacks, traffic shares and
 /// authentication sub-requests can target.
@@ -5250,13 +6046,15 @@ pub const UPSTREAM_PROTOCOLS: [&str; 3] = ["http1", "h2c", "h2"];
 /// the worker settings, and a workers release takes none of the server
 /// ones.
 pub fn check_release_kind(table: &Release) -> Result<(), String> {
-    let server_keys: [(&str, bool); 7] = [
+    let server_keys: [(&str, bool); 9] = [
         ("profile", table.profile.is_some()),
         ("command", !table.command.is_empty()),
         ("cwd", table.cwd.is_some()),
         ("bind", table.bind.is_some()),
         ("instances", table.instances.is_some()),
         ("readiness", table.readiness.is_some()),
+        ("restart", table.restart.is_some()),
+        ("liveness", table.liveness.is_some()),
         ("stop_signal", table.stop_signal.is_some()),
     ];
 
@@ -5271,7 +6069,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
     }
 
     let timeouts = table.timeouts.as_ref();
-    let worker_keys: [(&str, bool); 29] = [
+    let worker_keys: [(&str, bool); 28] = [
         ("entrypoint", !table.entrypoint.is_empty()),
         ("interface", table.interface.is_some()),
         ("handoff", table.handoff.is_some()),
@@ -5296,7 +6094,6 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         ("max_lifetime", table.max_lifetime.is_some()),
         ("max_surge", table.max_surge.is_some()),
         ("max_unavailable", table.max_unavailable.is_some()),
-        ("memory", table.memory.is_some()),
         ("accel_redirect", table.accel_redirect.is_some()),
         ("cgi_local_redirect", table.cgi_local_redirect.is_some()),
         ("commands", !table.commands.is_empty()),
@@ -5318,6 +6115,30 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         return Err(format!(
             "{key} does not apply to a managed HTTP release; only shutdown_timeout of the timeouts does"
         ));
+    }
+
+    // Issue 1014: a managed server's instances take the limits of the
+    // memory table, measured by their process groups.
+
+    if let Some(memory) = &table.memory {
+        let worker_only = [
+            ("measure", memory.measure.is_some()),
+            ("reclaim_first", memory.reclaim_first.is_some()),
+            ("check_interval", memory.check_interval.is_some()),
+        ];
+
+        if let Some((key, _)) = worker_only.iter().find(|(_, set)| *set) {
+            return Err(format!(
+                "memory.{key} does not apply to a managed HTTP release; only soft_limit, \
+                 soft_for and hard_limit of the memory table do"
+            ));
+        }
+
+        check_instance_memory(
+            memory.soft_limit.as_ref(),
+            memory.soft_for.as_ref(),
+            memory.hard_limit.as_ref(),
+        )?;
     }
 
     let Some(profile) = table.profile else {
@@ -5386,6 +6207,36 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
             if duration.is_zero() {
                 return Err("readiness.timeout must be longer than nothing".to_owned());
             }
+        }
+    }
+
+    if let Some(restart) = &table.restart {
+        check_restart(restart)?;
+    }
+
+    if let Some(liveness) = &table.liveness {
+        if let Some(path) = &liveness.path
+            && !path.starts_with('/')
+        {
+            return Err(format!("liveness.path {path:?} must start with /"));
+        }
+
+        for (key, text) in [
+            ("interval", &liveness.interval),
+            ("timeout", &liveness.timeout),
+        ] {
+            if let Some(text) = text {
+                let duration =
+                    parse_duration(text).map_err(|error| format!("liveness.{key}: {error}"))?;
+
+                if duration.is_zero() {
+                    return Err(format!("liveness.{key} must be longer than nothing"));
+                }
+            }
+        }
+
+        if liveness.failures == Some(0) {
+            return Err("liveness.failures must be at least 1".to_owned());
         }
     }
 
@@ -5740,6 +6591,141 @@ pub struct App {
     /// The memory policy for every release, each key over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
+    /// What this node changes of the services the application's
+    /// releases declare (section 9.17), by the service's name: every
+    /// release deployed after this is applied takes them over its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service: BTreeMap<String, ServiceOverride>,
+}
+
+/// What a node's operator changes of a service a project declares, the
+/// `[app.NAME.service.SERVICE]` table: the keys that are the node's to
+/// decide. The command is the release's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceOverride {
+    /// Whether the service starts with its release on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<bool>,
+    /// How many copies of the command run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<u32>,
+    /// What happens when an instance exits, in place of the project's
+    /// table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
+    /// How long an instance asked to stop has before it is killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_timeout: Option<String>,
+    /// Whether the service runs on while the application's host is
+    /// stopped for idleness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_idle: Option<ServiceIdle>,
+    /// Variables over the service's own, by name: a value, or a secret
+    /// reference.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, EnvValue>,
+}
+
+/// The keys of a `[app.NAME.service.SERVICE]` table.
+pub const SERVICE_OVERRIDE_KEYS: [&str; 6] = [
+    "autostart",
+    "instances",
+    "restart",
+    "stop_timeout",
+    "on_idle",
+    "env",
+];
+
+impl ServiceOverride {
+    /// Whether nothing is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Check what can be refused before a release takes it.
+    pub fn check(&self) -> Result<(), String> {
+        if self.instances == Some(0) {
+            return Err("instances must be at least 1".to_owned());
+        }
+
+        if let Some(restart) = &self.restart {
+            check_restart(restart)?;
+        }
+
+        if let Some(text) = &self.stop_timeout {
+            let duration =
+                parse_duration(text).map_err(|error| format!("stop_timeout: {error}"))?;
+
+            if duration.is_zero() {
+                return Err("stop_timeout must be longer than nothing".to_owned());
+            }
+        }
+
+        for name in self.env.keys() {
+            if !valid_env_name(name) {
+                return Err(format!("env: {name:?} is not a variable name"));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// These settings with `over`'s laid on them, a variable by its name.
+    pub fn with(&self, over: &Self) -> Self {
+        let mut env = self.env.clone();
+        env.extend(over.env.clone());
+
+        Self {
+            autostart: over.autostart.or(self.autostart),
+            instances: over.instances.or(self.instances),
+            restart: over.restart.clone().or_else(|| self.restart.clone()),
+            stop_timeout: over
+                .stop_timeout
+                .clone()
+                .or_else(|| self.stop_timeout.clone()),
+            on_idle: over.on_idle.or(self.on_idle),
+            env,
+        }
+    }
+
+    /// Lay the settings over a service's table, and give the keys that
+    /// were set.
+    pub fn apply(&self, table: &mut Service) -> Vec<String> {
+        let mut given = Vec::new();
+
+        if let Some(autostart) = self.autostart {
+            table.autostart = Some(autostart);
+            given.push("autostart".to_owned());
+        }
+
+        if let Some(instances) = self.instances {
+            table.instances = Some(instances);
+            given.push("instances".to_owned());
+        }
+
+        if let Some(restart) = &self.restart {
+            table.restart = Some(restart.clone());
+            given.push("restart".to_owned());
+        }
+
+        if let Some(stop_timeout) = &self.stop_timeout {
+            table.stop_timeout = Some(stop_timeout.clone());
+            given.push("stop_timeout".to_owned());
+        }
+
+        if let Some(on_idle) = self.on_idle {
+            table.on_idle = Some(on_idle);
+            given.push("on_idle".to_owned());
+        }
+
+        for (name, value) in &self.env {
+            table.env.insert(name.clone(), value.clone());
+            given.push(format!("env.{name}"));
+        }
+
+        given
+    }
 }
 
 impl App {
@@ -5775,6 +6761,7 @@ impl App {
             max_unavailable,
             timeouts,
             memory,
+            service,
         } = self;
 
         serving.is_some()
@@ -5799,6 +6786,7 @@ impl App {
             || max_unavailable.is_some()
             || timeouts.is_some()
             || memory.is_some()
+            || !service.is_empty()
     }
 
     /// Take another table's own settings in place of this one's, and give
@@ -5829,6 +6817,7 @@ impl App {
             max_unavailable,
             timeouts,
             memory,
+            service,
         } = other;
 
         self.serving = serving;
@@ -5853,6 +6842,7 @@ impl App {
         self.max_unavailable = max_unavailable;
         self.timeouts = timeouts;
         self.memory = memory;
+        self.service = service;
 
         (release, schedule)
     }
@@ -5998,6 +6988,10 @@ pub struct Document {
     /// HTTP upstreams by name (section 4.13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub upstream: BTreeMap<String, Upstream>,
+    /// Services by name (section 9.17): commands the daemon keeps
+    /// running.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service: BTreeMap<String, Service>,
     /// Applications by name.
     #[serde(default)]
     pub app: BTreeMap<String, App>,
@@ -6047,6 +7041,7 @@ impl Document {
             condition: _,
             route: _,
             upstream: _,
+            service: _,
             app: _,
         } = self;
 
@@ -6095,6 +7090,7 @@ impl Document {
                 .keys()
                 .map(|name| format!("[upstream.{name}]")),
         );
+        tables.extend(self.service.keys().map(|name| format!("[service.{name}]")));
         tables.extend(self.overlay.keys().map(|name| format!("[overlay.{name}]")));
         tables
     }
@@ -6205,6 +7201,14 @@ impl Document {
             }
 
             self.upstream.insert(name, upstream);
+        }
+
+        for (name, service) in other.service {
+            if self.service.contains_key(&name) {
+                return Err(format!("service {name} is declared twice"));
+            }
+
+            self.service.insert(name, service);
         }
 
         for (name, app) in other.app {
@@ -6499,6 +7503,11 @@ pub struct RunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub reload: Option<bool>,
+    /// Start the project's services that start automatically beside the
+    /// application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub services: Option<bool>,
     /// Directories watched, relative to the project; the project when
     /// empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6586,6 +7595,7 @@ impl RunSettings {
             tls_key: over.tls_key.clone().or_else(|| self.tls_key.clone()),
             hosts: join(&self.hosts, &over.hosts),
             reload: over.reload.or(self.reload),
+            services: over.services.or(self.services),
             reload_dirs: join(&self.reload_dirs, &over.reload_dirs),
             reload_include: join(&self.reload_include, &over.reload_include),
             reload_exclude: join(&self.reload_exclude, &over.reload_exclude),
@@ -6825,6 +7835,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "loopback peers, for their forwarding headers alone"))]
     pub trusted_proxy: Option<Vec<String>>,
+    /// Which of the project's services run in the container: `all`,
+    /// `none`, or their names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "`all`: those that start automatically"))]
+    pub services: Option<Vec<String>>,
 }
 
 /// A count given as a number or as a word such as `auto`.
@@ -7051,6 +8066,10 @@ pub struct ToolMuru {
     /// with the release on request, with inputs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub commands: BTreeMap<String, CommandTable>,
+    /// Services the application declares (section 9.17), by name:
+    /// commands kept running beside the release while it serves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, Service>,
 }
 
 /// A command an application declares, the `[tool.muru.commands.NAME]` or
@@ -7082,6 +8101,12 @@ pub struct CommandTable {
     /// limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
+    /// How long a run that is stopped, at its `timeout`, by a signal or
+    /// by what runs it shutting down, has after SIGTERM before it is
+    /// killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10s"))]
+    pub stop_timeout: Option<String>,
     /// Run one at a time for the application: a run asked for while one is
     /// under way is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9233,5 +10258,443 @@ mod python_logging_tests {
             "the more specific layer's filters come last"
         );
         assert!(merged.check().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::{Release, Restart, RestartMode, check_release_kind, check_restart};
+
+    #[test]
+    fn a_restart_table_is_read_and_checked() {
+        let release: Release = toml::from_str(
+            "kind = 'http'\nprofile = 'gunicorn'\ncommand = ['gunicorn', 'shop:app']\ncwd = '/srv'\n\
+             [restart]\npolicy = 'on-failure'\nsuccess_exit_codes = [0, 3]\ndelay = '2s'\n\
+             max_delay = '5m'\nstable_after = '30s'\ngive_up_after = 5\n",
+        )
+        .unwrap();
+        let restart = release.restart.clone().unwrap();
+        assert_eq!(restart.policy, Some(RestartMode::OnFailure));
+        assert_eq!(restart.success_exit_codes, Some(vec![0, 3]));
+        assert_eq!(restart.give_up_after, Some(5));
+        assert_eq!(check_release_kind(&release), Ok(()));
+
+        // Every key has a default, so an empty table is whole.
+
+        assert_eq!(check_restart(&Restart::default()), Ok(()));
+        assert_eq!("never".parse(), Ok(RestartMode::Never));
+        assert!("sometimes".parse::<RestartMode>().is_err());
+    }
+
+    #[test]
+    fn a_restart_table_that_cannot_be_followed_is_refused() {
+        let refused = |table: &str| {
+            let restart: Restart = toml::from_str(table).unwrap();
+            check_restart(&restart).unwrap_err()
+        };
+
+        assert_eq!(
+            refused("delay = '0s'"),
+            "restart.delay must be longer than nothing"
+        );
+        assert!(refused("stable_after = 'soon'").starts_with("restart.stable_after: "));
+        assert_eq!(
+            refused("delay = '2m'"),
+            "restart.max_delay (60s) must not be shorter than restart.delay (120s)"
+        );
+        assert!(
+            refused("success_exit_codes = []")
+                .starts_with("restart.success_exit_codes must name at least one exit status")
+        );
+        assert_eq!(
+            refused("give_up_after = 0"),
+            "restart.give_up_after must be at least 1"
+        );
+        assert!(toml::from_str::<Restart>("success_exit_codes = [256]").is_err());
+        assert!(toml::from_str::<Restart>("retries = 3").is_err());
+
+        // The table is a managed server's, not a release of workers'.
+
+        let workers: Release =
+            toml::from_str("source = '/srv'\n[restart]\npolicy = 'never'\n").unwrap();
+        assert_eq!(
+            check_release_kind(&workers),
+            Err("restart applies to a managed HTTP release (kind = 'http')".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_liveness_table_is_read_and_checked() {
+        let server = |liveness: &str| {
+            let release: Release = toml::from_str(&format!(
+                "kind = 'http'\nprofile = 'gunicorn'\ncommand = ['gunicorn', 'shop:app']\n\
+                 cwd = '/srv'\nliveness = {liveness}\n"
+            ))
+            .unwrap();
+            check_release_kind(&release)
+        };
+
+        // Every key has a default, so an empty table is a check.
+
+        assert_eq!(server("{}"), Ok(()));
+        assert_eq!(
+            server("{ path = '/healthz', interval = '5s', timeout = '1s', failures = 2 }"),
+            Ok(())
+        );
+        assert_eq!(
+            server("{ path = 'healthz' }").unwrap_err(),
+            "liveness.path \"healthz\" must start with /"
+        );
+        assert_eq!(
+            server("{ interval = '0s' }").unwrap_err(),
+            "liveness.interval must be longer than nothing"
+        );
+        assert!(
+            server("{ timeout = 'soon' }")
+                .unwrap_err()
+                .starts_with("liveness.timeout: ")
+        );
+        assert_eq!(
+            server("{ failures = 0 }").unwrap_err(),
+            "liveness.failures must be at least 1"
+        );
+        assert!(toml::from_str::<Release>("liveness = { tcp = '127.0.0.1:1' }").is_err());
+
+        // The table is a managed server's, not a release of workers'.
+
+        let workers: Release = toml::from_str("source = '/srv'\nliveness = {}\n").unwrap();
+        assert_eq!(
+            check_release_kind(&workers),
+            Err("liveness applies to a managed HTTP release (kind = 'http')".to_owned())
+        );
+    }
+
+    // Issue 1014: a managed server's instances take the memory limits,
+    // and none of the worker's other memory keys.
+
+    #[test]
+    fn a_managed_servers_memory_table_takes_the_limits_alone() {
+        let server = |memory: &str| {
+            let release: Release = toml::from_str(&format!(
+                "kind = 'http'\nprofile = 'gunicorn'\ncommand = ['gunicorn', 'shop:app']\n\
+                 cwd = '/srv'\nmemory = {memory}\n"
+            ))
+            .unwrap();
+            check_release_kind(&release)
+        };
+
+        assert_eq!(
+            server("{ soft_limit = '800MB', soft_for = '1m', hard_limit = '1GB' }"),
+            Ok(())
+        );
+        assert_eq!(
+            server("{ measure = 'pss' }").unwrap_err(),
+            "memory.measure does not apply to a managed HTTP release; only soft_limit, \
+             soft_for and hard_limit of the memory table do"
+        );
+        assert_eq!(
+            server("{ soft_limit = '1GB', hard_limit = '800MB' }").unwrap_err(),
+            "memory.hard_limit must not be below memory.soft_limit"
+        );
+        assert!(
+            server("{ hard_limit = 'lots' }")
+                .unwrap_err()
+                .starts_with("memory.hard_limit: ")
+        );
+        assert_eq!(
+            server("{ soft_for = '0s' }").unwrap_err(),
+            "memory.soft_for must be longer than nothing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::{Document, Service, check_service, fill_placeholders};
+
+    fn service(table: &str) -> Service {
+        toml::from_str(table).unwrap()
+    }
+
+    #[test]
+    fn placeholders_are_filled_and_braces_doubled_are_literal() {
+        let values = [("index", "2"), ("run_dir", "/run/s/1/2")];
+        assert_eq!(
+            fill_placeholders("127.0.0.1:91{index}0", &values).unwrap(),
+            "127.0.0.1:9120"
+        );
+        assert_eq!(
+            fill_placeholders("{run_dir}/x.sock {{index}}", &values).unwrap(),
+            "/run/s/1/2/x.sock {index}"
+        );
+        assert!(
+            fill_placeholders("{port}", &values)
+                .unwrap_err()
+                .ends_with("uses {port}, which is not one of {index}, {run_dir}")
+        );
+        assert!(
+            fill_placeholders("{index", &values)
+                .unwrap_err()
+                .contains("not closed")
+        );
+        assert!(
+            fill_placeholders("a}", &values)
+                .unwrap_err()
+                .contains("closes nothing")
+        );
+    }
+
+    #[test]
+    fn a_service_table_is_read_and_checked() {
+        let document: Document = toml::from_str(
+            "[service.redis]\ndescription = 'Cache'\n\
+             command = ['redis-server', '--port', '63{index}9']\nuser = 'redis'\n\
+             instances = 2\nstop_timeout = '30s'\nstop_group = true\nreload_signal = 'HUP'\n\
+             env = { SOCKET = '{run_dir}/redis.sock' }\n\
+             readiness = { tcp = '127.0.0.1:63{index}9', timeout = '15s' }\n\
+             restart = { policy = 'on-failure', give_up_after = 5 }\n",
+        )
+        .unwrap();
+        let redis = &document.service["redis"];
+        assert_eq!(redis.instances, Some(2));
+        assert_eq!(check_service(redis), Ok(()));
+        assert_eq!(document.deployment_tables(), ["[service.redis]"]);
+        assert!(document.daemon_tables().is_empty());
+
+        // A command is all a service needs.
+
+        assert_eq!(
+            check_service(&service("command = ['sleep', '600']")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_service_table_that_cannot_be_run_is_refused() {
+        let refused = |table: &str| check_service(&service(table)).unwrap_err();
+        let base = "command = ['x']\n";
+
+        assert_eq!(refused(""), "command: a service needs the command it runs");
+        assert!(refused("command = ['x', '{port}']").starts_with("command: "));
+        assert!(refused(&format!("{base}env = {{ A = '{{bind}}' }}")).starts_with("env.A: "));
+        assert_eq!(
+            refused(&format!("{base}group = 'staff'")),
+            "group: a group needs the user it goes with"
+        );
+        assert!(refused(&format!("{base}umask = '999'")).starts_with("umask "));
+        assert_eq!(
+            refused(&format!("{base}instances = 0")),
+            "instances must be at least 1"
+        );
+        assert!(
+            refused(&format!("{base}stop_signal = 'KILL'"))
+                .starts_with("stop_signal must be one of")
+        );
+        assert!(
+            refused(&format!("{base}reload_signal = 'STOP'")).starts_with("reload_signal must be")
+        );
+        assert_eq!(
+            refused(&format!("{base}stop_timeout = '0s'")),
+            "stop_timeout must be longer than nothing"
+        );
+        assert_eq!(
+            refused(&format!("{base}restart = {{ give_up_after = 0 }}")),
+            "restart.give_up_after must be at least 1"
+        );
+        assert_eq!(
+            refused(&format!(
+                "{base}readiness = {{ tcp = '127.0.0.1:1', after = '1s' }}"
+            )),
+            "readiness: after and tcp are given, and an instance is ready one way"
+        );
+        assert!(
+            refused(&format!("{base}readiness = {{ tcp = 'redis' }}")).contains("is not host:port")
+        );
+        assert!(
+            refused(&format!("{base}readiness = {{ unix = 'x.sock' }}")).contains("absolute path")
+        );
+        assert!(
+            refused(&format!("{base}readiness = {{ http = 'https://x/' }}"))
+                .contains("is not a URL")
+        );
+        assert!(refused(&format!("{base}readiness = {{ command = [] }}")).contains("is empty"));
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ after = '2s', interval = '1s' }}"
+            ))
+            .starts_with("readiness.interval is for a form that probes")
+        );
+
+        // Liveness is one of the forms that probe, checked as readiness
+        // is.
+
+        let accepted = |liveness: &str| {
+            let table: Service = toml::from_str(&format!("{base}liveness = {liveness}")).unwrap();
+            check_service(&table)
+        };
+        assert_eq!(
+            accepted("{ tcp = '127.0.0.1:63{index}9', interval = '5s', failures = 2 }"),
+            Ok(())
+        );
+        assert_eq!(
+            accepted("{ interval = '5s' }").unwrap_err(),
+            "liveness needs the check it makes: tcp, unix, http or command"
+        );
+        assert_eq!(
+            accepted("{ tcp = '127.0.0.1:1', unix = '/x' }").unwrap_err(),
+            "liveness: tcp and unix are given, and an instance is checked one way"
+        );
+        assert_eq!(
+            accepted("{ tcp = '127.0.0.1:1', failures = 0 }").unwrap_err(),
+            "liveness.failures must be at least 1"
+        );
+        assert!(
+            accepted("{ http = 'https://x/' }")
+                .unwrap_err()
+                .starts_with("liveness.http")
+        );
+        assert!(
+            accepted("{ tcp = '127.0.0.1:1', timeout = '0s' }")
+                .unwrap_err()
+                .starts_with("liveness.timeout")
+        );
+        assert!(toml::from_str::<Service>("command = ['x']\nliveness = { after = '1s' }").is_err());
+        assert!(toml::from_str::<Service>("command = ['x']\nports = 1").is_err());
+
+        // Issue 1014: the memory table takes a worker's limits.
+
+        assert_eq!(
+            check_service(&service(&format!(
+                "{base}memory = {{ soft_limit = '100MB', hard_limit = '200MB' }}"
+            ))),
+            Ok(())
+        );
+        assert_eq!(
+            refused(&format!("{base}memory = {{ hard_limit = '0MB' }}")),
+            "memory: a limit must be more than nothing"
+        );
+        assert!(
+            toml::from_str::<Service>("command = ['x']\nmemory = { measure = 'uss' }").is_err()
+        );
+    }
+
+    #[test]
+    fn a_projects_service_and_a_nodes_take_the_keys_that_are_theirs() {
+        use super::{
+            ServiceIdle, ServiceSwitch, ToolMuru, check_node_service, check_project_service,
+        };
+
+        let project: ToolMuru = toml::from_str(
+            "entrypoint = 'shop.wsgi:application'\n\
+             [services.worker]\ncommand = ['celery', '-A', 'shop', 'worker']\n\
+             instances = 4\nswitch = 'start-first'\non_idle = 'stop'\ncwd = 'tasks'\n\
+             [services.litestream]\ncommand = ['litestream', 'replicate']\nrequired = true\n",
+        )
+        .unwrap();
+        let worker = &project.services["worker"];
+        assert_eq!(worker.switch, Some(ServiceSwitch::StartFirst));
+        assert_eq!(worker.on_idle, Some(ServiceIdle::Stop));
+        assert_eq!(check_project_service(worker), Ok(()));
+        assert_eq!(
+            check_project_service(&project.services["litestream"]),
+            Ok(())
+        );
+
+        // A node's service follows no release.
+
+        assert_eq!(
+            check_node_service(worker).unwrap_err(),
+            "switch is for a service a project declares, which follows its releases"
+        );
+        assert!(
+            check_node_service(&project.services["litestream"])
+                .unwrap_err()
+                .starts_with("required is for a service a project declares")
+        );
+
+        // A project's service runs as its application, inside its source.
+
+        assert_eq!(
+            check_project_service(&service("command = ['x']\nuser = 'redis'")).unwrap_err(),
+            "user is not set on a project's service, which runs as its application does"
+        );
+
+        for cwd in ["/srv/other", "../other"] {
+            let table = service(&format!("command = ['x']\ncwd = '{cwd}'"));
+            assert!(
+                check_project_service(&table)
+                    .unwrap_err()
+                    .ends_with("must be a path inside the release's source directory")
+            );
+        }
+
+        assert!(toml::from_str::<Service>("command = ['x']\nswitch = 'both'").is_err());
+    }
+
+    #[test]
+    fn a_nodes_settings_for_a_projects_service_are_laid_over_its_table() {
+        use super::{App, ServiceIdle, ServiceOverride};
+
+        let app: App = toml::from_str(
+            "[service.worker]\ninstances = 8\nstop_timeout = '2m'\nenv = { QUEUE = 'bulk' }\n\
+             [service.beat]\nautostart = false\non_idle = 'stop'\n\
+             restart = { give_up_after = 3 }\n",
+        )
+        .unwrap();
+        assert!(app.sets_own());
+        let worker = &app.service["worker"];
+        assert_eq!(worker.check(), Ok(()));
+
+        // Only what is set is laid over, and the keys set are named.
+
+        let mut table = service("command = ['celery', 'worker']\ninstances = 4\nenv = { A = 'b' }");
+        assert_eq!(
+            worker.apply(&mut table),
+            ["instances", "stop_timeout", "env.QUEUE"]
+        );
+        assert_eq!(table.instances, Some(8));
+        assert_eq!(table.command, ["celery", "worker"]);
+        assert_eq!(table.env.len(), 2);
+        let mut beat = service("command = ['celery', 'beat']");
+        app.service["beat"].apply(&mut beat);
+        assert_eq!(
+            (beat.autostart, beat.on_idle),
+            (Some(false), Some(ServiceIdle::Stop))
+        );
+
+        // A later setting replaces the same key and keeps the others.
+
+        let over: ServiceOverride =
+            toml::from_str("instances = 2\nenv = { QUEUE = 'fast' }").unwrap();
+        let merged = worker.with(&over);
+        assert_eq!(merged.instances, Some(2));
+        assert_eq!(merged.stop_timeout.as_deref(), Some("2m"));
+        assert_eq!(merged.env.len(), 1);
+
+        // The command is the release's, and what cannot be run is refused.
+
+        assert!(toml::from_str::<ServiceOverride>("command = ['x']").is_err());
+        let refused = |text: &str| {
+            toml::from_str::<ServiceOverride>(text)
+                .unwrap()
+                .check()
+                .unwrap_err()
+        };
+        assert_eq!(refused("instances = 0"), "instances must be at least 1");
+        assert!(refused("stop_timeout = 'soon'").starts_with("stop_timeout: "));
+        assert_eq!(
+            refused("restart = { give_up_after = 0 }"),
+            "restart.give_up_after must be at least 1"
+        );
+    }
+
+    #[test]
+    fn a_service_declared_in_two_files_is_refused() {
+        let mut first: Document = toml::from_str("[service.redis]\ncommand = ['a']").unwrap();
+        let second: Document = toml::from_str("[service.redis]\ncommand = ['b']").unwrap();
+        assert_eq!(
+            first.merge(second).unwrap_err(),
+            "service redis is declared twice"
+        );
     }
 }

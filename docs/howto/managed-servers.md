@@ -94,11 +94,15 @@ with the instance and the reason in the release's message. A release
 that fails leaves nothing running: the instances that had started are
 stopped as a drain stops them.
 
-An instance that exits later is
-started again after a wait that doubles with each exit in a row, from one
-second up to thirty, and starts over once an instance has run for a
-minute; the exit and the restart are `server.exited` and `server.started`
-events, and a start that fails is `server.failed`. An instance is never
+An instance that exits later is started again, whatever its exit
+status: a server is declared because it should be up. It is started
+after a wait of one second, which doubles with each quick exit in a row
+up to a minute. A quick exit is one within a minute of the instance's
+start; an instance that ran for longer has recovered, and the waits
+start over. The exit and the restart are `server.exited` and
+`server.started` events, and a start that fails is `server.failed`. The
+`restart` table changes any of this, as [the restart
+policy](#the-restart-policy) below describes. An instance is never
 started beside what the one before it left running. Processes still in
 the process group of an instance that exited, such as workers whose
 master was killed, are sent the stop signal when the exit is seen, and
@@ -144,6 +148,271 @@ requests, requests still try them all, and are answered 502
 `muru_upstream_health` reports each instance by address under the
 release's name, 0 while it is out of service. The instance count is
 fixed: `muructl scale` refuses a managed server.
+
+### The restart policy
+
+The `restart` table of the release says what happens when an instance
+exits. Every key has a default, so a table gives only what differs:
+
+```toml
+[app.api.release.r3.restart]
+policy = 'on-failure'
+success_exit_codes = [0, 3]
+delay = '2s'
+max_delay = '5m'
+stable_after = '30s'
+give_up_after = 5
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `policy` | `always` | `always` starts the instance again after any exit. `on-failure` starts it again after a failure and leaves a clean exit alone. `never` never starts it again. |
+| `success_exit_codes` | `[0]` | The exit statuses that count as a clean exit. Any other status is a failure, as is an instance killed by a signal. |
+| `delay` | `1s` | The wait before the next start after a run that lasted, and after the first quick exit. |
+| `max_delay` | `1m` | The longest wait. The wait doubles with each quick exit in a row up to this. |
+| `stable_after` | `1m` | A run this long was not a quick exit, and clears the count of them. |
+| `give_up_after` | none | Quick exits in a row after which the instance is left failed. Without it the instance is started again every `max_delay`, without end. |
+
+With `muructl deploy` each key is a `--restart KEY=VALUE` flag, the
+exit statuses separated by commas:
+
+```
+muructl deploy api /srv/api --server gunicorn \
+    --restart policy=on-failure --restart success_exit_codes=0,3 \
+    -- .venv/bin/gunicorn api.wsgi
+```
+
+An exit that the policy does not follow with a start is a
+`server.exited` event that says so, at `info` level for a clean exit
+and `error` for a failure:
+
+```
+instance 0 exited with exit status: 3; it is not started again (restart policy on-failure)
+```
+
+The instance stays out of service and the release stays `ready`, with
+its other instances serving.
+
+### Crash loops
+
+An instance that exits soon after every start is crash looping. The
+release stays `ready` and the instance is started again after each
+wait, so a loop is made hard to miss in three places:
+
+- The third quick exit in a row is a `server.crash_looping` event, at
+  `error` level, once for each loop:
+
+  ```
+  instance 1 is crash looping: it has exited or failed to start 3 times in a row, each within 60s of starting, the last time because it exited with exit status: 3; it is started again after waits of up to 60s until it stays up
+  ```
+
+- `muructl release show` gives the instance as in `backoff`, with when
+  it is started next and its quick exits in a row.
+
+- `muru_server_exits_total` counts the release's instance exits by
+  `outcome`, `clean` or `failed`.
+
+A start that fails, such as a command that is no longer there, counts as
+a quick exit does.
+
+By default nothing gives up: the instance is started again every minute
+until it stays up, so a server whose database was away comes back
+without anyone acting. With `give_up_after` set, the quick exit that
+reaches the count is the last. The instance is left `failed`, with a
+`server.gave_up` event:
+
+```
+instance 1 is left failed after exiting or failing to start 5 times in a row, each within 60s of starting (give_up_after = 5), the last time because it exited with exit status: 3; a restart by hand starts it again
+```
+
+A daemon that restarts or upgrades leaves an `exited` or `failed`
+instance as it found it. While every instance of a release is
+`exited` or `failed`, nothing is going to answer, and a request is
+answered 503 `upstream_down` at once.
+
+### Liveness
+
+A server can be running and no longer answering. The `liveness` table
+of the release has the daemon ask each instance, for as long as it is
+`running`, and restart one that stops answering:
+
+```toml
+[app.api.release.r3.liveness]
+path = '/healthz'
+interval = '10s'
+timeout = '2s'
+failures = 3
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `path` | the readiness `path` | The path asked for with a GET. A 2xx or 3xx answer passes, or any HTTP answer when there is no path. |
+| `interval` | `10s` | How often an instance is asked. |
+| `timeout` | `2s` | How long one answer may take. |
+| `failures` | `3` | How many failures in a row restart the instance. |
+
+Without the table nothing is asked. With `muructl deploy` each key is
+a `--liveness KEY=VALUE` flag. An instance that fails is a
+`server.unresponsive` warning: it is taken out of service, stopped with
+`shutdown_timeout` to stop in, and started again by the restart policy,
+that failure counting as a quick exit. The table applies to an instance that
+exits once the release is ready. An instance that exits while the
+release is still starting fails the release, whatever the policy. A
+release that fails that way in a deploy stays failed. One that fails
+when the daemon starts it after a reboot is [tried
+again](daemon.md#stopping-and-restarting) with the table's waits.
+
+### Memory
+
+The daemon measures each instance every five seconds: what its process
+group holds, the instance's own process and every process it starts,
+such as a gunicorn arbiter's workers. On Linux the measure is the
+proportional set size, each page shared between processes counted in
+part by every process that maps it, so pages the server's workers share
+are counted once over the group. On macOS it is the resident size, and
+is shown as `rss`.
+
+`muructl release show` gives each instance's measure after its pid, and
+`muru_server_memory_bytes` gives it as a metric by application,
+release, instance and measure:
+
+```
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
+```
+
+The release's `memory` table holds each instance to limits, as a
+worker's memory policy holds a worker. Of a worker's keys it takes
+`soft_limit`, `soft_for` and `hard_limit`:
+
+```toml
+[app.api.release.r3.memory]
+soft_limit = '1GB'
+soft_for = '2m'
+hard_limit = '1500MB'
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `soft_limit` | off | Over this for `soft_for`, the instance is stopped and started again. |
+| `soft_for` | `2m` | How long an instance may stay over the soft limit. |
+| `hard_limit` | off | Over this, the instance is stopped at once and started again. |
+
+With `muructl deploy` each key is a `--memory KEY=VALUE` flag, and the
+table is exported with the release. `measure`, `reclaim_first` and
+`check_interval` are refused for a managed server.
+
+An instance over a limit is a `server.memory_stopped` warning that
+gives what it holds and the limit:
+
+```
+instance 0 is stopped for memory: its process group holds pss 1.6GB, over its hard limit of 1.5GB
+```
+
+It is taken out of service, stopped with `shutdown_timeout` to stop in,
+and started again by the restart policy, which judges the exit as a
+failure. Its exit says why, in `server.exited` and as the instance's
+last exit in `muructl release show`:
+
+```
+instance 0   pid 48377, starting, unix:/run/muru/h/7/server-0.sock
+             last exit at 09:41:20 UTC: went over its hard limit of 1.5GB (pss 1.6GB) and was stopped (exited with signal: 15 (SIGTERM)) after 6h 12m
+```
+
+With `--json` each instance's last five exits are `exits`, each with
+`unix_ms` and `message`, and they are kept when the daemon restarts.
+
+The stop counts as a quick exit only when it comes within the restart
+table's `stable_after` of the start, as any exit does. An instance that
+reaches its limit soon after every start is crash looping, backs off and
+is given up on as `give_up_after` says, and its `server.crash_looping`
+and `server.gave_up` events name the limit. One that grows slowly and
+reaches its limit hours after its start is started again after the
+first wait. `muru_server_memory_stops_total` counts the stops by reason:
+`hard_limit`, `soft_limit`, or `container_memory` for the memory
+guard's.
+
+The node's [memory budget](scaling.md#the-nodes-budget) counts each
+instance at its `hard_limit` when one is set, else at what it measures,
+else at its `soft_limit`, and as nothing before any of those is known;
+a new release is counted by what the serving release's instances
+measure. In a container with a memory limit, the [memory
+guard](containers.md#the-memory-guard) counts the instances among what
+holds the container's memory and, when an instance holds the most while
+the container is short, stops it as one over its hard limit is stopped,
+whether or not limits are set. A release's only instance in service is
+stopped last, once no worker, service or other instance would bring the
+container back, since the release has nothing in service until it is
+started again.
+
+On Linux each instance raises its own `oom_score_adj` to 500 before the
+command runs, as a worker does, so when memory runs out the kernel
+kills an instance, which is started again, before a host, the edge or
+the daemon.
+
+### Restarting the instances
+
+`muructl restart APP --all` restarts every instance of the application's
+serving release, one at a time:
+
+```console
+$ muructl restart legacy --all
+muru: 2 instances of legacy@r1 to be restarted, one at a time
+muru: the restart of legacy@r1 has finished
+```
+
+Each instance in turn is taken out of service at the edge, sent its
+stop signal and given the release's `shutdown_timeout` to finish its
+requests before it is killed, started again at the same address, and
+waited for until it answers the readiness probe. Only then is the next
+one stopped, so a release with two or more instances serves throughout
+and no request is lost. With one instance, requests wait for it to
+answer, as they do after a crash.
+
+The start is made at once, with none of the waits an exit has, and the
+stop does not count as a quick exit. An instance that is in `backoff`,
+`exited` or `failed` is started too, with its count of quick exits
+cleared, which is how an instance that `give_up_after` left failed is
+brought back.
+
+The restart stops early if an instance does not come back: its start
+fails, it exits again before it answers, or it does not answer within
+the readiness timeout. The instances not yet reached are left running
+as they were, the instance that failed is supervised as after any exit,
+and the command fails with the reason:
+
+```
+muru: error: the restart of legacy@r1 stopped: instance 0 did not answer its readiness probe within 60s
+```
+
+The command waits for up to ten minutes, and `--no-wait` returns once
+the restart has begun. The daemon carries the restart out, so it goes
+on if the command is interrupted, and `muructl release show` says how
+far it has got:
+
+```
+restart      1 of 2 instances still to be restarted, one at a time; muructl restart --cancel leaves them
+```
+
+`muructl restart legacy --cancel` ends it: the instances not yet
+reached stay as they are, and the one being restarted is still started.
+The restart is a `restart.started` event and, when it ends,
+`restart.finished`, with each instance's `server.exited`,
+`server.started` and `server.ready` between them. A daemon that is
+stopped or upgraded part way leaves the instances not yet reached as
+they are.
+
+`muructl restart legacy --index 1` restarts one instance the same way
+and leaves the others as they are:
+
+```console
+$ muructl restart legacy --index 1
+muru: instance 1 of legacy@r1 to be restarted
+muru: the restart of legacy@r1 has finished
+```
+
+With `--force` the instance is killed at once, with no time to finish
+its requests. The flags that name a worker (`--worker`, `--pid` and
+`--group`) do not apply to a managed server.
 
 Draining stops new requests at the edge, waits for those in flight, then
 sends the process of each instance the profile's stop signal (`TERM` for
@@ -252,15 +521,31 @@ process since is not taken over, and that process is never signalled.
 
 `muructl release list` shows a
 managed server as its instance count and profile in the workers column.
-`muructl release show` lists each instance with its pid and address, and
-with `--json` as `server_instances`, each with `index`, `pid` (0 while it
-waits to be started again), `address` and `started_unix_ms`:
+`muructl release show` lists each instance with where it stands and its
+address:
 
 ```
 command      .venv/bin/gunicorn shop.wsgi:application
-instance 0   pid 48213, unix:/run/muru/h/7/server-0.sock
-instance 1   pid 48214, unix:/run/muru/h/7/server-1.sock
+instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
+instance 1   backoff, starting again in 8s after 4 quick exits in a row, unix:/run/muru/h/7/server-1.sock
 ```
+
+An instance is in one of five states:
+
+| State | Shown as | Meaning |
+| --- | --- | --- |
+| `running` | `pid 48213, 412MB pss` | Its process runs and takes requests. Its memory follows once it has been measured. |
+| `starting` | `pid 48213, starting` | Its process was started again and has not answered the readiness probe. |
+| `backoff` | `backoff, starting again in 8s` | It exited, or could not be started, and waits for its next start. |
+| `exited` | `exited, not started again` | It exited cleanly and the restart policy leaves it so. |
+| `failed` | `failed, not started again` | It failed and is not started again: the policy is `never`, or `give_up_after` was reached. |
+
+With `--json` the instances are `server_instances`, each with `index`,
+`pid` (0 without a process), `address`, `started_unix_ms`, `state`,
+`next_start_unix_ms` (for an instance in `backoff`, when its next start
+is due), `quick_exits`, its quick exits in a row, `memory_bytes`, what
+its process group holds as last measured (null before it has been), and
+`memory_measure`, `pss` or `rss`.
 
 ## Cutting over
 

@@ -381,6 +381,15 @@ headroom is left, it replaces the largest worker, by the memory policy's
   enough. When a replacement leaves no more room than there was before
   it, it replaces no more workers until the container has been back
   above the headroom. It warns again only after that.
+- **Managed servers and services.** The guard counts what each managed
+  server instance and service instance holds, the proportional set size
+  of its process group, among what holds the container's memory, and
+  acts on the largest holder of either kind: a worker is replaced, and
+  an instance is stopped as one over its hard limit is, then started
+  again by its restart policy, with a `server.memory_stopped` or
+  `service.memory_stopped` event that says the container was short. A
+  managed server release's only instance in service is stopped last,
+  once nothing else would bring the container back.
 - **Reported.** A worker the guard replaces is a `worker.recycled` event
   that says the container was short of memory, counted in
   `muru_worker_recycles_total` with the reason `container_memory`, apart
@@ -827,6 +836,14 @@ RUN DJANGO_SECRET_KEY=build /app/.venv/bin/python manage.py collectstatic --noin
 `--static-dir`, `MURU_SERVE_STATIC_DIR` or `static_dir` in the serve
 table names another directory, a relative one taken from the project.
 
+## Services beside the application
+
+A project's [services](services.md#in-a-container), such as a queue's
+worker or a replication sidecar, run in the container beside the
+application. `--services`, `MURU_SERVE_SERVICES` or `services` in the
+serve table chooses which, and a service with `required = true` is part
+of the container's health.
+
 ## Inside the container
 
 `muructl` inside the container talks to `muructl serve` over the admin
@@ -868,6 +885,11 @@ environment variables, and exits with its status:
 docker run --rm --env-file shop.env registry.example.com/shop:1.0.0 \
     muructl command run migrate
 ```
+
+A background worker for a queue runs the same way, as a container's
+command for as long as it runs: [a background
+worker](kubernetes.md#a-background-worker) shows one as a Kubernetes
+Deployment of its own.
 
 ## Stopping
 

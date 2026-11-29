@@ -1336,6 +1336,11 @@ async fn exec_loop(args: RelayArgs, exec: Exec, shared: Arc<Shared>) -> anyhow::
         .stderr(std::process::Stdio::piped());
     crate::host::own_session(&mut command, None);
 
+    // Issue 1014: the process raises its own oom_score_adj before it
+    // execs, as a worker does, and the relay keeps its own.
+
+    crate::host::raise_oom_score(command.as_std_mut());
+
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1390,6 +1395,7 @@ async fn exec_loop(args: RelayArgs, exec: Exec, shared: Arc<Shared>) -> anyhow::
     }
 
     let mut exited_at: Option<Instant> = None;
+    let mut stop_asked = false;
 
     loop {
         // Once the process has ended, its pipes are read to their end, or
@@ -1403,6 +1409,8 @@ async fn exec_loop(args: RelayArgs, exec: Exec, shared: Arc<Shared>) -> anyhow::
 
         tokio::select! {
             _ = term.recv() => {
+                stop_asked = true;
+
                 if exited_at.is_none() {
                     if exec.stop_group {
                         crate::host::signal_group(pid, exec.stop_signal);
@@ -1438,6 +1446,15 @@ async fn exec_loop(args: RelayArgs, exec: Exec, shared: Arc<Shared>) -> anyhow::
                 record.write(&exec.record);
                 shared.ended.send_replace(record.status);
                 exited_at = Some(Instant::now());
+
+                // Issue 1016: a process asked to stop alone has gone, so
+                // what is left of its group is asked to stop too. The
+                // group's id is not given out again while anything is in
+                // it.
+
+                if stop_asked && !exec.stop_group {
+                    crate::host::signal_group(pid, exec.stop_signal);
+                }
             }
             () = tokio::time::sleep(Duration::from_millis(100)), if exited_at.is_some() => {}
         }

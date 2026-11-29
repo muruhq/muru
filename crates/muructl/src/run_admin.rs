@@ -300,6 +300,8 @@ pub struct RunState {
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
     /// The import reports of the last few loads (section 6.18).
     pub imports: Arc<ImportReports>,
+    /// The project's services, which the run supervises (section 9.17).
+    pub services: crate::run_services::Shared,
     /// The application's places (issues 849 and 850).
     pub places: muru_controller::places::Places,
     /// The upload spool, under `muructl serve`.
@@ -1042,6 +1044,10 @@ pub struct RunInfo {
     /// (section 13.12).
     #[serde(default)]
     pub detour: bool,
+    /// Whether it is a muructl serve's, which discovery finds beside the
+    /// development runs of its project (issue 1019).
+    #[serde(default)]
+    pub serve: bool,
     /// The admin socket.
     pub socket: PathBuf,
     /// The runtime library directories the run uses, which `muructl
@@ -1084,6 +1090,7 @@ impl RunInfo {
 
         Some(Self {
             detour,
+            serve: record.kind == muru_controller::registry::Kind::Serve,
             pid: record.pid,
             app: record.app.clone()?,
             project: record.project.clone()?,
@@ -1257,13 +1264,20 @@ impl Registration {
             .map(|listener| listener.configured.clone())
             .unwrap_or_default();
 
+        // Issue 1019: the directory it was started from finds it, as a
+        // run's does, wherever its run directory is.
+
+        let started_from = std::env::current_dir()
+            .and_then(|directory| directory.canonicalize())
+            .ok();
         let info = RunInfo {
             pid: std::process::id(),
             app: app.to_owned(),
             project: project.to_path_buf(),
-            started_from: None,
+            started_from: started_from.clone(),
             listen,
             detour: false,
+            serve: true,
             socket: socket.to_path_buf(),
             runtime: Vec::new(),
             started_unix_ms: crate::admin::now_unix_ms(),
@@ -1286,6 +1300,7 @@ impl Registration {
         );
         record.app = Some(app.to_owned());
         record.project = Some(project.to_path_buf());
+        record.started_from = started_from;
         record.listeners = listeners;
 
         Ok(Self {
@@ -1656,6 +1671,7 @@ impl Admin for Service {
     ) -> Result<Response<pb::Status>, Status> {
         let state = &self.state;
         Ok(Response::new(pb::Status {
+            services: Vec::new(),
             budget_memory: None,
             budget_memory_from: String::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1751,6 +1767,22 @@ impl Admin for Service {
         // the two; the ring and the stream are both in memory, since a
         // run writes no log files (section 13.8).
 
+        // Section 9.17: a service's lines are the last this process kept,
+        // since they go to standard output and no file.
+
+        if !request.service.is_empty() {
+            let kept = state.services.lock().await.lines(&request.service, lines);
+
+            let Some(kept) = kept else {
+                return Err(Status::not_found(format!(
+                    "there is no service named {}",
+                    request.service
+                )));
+            };
+
+            return Ok(Response::new(self.lines("", "", kept, None)));
+        }
+
         if request.access {
             let live = request.follow.then(|| state.access_log.subscribe());
             let first = state.access_log.recent_lines(lines);
@@ -1766,6 +1798,76 @@ impl Admin for Service {
         let live = request.follow.then(|| state.logs.subscribe());
         let first = state.logs.recent(lines);
         Ok(Response::new(self.lines(&state.app, &release, first, live)))
+    }
+
+    /// Section 9.17: the project's services this run supervises.
+    async fn list_services(
+        &self,
+        request: Request<pb::ListServicesRequest>,
+    ) -> Result<Response<pb::ListServicesResponse>, Status> {
+        let request = request.into_inner();
+        let owners = muru_controller::deployments::Owners::new();
+        let services: Vec<pb::ServiceStatus> = self
+            .state
+            .services
+            .lock()
+            .await
+            .statuses()
+            .iter()
+            .filter(|status| request.names.is_empty() || request.names.contains(&status.name))
+            .map(|status| pb::ServiceStatus {
+                deployment: String::new(),
+                ..muru_controller::api::service_status(status, &owners)
+            })
+            .collect();
+        let missing = request
+            .names
+            .iter()
+            .filter(|name| !services.iter().any(|service| &service.name == *name))
+            .cloned()
+            .collect();
+
+        Ok(Response::new(pb::ListServicesResponse {
+            services,
+            missing,
+        }))
+    }
+
+    /// Section 9.17: start, stop, restart or signal one of them. Nothing
+    /// is kept: a service stopped here is started with the next run.
+    async fn act_on_service(
+        &self,
+        request: Request<pb::ActOnServiceRequest>,
+    ) -> Result<Response<pb::ActOnServiceResponse>, Status> {
+        let request = request.into_inner();
+        let action = muru_controller::services::Action::parse(
+            &request.action,
+            request.timeout_ms.map(Duration::from_millis),
+            request.kill,
+            request.rolling,
+            &request.signal,
+        )
+        .map_err(Status::invalid_argument)?;
+        let owners = muru_controller::deployments::Owners::new();
+        let mut services = self.state.services.lock().await;
+        let service = services.service(&request.name).map_err(Status::not_found)?;
+        let touched = service
+            .act(request.index, action)
+            .map_err(Status::failed_precondition)?;
+
+        let status = service.status();
+
+        Ok(Response::new(pb::ActOnServiceResponse {
+            name: request.name,
+            instances: touched
+                .into_iter()
+                .map(|(index, pid)| pb::ServiceTouched { index, pid })
+                .collect(),
+            service: Some(pb::ServiceStatus {
+                deployment: String::new(),
+                ..muru_controller::api::service_status(&status, &owners)
+            }),
+        }))
     }
 
     /// Section 9.12: a command of the project, declared or one-off, run
@@ -1785,12 +1887,14 @@ impl Admin for Service {
         let release = state
             .target(&request.app, &request.release)
             .map_err(Status::not_found)?;
+        let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
         let command = muru_controller::commands::CommandRequest::from_message(request)
             .map_err(Status::invalid_argument)?;
 
         let output = crate::project_commands::run(
             &state.command_context(release),
             command,
+            stop_timeout,
             Arc::new(crate::project_commands::Printed {
                 logs: state.logs.clone(),
             }),
@@ -2319,6 +2423,7 @@ impl Admin for Service {
             release,
             workers: marked.into_iter().map(marked_worker).collect(),
             restart: restart_under_way(),
+            instances: false,
         }))
     }
 
@@ -2342,6 +2447,7 @@ impl Admin for Service {
             release,
             workers: left.into_iter().map(marked_worker).collect(),
             restart: restart_under_way(),
+            instances: false,
         }))
     }
 

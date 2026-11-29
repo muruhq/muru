@@ -30,7 +30,7 @@ use muru_proto::frame::{self, kind};
 use muru_proto::worker::v1 as pb;
 use prost::Message;
 
-use crate::link::{Context, LinkPool, Reader, Recording, Return, Writer};
+use crate::link::{Context, LinkPool, Reader, Recording, Replay, Return, Writer};
 use crate::{BoxError, ResponseBody};
 
 /// The status codes the edge itself ends calls with.
@@ -320,98 +320,162 @@ pub(crate) async fn handle(
             .queue_timeout
             .min(at.saturating_duration_since(queued))
     });
-
-    let acquired = tokio::time::timeout(queue_timeout, pool.acquire(&head.mount)).await;
     let mut recording = recording;
-    recording.record.queue = queued.elapsed();
-
-    let lease = match acquired {
-        Ok(Ok(lease)) => lease,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "no worker connection for a gRPC call");
-            let status = Status::new(
-                code::UNAVAILABLE,
-                "No worker is available to take the call.",
-            );
-            return recorded(recording, trailers_only(protocol, &status));
-        }
-        Err(_) if deadline.is_some_and(|at| Instant::now() >= at) => {
-            let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
-            return recorded(recording, trailers_only(protocol, &status));
-        }
-        Err(_) => {
-            let status = Status::new(
-                code::UNAVAILABLE,
-                "Every worker stayed busy for the whole queue timeout.",
-            );
-            return recorded(recording, trailers_only(protocol, &status));
-        }
-    };
-
-    recording.record.worker = Some(lease.number);
-    recording.in_flight.grpc(lease.number, lease.on_loop);
-    let dispatched = Instant::now();
-    let mut reader = lease.conn.reader;
-    let mut writer = lease.conn.writer;
-
-    if let Err(error) =
-        frame::write(&mut writer, kind::REQUEST, 0, head.encode_to_vec().into()).await
-    {
-        tracing::warn!(%error, "writing a gRPC call's head failed");
-        let status = Status::new(code::UNAVAILABLE, "The worker is not available.");
-        return recorded(recording, trailers_only(protocol, &status));
-    }
-
-    let back = Return::new(
-        lease.woken.unwrap_or_else(|| Arc::clone(&pool)),
-        lease.worker,
-        lease.permit,
-    );
     let failure = Arc::new(Mutex::new(None::<Status>));
 
-    tokio::spawn(pump_messages(
-        body,
-        writer,
-        Arc::clone(&back),
-        Decoder::new(protocol, encoding, limits.max_body_size),
-        Arc::clone(&failure),
-    ));
+    // Sections 4.8 and 5.3 (issue 993): a call a worker did not start,
+    // because it closed the connection before reading the head or
+    // answered STOPPING, goes once more to another worker, with the
+    // messages it was sent while they are all kept.
 
-    // The worker answers with its head, the initial metadata, or fails
-    // before it.
+    let mut avoid: Option<usize> = None;
+    let mut retried = false;
+    let mut replayed: Vec<Bytes> = Vec::new();
+    let mut rest = body.map(|body| (body, Decoder::new(protocol, encoding, limits.max_body_size)));
 
-    let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
+    let (back, reader, response_head) = loop {
+        let acquired = tokio::time::timeout(
+            queue_timeout.saturating_sub(queued.elapsed()),
+            pool.acquire_avoiding(&head.mount, avoid, false),
+        )
+        .await;
+        recording.record.queue = queued.elapsed();
 
-    let first =
-        tokio::time::timeout_at(deadline.unwrap_or(far).into(), frame::read(&mut reader)).await;
+        let lease = match acquired {
+            Ok(Ok(lease)) => lease,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "no worker connection for a gRPC call");
+                let status = Status::new(
+                    code::UNAVAILABLE,
+                    "No worker is available to take the call.",
+                );
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Err(_) if deadline.is_some_and(|at| Instant::now() >= at) => {
+                let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Err(_) => {
+                let status = Status::new(
+                    code::UNAVAILABLE,
+                    "Every worker stayed busy for the whole queue timeout.",
+                );
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+        };
 
-    // The application ran until its head, its END or the deadline,
-    // whichever came.
+        recording.record.worker = Some(lease.number);
+        recording.record.retried = retried;
+        recording.in_flight.grpc(lease.number, lease.on_loop);
+        let dispatched = Instant::now();
+        let worker = lease.worker;
+        let mut reader = lease.conn.reader;
+        let mut writer = lease.conn.writer;
+        let pool = lease.woken.unwrap_or_else(|| Arc::clone(&pool));
 
-    recording.head_arrived(dispatched.elapsed(), Duration::ZERO, Duration::ZERO);
+        if let Err(error) =
+            frame::write(&mut writer, kind::REQUEST, 0, head.encode_to_vec().into()).await
+        {
+            pool.forget_idle(worker);
+            drop(lease.permit);
 
-    let response_head = match first {
-        Err(_) => {
-            back.give_reader(None);
-            back.abort_request();
-            let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
+            if !retried {
+                tracing::debug!(%error, worker, "the worker closed its connection before reading the call; sending it again");
+                retried = true;
+                avoid = Some(worker);
+                continue;
+            }
+
+            tracing::warn!(%error, "writing a gRPC call's head failed");
+            let status = Status::new(code::UNAVAILABLE, "The worker is not available.");
             return recorded(recording, trailers_only(protocol, &status));
         }
-        Ok(Ok(Some(next))) if next.kind == kind::RESPONSE => {
-            pb::ResponseHead::decode(next.payload).unwrap_or_default()
-        }
-        Ok(Ok(Some(next))) if next.kind == kind::END => {
-            back.give_reader(Some(reader));
-            back.abort_request();
-            let end = pb::End::decode(next.payload).unwrap_or_default();
-            let status = taken(&failure).unwrap_or_else(|| ended(&end));
-            return recorded(recording, trailers_only(protocol, &status));
-        }
-        _ => {
-            back.give_reader(None);
-            back.abort_request();
-            let status = Status::new(code::UNAVAILABLE, "The worker failed.");
-            return recorded(recording, trailers_only(protocol, &status));
+
+        let back = Return::new(Arc::clone(&pool), worker, lease.permit);
+        let replay = crate::link::Replay::new();
+
+        tokio::spawn(pump_messages(
+            std::mem::take(&mut replayed),
+            rest.take(),
+            writer,
+            Arc::clone(&back),
+            Arc::clone(&replay),
+            Arc::clone(&failure),
+        ));
+
+        // The worker answers with its head, the initial metadata, or fails
+        // before it.
+
+        let far = Instant::now() + Duration::from_secs(365 * 24 * 3600);
+
+        let first =
+            tokio::time::timeout_at(deadline.unwrap_or(far).into(), frame::read(&mut reader)).await;
+
+        // The application ran until its head, its END or the deadline,
+        // whichever came.
+
+        recording.head_arrived(dispatched.elapsed(), Duration::ZERO, Duration::ZERO);
+
+        match first {
+            Err(_) => {
+                back.give_reader(None);
+                back.abort_request();
+                let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Ok(Ok(Some(next))) if next.kind == kind::RESPONSE => {
+                replay.release();
+                break (
+                    back,
+                    reader,
+                    pb::ResponseHead::decode(next.payload).unwrap_or_default(),
+                );
+            }
+            Ok(Ok(Some(next))) if next.kind == kind::END => {
+                back.give_reader(Some(reader));
+                back.abort_request();
+                let end = pb::End::decode(next.payload).unwrap_or_default();
+                let status = taken(&failure).unwrap_or_else(|| ended(&end));
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Ok(Ok(Some(next))) if next.kind == kind::STOPPING => {
+                // The worker is stopping and did not start the call; the
+                // other connections kept to it are as good as closed.
+
+                pool.forget_idle(worker);
+
+                let again = match retried {
+                    true => None,
+                    false => replay.take().await,
+                };
+
+                back.give_reader(None);
+                back.abort_request();
+
+                if let Some((sent, left)) = again {
+                    tracing::debug!(
+                        worker,
+                        "the worker is stopping and did not start the call; sending it again"
+                    );
+                    replayed = sent;
+                    rest = left;
+                    retried = true;
+                    avoid = Some(worker);
+                    continue;
+                }
+
+                let status = Status::new(
+                    code::UNAVAILABLE,
+                    "The worker stopped before reading the call.",
+                );
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            _ => {
+                back.give_reader(None);
+                back.abort_request();
+                let status = Status::new(code::UNAVAILABLE, "The worker failed.");
+                return recorded(recording, trailers_only(protocol, &status));
+            }
         }
     };
 
@@ -629,17 +693,37 @@ async fn next_frame(mut state: Stream) -> Option<(Result<Frame<Bytes>, BoxError>
     Some((Ok(frame), state))
 }
 
-/// Send the request's messages to the worker as MESSAGE frames, then END.
-/// A client that goes away, a malformed request, or the response ending
-/// first sends ABORT instead.
+/// Send the request's messages to the worker as MESSAGE frames, then END:
+/// first `replayed`, what a worker that did not start the call was sent,
+/// then what `rest` still has to read, none when the client has sent it
+/// all. A client that goes away, a malformed request, or the response
+/// ending first sends ABORT instead. What is written is kept in
+/// `replay`, which can stop the pump to send the call again.
 async fn pump_messages(
-    body: Option<crate::body::RequestBody>,
+    replayed: Vec<Bytes>,
+    rest: Option<(crate::body::RequestBody, Decoder)>,
     mut writer: Writer,
     back: Arc<Return>,
-    mut decoder: Decoder,
+    replay: Arc<Replay<(crate::body::RequestBody, Decoder)>>,
     failure: Arc<Mutex<Option<Status>>>,
 ) {
-    let Some(mut body) = body else {
+    // What an earlier worker was sent goes first, and is kept again.
+
+    for message in replayed {
+        replay.wrote(&message);
+
+        if frame::write(&mut writer, kind::MESSAGE, 0, message)
+            .await
+            .is_err()
+        {
+            back.give_writer(None);
+            replay.stop(rest, true);
+            return;
+        }
+    }
+
+    let Some((mut body, mut decoder)) = rest else {
+        replay.stop(None, true);
         finish_request(writer, &back).await;
         return;
     };
@@ -647,7 +731,13 @@ async fn pump_messages(
     loop {
         let next = tokio::select! {
             next = body.frame() => next,
+            _ = replay.recalled() => {
+                back.give_writer(None);
+                replay.stop(Some((body, decoder)), true);
+                return;
+            }
             _ = back.abort.notified() => {
+                replay.stop(None, false);
                 abort_request(writer, &back).await;
                 return;
             }
@@ -659,6 +749,7 @@ async fn pump_messages(
                 Err(_) => continue,
             },
             Some(Err(_)) => {
+                replay.stop(None, false);
                 abort_request(writer, &back).await;
                 return;
             }
@@ -679,17 +770,31 @@ async fn pump_messages(
             Ok(messages) => messages,
             Err(status) => {
                 *failure.lock().expect("failure poisoned") = Some(status);
+                replay.stop(None, false);
                 abort_request(writer, &back).await;
                 return;
             }
         };
 
-        for message in messages {
+        // Each message is kept before it is written: a worker that
+        // answers STOPPING started nothing, whatever it read. One whose
+        // write fails is sent again with the rest.
+
+        let mut messages = messages.into_iter();
+
+        while let Some(message) = messages.next() {
+            replay.wrote(&message);
+
             if frame::write(&mut writer, kind::MESSAGE, 0, message)
                 .await
                 .is_err()
             {
+                for unsent in messages {
+                    replay.wrote(&unsent);
+                }
+
                 back.give_writer(None);
+                replay.stop(Some((body, decoder)), true);
                 return;
             }
         }
@@ -700,10 +805,12 @@ async fn pump_messages(
             code::INTERNAL,
             "The request ended inside a message.",
         ));
+        replay.stop(None, false);
         abort_request(writer, &back).await;
         return;
     }
 
+    replay.stop(None, true);
     finish_request(writer, &back).await;
 }
 

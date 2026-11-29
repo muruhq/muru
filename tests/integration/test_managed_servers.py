@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -100,6 +101,18 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
     assert 'muru_upstream_health{upstream="legacy@r1",address="unix:' in metrics
     assert "} 1\n" in metrics.split('muru_upstream_health{upstream="legacy@r1"')[1]
     assert 'muru_workers_ready{app="legacy",release="r1",group="http"} 1' in metrics
+
+    # Issue 996: the instance's process group is measured, shown and a
+    # metric.
+
+    wait_for(lambda: (instances(daemon, "legacy@r1")[0]["memory_bytes"] or 0) > 0, 20)
+    measured = instances(daemon, "legacy@r1")[0]
+    assert measured["memory_measure"] == ("pss" if sys.platform == "linux" else "rss")
+    assert re.search(
+        r'muru_server_memory_bytes\{app="legacy",release="r1",instance="0",'
+        r'measure="[pr]ss"\} [1-9]',
+        daemon.muructl("metrics").stdout,
+    )
 
     # The server's X-Muru-Redirect is honoured, as an application's is.
 
@@ -228,6 +241,277 @@ def test_a_crashed_instance_is_started_again(daemon: Daemon) -> None:
     assert daemon.releases("legacy") == [
         {"release": "legacy@r1", "state": "ready", "serving": "yes"}
     ]
+
+
+def test_an_instance_that_fails_its_liveness_check_is_started_again(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    flag = tmp_path / "ready"
+    flag.touch()
+    deploy_server(
+        daemon,
+        "legacy",
+        "--readiness",
+        "/healthz",
+        "--liveness",
+        "interval=200ms",
+        "--liveness",
+        "failures=2",
+        "--env",
+        f"LEGACY_READY={flag}",
+    )
+    before = report(daemon)["pid"]
+
+    # The check asks for the readiness path, and is exported with every
+    # key.
+
+    exported = tomllib.loads(daemon.muructl("deployment", "export").stdout)
+    assert exported["app"]["legacy"]["release"]["r1"]["liveness"] == {
+        "path": "/healthz",
+        "interval": "200ms",
+        "timeout": "2s",
+        "failures": 2,
+    }
+
+    def events() -> str:
+        return daemon.muructl("events").stdout
+
+    # While it answers nothing is done.
+
+    time.sleep(1.5)
+    assert "server.unresponsive" not in events()
+    assert [instance["pid"] for instance in instances(daemon, "legacy@r1")] == [before]
+
+    # Once it fails twice in a row the instance is stopped and started
+    # again by the restart policy, and serves once it is ready.
+
+    flag.unlink()
+    wait_for(lambda: "server.unresponsive" in events())
+    flag.touch()
+    wait_for(lambda: not alive(before))
+    wait_for(lambda: daemon.request("/").status == 200, 20)
+    after = report(daemon)["pid"]
+    assert after != before
+    said = events()
+    assert "instance 0 failed its liveness check 2 times in a row and is stopped" in said
+    assert (
+        "instance 0 failed its liveness check 2 times in a row and was stopped "
+        "(exited with signal: 15 (SIGTERM)); starting it again in 1s"
+    ) in said
+    assert f"instance 0 started again (pid {after})" in said
+    assert daemon.releases("legacy") == [
+        {"release": "legacy@r1", "state": "ready", "serving": "yes"}
+    ]
+
+
+def test_an_instance_over_its_hard_limit_is_stopped_and_started_again(daemon: Daemon) -> None:
+    # Issue 1014: a worker's memory keys but measure, reclaim_first and
+    # check_interval apply to a managed server's instances.
+
+    refused = daemon.muructl(
+        "deploy",
+        "legacy",
+        str(LEGACY),
+        "--server",
+        "generic",
+        "--stop-signal",
+        "TERM",
+        "--memory",
+        "measure=uss",
+        "--",
+        *SERVER,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "memory.measure does not apply to a managed HTTP release" in refused.stderr
+
+    deploy_server(daemon, "legacy", "--memory", "hard_limit=80MB")
+    before = report(daemon)
+
+    # The instance raised its own oom_score_adj before it ran, as a worker
+    # does, on Linux.
+
+    if sys.platform == "linux":
+        assert before["oom_score_adj"] == 500
+
+    exported = tomllib.loads(daemon.muructl("deployment", "export").stdout)
+    assert exported["app"]["legacy"]["release"]["r1"]["memory"] == {
+        "soft_for": "120s",
+        "hard_limit": "80MB",
+    }
+
+    def events() -> str:
+        return daemon.muructl("events").stdout
+
+    # Past its hard limit it is stopped within a measure, and started
+    # again by the restart policy; its exit says why.
+
+    assert report(daemon, "/grow?mb=120")["pid"] == before["pid"]
+    wait_for(lambda: "server.memory_stopped" in events(), 20)
+    wait_for(
+        lambda: daemon.request("/").status == 200 and report(daemon)["pid"] != before["pid"], 20
+    )
+    said = events()
+    assert "instance 0 is stopped for memory: its process group holds " in said
+    assert "over its hard limit of 80MB" in said
+    assert "instance 0 went over its hard limit of 80MB (" in said
+    assert "and was stopped (exited with signal: 15 (SIGTERM)); starting it again in 1s" in said
+    (instance,) = instances(daemon, "legacy@r1")
+    assert "went over its hard limit of 80MB" in instance["exits"][-1]["message"]
+    assert "last exit at " in daemon.muructl("release", "show", "legacy@r1").stdout
+    assert (
+        'muru_server_memory_stops_total{app="legacy",release="r1",reason="hard_limit"} 1'
+        in daemon.muructl("metrics").stdout
+    )
+
+
+def test_a_crash_loop_is_loud_and_ends_as_the_restart_table_says(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    # The instance serves until the file is there, and from then on
+    # exits as soon as it is started.
+
+    broken = tmp_path / "broken"
+    script = f"test -e {shlex.quote(str(broken))} && exit 7; exec {shlex.join(SERVER)}"
+    deploy_server(
+        daemon, "legacy", "--restart", "give_up_after=4", command=["/bin/sh", "-c", script]
+    )
+    assert [instance["state"] for instance in instances(daemon, "legacy@r1")] == ["running"]
+    broken.touch()
+    report(daemon, "/crash")
+
+    def events(kind: str) -> list[str]:
+        lines = daemon.muructl("events").stdout.splitlines()
+        return [line for line in lines if f" {kind} " in line]
+
+    # The third quick exit in a row is a crash loop, and the instance
+    # waits in backoff, with when it is started next.
+
+    wait_for(lambda: len(events("server.crash_looping")) == 1, 30)
+    assert (
+        "instance 0 is crash looping: it has exited or failed to start 3 times"
+        in (events("server.crash_looping")[0])
+    )
+    (waiting,) = instances(daemon, "legacy@r1")
+    assert (waiting["state"], waiting["pid"], waiting["quick_exits"]) == ("backoff", 0, 3)
+    assert waiting["next_start_unix_ms"] > time.time() * 1000
+    shown = daemon.muructl("release", "show", "legacy@r1").stdout
+    assert re.search(r"backoff, starting again in \ds after 3 quick exits in a row", shown), shown
+
+    # The fourth is the last the table allows: the instance is left
+    # failed, the release stays ready, and the exits are counted.
+
+    wait_for(lambda: len(events("server.gave_up")) == 1, 30)
+    assert "(give_up_after = 4)" in events("server.gave_up")[0]
+    (failed,) = instances(daemon, "legacy@r1")
+    assert (failed["state"], failed["pid"], failed["quick_exits"]) == ("failed", 0, 4)
+    shown = daemon.muructl("release", "show", "legacy@r1").stdout
+    assert "failed, not started again after 4 quick exits in a row" in shown
+    exits = [line for line in events("server.exited") if "exit status" in line]
+    assert len(exits) == 4, exits
+    assert exits[-1].endswith("exited with exit status: 7; it is not started again")
+    metrics = daemon.muructl("metrics").stdout
+    assert 'muru_server_exits_total{app="legacy",release="r1",outcome="failed"} 4' in metrics
+    assert daemon.releases("legacy") == [
+        {"release": "legacy@r1", "state": "ready", "serving": "yes"}
+    ]
+    time.sleep(2.5)
+    assert len(events("server.started")) == 3
+
+    # With its one instance failed nothing is going to answer, and a
+    # request is told so at once, not held for one to start.
+
+    asked = time.monotonic()
+    down = daemon.request("/", headers={"Accept": "application/json"})
+    assert (down.status, json.loads(down.body)["reason"]) == (503, "upstream_down")
+    assert time.monotonic() - asked < 2
+
+    # A restart by hand starts the instance that was given up on.
+
+    broken.unlink()
+    daemon.muructl("restart", "legacy", "--all")
+    (back,) = instances(daemon, "legacy@r1")
+    assert (back["state"], back["quick_exits"]) == ("running", 0)
+    assert report(daemon)["pid"] == back["pid"]
+
+
+def test_a_restart_by_hand_restarts_the_instances_one_at_a_time(daemon: Daemon) -> None:
+    deploy_server(daemon, "legacy", "--bind", "port", "--instances", "2", "--readiness", "/healthz")
+    before = {instance["index"]: instance["pid"] for instance in instances(daemon, "legacy@r1")}
+
+    # A managed server has no workers to name, and nothing to cancel yet.
+
+    refused = daemon.muructl("restart", "legacy", "--worker", "0", check=False)
+    assert refused.returncode != 0
+    assert "muructl restart --all restarts its instances, one at a time, and --index N" in (
+        refused.stderr
+    )
+    refused = daemon.muructl("restart", "legacy", "--cancel", check=False)
+    assert "no restart of its instances is under way" in refused.stderr
+
+    with Load(daemon.port, clients=4) as load:
+        restarted = daemon.muructl("restart", "legacy", "--all").stdout.splitlines()
+        time.sleep(0.5)
+
+    load.check("a restart of a managed server's instances", at_least=20)
+    assert restarted == [
+        "muru: 2 instances of legacy@r1 to be restarted, one at a time",
+        "muru: the restart of legacy@r1 has finished",
+    ]
+
+    # Every instance is a new process that serves, at the address it had.
+
+    after = instances(daemon, "legacy@r1")
+    assert [instance["state"] for instance in after] == ["running", "running"]
+    assert all(instance["pid"] not in before.values() for instance in after)
+    assert not any(alive(pid) for pid in before.values())
+    assert {report(daemon, f"/n/{n}")["pid"] for n in range(12)} == {
+        instance["pid"] for instance in after
+    }
+
+    # The second instance was not stopped until the first answered again.
+
+    lines = daemon.muructl("events").stdout.splitlines()
+    told = [
+        line.split(None, 5)[5]
+        for line in lines
+        if " restart." in line or (" server." in line and "instance" in line)
+    ]
+    assert told[0] == (
+        "restarting 2 instances one at a time, each to answer its readiness probe before the "
+        "next is stopped"
+    )
+    order = [
+        re.sub(r" \(.*\)$", "", line) for line in told[1:-1] if not line.startswith("instance 1 a")
+    ]
+    assert order[:4] == [
+        "instance 0 stopped for a restart",
+        "instance 0 started again",
+        "instance 0 answers and takes requests again",
+        "instance 1 stopped for a restart",
+    ], told
+    assert told[-1] == "every instance has been restarted and answers"
+    assert daemon.releases("legacy") == [
+        {"release": "legacy@r1", "state": "ready", "serving": "yes"}
+    ]
+
+    # One instance by its index is restarted the same way, and the other
+    # is left with the process it had; with --force it is killed at once.
+
+    one, other = (instance["pid"] for instance in after)
+    restarted = daemon.muructl("restart", "legacy", "--index", "0").stdout.splitlines()
+    assert restarted == [
+        "muru: instance 0 of legacy@r1 to be restarted",
+        "muru: the restart of legacy@r1 has finished",
+    ]
+    now = [instance["pid"] for instance in instances(daemon, "legacy@r1")]
+    assert now[0] not in (0, one) and now[1] == other
+    daemon.muructl("restart", "legacy", "--index", "1", "--force")
+    assert instances(daemon, "legacy@r1")[1]["pid"] not in (0, other)
+    events = daemon.muructl("events").stdout
+    assert "instance 1 stopped for a restart (exited with signal: 9 (SIGKILL))" in events
+    missing = daemon.muructl("restart", "legacy", "--index", "5", check=False)
+    assert "it has no instance 5; it has 2 instances" in missing.stderr
 
 
 def group_gone(pgid: int) -> bool:
@@ -521,8 +805,15 @@ command = {json.dumps(SERVER)}
 cwd = '{LEGACY}'
 instances = 1
 readiness = {{ path = '/healthz', timeout = '20s' }}
+liveness = {{ path = '/', interval = '30s' }}
 stop_signal = 'TERM'
 env = {{ LEGACY_SETTING = 'declared' }}
+
+[app.legacy.release.r1.restart]
+policy = 'on-failure'
+success_exit_codes = [0, 3]
+max_delay = '2m'
+give_up_after = 5
 
 [host.legacy]
 names = ['legacy.test']
@@ -543,6 +834,26 @@ app = 'legacy'
     assert "profile = 'generic'" in exported.replace('"', "'")
     assert "stop_signal = 'TERM'" in exported.replace('"', "'")
     assert "entrypoint" not in exported
+
+    # The restart table is exported with every key, the defaults of
+    # those the file left out among them.
+
+    declared = tomllib.loads(exported)["app"]["legacy"]["release"]["r1"]
+    assert declared["liveness"] == {
+        "path": "/",
+        "interval": "30s",
+        "timeout": "2s",
+        "failures": 3,
+    }
+    restart = tomllib.loads(exported)["app"]["legacy"]["release"]["r1"]["restart"]
+    assert restart == {
+        "policy": "on-failure",
+        "success_exit_codes": [0, 3],
+        "delay": "1s",
+        "max_delay": "120s",
+        "stable_after": "60s",
+        "give_up_after": 5,
+    }, exported
     again = tmp_path / "again.toml"
     again.write_text(exported)
     assert "no changes" in daemon.muructl("apply", "-f", str(again)).stdout
@@ -570,6 +881,18 @@ app = 'legacy'
     )
     assert "profile applies to a managed HTTP release" in refused(
         f"source = '{SHOP}'\nprofile = 'gunicorn'\n"
+    )
+    assert "restart applies to a managed HTTP release" in refused(
+        f"source = '{SHOP}'\nrestart = {{ policy = 'never' }}\n"
+    )
+    assert "restart.max_delay (5s) must not be shorter than restart.delay (10s)" in refused(
+        base + "profile = 'gunicorn'\nrestart = { delay = '10s', max_delay = '5s' }\n"
+    )
+    assert "restart.give_up_after must be at least 1" in refused(
+        base + "profile = 'gunicorn'\nrestart = { give_up_after = 0 }\n"
+    )
+    assert "sometimes" in refused(
+        base + "profile = 'gunicorn'\nrestart = { policy = 'sometimes' }\n"
     )
     assert "a managed HTTP release needs the command" in refused(
         f"kind = 'http'\nprofile = 'gunicorn'\ncwd = '{LEGACY}'\n"
@@ -625,6 +948,65 @@ def test_a_daemon_restart_readopts_the_instances(tmp_path: Path) -> None:
         second.stop(shutdown=True)
 
     wait_for(lambda: not alive(replacement))
+
+
+def test_a_release_that_cannot_start_when_the_daemon_does_is_tried_again(tmp_path: Path) -> None:
+    # The server starts unless the file is there.
+
+    broken = tmp_path / "broken"
+    script = f"test -e {shlex.quote(str(broken))} && exit 7; exec {shlex.join(SERVER)}"
+    first = start_daemon(tmp_path)
+    second = None
+
+    try:
+        deploy_server(first, "legacy", command=["/bin/sh", "-c", script])
+        pid = report(first)["pid"]
+        assert "detached" in first.muructl("daemon", "stop").stdout
+        first.process.wait(timeout=30)
+
+        # As after a reboot: nothing of the release runs, its runtime
+        # files are gone, and what the server needs is not there yet.
+
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: not alive(pid))
+        (first.files_dir / "h" / "1" / "servers.toml").unlink()
+        broken.touch()
+        second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port)
+
+        def events(kind: str) -> list[str]:
+            lines = second.muructl("events").stdout.splitlines()
+            return [line for line in lines if f" {kind} " in line]
+
+        # Each start that fails is an event, as any failed start is, and
+        # another says when the next attempt is, the waits doubling.
+
+        wait_for(lambda: len(events("release.restarting")) >= 2, 30)
+        again = events("release.restarting")
+        assert again[0].endswith(
+            "could not restart after the daemon restarted (attempt 1): instance 0 exited with "
+            "exit status: 7 before it was ready; trying again in 1s"
+        )
+        assert "(attempt 2)" in again[1] and again[1].endswith("trying again in 2s")
+        assert len(events("release.failed")) >= 2
+        shown = json.loads(second.muructl("release", "show", "legacy@r1", "--json").stdout)
+        assert shown["state"] == "failed"
+        assert "trying again in" in shown["message"]
+
+        # Once the server can start, the next attempt brings it back.
+
+        broken.unlink()
+        wait_for(lambda: second.request("/").status == 200, 30)
+        assert second.releases("legacy") == [
+            {"release": "legacy@r1", "state": "ready", "serving": "yes"}
+        ]
+        attempts = len(events("release.restarting"))
+        time.sleep(2.5)
+        assert len(events("release.restarting")) == attempts
+    finally:
+        if second is None:
+            second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port)
+
+        second.stop(shutdown=True)
 
 
 def test_a_daemon_restart_adopts_the_instances_still_there_and_starts_the_rest(

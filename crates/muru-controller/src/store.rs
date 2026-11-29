@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use muru_config::{ClientClass, Host as VirtualHost, Overlay, RateLimit, Route, Upstream};
+use muru_config::{ClientClass, Host as VirtualHost, Overlay, RateLimit, Route, Service, Upstream};
 
 use crate::model::{
     App, CommandRun, Event, OverlayState, Release, ReleaseSpec, ReleaseState, Rollout, RunRecord,
@@ -111,6 +111,20 @@ CREATE TABLE IF NOT EXISTS upstreams (
     spec TEXT NOT NULL,
     resource_version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS services (
+    name TEXT PRIMARY KEY,
+    number INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    held INTEGER NOT NULL DEFAULT 0,
+    resource_version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS app_services (
+    app TEXT NOT NULL,
+    name TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    held INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (app, name)
+);
 CREATE TABLE IF NOT EXISTS overlays (
     name TEXT PRIMARY KEY,
     spec TEXT NOT NULL,
@@ -155,6 +169,7 @@ CREATE TABLE IF NOT EXISTS runs (
     exclusive INTEGER NOT NULL,
     inputs TEXT NOT NULL,
     timeout_ms INTEGER NOT NULL,
+    stop_timeout_ms INTEGER NOT NULL DEFAULT 0,
     started_unix_ms INTEGER NOT NULL,
     ended_unix_ms INTEGER NOT NULL DEFAULT 0,
     exit_code INTEGER NOT NULL DEFAULT 0,
@@ -204,7 +219,7 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 const EVENT_RETENTION: u64 = 10_000;
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop those past retention. A time ahead of the clock is
@@ -304,7 +319,11 @@ impl Store {
         // store, and version 23 the preview secret of each release
         // (issue 928), given here to the releases that have none, and
         // version 24 the last event recorded from each release's host
-        // (issue 982).
+        // (issue 982), and version 25 the services of applied files
+        // (issue 486), and version 26 what is kept of an application's
+        // services across its releases (issue 488), and version 27 each
+        // run's grace after SIGTERM (issue 997), added to an older table
+        // here.
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -1080,6 +1099,7 @@ impl Store {
             connection.execute("DELETE FROM runs WHERE app = ?1", [name])?;
             connection.execute("DELETE FROM gates WHERE app = ?1", [name])?;
             connection.execute("DELETE FROM host_events WHERE app = ?1", [name])?;
+            connection.execute("DELETE FROM app_services WHERE app = ?1", [name])?;
             connection.execute("DELETE FROM apps WHERE name = ?1", [name])?;
             Ok(())
         })
@@ -1212,6 +1232,106 @@ impl Store {
     /// Remove an HTTP upstream.
     pub fn delete_upstream(&self, name: &str) -> Result<(), StoreError> {
         self.with(|connection| Writes { connection }.delete_upstream(name))
+    }
+
+    /// Every service, by name (section 9.17).
+    pub fn services(&self) -> Result<Vec<StoredService>, StoreError> {
+        self.with(|connection| {
+            let mut statement = connection
+                .prepare("SELECT name, number, spec, held FROM services ORDER BY name")?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?;
+            let mut services = Vec::new();
+
+            for row in rows {
+                let (name, number, encoded, held) = row?;
+                services.push(StoredService {
+                    name,
+                    number: number.max(0) as u64,
+                    held,
+                    service: decode(&encoded)?,
+                });
+            }
+
+            Ok(services)
+        })
+    }
+
+    /// Create or replace a service's definition.
+    pub fn put_service(&self, name: &str, service: &Service) -> Result<(), StoreError> {
+        self.with(|connection| Writes { connection }.put_service(name, service))
+    }
+
+    /// Remove a service.
+    pub fn delete_service(&self, name: &str) -> Result<(), StoreError> {
+        self.with(|connection| Writes { connection }.delete_service(name))
+    }
+
+    /// What is kept of an application's service across its releases
+    /// (section 9.17): the number that names its directories, and
+    /// whether it was stopped by hand. One not kept yet is given the
+    /// number after the highest any service has.
+    pub fn app_service(&self, app: &str, name: &str) -> Result<(u64, bool), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT OR IGNORE INTO app_services (app, name, number) \
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(number), 0) + 1 FROM (\
+                     SELECT number FROM services UNION ALL SELECT number FROM app_services)))",
+                params![app, name],
+            )?;
+            let (number, held) = connection.query_row(
+                "SELECT number, held FROM app_services WHERE app = ?1 AND name = ?2",
+                params![app, name],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )?;
+            Ok((number.max(0) as u64, held))
+        })
+    }
+
+    /// Record whether an application's service was stopped by hand.
+    pub fn set_app_service_held(
+        &self,
+        app: &str,
+        name: &str,
+        held: bool,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "UPDATE app_services SET held = ?3 WHERE app = ?1 AND name = ?2",
+                params![app, name, held],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget an application's service that its serving release no
+    /// longer declares.
+    pub fn forget_app_service(&self, app: &str, name: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "DELETE FROM app_services WHERE app = ?1 AND name = ?2",
+                params![app, name],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Record whether a service was stopped by hand, and so stays
+    /// stopped until it is started by hand.
+    pub fn set_service_held(&self, name: &str, held: bool) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "UPDATE services SET held = ?2 WHERE name = ?1",
+                params![name, held],
+            )?;
+            Ok(())
+        })
     }
 
     /// The client classes of applied files with their positions, in the
@@ -1743,8 +1863,8 @@ impl Store {
 
             connection.execute(
                 "INSERT INTO runs (app, name, release, trigger, requested_by, detached, \
-                 exclusive, inputs, timeout_ms, started_unix_ms, secrets) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 exclusive, inputs, timeout_ms, started_unix_ms, secrets, stop_timeout_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     run.app,
                     run.name,
@@ -1757,6 +1877,7 @@ impl Store {
                     run.timeout_ms as i64,
                     run.started_unix_ms as i64,
                     run.secrets,
+                    run.stop_timeout_ms as i64,
                 ],
             )?;
             Ok(Ok(connection.last_insert_rowid() as u64))
@@ -2116,8 +2237,14 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 
 /// Add the identity columns of version 4, the priority of version 9, the
 /// access log choice of version 11 and the data directory of version 21
-/// to an applications table that predates them.
+/// to an applications table that predates them, and a run's grace after
+/// SIGTERM of version 27 to a runs table that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
+    add_columns(
+        connection,
+        "runs",
+        &[("stop_timeout_ms", "INTEGER NOT NULL DEFAULT 0")],
+    )?;
     add_columns(
         connection,
         "apps",
@@ -2166,6 +2293,20 @@ fn give_preview_secrets(connection: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// A service as the store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredService {
+    /// Its name.
+    pub name: String,
+    /// The number that names its directories.
+    pub number: u64,
+    /// Whether it was stopped by hand, and so stays stopped until it is
+    /// started by hand.
+    pub held: bool,
+    /// Its definition.
+    pub service: Service,
+}
+
 /// A new preview secret, or why the store cannot record a release
 /// without one.
 fn new_preview_secret() -> Result<String, StoreError> {
@@ -2210,7 +2351,7 @@ fn number_releases(connection: &Connection) -> Result<(), StoreError> {
 /// The columns a run is read from, in `run_from_row`'s order.
 const RUN_COLUMNS: &str = "id, app, name, release, trigger, requested_by, detached, exclusive, \
      inputs, timeout_ms, started_unix_ms, ended_unix_ms, exit_code, ok, message, pid, start_time, \
-     relay_pid, relay_start_time, stopping, secrets";
+     relay_pid, relay_start_time, stopping, secrets, stop_timeout_ms";
 
 /// A run from a row of `RUN_COLUMNS`.
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -2236,6 +2377,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         relay_start_time: row.get::<_, i64>(18)? as u64,
         stopping: row.get(19)?,
         secrets: row.get(20)?,
+        stop_timeout_ms: row.get::<_, i64>(21)? as u64,
     })
 }
 
@@ -2423,6 +2565,31 @@ impl Writes<'_> {
     pub fn delete_upstream(&self, name: &str) -> Result<(), StoreError> {
         self.connection
             .execute("DELETE FROM upstreams WHERE name = ?1", [name])?;
+        Ok(())
+    }
+
+    /// Create or replace a service's definition. A new service takes
+    /// the number after the highest in use, which names its directories
+    /// (section 13.8), and one replaced keeps its number and whether it
+    /// was stopped by hand.
+    pub fn put_service(&self, name: &str, service: &Service) -> Result<(), StoreError> {
+        let encoded =
+            toml::to_string(service).map_err(|error| StoreError::Decode(error.to_string()))?;
+        self.connection.execute(
+            "INSERT INTO services (name, number, spec) \
+                 VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM (\
+                     SELECT number FROM services UNION ALL SELECT number FROM app_services)), ?2) \
+                 ON CONFLICT(name) DO UPDATE SET spec = excluded.spec, \
+                 resource_version = resource_version + 1",
+            params![name, encoded],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a service.
+    pub fn delete_service(&self, name: &str) -> Result<(), StoreError> {
+        self.connection
+            .execute("DELETE FROM services WHERE name = ?1", [name])?;
         Ok(())
     }
 
@@ -2631,6 +2798,7 @@ pub(crate) mod tests {
             build: crate::model::BuildSpec::default(),
             bytecode: crate::model::BytecodeSpec::default(),
             commands: Vec::new(),
+            services: std::collections::BTreeMap::new(),
         }
     }
 

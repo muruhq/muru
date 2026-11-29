@@ -181,6 +181,7 @@ impl Runs {
             timeout_ms: prepared
                 .timeout
                 .map_or(0, |timeout| timeout.as_millis() as u64),
+            stop_timeout_ms: prepared.stop_timeout.as_millis() as u64,
             started_unix_ms: now_unix_ms(),
             secrets: prepared
                 .secrets
@@ -623,7 +624,6 @@ async fn spawn_relay(
         .arg(format!("run {id}"))
         .arg("--stop-signal")
         .arg(libc::SIGTERM.to_string())
-        .arg("--stop-group")
         .arg("--")
         .args(&prepared.argv)
         .current_dir(&prepared.cwd)
@@ -697,8 +697,16 @@ async fn watch_run(
         Instant::now() + Duration::from_millis(ends.saturating_sub(now_unix_ms()))
     });
 
+    // Issue 997: the run's own grace after SIGTERM, the default for one
+    // recorded before the store kept it.
+
+    let grace = match run.stop_timeout_ms {
+        0 => STOP_GRACE,
+        ms => Duration::from_millis(ms),
+    };
+
     let mut stopping: Option<String> = (!run.stopping.is_empty()).then(|| run.stopping.clone());
-    let mut kill_at = stopping.as_ref().map(|_| Instant::now() + STOP_GRACE);
+    let mut kill_at = stopping.as_ref().map(|_| Instant::now() + grace);
     let mut killed_at: Option<Instant> = None;
 
     loop {
@@ -710,7 +718,7 @@ async fn watch_run(
                 } else if stopping.is_none() {
                     stop_relay(runs, &relay, run, &why);
                     stopping = Some(why);
-                    kill_at = Some(Instant::now() + STOP_GRACE);
+                    kill_at = Some(Instant::now() + grace);
                 }
             }
             () = sleep_until(deadline), if stopping.is_none() && deadline.is_some() => {
@@ -720,7 +728,7 @@ async fn watch_run(
                 );
                 stop_relay(runs, &relay, run, &why);
                 stopping = Some(why);
-                kill_at = Some(Instant::now() + STOP_GRACE);
+                kill_at = Some(Instant::now() + grace);
             }
             () = sleep_until(kill_at), if kill_at.is_some() && killed_at.is_none() => {
                 signal_relay(&relay, run, libc::SIGUSR2);

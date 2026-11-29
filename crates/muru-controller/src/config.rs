@@ -150,6 +150,20 @@ pub enum Action {
         /// Whether it is new rather than changed.
         new: bool,
     },
+    /// Create or replace a service (section 9.17).
+    PutService {
+        /// Its name.
+        name: String,
+        /// Its definition.
+        service: Box<muru_config::Service>,
+        /// Whether it is new.
+        new: bool,
+    },
+    /// Remove a service, with `--prune`: its instances are stopped.
+    RemoveService {
+        /// Its name.
+        name: String,
+    },
     /// Drop an HTTP upstream (prune).
     RemoveUpstream {
         /// The upstream's name.
@@ -264,6 +278,9 @@ impl Action {
             Action::PutUpstream { new: true, .. } => "create-upstream",
             Action::PutUpstream { new: false, .. } => "update-upstream",
             Action::RemoveUpstream { .. } => "remove-upstream",
+            Action::PutService { new: true, .. } => "create-service",
+            Action::PutService { new: false, .. } => "update-service",
+            Action::RemoveService { .. } => "remove-service",
             Action::PutOverlay { new: true, .. } => "create-overlay",
             Action::PutOverlay { new: false, .. } => "update-overlay",
             Action::RemoveOverlay { .. } => "remove-overlay",
@@ -356,6 +373,9 @@ impl Change {
             Action::RemoveRoute { host, path } => format!("route {host} {path}"),
             Action::PutUpstream { name, .. } | Action::RemoveUpstream { name } => {
                 format!("upstream {name}")
+            }
+            Action::PutService { name, .. } | Action::RemoveService { name } => {
+                format!("service {name}")
             }
             Action::PutOverlay { name, .. } | Action::RemoveOverlay { name } => {
                 format!("overlay {name}")
@@ -648,6 +668,7 @@ pub fn plan_declared(
         let applying = Applying {
             prune: prune.any(),
             hold,
+            services: defined.services,
         };
         promotions.extend(plan_app(
             store,
@@ -679,6 +700,7 @@ pub fn plan_declared(
 
     plan_hosts(store, document, &defined.rate_limits, &mut plan);
     plan_upstreams(store, document, &mut plan);
+    plan_services(store, document, defined.services, &mut plan);
     plan_routes(store, document, defined, &mut plan);
     plan_overlays(store, document, defined, prune.any(), &mut plan);
     plan_conditions(store, document, file_conditions, &mut plan);
@@ -708,6 +730,8 @@ pub fn plan_declared(
 struct Applying {
     prune: bool,
     hold: bool,
+    /// Which services the node runs.
+    services: muru_config::ServicesAccepted,
 }
 
 /// The changes one application's table implies, and the promotion its
@@ -968,13 +992,16 @@ fn plan_app(
             continue;
         };
 
-        let spec = match resolve_declared(name, table, &settings, source, provisioning) {
-            Ok(spec) => spec,
-            Err(error) => {
-                plan.errors.push(format!("{name}@{id}: {error}"));
-                continue;
-            }
-        };
+        let spec =
+            match resolve_declared(name, table, &settings, source, provisioning).and_then(|spec| {
+                refuse_project_services(applying.services, &spec.services).map(|()| spec)
+            }) {
+                Ok(spec) => spec,
+                Err(error) => {
+                    plan.errors.push(format!("{name}@{id}: {error}"));
+                    continue;
+                }
+            };
 
         match store.release(name, id) {
             Ok(recorded) if recorded.spec == spec => plan.unchanged += 1,
@@ -1221,6 +1248,30 @@ pub struct Defined {
     pub conditions: BTreeMap<String, muru_config::Condition>,
     /// The node's budget and what its releases hold.
     pub budget: crate::budget::View,
+    /// `[daemon] services`: which services the node runs (issue 1009).
+    pub services: muru_config::ServicesAccepted,
+}
+
+/// The refusal of a release that declares services on a node that
+/// runs none of a project's.
+pub fn refuse_project_services(
+    accepted: muru_config::ServicesAccepted,
+    services: &BTreeMap<String, muru_config::Service>,
+) -> Result<(), String> {
+    if services.is_empty() || accepted == muru_config::ServicesAccepted::All {
+        return Ok(());
+    }
+
+    Err(format!(
+        "it declares {} ({}), and this node runs no services of a project: services = \
+         '{}' in the [daemon] table of the daemon's file",
+        match services.len() {
+            1 => "a service",
+            _ => "services",
+        },
+        services.keys().cloned().collect::<Vec<_>>().join(", "),
+        accepted.as_str()
+    ))
 }
 
 impl Defined {
@@ -2690,6 +2741,68 @@ fn describe_overlay(overlay: &Overlay) -> String {
     parts.join("; ")
 }
 
+/// Section 9.17: the services a document declares, each checked as its
+/// table is and compared with what is recorded, with what the change
+/// does to its instances as the detail.
+fn plan_services(
+    store: &Store,
+    document: &Document,
+    accepted: muru_config::ServicesAccepted,
+    plan: &mut Plan,
+) {
+    // Issue 1009: a node set to run no services refuses the tables,
+    // those already recorded with them, so the file says what runs.
+
+    if accepted == muru_config::ServicesAccepted::None && !document.service.is_empty() {
+        plan.errors.push(format!(
+            "[service.{}]: this node runs no services: services = 'none' in the [daemon] \
+             table of the daemon's file",
+            document.service.keys().next().expect("not empty")
+        ));
+        return;
+    }
+
+    let stored: BTreeMap<String, muru_config::Service> = store
+        .services()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|stored| (stored.name, stored.service))
+        .collect();
+
+    for (name, service) in &document.service {
+        if !valid_name(name) {
+            plan.errors
+                .push(format!("service {name:?} is not a valid name"));
+            continue;
+        }
+
+        if let Err(error) = muru_config::check_node_service(service) {
+            plan.errors.push(format!("service {name}: {error}"));
+            continue;
+        }
+
+        if let Some(cwd) = &service.cwd
+            && !Path::new(cwd).is_dir()
+        {
+            plan.errors
+                .push(format!("service {name}: cwd: {cwd} is not a directory"));
+            continue;
+        }
+
+        match stored.get(name) {
+            Some(recorded) if recorded == service => plan.unchanged += 1,
+            recorded => plan.changes.push(Change {
+                action: Action::PutService {
+                    name: name.clone(),
+                    service: Box::new(service.clone()),
+                    new: recorded.is_none(),
+                },
+                detail: crate::services::describe_change(recorded, service),
+            }),
+        }
+    }
+}
+
 fn plan_upstreams(store: &Store, document: &Document, plan: &mut Plan) {
     let stored: BTreeMap<String, UpstreamTable> =
         store.upstreams().unwrap_or_default().into_iter().collect();
@@ -2893,6 +3006,15 @@ fn plan_removals(
             plan.changes.push(Change {
                 action: Action::RemoveUpstream { name },
                 detail: "not declared".to_owned(),
+            });
+        }
+    }
+
+    for stored in store.services().unwrap_or_default() {
+        if !document.service.contains_key(&stored.name) && reach(Kind::Service, &stored.name) {
+            plan.changes.push(Change {
+                action: Action::RemoveService { name: stored.name },
+                detail: "not declared; its instances are stopped".to_owned(),
             });
         }
     }
@@ -3159,6 +3281,10 @@ fn write(
             new,
         } => writes.put_upstream(name, upstream).map(|()| made(*new))?,
         Action::RemoveUpstream { name } => writes.delete_upstream(name).map(|()| "removed")?,
+        Action::PutService { name, service, new } => {
+            writes.put_service(name, service).map(|()| made(*new))?
+        }
+        Action::RemoveService { name } => writes.delete_service(name).map(|()| "removed")?,
         Action::PutOverlay {
             name,
             overlay,
@@ -3339,6 +3465,14 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
 
         if app.is_none() || named {
             document.upstream.insert(name, upstream);
+        }
+    }
+
+    // Services are the node's and belong to no application.
+
+    if app.is_none() {
+        for stored in store.services()? {
+            document.service.insert(stored.name, stored.service);
         }
     }
 
@@ -3576,6 +3710,8 @@ pub struct Tables<'a> {
     pub maintenance: Option<&'a muru_config::Maintenance>,
     /// Commands (section 9.12).
     pub commands: Option<&'a BTreeMap<String, muru_config::CommandTable>>,
+    /// The release's services, which replace the source's own.
+    pub services: Option<&'a BTreeMap<String, muru_config::Service>>,
     /// Instrumentation modules (section 6.15).
     pub instrumentation: Option<&'a [muru_config::Instrumentation]>,
     /// The modules the host imports after the entrypoint (section 6.1).
@@ -3987,6 +4123,7 @@ pub fn resolve_declared(
         error_override: table.error_override.as_ref(),
         maintenance: table.maintenance.as_ref(),
         commands: (!table.commands.is_empty()).then_some(&table.commands),
+        services: (!table.services.is_empty()).then_some(&table.services),
         instrumentation: table.instrumentation.as_deref(),
         preload_modules: table.preload_modules.as_deref(),
         lazy_imports: table.lazy_imports,
@@ -4590,6 +4727,7 @@ fn resolve_settings(
     // table.
 
     let commands = resolve_commands(tables.commands.unwrap_or(&table.commands))?;
+    let services = resolve_services(tables.services.unwrap_or(&table.services))?;
 
     // Section 6.15: the instrumentation list is a table, so it comes from
     // the declaration, else the source, never the release before.
@@ -4738,7 +4876,25 @@ fn resolve_settings(
         build,
         bytecode,
         commands,
+        services,
     })
+}
+
+/// Section 9.17: a release's services from their tables, checked as a
+/// project's are, so that what is fixed with the release can be run.
+pub fn resolve_services(
+    tables: &BTreeMap<String, muru_config::Service>,
+) -> Result<BTreeMap<String, muru_config::Service>, String> {
+    for (name, table) in tables {
+        if !valid_name(name) {
+            return Err(format!("services.{name}: {name:?} is not a valid name"));
+        }
+
+        muru_config::check_project_service(table)
+            .map_err(|error| format!("services.{name}: {error}"))?;
+    }
+
+    Ok(tables.clone())
 }
 
 /// Section 9.12: a release's commands from their tables, checked: a
@@ -4876,6 +5032,23 @@ pub fn resolve_commands(
             .map_err(|error| format!("{what}: timeout: {error}"))?
             .map(|timeout| timeout.as_millis() as u64);
 
+        // Issue 997: the grace a run has after SIGTERM, whatever stops
+        // it. None at all would be a kill at once, so it is refused.
+
+        let stop_timeout_ms = match table.stop_timeout.as_deref() {
+            Some(text) => {
+                let grace = muru_config::parse_duration(text)
+                    .map_err(|error| format!("{what}: stop_timeout: {error}"))?;
+
+                if grace.is_zero() {
+                    return Err(format!("{what}: stop_timeout must be longer than nothing"));
+                }
+
+                Some(grace.as_millis() as u64)
+            }
+            None => None,
+        };
+
         let schedule = table
             .schedule
             .as_ref()
@@ -4918,6 +5091,7 @@ pub fn resolve_commands(
             env: table.env.clone().into_iter().collect(),
             inputs,
             timeout_ms,
+            stop_timeout_ms,
             exclusive: table.exclusive.unwrap_or(false) || before_fork || before_promote,
             schedule,
             before_fork,
@@ -5056,6 +5230,9 @@ fn commands_table_from(
                     .collect(),
                 timeout: command
                     .timeout_ms
+                    .map(|ms| muru_config::format_duration(Duration::from_millis(ms))),
+                stop_timeout: command
+                    .stop_timeout_ms
                     .map(|ms| muru_config::format_duration(Duration::from_millis(ms))),
                 exclusive: command.exclusive.then_some(true),
                 schedule: command
@@ -5992,6 +6169,146 @@ fn resolve_error_tables(
     Ok((error_pages, error_override, maintenance))
 }
 
+/// A request's restart settings as the `restart` table they amount to.
+pub(crate) fn restart_table_from(
+    settings: &pb::RestartSettings,
+) -> Result<muru_config::Restart, String> {
+    let codes = settings
+        .success_exit_codes
+        .iter()
+        .map(|code| {
+            u8::try_from(*code).map_err(|_| {
+                format!("restart.success_exit_codes: {code} is not an exit status, 0 to 255")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(muru_config::Restart {
+        policy: parse_optional(&settings.policy)?,
+        success_exit_codes: (!codes.is_empty()).then_some(codes),
+        delay: settings.delay_ms.map(format_ms),
+        max_delay: settings.max_delay_ms.map(format_ms),
+        stable_after: settings.stable_after_ms.map(format_ms),
+        give_up_after: settings.give_up_after,
+    })
+}
+
+/// A `restart` table as a request's restart settings; a wait that does
+/// not parse is left out, and the validation of the declared release
+/// reports it.
+fn restart_settings_from(table: &muru_config::Restart) -> pb::RestartSettings {
+    pb::RestartSettings {
+        policy: table
+            .policy
+            .map(|policy| policy.as_str().to_owned())
+            .unwrap_or_default(),
+        success_exit_codes: table
+            .success_exit_codes
+            .iter()
+            .flatten()
+            .map(|code| u32::from(*code))
+            .collect(),
+        delay_ms: duration_field(table.delay.as_ref()),
+        max_delay_ms: duration_field(table.max_delay.as_ref()),
+        stable_after_ms: duration_field(table.stable_after.as_ref()),
+        give_up_after: table.give_up_after,
+    }
+}
+
+/// A `restart` table, already checked, with the defaults filled in.
+pub(crate) fn restart_spec_from(table: Option<&muru_config::Restart>) -> crate::model::RestartSpec {
+    let defaults = crate::model::RestartSpec::default();
+
+    let Some(table) = table else {
+        return defaults;
+    };
+
+    let wait =
+        |text: &Option<String>, default: u64| duration_field(text.as_ref()).unwrap_or(default);
+
+    crate::model::RestartSpec {
+        policy: table.policy.unwrap_or(defaults.policy),
+        success_exit_codes: table
+            .success_exit_codes
+            .clone()
+            .unwrap_or(defaults.success_exit_codes),
+        delay_ms: wait(&table.delay, defaults.delay_ms),
+        max_delay_ms: wait(&table.max_delay, defaults.max_delay_ms),
+        stable_after_ms: wait(&table.stable_after, defaults.stable_after_ms),
+        give_up_after: table.give_up_after,
+    }
+}
+
+/// A request's liveness settings as the `liveness` table they amount to.
+fn liveness_table_from(settings: &pb::LivenessSettings) -> muru_config::Liveness {
+    muru_config::Liveness {
+        path: settings.path.clone(),
+        interval: settings.interval_ms.map(format_ms),
+        timeout: settings.timeout_ms.map(format_ms),
+        failures: settings.failures,
+    }
+}
+
+/// A `liveness` table as a request's liveness settings; a wait that does
+/// not parse is left out, and the validation of the declared release
+/// reports it.
+fn liveness_settings_from(table: &muru_config::Liveness) -> pb::LivenessSettings {
+    pb::LivenessSettings {
+        path: table.path.clone(),
+        interval_ms: duration_field(table.interval.as_ref()),
+        timeout_ms: duration_field(table.timeout.as_ref()),
+        failures: table.failures,
+    }
+}
+
+/// A `liveness` table, already checked, with the defaults filled in:
+/// without a path of its own it asks for the readiness path.
+fn liveness_spec_from(
+    table: &muru_config::Liveness,
+    readiness_path: Option<&str>,
+) -> crate::model::LivenessSpec {
+    let wait = |text: &Option<String>, default: Duration| {
+        duration_field(text.as_ref()).unwrap_or(default.as_millis() as u64)
+    };
+
+    crate::model::LivenessSpec {
+        path: table
+            .path
+            .clone()
+            .or_else(|| readiness_path.map(str::to_owned)),
+        interval_ms: wait(&table.interval, muru_config::DEFAULT_LIVENESS_INTERVAL),
+        timeout_ms: wait(&table.timeout, muru_config::DEFAULT_LIVENESS_TIMEOUT),
+        failures: table
+            .failures
+            .unwrap_or(muru_config::DEFAULT_LIVENESS_FAILURES)
+            .max(1),
+    }
+}
+
+/// A resolved liveness check as the table that declares it, every key
+/// written.
+fn liveness_table_of(spec: &crate::model::LivenessSpec) -> muru_config::Liveness {
+    muru_config::Liveness {
+        path: spec.path.clone(),
+        interval: Some(format_ms(spec.interval_ms)),
+        timeout: Some(format_ms(spec.timeout_ms)),
+        failures: Some(spec.failures),
+    }
+}
+
+/// A resolved restart policy as the table that declares it, every key
+/// written.
+fn restart_table_of(spec: &crate::model::RestartSpec) -> muru_config::Restart {
+    muru_config::Restart {
+        policy: Some(spec.policy),
+        success_exit_codes: Some(spec.success_exit_codes.clone()),
+        delay: Some(format_ms(spec.delay_ms)),
+        max_delay: Some(format_ms(spec.max_delay_ms)),
+        stable_after: Some(format_ms(spec.stable_after_ms)),
+        give_up_after: spec.give_up_after,
+    }
+}
+
 /// A deploy request's keys as the release table they amount to, for the
 /// kind check of section 9.9: which keys are set is what matters.
 pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config::Release, String> {
@@ -6000,6 +6317,12 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             path: (!request.readiness_path.is_empty()).then(|| request.readiness_path.clone()),
             timeout: request.readiness_timeout_ms.map(format_ms),
         });
+    let restart = request
+        .restart
+        .as_ref()
+        .map(restart_table_from)
+        .transpose()?;
+    let liveness = request.liveness.as_ref().map(liveness_table_from);
     let timeouts_given = request.soft_timeout_ms.is_some()
         || request.hard_timeout_ms.is_some()
         || request.hard_drain_grace_ms.is_some()
@@ -6033,6 +6356,8 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         bind: parse_optional(&request.bind)?,
         instances: request.instances,
         readiness,
+        restart,
+        liveness,
         stop_signal: (!request.stop_signal.is_empty()).then(|| request.stop_signal.clone()),
         source: Some(request.source.clone()),
         entrypoint: request.entrypoint.clone(),
@@ -6075,7 +6400,18 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
-        memory: memory_given.then(muru_config::Memory::default),
+        memory: match memory_given {
+            true => Some(muru_config::Memory {
+                measure: parse_optional(&request.memory_measure)
+                    .map_err(|error| format!("memory.measure: {error}"))?,
+                soft_limit: request.memory_soft_limit.map(|bytes| bytes.to_string()),
+                soft_for: request.memory_soft_for_ms.map(format_ms),
+                reclaim_first: request.memory_reclaim_first,
+                hard_limit: request.memory_hard_limit.map(|bytes| bytes.to_string()),
+                check_interval: request.memory_check_interval_ms.map(format_ms),
+            }),
+            false => None,
+        },
         env: BTreeMap::new(),
         accel_redirect: request.accel_redirect,
         cgi_local_redirect: request.cgi_local_redirect,
@@ -6085,6 +6421,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         error_override: None,
         maintenance: None,
         commands: BTreeMap::new(),
+        services: BTreeMap::new(),
     })
 }
 
@@ -6142,6 +6479,18 @@ fn resolve_http_spec(
         );
     }
 
+    // Issue 1014: the limits each instance's process group is held to,
+    // the kind check having refused the worker's other memory keys.
+
+    let memory = crate::model::MemoryPolicy {
+        soft_limit: request.memory_soft_limit,
+        soft_for_ms: request
+            .memory_soft_for_ms
+            .unwrap_or(crate::model::MemoryPolicy::default().soft_for_ms),
+        hard_limit: request.memory_hard_limit,
+        ..crate::model::MemoryPolicy::default()
+    };
+
     let (env, env_layers) = resolve_env_specs(&BTreeMap::new(), "", &request.env)?;
     let (error_pages, error_override, maintenance) =
         resolve_error_tables(tables, &BTreeMap::new(), None, None, &source)?;
@@ -6194,7 +6543,7 @@ fn resolve_http_spec(
             exit_grace_ms: 0,
             ..crate::model::WorkerTimeouts::default()
         },
-        memory: crate::model::MemoryPolicy::default(),
+        memory,
         env,
         scaling: ScalingSpec::default(),
         error_pages,
@@ -6209,12 +6558,20 @@ fn resolve_http_spec(
                 .then(|| request.readiness_path.clone()),
             readiness_timeout_ms,
             stop_signal: table.stop_signal.clone(),
+            restart: restart_spec_from(table.restart.as_ref()),
+            liveness: table.liveness.as_ref().map(|liveness| {
+                liveness_spec_from(
+                    liveness,
+                    (!request.readiness_path.is_empty()).then_some(request.readiness_path.as_str()),
+                )
+            }),
         }),
         layers: crate::model::Layers(env_layers),
         interpreter: None,
         build: crate::model::BuildSpec::default(),
         bytecode: crate::model::BytecodeSpec::default(),
         commands: Vec::new(),
+        services: resolve_services(tables.services.unwrap_or(&BTreeMap::new()))?,
     })
 }
 
@@ -6609,6 +6966,9 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                 .and_then(|readiness| readiness.timeout.as_ref()),
         ),
         stop_signal: table.stop_signal.clone().unwrap_or_default(),
+        restart: table.restart.as_ref().map(restart_settings_from),
+        liveness: table.liveness.as_ref().map(liveness_settings_from),
+        wait_services: false,
         entrypoint: table.entrypoint.clone(),
         interface: table
             .interface
@@ -6785,6 +7145,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                 path: http.readiness_path.clone(),
                 timeout: Some(format_ms(http.readiness_timeout_ms)),
             }),
+            restart: Some(restart_table_of(&http.restart)),
+            liveness: http.liveness.as_ref().map(liveness_table_of),
+            memory: spec.memory.instance_table(),
             stop_signal: http.stop_signal.clone(),
             max_body_size: spec.limits.max_body_size_text(),
             timeouts: with_served(
@@ -6810,6 +7173,8 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         command: Vec::new(),
         cwd: None,
         bind: None,
+        restart: None,
+        liveness: None,
         instances: None,
         readiness: None,
         stop_signal: None,
@@ -6970,6 +7335,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         error_override: spec.error_override.clone(),
         maintenance: spec.maintenance.clone(),
         commands: commands_table_from(&spec.commands),
+        services: spec.services.clone(),
     }
 }
 
@@ -7028,7 +7394,7 @@ fn describe_http(http: Option<&HttpServerSpec>) -> String {
     };
 
     format!(
-        "{} {:?} bind {} instances {} readiness {}/{}{}",
+        "{} {:?} bind {} instances {} readiness {}/{}{} restart {}{}",
         http.profile.as_str(),
         http.command,
         http.bind.as_str(),
@@ -7038,6 +7404,11 @@ fn describe_http(http: Option<&HttpServerSpec>) -> String {
         http.stop_signal
             .as_ref()
             .map(|signal| format!(" stop {signal}"))
+            .unwrap_or_default(),
+        http.restart.describe(),
+        http.liveness
+            .as_ref()
+            .map(|liveness| format!(" liveness {}", liveness.describe()))
             .unwrap_or_default()
     )
 }
@@ -7156,6 +7527,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "commands",
         serde_json::to_string(&declared.commands).unwrap_or_default(),
         serde_json::to_string(&recorded.commands).unwrap_or_default(),
+    );
+    compare(
+        "services",
+        serde_json::to_string(&declared.services).unwrap_or_default(),
+        serde_json::to_string(&recorded.services).unwrap_or_default(),
     );
     compare(
         "reflection",
@@ -9490,6 +9866,170 @@ mod tests {
     }
 
     #[test]
+    fn a_releases_services_are_checked_and_fixed_with_it() {
+        let table = |text: &str| -> BTreeMap<String, muru_config::Service> {
+            toml::from_str(text).unwrap()
+        };
+        let declared = table(
+            "[worker]\ncommand = ['celery', 'worker']\ninstances = 2\nswitch = 'start-first'\n\
+             [beat]\ncommand = ['celery', 'beat']\n",
+        );
+        assert_eq!(resolve_services(&declared).unwrap(), declared);
+        assert_eq!(
+            resolve_services(&table("[Worker]\ncommand = ['x']\n")).unwrap_err(),
+            "services.Worker: \"Worker\" is not a valid name"
+        );
+        assert_eq!(
+            resolve_services(&table("[worker]\ncommand = ['x']\nuser = 'root'\n")).unwrap_err(),
+            "services.worker: user is not set on a project's service, which runs as its \
+             application does"
+        );
+        assert!(
+            resolve_services(&table("[worker]\ninstances = 2\n"))
+                .unwrap_err()
+                .starts_with("services.worker: command: ")
+        );
+    }
+
+    #[test]
+    fn a_node_refuses_the_services_its_daemon_is_set_not_to_run() {
+        use muru_config::ServicesAccepted;
+
+        let store = Store::in_memory().unwrap();
+        let errors = |accepted: ServicesAccepted| {
+            plan(
+                &store,
+                &Document::parse("[service.redis]\ncommand = ['redis-server']\n").unwrap(),
+                false,
+                false,
+                &Defined {
+                    services: accepted,
+                    ..Defined::default()
+                },
+                &crate::provision::Provisioning::off(),
+            )
+            .errors
+        };
+        assert_eq!(errors(ServicesAccepted::All), Vec::<String>::new());
+        assert_eq!(errors(ServicesAccepted::Node), Vec::<String>::new());
+        assert_eq!(
+            errors(ServicesAccepted::None),
+            [
+                "[service.redis]: this node runs no services: services = 'none' in the \
+                 [daemon] table of the daemon's file"
+            ]
+        );
+
+        // A release's services are refused by both, and one without
+        // services by neither.
+
+        let declared: BTreeMap<String, muru_config::Service> =
+            toml::from_str("[worker]\ncommand = ['w']\n").unwrap();
+        assert!(refuse_project_services(ServicesAccepted::All, &declared).is_ok());
+        assert!(refuse_project_services(ServicesAccepted::None, &BTreeMap::new()).is_ok());
+        assert_eq!(
+            refuse_project_services(ServicesAccepted::Node, &declared).unwrap_err(),
+            "it declares a service (worker), and this node runs no services of a project: \
+             services = 'node' in the [daemon] table of the daemon's file"
+        );
+        assert!(refuse_project_services(ServicesAccepted::None, &declared).is_err());
+    }
+
+    #[test]
+    fn services_are_applied_exported_changed_and_pruned() {
+        let store = Store::in_memory().unwrap();
+        let planned = |text: &str, prune: bool| {
+            plan(
+                &store,
+                &Document::parse(text).unwrap(),
+                prune,
+                false,
+                &Defined::default(),
+                &crate::provision::Provisioning::off(),
+            )
+        };
+        let lines = |plan: &Plan| -> Vec<String> {
+            plan.changes
+                .iter()
+                .map(|change| {
+                    format!(
+                        "{} {}: {}",
+                        change.action.name(),
+                        change.subject(),
+                        change.detail
+                    )
+                })
+                .collect()
+        };
+        let declared = "[service.redis]\ncommand = ['redis-server']\n\
+                        [service.tunnel]\ncommand = ['cloudflared', 'run']\ninstances = 2\n";
+
+        // New services are created, with their commands as the detail.
+
+        let first = planned(declared, false);
+        assert_eq!(first.errors, Vec::<String>::new());
+        assert_eq!(
+            lines(&first),
+            [
+                "create-service service redis: redis-server",
+                "create-service service tunnel: cloudflared run, 2 instances",
+            ]
+        );
+        commit(&store, &first.changes).unwrap();
+        let recorded = store.services().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|stored| (stored.name.as_str(), stored.number, stored.held))
+                .collect::<Vec<_>>(),
+            [("redis", 1, false), ("tunnel", 2, false)]
+        );
+
+        // Applied again nothing changes, and the export applies back.
+
+        assert!(planned(declared, false).changes.is_empty());
+        let exported = export(&store, None).unwrap();
+        assert_eq!(exported.service.len(), 2);
+        assert!(
+            planned(&exported.to_toml().unwrap(), true)
+                .changes
+                .is_empty()
+        );
+
+        // A change says what it does, and keeps the service's number
+        // and whether it was stopped by hand.
+
+        store.set_service_held("tunnel", true).unwrap();
+        let changed = planned(
+            "[service.tunnel]\ncommand = ['cloudflared', 'run', 'shop']\ninstances = 2\n",
+            true,
+        );
+        assert_eq!(
+            lines(&changed),
+            [
+                "update-service service tunnel: command changed; its 2 instances are restarted",
+                "remove-service service redis: not declared; its instances are stopped",
+            ]
+        );
+        commit(&store, &changed.changes).unwrap();
+        let recorded = store.services().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!((recorded[0].number, recorded[0].held), (2, true));
+
+        // A table that cannot be run is an error, and plans nothing.
+
+        let refused = planned("[service.Bad]\ncommand = ['x']\n[service.empty]\n", false);
+        assert_eq!(
+            refused.errors,
+            [
+                "service \"Bad\" is not a valid name",
+                "service empty: command: a service needs the command it runs",
+            ]
+        );
+        assert!(refused.changes.is_empty());
+    }
+
+    #[test]
     fn validation_names_every_problem() {
         let store = Store::in_memory().unwrap();
         let text = "[app.Shop.release.r1]\nentrypoint = 'a:b'\n\
@@ -9853,6 +10393,7 @@ inputs.pw = { secret = true }
             description = "Apply migrations"
             run = ["python", "manage.py", "migrate"]
             timeout = "10m"
+            stop_timeout = "45s"
             exclusive = true
 
             [add-user]
@@ -9873,6 +10414,8 @@ inputs.pw = { secret = true }
             .collect();
         assert_eq!(names, ["add-user", "backup", "migrate"]);
         assert_eq!(commands[2].timeout_ms, Some(600_000));
+        assert_eq!(commands[2].stop_timeout_ms, Some(45_000));
+        assert_eq!(commands[1].stop_timeout_ms, None);
         assert!(commands[2].exclusive);
         assert_eq!(commands[1].call.as_deref(), Some("shop.ops:backup"));
 
@@ -9886,6 +10429,10 @@ inputs.pw = { secret = true }
         assert!(refused("[m]\ndescription = 'nothing'").contains("give run"));
         assert!(refused("[m]\ncall = 'shop.ops'").contains("is not module:function"));
         assert!(refused("[m]\nrun = ['x']\ntimeout = 'soon'").contains("timeout"));
+        assert!(
+            refused("[m]\nrun = ['x']\nstop_timeout = '0s'")
+                .contains("stop_timeout must be longer than nothing")
+        );
         assert!(refused("[m]\nrun = ['x', '{who}']").contains("{who} names no input"));
         assert!(
             refused("[m]\nrun = ['x', '{pw}']\ninputs.pw = { secret = true }")

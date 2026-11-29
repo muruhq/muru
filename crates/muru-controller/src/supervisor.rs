@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use muru_config::RestartMode;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
@@ -54,7 +55,21 @@ pub struct EventNames {
     pub started: &'static str,
     /// An instance could not be started.
     pub failed: &'static str,
+    /// An instance keeps exiting soon after it starts.
+    pub crash_looping: &'static str,
+    /// An instance that keeps exiting is left failed.
+    pub gave_up: &'static str,
+    /// An instance asked to stop has stopped, and stays so.
+    pub stopped: &'static str,
+    /// An instance asked to stop did not, and was killed.
+    pub killed: &'static str,
+    /// An instance put itself in the background.
+    pub daemonised: &'static str,
 }
+
+/// The quick exits in a row at which an instance is reported as crash
+/// looping: the third, by when the wait has doubled twice.
+pub const CRASH_LOOP_AFTER: u32 = 3;
 
 /// What every instance of a supervised program shares.
 #[derive(Debug, Clone)]
@@ -72,6 +87,10 @@ pub struct Spec {
     /// How each instance's log relay is started; none starts the
     /// instances directly.
     pub relay: Option<RelaySpec>,
+    /// Where the lines of an instance started directly go, in place of
+    /// the log: whoever supervises takes them, as `muructl serve` does
+    /// to put them on its own standard output.
+    pub sink: Option<Sink>,
     /// The signal that asks an instance to stop.
     pub stop_signal: i32,
     /// Whether the stop signal goes to the instance's whole process
@@ -80,6 +99,17 @@ pub struct Spec {
     pub stop_group: bool,
     /// The event types to report under.
     pub events: EventNames,
+}
+
+/// Takes a line an instance wrote: the instance's index, whether the
+/// line is from its standard error, and the line.
+#[derive(Clone)]
+pub struct Sink(pub Arc<dyn Fn(u32, bool, String) + Send + Sync>);
+
+impl fmt::Debug for Sink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Sink")
+    }
 }
 
 /// How the log relay of each instance is started, and what hears it.
@@ -139,43 +169,207 @@ pub struct InstanceSpec {
     pub stale: Vec<PathBuf>,
 }
 
-/// When an instance that exited is started again. The defaults are what
-/// a managed HTTP server does. The decisions still to be made about
-/// supervision (when not to start again, when to give up) belong here
-/// and in `restart_after`, which is the one place an exit is judged.
+/// When an instance that exited is started again, and after what wait:
+/// the `restart` table (ADR 0090), which `restart_after` applies, the
+/// one place an exit is judged. The defaults are the table's.
 #[derive(Debug, Clone)]
 pub struct RestartPolicy {
+    /// Which exits are followed by a start.
+    pub mode: RestartMode,
+    /// The exit statuses that count as a clean exit. Any other status,
+    /// death by a signal, a process that is simply gone and one that
+    /// lost its relay are failures.
+    pub success_exit_codes: Vec<i32>,
     /// The wait before the start that follows an exit, doubled with each
-    /// exit in a row.
+    /// quick exit in a row after the first.
     pub delay: Duration,
     /// The longest that wait gets.
     pub max_delay: Duration,
-    /// A run this long counts as a recovery: the exit that ends it
-    /// starts the waits over.
+    /// A run this long is not a quick exit: the exit that ends it clears
+    /// the count of them, so the waits start over.
     pub stable_after: Duration,
+    /// Quick exits in a row after which the instance is left failed;
+    /// none never gives up.
+    pub give_up_after: Option<u32>,
+    /// The part of each wait that is added to it at random, so that
+    /// instances that failed together do not all start together: a
+    /// tenth is 0.1, and nothing is none.
+    pub jitter: f32,
+    /// Whether the program is to stay in the foreground: a quick clean
+    /// exit that leaves processes behind is then a program that put
+    /// itself in the background, which is named and not started again.
+    pub foreground: bool,
 }
 
 impl Default for RestartPolicy {
     fn default() -> Self {
         Self {
-            delay: Duration::from_secs(1),
-            max_delay: Duration::from_secs(30),
-            stable_after: Duration::from_secs(60),
+            mode: RestartMode::Always,
+            success_exit_codes: vec![0],
+            delay: muru_config::DEFAULT_RESTART_DELAY,
+            max_delay: muru_config::DEFAULT_RESTART_MAX_DELAY,
+            stable_after: muru_config::DEFAULT_RESTART_STABLE_AFTER,
+            give_up_after: None,
+            jitter: 0.0,
+            foreground: false,
         }
     }
 }
 
+/// What is done about an exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The instance is started again after this wait.
+    Restart(Duration),
+    /// The instance is left as it is, not started again.
+    Leave(Left),
+    /// The instance has exited quickly as often in a row as the policy
+    /// allows, and is left failed.
+    GiveUp,
+}
+
+/// Whether an exit was a clean one, for the count of exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Outcome {
+    /// A status the policy counts as success.
+    Clean,
+    /// Any other end.
+    Failed,
+}
+
+impl Outcome {
+    /// The outcome as a metric's label names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Where an instance stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// It has a process.
+    Running,
+    /// It exited, or could not be started, and its next start is due at
+    /// a known time.
+    Backoff {
+        /// How long until the start is due; nothing when it is due now.
+        wait: Duration,
+    },
+    /// It ended cleanly and the policy does not start it again.
+    Exited,
+    /// It ended in failure and is not started again: the policy is
+    /// `never`, or it kept exiting and was given up on.
+    Failed,
+    /// It was stopped by hand, or never started, and nothing is due.
+    Stopped,
+    /// Its process was asked to stop and has not gone yet.
+    Stopping,
+}
+
+/// How an instance that is not started again was left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Left {
+    /// It ended cleanly and the policy does not start it again.
+    Exited,
+    /// It ended in failure and the policy does not start it again.
+    Failed,
+    /// It was stopped by hand, or never started, and nothing is due.
+    Stopped,
+}
+
 impl RestartPolicy {
-    /// How long an instance waits to be started again after `exit`, the
-    /// latest of `quick_exits` in a row. Every exit is treated alike: a
-    /// clean one, a failure, and an adopted process that is simply gone
-    /// are all started again, without limit.
-    fn restart_after(&self, _exit: &Exit, quick_exits: u32) -> Duration {
-        self.backoff(quick_exits)
+    /// Whether `exit` is a clean one: a status the policy counts as
+    /// success. A process killed by a signal has no status, and neither
+    /// has one that is gone or lost its relay, so all three are failures.
+    fn clean(&self, exit: &Exit) -> bool {
+        match exit {
+            Exit::Status(status) => status
+                .code()
+                .is_some_and(|code| self.success_exit_codes.contains(&code)),
+            Exit::Gone | Exit::RelayLost => false,
+        }
     }
 
-    /// The wait before the next start after this many exits or failed
-    /// starts in a row.
+    /// What is done about `exit`, with `quick_exits` the quick exits in
+    /// a row it brings the instance to: `always` starts the instance
+    /// again whatever the exit, `on-failure` after a failure alone, and
+    /// `never` leaves it, as exited after a clean exit and failed after
+    /// any other. An exit that would be followed by a start is not once
+    /// the quick exits in a row reach `give_up_after`.
+    fn restart_after(&self, exit: &Exit, quick_exits: u32) -> Verdict {
+        let clean = self.clean(exit);
+
+        match self.mode {
+            RestartMode::OnFailure | RestartMode::Never if clean => Verdict::Leave(Left::Exited),
+            RestartMode::Never => Verdict::Leave(Left::Failed),
+            RestartMode::Always | RestartMode::OnFailure => self.again(quick_exits),
+        }
+    }
+
+    /// The start that follows this many quick exits or failed starts in
+    /// a row: after the wait, or not at all once the policy gives up.
+    fn again(&self, in_a_row: u32) -> Verdict {
+        if self.give_up_after.is_some_and(|limit| in_a_row >= limit) {
+            return Verdict::GiveUp;
+        }
+
+        Verdict::Restart(self.backoff(in_a_row))
+    }
+
+    /// The wait before a start that failed is tried again, for whoever
+    /// starts something whole under this policy, as the daemon does a
+    /// release it restores (section 9.9): the wait after `failed` starts
+    /// in a row, or none when it is not tried again, the policy being
+    /// `never` or `failed` having reached `give_up_after`.
+    pub fn retry_after(&self, failed: u32) -> Option<Duration> {
+        if self.mode == RestartMode::Never {
+            return None;
+        }
+
+        match self.again(failed) {
+            Verdict::Restart(wait) => Some(wait),
+            Verdict::Leave(_) | Verdict::GiveUp => None,
+        }
+    }
+
+    /// The quick exits in a row after an exit that ended a run of `ran`,
+    /// with `before` of them before it: a run that lasted clears the
+    /// count, and any other adds to it.
+    fn count(&self, before: u32, ran: Duration) -> u32 {
+        if ran >= self.stable_after {
+            0
+        } else {
+            before.saturating_add(1)
+        }
+    }
+
+    /// When a start that is to follow `wait` is due: after the wait,
+    /// lengthened at random by up to the policy's part of it.
+    fn due(&self, now: Instant, wait: Duration) -> Instant {
+        if self.jitter <= 0.0 {
+            return now + wait;
+        }
+
+        // The standard library's hasher is seeded at random for each
+        // one made, which is all the randomness this needs.
+
+        use std::hash::{BuildHasher as _, Hasher as _};
+
+        let drawn = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let part = (drawn % 10_000) as f32 / 10_000.0;
+
+        now + wait + wait.mul_f32(self.jitter * part)
+    }
+
+    /// The wait before the next start after this many quick exits or
+    /// failed starts in a row: the first wait after none and after the
+    /// first, doubled with each one more.
     fn backoff(&self, in_a_row: u32) -> Duration {
         self.delay
             .saturating_mul(1 << in_a_row.saturating_sub(1).min(31))
@@ -425,6 +619,34 @@ fn watch_relay(
     })
 }
 
+/// Hand each line of an instance's stream to the sink, until the stream
+/// ends. A line that is not text is given with what is not replaced.
+async fn read_lines(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    index: u32,
+    stderr: bool,
+    sink: Sink,
+) {
+    let mut reader = tokio::io::BufReader::new(stream);
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+
+        match tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                (sink.0)(
+                    index,
+                    stderr,
+                    text.trim_end_matches(['\n', '\r']).to_owned(),
+                );
+            }
+        }
+    }
+}
+
 /// A process this daemon started, or one it adopted from a previous
 /// daemon. Either way it was started in a session of its own, so its
 /// pid is also the id of its process group, which holds whatever it
@@ -574,6 +796,35 @@ impl Process {
         }
     }
 
+    /// Kill the process and everything in its group without waiting
+    /// for it to go: the next look at it sees the exit. An adopted
+    /// process is looked at once more, and checked to lead its group,
+    /// before anything is signalled, and a relayed one is killed by its
+    /// relay.
+    fn force(&self) {
+        match self {
+            Self::Child { pid, .. } => {
+                signal_group(*pid, libc::SIGKILL);
+            }
+            Self::Adopted { pid, start_time } => {
+                if !still_running(*pid, *start_time) {
+                    return;
+                }
+
+                if leads_group(*pid) {
+                    signal_group(*pid, libc::SIGKILL);
+                }
+
+                signal_process(*pid, libc::SIGKILL);
+            }
+            Self::Relayed(relayed) => {
+                if let Some(pid) = relayed.relay_pid() {
+                    signal_process(pid, libc::SIGUSR2);
+                }
+            }
+        }
+    }
+
     /// The process group of a process that has exited, if anything is
     /// still running in it.
     fn left_behind(&self) -> Option<u32> {
@@ -643,6 +894,8 @@ struct Leftover {
     group: u32,
     /// Whether the group has been sent SIGKILL.
     killed: bool,
+    /// When what is still there is killed.
+    kill_at: Instant,
 }
 
 /// One supervised instance.
@@ -655,13 +908,64 @@ pub struct Instance {
     /// When the process was started, Unix milliseconds; 0 for one adopted
     /// from a record that did not say.
     started_unix_ms: u64,
-    /// Exits and failed starts in a row, each doubling the wait before
-    /// the next start.
+    /// Quick exits and failed starts in a row, each after the first
+    /// doubling the wait before the next start.
     quick_exits: u32,
     /// When the next start is due, after an exit.
     due: Option<Instant>,
+    /// How the instance was left, when it exited and is not started
+    /// again.
+    left: Option<Left>,
     /// What the process that exited left running, until it has gone.
     leftover: Option<Leftover>,
+    /// The stop asked of the process, until the process has gone.
+    asked: Option<Asked>,
+    /// Whether the instance has had a process, here or under a daemon
+    /// before: its next start is then a start again.
+    started_before: bool,
+    /// Whether the instance is to be forgotten at the end of the check.
+    removed: bool,
+    /// Whether the start that is due was asked for by hand, and so is
+    /// not a restart after an exit.
+    by_hand: bool,
+}
+
+/// A stop asked of an instance's process.
+struct Asked {
+    /// When a process still there is killed.
+    kill_at: Instant,
+    /// Whether it has been.
+    killed: bool,
+    /// Whether it was killed at once, with no stop signal first, because
+    /// that is what was asked for.
+    at_once: bool,
+    /// What the stop is for.
+    why: Why,
+}
+
+/// What a stop asked of an instance's process is for, which decides what
+/// follows once the process has gone.
+enum Why {
+    /// A restart by hand: the instance is started again at once.
+    Restart,
+    /// A stop by hand: the instance stays stopped.
+    Stop,
+    /// The instance is no longer wanted and is forgotten.
+    Remove,
+    /// The process failed in a way it did not show by exiting, with what
+    /// it was: the exit is judged as a failure by the policy.
+    Fail(Failure),
+}
+
+/// A failure a process did not show by exiting, for which it is stopped.
+struct Failure {
+    /// What the instance did: "was not ready within 60s".
+    what: String,
+    /// Whether the exit counts as a quick one however long the run was,
+    /// as a failure to be ready or to answer does; one for memory is
+    /// quick only as any exit is, within `stable_after` of the start
+    /// (issue 1014).
+    always_quick: bool,
 }
 
 impl Instance {
@@ -674,7 +978,12 @@ impl Instance {
             started_unix_ms: 0,
             quick_exits: 0,
             due: None,
+            left: None,
             leftover: None,
+            asked: None,
+            started_before: false,
+            removed: false,
+            by_hand: false,
         }
     }
 
@@ -686,6 +995,40 @@ impl Instance {
     /// The pid of the instance's process, when it has one.
     pub fn pid(&self) -> Option<u32> {
         self.process.as_ref().map(Process::pid)
+    }
+
+    /// Where the instance stands.
+    pub fn state(&self) -> State {
+        match (&self.process, self.left) {
+            (Some(_), _) if self.asked.is_some() => State::Stopping,
+            (Some(_), _) => State::Running,
+            (None, Some(Left::Exited)) => State::Exited,
+            (None, Some(Left::Failed)) => State::Failed,
+            (None, Some(Left::Stopped)) => State::Stopped,
+            (None, None) => State::Backoff {
+                wait: self
+                    .due
+                    .map(|due| due.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Whether the instance's process has been asked to stop and has not
+    /// gone yet.
+    pub fn stopping(&self) -> bool {
+        self.asked.is_some()
+    }
+
+    /// The instance's quick exits and failed starts in a row.
+    pub fn quick_exits(&self) -> u32 {
+        self.quick_exits
+    }
+
+    /// When the instance's process was started, Unix milliseconds; 0 for
+    /// one adopted from a record that did not say.
+    pub fn started_unix_ms(&self) -> u64 {
+        self.started_unix_ms
     }
 
     /// Remove what the process left behind.
@@ -707,6 +1050,7 @@ impl Instance {
                 0
             },
             quick_exits: self.quick_exits,
+            left: self.left,
             start_time: self.process.as_ref().map_or(0, Process::start_time),
             relay_pid: self.process.as_ref().map_or(0, |process| process.relay().0),
             relay_start_time: self.process.as_ref().map_or(0, |process| process.relay().1),
@@ -720,13 +1064,17 @@ pub enum Adopted {
     /// Its process was there and is taken over, with this pid.
     Kept(u32),
     /// It ended while no daemon looked, as its relay recorded, and is
-    /// started again after `wait`, as after any exit (issue 916).
+    /// started again after `wait`, as after any exit (issue 916), or
+    /// left as it is where the policy does not start it again.
     Ended {
         /// How it ended.
         exit: Exit,
-        /// The wait before it is started again.
-        wait: Duration,
+        /// The wait before it is started again; none when it is not.
+        wait: Option<Duration>,
     },
+    /// It had exited before and was not to be started again, and is
+    /// left so.
+    Left(Left),
     /// It was not there, with no record of how it ended, or it was
     /// waiting to be started when the record was written; it is started
     /// at once.
@@ -741,6 +1089,48 @@ pub struct Report {
     pub level: &'static str,
     /// What happened.
     pub message: String,
+    /// For the report of an exit, whether it was a clean one.
+    pub outcome: Option<Outcome>,
+    /// The instance it is about, when it is about one.
+    pub index: Option<u32>,
+    /// What changed, for a user that keeps counts and a history.
+    pub change: Change,
+}
+
+/// What a report says changed for its instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing a count is kept of.
+    None,
+    /// Its process exited by itself after a run of this long.
+    Exited(Duration),
+    /// A process was started for it, after an exit of its own when
+    /// `again`.
+    Started {
+        /// Whether the start followed an exit the program made.
+        again: bool,
+    },
+}
+
+impl Report {
+    /// A report that is of no one instance's exit or start.
+    pub fn new(kind: &'static str, level: &'static str, message: String) -> Self {
+        Self {
+            kind,
+            level,
+            message,
+            outcome: None,
+            index: None,
+            change: Change::None,
+        }
+    }
+
+    /// The report as one about the instance with `index`.
+    fn of(mut self, index: u32, change: Change) -> Self {
+        self.index = Some(index);
+        self.change = change;
+        self
+    }
 }
 
 /// The instances as recorded for the next daemon.
@@ -764,6 +1154,9 @@ pub struct InstanceRecord {
     /// starts carry on under the next daemon.
     #[serde(default)]
     pub quick_exits: u32,
+    /// How it was left, for one that exited and is not started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Left>,
     /// The start time the kernel gives its process, which with the pid
     /// names the process: a number to compare for equality and nothing
     /// else (clock ticks since boot on Linux, microseconds on macOS).
@@ -778,6 +1171,166 @@ pub struct InstanceRecord {
     /// The relay's start time, which with its pid names it.
     #[serde(default)]
     pub relay_start_time: u64,
+}
+
+/// How many of an instance's exits are kept for its status.
+const HISTORY: usize = 5;
+
+/// The file among an instance's runtime files its last exits are kept
+/// in, for the daemon that takes the instances over.
+pub const EXITS: &str = "exits.toml";
+
+/// The last exits as kept in [`EXITS`].
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct KeptExits {
+    #[serde(default)]
+    instance: Vec<KeptInstance>,
+}
+
+/// One instance's last exits, oldest first.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptInstance {
+    index: u32,
+    exits: Vec<KeptExit>,
+}
+
+/// One exit: when, Unix milliseconds, and what happened.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct KeptExit {
+    at_unix_ms: u64,
+    what: String,
+}
+
+/// The last exits of each instance, for `service status` and `release
+/// show` (issues 1010 and 1014), kept in [`EXITS`] in a directory of
+/// runtime files so that the daemon that takes the instances over has
+/// them too. Each is the exit's report up to what follows it, with how
+/// long the instance ran: "went over its hard limit of 200MB (pss 230MB)
+/// and was stopped (exited with signal: 15 (SIGTERM)) after 2h 10m".
+#[derive(Debug, Default)]
+pub struct History {
+    exits: std::collections::BTreeMap<u32, std::collections::VecDeque<(u64, String)>>,
+    files: PathBuf,
+}
+
+impl History {
+    /// The exits kept in `files`; none when the file is not there or
+    /// cannot be read, since they are only shown.
+    pub fn read(files: &Path) -> Self {
+        let kept: KeptExits = std::fs::read_to_string(files.join(EXITS))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+
+        let exits = kept
+            .instance
+            .into_iter()
+            .map(|instance| {
+                let skip = instance.exits.len().saturating_sub(HISTORY);
+                (
+                    instance.index,
+                    instance
+                        .exits
+                        .into_iter()
+                        .skip(skip)
+                        .map(|exit| (exit.at_unix_ms, exit.what))
+                        .collect(),
+                )
+            })
+            .collect();
+
+        Self {
+            exits,
+            files: files.to_owned(),
+        }
+    }
+
+    /// No exits, for instances started from nothing: what was kept in
+    /// `files` before is removed.
+    pub fn fresh(files: &Path) -> Self {
+        let _ = std::fs::remove_file(files.join(EXITS));
+
+        Self {
+            exits: Default::default(),
+            files: files.to_owned(),
+        }
+    }
+
+    /// Add the exits among a check's reports, and keep them when there
+    /// were any.
+    pub fn record(&mut self, reports: &[Report]) {
+        let now_unix_ms = crate::model::now_unix_ms();
+        let mut exited = false;
+
+        for report in reports {
+            let (Some(index), Change::Exited(ran)) = (report.index, report.change) else {
+                continue;
+            };
+
+            let said = report.message.split(';').next().unwrap_or_default();
+            let said = said
+                .strip_prefix(&format!("instance {index} "))
+                .unwrap_or(said);
+            let ran = Duration::from_millis((ran.as_millis() as u64).div_ceil(100) * 100);
+            let exits = self.exits.entry(index).or_default();
+            exits.push_back((
+                now_unix_ms,
+                format!("{said} after {}", muru_config::format_duration(ran)),
+            ));
+
+            while exits.len() > HISTORY {
+                exits.pop_front();
+            }
+
+            exited = true;
+        }
+
+        if exited {
+            self.write();
+        }
+    }
+
+    /// The last exits of the instance with `index`, oldest first: when,
+    /// Unix milliseconds, and what was said.
+    pub fn of(&self, index: u32) -> Vec<(u64, String)> {
+        self.exits
+            .get(&index)
+            .map(|exits| exits.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Keep the exits, written beside the file and renamed over it. A
+    /// failure is not reported: the exits are in the events, and this
+    /// copy is only for a status.
+    fn write(&self) {
+        let kept = KeptExits {
+            instance: self
+                .exits
+                .iter()
+                .map(|(index, exits)| KeptInstance {
+                    index: *index,
+                    exits: exits
+                        .iter()
+                        .map(|(at_unix_ms, what)| KeptExit {
+                            at_unix_ms: *at_unix_ms,
+                            what: what.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+
+        let Ok(text) = toml::to_string(&kept) else {
+            return;
+        };
+
+        let path = self.files.join(EXITS);
+        let beside = self.files.join(format!("{EXITS}.new"));
+
+        if std::fs::write(&beside, text).is_ok() {
+            let _ = std::fs::rename(&beside, &path);
+        }
+    }
 }
 
 /// The instances of one supervised program.
@@ -834,9 +1387,10 @@ impl Supervisor {
     /// exit is reported once, by adoption, and not again by the first
     /// check (issue 916). One that is not there with no such record, or
     /// was waiting to be started when the record was written (pid 0),
-    /// is due at once, so the next `check` starts it. `adopted` says
-    /// which each was. Only a record that names no instance is
-    /// refused.
+    /// is due at once, so the next `check` starts it. One the record
+    /// says exited and was not to be started again is left so.
+    /// `adopted` says which each was. Only a record that names no
+    /// instance is refused.
     ///
     /// The waits between starts carry on as if the daemon had not
     /// changed: an instance's exits in a row are as recorded, and one
@@ -886,8 +1440,20 @@ impl Supervisor {
             .map(|(recorded, instance)| {
                 let mut instance = Instance {
                     quick_exits: recorded.quick_exits,
+                    started_before: recorded.pid != 0 || recorded.quick_exits != 0,
                     ..Instance::new(recorded.index, instance)
                 };
+
+                // One that was not to be started again still is not.
+
+                if let Some(left) = recorded.left.filter(|_| recorded.pid == 0) {
+                    found.push(Adopted::Left(left));
+
+                    return Instance {
+                        left: Some(left),
+                        ..instance
+                    };
+                }
 
                 // A process under a relay is the relay's to report on: one
                 // that ended while no daemon looked has the status the
@@ -901,14 +1467,24 @@ impl Supervisor {
 
                     if !running {
                         let exit = relayed.ended();
+                        let ran = now.saturating_duration_since(since(recorded));
+                        instance.quick_exits = policy.count(instance.quick_exits, ran);
 
-                        if now.saturating_duration_since(since(recorded)) >= policy.stable_after {
-                            instance.quick_exits = 0;
-                        }
+                        let wait = match policy.restart_after(&exit, instance.quick_exits) {
+                            Verdict::Restart(wait) => {
+                                instance.due = Some(policy.due(now, wait));
+                                Some(wait)
+                            }
+                            Verdict::Leave(left) => {
+                                instance.left = Some(left);
+                                None
+                            }
+                            Verdict::GiveUp => {
+                                instance.left = Some(Left::Failed);
+                                None
+                            }
+                        };
 
-                        instance.quick_exits += 1;
-                        let wait = policy.restart_after(&exit, instance.quick_exits);
-                        instance.due = Some(now + wait);
                         found.push(Adopted::Ended { exit, wait });
                         return instance;
                     }
@@ -984,35 +1560,60 @@ impl Supervisor {
             instance.started = Instant::now();
             instance.started_unix_ms = crate::model::now_unix_ms();
             instance.due = None;
+            instance.left = None;
+            instance.started_before = true;
             return Ok(());
         }
 
         // Without a relay, output goes to the log file itself, not
-        // through this process.
+        // through this process, unless whoever supervises takes the
+        // lines, when each stream is a pipe read here.
 
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.spec.log)
-            .with_context(|| format!("opening {}", self.spec.log.display()))?;
         let mut command = Command::new(&program);
+
+        if self.spec.sink.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        } else {
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.spec.log)
+                .with_context(|| format!("opening {}", self.spec.log.display()))?;
+            command.stdout(log.try_clone()?).stderr(log);
+        }
+
         command
             .args(&arguments[1..])
             .current_dir(&self.spec.cwd)
             .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
             .env_clear()
             .envs(self.spec.env.iter().cloned())
             .envs(instance.spec.env.iter().cloned())
             .envs(crate::instance::variables());
         crate::host::own_session(&mut command, self.spec.identity);
-        let child = command
+        crate::host::raise_oom_score(command.as_std_mut());
+        let mut child = command
             .spawn()
             .with_context(|| format!("starting {}", program.display()))?;
         let pid = child
             .id()
             .with_context(|| format!("{} started with no pid", program.display()))?;
+
+        // Each stream is read to its end on a task of its own, which
+        // ends when the last process holding the pipe has gone.
+
+        if let Some(sink) = &self.spec.sink {
+            let index = instance.index;
+
+            if let Some(out) = child.stdout.take() {
+                tokio::spawn(read_lines(out, index, false, sink.clone()));
+            }
+
+            if let Some(error) = child.stderr.take() {
+                tokio::spawn(read_lines(error, index, true, sink.clone()));
+            }
+        }
+
         let instance = &mut self.instances[position];
         instance.process = Some(Process::Child {
             child,
@@ -1022,6 +1623,8 @@ impl Supervisor {
         instance.started = Instant::now();
         instance.started_unix_ms = crate::model::now_unix_ms();
         instance.due = None;
+        instance.left = None;
+        instance.started_before = true;
         Ok(())
     }
 
@@ -1151,18 +1754,34 @@ impl Supervisor {
     }
 
     /// Reap instances that exited and start again those whose wait has
-    /// passed, with what happened for the event stream.
+    /// passed, with what happened for the event stream. An exit the
+    /// policy does not follow with a start leaves the instance as it is.
     ///
     /// An instance is not started beside what the one before it left
     /// running. Processes still in the group of an instance that exited
     /// are sent the stop signal when the exit is seen, and have the wait
-    /// before the next start to go in. Any still there when the wait
-    /// ends are killed, and the start is put off to the next check.
+    /// before the next start to go in, or the policy's first wait when
+    /// there is no start to come. Any still there when the wait ends are
+    /// killed, and the start is put off to the next check.
     pub async fn check(&mut self) -> Vec<Report> {
         let now = Instant::now();
         let mut reports = Vec::new();
 
         for position in 0..self.instances.len() {
+            // A process asked to stop for a restart that is still there
+            // when its time is up is killed, once; the exit is seen by
+            // this check or the next.
+
+            let instance = &mut self.instances[position];
+
+            if let (Some(asked), Some(process)) = (&mut instance.asked, &instance.process)
+                && !asked.killed
+                && asked.kill_at <= now
+            {
+                process.force();
+                asked.killed = true;
+            }
+
             if let Some(exit) = self.try_exited(position).ok().flatten() {
                 let instance = &mut self.instances[position];
                 let left_behind = instance
@@ -1174,32 +1793,26 @@ impl Supervisor {
                     signal_group(group, self.spec.stop_signal);
                 }
 
-                instance.leftover = left_behind.map(|group| Leftover {
-                    group,
-                    killed: false,
-                });
+                // An exit that was asked for is no judgement on the
+                // program: it counts as no quick exit and the policy is
+                // not asked, unless the stop was itself for a failure.
 
-                if now.saturating_duration_since(instance.started) >= self.policy.stable_after {
-                    instance.quick_exits = 0;
+                match instance.asked.take() {
+                    None => reports.extend(self.exited(position, exit, left_behind, now, None)),
+                    Some(Asked {
+                        why: Why::Fail(failure),
+                        ..
+                    }) => reports.extend(self.exited(
+                        position,
+                        exit,
+                        left_behind,
+                        now,
+                        Some(&failure),
+                    )),
+                    Some(asked) => {
+                        reports.extend(self.stopped(position, exit, left_behind, now, &asked));
+                    }
                 }
-
-                instance.quick_exits += 1;
-                let wait = self.policy.restart_after(&exit, instance.quick_exits);
-                instance.due = Some(now + wait);
-                reports.push(Report {
-                    kind: self.spec.events.exited,
-                    level: "warning",
-                    message: format!(
-                        "instance {} {exit}{}; starting it again in {}",
-                        instance.index,
-                        if left_behind.is_some() {
-                            ", leaving processes behind that are being stopped"
-                        } else {
-                            ""
-                        },
-                        muru_config::format_duration(wait)
-                    ),
-                });
             }
 
             let instance = &mut self.instances[position];
@@ -1219,7 +1832,12 @@ impl Supervisor {
                 instance.leftover = None;
             }
 
-            if !instance.due.is_some_and(|due| due <= now) {
+            let waited = match &instance.leftover {
+                Some(leftover) if instance.due.is_none() => leftover.kill_at <= now,
+                _ => instance.due.is_some_and(|due| due <= now),
+            };
+
+            if !waited {
                 continue;
             }
 
@@ -1240,35 +1858,548 @@ impl Supervisor {
             }
 
             instance.leftover = None;
+
+            if instance.due.is_none() {
+                continue;
+            }
+
             let index = instance.index;
+            let again = instance.started_before;
+            let by_hand = std::mem::take(&mut instance.by_hand);
+            let after_exit = again && !by_hand;
 
             match self.spawn(position).await {
-                Ok(()) => reports.push(Report {
-                    kind: self.spec.events.started,
-                    level: "info",
-                    message: format!(
-                        "instance {index} started again (pid {})",
-                        self.instances[position].pid().unwrap_or(0)
-                    ),
-                }),
-                Err(error) => {
-                    let instance = &mut self.instances[position];
-                    instance.quick_exits += 1;
-                    let wait = self.policy.backoff(instance.quick_exits);
-                    instance.due = Some(now + wait);
-                    reports.push(Report {
-                        kind: self.spec.events.failed,
-                        level: "error",
-                        message: format!(
-                            "instance {index} could not be started: {error:#}; trying again in {}",
-                            muru_config::format_duration(wait)
+                Ok(()) => reports.push(
+                    Report::new(
+                        self.spec.events.started,
+                        "info",
+                        format!(
+                            "instance {index} started{} (pid {})",
+                            if again { " again" } else { "" },
+                            self.instances[position].pid().unwrap_or(0)
                         ),
-                    });
+                    )
+                    .of(index, Change::Started { again: after_exit }),
+                ),
+                Err(error) => {
+                    // A start that fails counts as a quick exit does.
+
+                    let instance = &mut self.instances[position];
+                    instance.quick_exits = instance.quick_exits.saturating_add(1);
+                    let verdict = self.policy.again(instance.quick_exits);
+
+                    let what = match verdict {
+                        Verdict::Restart(wait) => {
+                            instance.due = Some(self.policy.due(now, wait));
+                            format!("trying again in {}", muru_config::format_duration(wait))
+                        }
+                        Verdict::Leave(_) | Verdict::GiveUp => {
+                            instance.due = None;
+                            instance.left = Some(Left::Failed);
+                            "it is not tried again".to_owned()
+                        }
+                    };
+
+                    let said = format!("could not be started: {error:#}");
+                    reports.push(
+                        Report::new(
+                            self.spec.events.failed,
+                            "error",
+                            format!("instance {index} {said}; {what}"),
+                        )
+                        .of(index, Change::None),
+                    );
+                    reports.extend(self.loop_report(position, verdict, &said));
                 }
             }
         }
 
+        // An instance that was to be forgotten is, once nothing of it is
+        // left to stop.
+
+        self.instances
+            .retain(|instance| !(instance.removed && instance.leftover.is_none()));
         reports
+    }
+
+    /// The process of the instance at `position` has gone as it was
+    /// asked to, for a restart, a stop or its removal: the instance is
+    /// due at once, or stays stopped, and no quick exit is counted.
+    fn stopped(
+        &mut self,
+        position: usize,
+        exit: Exit,
+        left_behind: Option<u32>,
+        now: Instant,
+        asked: &Asked,
+    ) -> Vec<Report> {
+        let instance = &mut self.instances[position];
+        let index = instance.index;
+
+        // What it left behind has the policy's first wait to go in, as
+        // after an exit of its own.
+
+        let cleared = match left_behind {
+            Some(_) => now + self.policy.delay,
+            None => now,
+        };
+
+        instance.quick_exits = 0;
+        instance.leftover = left_behind.map(|group| Leftover {
+            group,
+            killed: false,
+            kill_at: cleared,
+        });
+
+        let mut reports = Vec::new();
+
+        if let Why::Restart = asked.why {
+            instance.due = Some(cleared);
+            instance.by_hand = true;
+            reports.push(
+                Report::new(
+                    self.spec.events.exited,
+                    "info",
+                    format!("instance {index} stopped for a restart ({exit})"),
+                )
+                .of(index, Change::None),
+            );
+            return reports;
+        }
+
+        instance.due = None;
+        instance.left = Some(Left::Stopped);
+        instance.removed = matches!(asked.why, Why::Remove);
+
+        if asked.killed {
+            reports.push(
+                Report::new(
+                    self.spec.events.killed,
+                    "warning",
+                    match asked.at_once {
+                        true => format!("instance {index} was killed, as was asked"),
+                        false => format!(
+                            "instance {index} did not stop in the time it had and was killed"
+                        ),
+                    },
+                )
+                .of(index, Change::None),
+            );
+        }
+
+        reports.push(
+            Report::new(
+                self.spec.events.stopped,
+                "info",
+                format!("instance {index} stopped ({exit})"),
+            )
+            .of(index, Change::None),
+        );
+        reports
+    }
+
+    /// Judge an exit of its own of the instance at `position`, whose
+    /// process has been taken from it: count it, ask the policy, and set
+    /// the instance to wait for its next start or leave it as it is.
+    /// Gives the report of the exit, and the one that makes a crash loop
+    /// loud where there is one.
+    ///
+    /// With `failure`, the process was stopped for a failure it did not
+    /// show by exiting, such as not being ready in time: the exit is a
+    /// failure whatever its status, a quick one however long the run
+    /// unless it was for memory (issue 1014), and the report says what
+    /// the failure was.
+    fn exited(
+        &mut self,
+        position: usize,
+        exit: Exit,
+        left_behind: Option<u32>,
+        now: Instant,
+        failure: Option<&Failure>,
+    ) -> Vec<Report> {
+        let instance = &mut self.instances[position];
+        let index = instance.index;
+        let ran = now.saturating_duration_since(instance.started);
+        let clean = failure.is_none() && self.policy.clean(&exit);
+
+        instance.quick_exits = match failure {
+            Some(failure) if failure.always_quick => instance.quick_exits.saturating_add(1),
+            Some(_) | None => self.policy.count(instance.quick_exits, ran),
+        };
+
+        // A program that put itself in the background: its leader left
+        // cleanly and at once, and what it started runs on. Starting it
+        // again would only start another beside what the last one left.
+
+        if self.policy.foreground
+            && clean
+            && left_behind.is_some()
+            && ran < self.policy.stable_after
+        {
+            instance.left = Some(Left::Failed);
+            instance.leftover = left_behind.map(|group| Leftover {
+                group,
+                killed: false,
+                kill_at: now + self.policy.delay,
+            });
+
+            return vec![Report {
+                kind: self.spec.events.daemonised,
+                level: "error",
+                message: format!(
+                    "instance {index} put itself in the background: it {exit} at once and \
+                         left processes running, which are being stopped; it is not started \
+                         again, and has to be run in the foreground"
+                ),
+                outcome: Some(Outcome::Failed),
+                index: Some(index),
+                change: Change::Exited(ran),
+            }];
+        }
+
+        let verdict = match failure {
+            Some(_) if self.policy.mode == RestartMode::Never => Verdict::Leave(Left::Failed),
+            Some(_) => self.policy.again(instance.quick_exits),
+            None => self.policy.restart_after(&exit, instance.quick_exits),
+        };
+
+        let outcome = if clean {
+            Outcome::Clean
+        } else {
+            Outcome::Failed
+        };
+
+        let (level, what) = match verdict {
+            Verdict::Restart(wait) => {
+                instance.due = Some(self.policy.due(now, wait));
+                (
+                    "warning",
+                    format!(
+                        "starting it again in {}",
+                        muru_config::format_duration(wait)
+                    ),
+                )
+            }
+            Verdict::Leave(left) => {
+                instance.left = Some(left);
+                (
+                    match left {
+                        Left::Exited | Left::Stopped => "info",
+                        Left::Failed => "error",
+                    },
+                    format!(
+                        "it is not started again (restart policy {})",
+                        self.policy.mode
+                    ),
+                )
+            }
+            Verdict::GiveUp => {
+                instance.left = Some(Left::Failed);
+                ("error", "it is not started again".to_owned())
+            }
+        };
+
+        instance.leftover = left_behind.map(|group| Leftover {
+            group,
+            killed: false,
+            kill_at: instance.due.unwrap_or(now + self.policy.delay),
+        });
+
+        let said = match failure {
+            Some(failure) => format!("{} and was stopped ({exit})", failure.what),
+            None => exit.to_string(),
+        };
+
+        let mut reports = vec![Report {
+            kind: self.spec.events.exited,
+            level,
+            message: format!(
+                "instance {index} {said}{}; {what}",
+                if left_behind.is_some() {
+                    ", leaving processes behind that are being stopped"
+                } else {
+                    ""
+                },
+            ),
+            outcome: Some(outcome),
+            index: Some(index),
+            change: Change::Exited(ran),
+        }];
+        reports.extend(self.loop_report(position, verdict, &said));
+        reports
+    }
+
+    /// Restart the instance at `position` by hand. Its process is asked
+    /// to stop, as a stop of the whole asks it, and killed with its
+    /// group if it is still there at `kill_at`; the check that sees it
+    /// gone starts it again, without the wait an exit of its own has
+    /// and without counting one. An instance with no process, waiting
+    /// for a start or left by the policy, is due at once and starts
+    /// with its count of quick exits cleared, which is how one the
+    /// policy gave up on is started again.
+    pub fn restart(&mut self, position: usize, kill_at: Instant) {
+        let instance = &mut self.instances[position];
+
+        match &instance.process {
+            Some(process) => {
+                // With no time to stop in, the stop signal is skipped:
+                // a process that takes it quickly would otherwise have
+                // stopped by itself before it was killed.
+
+                let at_once = kill_at <= Instant::now();
+
+                if at_once {
+                    process.force();
+                } else {
+                    process.stop(self.spec.stop_signal, self.spec.stop_group);
+                }
+
+                instance.asked = Some(Asked {
+                    kill_at,
+                    killed: at_once,
+                    at_once,
+                    why: Why::Restart,
+                });
+            }
+            None => {
+                instance.left = None;
+                instance.quick_exits = 0;
+                instance.due = Some(Instant::now());
+                instance.by_hand = true;
+            }
+        }
+    }
+
+    /// Start the instance at `position` now, if it has no process: one
+    /// that waits for a start, and one that is stopped or was left by
+    /// the policy, with its count of quick exits cleared. Says whether
+    /// there was anything to start.
+    pub fn start_instance(&mut self, position: usize) -> bool {
+        let instance = &mut self.instances[position];
+
+        if instance.process.is_some() {
+            return false;
+        }
+
+        instance.left = None;
+        instance.quick_exits = 0;
+        instance.due = Some(Instant::now());
+        instance.by_hand = true;
+        true
+    }
+
+    /// Ask the process of the instance at `position` to stop, for
+    /// `why`, to be killed with its group at `kill_at` if it is still
+    /// there. An instance with no process is stopped already: a start
+    /// that was due is no longer.
+    fn ask(&mut self, position: usize, kill_at: Instant, why: Why) {
+        let instance = &mut self.instances[position];
+
+        match &instance.process {
+            Some(process) => {
+                // A stop already asked for keeps the earlier of the two
+                // times, and takes the later reason.
+
+                // With no time to stop in, the stop signal is skipped and
+                // the process killed at once.
+
+                let at_once = kill_at <= Instant::now();
+                let already = instance.asked.as_ref().is_some_and(|asked| asked.killed);
+
+                let kill_at = match &instance.asked {
+                    Some(asked) => asked.kill_at.min(kill_at),
+                    None if at_once => kill_at,
+                    None => {
+                        process.stop(self.spec.stop_signal, self.spec.stop_group);
+                        kill_at
+                    }
+                };
+
+                if at_once && !already {
+                    process.force();
+                }
+
+                instance.asked = Some(Asked {
+                    kill_at,
+                    killed: already || at_once,
+                    at_once: at_once && !already,
+                    why,
+                });
+            }
+            None => {
+                instance.due = None;
+                instance.quick_exits = 0;
+                instance.removed = matches!(why, Why::Remove);
+
+                if !matches!(why, Why::Fail(_)) {
+                    instance.left = Some(Left::Stopped);
+                }
+            }
+        }
+    }
+
+    /// Stop the instance at `position` by hand: its process is asked to
+    /// stop and killed with its group at `kill_at`, and the instance
+    /// stays stopped until it is started by hand.
+    pub fn stop(&mut self, position: usize, kill_at: Instant) {
+        self.ask(position, kill_at, Why::Stop);
+    }
+
+    /// Stop the process of the instance at `position` for a failure it
+    /// did not show by exiting, which `failure` names as what the
+    /// instance did ("was not ready within 60s"): once it has gone the
+    /// policy judges a failure and a quick exit.
+    pub fn fail(&mut self, position: usize, kill_at: Instant, failure: String) {
+        if self.instances[position].process.is_some() {
+            let failure = Failure {
+                what: failure,
+                always_quick: true,
+            };
+            self.ask(position, kill_at, Why::Fail(failure));
+        }
+    }
+
+    /// Stop the process of the instance at `position` for its memory, as
+    /// `fail` does, with `failure` naming what it held (issue 1014): the
+    /// policy judges a failure, which counts as a quick exit only as any
+    /// exit does, within `stable_after` of the start, so one that leaks
+    /// slowly is started again after the first wait.
+    pub fn fail_for_memory(&mut self, position: usize, kill_at: Instant, failure: String) {
+        if self.instances[position].process.is_some() {
+            let failure = Failure {
+                what: failure,
+                always_quick: false,
+            };
+            self.ask(position, kill_at, Why::Fail(failure));
+        }
+    }
+
+    /// Add an instance after the last, to be started by the next check.
+    pub fn add(&mut self, spec: InstanceSpec) {
+        let index = self
+            .instances
+            .last()
+            .map_or(0, |instance| instance.index + 1);
+        let mut instance = Instance::new(index, spec);
+        instance.due = Some(Instant::now());
+        self.instances.push(instance);
+    }
+
+    /// Stop the last instance, as `stop` does, and forget it once it has
+    /// gone. Says whether there was one that is not already going.
+    pub fn remove_last(&mut self, kill_at: Instant) -> bool {
+        // One already asked to go is passed over, so that a second call
+        // takes the one before it.
+
+        let going = |instance: &Instance| {
+            instance.removed
+                || matches!(
+                    instance.asked,
+                    Some(Asked {
+                        why: Why::Remove,
+                        ..
+                    })
+                )
+        };
+
+        let Some(position) = self.instances.iter().rposition(|instance| !going(instance)) else {
+            return false;
+        };
+
+        self.ask(position, kill_at, Why::Remove);
+        true
+    }
+
+    /// Give the instance at `position` what its next process starts
+    /// with: the one it has, if any, runs on as it was started.
+    pub fn respecify(&mut self, position: usize, spec: InstanceSpec) {
+        if let Some(instance) = self.instances.get_mut(position) {
+            instance.spec = spec;
+        }
+    }
+
+    /// Give every instance the environment its next process starts
+    /// from, apart from its own variables.
+    pub fn set_env(&mut self, env: Vec<(String, String)>) {
+        self.spec.env = env;
+    }
+
+    /// Follow another policy from now on: the exits to come are judged
+    /// by it, and the waits already under way are left as they are.
+    pub fn set_policy(&mut self, policy: RestartPolicy) {
+        self.policy = policy;
+    }
+
+    /// Send a signal to the process of the instance at `position`, and
+    /// give its pid when it was sent. The process is checked to be the
+    /// instance's own first, by its pid and start time.
+    pub fn signal(&self, position: usize, signal: i32) -> Option<u32> {
+        let process = self.instances.get(position)?.process.as_ref()?;
+        let pid = process.own_pid()?;
+        signal_process(pid, signal).then_some(pid)
+    }
+
+    /// Supervise `instances`, indexed from 0, with none of them started:
+    /// each is stopped until `start_instance` is called for it.
+    pub fn idle(spec: Spec, policy: RestartPolicy, instances: Vec<InstanceSpec>) -> Self {
+        let instances = (0..)
+            .zip(instances)
+            .map(|(index, instance)| Instance {
+                left: Some(Left::Stopped),
+                ..Instance::new(index, instance)
+            })
+            .collect();
+
+        Self {
+            spec,
+            policy,
+            instances,
+            adopted: Vec::new(),
+        }
+    }
+
+    /// What makes a crash loop loud, after the quick exit or failed start
+    /// that `verdict` was given for, which `last` says as the exit's
+    /// report does: that the instance is crash looping, once, when its
+    /// quick exits in a row reach `CRASH_LOOP_AFTER` and it is still to
+    /// be started again, or that it has been given up on. Either names
+    /// the last exit, so that one stopped for memory or for not
+    /// answering says so there too (issue 1014).
+    fn loop_report(&self, position: usize, verdict: Verdict, last: &str) -> Option<Report> {
+        let instance = &self.instances[position];
+        let within = muru_config::format_duration(self.policy.stable_after);
+
+        match verdict {
+            Verdict::Restart(_) if instance.quick_exits == CRASH_LOOP_AFTER => Some(Report::new(
+                self.spec.events.crash_looping,
+                "error",
+                format!(
+                    "instance {} is crash looping: it has exited or failed to start {} times in \
+                     a row, each within {within} of starting, the last time because it {last}; it \
+                     is started again after waits of up to {}{}",
+                    instance.index,
+                    instance.quick_exits,
+                    muru_config::format_duration(self.policy.max_delay),
+                    match self.policy.give_up_after {
+                        Some(limit) => format!(", and left failed after {limit} in a row"),
+                        None => " until it stays up".to_owned(),
+                    }
+                ),
+            )),
+            Verdict::GiveUp => Some(Report::new(
+                self.spec.events.gave_up,
+                "error",
+                format!(
+                    "instance {} is left failed after exiting or failing to start {} times in a \
+                     row, each within {within} of starting (give_up_after = {}), the last time \
+                     because it {last}; a restart by hand starts it again",
+                    instance.index,
+                    instance.quick_exits,
+                    self.policy.give_up_after.unwrap_or(instance.quick_exits)
+                ),
+            )),
+            Verdict::Restart(_) | Verdict::Leave(_) => None,
+        }
     }
 
     /// What adoption found of each instance, in order; empty when this
@@ -1341,6 +2472,16 @@ impl Supervisor {
         futures::future::join_all(stops).await;
     }
 
+    /// Kill every instance's process and group, without waiting for
+    /// them to go, for instances no record will name.
+    pub fn kill_all(&self) {
+        for instance in &self.instances {
+            if let Some(process) = &instance.process {
+                process.force();
+            }
+        }
+    }
+
     /// Leave the instances running and forget them, for a daemon that
     /// detaches. What an instance that exited left running is killed
     /// here: the record has no place for it, so the next daemon would
@@ -1385,6 +2526,11 @@ mod tests {
         exited: "thing.exited",
         started: "thing.started",
         failed: "thing.failed",
+        crash_looping: "thing.crash_looping",
+        gave_up: "thing.gave_up",
+        stopped: "thing.stopped",
+        killed: "thing.killed",
+        daemonised: "thing.daemonised",
     };
 
     /// A specification whose instances run in `dir`.
@@ -1395,6 +2541,7 @@ mod tests {
             identity: None,
             log: dir.join("output.log"),
             relay: None,
+            sink: None,
             stop_signal: libc::SIGTERM,
             stop_group: false,
             events: EVENTS,
@@ -1540,9 +2687,11 @@ mod tests {
         assert_eq!(policy.backoff(2), Duration::from_secs(2));
         assert_eq!(policy.backoff(4), Duration::from_secs(8));
         assert_eq!(policy.backoff(5), Duration::from_secs(16));
-        assert_eq!(policy.backoff(6), Duration::from_secs(30));
-        assert_eq!(policy.backoff(9), Duration::from_secs(30));
-        assert_eq!(policy.backoff(500), Duration::from_secs(30));
+        assert_eq!(policy.backoff(0), Duration::from_secs(1));
+        assert_eq!(policy.backoff(6), Duration::from_secs(32));
+        assert_eq!(policy.backoff(7), Duration::from_secs(60));
+        assert_eq!(policy.backoff(9), Duration::from_secs(60));
+        assert_eq!(policy.backoff(500), Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1557,15 +2706,39 @@ mod tests {
         .await
         .unwrap();
 
-        for wait in [1, 2, 4] {
+        for wait in [1, 2, 4, 8] {
+            let exited = reports(&mut supervisor).await;
             assert_eq!(
-                reports(&mut supervisor).await,
-                [format!(
+                exited[0],
+                format!(
                     "thing.exited warning: instance 0 exited with exit status: 3; \
                      starting it again in {wait}s"
-                )]
+                )
             );
+
+            // The third quick exit in a row is a crash loop, said once.
+
+            match wait {
+                4 => assert_eq!(
+                    exited[1..],
+                    [
+                        "thing.crash_looping error: instance 0 is crash looping: it has exited \
+                      or failed to start 3 times in a row, each within 60s of starting, the \
+                      last time because it exited with exit status: 3; it is started again \
+                      after waits of up to 60s until it stays up"
+                    ]
+                ),
+                _ => assert_eq!(exited.len(), 1, "{exited:?}"),
+            }
+
             assert_eq!(supervisor.running(), 0);
+            let instance = supervisor.instances().next().unwrap();
+            assert_eq!(
+                instance.state(),
+                State::Backoff {
+                    wait: Duration::from_secs(wait)
+                }
+            );
 
             // Nothing happens until the whole wait has passed.
 
@@ -1580,6 +2753,8 @@ mod tests {
                     pids(&supervisor)[0]
                 )]
             );
+            let instance = supervisor.instances().next().unwrap();
+            assert_eq!(instance.state(), State::Running);
         }
 
         supervisor.stop_until(Instant::now()).await;
@@ -1618,6 +2793,777 @@ mod tests {
         let exited = reports(&mut supervisor).await;
         assert!(exited[0].ends_with("starting it again in 1s"), "{exited:?}");
 
+        // That exit was not a quick one, so the first quick exit after
+        // it waits as long, and the one after that twice as long.
+
+        for (waited, wait) in [(1, 1), (1, 2)] {
+            tokio::time::advance(Duration::from_secs(waited)).await;
+            assert!(reports(&mut supervisor).await[0].starts_with("thing.started"));
+            kill(pids(&supervisor)[0]);
+            let exited = reports(&mut supervisor).await;
+            assert!(
+                exited[0].ends_with(&format!("starting it again in {wait}s")),
+                "{exited:?}"
+            );
+        }
+
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    /// A policy other than the default one.
+    fn policy(mode: RestartMode, success_exit_codes: &[i32]) -> RestartPolicy {
+        RestartPolicy {
+            mode,
+            success_exit_codes: success_exit_codes.to_vec(),
+            ..RestartPolicy::default()
+        }
+    }
+
+    #[test]
+    fn an_exit_is_judged_by_the_policy_and_the_statuses_it_counts_as_clean() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let status = |code: i32| Exit::Status(ExitStatus::from_raw(code << 8));
+        let killed = Exit::Status(ExitStatus::from_raw(libc::SIGKILL));
+        let again = Verdict::Restart(Duration::from_secs(1));
+
+        // `always` starts the instance again whatever the exit.
+
+        let always = RestartPolicy::default();
+
+        for exit in [status(0), status(1), killed, Exit::Gone, Exit::RelayLost] {
+            assert_eq!(always.restart_after(&exit, 1), again, "{exit}");
+        }
+
+        // `on-failure` leaves a clean exit alone. A status not named, a
+        // signal, a process that is gone and a lost relay are failures.
+
+        let on_failure = policy(RestartMode::OnFailure, &[0, 3]);
+
+        for exit in [status(0), status(3)] {
+            assert_eq!(
+                on_failure.restart_after(&exit, 1),
+                Verdict::Leave(Left::Exited),
+                "{exit}"
+            );
+        }
+
+        for exit in [status(1), killed, Exit::Gone, Exit::RelayLost] {
+            assert_eq!(on_failure.restart_after(&exit, 1), again, "{exit}");
+        }
+
+        // `never` starts nothing again, and says which kind of exit it was.
+
+        let never = policy(RestartMode::Never, &[0]);
+        assert_eq!(
+            never.restart_after(&status(0), 1),
+            Verdict::Leave(Left::Exited)
+        );
+
+        for exit in [status(3), killed, Exit::Gone, Exit::RelayLost] {
+            assert_eq!(
+                never.restart_after(&exit, 1),
+                Verdict::Leave(Left::Failed),
+                "{exit}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_the_policy_does_not_follow_with_a_start_leaves_the_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            policy(RestartMode::OnFailure, &[0, 3]),
+            vec![
+                instance(&["/bin/sh", "-c", "exit 3"]),
+                instance(&["/bin/sh", "-c", "exit 1"]),
+            ],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        // Both exits may be seen by one check or by two.
+
+        let mut seen = Vec::new();
+
+        while seen.len() < 2 {
+            seen.extend(reports(&mut supervisor).await);
+        }
+
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "thing.exited info: instance 0 exited with exit status: 3; \
+                 it is not started again (restart policy on-failure)",
+                "thing.exited warning: instance 1 exited with exit status: 1; \
+                 starting it again in 1s",
+            ]
+        );
+
+        // The failure is started again; the clean exit never is, and the
+        // record says how it was left, for the next daemon.
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let started = reports(&mut supervisor).await;
+        assert!(
+            started[0].starts_with("thing.started info: instance 1 "),
+            "{started:?}"
+        );
+        let record = supervisor.record();
+        assert_eq!(record.instances[0].left, Some(Left::Exited));
+        assert_eq!(record.instances[0].pid, 0);
+        assert_eq!(record.instances[1].left, None);
+
+        // The next daemon leaves it so too.
+
+        let stopped = supervisor.record();
+        supervisor.stop_until(Instant::now()).await;
+        let mut adopted = Supervisor::adopt(
+            spec(dir.path()),
+            policy(RestartMode::OnFailure, &[0, 3]),
+            vec![
+                instance(&["/bin/sh", "-c", "exit 3"]),
+                instance(&["/bin/sleep", "600"]),
+            ],
+            &stopped,
+        )
+        .unwrap();
+        assert_eq!(adopted.adopted()[0], Adopted::Left(Left::Exited));
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let later = reports(&mut adopted).await;
+        assert!(
+            later.iter().all(|report| report.contains("instance 1 ")),
+            "{later:?}"
+        );
+        assert_eq!(adopted.record().instances[0].left, Some(Left::Exited));
+        adopted.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_under_never_leaves_the_instance_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            policy(RestartMode::Never, &[0]),
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        kill(pids(&supervisor)[0]);
+        assert_eq!(
+            reports(&mut supervisor).await,
+            [
+                "thing.exited error: instance 0 exited with signal: 9 (SIGKILL); \
+              it is not started again (restart policy never)"
+            ]
+        );
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(supervisor.check().await.is_empty());
+        assert_eq!(supervisor.running(), 0);
+        assert_eq!(supervisor.record().instances[0].left, Some(Left::Failed));
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_by_hand_stops_an_instance_and_starts_it_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy {
+                give_up_after: Some(1),
+                ..RestartPolicy::default()
+            },
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+        let first = pids(&supervisor)[0];
+
+        // The process is asked to stop, and the start in its place has
+        // no wait and counts no quick exit, soon as it was.
+
+        supervisor.restart(0, Instant::now() + STOP_WITHIN);
+        assert!(supervisor.instances().next().unwrap().stopping());
+        let mut seen = Vec::new();
+
+        while seen.len() < 2 {
+            seen.extend(reports(&mut supervisor).await);
+        }
+
+        let second = pids(&supervisor)[0];
+        assert_ne!(second, first);
+        assert_eq!(
+            seen,
+            [
+                "thing.exited info: instance 0 stopped for a restart \
+                 (exited with signal: 15 (SIGTERM))"
+                    .to_owned(),
+                format!("thing.started info: instance 0 started again (pid {second})"),
+            ]
+        );
+        let instance = supervisor.instances().next().unwrap();
+        assert_eq!((instance.quick_exits(), instance.stopping()), (0, false));
+
+        // An exit of its own is then the last the policy allows, and a
+        // restart by hand starts the instance it gave up on.
+
+        kill(second);
+        let exited = reports(&mut supervisor).await;
+        assert!(exited[1].starts_with("thing.gave_up error: "), "{exited:?}");
+        assert_eq!(
+            supervisor.instances().next().unwrap().state(),
+            State::Failed
+        );
+        supervisor.restart(0, Instant::now() + STOP_WITHIN);
+        let started = reports(&mut supervisor).await;
+        assert!(
+            started[0].starts_with("thing.started info: "),
+            "{started:?}"
+        );
+        let instance = supervisor.instances().next().unwrap();
+        assert_eq!(
+            (instance.state(), instance.quick_exits()),
+            (State::Running, 0)
+        );
+        assert_eq!(supervisor.record().instances[0].left, None);
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_by_hand_kills_an_instance_that_does_not_stop() {
+        // The instance ignores the stop signal, as does what it runs.
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut supervisor, first) = start_script(
+            dir.path(),
+            spec(dir.path()),
+            "trap '' TERM; touch ready; while :; do sleep 1; done",
+        )
+        .await;
+
+        supervisor.restart(0, Instant::now() + Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(supervisor.check().await.is_empty());
+        assert!(exists(first));
+
+        // When its time is up it is killed with its group, and started.
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut seen = Vec::new();
+
+        while seen.len() < 2 {
+            seen.extend(reports(&mut supervisor).await);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+
+        assert_eq!(
+            seen[0],
+            "thing.exited info: instance 0 stopped for a restart \
+             (exited with signal: 9 (SIGKILL))"
+        );
+        assert!(seen[1].starts_with("thing.started info: "), "{seen:?}");
+        wait_for("the group to go", || (!group_exists(first)).then_some(()));
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_is_started_and_stopped_by_hand_and_stays_as_it_was_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::idle(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![instance(&["/bin/sleep", "600"])],
+        );
+
+        // Nothing runs until it is started.
+
+        assert_eq!(
+            supervisor.instances().next().unwrap().state(),
+            State::Stopped
+        );
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(supervisor.check().await.is_empty());
+        assert_eq!(supervisor.record().instances[0].left, Some(Left::Stopped));
+        assert!(supervisor.start_instance(0));
+        let started = supervisor.check().await;
+        let pid = pids(&supervisor)[0];
+        assert_eq!(
+            started[0].message,
+            format!("instance 0 started (pid {pid})")
+        );
+        assert_eq!(started[0].change, Change::Started { again: false });
+        assert!(!supervisor.start_instance(0));
+
+        // A stop is not an exit of its own: nothing is counted and
+        // nothing starts in its place, however long it is left.
+
+        supervisor.stop(0, Instant::now() + STOP_WITHIN);
+        assert_eq!(
+            supervisor.instances().next().unwrap().state(),
+            State::Stopping
+        );
+        assert_eq!(
+            reports(&mut supervisor).await,
+            ["thing.stopped info: instance 0 stopped (exited with signal: 15 (SIGTERM))"]
+        );
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(supervisor.check().await.is_empty());
+        let stopped = supervisor.instances().next().unwrap();
+        assert_eq!(
+            (stopped.state(), stopped.quick_exits()),
+            (State::Stopped, 0)
+        );
+
+        // Started again by hand, it is under its policy as before.
+
+        assert!(supervisor.start_instance(0));
+        let started = supervisor.check().await;
+        assert!(
+            started[0]
+                .message
+                .starts_with("instance 0 started again (pid ")
+        );
+        assert_eq!(started[0].change, Change::Started { again: false });
+        kill(pids(&supervisor)[0]);
+        let exited = reports(&mut supervisor).await;
+        assert!(exited[0].ends_with("starting it again in 1s"), "{exited:?}");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let again = supervisor.check().await;
+        assert_eq!(again[0].change, Change::Started { again: true });
+
+        // A stop while it waits for a start cancels the start.
+
+        kill(pids(&supervisor)[0]);
+        assert!(reports(&mut supervisor).await[0].starts_with("thing.exited"));
+        supervisor.stop(0, Instant::now());
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(supervisor.check().await.is_empty());
+        assert_eq!(
+            supervisor.instances().next().unwrap().state(),
+            State::Stopped
+        );
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_that_does_not_stop_when_asked_is_killed_and_said_to_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut supervisor, pid) = start_script(
+            dir.path(),
+            spec(dir.path()),
+            "trap '' TERM; touch ready; while :; do sleep 1; done",
+        )
+        .await;
+
+        supervisor.stop(0, Instant::now() + Duration::from_secs(5));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(
+            reports(&mut supervisor).await,
+            [
+                "thing.killed warning: instance 0 did not stop in the time it had and was killed",
+                "thing.stopped info: instance 0 stopped (exited with signal: 9 (SIGKILL))",
+            ]
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let _ = supervisor.check().await;
+        wait_for("the group to go", || (!group_exists(pid)).then_some(()));
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test]
+    async fn the_lines_of_an_instance_go_to_whoever_takes_them_in_place_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&taken);
+        let mut supervisor = Supervisor::start(
+            Spec {
+                sink: Some(Sink(Arc::new(move |index, stderr, line| {
+                    into.lock().unwrap().push((index, stderr, line));
+                }))),
+                ..spec(dir.path())
+            },
+            RestartPolicy::default(),
+            vec![instance(&[
+                "/bin/sh",
+                "-c",
+                "echo to out; echo to error >&2; exec sleep 600",
+            ])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+
+        while taken.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "the lines never came");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut lines = taken.lock().unwrap().clone();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                (0, false, "to out".to_owned()),
+                (0, true, "to error".to_owned())
+            ]
+        );
+        assert!(!dir.path().join("output.log").exists());
+        let _ = supervisor.check().await;
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_or_a_restart_with_no_time_to_stop_in_kills_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![
+                instance(&["/bin/sleep", "600"]),
+                instance(&["/bin/sleep", "601"]),
+            ],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        // The stop signal is not sent first: the processes would stop on
+        // it, and are seen to have been killed.
+
+        supervisor.stop(0, Instant::now());
+        supervisor.restart(1, Instant::now());
+        let mut seen = Vec::new();
+
+        while seen.len() < 4 {
+            seen.extend(reports(&mut supervisor).await);
+        }
+
+        seen.sort();
+        assert_eq!(
+            seen[..2],
+            [
+                "thing.exited info: instance 1 stopped for a restart \
+                 (exited with signal: 9 (SIGKILL))",
+                "thing.killed warning: instance 0 was killed, as was asked",
+            ]
+        );
+        assert!(seen[2].starts_with("thing.started info: instance 1 started again"));
+        assert_eq!(
+            seen[3],
+            "thing.stopped info: instance 0 stopped (exited with signal: 9 (SIGKILL))"
+        );
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_stopped_for_a_failure_is_judged_as_one_that_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        // However long it ran, a failure is a quick exit.
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        supervisor.fail(
+            0,
+            Instant::now() + STOP_WITHIN,
+            "was not ready within 60s".to_owned(),
+        );
+
+        let failed = loop {
+            let reports = supervisor.check().await;
+
+            if !reports.is_empty() {
+                break reports;
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(
+            failed[0].message,
+            "instance 0 was not ready within 60s and was stopped \
+             (exited with signal: 15 (SIGTERM)); starting it again in 1s"
+        );
+        assert_eq!(
+            (failed[0].kind, failed[0].level, failed[0].outcome),
+            ("thing.exited", "warning", Some(Outcome::Failed))
+        );
+        assert_eq!(supervisor.instances().next().unwrap().quick_exits(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            supervisor.check().await[0].change,
+            Change::Started { again: true }
+        );
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    // Issue 1014: a stop for memory is a failure that counts as a quick
+    // exit only within stable_after of the start.
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_stopped_for_memory_is_a_quick_exit_only_when_it_was_quick() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        let failed = async |supervisor: &mut Supervisor| loop {
+            let reports = supervisor.check().await;
+
+            if !reports.is_empty() {
+                break reports;
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // One that leaks slowly is started again after the first wait,
+        // with no quick exit counted.
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let failure = "went over its hard limit of 200MB (pss 230MB)";
+        supervisor.fail_for_memory(0, Instant::now() + STOP_WITHIN, failure.to_owned());
+        let reports = failed(&mut supervisor).await;
+        assert_eq!(
+            reports[0].message,
+            format!(
+                "instance 0 {failure} and was stopped (exited with signal: 15 (SIGTERM)); \
+                 starting it again in 1s"
+            )
+        );
+        assert_eq!(reports[0].outcome, Some(Outcome::Failed));
+        assert_eq!(supervisor.instances().next().unwrap().quick_exits(), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            supervisor.check().await[0].change,
+            Change::Started { again: true }
+        );
+
+        // One that reaches its limit soon after it starts is a quick exit.
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        supervisor.fail_for_memory(0, Instant::now() + STOP_WITHIN, failure.to_owned());
+        failed(&mut supervisor).await;
+        assert_eq!(supervisor.instances().next().unwrap().quick_exits(), 1);
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instances_are_added_after_the_last_and_removed_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy::default(),
+            vec![instance(&["/bin/sleep", "600"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+        let first = pids(&supervisor)[0];
+
+        supervisor.add(instance(&["/bin/sleep", "601"]));
+        supervisor.add(instance(&["/bin/sleep", "602"]));
+        let started = supervisor.check().await;
+        assert_eq!(started.len(), 2);
+        assert!(started[1].message.starts_with("instance 2 started (pid "));
+        assert_eq!(supervisor.running(), 3);
+
+        // The highest numbered go first, and the others are untouched.
+
+        assert!(supervisor.remove_last(Instant::now() + STOP_WITHIN));
+        assert!(supervisor.remove_last(Instant::now() + STOP_WITHIN));
+        let mut seen = Vec::new();
+
+        while seen.len() < 2 {
+            seen.extend(reports(&mut supervisor).await);
+        }
+
+        seen.sort();
+        assert!(
+            seen[0].starts_with("thing.stopped info: instance 1 stopped"),
+            "{seen:?}"
+        );
+        assert!(
+            seen[1].starts_with("thing.stopped info: instance 2 stopped"),
+            "{seen:?}"
+        );
+        assert_eq!(pids(&supervisor), [first]);
+        assert_eq!(supervisor.record().instances.len(), 1);
+
+        // The next one added takes the index after the last that is left.
+
+        supervisor.add(instance(&["/bin/sleep", "603"]));
+        assert!(
+            supervisor.check().await[0]
+                .message
+                .starts_with("instance 1 started (pid ")
+        );
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_program_that_puts_itself_in_the_background_is_named_and_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("bin");
+        std::fs::create_dir(&marker).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", marker.join("sleep")).unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy {
+                foreground: true,
+                ..RestartPolicy::default()
+            },
+            vec![instance(&["/bin/sh", "-c", "bin/sleep 600 & exit 0"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+        let group = pids(&supervisor)[0];
+
+        let said = reports(&mut supervisor).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(
+                "thing.daemonised error: instance 0 put itself in the background: it exited \
+                 with exit status: 0 at once and left processes running"
+            ),
+            "{said:?}"
+        );
+        assert_eq!(
+            supervisor.instances().next().unwrap().state(),
+            State::Failed
+        );
+
+        // What it left is stopped, and nothing is started beside it.
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(supervisor.check().await.is_empty());
+        wait_for("the group to go", || (!group_exists(group)).then_some(()));
+        assert_eq!(supervisor.running(), 0);
+        supervisor.stop_until(Instant::now()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_is_lengthened_at_random_by_no_more_than_its_part() {
+        let policy = RestartPolicy {
+            jitter: 0.1,
+            ..RestartPolicy::default()
+        };
+        let now = Instant::now();
+        let wait = Duration::from_secs(60);
+        let dues: Vec<Duration> = (0..200)
+            .map(|_| policy.due(now, wait).duration_since(now))
+            .collect();
+
+        assert!(
+            dues.iter()
+                .all(|due| *due >= wait && *due <= wait.mul_f32(1.1))
+        );
+        assert!(dues.iter().any(|due| *due != dues[0]));
+        assert_eq!(RestartPolicy::default().due(now, wait), now + wait);
+    }
+
+    #[test]
+    fn a_start_that_failed_is_tried_again_as_the_policy_says() {
+        let waits = |policy: &RestartPolicy| {
+            (1..=8)
+                .map(|failed| policy.retry_after(failed).map(|wait| wait.as_secs()))
+                .collect::<Vec<_>>()
+        };
+
+        // Without end by default, the wait doubling to a minute.
+
+        assert_eq!(
+            waits(&RestartPolicy::default()),
+            [1, 2, 4, 8, 16, 32, 60, 60].map(Some)
+        );
+
+        // To the count the policy gives up at, and never under `never`.
+
+        let gives_up = RestartPolicy {
+            give_up_after: Some(3),
+            ..RestartPolicy::default()
+        };
+        assert_eq!(waits(&gives_up)[..4], [Some(1), Some(2), None, None]);
+        assert_eq!(waits(&policy(RestartMode::Never, &[0])), [None; 8]);
+        assert_eq!(waits(&policy(RestartMode::OnFailure, &[0]))[0], Some(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_that_keeps_exiting_is_given_up_on_when_the_policy_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut supervisor = Supervisor::start(
+            spec(dir.path()),
+            RestartPolicy {
+                give_up_after: Some(2),
+                ..RestartPolicy::default()
+            },
+            vec![instance(&["/bin/sh", "-c", "exit 3"])],
+            STOP_WITHIN,
+        )
+        .await
+        .unwrap();
+
+        let exited = reports(&mut supervisor).await;
+        assert!(exited[0].ends_with("starting it again in 1s"), "{exited:?}");
+        assert_eq!(exited[0].split(' ').nth(1), Some("warning:"));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(reports(&mut supervisor).await[0].starts_with("thing.started"));
+
+        // The second quick exit in a row is the last: the exit counts as
+        // a failure, and the instance is left failed for good.
+
+        let exited: Vec<Report> = loop {
+            let reports = supervisor.check().await;
+
+            if !reports.is_empty() {
+                break reports;
+            }
+
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(exited[0].outcome, Some(Outcome::Failed));
+        assert_eq!(
+            exited
+                .iter()
+                .map(|report| format!("{} {}: {}", report.kind, report.level, report.message))
+                .collect::<Vec<_>>(),
+            [
+                "thing.exited error: instance 0 exited with exit status: 3; \
+                 it is not started again",
+                "thing.gave_up error: instance 0 is left failed after exiting or failing to \
+                 start 2 times in a row, each within 60s of starting (give_up_after = 2), the \
+                 last time because it exited with exit status: 3; a restart by hand starts it \
+                 again",
+            ]
+        );
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(supervisor.check().await.is_empty());
+        let instance = supervisor.instances().next().unwrap();
+        assert_eq!(instance.state(), State::Failed);
+        assert_eq!(instance.quick_exits(), 2);
+        assert_eq!(supervisor.record().instances[0].left, Some(Left::Failed));
         supervisor.stop_until(Instant::now()).await;
     }
 
@@ -1965,6 +3911,7 @@ mod tests {
                     pid: *pid,
                     started_unix_ms: if *pid == 0 { 0 } else { now },
                     quick_exits: 2,
+                    left: None,
                     start_time: start_time(*pid).unwrap_or(0),
                     relay_pid: 0,
                     relay_start_time: 0,
@@ -2041,16 +3988,21 @@ mod tests {
         assert_eq!(supervisor.running(), 3);
 
         // The exits in a row carry on from the record: with two behind
-        // it, an instance's next exit waits as the third does.
+        // it, an instance's next exit waits as the third does, and is
+        // the one that makes a crash loop.
 
         kill(now[1]);
+        let exited = reports(&mut supervisor).await;
         assert_eq!(
-            reports(&mut supervisor).await,
-            [
-                "thing.exited warning: instance 1 exited with signal: 9 (SIGKILL); \
-              starting it again in 4s"
-            ]
+            exited[0],
+            "thing.exited warning: instance 1 exited with signal: 9 (SIGKILL); \
+             starting it again in 4s"
         );
+        assert!(
+            exited[1].starts_with("thing.crash_looping error: instance 1 is crash looping: "),
+            "{exited:?}"
+        );
+        assert_eq!(exited.len(), 2);
 
         // An adopted process that exits is seen to be gone and started
         // again as a child.
@@ -2058,8 +4010,8 @@ mod tests {
         survivor.kill().unwrap();
         survivor.wait().unwrap();
         assert_eq!(
-            reports(&mut supervisor).await,
-            ["thing.exited warning: instance 0 is gone; starting it again in 4s"]
+            reports(&mut supervisor).await[0],
+            "thing.exited warning: instance 0 is gone; starting it again in 4s"
         );
         tokio::time::advance(Duration::from_secs(4)).await;
         assert_eq!(supervisor.check().await.len(), 2);
@@ -2191,8 +4143,8 @@ mod tests {
         // signals nothing: the bystander runs on.
 
         assert_eq!(
-            reports(&mut supervisor).await,
-            ["thing.exited warning: instance 0 is gone; starting it again in 4s"]
+            reports(&mut supervisor).await[0],
+            "thing.exited warning: instance 0 is gone; starting it again in 4s"
         );
         supervisor.stop_until(Instant::now()).await;
         assert_eq!(bystander.try_wait().unwrap(), None);
