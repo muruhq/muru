@@ -624,7 +624,6 @@ async fn spawn_relay(
         .arg(format!("run {id}"))
         .arg("--stop-signal")
         .arg(libc::SIGTERM.to_string())
-        .arg("--stop-group")
         .arg("--")
         .args(&prepared.argv)
         .current_dir(&prepared.cwd)

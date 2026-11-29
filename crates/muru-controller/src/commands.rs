@@ -1245,8 +1245,9 @@ async fn supervise(
             _ = child.wait(), if !exited && (stopping.is_some() || !streams_open) => {
                 exited = true;
 
-                if stopping.is_none() {
-                    break;
+                match &stopping {
+                    Some(stopping) => stopping.leader_gone(pid),
+                    None => break,
                 }
             }
             () = sleep_until(kill_at), if kill_at.is_some() => {
@@ -1334,9 +1335,12 @@ fn command_run(
     }
 }
 
-/// A stop of the command under way: its session has been sent SIGTERM,
-/// and is sent SIGKILL at the end of the grace period if anything is left
-/// of it by then.
+/// A stop of the command under way (issue 1016): its own process has
+/// been sent SIGTERM, what is left of its session is sent SIGTERM once
+/// that process has gone, and the session is sent SIGKILL at the end of
+/// the grace period if anything is left of it by then. A worker's main
+/// process so stops its pool itself, as it would as a container's only
+/// process, and a shell's children are still asked to stop.
 struct Stopping {
     /// When the session is sent SIGKILL.
     kill_at: tokio::time::Instant,
@@ -1345,13 +1349,25 @@ struct Stopping {
 }
 
 impl Stopping {
-    /// Send the command's session SIGTERM and start the grace period.
+    /// Send the command's own process SIGTERM and start the grace period.
     fn start(pid: u32, child: &mut tokio::process::Child, grace: Duration) -> Self {
-        signal_session(pid, child, libc::SIGTERM);
+        if pid == 0 {
+            let _ = child.start_kill();
+        } else {
+            crate::host::signal_process(pid, libc::SIGTERM);
+        }
 
         Stopping {
             kill_at: tokio::time::Instant::now() + grace,
             killed_at: None,
+        }
+    }
+
+    /// The command's own process has been reaped: send what is left of
+    /// its session SIGTERM, unless it has been killed already.
+    fn leader_gone(&self, pid: u32) {
+        if self.killed_at.is_none() && session_left(pid) {
+            crate::host::signal_group(pid, libc::SIGTERM);
         }
     }
 
@@ -2343,6 +2359,44 @@ mod tests {
             last.message.contains("muructl got SIGTERM"),
             "{}",
             last.message
+        );
+        assert!(gone(pid).await);
+    }
+
+    #[tokio::test]
+    async fn sigterm_goes_to_the_command_first_and_to_its_session_once_it_has_gone() {
+        // Issue 1016: a worker's main process stops its pool itself, so a
+        // member of its session hears of the stop only once it has gone.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let heard = dir.path().join("heard");
+        let member = dir.path().join("member.pid");
+        let script = format!(
+            "trap 'echo command >> {heard}; sleep 0.5; echo command-done >> {heard}; exit 0' TERM; \
+             sh -c 'trap \"echo member >> {heard}; exit 0\" TERM; echo $$ > {member}; \
+             while :; do sleep 0.1; done' & \
+             while :; do sleep 0.1; done",
+            heard = heard.display(),
+            member = member.display(),
+        );
+        let running = run_with_grace(
+            prepared(&["sh", "-c", &script], dir.path().join("r1.log")),
+            recorded(),
+            LONG_GRACE,
+        )
+        .expect("started");
+        let pid = pid_in(&member).await;
+
+        running.stopper.stop("muructl got SIGTERM");
+        let messages = tokio::time::timeout(ENDS_IN, collect(running.output))
+            .await
+            .expect("the run ended before the grace period did");
+
+        let last = messages.last().expect("a last message");
+        assert_eq!(last.exit_code, 0, "{}", last.message);
+        assert_eq!(
+            std::fs::read_to_string(&heard).expect("what was heard"),
+            "command\ncommand-done\nmember\n"
         );
         assert!(gone(pid).await);
     }

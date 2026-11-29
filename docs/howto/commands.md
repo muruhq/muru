@@ -195,10 +195,13 @@ JSON lines (see [JSON output](../reference/json-output.md)).
 ## Stopping a command
 
 Interrupting `muructl`, with Ctrl-C or by closing the session it runs in,
-stops the command: it gets SIGTERM and, once its stop grace has passed,
-SIGKILL, along with anything it started. A command past its `timeout` is
-stopped the same way, and `muructl` says so and exits with the command's status, or with 1
-when the command exits with 0 once stopped. So is a command that runs
+stops the command: the command's own process gets SIGTERM, anything it
+started gets SIGTERM once that process has ended, and whatever is left
+gets SIGKILL once the stop grace has passed. A worker's main process so
+stops its pool of processes itself, as it does when it runs on its own.
+A command past its `timeout` is stopped the same way, and `muructl` says
+so and exits with the command's status, or with 1 when the command exits
+with 0 once stopped. So is a command that runs
 through the daemon, `muructl run` or `muructl serve` when that shuts down,
 inside its shutdown budget when it has one. A second Ctrl-C or SIGTERM to
 a `muructl run` in development, while it waits for them, kills those

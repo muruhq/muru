@@ -454,7 +454,8 @@ struct RelayRunArgs {
     #[arg(long, value_name = "NUMBER", default_value_t = libc::SIGTERM)]
     stop_signal: i32,
 
-    /// Send the stop signal to the process's whole group.
+    /// Send the stop signal to the process's whole group, rather than to
+    /// the process and, once it has gone, to what is left of its group.
     #[arg(long)]
     stop_group: bool,
 
