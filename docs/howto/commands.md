@@ -51,6 +51,7 @@ inputs.target = { default = "s3://backups/shop" }
 | `env` | Environment variables for this command, over the release's |
 | `inputs.NAME` | An input the command takes (see below) |
 | `timeout` | How long it may run before it is stopped, such as `10m`; no limit when absent |
+| `stop_timeout` | How long it has after SIGTERM, when it is stopped, before it is killed, such as `30s`; `10s` when absent (see [stopping a command](#stopping-a-command)) |
 | `exclusive` | `true` to run one at a time for the application: a run asked for while one is under way is refused |
 | `schedule` | When the daemon runs the command by itself: see [schedules](#schedules) |
 | `before_fork` | `true` makes the command a gate the release's start runs once its host has preloaded and before its workers fork: see [gates](migrations.md#gates) |
@@ -194,9 +195,9 @@ JSON lines (see [JSON output](../reference/json-output.md)).
 ## Stopping a command
 
 Interrupting `muructl`, with Ctrl-C or by closing the session it runs in,
-stops the command: it gets SIGTERM and, ten seconds later, SIGKILL, along
-with anything it started. A command past its `timeout` is stopped the same
-way, and `muructl` says so and exits with the command's status, or with 1
+stops the command: it gets SIGTERM and, once its stop grace has passed,
+SIGKILL, along with anything it started. A command past its `timeout` is
+stopped the same way, and `muructl` says so and exits with the command's status, or with 1
 when the command exits with 0 once stopped. So is a command that runs
 through the daemon, `muructl run` or `muructl serve` when that shuts down,
 inside its shutdown budget when it has one. A second Ctrl-C or SIGTERM to
@@ -204,6 +205,33 @@ a `muructl run` in development, while it waits for them, kills those
 commands at once. Something it started that has left its session, as a
 daemon does, is not stopped. A long command that should not depend on the
 session is run [detached](#running-a-long-command-detached).
+
+The stop grace is ten seconds unless the command sets `stop_timeout`, as a
+worker that finishes its current task before it exits does:
+
+```toml
+[tool.muru.commands.worker]
+description = "Process background tasks"
+run = ["celery", "-A", "shop", "worker", "--loglevel", "info"]
+stop_timeout = "25s"
+```
+
+`--stop-timeout` on `muructl command run` sets the grace for one run, in
+place of the command's `stop_timeout`, and `muructl exec` takes it for a
+one-off command, which has no table to set it in:
+
+```console
+$ muructl exec shop --stop-timeout 1m -- python manage.py rebuild_index
+```
+
+The grace is the same however the command is stopped, by Ctrl-C, a
+signal, its `timeout`, `muructl command stop` or a shutdown, and wherever
+it runs. A shutdown with a budget kills what is left at the end of the
+budget, if that comes first. When `muructl command run` is a container's
+main process, keep the grace inside what the platform gives the container
+to stop after its SIGTERM, such as a Kubernetes pod's
+`terminationGracePeriodSeconds` (30 seconds by default), since the
+platform's SIGKILL ends `muructl` and the command together.
 
 When `muructl` runs the command itself, because nothing serves the
 project, Ctrl-C, SIGTERM or the SIGHUP of its terminal closing stops the
@@ -254,7 +282,7 @@ $ muructl command logs 42 --follow
 
 `--lines N` changes how many lines come first and `--no-timestamps`
 leaves the times off. `muructl command stop 42` stops a run under way as
-its timeout would: SIGTERM, then SIGKILL ten seconds later. It stops a
+its timeout would: SIGTERM, then SIGKILL once its stop grace has passed. It stops a
 run whose caller is waiting for it as well.
 
 `muructl command runs shop` lists the runs of the application's commands

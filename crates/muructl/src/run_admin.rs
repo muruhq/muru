@@ -1874,12 +1874,14 @@ impl Admin for Service {
         let release = state
             .target(&request.app, &request.release)
             .map_err(Status::not_found)?;
+        let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
         let command = muru_controller::commands::CommandRequest::from_message(request)
             .map_err(Status::invalid_argument)?;
 
         let output = crate::project_commands::run(
             &state.command_context(release),
             command,
+            stop_timeout,
             Arc::new(crate::project_commands::Printed {
                 logs: state.logs.clone(),
             }),

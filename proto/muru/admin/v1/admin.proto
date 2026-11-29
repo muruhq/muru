@@ -1853,6 +1853,7 @@ message RunCommandRequest {
   map<string, string> inputs = 5;   // the declared command's inputs, by name
   map<string, string> secret_inputs = 6;  // inputs taken from a secret store, as STORE/KEY
   bool detach = 7;                  // start the run and answer with its id at once; it outlives the caller
+  uint64 stop_timeout_ms = 8;       // the grace after SIGTERM before a stopped run is killed; 0: the command's own
 }
 
 message ListCommandsRequest {

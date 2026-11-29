@@ -187,6 +187,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
         identity: None,
         log: None,
         timeout: None,
+        stop_timeout: muru_controller::commands::STOP_GRACE,
         declared: None,
         exclusive: false,
         inputs: String::new(),
@@ -240,14 +241,22 @@ impl Record for Printed {
 
 /// Start a command of the project and stream what it writes, for the
 /// admin socket of a development run or `muructl serve`, keeping it among
-/// the commands under way that the process's shutdown stops.
+/// the commands under way that the process's shutdown stops. A grace the
+/// run names is used in place of the command's own.
 pub fn run(
     context: &Context,
     request: CommandRequest,
+    stop_timeout: Option<std::time::Duration>,
     record: Arc<dyn Record>,
     underway: &muru_controller::commands::Underway,
 ) -> Result<tokio::sync::mpsc::Receiver<muru_proto::admin::v1::CommandOutput>, String> {
-    underway.run(prepare(context, request)?, record)
+    let mut prepared = prepare(context, request)?;
+
+    if let Some(grace) = stop_timeout {
+        prepared.stop_timeout = grace;
+    }
+
+    underway.run(prepared, record)
 }
 
 /// How a command finds the project when it runs on its own: the few

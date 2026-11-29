@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS runs (
     exclusive INTEGER NOT NULL,
     inputs TEXT NOT NULL,
     timeout_ms INTEGER NOT NULL,
+    stop_timeout_ms INTEGER NOT NULL DEFAULT 0,
     started_unix_ms INTEGER NOT NULL,
     ended_unix_ms INTEGER NOT NULL DEFAULT 0,
     exit_code INTEGER NOT NULL DEFAULT 0,
@@ -218,7 +219,7 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 const EVENT_RETENTION: u64 = 10_000;
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop those past retention. A time ahead of the clock is
@@ -320,7 +321,9 @@ impl Store {
         // version 24 the last event recorded from each release's host
         // (issue 982), and version 25 the services of applied files
         // (issue 486), and version 26 what is kept of an application's
-        // services across its releases (issue 488).
+        // services across its releases (issue 488), and version 27 each
+        // run's grace after SIGTERM (issue 997), added to an older table
+        // here.
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -1860,8 +1863,8 @@ impl Store {
 
             connection.execute(
                 "INSERT INTO runs (app, name, release, trigger, requested_by, detached, \
-                 exclusive, inputs, timeout_ms, started_unix_ms, secrets) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 exclusive, inputs, timeout_ms, started_unix_ms, secrets, stop_timeout_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     run.app,
                     run.name,
@@ -1874,6 +1877,7 @@ impl Store {
                     run.timeout_ms as i64,
                     run.started_unix_ms as i64,
                     run.secrets,
+                    run.stop_timeout_ms as i64,
                 ],
             )?;
             Ok(Ok(connection.last_insert_rowid() as u64))
@@ -2233,8 +2237,14 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 
 /// Add the identity columns of version 4, the priority of version 9, the
 /// access log choice of version 11 and the data directory of version 21
-/// to an applications table that predates them.
+/// to an applications table that predates them, and a run's grace after
+/// SIGTERM of version 27 to a runs table that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
+    add_columns(
+        connection,
+        "runs",
+        &[("stop_timeout_ms", "INTEGER NOT NULL DEFAULT 0")],
+    )?;
     add_columns(
         connection,
         "apps",
@@ -2341,7 +2351,7 @@ fn number_releases(connection: &Connection) -> Result<(), StoreError> {
 /// The columns a run is read from, in `run_from_row`'s order.
 const RUN_COLUMNS: &str = "id, app, name, release, trigger, requested_by, detached, exclusive, \
      inputs, timeout_ms, started_unix_ms, ended_unix_ms, exit_code, ok, message, pid, start_time, \
-     relay_pid, relay_start_time, stopping, secrets";
+     relay_pid, relay_start_time, stopping, secrets, stop_timeout_ms";
 
 /// A run from a row of `RUN_COLUMNS`.
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
@@ -2367,6 +2377,7 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         relay_start_time: row.get::<_, i64>(18)? as u64,
         stopping: row.get(19)?,
         secrets: row.get(20)?,
+        stop_timeout_ms: row.get::<_, i64>(21)? as u64,
     })
 }
 

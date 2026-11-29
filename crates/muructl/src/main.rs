@@ -6295,15 +6295,12 @@ async fn run_with(
     // and none is left running.
 
     let (verb, commands_deadline) = match &serve {
-        Some(mode) => ("serve", Instant::now() + mode.shutdown.budget),
+        Some(mode) => ("serve", Some(Instant::now() + mode.shutdown.budget)),
         None if muru_controller::shutdown::is_main_process() => (
             "run",
-            Instant::now() + muru_controller::shutdown::DEFAULT_BUDGET,
+            Some(Instant::now() + muru_controller::shutdown::DEFAULT_BUDGET),
         ),
-        None => (
-            "run",
-            Instant::now() + muru_controller::commands::STOP_GRACE,
-        ),
+        None => ("run", None),
     };
 
     let mut stopping_commands = {
@@ -6313,7 +6310,7 @@ async fn run_with(
             commands
                 .stop_all(
                     &format!("muructl {verb} shut down"),
-                    commands_deadline.into(),
+                    commands_deadline.map(Into::into),
                 )
                 .await;
         })

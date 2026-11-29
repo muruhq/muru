@@ -8101,6 +8101,12 @@ pub struct CommandTable {
     /// limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
+    /// How long a run that is stopped, at its `timeout`, by a signal or
+    /// by what runs it shutting down, has after SIGTERM before it is
+    /// killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10s"))]
+    pub stop_timeout: Option<String>,
     /// Run one at a time for the application: a run asked for while one is
     /// under way is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
