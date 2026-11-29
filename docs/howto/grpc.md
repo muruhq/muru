@@ -115,6 +115,10 @@ When the client cancels a call or goes away, an asynchronous handler's
 task is cancelled and a synchronous handler's `context.is_active()`
 becomes false.
 
+With `tracing = true`, each call is recorded by wrapture as the root of
+its tree, joining a `traceparent` the client sends in its metadata (see
+the [tracing guide](tracing.md#grpc-calls)).
+
 ## Health and reflection
 
 The edge answers the standard health service, `grpc.health.v1.Health`,

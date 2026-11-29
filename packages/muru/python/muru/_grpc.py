@@ -8,6 +8,13 @@ messages on a ``grpc`` scope, which `Dispatcher` runs: synchronous
 handlers on the mount's threads, asynchronous ones on the worker's event
 loop. grpcio provides the status codes and the generated code's imports;
 its own server never runs in a worker.
+
+With tracing on, each call records as a ``server`` boundary, the root of
+its tree (issue 856): opened on the handler's task or thread, around
+reading the requests, running the handler and writing the responses,
+with the status it ends with as ``code``. An ``abort()`` is control
+flow, recorded by its code; an exception the handler lets escape is the
+boundary's failure.
 """
 
 from __future__ import annotations
@@ -27,9 +34,10 @@ from collections.abc import (
     MutableMapping,
 )
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, NamedTuple, NoReturn, TypeVar
 
-from muru import _asgi
+from muru import _asgi, _tracing
 from muru import logging as muru_logging
 
 try:
@@ -194,6 +202,7 @@ class Dispatcher:
             thread_name_prefix="muru-grpc",
             initializer=_asgi._name_thread,
         )
+        self.boundary = _tracing.grpc_boundary()
 
     async def __call__(self, scope: MutableMapping[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "grpc":
@@ -207,7 +216,16 @@ class Dispatcher:
             await send({"type": "http.response.body", "body": b"This serves gRPC calls only.\n"})
             return
 
-        await Call(scope, receive, send).run(self.server, self.executor)
+        await Call(scope, receive, send, self.boundary).run(self.server, self.executor)
+
+
+class Untraced:
+    """The boundary of a call when the release is not traced: nothing."""
+
+    block: AbstractContextManager[Any] = nullcontext()
+
+    def ended(self, code: str) -> None:
+        """Record nothing."""
 
 
 class Aborted(Exception):
@@ -222,13 +240,17 @@ class Call:
         scope: MutableMapping[str, Any],
         receive: Callable[[], Awaitable[dict[str, Any]]],
         send: Callable[[dict[str, Any]], Awaitable[None]],
+        boundary: _tracing.GrpcBoundaries | None = None,
     ) -> None:
         self.loop = asyncio.get_running_loop()
         self.path: str = scope["path"]
         self.metadata = decode_metadata(scope["headers"])
         extensions = scope.get("extensions") or {}
         self.deadline: float | None = (extensions.get("muru") or {}).get("deadline")
-        self.peer = describe_peer(scope.get("client"))
+        client = scope.get("client")
+        self.peer = describe_peer(client)
+        self.client: str | None = client[0] if client else None
+        self.boundary = boundary
         self.receive = receive
         self.send = send
         self.requests: asyncio.Queue[bytes | None] = asyncio.Queue()
@@ -249,6 +271,11 @@ class Call:
         handler = server.handler(self.path, self.metadata)
 
         if handler is None:
+            traced = self.traced()
+
+            with traced.block:
+                traced.ended(grpc.StatusCode.UNIMPLEMENTED.name)
+
             await self.finish(grpc.StatusCode.UNIMPLEMENTED, f"Method not found: {self.path}")
             return
 
@@ -293,6 +320,22 @@ class Call:
         if self.code is None or self.code is grpc.StatusCode.OK:
             self.code = grpc.StatusCode.UNKNOWN
             self.details = f"Exception calling application: {error}"
+
+    def traced(self) -> _tracing.GrpcBoundary | Untraced:
+        """Return the call's boundary, which records nothing when it is not traced."""
+
+        if self.boundary is None:
+            return Untraced()
+
+        return self.boundary(self.path, self.metadata, self.client)
+
+    def failing_code(self) -> grpc.StatusCode:
+        """Return the status an exception the handler lets escape ends the call with."""
+
+        if self.code is None or self.code is grpc.StatusCode.OK:
+            return grpc.StatusCode.UNKNOWN
+
+        return self.code
 
     # The request side: the pump reads ahead of the handler, so the end
     # of the call is noticed while the handler runs.
@@ -451,54 +494,103 @@ class Call:
     # Running the handler.
 
     async def invoke(self, handler: Any, behaviour: Callable[..., Any]) -> None:
-        """Run an asynchronous handler on the loop."""
+        """Run an asynchronous handler on the loop, inside the call's boundary."""
+
+        cancelled: asyncio.CancelledError | None = None
+        traced = self.traced()
+
+        try:
+            with traced.block:
+                try:
+                    await self.handle(handler, behaviour)
+                except Aborted:
+                    pass
+                except asyncio.CancelledError as error:
+                    # The client went away: the call ends cancelled, which
+                    # is not the handler failing.
+
+                    if not self.cancelled:
+                        traced.ended(self.failing_code().name)
+                        raise
+
+                    cancelled = error
+                except BaseException:
+                    traced.ended(self.failing_code().name)
+                    raise
+
+                traced.ended(self.outcome()[0].name)
+        except Exception as error:
+            self.failed(error)
+
+        if cancelled is not None:
+            raise cancelled
+
+    async def handle(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+        """Read the requests, run an asynchronous handler and write its responses."""
 
         context = AioServicerContext(self, handler)
 
+        if handler.request_streaming:
+            request: Any = self.request_stream(handler)
+        else:
+            request = await self.unary_request(handler)
+
+        result = behaviour(request, context)
+
+        if not handler.response_streaming:
+            await self.respond(handler, await result)
+        elif inspect.isasyncgen(result):
+            async for response in result:
+                await self.write(handler, response)
+        else:
+            # A coroutine that writes with context.write().
+
+            await result
+
+    def invoke_sync(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+        """Run a synchronous handler, on one of the mount's threads.
+
+        The call's boundary is opened on that thread, since the executor
+        does not carry the loop's context across.
+        """
+
+        traced = self.traced()
+
         try:
-            if handler.request_streaming:
-                request: Any = self.request_stream(handler)
-            else:
-                request = await self.unary_request(handler)
+            with traced.block:
+                try:
+                    self.handle_sync(handler, behaviour)
+                except Aborted:
+                    pass
+                except BaseException:
+                    traced.ended(self.failing_code().name)
+                    raise
 
-            result = behaviour(request, context)
-
-            if not handler.response_streaming:
-                await self.respond(handler, await result)
-            elif inspect.isasyncgen(result):
-                async for response in result:
-                    await self.write(handler, response)
-            else:
-                # A coroutine that writes with context.write().
-
-                await result
+                traced.ended(self.outcome()[0].name)
         except Exception as error:
             self.failed(error)
 
-    def invoke_sync(self, handler: Any, behaviour: Callable[..., Any]) -> None:
-        """Run a synchronous handler, on one of the mount's threads."""
+    def handle_sync(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+        """Read the requests, run a synchronous handler and write its responses."""
 
         context = ServicerContext(self, handler)
 
-        try:
-            if handler.request_streaming:
-                request: Any = self.sync_requests(handler)
-            else:
-                request = self.wait(self.unary_request(handler))
+        if handler.request_streaming:
+            request: Any = self.sync_requests(handler)
+        else:
+            request = self.wait(self.unary_request(handler))
 
-            result = behaviour(request, context)
+        result = behaviour(request, context)
 
-            if not handler.response_streaming:
-                self.wait(self.respond(handler, result))
-                return
+        if not handler.response_streaming:
+            self.wait(self.respond(handler, result))
+            return
 
-            for response in result:
-                if self.cancelled:
-                    break
+        for response in result:
+            if self.cancelled:
+                break
 
-                self.wait(self.write(handler, response))
-        except Exception as error:
-            self.failed(error)
+            self.wait(self.write(handler, response))
 
     def sync_requests(self, handler: Any) -> Iterator[Any]:
         """Yield the request messages, for a synchronous handler."""

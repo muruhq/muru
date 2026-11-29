@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import json
 import os
 import queue
 import shutil
@@ -535,3 +536,49 @@ def test_calls_fail_none_while_workers_are_replaced_with_the_daemon_stopped(
         assert failed == []
     finally:
         start_daemon(tmp_path, run_dir=daemon.run_dir, port=daemon.port).stop(shutdown=True)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="tracing needs Python 3.12 or later")
+def test_with_tracing_on_each_call_is_a_server_boundary_in_the_callers_trace(
+    service: Service, tmp_path: Path
+) -> None:
+    """Issue 856: each call records as a server block, with wrapture and
+    a file of its events, joining the trace its metadata names."""
+
+    project = tmp_path / "project"
+    shutil.copytree(service.project, project, ignore=shutil.ignore_patterns("__pycache__"))
+    events = tmp_path / "events.jsonl"
+    (project / "muru.toml").write_text("tracing = true\n" + (project / "muru.toml").read_text())
+    (project / "wrapture.toml").write_text(f"[[sink]]\ntype = 'jsonlines'\npath = '{events}'\n")
+    instance = support.start(str(project), workers=1, chdir=None)
+    traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+
+    try:
+        stub = service.rpc.GreeterStub(grpc.insecure_channel(f"127.0.0.1:{instance.port}"))
+        stub.SayHello(service.pb.Hello(name="Ada"), metadata=(("traceparent", traceparent),))
+
+        with pytest.raises(grpc.RpcError):
+            stub.SayHello(service.pb.Hello(name="fail"), timeout=10)
+
+        def boundaries() -> list[dict[str, Any]]:
+            lines = events.read_text().splitlines() if events.exists() else []
+            found = [json.loads(line) for line in lines]
+            return [event for event in found if event.get("category") == "server"]
+
+        deadline = time.monotonic() + 10
+
+        while len([event for event in boundaries() if "duration" in event]) < 2:
+            assert time.monotonic() < deadline, boundaries()
+            time.sleep(0.1)
+    finally:
+        instance.stop()
+
+    ended = [event for event in boundaries() if "duration" in event]
+    assert [(event["label"], event["data"]["code"]) for event in ended] == [
+        ("demo.Greeter/SayHello", "OK"),
+        ("demo.Greeter/SayHello", "INVALID_ARGUMENT"),
+    ]
+    assert ended[0]["data"]["system"] == "grpc"
+    assert ended[0]["path"] == "muru._grpc:Call.invoke_sync"
+    assert "0af7651916cd43dd8448eb211c80319c" in json.dumps(ended[0])
+    assert "0af7651916cd43dd8448eb211c80319c" not in json.dumps(ended[1])

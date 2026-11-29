@@ -373,6 +373,13 @@ def _name(event: Any) -> str:
     if event.kind == "request" and data.get("method"):
         return _cut(f"{data['method']} {data.get('path', '')}")
 
+    # A gRPC call's boundary is a server block, read as its service and
+    # method (issue 856).
+
+    if event.category == "server" and data.get("system") == "grpc" and data.get("operation"):
+        service = data.get("service")
+        return _cut(f"{service}/{data['operation']}" if service else str(data["operation"]))
+
     if event.category == "database" and data.get("statement"):
         return _cut(str(data["statement"]))
 
