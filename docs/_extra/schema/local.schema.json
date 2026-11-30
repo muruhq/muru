@@ -258,6 +258,13 @@
         "tracing": {
           "$ref": "#/$defs/Tracing",
           "description": "Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's."
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -330,6 +337,13 @@
     "tracing": {
       "$ref": "#/$defs/Tracing",
       "description": "Tracing with wrapture for this machine's runs, in place of the project's `tracing`."
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The values of the project's named values on this machine, by name, over `[tool.muru.run.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+      "type": "object"
     }
   },
   "title": "muru.local.toml",

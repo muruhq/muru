@@ -18,9 +18,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod condition;
 pub mod cron;
+pub mod named;
 pub mod places;
 pub mod schema;
 pub mod templates;
+pub mod vars;
 
 /// The interface an entrypoint speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1639,6 +1641,14 @@ impl EnvValue {
             EnvValue::Plain(_) | EnvValue::Secret(_) | EnvValue::Input(_) => Vec::new(),
         }
     }
+
+    /// The vars the value names (issue 1042): those of a template.
+    pub fn vars(&self) -> Vec<String> {
+        match self {
+            EnvValue::Template(value) => templates::vars_in(&value.template),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A template in an `[env]` table: the variable is given the text with
@@ -1647,9 +1657,10 @@ impl EnvValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateValue {
-    /// The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another
-    /// variable the process starts with, and `$$` is a `$`. Any other `$`
-    /// is refused. A reference to the variable's own name is the value
+    /// The text, in which `${place:NAME}` is a place's absolute path,
+    /// `${env:NAME}` is the value of another variable the process
+    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares
+    /// and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
     /// to a secret, is refused. A command's table takes `${input:NAME}`
     /// too, and a service's `${service:index}` and `${service:run_dir}`.
@@ -6756,6 +6767,13 @@ pub struct App {
     /// `create` and `mode`. Over the daemon's own `[places]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, places::Binding>,
+    /// The values of the application's named values on this node, by
+    /// name, for every release of it, each in place of the one the
+    /// project's `[tool.muru.vars]` declares: text in which
+    /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
+    /// named value and `$$` a `$`. Over the daemon's own `[vars]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// Environment variables every release deployed after this is
     /// applied takes, over the source's `[tool.muru.env]` and under the
     /// release's own; a secret is given by reference, never by value.
@@ -6966,6 +6984,7 @@ impl App {
             media_dir,
             uploads_dir,
             places,
+            vars,
             env,
             processes,
             threads,
@@ -6992,6 +7011,7 @@ impl App {
             || media_dir.is_some()
             || uploads_dir.is_some()
             || !places.is_empty()
+            || !vars.is_empty()
             || !env.is_empty()
             || processes.is_some()
             || threads.is_some()
@@ -7024,6 +7044,7 @@ impl App {
             media_dir,
             uploads_dir,
             places,
+            vars,
             env,
             processes,
             threads,
@@ -7050,6 +7071,7 @@ impl App {
         self.media_dir = media_dir;
         self.uploads_dir = uploads_dir;
         self.places = places;
+        self.vars = vars;
         self.env = env;
         self.processes = processes;
         self.threads = threads;
@@ -7166,6 +7188,13 @@ pub struct Document {
     /// name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, places::Binding>,
+    /// Named values every application on the node may use, by name,
+    /// from the daemon's own file: text in which `${var:NAME}` is
+    /// another value of the table, `${place:NAME}` the absolute path of
+    /// a place of the `[places]` table and `$$` a `$`. An application's
+    /// own `[app.NAME.vars]` replaces one of the same name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs>,
@@ -7255,6 +7284,7 @@ impl Document {
             error_override,
             secrets,
             places,
+            vars,
             logs,
             logging,
             shutdown,
@@ -7284,6 +7314,7 @@ impl Document {
             ("[error_override]", error_override.is_some()),
             ("[secrets]", secrets.is_some()),
             ("[places]", !places.is_empty()),
+            ("[vars]", !vars.is_empty()),
             ("[logs]", logs.is_some()),
             ("[logging]", logging.is_some()),
             ("[shutdown]", shutdown.is_some()),
@@ -7642,6 +7673,9 @@ pub struct LocalFile {
     /// The `[places]` table (issue 1030): where the project's named
     /// places are on this machine, over the project's run table's.
     pub places: BTreeMap<String, places::Binding>,
+    /// The `[vars]` table (issue 1042): the values of the project's
+    /// named values on this machine, over the project's run table's.
+    pub vars: BTreeMap<String, String>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -7815,6 +7849,14 @@ pub struct RunSettings {
     /// is `[places]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, places::Binding>,
+    /// The values of the project's named values for every checkout's
+    /// run, by name, each in place of the one `[tool.muru.vars]`
+    /// declares: text in which `${place:NAME}` is a place's absolute
+    /// path, `${var:NAME}` another named value and `$$` a `$`. A key of
+    /// the project's own run table; in muru.local.toml the table is
+    /// `[vars]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
 }
 
 impl RunSettings {
@@ -7861,6 +7903,12 @@ impl RunSettings {
                 .iter()
                 .chain(&over.places)
                 .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect(),
+            vars: self
+                .vars
+                .iter()
+                .chain(&over.vars)
+                .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
         }
     }
@@ -8066,6 +8114,12 @@ pub struct ServeSettings {
     /// reference, or a table with `path`, `create` and `mode`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, places::Binding>,
+    /// The values of the project's named values in the container, by
+    /// name, each in place of the one `[tool.muru.vars]` declares: text
+    /// in which `${place:NAME}` is a place's absolute path,
+    /// `${var:NAME}` another named value and `$$` a `$`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// How long the listener keeps accepting after SIGTERM, readiness
     /// failing, with every connection closing after its response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8298,6 +8352,16 @@ pub struct ToolMuru {
     /// given `MURU_PLACE_NAME`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, places::Declaration>,
+    /// Values declared once by name, which a template refers to as
+    /// `${var:NAME}`: in a `template` value of an `env` table and in
+    /// every argument of a command's `run`, a service's `command` and a
+    /// managed server's `command`. A value is text in which
+    /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
+    /// named value and `$$` a `$`, a table with `default`, or `{}` for a
+    /// value every way of running must set. A named value is given to no
+    /// process as a variable, and holds no secret.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, vars::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub error_pages: BTreeMap<String, ErrorPage>,
@@ -8649,10 +8713,11 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "import_report"
                 | "instance"
                 | "places"
+                | "vars"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance and [places]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places] and [vars]; the application's settings belong in {there}"
         ));
     }
 
@@ -8687,6 +8752,21 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
             .clone()
             .try_into::<BTreeMap<String, places::Binding>>()
             .map_err(|error| format!("[places] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    if !run.vars.is_empty() {
+        return Err(format!(
+            "[run.vars] is a table of the project's own file; in {LOCAL_FILE} the named values \
+             of this machine are set in [vars]"
+        ));
+    }
+
+    let vars = match document.get("vars") {
+        Some(vars) => vars
+            .clone()
+            .try_into::<BTreeMap<String, String>>()
+            .map_err(|error| format!("[vars] {error}"))?,
         None => BTreeMap::new(),
     };
 
@@ -8750,6 +8830,7 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         import_report: flag("import_report")?,
         instance,
         places,
+        vars,
     })
 }
 

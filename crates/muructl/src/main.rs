@@ -961,6 +961,13 @@ struct RunArgs {
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
     places: Vec<(String, String)>,
 
+    /// The value of one of the project's named values, as NAME=VALUE,
+    /// over [tool.muru.run.vars] and the [vars] table of
+    /// muru.local.toml; in VALUE, ${place:NAME} is a place's path,
+    /// ${var:NAME} another named value and $$ a dollar sign. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_var_setting)]
+    vars: Vec<(String, String)>,
+
     /// Edge-to-worker link: unix (sockets in a run directory) or tcp
     /// (loopback ports from --tcp-base-port), the latter for experiments.
     #[arg(long, default_value = "unix")]
@@ -1869,6 +1876,19 @@ pub(crate) fn parse_static_setting(text: &str) -> Result<(String, String), Strin
     Ok((entry.path, entry.dir))
 }
 
+/// Parse NAME=VALUE for --var: a var's name and its value, which may be
+/// empty.
+pub(crate) fn parse_var_setting(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not NAME=VALUE, for example queue=shop-default"))?;
+    let name = name.trim();
+    muru_config::vars::check_name(name)?;
+    muru_config::vars::read(name, value)?;
+
+    Ok((name.to_owned(), value.to_owned()))
+}
+
 /// Parse NAME=DIR for --place: a place's name and its directory.
 pub(crate) fn parse_place_setting(text: &str) -> Result<(String, String), String> {
     let (name, directory) = text
@@ -2599,9 +2619,10 @@ struct Resolved {
     env_file_names: Vec<String>,
     /// How the run serves (section 13.1).
     serving: Serving,
-    /// Where this way of running binds the project's named places
-    /// (issue 1030), with where each binding was written.
-    place_bindings: muru_config::places::Bindings,
+    /// Where this way of running binds the project's named places and
+    /// what it sets its vars to (issues 1030 and 1042), with where each
+    /// was written.
+    given: places::Given,
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
@@ -2757,9 +2778,12 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         None => muru_config::load_local(&project, source.as_deref())?,
     };
 
-    let local_places = local_file
+    let local_names = local_file
         .as_ref()
-        .map(|(_, file)| file.places.clone())
+        .map(|(_, file)| places::Tables {
+            places: file.places.clone(),
+            vars: file.vars.clone(),
+        })
         .unwrap_or_default();
 
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
@@ -2986,24 +3010,29 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         ),
     };
 
-    // Issue 1030: the project's named places, bound as this way of
-    // running binds them and resolved against the places above.
+    // Issues 1030 and 1042: the project's named places and its vars,
+    // given as this way of running gives them and resolved against the
+    // places above.
 
-    let bound = match serve {
-        Some(mode) => mode.place_bindings.clone(),
-        None => places::run_bindings(
+    let given = match serve {
+        Some(mode) => mode.given.clone(),
+        None => places::run_given(
             &absolute,
-            &run_table.places,
-            serving.local.as_deref().map(|file| (file, &local_places)),
-            &args.places,
+            &places::Tables {
+                places: run_table.places.clone(),
+                vars: run_table.vars.clone(),
+            },
+            serving.local.as_deref().map(|file| (file, &local_names)),
+            &places::Tables::of_flags(&args.places, &args.vars),
         )?,
     };
 
     let places = places::with_named(
         places,
-        &table.places,
-        &bound,
+        &table,
+        &given,
         &places::uses(&table, &static_dirs, &env),
+        &places::var_uses(&table, &env),
         &absolute,
         if serve.is_some() {
             places::Way::Serve
@@ -3107,7 +3136,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         env,
         env_file_names,
         serving,
-        place_bindings: bound,
+        given,
         places,
         layers,
     })

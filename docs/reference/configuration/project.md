@@ -58,6 +58,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` | `false` | Trace the application with wrapture: `true` to use the configuration wrapture finds itself, or a table naming the file. The project's environment needs the wrapture package. |
 | `tracing_middleware` | boolean | `false` | Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
+| `vars` | table of strings or tables, {ref}`[tool.muru.vars.NAME] <config-project-tool-muru-vars-name>` |  | Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret. |
 
 (config-project-tool-muru-build)=
 ## `[tool.muru.build]`
@@ -160,7 +161,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
 
 (config-project-tool-muru-env-name-inputvalue)=
 ## `[tool.muru.env.NAME]`
@@ -366,6 +367,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
+| `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-project-tool-muru-run-places-name)=
 ## `[tool.muru.run.places.NAME]`
@@ -458,6 +460,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
+| `vars` | table of strings |  | The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
 
 (config-project-tool-muru-services-name)=
 ## `[tool.muru.services.NAME]`
@@ -600,3 +603,12 @@ The same keys apply at `[tool.muru.run.tracing]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `config` | string | found by wrapture | The wrapture configuration: a `wrapture.toml`, or a `pyproject.toml` with a `[tool.wrapture]` table, relative to the project's directory. |
+
+(config-project-tool-muru-vars-name)=
+## `[tool.muru.vars.NAME]`
+
+The table form of a var's declaration.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `default` | string |  | The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs. |

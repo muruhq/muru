@@ -393,7 +393,8 @@ pub fn environment(
 /// variables, already resolved; a reference to another variable is to
 /// the environment `environment` builds from them, and one to the
 /// template's own variable is to the entry below it, else to what the
-/// process starts from. `place` gives a place's path for a variable.
+/// process starts from. `names` gives a place's path and a var's value
+/// for a variable.
 pub fn template_values(
     env: &[(String, String)],
     specs: &[crate::model::EnvSpec],
@@ -401,7 +402,7 @@ pub fn template_values(
     app: &str,
     release: &str,
     source: &Path,
-    place: &dyn Fn(&str, &str) -> Result<String, String>,
+    names: &dyn muru_config::templates::Names,
 ) -> Vec<(String, Result<String, String>)> {
     use muru_config::templates::lookup;
 
@@ -419,7 +420,7 @@ pub fn template_values(
         inherited: &inherited,
         references: muru_config::templates::References {
             scope: muru_config::templates::Scope::ENV,
-            place,
+            names,
             own: &muru_config::templates::no_own,
             secret: &muru_config::templates::no_secret,
         },
@@ -438,10 +439,10 @@ pub fn resolved_environment(
     app: &str,
     release: &str,
     source: &Path,
-    place: &dyn Fn(&str, &str) -> Result<String, String>,
+    names: &dyn muru_config::templates::Names,
 ) -> Result<Vec<(String, String)>, String> {
     if specs.iter().any(|entry| entry.template.is_some()) {
-        for (name, value) in template_values(&env, specs, interpreter, app, release, source, place)
+        for (name, value) in template_values(&env, specs, interpreter, app, release, source, names)
         {
             env.push((name, value?));
         }
@@ -623,9 +624,8 @@ pub struct Own<'a> {
     /// The variables that are text, a secret, a place or an input,
     /// resolved.
     pub values: Vec<(String, String)>,
-    /// The absolute path of a place, given the variable and the
-    /// reference.
-    pub place: &'a dyn Fn(&str, &str) -> Result<String, String>,
+    /// What gives a place its path and a var its value.
+    pub names: &'a dyn muru_config::templates::Names,
     /// The variables whose values are secrets in the release's tables,
     /// under the command's own.
     pub secrets: &'a std::collections::BTreeSet<String>,
@@ -673,7 +673,7 @@ pub fn declared(
 
     let references = templates::References {
         scope: templates::Scope::COMMAND,
-        place: own.place,
+        names: own.names,
         own: &input,
         secret: &|name| own.secrets.contains(name),
     };
@@ -2219,12 +2219,6 @@ mod tests {
         );
     }
 
-    /// A place in a test: none is declared, so a reference to one is
-    /// refused by its name.
-    fn no_place(variable: &str, place: &str) -> Result<String, String> {
-        Err(format!("env {variable}: no place {place}"))
-    }
-
     /// A command's own variables as they reach `declared` where there is
     /// no secret store.
     fn own<'a>(command: &CommandSpec, values: &BTreeMap<String, String>) -> Own<'a> {
@@ -2238,7 +2232,7 @@ mod tests {
                 &|variable| format!("{variable} is a secret"),
             )
             .expect("values"),
-            place: &no_place,
+            names: &muru_config::templates::NoNames,
             secrets: &NO_SECRETS,
         }
     }
@@ -2271,10 +2265,11 @@ mod tests {
                     base: muru_config::places::Base::Path,
                 },
             )]),
+            vars: BTreeMap::from([("queue".to_owned(), "shop-default".to_owned())]),
             ..Default::default()
         };
         let source = Path::new("/srv/shop");
-        let place = |variable: &str, place: &str| places.env_value(source, variable, place);
+        let place = places.of(source);
 
         let mut base = prepared(&[], PathBuf::from("/dev/null"));
         base.env = vec![
@@ -2352,7 +2347,7 @@ mod tests {
             &command,
             Own {
                 values: own,
-                place: &place,
+                names: &place,
                 secrets: &NO_SECRETS,
             },
             &given,
@@ -2424,7 +2419,7 @@ mod tests {
                 command,
                 Own {
                     values: vec![("PASSWORD".to_owned(), "correcthorse".to_owned())],
-                    place: &place,
+                    names: &place,
                     secrets: &secrets,
                 },
                 &given,
@@ -2491,7 +2486,7 @@ mod tests {
             &command,
             Own {
                 values: vec![("DB_PASSWORD".to_owned(), "public".to_owned())],
-                place: &place,
+                names: &place,
                 secrets: &secrets,
             },
             &given,
@@ -3208,12 +3203,15 @@ mod tests {
             base: Some(&base),
             places: &[("MURU_PLACE_TOOLS".to_owned(), "/srv/tools".to_owned())],
         };
-        let place = |_: &str, place: &str| {
-            Ok(format!(
-                "/srv/{}",
-                place.trim_end_matches(':').replace(':', "/")
-            ))
-        };
+        let place = (
+            |_: &str, place: &str| {
+                Ok(format!(
+                    "/srv/{}",
+                    place.trim_end_matches(':').replace(':', "/")
+                ))
+            },
+            |_: &str, var: &str| Ok(format!("<{var}>")),
+        );
         let templated = |name: &str, text: &str| {
             crate::model::EnvSpec::templated(muru_config::templates::Scope::ENV, name, text)
                 .unwrap()

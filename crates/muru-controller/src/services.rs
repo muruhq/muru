@@ -504,7 +504,7 @@ impl Templates {
         table: &Table,
         specs: &[crate::model::EnvSpec],
         secrets: BTreeSet<String>,
-        place: &dyn Fn(&str, &str) -> Result<String, String>,
+        names: &dyn muru_config::templates::Names,
     ) -> Result<Self, String> {
         let mut known = Known {
             secrets,
@@ -514,13 +514,13 @@ impl Templates {
         for entry in specs {
             if let Some(text) = &entry.template {
                 let template = muru_config::check_env_template(Scope::SERVICE, &entry.name, text)?;
-                known.name(&entry.name, false, &template, place)?;
+                known.name(&entry.name, false, &template, names)?;
             }
         }
 
         for (key, what, text) in table.texts() {
             let template = Template::read(Scope::SERVICE, &format!("{key}: {what}"), text)?;
-            known.name(key, true, &template, place)?;
+            known.name(key, true, &template, names)?;
         }
 
         Ok(Self {
@@ -569,7 +569,7 @@ impl Fill {
             &self.templates.declared,
             References {
                 scope: Scope::SERVICE,
-                place: &|_, reference| self.templates.known.place(reference),
+                names: &self.templates.known,
                 own: &|_, name| Ok(own_value(self.index, &self.run_dir, name)),
                 secret: &|name| self.templates.known.secret(name),
             },
@@ -648,7 +648,7 @@ impl Setting {
             &self.base,
             References {
                 scope: Scope::SERVICE,
-                place: &|_, reference| self.templates.known.place(reference),
+                names: &self.templates.known,
                 own: &|_, name| Ok(own_value(index, &run_dir, name)),
                 secret: &|name| self.templates.known.secret(name),
             },
@@ -2195,9 +2195,12 @@ mod tests {
         )
         .unwrap()];
 
-        let templates = Templates::of(&table, &specs, BTreeSet::new(), &|_, place| {
-            Err(format!("no place {place}"))
-        })
+        let templates = Templates::of(
+            &table,
+            &specs,
+            BTreeSet::new(),
+            &muru_config::templates::NoNames,
+        )
         .unwrap();
 
         let setting = Setting {

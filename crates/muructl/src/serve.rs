@@ -241,6 +241,12 @@ pub struct ServeArgs {
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
     places: Vec<(String, String)>,
 
+    /// The value of one of the project's named values in the container,
+    /// as NAME=VALUE, over a MURU_SERVE_VAR_NAME variable and the serve
+    /// table's vars. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = crate::parse_var_setting)]
+    vars: Vec<(String, String)>,
+
     /// The most request bodies spooled to disk at once (default 1GB, or the memory headroom when the run directory is in memory under a memory limit).
     #[arg(long, value_name = "SIZE")]
     spool_quota: Option<String>,
@@ -573,10 +579,11 @@ pub struct Mode {
     pub limits: Option<Limits>,
     /// The data and static directories named (issues 849 and 850).
     pub places: crate::places::ServeDirs,
-    /// Where the project's named places are (issue 1030): the serve
-    /// table's, the `MURU_SERVE_PLACE_NAME` variables over them and
-    /// `--place` over both.
-    pub place_bindings: muru_config::places::Bindings,
+    /// Where the project's named places are and what its vars are set
+    /// to (issues 1030 and 1042): the serve table's, the
+    /// `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables over
+    /// them, and `--place` and `--var` over both.
+    pub given: crate::places::Given,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -954,15 +961,18 @@ fn prepare(
             uploads: layered.text("uploads_dir").map(str::to_owned),
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
-        place_bindings: crate::places::serve_bindings(
+        given: crate::places::serve_given(
             &project,
             &table
                 .as_ref()
                 .and_then(|(_, table)| table.serve.as_ref())
-                .map(|serve| serve.places.clone())
+                .map(|serve| crate::places::Tables {
+                    places: serve.places.clone(),
+                    vars: serve.vars.clone(),
+                })
                 .unwrap_or_default(),
-            &crate::places::serve_variables(std::env::vars()),
-            &args.places,
+            &crate::places::Tables::of_serve_variables(std::env::vars()),
+            &crate::places::Tables::of_flags(&args.places, &args.vars),
         )?,
         start_lines,
     };

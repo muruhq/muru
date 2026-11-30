@@ -1237,9 +1237,10 @@ pub struct Info {
     pub no_host: std::sync::Mutex<String>,
     /// Section 8.7: `[daemon] pass_env`, as a reload may change it.
     pub pass_env: std::sync::RwLock<Vec<String>>,
-    /// The machine-wide named places (issue 1030), the `[places]` table
-    /// of the daemon's file, as a reload may change it.
-    pub places: std::sync::RwLock<muru_config::places::Bindings>,
+    /// The machine-wide named places and named values (issues 1030 and
+    /// 1042), the `[places]` and `[vars]` tables of the daemon's file,
+    /// as a reload may change them.
+    pub shared: std::sync::RwLock<crate::places::Shared>,
     /// The service user (ADR 0026), when this daemon is root, for what a
     /// deploy's plan says a release would run as.
     pub service: Option<crate::host::Identity>,
@@ -2570,6 +2571,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         conditions: settings.conditions.clone(),
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
+        vars: settings.vars.keys().cloned().collect(),
         ..client_rules.defined()
     };
 
@@ -2679,7 +2681,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         live: std::sync::Mutex::new(HashMap::new()),
         no_host: std::sync::Mutex::new(String::new()),
         pass_env: std::sync::RwLock::new(settings.pass_env.clone()),
-        places: std::sync::RwLock::new(settings.places.clone()),
+        shared: std::sync::RwLock::new(crate::places::Shared {
+            places: settings.places.clone(),
+            vars: settings.vars.clone(),
+        }),
         service,
         servers: std::sync::Mutex::new(HashMap::new()),
         services: std::sync::Mutex::new(Vec::new()),
@@ -4967,6 +4972,7 @@ impl Daemon {
         defined.conditions = self.file_conditions.clone();
         defined.services = settings.services;
         defined.places = crate::places::shared_named(&settings.places);
+        defined.vars = settings.vars.keys().cloned().collect();
         let services_was = std::mem::replace(
             &mut *self.info.defined.write().expect("defined names poisoned"),
             defined,
@@ -4993,15 +4999,24 @@ impl Daemon {
             report.unchanged("[daemon] pass_env");
         }
 
-        let places_was = std::mem::replace(
-            &mut *self.info.places.write().expect("places poisoned"),
-            settings.places.clone(),
+        let shared_was = std::mem::replace(
+            &mut *self.info.shared.write().expect("shared poisoned"),
+            crate::places::Shared {
+                places: settings.places.clone(),
+                vars: settings.vars.clone(),
+            },
         );
 
-        if places_was != settings.places {
+        if shared_was.places != settings.places {
             report.changed("[places]", "for releases started from now on");
         } else {
             report.unchanged("[places]");
+        }
+
+        if shared_was.vars != settings.vars {
+            report.changed("[vars]", "for processes started from now on");
+        } else {
+            report.unchanged("[vars]");
         }
 
         if self.keep_command_runs != settings.keep_command_runs {
@@ -6972,13 +6987,11 @@ impl Daemon {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        // Issue 1030: a node's own service belongs to no application, so
-        // a place in its environment is one of the machine-wide ones.
+        // Issues 1030 and 1042: a node's own service belongs to no
+        // application, so a place or a var in its environment and its
+        // command line is one of the machine-wide ones.
 
-        let places = crate::places::Places {
-            named: crate::places::shared_named(&self.info.places.read().expect("places poisoned")),
-            ..Default::default()
-        };
+        let places = self.info.shared.read().expect("shared poisoned").resolved();
         let env = resolve_env(&self.secrets, &specs, &secrets_dir, &cwd, &places).await?;
 
         // Issues 1031 and 1039: what the service's templates are
@@ -6990,7 +7003,7 @@ impl Daemon {
             table,
             &specs,
             std::collections::BTreeSet::new(),
-            &|by, place| places.env_value(&cwd, by, place),
+            &places.of(&cwd),
         )?;
 
         if let Some(identity) = identity {
@@ -7284,7 +7297,7 @@ impl Daemon {
                 app,
                 id,
                 &spec.source,
-                &|variable, place| places.env_value(&spec.source, variable, place),
+                &places.of(&spec.source),
             )?
         };
 
@@ -7297,7 +7310,7 @@ impl Daemon {
             &table,
             &specs,
             crate::model::EnvSpec::secrets(&spec.env),
-            &|by, place| places.env_value(&spec.source, by, place),
+            &places.of(&spec.source),
         )?;
 
         let cwd = match &table.cwd {
@@ -8137,7 +8150,7 @@ impl Daemon {
         let line = match crate::servers::line(
             &http,
             crate::model::EnvSpec::secrets(&release.spec.env),
-            &|key, place| places.env_value(&release.spec.source, key, place),
+            &places.of(&release.spec.source),
         ) {
             Ok(line) => line,
             Err(error) => {
@@ -9126,7 +9139,7 @@ impl Daemon {
         crate::places::prepare_release(
             &self.locations.state.path,
             &self.store,
-            &self.info.places.read().expect("places poisoned"),
+            &self.info.shared.read().expect("shared poisoned"),
             app,
             &id,
             &spec,
@@ -9169,7 +9182,7 @@ impl Daemon {
         crate::places::release_places(
             &self.locations.state.path,
             &self.store,
-            &self.info.places.read().expect("places poisoned"),
+            &self.info.shared.read().expect("shared poisoned"),
             app,
             id,
             spec,
@@ -9429,7 +9442,7 @@ impl Daemon {
             app,
             id,
             &spec.source,
-            &|variable, place| places.env_value(&spec.source, variable, place),
+            &places.of(&spec.source),
         )?;
 
         let prepared = crate::commands::Prepared {
@@ -9457,7 +9470,7 @@ impl Daemon {
                 &command,
                 crate::commands::Own {
                     values: own,
-                    place: &|variable, place| places.env_value(&spec.source, variable, place),
+                    names: &places.of(&spec.source),
                     secrets: &crate::model::EnvSpec::secrets(&spec.env),
                 },
                 &given,
@@ -9746,7 +9759,7 @@ impl Daemon {
             app,
             id,
             &spec.source,
-            &|variable, place| places.env_value(&spec.source, variable, place),
+            &places.of(&spec.source),
         );
 
         // Issue 1031: a template with no value, such as one that refers
@@ -10252,7 +10265,7 @@ impl Daemon {
         let line = crate::servers::line(
             http,
             crate::model::EnvSpec::secrets(&release.spec.env),
-            &|key, place| places.env_value(&release.spec.source, key, place),
+            &places.of(&release.spec.source),
         )?;
 
         // Issue 693: the instances are started and their probes waited
@@ -11154,7 +11167,7 @@ impl Daemon {
 
         let mut upstreams = Vec::new();
         let shared_places =
-            crate::places::shared_named(&self.info.places.read().expect("places poisoned"));
+            crate::places::shared_named(&self.info.shared.read().expect("shared poisoned").places);
 
         for (name, upstream) in self.store.upstreams().unwrap_or_default() {
             match upstream_message(&name, &upstream, &shared_places) {
@@ -15773,7 +15786,7 @@ impl Daemon {
             app,
             id,
             &spec.source,
-            &|variable, place| places.env_value(&spec.source, variable, place),
+            &places.of(&spec.source),
         )
     }
 

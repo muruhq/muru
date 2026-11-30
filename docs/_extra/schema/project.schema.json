@@ -340,6 +340,19 @@
       ],
       "description": "A place a project declares, an entry of `[tool.muru.places]`: its default as a string, or a table, where `{}` declares a place with no default, which every way of running must bind."
     },
+    "Declaration2": {
+      "anyOf": [
+        {
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DeclarationTable2",
+          "description": "The table form."
+        }
+      ],
+      "description": "A var a project declares, an entry of `[tool.muru.vars]`: its value as a string, or a table, where `{}` declares a var with no value, which every way of running must set."
+    },
     "DeclarationTable": {
       "additionalProperties": false,
       "description": "The table form of a place's declaration.",
@@ -359,6 +372,17 @@
           "minimum": 0,
           "type": "integer",
           "x-default": "what the umask leaves"
+        }
+      },
+      "type": "object"
+    },
+    "DeclarationTable2": {
+      "additionalProperties": false,
+      "description": "The table form of a var's declaration.",
+      "properties": {
+        "default": {
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -1188,6 +1212,13 @@
         "tracing": {
           "$ref": "#/$defs/Tracing",
           "description": "Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's."
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1607,6 +1638,13 @@
           "default": "uploads",
           "description": "The uploads part, never served, a relative one taken from the data directory.",
           "type": "string"
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1883,7 +1921,7 @@
       "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
       "properties": {
         "template": {
-          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
+          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
           "type": "string"
         }
       },
@@ -2245,6 +2283,13 @@
       "default": false,
       "description": "Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for.",
       "type": "boolean"
+    },
+    "vars": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Declaration2"
+      },
+      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
+      "type": "object"
     }
   },
   "title": "The project's [tool.muru] table",

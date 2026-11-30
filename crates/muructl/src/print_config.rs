@@ -725,7 +725,8 @@ fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
         .iter()
         .map(|(name, place)| {
             let from = resolved
-                .place_bindings
+                .given
+                .places
                 .get(name)
                 .map_or("its default in [tool.muru.places]", |bound| {
                     bound.origin.as_str()
@@ -733,6 +734,18 @@ fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
 
             format!("place {name} is {} ({from}).", place.path.display())
         })
+        .chain(resolved.places.vars.iter().map(|(name, value)| {
+            // Issue 1042: each var, with the table or the option that
+            // set it, or its declaration.
+
+            let from = resolved
+                .given
+                .vars
+                .get(name)
+                .map_or("its value in [tool.muru.vars]", |set| set.origin.as_str());
+
+            format!("var {name} is {value:?} ({from}).")
+        }))
         .collect()
 }
 

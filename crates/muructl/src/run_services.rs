@@ -192,7 +192,7 @@ impl RunServices {
             &table,
             &specs,
             std::collections::BTreeSet::new(),
-            &|by, place| context.places.env_value(&context.project, by, place),
+            &context.places.of(&context.project),
         )?;
 
         // A required service that never comes up has to end the

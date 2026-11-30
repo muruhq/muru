@@ -681,6 +681,11 @@ pub struct ReleaseSpec {
     /// source, and the application's bindings replace it, at each start.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub places: BTreeMap<String, muru_config::places::Declaration>,
+    /// The named values the source's project declares (issue 1042), by
+    /// name, as declared: the application's own replace them, and each
+    /// is resolved, with the places, at each start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, muru_config::vars::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason; a
     /// relative file is taken from the source directory.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1609,6 +1614,17 @@ impl EnvSpec {
             .collect()
     }
 
+    /// The vars the variable's templates name (issue 1042), of this
+    /// entry and of those below it.
+    pub fn vars(&self) -> Vec<String> {
+        self.below
+            .iter()
+            .chain([self])
+            .filter_map(|entry| entry.template.as_deref())
+            .flat_map(muru_config::templates::vars_in)
+            .collect()
+    }
+
     /// The variable as an admin message carries it.
     pub fn entry(&self) -> muru_proto::admin::v1::EnvEntry {
         muru_proto::admin::v1::EnvEntry {
@@ -2221,6 +2237,9 @@ pub struct App {
     /// Where its named places are on this node (issue 1030), by name,
     /// for every release: each an absolute path or a place reference.
     pub places: BTreeMap<String, muru_config::places::Binding>,
+    /// The values of its named values on this node (issue 1042), by
+    /// name, for every release: each as written, a template.
+    pub vars: BTreeMap<String, String>,
     /// The release settings every release deployed from now takes
     /// (issue 899).
     pub settings: crate::app_settings::AppSettings,

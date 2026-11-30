@@ -218,9 +218,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
                 &command,
                 muru_controller::commands::Own {
                     values: own,
-                    place: &|variable, place| {
-                        context.places.env_value(&context.project, variable, place)
-                    },
+                    names: &context.places.of(&context.project),
                     secrets: &std::collections::BTreeSet::new(),
                 },
                 &given,
@@ -431,28 +429,34 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     // without --place, with serve's variables over them for the places
     // they name, as the data directory is chosen.
 
-    let mut bound = crate::places::run_bindings(
+    // Issue 1042: its vars from the same tables, in the same order.
+
+    let local_tables = local_file.as_ref().map(|(path, file)| {
+        (
+            path.as_path(),
+            crate::places::Tables {
+                places: file.places.clone(),
+                vars: file.vars.clone(),
+            },
+        )
+    });
+
+    let given = crate::places::command_given(
         &project,
-        &project_run.places,
-        local_file
-            .as_ref()
-            .map(|(path, file)| (path.as_path(), &file.places)),
-        &[],
+        &crate::places::Tables {
+            places: project_run.places.clone(),
+            vars: project_run.vars.clone(),
+        },
+        local_tables.as_ref().map(|(path, tables)| (*path, tables)),
+        &crate::places::Tables::of_serve_variables(std::env::vars()),
     )?;
-    muru_config::places::bind(
-        &mut bound,
-        &crate::places::serve_variables(std::env::vars()),
-        &project,
-        "MURU_SERVE_PLACE_NAME",
-        muru_config::places::Paths::Any,
-    )
-    .map_err(anyhow::Error::msg)?;
 
     let places = crate::places::with_named(
         places,
-        &table.places,
-        &bound,
+        &table,
+        &given,
         &crate::places::uses(&table, &table.static_dirs, &table.env),
+        &crate::places::var_uses(&table, &table.env),
         &project,
         crate::places::Way::Run,
     )?;

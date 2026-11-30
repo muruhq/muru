@@ -55,6 +55,7 @@ An application's table and its releases.
 | `umask` | string | the daemon's own umask | The file creation mask, in octal, for example 027. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from `data_dir`. |
 | `user` | string | the daemon's own user | The user the application's hosts and workers run as, when the daemon runs as root. |
+| `vars` | table of strings |  | The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. Over the daemon's own `[vars]`. |
 
 (config-deployment-app-name-env-name)=
 ## `[app.NAME.env.NAME]`
@@ -98,7 +99,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
 
 (config-deployment-app-name-env-name-inputvalue)=
 ## `[app.NAME.env.NAME]`

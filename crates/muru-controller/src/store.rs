@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 const EVENT_RETENTION: u64 = 10_000;
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop those past retention. A time ahead of the clock is
@@ -620,7 +620,7 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                  user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                 serving_origin, places FROM apps ORDER BY name",
+                 serving_origin, places, vars FROM apps ORDER BY name",
             )?;
             let rows = statement.query_map([], app_from_row)?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -635,12 +635,40 @@ impl Store {
                 .query_row(
                     "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                      user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                     serving_origin, places FROM apps WHERE name = ?1",
+                     serving_origin, places, vars FROM apps WHERE name = ?1",
                     [name],
                     app_from_row,
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("application {name}")))
+        })
+    }
+
+    /// Set the values of the application's named values (issue 1042),
+    /// each as written; none for no values.
+    pub fn set_app_vars(
+        &self,
+        name: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let encoded = if vars.is_empty() {
+            None
+        } else {
+            Some(toml::to_string(vars).map_err(|error| StoreError::Decode(error.to_string()))?)
+        };
+
+        self.with(|connection| {
+            let changed = connection.execute(
+                "UPDATE apps SET vars = ?2, resource_version = resource_version + 1 \
+                 WHERE name = ?1",
+                params![name, encoded],
+            )?;
+
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("application {name}")));
+            }
+
+            Ok(())
         })
     }
 
@@ -2260,6 +2288,12 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
             }
             None => BTreeMap::new(),
         },
+        vars: match row.get::<_, Option<String>>(16)? {
+            Some(encoded) => {
+                decode(&encoded).map_err(|error: StoreError| undecodable(16, error))?
+            }
+            None => BTreeMap::new(),
+        },
         settings: match row.get::<_, Option<String>>(13)? {
             Some(encoded) => {
                 decode(&encoded).map_err(|error: StoreError| undecodable(13, error))?
@@ -2271,8 +2305,8 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 
 /// Add the identity columns of version 4, the priority of version 9, the
 /// access log choice of version 11, the data directory of version 21 and
-/// the named places of version 28 to an applications table that predates
-/// them, and a run's grace after SIGTERM of version 27 to a runs table
+/// the named places of version 28 and the named values of version 29 to
+/// an applications table that predates them, and a run's grace after SIGTERM of version 27 to a runs table
 /// that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
     add_columns(
@@ -2295,6 +2329,7 @@ fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
             ("settings", "TEXT"),
             ("serving_origin", "TEXT"),
             ("places", "TEXT"),
+            ("vars", "TEXT"),
         ],
     )?;
     add_columns(
@@ -2790,6 +2825,7 @@ pub(crate) mod tests {
         ReleaseSpec {
             metadata: std::collections::BTreeMap::new(),
             places: std::collections::BTreeMap::new(),
+            vars: std::collections::BTreeMap::new(),
             limits: crate::model::ServedLimits::default(),
             source: PathBuf::from("/srv/shop"),
             entrypoint: "shop.wsgi:application".to_owned(),

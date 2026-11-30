@@ -1179,6 +1179,13 @@
     "tools": {
       "$ref": "#/$defs/Tools",
       "description": "uv and interpreter installs."
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
+      "type": "object"
     }
   },
   "title": "The daemon's configuration",

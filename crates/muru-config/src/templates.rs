@@ -1,20 +1,20 @@
-//! Templates (sections 8.7.1 and 8.7.2, ADRs 0097 and 0098, issues 1031
-//! and 1039): the one reading of a text with references in it, wherever
-//! configuration has one. A reference is typed, `${KIND:NAME}`:
-//! `${place:NAME}` is a place's absolute path, with a directory in it
-//! written as text after the reference, `${env:NAME}` is another variable of the environment the
-//! process starts with, and each kind of configuration has a prefix of
-//! its own (`Kind`) for what only it knows: a command's inputs, a
-//! service's instance, a managed server's address, a secret store's key.
-//! `$$` is a dollar sign and any other `$` is refused. Braces mean
-//! nothing by themselves.
+//! Templates (sections 8.7.1 to 8.7.3, ADRs 0097, 0098 and 0099, issues
+//! 1031, 1039 and 1042): the one reading of a text with references in
+//! it, wherever configuration has one. A reference is typed,
+//! `${KIND:NAME}`: `${place:NAME}` is a place's absolute path, with a
+//! directory in it written as text after the reference, `${env:NAME}`
+//! is another variable of the environment the process starts with,
+//! `${var:NAME}` is a value the project declares by name, and each kind
+//! of configuration has a prefix of its own (`Kind`) for what only it
+//! knows: a command's inputs, a service's instance, a managed server's
+//! address, a secret store's key. `$$` is a dollar sign and any other
+//! `$` is refused. Braces mean nothing by themselves.
 //!
 //! A value of an `env` table is a template only when it is written as
 //! `{ template = "..." }`; a string there is never read as one. Every
 //! argument of a command line is a template, since a list of strings has
-//! no table form. Where a text is (`Scope`) says which references it
-//! takes. Another prefix, such as one for a project's own variables, is
-//! another `Part` and another line in `Template::read`.
+//! no table form, and so is the value of a var. Where a text is
+//! (`Scope`) says which references it takes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,45 +86,54 @@ impl Kind {
 pub struct Scope {
     /// The prefix of its own, where it has one.
     own: Option<Kind>,
-    /// Whether it takes places and variables.
-    general: bool,
+    /// Whether it takes what a project names: places and vars.
+    named: bool,
+    /// Whether it takes the variables of an environment.
+    env: bool,
     /// Whether it takes every prefix: for reading what was checked where
     /// it was written.
     any: bool,
 }
 
 impl Scope {
-    /// An `env` table of a release, an application or a project: places
-    /// and variables.
-    pub const ENV: Scope = Scope::of(None, true);
+    /// An `env` table of a release, an application or a project: places,
+    /// vars and variables.
+    pub const ENV: Scope = Scope::of(None, true, true);
 
     /// A declared command's `run` and `env`: its inputs too.
-    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true);
+    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true, true);
 
     /// A service's `command`, `env`, `readiness` and `liveness`: its
     /// instance's index and directory too.
-    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true);
+    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true, true);
 
     /// A managed HTTP server release's `command`: its instance's address
     /// and index too.
-    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true);
+    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true, true);
 
     /// An exec secret store's `command`: the key and nothing else, since
     /// the daemon runs it with no release and no environment of one.
-    pub const STORE: Scope = Scope::of(Some(Kind::Store), false);
+    pub const STORE: Scope = Scope::of(Some(Kind::Store), false, false);
+
+    /// The value of a var (section 8.7.3): places and other vars, and
+    /// no variable and nothing of one process, so that it has one value
+    /// for the release.
+    pub const VAR: Scope = Scope::of(None, true, false);
 
     /// Any reference at all: for reading a template that was checked
     /// where it was written, to find what it names.
     pub const ANY: Scope = Scope {
         own: None,
-        general: true,
+        named: true,
+        env: true,
         any: true,
     };
 
-    const fn of(own: Option<Kind>, general: bool) -> Self {
+    const fn of(own: Option<Kind>, named: bool, env: bool) -> Self {
         Self {
             own,
-            general,
+            named,
+            env,
             any: false,
         }
     }
@@ -139,8 +148,16 @@ impl Scope {
     fn forms(self) -> String {
         let mut forms: Vec<String> = Vec::new();
 
-        if self.general {
-            forms.extend(["${place:NAME}".to_owned(), "${env:NAME}".to_owned()]);
+        if self.named {
+            forms.push("${place:NAME}".to_owned());
+        }
+
+        if self.env {
+            forms.push("${env:NAME}".to_owned());
+        }
+
+        if self.named {
+            forms.push("${var:NAME}".to_owned());
         }
 
         if let Some(kind) = self.own {
@@ -165,6 +182,8 @@ pub enum Part {
     Place(String),
     /// Another variable, by its name.
     Env(String),
+    /// A var, a value the project declares by name, by its name.
+    Var(String),
     /// A value of the configuration the template is in, by its prefix
     /// and name: an input, an instance's index, a server's address.
     Own(Kind, String),
@@ -224,7 +243,7 @@ impl Template {
             let kind = Kind::ALL.into_iter().find(|kind| kind.prefix() == prefix);
 
             let part = match (prefix, kind) {
-                ("place", _) if scope.general => {
+                ("place", _) if scope.named => {
                     // A place is named and nothing more: a directory in
                     // it is text after the reference.
 
@@ -249,13 +268,24 @@ impl Template {
 
                     Part::Place(name.to_owned())
                 }
-                ("env", _) if scope.general && crate::valid_env_name(name) => {
+                ("env", _) if scope.env && crate::valid_env_name(name) => {
                     Part::Env(name.to_owned())
                 }
-                ("env", _) if scope.general => {
+                ("env", _) if scope.env => {
                     return Err(refused(
                         at,
                         format!("refers to {name:?}, which is not a variable name,"),
+                    ));
+                }
+                ("var", _) if scope.named && crate::named::identifier(name) => {
+                    Part::Var(name.to_owned())
+                }
+                ("var", _) if scope.named => {
+                    return Err(refused(
+                        at,
+                        format!(
+                            "names no var with ${{{reference}}} ({name:?} is not a var's name)"
+                        ),
                     ));
                 }
                 ("secret", _) => {
@@ -354,6 +384,14 @@ impl Template {
         })
     }
 
+    /// The vars it names.
+    pub fn vars(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Var(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Whether it refers to the variable `variable`.
     pub fn refers_to(&self, variable: &str) -> bool {
         self.variables().any(|name| name == variable)
@@ -385,6 +423,15 @@ impl Template {
 pub fn places_in(text: &str) -> Vec<String> {
     Template::read(Scope::ANY, "", text)
         .map(|template| template.places().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The vars a text names when it is read as a template; none for a text
+/// that is no template. This is how a setting's vars are counted as
+/// used, as its places are.
+pub fn vars_in(text: &str) -> Vec<String> {
+    Template::read(Scope::ANY, "", text)
+        .map(|template| template.vars().map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
@@ -448,10 +495,8 @@ pub fn declared_of(table: &BTreeMap<String, crate::EnvValue>) -> BTreeMap<String
 pub struct References<'a> {
     /// Where the templates are.
     pub scope: Scope,
-    /// The absolute path of a place, given what names it (a variable, or
-    /// the key of a command line) and the reference, `NAME:` or
-    /// `NAME:SUBDIR`.
-    pub place: &'a dyn Fn(&str, &str) -> Result<String, String>,
+    /// What gives a place its path and a var its value.
+    pub names: &'a dyn Names,
     /// A value of the configuration's own, given its prefix and name,
     /// or why it has none, as a phrase that follows the template: `has
     /// ${input:who}, which names no input of the command`.
@@ -461,54 +506,131 @@ pub struct References<'a> {
     pub secret: &'a dyn Fn(&str) -> bool,
 }
 
-/// The places and the secrets of one piece of configuration, worked out
-/// once and kept by what resolves its templates again for each process
-/// it starts: a service's and a managed server's instances.
+/// The places, the vars and the secrets of one piece of configuration,
+/// worked out once and kept by what resolves its templates again for
+/// each process it starts: a service's and a managed server's instances.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
     /// The absolute path of each place the configuration names, by its
     /// reference, `NAME:` or `NAME:SUBDIR`.
     pub places: BTreeMap<String, String>,
+    /// The value of each var the configuration names, by its name.
+    pub vars: BTreeMap<String, String>,
     /// The variables whose values are secrets in the `env` tables under
     /// the configuration's own.
     pub secrets: BTreeSet<String>,
 }
 
+/// What gives the places and the vars a template names their values,
+/// which a project declares and a way of running gives (sections 8.7.3
+/// and 13.8). Each is given `by`, what names it: a variable, or the key
+/// of a command line. Why one has no value is said of that variable, as
+/// `env BY: the reason`, which `place_of_key` turns into a key's.
+pub trait Names {
+    /// The absolute path of a place, by its reference, `NAME:` or
+    /// `NAME:SUBDIR`.
+    fn place(&self, by: &str, reference: &str) -> Result<String, String>;
+
+    /// The value of a var, by its name.
+    fn var(&self, by: &str, name: &str) -> Result<String, String>;
+}
+
+/// A place's path and a var's value from two functions, in that order.
+impl<P, V> Names for (P, V)
+where
+    P: Fn(&str, &str) -> Result<String, String>,
+    V: Fn(&str, &str) -> Result<String, String>,
+{
+    fn place(&self, by: &str, reference: &str) -> Result<String, String> {
+        (self.0)(by, reference)
+    }
+
+    fn var(&self, by: &str, name: &str) -> Result<String, String> {
+        (self.1)(by, name)
+    }
+}
+
+/// No place and no var: what `References` has as `names` where there
+/// is no release to have one, as for an exec secret store's command.
+pub struct NoNames;
+
+impl Names for NoNames {
+    fn place(&self, by: &str, reference: &str) -> Result<String, String> {
+        Err(format!(
+            "env {by}: the place {} has no path here",
+            reference.trim_end_matches(':')
+        ))
+    }
+
+    fn var(&self, by: &str, name: &str) -> Result<String, String> {
+        Err(format!("env {by}: the var {name} has no value here"))
+    }
+}
+
+/// Every place and every var, as nothing: what a check of the form of
+/// templates resolves them with, before any value is known.
+struct AnyNames;
+
+impl Names for AnyNames {
+    fn place(&self, _by: &str, _reference: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    fn var(&self, _by: &str, _name: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+}
+
+/// What was worked out once, for each later process: a name that was
+/// not is said of what names it.
+impl Names for Known {
+    fn place(&self, by: &str, reference: &str) -> Result<String, String> {
+        self.places.get(reference).cloned().ok_or_else(|| {
+            format!(
+                "env {by}: the place {} has no path here",
+                reference.trim_end_matches(':')
+            )
+        })
+    }
+
+    fn var(&self, by: &str, name: &str) -> Result<String, String> {
+        self.vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("env {by}: the var {name} has no value here"))
+    }
+}
+
 impl Known {
-    /// Take the path of each place `template` names from `place`, which
-    /// is given `by`, the variable or the key of a command line the
-    /// template is of, and the reference. With `key`, `by` is a key, and
-    /// a place with no path is refused under it.
+    /// Take the path of each place and the value of each var `template`
+    /// names from `names`, which is given `by`, the variable or the key
+    /// of a command line the template is of. With `key`, `by` is a key,
+    /// and a place with no path or a var with no value is refused under
+    /// it.
     pub fn name(
         &mut self,
         by: &str,
         key: bool,
         template: &Template,
-        place: &dyn Fn(&str, &str) -> Result<String, String>,
+        names: &dyn Names,
     ) -> Result<(), String> {
+        let refused = |error: String| match key {
+            true => place_of_key(by, &error),
+            false => error,
+        };
+
         for name in template.places() {
             let reference = crate::places::env_place_reference(name);
-
-            let path = place(by, &reference).map_err(|error| match key {
-                true => place_of_key(by, &error),
-                false => error,
-            })?;
-
+            let path = names.place(by, &reference).map_err(refused)?;
             self.places.insert(reference, path);
         }
 
-        Ok(())
-    }
+        for name in template.vars() {
+            let value = names.var(by, name).map_err(refused)?;
+            self.vars.insert(name.to_owned(), value);
+        }
 
-    /// The path of the place a reference names, as `References` takes
-    /// it.
-    pub fn place(&self, reference: &str) -> Result<String, String> {
-        self.places.get(reference).cloned().ok_or_else(|| {
-            format!(
-                "the place {} has no path here",
-                reference.trim_end_matches(':')
-            )
-        })
+        Ok(())
     }
 
     /// Whether a table under the configuration's own makes the variable
@@ -586,7 +708,7 @@ impl Resolver<'_> {
     ) -> Result<String, String> {
         let text = match &self.declared[name][level] {
             Declared::Value(value) => return Ok(value.clone()),
-            Declared::Place(place) => return (self.references.place)(name, place),
+            Declared::Place(place) => return self.references.names.place(name, place),
             Declared::Own(kind, own) => {
                 return (self.references.own)(*kind, own)
                     .map_err(|why| format!("env {name}: its value {why}"));
@@ -617,10 +739,12 @@ impl Resolver<'_> {
 
         let value = template.value(|part| match part {
             Part::Text(text) => Ok(text.clone()),
-            Part::Place(place) => {
-                (self.references.place)(name, &crate::places::env_place_reference(place))
-            }
+            Part::Place(place) => self
+                .references
+                .names
+                .place(name, &crate::places::env_place_reference(place)),
             Part::Env(other) => self.referred(name, level, other, text, chain),
+            Part::Var(var) => self.references.names.var(name, var),
             Part::Own(kind, own) => (self.references.own)(*kind, own)
                 .map_err(|why| format!("{} {text:?} {why}", subject(name))),
         })?;
@@ -704,7 +828,7 @@ pub fn check(scope: Scope, declared: &BTreeMap<String, Vec<Declared>>) -> Result
         inherited: &|_| Some(String::new()),
         references: References {
             scope,
-            place: &|_, _| Ok(String::new()),
+            names: &AnyNames,
             own: &|_, _| Ok(String::new()),
             secret: &no_secret,
         },
@@ -799,7 +923,9 @@ pub fn text(
 
     Template::read(references.scope, &subject, text)?.value(|part| match part {
         Part::Text(text) => Ok(text.clone()),
-        Part::Place(place) => (references.place)(key, &crate::places::env_place_reference(place))
+        Part::Place(place) => references
+            .names
+            .place(key, &crate::places::env_place_reference(place))
             .map_err(|error| place_of_key(key, &error)),
         Part::Env(name) if secret(name) => Err(refused(format!(
             "refers to ${{env:{name}}}, whose value is a secret; no secret goes on a command \
@@ -807,13 +933,18 @@ pub fn text(
         ))),
         Part::Env(name) => lookup(env, name)
             .ok_or_else(|| refused(format!("refers to ${{env:{name}}}, which is not set"))),
+        Part::Var(name) => references
+            .names
+            .var(key, name)
+            .map_err(|error| place_of_key(key, &error)),
         Part::Own(kind, name) => (references.own)(*kind, name).map_err(refused),
     })
 }
 
-/// Why a place has no path, for one named under the key `key` of a
-/// table and not by a variable: what gives a place's path says so of the
-/// variable it is given, which for a command line is the key.
+/// Why a place has no path or a var no value, for one named under the
+/// key `key` of a table and not by a variable: what gives a place's path
+/// says so of the variable it is given, which for a command line is the
+/// key.
 pub fn place_of_key(key: &str, error: &str) -> String {
     let error = error.strip_prefix(&format!("env {key}: ")).unwrap_or(error);
 
@@ -883,18 +1014,30 @@ mod tests {
         resolve_over(values, declared, &base, references(Scope::ENV))
     }
 
-    /// A place's path is its reference under `/places`, a value of the
-    /// configuration's own is its name in capitals, and `UNDER_KEY` is a
-    /// secret of a table under the one resolved.
+    /// A place's path is its reference under `/places` and a var's
+    /// value its name in angle brackets.
+    struct Plain;
+
+    impl Names for Plain {
+        fn place(&self, _by: &str, place: &str) -> Result<String, String> {
+            Ok(format!(
+                "/places/{}",
+                place.trim_end_matches(':').replace(':', "/")
+            ))
+        }
+
+        fn var(&self, _by: &str, name: &str) -> Result<String, String> {
+            Ok(format!("<{name}>"))
+        }
+    }
+
+    /// Names as `Plain` gives them, a value of the configuration's own
+    /// is its name in capitals, and `UNDER_KEY` is a secret of a table
+    /// under the one resolved.
     fn references(scope: Scope) -> References<'static> {
         References {
             scope,
-            place: &|_, place| {
-                Ok(format!(
-                    "/places/{}",
-                    place.trim_end_matches(':').replace(':', "/")
-                ))
-            },
+            names: &Plain,
             own: &|_, name| Ok(name.to_uppercase()),
             secret: &|name| name == "UNDER_KEY",
         }
@@ -934,11 +1077,21 @@ mod tests {
             ("${env:HOME", "is not closed", 1),
             (
                 "x${HOME}",
-                "which is neither ${place:NAME} nor ${env:NAME}",
+                "which is none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
                 2,
             ),
-            ("${file:/etc/x}", "neither ${place:NAME} nor ${env:NAME}", 1),
-            ("${}", "neither ${place:NAME} nor ${env:NAME}", 1),
+            (
+                "${file:/etc/x}",
+                "none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
+                1,
+            ),
+            (
+                "${}",
+                "none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
+                1,
+            ),
+            ("${var:Bad}", "(\"Bad\" is not a var's name)", 1),
+            ("${var:}", "names no var with ${var:}", 1),
             (
                 "${input:who}",
                 "which belongs in the run and env of a command",
@@ -1013,10 +1166,21 @@ mod tests {
             (
                 Scope::COMMAND,
                 "${nothing:x}",
-                "which is none of ${place:NAME}, ${env:NAME} and ${input:NAME},",
+                "which is none of ${place:NAME}, ${env:NAME}, ${var:NAME} and ${input:NAME},",
             ),
             (Scope::STORE, "${env:HOME}", "which is not ${store:key},"),
             (Scope::STORE, "${place:data}", "which is not ${store:key},"),
+            (Scope::STORE, "${var:queue}", "which is not ${store:key},"),
+            (
+                Scope::VAR,
+                "${env:HOME}",
+                "which is neither ${place:NAME} nor ${var:NAME},",
+            ),
+            (
+                Scope::VAR,
+                "${service:index}",
+                "which belongs in a service's command",
+            ),
             (
                 Scope::STORE,
                 "${input:who}",
@@ -1066,6 +1230,38 @@ mod tests {
             ]
         );
 
+        // A var is taken by an argument and by a variable's template,
+        // and one with no value is refused under what names it.
+
+        assert_eq!(line("-Q=${var:queue}").unwrap()[1], "-Q=<queue>");
+
+        let declared_var = stacks(&[("QUEUE", &[template("${var:queue}:${env:SITE_HOST}")])]);
+        assert_eq!(
+            value_of(&resolve(&declared_var).unwrap(), "QUEUE"),
+            "<queue>:shop.example.com"
+        );
+        assert_eq!(vars_in("-Q=${var:queue}/${var:level}"), ["queue", "level"]);
+
+        let no_var = |scope: Scope| References {
+            names: &NoNames,
+            ..references(scope)
+        };
+        assert_eq!(
+            arguments(
+                "run",
+                &["${var:queue}".to_owned()],
+                &env,
+                &declared,
+                no_var(Scope::COMMAND)
+            )
+            .unwrap_err(),
+            "run: the var queue has no value here"
+        );
+        assert_eq!(
+            resolve_over(Vec::new(), &declared_var, &[], no_var(Scope::ENV)).unwrap_err(),
+            "env QUEUE: the var queue has no value here"
+        );
+
         // A secret of the table itself, and of a table under it, is
         // refused without its value; the table's own text over a secret
         // under it is none.
@@ -1105,13 +1301,13 @@ mod tests {
             &env,
             &declared,
             References {
-                place: &|by, place| Err(format!("env {by}: the place {place} is not bound")),
+                names: &NoNames,
                 ..references(Scope::SERVICE)
             },
         );
         assert_eq!(
             error.unwrap_err(),
-            "command: the place models: is not bound"
+            "command: the place models has no path here"
         );
 
         assert_eq!(literal("/opt/$x/bin"), "/opt/$$x/bin");
@@ -1319,16 +1515,14 @@ mod tests {
             &declared,
             &[],
             References {
-                place: &|variable, place| {
-                    Err(format!("env {variable}: the place {place} is not bound"))
-                },
+                names: &NoNames,
                 ..references(Scope::ENV)
             },
         );
 
         assert_eq!(
             error.unwrap_err(),
-            "env CACHE: the place models: is not bound"
+            "env CACHE: the place models has no path here"
         );
     }
 }

@@ -1486,7 +1486,7 @@ fn process_spec(
 pub fn line(
     spec: &HttpServerSpec,
     secrets: std::collections::BTreeSet<String>,
-    place: &dyn Fn(&str, &str) -> Result<String, String>,
+    names: &dyn muru_config::templates::Names,
 ) -> Result<Known, String> {
     let mut known = Known {
         secrets,
@@ -1494,7 +1494,7 @@ pub fn line(
     };
 
     for template in check_arguments(Scope::SERVER, "command", &spec.command)? {
-        known.name("command", true, &template, place)?;
+        known.name("command", true, &template, names)?;
     }
 
     Ok(known)
@@ -1601,7 +1601,7 @@ fn arguments_for(
         &std::collections::BTreeMap::new(),
         References {
             scope: Scope::SERVER,
-            place: &|_, reference| line.place(reference),
+            names: line,
             own: &|_, name| {
                 Ok(match name {
                     "bind" => address.clone(),
@@ -1730,6 +1730,7 @@ mod tests {
     fn known() -> Known {
         Known {
             places: [("data:".to_owned(), "/var/data".to_owned())].into(),
+            vars: [("queue".to_owned(), "shop-default".to_owned())].into(),
             secrets: ["TOKEN".to_owned()].into(),
         }
     }

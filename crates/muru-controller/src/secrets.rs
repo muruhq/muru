@@ -135,7 +135,7 @@ impl Store {
                     &std::collections::BTreeMap::new(),
                     muru_config::templates::References {
                         scope: muru_config::templates::Scope::STORE,
-                        place: &|_, place| Err(format!("the place {place} has no path here")),
+                        names: &muru_config::templates::NoNames,
                         own: &|_, _| Ok(key.to_owned()),
                         secret: &muru_config::templates::no_secret,
                     },
