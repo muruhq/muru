@@ -221,6 +221,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
                     place: &|variable, place| {
                         context.places.env_value(&context.project, variable, place)
                     },
+                    secrets: &std::collections::BTreeSet::new(),
                 },
                 &given,
                 &values,
@@ -523,7 +524,8 @@ mod tests {
     #[test]
     fn a_declared_command_runs_with_what_the_application_is_served_with() {
         let dir = project(
-            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '{target}']\n\
+            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '${input:target}', \
+             '--settings=${env:SETTINGS}']\n\
              inputs.target = { default = 'head' }\ntimeout = '30m'\nexclusive = true\n",
         );
         let prepared = prepare(
@@ -538,7 +540,13 @@ mod tests {
 
         assert_eq!(
             prepared.argv,
-            ["/venv/bin/python", "manage.py", "migrate", "head"]
+            [
+                "/venv/bin/python",
+                "manage.py",
+                "migrate",
+                "head",
+                "--settings=shop.settings"
+            ]
         );
         assert_eq!(prepared.cwd, dir.path());
         assert_eq!(prepared.log, None);

@@ -505,7 +505,7 @@ def test_a_root_daemon_runs_the_edge_and_applications_as_the_service_user() -> N
 
         keeper = (
             "[service.keeper]\n"
-            "command = ['/bin/sh', '-c', 'cat \"$KEEPER_TOKEN_FILE\"; echo; sleep 600']\n"
+            "command = ['/bin/sh', '-c', 'cat \"$$KEEPER_TOKEN_FILE\"; echo; sleep 600']\n"
             "user = 'daemon'\n\n"
             "[service.keeper.env]\n"
             "KEEPER_TOKEN = { secret = { store = 'ci', key = 'MURU_TEST_TOKEN' }, as = 'file' }\n"

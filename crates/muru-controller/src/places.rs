@@ -159,6 +159,11 @@ pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
         }
     }
 
+    // Issue 1039: a place an argument of a command line names is used
+    // as one a variable names is.
+
+    let places_in = muru_config::templates::places_in;
+
     for (service, table) in &spec.services {
         for (variable, value) in &table.env {
             for place in value.places() {
@@ -166,6 +171,12 @@ pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
                     format!("service {service}: env {variable}"),
                     env_place_name(&place),
                 );
+            }
+        }
+
+        for (key, _, text) in table.texts() {
+            for place in places_in(text) {
+                add(format!("service {service}: {key}"), env_place_name(&place));
             }
         }
     }
@@ -178,6 +189,19 @@ pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
                     env_place_name(&place),
                 );
             }
+        }
+
+        for place in command.run.iter().flat_map(|argument| places_in(argument)) {
+            add(
+                format!("command {}: run", command.name),
+                env_place_name(&place),
+            );
+        }
+    }
+
+    for argument in spec.http.iter().flat_map(|http| &http.command) {
+        for place in places_in(argument) {
+            add("command".to_owned(), env_place_name(&place));
         }
     }
 

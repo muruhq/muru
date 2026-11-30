@@ -18,7 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `commands` | table of tables, {ref}`[tool.muru.commands.NAME] <config-project-tool-muru-commands-name>` |  | Commands the application declares, by name: run with the release on request, with inputs. |
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `entrypoint` | string |  | The application as module:callable. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-inputvalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables. |
 | `error_override` | table, {ref}`[tool.muru.error_override] <config-project-tool-muru-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[tool.muru.error_pages.STATUS] <config-project-tool-muru-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `factory` | boolean | `false` | Whether the entrypoint is a factory returning the application. |
@@ -83,11 +83,11 @@ A command an application declares, the `[tool.muru.commands.NAME]` or `[app.NAME
 | `before_promote` | boolean | `false` | A gate: a rollout's or blue/green promotion runs the command just before it moves all traffic to the release, and stops if it fails. |
 | `call` | string |  | A callable as module:function, called with the inputs as keyword arguments, instead of `run`. |
 | `description` | string |  | What the command does, for `muructl command list`. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` |  | Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, and `{name}` in the text of a value or of a template is where an input's value goes. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-inputvalue>` |  | Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, or `{ input = "NAME" }`, an input's value; a template takes `${input:NAME}` too. |
 | `every_start` | boolean | `false` | Run a `before_fork` gate at every start of the release's host, not only until it has passed once. |
 | `exclusive` | boolean | `false` | Run one at a time for the application: a run asked for while one is under way is refused. |
 | `inputs` | table of tables, {ref}`[tool.muru.commands.NAME.inputs.NAME] <config-project-tool-muru-commands-name-inputs-name>` |  | The values the command takes, by name. |
-| `run` | array of strings |  | The program and its arguments, run without a shell, with `{name}` where an input's value goes; `python` is the release's interpreter. |
+| `run` | array of strings |  | The program and its arguments, run without a shell; `python` is the release's interpreter. Each argument is a template: `${input:NAME}` is an input's value, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`. |
 | `schedule` | table, {ref}`[tool.muru.commands.NAME.schedule] <config-project-tool-muru-commands-name-schedule>` |  | When the daemon runs the command by itself, with the application's current release: by a cron expression, when the daemon starts from nothing, or both. A command with a schedule needs a `timeout`. |
 | `stop_timeout` | string | `"10s"` | How long a run that is stopped, at its `timeout`, by a signal or by what runs it shutting down, has after SIGTERM before it is killed. |
 | `timeout` | string |  | How long it may run before it is stopped, for example 10m; no limit when absent. |
@@ -160,7 +160,18 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. |
+| `template` | string | required | The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+
+(config-project-tool-muru-env-name-inputvalue)=
+## `[tool.muru.env.NAME]`
+
+An input in the `env` table of a command: the variable is given the value the run has for the input, which may be a secret one.
+
+The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.services.NAME.env.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `input` | string | required | The input's name, one the command declares. |
 
 (config-project-tool-muru-error-override)=
 ## `[tool.muru.error_override]`
@@ -456,10 +467,10 @@ A service, one of the `[service.NAME]` tables: a named command the daemon keeps 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `autostart` | boolean | `true` | Whether the service starts with the daemon. With `false` it is defined and listed, and runs only between `muructl service start` and a stop. |
-| `command` | array of strings |  | The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory. |
+| `command` | array of strings |  | The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. Each argument is a template: `${service:index}` is the instance's index and `${service:run_dir}` its own directory under the runtime directory, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`. |
 | `cwd` | string | a directory of the service's own under the state directory | The directory the command runs in. A relative path is taken from the file's directory. |
 | `description` | string |  | One line shown by `muructl service list` and `status`. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` |  | Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template. `{index}` and `{run_dir}` are filled in a value and in a template's text as in `command`. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-inputvalue>` |  | Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template, which takes `${service:index}` and `${service:run_dir}` as `command` does. |
 | `group` | string | the user's primary group | The group the instances run as. |
 | `instances` | integer | `1` | How many copies of the command run. |
 | `liveness` | table, {ref}`[tool.muru.services.NAME.liveness] <config-project-tool-muru-services-name-liveness>` |  | A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again. |

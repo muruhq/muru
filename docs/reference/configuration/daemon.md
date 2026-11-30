@@ -354,7 +354,7 @@ One `[secrets.store.NAME]` table.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `command` | array of strings |  | For an exec store, the command and arguments, with `{key}` where the key goes. |
+| `command` | array of strings |  | For an exec store, the command and arguments, with `${store:key}` where the key goes; `$$` is a `$`, and any other `$` is refused. |
 | `kind` | string | `""` | `file`, `env` or `exec`. |
 | `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. |
 | `timeout` | string | `"5s"` | For an exec store, how long the command may take. |

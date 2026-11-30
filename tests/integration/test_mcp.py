@@ -277,8 +277,11 @@ entrypoint = "app:application"
 processes = 1
 
 [tool.muru.commands.greet]
-run = ["python", "-c", "import os, sys; print('hello', sys.argv[1], os.environ['WORD'])", "{who}"]
-env = { WORD = "{word}" }
+run = [
+    "python", "-c", "import os, sys; print('hello', sys.argv[1], os.environ['WORD'])",
+    "${input:who}",
+]
+env = { WORD = { input = "word" } }
 inputs.who = { required = true }
 inputs.word = { secret = true }
 

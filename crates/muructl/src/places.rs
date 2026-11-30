@@ -229,6 +229,11 @@ pub fn uses(
         );
     }
 
+    // Issue 1039: a place an argument of a command line names is used
+    // as one a variable names is.
+
+    let places_in = muru_config::templates::places_in;
+
     for (service, settings) in &table.services {
         for (variable, place) in places(&settings.env) {
             add(
@@ -236,12 +241,28 @@ pub fn uses(
                 env_place_name(&place),
             );
         }
+
+        for (key, _, text) in settings.texts() {
+            for place in places_in(text) {
+                add(
+                    format!("[tool.muru.services.{service}] {key}"),
+                    env_place_name(&place),
+                );
+            }
+        }
     }
 
     for (command, settings) in &table.commands {
         for (variable, place) in places(&settings.env) {
             add(
                 format!("[tool.muru.commands.{command}.env] {variable}"),
+                env_place_name(&place),
+            );
+        }
+
+        for place in settings.run.iter().flat_map(|argument| places_in(argument)) {
+            add(
+                format!("[tool.muru.commands.{command}] run"),
                 env_place_name(&place),
             );
         }
@@ -320,36 +341,55 @@ pub fn env_values(
         Vec::new()
     };
 
-    env_over(env, project, places, &base, &secret)
-}
+    // The project's own table over what muructl has: its templates are
+    // resolved by the code the daemon uses (issue 1034).
 
-/// One `env` table laid over `base`, the environment its processes
-/// would otherwise start with, where there is no daemon: the project's
-/// own table over what muructl has, and a service's over what a command
-/// of the project runs with. The forms are read and the templates
-/// resolved by the code the daemon uses (issue 1034),
-/// `commands::values_without_stores` and `templates::resolve_over`; a
-/// secret is refused with `secret`, given the variable.
-pub fn env_over(
-    env: &BTreeMap<String, muru_config::EnvValue>,
-    project: &Path,
-    places: &Places,
-    base: &[(String, String)],
-    secret: &dyn Fn(&str) -> String,
-) -> Result<Vec<(String, String)>, String> {
-    let specs = env
-        .iter()
-        .map(|(name, value)| muru_controller::config::env_spec_from_table(name, value))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
+    let (specs, values) = env_read(
+        muru_config::templates::Scope::ENV,
+        env,
+        project,
+        places,
+        &secret,
+    )?;
 
     muru_config::templates::resolve_over(
         values,
         &muru_controller::model::EnvSpec::declared_env(&specs),
-        base,
-        &|variable, place| places.env_value(project, variable, place),
+        &base,
+        muru_config::templates::References {
+            scope: muru_config::templates::Scope::ENV,
+            place: &|variable, place| places.env_value(project, variable, place),
+            own: &muru_config::templates::no_own,
+            secret: &muru_config::templates::no_secret,
+        },
     )
+}
+
+/// An `env` table as `env_read` gives it: each variable as recorded, and
+/// the value of each that is text or a place.
+pub type EnvRead = (Vec<muru_controller::model::EnvSpec>, Vec<(String, String)>);
+
+/// One `env` table read where there is no daemon, by the code the daemon
+/// uses (issue 1034): each variable as recorded, for the table's
+/// templates to be resolved from, and the value of each that is text or
+/// a place (`commands::values_without_stores`). `scope` says whose table
+/// it is, the project's own or a service's. A secret is refused with
+/// `secret`, given the variable.
+pub fn env_read(
+    scope: muru_config::templates::Scope,
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    project: &Path,
+    places: &Places,
+    secret: &dyn Fn(&str) -> String,
+) -> Result<EnvRead, String> {
+    let specs = env
+        .iter()
+        .map(|(name, value)| muru_controller::config::env_spec_from_table(scope, name, value))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
+
+    Ok((specs, values))
 }
 
 /// What `muructl serve` was told of the places: each setting as given.
@@ -624,6 +664,30 @@ mod tests {
 
         let moved = for_run(project.path(), "shop", Some(Path::new("var")));
         assert_eq!(moved.data.unwrap().data, project.path().join("var"),);
+    }
+
+    #[test]
+    fn a_place_a_command_line_names_is_used() {
+        let table: muru_config::ToolMuru = toml::from_str(
+            "entrypoint = 'shop:app'\n\
+             [services.thumbs]\ncommand = ['thumbs', '--cache', '${place:cache:thumbs}']\n\
+             readiness = { unix = '${place:sockets}/thumbs.sock' }\n\
+             liveness = { command = ['probe', '${place:probes}'] }\n\
+             [commands.export]\nrun = ['export', '${place:exports}/${input:day}', '{models}']\n\
+             inputs.day = {}\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            uses(&table, &[], &BTreeMap::new()),
+            [
+                ("[tool.muru.services.thumbs] command", "cache"),
+                ("[tool.muru.services.thumbs] readiness.unix", "sockets"),
+                ("[tool.muru.services.thumbs] liveness.command", "probes"),
+                ("[tool.muru.commands.export] run", "exports"),
+            ]
+            .map(|(setting, place)| (setting.to_owned(), place.to_owned()))
+        );
     }
 
     #[test]

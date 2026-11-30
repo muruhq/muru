@@ -246,7 +246,11 @@ impl AppSettings {
         let mut env = Vec::new();
 
         for (name, value) in &table.env {
-            env.push(crate::config::env_spec_from_table(name, value)?);
+            env.push(crate::config::env_spec_from_table(
+                muru_config::templates::Scope::ENV,
+                name,
+                value,
+            )?);
         }
 
         let count = |value: Option<usize>, key: &str| -> Result<Option<u32>, String> {
@@ -365,7 +369,10 @@ impl AppSettings {
         // and none is in a cycle. Each is checked again with the release
         // it joins.
 
-        muru_config::templates::check(&EnvSpec::declared_env(&self.env))?;
+        muru_config::templates::check(
+            muru_config::templates::Scope::ENV,
+            &EnvSpec::declared_env(&self.env),
+        )?;
 
         // Section 7.8: with both set here, they must leave a way to swap
         // a worker; one set alone is checked with the release it joins.
@@ -661,6 +668,9 @@ impl AppSettings {
                         }
                         muru_config::EnvValue::Template(value) => {
                             format!("template {}", value.template)
+                        }
+                        muru_config::EnvValue::Input(value) => {
+                            format!("input {}", value.input)
                         }
                     },
                 ));
@@ -1027,7 +1037,12 @@ mod tests {
         let mut equal = settings();
         equal.env.retain(|entry| entry.name != "DATABASE_URL");
         equal.env.push(
-            crate::model::EnvSpec::templated("DATABASE_URL", "${env:DATABASE_URL}?x").unwrap(),
+            crate::model::EnvSpec::templated(
+                muru_config::templates::Scope::ENV,
+                "DATABASE_URL",
+                "${env:DATABASE_URL}?x",
+            )
+            .unwrap(),
         );
         equal.under(&mut same);
         assert_eq!(same.env.len(), 2);

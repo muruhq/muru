@@ -6963,7 +6963,13 @@ impl Daemon {
         let specs = table
             .env
             .iter()
-            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .map(|(variable, value)| {
+                crate::config::env_spec_from_table(
+                    muru_config::templates::Scope::SERVICE,
+                    variable,
+                    value,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
         // Issue 1030: a node's own service belongs to no application, so
@@ -6975,14 +6981,16 @@ impl Daemon {
         };
         let env = resolve_env(&self.secrets, &specs, &secrets_dir, &cwd, &places).await?;
 
-        // Issue 1031: the service's templates, over what it starts from.
+        // Issues 1031 and 1039: what the service's templates are
+        // resolved from, those of its variables and of its command line,
+        // for each instance over what it starts from.
 
         let base = self.daemon_base(None, identity);
-        let env = muru_config::templates::resolve_over(
-            env,
-            &crate::model::EnvSpec::declared_env(&specs),
-            &base,
-            &|variable, place| places.env_value(&cwd, variable, place),
+        let templates = crate::services::Templates::of(
+            table,
+            &specs,
+            std::collections::BTreeSet::new(),
+            &|by, place| places.env_value(&cwd, by, place),
         )?;
 
         if let Some(identity) = identity {
@@ -7009,12 +7017,15 @@ impl Daemon {
             cwd,
             base,
             env,
+            templates: Arc::new(templates),
             identity,
             log,
             relays: Some(self.server_relays(name)?),
             owner: None,
             sink: None,
         };
+
+        setting.check()?;
 
         Ok((setting, secrets))
     }
@@ -7191,7 +7202,13 @@ impl Daemon {
         let specs = table
             .env
             .iter()
-            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .map(|(variable, value)| {
+                crate::config::env_spec_from_table(
+                    muru_config::templates::Scope::SERVICE,
+                    variable,
+                    value,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let env = resolve_env(&self.secrets, &specs, &secrets_dir, &spec.source, &places).await?;
 
@@ -7241,7 +7258,17 @@ impl Daemon {
                 .map_err(|message| format!("{subject}: {message}"))?;
             let bytecode = Some(spec.bytecode.effective());
             let base = self.daemon_base(bytecode, identity);
-            table.command = crate::commands::with_interpreter(table.command, &python);
+
+            // Each word of the command is a template, so the
+            // interpreter's path is written as one that is taken as it
+            // is.
+
+            table.command = crate::commands::with_interpreter(
+                table.command,
+                Path::new(&muru_config::templates::literal(
+                    &python.display().to_string(),
+                )),
+            );
 
             crate::commands::resolved_environment(
                 release_env,
@@ -7261,14 +7288,16 @@ impl Daemon {
             )?
         };
 
-        // Issue 1031: the service's own templates, over the release's
-        // whole environment.
+        // Issues 1031 and 1039: what the service's own templates are
+        // resolved from, those of its variables and of its command line,
+        // for each instance over the release's whole environment, whose
+        // secrets none of them may refer to.
 
-        let env = muru_config::templates::resolve_over(
-            env,
-            &crate::model::EnvSpec::declared_env(&specs),
-            &base,
-            &|variable, place| places.env_value(&spec.source, variable, place),
+        let templates = crate::services::Templates::of(
+            &table,
+            &specs,
+            crate::model::EnvSpec::secrets(&spec.env),
+            &|by, place| places.env_value(&spec.source, by, place),
         )?;
 
         let cwd = match &table.cwd {
@@ -7283,12 +7312,15 @@ impl Daemon {
             cwd,
             base,
             env,
+            templates: Arc::new(templates),
             identity,
             log,
             relays: Some(self.server_relays(&address)?),
             owner: Some((app.to_owned(), id.to_owned())),
             sink: None,
         };
+
+        setting.check()?;
 
         Ok((setting, secrets))
     }
@@ -8097,11 +8129,29 @@ impl Daemon {
             }
         };
 
+        // The command line's places, which an instance started again is
+        // given as the first ones were.
+
+        let places = self.places(app, id, &release.spec, identity);
+
+        let line = match crate::servers::line(
+            &http,
+            crate::model::EnvSpec::secrets(&release.spec.env),
+            &|key, place| places.env_value(&release.spec.source, key, place),
+        ) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::info!(%error, "release {subject} could not be re-adopted");
+                return false;
+            }
+        };
+
         let adopted = Servers::adopt(
             &http,
             dirs,
             &release.spec.source,
             env,
+            &line,
             identity,
             &self.host_log(app, id),
             Some(relays),
@@ -9408,6 +9458,7 @@ impl Daemon {
                 crate::commands::Own {
                     values: own,
                     place: &|variable, place| places.env_value(&spec.source, variable, place),
+                    secrets: &crate::model::EnvSpec::secrets(&spec.env),
                 },
                 &given,
                 &values,
@@ -10193,6 +10244,17 @@ impl Daemon {
         let grace = Duration::from_millis(release.spec.timeouts.shutdown_timeout_ms);
         let relays = self.server_relays(&subject)?;
 
+        // Issue 1039: the places the command line names, and the
+        // release's secrets, which it may not, worked out here so that a
+        // place with no path is refused before anything starts.
+
+        let places = self.places(app, id, &release.spec, identity);
+        let line = crate::servers::line(
+            http,
+            crate::model::EnvSpec::secrets(&release.spec.env),
+            &|key, place| places.env_value(&release.spec.source, key, place),
+        )?;
+
         // Issue 693: the instances are started and their probes waited
         // for on a task beside the loop, which `finish_servers` takes on.
 
@@ -10212,6 +10274,7 @@ impl Daemon {
                     &task_dir,
                     &release.spec.source,
                     env,
+                    &line,
                     identity,
                     &log,
                     Some(relays),

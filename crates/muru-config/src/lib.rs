@@ -155,8 +155,8 @@ pub enum ServerProfile {
     /// `--master` and a hook that makes TERM a graceful stop, which in
     /// uWSGI 2.0 would otherwise reload.
     Uwsgi,
-    /// Any server: the command binds through `{bind}` and `stop_signal`
-    /// says how it is stopped.
+    /// Any server: the command binds through `${server:bind}` and
+    /// `stop_signal` says how it is stopped.
     Generic,
 }
 
@@ -1091,9 +1091,12 @@ pub struct Release {
     /// mod_wsgi-express, uwsgi or generic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ServerProfile>,
-    /// The command an `http` release runs, with `{bind}` where the
-    /// server takes its address; without `{bind}` the profile adds the
-    /// server's own flags.
+    /// The command an `http` release runs. Each argument is a template:
+    /// `${server:bind}` is the address an instance listens on in the
+    /// server's own form, `${server:socket}` its socket's path,
+    /// `${server:port}` its port and `${server:index}` its index, beside
+    /// `${place:NAME}` and `${env:NAME}`; `$$` is a `$`. A command that
+    /// names none of the first three has the profile's own flags added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// The directory an `http` release's command runs in; `source` when
@@ -1607,9 +1610,10 @@ pub struct Memory {
 /// A value in an `[env]` table (sections 8.7 and 10.8): the text
 /// itself, a reference to a secret in a store, delivered as the variable
 /// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the
-/// path of a place (issue 1030), or a template built from places and
-/// other variables (issue 1031). Each table form is a struct of its own
-/// with its own key, so another form is added as another variant.
+/// path of a place (issue 1030), a template built from places and other
+/// variables (issue 1031) or, in a command's table alone, the value of
+/// one of its inputs (issue 1039). Each table form is a struct of its
+/// own with its own key, so another form is added as another variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvValue {
@@ -1621,6 +1625,8 @@ pub enum EnvValue {
     Place(PlaceValue),
     /// A value built from places and other variables.
     Template(TemplateValue),
+    /// The value of an input of the command whose table this is.
+    Input(InputValue),
 }
 
 impl EnvValue {
@@ -1629,10 +1635,8 @@ impl EnvValue {
     pub fn places(&self) -> Vec<String> {
         match self {
             EnvValue::Place(value) => vec![value.place.clone()],
-            EnvValue::Template(value) => templates::Template::parse("", &value.template)
-                .map(|template| template.places().map(str::to_owned).collect())
-                .unwrap_or_default(),
-            EnvValue::Plain(_) | EnvValue::Secret(_) => Vec::new(),
+            EnvValue::Template(value) => templates::places_in(&value.template),
+            EnvValue::Plain(_) | EnvValue::Secret(_) | EnvValue::Input(_) => Vec::new(),
         }
     }
 }
@@ -1648,14 +1652,37 @@ pub struct TemplateValue {
     /// variable the process starts with, and `$$` is a `$`. Any other `$`
     /// is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
-    /// to a secret, is refused.
+    /// to a secret, is refused. A command's table takes `${input:NAME}`
+    /// too, and a service's `${service:index}` and `${service:run_dir}`.
     pub template: String,
 }
 
-/// Check the `template` of an `env` value, and answer with it read into
-/// its parts.
-pub fn check_env_template(name: &str, template: &str) -> Result<templates::Template, String> {
-    templates::Template::parse(name, template)
+/// An input in the `env` table of a command: the variable is given the
+/// value the run has for the input, which may be a secret one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputValue {
+    /// The input's name, one the command declares.
+    pub input: String,
+}
+
+/// Why `input = ...` is refused as the value of the variable `name` of
+/// an `env` table that is no command's.
+pub fn input_elsewhere(name: &str) -> String {
+    format!(
+        "env {name}: input = ... is a value of a command's env, which gives the variable one \
+         of the command's inputs"
+    )
+}
+
+/// Check the `template` of an `env` value of a table in `scope`, and
+/// answer with it read into its parts.
+pub fn check_env_template(
+    scope: templates::Scope,
+    name: &str,
+    template: &str,
+) -> Result<templates::Template, String> {
+    templates::Template::read(scope, &templates::subject(name), template)
 }
 
 /// A place in an `[env]` table: the variable is given the absolute path
@@ -2019,8 +2046,8 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`secrets/NAME` in the state directory"))]
     pub path: Option<String>,
-    /// For an exec store, the command and arguments, with `{key}` where
-    /// the key goes.
+    /// For an exec store, the command and arguments, with `${store:key}`
+    /// where the key goes; `$$` is a `$`, and any other `$` is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// For an exec store, how long the command may take.
@@ -5371,8 +5398,11 @@ pub struct Service {
     pub description: Option<String>,
     /// The program and its arguments, run without a shell. A bare name
     /// is found on `PATH`, and a relative path with a directory in it is
-    /// taken from `cwd`. `{index}` is the instance's index and
-    /// `{run_dir}` its own directory under the runtime directory.
+    /// taken from `cwd`. Each argument is a template:
+    /// `${service:index}` is the instance's index and
+    /// `${service:run_dir}` its own directory under the runtime
+    /// directory, beside `${place:NAME}` and `${env:NAME}`; `$$` is a
+    /// `$`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// The directory the command runs in. A relative path is taken from
@@ -5381,9 +5411,8 @@ pub struct Service {
     #[schemars(extend("x-default" = "a directory of the service's own under the state directory"))]
     pub cwd: Option<String>,
     /// Environment variables: a value, a secret reference resolved each
-    /// time an instance starts, a place or a template. `{index}` and
-    /// `{run_dir}` are filled in a value and in a template's text as in
-    /// `command`.
+    /// time an instance starts, a place or a template, which takes
+    /// `${service:index}` and `${service:run_dir}` as `command` does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// The user the instances run as, when the daemon runs as root.
@@ -5459,6 +5488,54 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub required: Option<bool>,
+}
+
+impl Service {
+    /// Every text of the table that is resolved as an argument of a
+    /// command line is (section 8.7.2), with the key it is under and
+    /// what it is: the arguments of its command, and the addresses and
+    /// the commands its readiness and liveness probe with.
+    pub fn texts(&self) -> Vec<(&'static str, &'static str, &str)> {
+        let mut texts: Vec<(&'static str, &'static str, &str)> = self
+            .command
+            .iter()
+            .map(|argument| ("command", "the argument", argument.as_str()))
+            .collect();
+
+        let readiness = self.readiness.as_ref().map(|given| {
+            (
+                ["readiness.tcp", "readiness.unix", "readiness.http"],
+                [&given.tcp, &given.unix, &given.http],
+                ("readiness.command", &given.command),
+            )
+        });
+        let liveness = self.liveness.as_ref().map(|given| {
+            (
+                ["liveness.tcp", "liveness.unix", "liveness.http"],
+                [&given.tcp, &given.unix, &given.http],
+                ("liveness.command", &given.command),
+            )
+        });
+
+        for (keys, addresses, (key, command)) in readiness.into_iter().chain(liveness) {
+            for (key, address) in keys.into_iter().zip(addresses) {
+                texts.extend(
+                    address
+                        .iter()
+                        .map(|address| (key, "the address", address.as_str())),
+                );
+            }
+
+            texts.extend(
+                command
+                    .iter()
+                    .flatten()
+                    .map(|argument| (key, "the argument", argument.as_str())),
+            );
+        }
+
+        texts
+    }
 }
 
 /// Which services a node runs: the daemon's `services` setting.
@@ -5706,82 +5783,34 @@ pub const DEFAULT_SERVICE_READINESS_INTERVAL: Duration = Duration::from_millis(5
 /// names no readiness.
 pub const DEFAULT_SERVICE_READY_AFTER: Duration = Duration::from_secs(1);
 
-/// The placeholders a service's command, environment values and
-/// readiness addresses may use.
-pub const SERVICE_PLACEHOLDERS: [&str; 2] = ["index", "run_dir"];
+/// What a template of a service's table comes to when the instance's
+/// own values are all it names, with an index of 0 and a directory of
+/// `/run`, for what can be checked of an address before a service
+/// starts; none when it names a place or a variable.
+fn service_text_known(template: &templates::Template) -> Option<String> {
+    use templates::Part;
 
-/// Fill the placeholders of a text: `{NAME}` becomes the value given for
-/// NAME, and `{{` and `}}` are literal braces. A placeholder no value is
-/// given for, and a brace that opens or closes nothing, is an error.
-pub fn fill_placeholders(text: &str, values: &[(&str, &str)]) -> Result<String, String> {
-    let mut filled = String::with_capacity(text.len());
-    let mut rest = text;
-
-    while let Some(at) = rest.find(['{', '}']) {
-        filled.push_str(&rest[..at]);
-        let tail = &rest[at..];
-
-        if let Some(after) = tail.strip_prefix("{{") {
-            filled.push('{');
-            rest = after;
-        } else if let Some(after) = tail.strip_prefix("}}") {
-            filled.push('}');
-            rest = after;
-        } else if tail.starts_with('}') {
-            return Err(format!(
-                "{text:?} has a }} that closes nothing; write }}}} for a brace"
-            ));
-        } else {
-            let Some(end) = tail.find('}') else {
-                return Err(format!(
-                    "{text:?} has a {{ that is not closed; write {{{{ for a brace"
-                ));
-            };
-
-            let name = &tail[1..end];
-
-            let Some((_, value)) = values.iter().find(|(known, _)| *known == name) else {
-                return Err(format!(
-                    "{text:?} uses {{{name}}}, which is not one of {}",
-                    values
-                        .iter()
-                        .map(|(known, _)| format!("{{{known}}}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            };
-
-            filled.push_str(value);
-            rest = &tail[end + 1..];
-        }
-    }
-
-    filled.push_str(rest);
-    Ok(filled)
+    template
+        .value(|part| match part {
+            Part::Own(_, name) if name == "index" => Ok("0".to_owned()),
+            Part::Own(..) => Ok("/run".to_owned()),
+            _ => Err(String::new()),
+        })
+        .ok()
 }
 
-/// Check a `[service.NAME]` table: a command, placeholders that are
-/// known, a user's keys that go together, a count of at least one, the
-/// restart table, one form of readiness, signals that can be sent and
-/// waits that are longer than nothing.
+/// Check a `[service.NAME]` table: a command, templates that take what a
+/// service's do, a user's keys that go together, a count of at least
+/// one, the restart table, one form of readiness, signals that can be
+/// sent and waits that are longer than nothing.
 pub fn check_service(table: &Service) -> Result<(), String> {
-    let known: Vec<(&str, &str)> = SERVICE_PLACEHOLDERS
-        .iter()
-        .map(|name| (*name, ""))
-        .collect();
-    let filled = |key: &str, text: &str| {
-        fill_placeholders(text, &known)
-            .map(|_| ())
-            .map_err(|error| format!("{key}: {error}"))
-    };
+    use templates::Scope;
 
     if table.command.is_empty() || table.command[0].is_empty() {
         return Err("command: a service needs the command it runs".to_owned());
     }
 
-    for argument in &table.command {
-        filled("command", argument)?;
-    }
+    templates::check_arguments(Scope::SERVICE, "command", &table.command)?;
 
     for (name, value) in &table.env {
         if !valid_env_name(name) {
@@ -5789,23 +5818,13 @@ pub fn check_service(table: &Service) -> Result<(), String> {
         }
 
         match value {
-            EnvValue::Plain(value) => {
-                filled(&format!("env.{name}"), value)?;
-            }
             EnvValue::Place(value) => check_env_place(name, &value.place)?,
-            EnvValue::Template(value) => {
-                // The service's placeholders go in the text between the
-                // references, and are filled once those are replaced.
-
-                for text in check_env_template(name, &value.template)?.texts() {
-                    filled(&format!("env.{name}"), text)?;
-                }
-            }
-            EnvValue::Secret(_) => {}
+            EnvValue::Input(_) => return Err(input_elsewhere(name)),
+            EnvValue::Plain(_) | EnvValue::Template(_) | EnvValue::Secret(_) => {}
         }
     }
 
-    templates::check(&templates::declared_of(&table.env))?;
+    templates::check(Scope::SERVICE, &templates::declared_of(&table.env))?;
 
     if table.user.is_none() && table.group.is_some() {
         return Err("group: a group needs the user it goes with".to_owned());
@@ -5870,41 +5889,52 @@ pub fn check_service(table: &Service) -> Result<(), String> {
                    http: &Option<String>,
                    command: &Option<Vec<String>>|
      -> Result<(), String> {
-        if let Some(address) = tcp {
-            filled(&format!("{key}.tcp"), address)?;
-            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
-                .unwrap_or_default();
+        // An address is a template as an argument is. What it comes to
+        // is checked here when the instance's own values are all it
+        // names, and when the probe is made otherwise.
 
-            match parse_upstream_address(&address) {
-                Ok(UpstreamAddress::Tcp(..)) => {}
-                _ => return Err(format!("{key}.tcp {address:?} is not host:port")),
-            }
+        let read = |form: &str, text: &str| {
+            templates::Template::read(Scope::SERVICE, &format!("{key}.{form}: the address"), text)
+        };
+
+        if let Some(address) = tcp
+            && let Some(known) = service_text_known(&read("tcp", address)?)
+            && !matches!(parse_upstream_address(&known), Ok(UpstreamAddress::Tcp(..)))
+        {
+            return Err(format!("{key}.tcp {address:?} is not host:port"));
         }
 
-        if let Some(path) = unix {
-            filled(&format!("{key}.unix"), path)?;
-
-            if !path.starts_with('/') && !path.starts_with("{run_dir}") {
-                return Err(format!(
-                    "{key}.unix {path:?} must be an absolute path, or start with {{run_dir}}"
-                ));
-            }
+        if let Some(path) = unix
+            && let Some(known) = service_text_known(&read("unix", path)?)
+            && !known.starts_with('/')
+        {
+            return Err(format!(
+                "{key}.unix {path:?} must be an absolute path, or start with \
+                 ${{service:run_dir}} or a place"
+            ));
         }
 
         if let Some(url) = http {
-            filled(&format!("{key}.http"), url)?;
-            let rest = url.strip_prefix("http://").unwrap_or_default();
-            let address = rest.split('/').next().unwrap_or_default();
-            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
-                .unwrap_or_default();
+            let template = read("http", url)?;
 
-            if !matches!(
-                parse_upstream_address(&address),
-                Ok(UpstreamAddress::Tcp(..))
-            ) {
+            if !url.starts_with("http://") {
                 return Err(format!(
                     "{key}.http {url:?} is not a URL such as http://127.0.0.1:9187/metrics"
                 ));
+            }
+
+            if let Some(known) = service_text_known(&template) {
+                let rest = known.strip_prefix("http://").unwrap_or_default();
+                let address = rest.split('/').next().unwrap_or_default();
+
+                if !matches!(
+                    parse_upstream_address(address),
+                    Ok(UpstreamAddress::Tcp(..))
+                ) {
+                    return Err(format!(
+                        "{key}.http {url:?} is not a URL such as http://127.0.0.1:9187/metrics"
+                    ));
+                }
             }
         }
 
@@ -5913,9 +5943,7 @@ pub fn check_service(table: &Service) -> Result<(), String> {
                 return Err(format!("{key}.command: the command is empty"));
             }
 
-            for argument in command {
-                filled(&format!("{key}.command"), argument)?;
-            }
+            templates::check_arguments(Scope::SERVICE, &format!("{key}.command"), command)?;
         }
 
         Ok(())
@@ -6273,26 +6301,22 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         return Err("bind: mod_wsgi-express binds a port only; set bind = 'port'".to_owned());
     }
 
-    if bind == ServerBind::Unix
-        && let Some(argument) = table
-            .command
-            .iter()
-            .find(|argument| argument.contains("{port}"))
-    {
-        return Err(format!(
-            "command: {argument:?} uses {{port}}, which needs bind = 'port'"
-        ));
-    }
+    // Each argument is a template, and names the address of the kind
+    // the instances bind.
 
-    if bind == ServerBind::Port
-        && let Some(argument) = table
-            .command
-            .iter()
-            .find(|argument| argument.contains("{socket}"))
+    let (other, needs) = match bind {
+        ServerBind::Unix => ("port", "port"),
+        ServerBind::Port => ("socket", "unix"),
+    };
+
+    for template in templates::check_arguments(templates::Scope::SERVER, "command", &table.command)?
     {
-        return Err(format!(
-            "command: {argument:?} uses {{socket}}, which needs bind = 'unix'"
-        ));
+        if template.own().any(|(_, name)| name == other) {
+            return Err(format!(
+                "command: {:?} uses ${{server:{other}}}, which needs bind = '{needs}'",
+                template.text()
+            ));
+        }
     }
 
     if let Some(readiness) = &table.readiness {
@@ -8319,9 +8343,10 @@ pub struct CommandTable {
     /// What the command does, for `muructl command list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The program and its arguments, run without a shell, with `{name}`
-    /// where an input's value goes; `python` is the release's
-    /// interpreter.
+    /// The program and its arguments, run without a shell; `python` is
+    /// the release's interpreter. Each argument is a template:
+    /// `${input:NAME}` is an input's value, beside `${place:NAME}` and
+    /// `${env:NAME}`; `$$` is a `$`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
     /// A callable as module:function, called with the inputs as keyword
@@ -8330,8 +8355,8 @@ pub struct CommandTable {
     pub call: Option<String>,
     /// Environment variables for this command alone, over the release's.
     /// A value is text, a secret reference, a place or a template, as in
-    /// any `env` table, and `{name}` in the text of a value or of a
-    /// template is where an input's value goes.
+    /// any `env` table, or `{ input = "NAME" }`, an input's value; a
+    /// template takes `${input:NAME}` too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// The values the command takes, by name.
@@ -10728,48 +10753,23 @@ mod restart_tests {
 
 #[cfg(test)]
 mod service_tests {
-    use super::{Document, Service, check_service, fill_placeholders};
+    use super::{Document, Service, check_service};
 
     fn service(table: &str) -> Service {
         toml::from_str(table).unwrap()
     }
 
     #[test]
-    fn placeholders_are_filled_and_braces_doubled_are_literal() {
-        let values = [("index", "2"), ("run_dir", "/run/s/1/2")];
-        assert_eq!(
-            fill_placeholders("127.0.0.1:91{index}0", &values).unwrap(),
-            "127.0.0.1:9120"
-        );
-        assert_eq!(
-            fill_placeholders("{run_dir}/x.sock {{index}}", &values).unwrap(),
-            "/run/s/1/2/x.sock {index}"
-        );
-        assert!(
-            fill_placeholders("{port}", &values)
-                .unwrap_err()
-                .ends_with("uses {port}, which is not one of {index}, {run_dir}")
-        );
-        assert!(
-            fill_placeholders("{index", &values)
-                .unwrap_err()
-                .contains("not closed")
-        );
-        assert!(
-            fill_placeholders("a}", &values)
-                .unwrap_err()
-                .contains("closes nothing")
-        );
-    }
-
-    #[test]
     fn a_service_table_is_read_and_checked() {
         let document: Document = toml::from_str(
             "[service.redis]\ndescription = 'Cache'\n\
-             command = ['redis-server', '--port', '63{index}9']\nuser = 'redis'\n\
+             command = ['redis-server', '--port', '63${service:index}9', '--dir', \
+             '${place:data:redis}', '--save', '{60 1}', '--requirepass', '${env:REDIS_USER}$$']\n\
+             user = 'redis'\n\
              instances = 2\nstop_timeout = '30s'\nstop_group = true\nreload_signal = 'HUP'\n\
-             env = { SOCKET = '{run_dir}/redis.sock' }\n\
-             readiness = { tcp = '127.0.0.1:63{index}9', timeout = '15s' }\n\
+             env = { SOCKET = { template = '${service:run_dir}/redis.sock' }, BRACES = '{run_dir}' }\n\
+             readiness = { tcp = '127.0.0.1:63${service:index}9', timeout = '15s' }\n\
+             liveness = { unix = '${service:run_dir}/redis.sock' }\n\
              restart = { policy = 'on-failure', give_up_after = 5 }\n",
         )
         .unwrap();
@@ -10793,8 +10793,67 @@ mod service_tests {
         let base = "command = ['x']\n";
 
         assert_eq!(refused(""), "command: a service needs the command it runs");
-        assert!(refused("command = ['x', '{port}']").starts_with("command: "));
-        assert!(refused(&format!("{base}env = {{ A = '{{bind}}' }}")).starts_with("env.A: "));
+
+        // Every argument and every address is a template that takes a
+        // service's references, and a prefix that is another's is
+        // refused with where it belongs.
+
+        assert_eq!(
+            refused("command = ['x', '${service:port}']"),
+            "command: the argument \"${service:port}\" has ${service:port}, which is not \
+             ${service:index} or ${service:run_dir}, at character 1"
+        );
+        assert_eq!(
+            refused("command = ['x', '--to=${input:who}']"),
+            "command: the argument \"--to=${input:who}\" has ${input:who}, which belongs in the \
+             run and env of a command that declares the input, at character 6"
+        );
+        assert!(refused("command = ['x', 'cost $5']").contains("begins no reference"));
+        assert!(
+            refused("command = ['x', '${secret:vault:key}']")
+                .contains("which a template never takes")
+        );
+        assert!(
+            refused(&format!(
+                "{base}env = {{ A = {{ template = '${{server:bind}}' }} }}"
+            ))
+            .starts_with(
+                "env A: the template \"${server:bind}\" has ${server:bind}, which belongs"
+            )
+        );
+        assert!(
+            refused(&format!("{base}env = {{ A = {{ input = 'who' }} }}"))
+                .starts_with("env A: input = ... is a value of a command's env")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ tcp = '127.0.0.1:${{service:run_dir}}' }}"
+            ))
+            .contains("is not host:port")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ unix = '${{service:index}}.sock' }}"
+            ))
+            .contains("absolute path")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ command = ['probe', '${{store:key}}'] }}"
+            ))
+            .starts_with("readiness.command: the argument ")
+        );
+
+        // An address a place or a variable gives is checked when the
+        // probe is made.
+
+        assert_eq!(
+            check_service(&service(&format!(
+                "{base}readiness = {{ unix = '${{place:data}}/control.sock' }}\n\
+                 liveness = {{ tcp = '${{env:REDIS_HOST}}:6379' }}"
+            ))),
+            Ok(())
+        );
         assert_eq!(
             refused(&format!("{base}group = 'staff'")),
             "group: a group needs the user it goes with"
@@ -10851,7 +10910,7 @@ mod service_tests {
             check_service(&table)
         };
         assert_eq!(
-            accepted("{ tcp = '127.0.0.1:63{index}9', interval = '5s', failures = 2 }"),
+            accepted("{ tcp = '127.0.0.1:63${service:index}9', interval = '5s', failures = 2 }"),
             Ok(())
         );
         assert_eq!(

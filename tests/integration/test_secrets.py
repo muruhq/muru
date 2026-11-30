@@ -79,7 +79,7 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
             "[secrets.store.local]\nkind = 'file'\n\n"
             "[secrets.store.ci]\nkind = 'env'\n\n"
             "[secrets.store.vault]\nkind = 'exec'\n"
-            "command = ['sh', '-c', 'printf value-for-%s {key}']\n"
+            "command = ['sh', '-c', 'printf value-for-%s ${store:key}']\n"
             "timeout = '5s'\n"
         ),
         env={"CI_TOKEN": "token-from-the-daemon-environment"},

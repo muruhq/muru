@@ -952,7 +952,7 @@
       "description": "One `[secrets.store.NAME]` table.",
       "properties": {
         "command": {
-          "description": "For an exec store, the command and arguments, with `{key}` where the key goes.",
+          "description": "For an exec store, the command and arguments, with `${store:key}` where the key goes; `$$` is a `$`, and any other `$` is refused.",
           "items": {
             "type": "string"
           },

@@ -249,7 +249,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, and `{name}` in the text of a value or of a template is where an input's value goes.",
+          "description": "Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, or `{ input = \"NAME\" }`, an input's value; a template takes `${input:NAME}` too.",
           "type": "object"
         },
         "every_start": {
@@ -270,7 +270,7 @@
           "type": "object"
         },
         "run": {
-          "description": "The program and its arguments, run without a shell, with `{name}` where an input's value goes; `python` is the release's interpreter.",
+          "description": "The program and its arguments, run without a shell; `python` is the release's interpreter. Each argument is a template: `${input:NAME}` is an input's value, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`.",
           "items": {
             "type": "string"
           },
@@ -380,9 +380,13 @@
         {
           "$ref": "#/$defs/TemplateValue",
           "description": "A value built from places and other variables."
+        },
+        {
+          "$ref": "#/$defs/InputValue",
+          "description": "The value of an input of the command whose table this is."
         }
       ],
-      "description": "A value in an `[env]` table: the text itself, a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the path of a place (issue 1030), or a template built from places and other variables (issue 1031). Each table form is a struct of its own with its own key, so another form is added as another variant."
+      "description": "A value in an `[env]` table: the text itself, a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the path of a place (issue 1030), a template built from places and other variables (issue 1031) or, in a command's table alone, the value of one of its inputs (issue 1039). Each table form is a struct of its own with its own key, so another form is added as another variant."
     },
     "ErrorOverride": {
       "additionalProperties": false,
@@ -588,6 +592,20 @@
           "type": "string"
         }
       ]
+    },
+    "InputValue": {
+      "additionalProperties": false,
+      "description": "An input in the `env` table of a command: the variable is given the value the run has for the input, which may be a secret one.",
+      "properties": {
+        "input": {
+          "description": "The input's name, one the command declares.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
     },
     "InstanceMemory": {
       "additionalProperties": false,
@@ -1603,7 +1621,7 @@
           "type": "boolean"
         },
         "command": {
-          "description": "The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory.",
+          "description": "The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. Each argument is a template: `${service:index}` is the instance's index and `${service:run_dir}` its own directory under the runtime directory, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`.",
           "items": {
             "type": "string"
           },
@@ -1622,7 +1640,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template. `{index}` and `{run_dir}` are filled in a value and in a template's text as in `command`.",
+          "description": "Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template, which takes `${service:index}` and `${service:run_dir}` as `command` does.",
           "type": "object"
         },
         "group": {
@@ -1865,7 +1883,7 @@
       "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
       "properties": {
         "template": {
-          "description": "The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused.",
+          "description": "The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
           "type": "string"
         }
       },

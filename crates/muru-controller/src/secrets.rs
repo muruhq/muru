@@ -16,8 +16,9 @@ pub enum Kind {
     File(PathBuf),
     /// Variables of the daemon's own environment.
     Env,
-    /// A command that prints the value for a key, with `{key}` in its
-    /// arguments replaced by the key.
+    /// A command that prints the value for a key. Each of its words is
+    /// a template that takes `${store:key}`, the key, and nothing else
+    /// (section 8.7.2).
     Exec {
         /// The command and its arguments.
         command: Vec<String>,
@@ -67,6 +68,13 @@ impl Store {
                         !table.command.is_empty(),
                         "[secrets.store.{name}]: an exec store needs a command"
                     );
+
+                    muru_config::templates::check_arguments(
+                        muru_config::templates::Scope::STORE,
+                        "command",
+                        &table.command,
+                    )
+                    .map_err(|error| anyhow::anyhow!("[secrets.store.{name}] {error}"))?;
                     Kind::Exec {
                         command: table.command.clone(),
                         timeout: match &table.timeout {
@@ -117,15 +125,27 @@ impl Store {
                 )
             }),
             Kind::Exec { command, timeout } => {
-                let arguments: Vec<String> = command
-                    .iter()
-                    .skip(1)
-                    .map(|argument| argument.replace("{key}", key))
-                    .collect();
+                // The daemon runs it with no release, so the key is all a
+                // word of it may refer to.
+
+                let command = muru_config::templates::arguments(
+                    "command",
+                    command,
+                    &[],
+                    &std::collections::BTreeMap::new(),
+                    muru_config::templates::References {
+                        scope: muru_config::templates::Scope::STORE,
+                        place: &|_, place| Err(format!("the place {place} has no path here")),
+                        own: &|_, _| Ok(key.to_owned()),
+                        secret: &muru_config::templates::no_secret,
+                    },
+                )
+                .map_err(|error| format!("secret {}/{key}: {error}", self.name))?;
+
                 let output = tokio::time::timeout(
                     *timeout,
                     tokio::process::Command::new(&command[0])
-                        .args(&arguments)
+                        .args(&command[1..])
                         .stdin(std::process::Stdio::null())
                         .output(),
                 )
@@ -268,12 +288,16 @@ mod tests {
                 command: vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "echo value-{key}".to_owned(),
+                    "echo value-${store:key} $$0 {key}".to_owned(),
                 ],
                 timeout: Duration::from_secs(5),
             },
         };
-        assert_eq!(exec.resolve("api").await.unwrap(), "value-api");
+
+        // The key is the one reference the command takes: `$$` is a
+        // dollar sign for the shell, and braces are text.
+
+        assert_eq!(exec.resolve("api").await.unwrap(), "value-api sh {key}");
         let failing = Store {
             name: "cmd".to_owned(),
             kind: Kind::Exec {

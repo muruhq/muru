@@ -837,8 +837,8 @@ pub struct CommandSpec {
     /// What it does.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// The program and its arguments, with `{input}` placeholders; empty
-    /// for a callable.
+    /// The program and its arguments, each a template that takes
+    /// `${input:NAME}` (section 8.7.2); empty for a callable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
     /// The callable as module:function, called with the inputs as
@@ -846,8 +846,8 @@ pub struct CommandSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
     /// Its own environment variables, each in any form an `env` table
-    /// takes (issue 1034), with `{input}` placeholders in the text of a
-    /// value and of a template.
+    /// takes (issue 1034) or an input's value, with `${input:NAME}` in a
+    /// template (issue 1039).
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -1246,7 +1246,9 @@ impl Eq for Interpreter {}
 pub struct HttpServerSpec {
     /// The server, which fixes how it binds and how it is stopped.
     pub profile: ServerProfile,
-    /// The command, with `{bind}` where the server takes its address.
+    /// The command, each argument a template that takes
+    /// `${server:bind}` and the like where the server takes its address
+    /// (section 8.7.2).
     pub command: Vec<String>,
     /// How each instance binds.
     pub bind: ServerBind,
@@ -1413,6 +1415,10 @@ pub struct EnvSpec {
     /// resolved at each start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// The input of a command whose value is the variable's (issue
+    /// 1039), in a command's own table alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
     /// The entries of the same variable below this one in the `env`
     /// precedence, lowest first: kept only under a template that refers
     /// to its own variable, which stands for the value they give.
@@ -1431,6 +1437,10 @@ impl EnvSpec {
             return format!("{}=template {template}", self.name);
         }
 
+        if let Some(input) = &self.input {
+            return format!("{}=input {input}", self.name);
+        }
+
         match (&self.secret_store, &self.secret_key) {
             (Some(store), Some(key)) => format!(
                 "{}=secret {store}/{key}{}",
@@ -1442,9 +1452,15 @@ impl EnvSpec {
     }
 
     /// The variable an admin message gives, checked: text, a secret by
-    /// its store and key, a place by its reference, or a template.
+    /// its store and key, a place by its reference, or a template. A
+    /// message carries a release's or an application's variables, which
+    /// take no input of a command.
     pub fn from_entry(entry: &muru_proto::admin::v1::EnvEntry) -> Result<Self, String> {
         muru_config::check_env_name(&entry.name)?;
+
+        if !entry.input.is_empty() {
+            return Err(muru_config::input_elsewhere(&entry.name));
+        }
 
         if !entry.template.is_empty() {
             if !entry.secret_store.is_empty() || !entry.place.is_empty() {
@@ -1454,7 +1470,11 @@ impl EnvSpec {
                 ));
             }
 
-            return Self::templated(&entry.name, &entry.template);
+            return Self::templated(
+                muru_config::templates::Scope::ENV,
+                &entry.name,
+                &entry.template,
+            );
         }
 
         if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
@@ -1489,13 +1509,19 @@ impl EnvSpec {
             as_file: entry.as_file && !entry.secret_store.is_empty(),
             place: None,
             template: None,
+            input: None,
             below: Vec::new(),
         })
     }
 
-    /// A variable built from a template, which is checked.
-    pub fn templated(name: &str, template: &str) -> Result<Self, String> {
-        muru_config::check_env_template(name, template)?;
+    /// A variable built from a template of a table in `scope`, which is
+    /// checked.
+    pub fn templated(
+        scope: muru_config::templates::Scope,
+        name: &str,
+        template: &str,
+    ) -> Result<Self, String> {
+        muru_config::check_env_template(scope, name, template)?;
 
         Ok(Self {
             value: None,
@@ -1539,9 +1565,10 @@ impl EnvSpec {
     pub fn declared(&self) -> Vec<muru_config::templates::Declared> {
         use muru_config::templates::Declared;
 
-        let one = |entry: &EnvSpec| match (&entry.template, &entry.place) {
-            (Some(template), _) => Declared::Template(template.clone()),
-            (_, Some(place)) => Declared::Place(place.clone()),
+        let one = |entry: &EnvSpec| match (&entry.template, &entry.place, &entry.input) {
+            (Some(template), ..) => Declared::Template(template.clone()),
+            (_, Some(place), _) => Declared::Place(place.clone()),
+            (.., Some(input)) => Declared::Own(muru_config::templates::Kind::Input, input.clone()),
             _ if entry.secret_store.is_some() => Declared::Secret,
             _ => Declared::Value(entry.value.clone().unwrap_or_default()),
         };
@@ -1568,9 +1595,13 @@ impl EnvSpec {
             .chain([self])
             .flat_map(|entry| {
                 let named = entry.template.as_deref().and_then(|text| {
-                    muru_config::check_env_template(&entry.name, text)
-                        .ok()
-                        .map(|template| template.places().map(str::to_owned).collect::<Vec<_>>())
+                    muru_config::check_env_template(
+                        muru_config::templates::Scope::ANY,
+                        &entry.name,
+                        text,
+                    )
+                    .ok()
+                    .map(|template| template.places().map(str::to_owned).collect::<Vec<_>>())
                 });
 
                 entry.place.iter().cloned().chain(named.unwrap_or_default())
@@ -1588,6 +1619,7 @@ impl EnvSpec {
             as_file: self.as_file,
             place: self.place.clone().unwrap_or_default(),
             template: self.template.clone().unwrap_or_default(),
+            input: self.input.clone().unwrap_or_default(),
         }
     }
 
@@ -1601,8 +1633,24 @@ impl EnvSpec {
             as_file: false,
             place: None,
             template: None,
+            input: None,
             below: Vec::new(),
         }
+    }
+
+    /// Whether the variable's value is a secret from a store.
+    pub fn is_secret(&self) -> bool {
+        self.secret_store.is_some() && self.secret_key.is_some()
+    }
+
+    /// The names of the variables of `env` whose values are secrets from
+    /// a store, which no template and no command line may refer to,
+    /// however each is delivered.
+    pub fn secrets(env: &[EnvSpec]) -> std::collections::BTreeSet<String> {
+        env.iter()
+            .filter(|entry| entry.is_secret())
+            .map(|entry| entry.name.clone())
+            .collect()
     }
 
     /// The variable whose value `muructl debug inspect` shows without
