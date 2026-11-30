@@ -12,7 +12,7 @@ to one as `${env:NAME}`.
 | Variable | Set to |
 | --- | --- |
 | `MURU_APP` | The application's name |
-| `MURU_RELEASE` | The release, such as `r3`; not set for a command `muructl` runs itself for a project |
+| `MURU_RELEASE` | The release, such as `r3`: under `muructl run` and `muructl serve` `r1`, then `r2` and so on as a reload starts each release, and under `muructl detour run` the release ID the daemon gives the detour, such as `dev-7f3a`. Not set for a command `muructl` runs itself for a project |
 | `MURU_RELEASE_DIR` | The release's source directory, which is also the working directory |
 | `MURU_DATA_DIR` | The application's [data directory](../howto/data-directory.md), shared by every release; not set under `muructl serve` without `--data-dir` |
 | `MURU_MEDIA_DIR` | The data directory's media part, the one part ever served, by [file hints](../howto/file-hints.md) and `media:` static entries |
@@ -27,6 +27,13 @@ to one as `${env:NAME}`.
 | `MURU_SERVER_INDEX` | A managed server's instance's index, from 0 |
 | `PORT` | The port a managed server's instance listens on, when it binds a port |
 | `MURU_LOG_LEVEL`, `MURU_LOG_FORMAT` | Python logging's defaults |
+| `PATH` | What the process has otherwise, with the directory of the application's interpreter put first, so `python` and the environment's scripts are the application's. Not for a managed server's instances |
+| `VIRTUAL_ENV` | The application's virtual environment, when its interpreter is in one. Not for a managed server's instances |
+
+These are the same however the application runs: under the daemon,
+`muructl run`, `muructl serve` and `muructl detour run`. Only
+`MURU_DEVELOPMENT`, the release names above and where the data and
+static directories are, below, differ.
 
 Where the data and static directories are depends on how the
 application runs:

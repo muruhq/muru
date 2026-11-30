@@ -233,6 +233,16 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
 
         seen = served(daemon, **preview)
         assert seen["instance"].startswith("detour:"), seen
+
+        # Its workers are named as the daemon names the detour (issue
+        # 1055), as the serving release's are.
+
+        assert seen["muru"] == {
+            "MURU_APP": "detoured",
+            "MURU_RELEASE": release,
+            "MURU_RELEASE_DIR": str(project),
+        }, seen
+        assert before["muru"]["MURU_RELEASE"] == "r1", before
         assert seen["request_id"] == seen["headers"]["x-request-id"]
         assert seen["host"] == f"127.0.0.1:{daemon.port}"
         assert seen["server_port"] == str(daemon.port)

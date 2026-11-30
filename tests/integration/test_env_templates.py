@@ -174,7 +174,11 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
             "GREETING_LINE": "hello, shop.example.com",
             "LITERAL": "${env:SITE_HOST} $HOME",
         }
-        assert path.startswith(f"{tools}/bin:"), path
+
+        # The interpreter's directory is put first, over what the
+        # template gives, as under the daemon (issue 1055).
+
+        assert path.startswith(f"{os.path.dirname(sys.executable)}:{tools}/bin:"), path
         assert path.endswith(os.environ["PATH"]), path
         assert cache.endswith(f"/data/models/cache/{tools}"), cache
 

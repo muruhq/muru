@@ -139,6 +139,20 @@ def shown(project: Path, *arguments: str, **variables: str) -> dict[str, str]:
     return given
 
 
+def named_by_muru(given: dict[str, str], app: str, release: str, project: Path) -> None:
+    """Check a process has what Muru sets for the application in every
+    mode (issue 1055): its name, its release and source, and the
+    interpreter's directory first on PATH."""
+
+    assert given["MURU_APP"] == app, given
+    assert given["MURU_RELEASE"] == release, given
+    assert Path(given["MURU_RELEASE_DIR"]).resolve() == project.resolve(), given
+    assert given["PATH"].split(":")[0] == os.path.dirname(sys.executable), given
+
+    if (Path(sys.executable).parent.parent / "pyvenv.cfg").is_file():
+        assert given["VIRTUAL_ENV"] == os.path.dirname(os.path.dirname(sys.executable)), given
+
+
 def only_what_is_let_through(given: dict[str, str], passed: dict[str, str]) -> None:
     """Check a process has the base, what was passed and what the project
     declares, and nothing else of the shell."""
@@ -188,9 +202,12 @@ def test_a_run_starts_the_application_from_a_clean_environment(tmp_path: Path) -
         given = json.loads(server.get("/").body)
         only_what_is_let_through(given, PASSED)
         assert given["DATABASE"] == "postgres://db/shop"
+        named_by_muru(given, "shop", "r1", project)
 
         socket = str(server.admin_socket())
-        only_what_is_let_through(shown(project, "--socket", socket), PASSED)
+        command = shown(project, "--socket", socket)
+        only_what_is_let_through(command, PASSED)
+        named_by_muru(command, "shop", "r1", project)
         only_what_is_let_through(noted(project), PASSED)
 
         # What was passed is shown with its value, as a daemon's is.
@@ -213,7 +230,9 @@ def test_a_run_starts_the_application_from_a_clean_environment(tmp_path: Path) -
 
     try:
         assert "clean environment" not in server.log()
-        assert json.loads(server.get("/").body)["NOT_PASSED"] == "leak"
+        given = json.loads(server.get("/").body)
+        assert given["NOT_PASSED"] == "leak"
+        named_by_muru(given, "shop", "r1", project)
         assert noted(project)["NOT_PASSED"] == "leak"
     finally:
         server.stop()
@@ -264,6 +283,7 @@ def test_a_serve_starts_the_application_from_a_clean_environment(tmp_path: Path)
         )
         assert "FLAGGED" not in given, given
         assert not [name for name in given if name.startswith("MURU_SERVE_")], given
+        named_by_muru(given, "orders", "r1", project)
 
         # What serve sets for everything it runs is still set.
 
