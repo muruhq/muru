@@ -1902,7 +1902,10 @@ file again, checks it whole, and applies what changed:
 
 - the dashboard's `actions` switch, `[dashboard] actions`;
 
-- `[daemon] pass_env`, for releases started from then on.
+- `[daemon] pass_env`, for releases started from then on;
+
+- the machine-wide [named places](places.md#under-the-daemon),
+  `[places]`, for releases started from then on.
 
 The rest of the file is read when the daemon starts: the `[metrics]`
 table, the `[dashboard]` table's `listen` address, the

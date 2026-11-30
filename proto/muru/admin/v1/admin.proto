@@ -969,6 +969,7 @@ message DeployEnv {
   string secret = 2;                // store/key for a secret, otherwise empty
   bool as_file = 3;                 // a secret delivered as the file NAME_FILE names
   string layer = 4;                 // --env, the application, [tool.muru.env], the release table or passed from the daemon
+  string place = 5;                 // the place whose path is the value, NAME: or NAME:SUBDIR, otherwise empty
 }
 
 // One of a planned release's settings and the layer it would come from.
@@ -991,6 +992,7 @@ message EnvEntry {
   string secret_store = 3;          // the store, for a secret
   string secret_key = 4;            // the key, for a secret
   bool as_file = 5;                 // deliver the secret as a file named by NAME_FILE
+  string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
 }
 
 message ListReleasesRequest {

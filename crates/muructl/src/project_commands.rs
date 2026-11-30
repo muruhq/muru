@@ -352,18 +352,6 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     let table = found.map(|(_, table)| table).unwrap_or_default();
     check(&project, settings.file.as_deref(), request).map_err(anyhow::Error::msg)?;
 
-    let env = table
-        .env
-        .iter()
-        .map(|(name, value)| match value {
-            muru_config::EnvValue::Plain(text) => Ok((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => Err(anyhow::anyhow!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for \
-                 the project cannot deliver them"
-            )),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
     let uv = muru_provision::Uv::find(None);
     let isolation = muru_provision::Isolation::default();
 
@@ -396,10 +384,13 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     // data directory the run table names, muru.local.toml's over the
     // project's, as `muructl run` takes it without --data-dir.
 
-    let local = muru_config::load_local(&project, source.as_deref())?
-        .map(|(_, file)| file.run)
+    let local_file = muru_config::load_local(&project, source.as_deref())?;
+    let local = local_file
+        .as_ref()
+        .map(|(_, file)| file.run.clone())
         .unwrap_or_default();
-    let run = table.run.clone().unwrap_or_default().layered(&local);
+    let project_run = table.run.clone().unwrap_or_default();
+    let run = project_run.layered(&local);
 
     let app = label(&project, table.entrypoint.as_deref());
     let places = crate::places::for_command(
@@ -408,7 +399,45 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         run.data_dir.as_deref().map(Path::new),
         |name| std::env::var(name).ok(),
     )?;
+
+    // Issue 1030: the project's named places as the run binds them
+    // without --place, with serve's variables over them for the places
+    // they name, as the data directory is chosen.
+
+    let mut bound = crate::places::run_bindings(
+        &project,
+        &project_run.places,
+        local_file
+            .as_ref()
+            .map(|(path, file)| (path.as_path(), &file.places)),
+        &[],
+    )?;
+    muru_config::places::bind(
+        &mut bound,
+        &crate::places::serve_variables(std::env::vars()),
+        &project,
+        "MURU_SERVE_PLACE_NAME",
+        muru_config::places::Paths::Any,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let places = crate::places::with_named(
+        places,
+        &table.places,
+        &bound,
+        &crate::places::uses(&table, &table.static_dirs, &table.env),
+        &project,
+        crate::places::Way::Run,
+    )?;
     crate::places::make(&places, muru_controller::places::DATA_MODE)?;
+
+    let env = crate::places::env_values(&table.env, &project, &places, |name| {
+        format!(
+            "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for the \
+             project cannot deliver them"
+        )
+    })
+    .map_err(anyhow::Error::msg)?;
 
     Ok(Context {
         app,
@@ -442,7 +471,7 @@ mod tests {
                     None,
                 )),
                 static_dir: Some(PathBuf::from("/state/runs/shop-1/static")),
-                owner: None,
+                ..Default::default()
             },
         }
     }

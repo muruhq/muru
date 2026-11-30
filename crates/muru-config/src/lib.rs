@@ -1269,8 +1269,9 @@ pub struct Release {
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
-    /// Environment variables for the workers (section 10.8): a value, or
-    /// a secret reference resolved when the release starts.
+    /// Environment variables for the workers (section 10.8): a value, a
+    /// secret reference resolved when the release starts, or a place,
+    /// whose absolute path the variable is given.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect
@@ -1601,9 +1602,11 @@ pub struct Memory {
     pub check_interval: Option<String>,
 }
 
-/// A value in an `[env]` table (section 10.8): the text itself, or a
-/// reference to a secret in a store, delivered as the variable or, with
-/// `as = 'file'`, as a file whose path is in `NAME_FILE`.
+/// A value in an `[env]` table (sections 8.7 and 10.8): the text
+/// itself, a reference to a secret in a store, delivered as the variable
+/// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, or
+/// the path of a place (issue 1030). Each table form is a struct of its
+/// own with its own key, so another form is added as another variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvValue {
@@ -1611,6 +1614,37 @@ pub enum EnvValue {
     Plain(String),
     /// A secret reference.
     Secret(SecretValue),
+    /// The absolute path of a place.
+    Place(PlaceValue),
+}
+
+/// A place in an `[env]` table: the variable is given the absolute path
+/// of the place's directory, or of a directory in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceValue {
+    /// The place, as `NAME` or `NAME:SUBDIR`: one the project declares or
+    /// a binding defines, or `data`, `media`, `uploads`, `static` or
+    /// `source`.
+    pub place: String,
+}
+
+/// Check the `place` of an `env` value: a place's name, with or without
+/// a directory inside it after a colon.
+pub fn check_env_place(name: &str, place: &str) -> Result<(), String> {
+    let reference = places::env_place_reference(place);
+
+    match places::reference(&reference) {
+        Some((kind, _)) if kind != "header" && kind != "unix" => {
+            places::Place::parse_any(&reference, None)
+                .map(|_| ())
+                .map_err(|error| format!("env {name}: {error}"))
+        }
+        _ => Err(format!(
+            "env {name}: place = {place:?} names no place; write a place's name, or NAME:SUBDIR \
+             for a directory in it"
+        )),
+    }
 }
 
 /// A secret reference in an `[env]` table.
@@ -5713,8 +5747,12 @@ pub fn check_service(table: &Service) -> Result<(), String> {
             return Err(format!("env: {name:?} is not a variable name"));
         }
 
-        if let EnvValue::Plain(value) = value {
-            filled(&format!("env.{name}"), value)?;
+        match value {
+            EnvValue::Plain(value) => {
+                filled(&format!("env.{name}"), value)?;
+            }
+            EnvValue::Place(value) => check_env_place(name, &value.place)?,
+            EnvValue::Secret(_) => {}
         }
     }
 
@@ -6308,14 +6346,11 @@ fn check_sendfile_from(
         let place = places::Place::parse_in(root, source)
             .map_err(|error| format!("sendfile_roots: {error}"))?;
 
-        match place {
-            places::Place::Static(_) => {
-                return Err(format!(
-                    "sendfile_roots: {root:?}: static: names the release's built static files, \
-                     which a [[tool.muru.static]] entry serves"
-                ));
-            }
-            places::Place::Media(_) | places::Place::Path(_) | places::Place::Source(_) => {}
+        if let places::Place::Static(_) = place {
+            return Err(format!(
+                "sendfile_roots: {root:?}: static: names the release's built static files, \
+                 which a [[tool.muru.static]] entry serves"
+            ));
         }
     }
 
@@ -6340,52 +6375,53 @@ fn check_sendfile_from(
     Ok(())
 }
 
-/// Where a release's `sendfile_roots` entry is (section 4.9): an
-/// absolute one as it is written, a relative one or `source:` in the
-/// release's source directory (issue 900), and `media:` in the
-/// application's media part (issue 849), or nowhere when it has none.
+/// Where a release's `sendfile_roots` entry is (section 4.9), with the
+/// place Muru provides that it lies in: a relative one or `source:` in
+/// the release's source directory (issue 900), `media:` in the
+/// application's media part (issue 849) and a named place where it is
+/// bound (issue 1030), or why it is nowhere. A named place that leads
+/// into the release's built static files is refused as `static:` is.
+pub fn resolve_root(
+    root: &str,
+    source: &std::path::Path,
+    provided: &places::Provided<'_>,
+) -> Result<(std::path::PathBuf, places::Base), String> {
+    let place = places::Place::parse_in(root, Some(source))?;
+    let (path, base) = place.resolve_base(source, provided)?;
+
+    if base == places::Base::Static {
+        return Err(format!(
+            "{root:?} names the release's built static files, which a [[tool.muru.static]] \
+             entry serves"
+        ));
+    }
+
+    Ok((path, base))
+}
+
+/// [`resolve_root`], or nowhere for a root that names a place the
+/// release does not have.
 pub fn sendfile_root(
     root: &str,
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Option<std::path::PathBuf> {
-    match places::Place::parse(root) {
-        Ok(places::Place::Media(rest)) => media.map(|media| {
-            if rest.is_empty() {
-                media.to_path_buf()
-            } else {
-                media.join(rest)
-            }
-        }),
-        Ok(places::Place::Static(_)) | Err(_) => None,
-        Ok(places::Place::Source(rest)) => Some(if rest.is_empty() {
-            source.to_path_buf()
-        } else {
-            source.join(rest)
-        }),
-        Ok(places::Place::Path(_)) => {
-            let path = std::path::Path::new(root);
-
-            Some(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                source.join(path)
-            })
-        }
-    }
+    resolve_root(root, source, provided)
+        .ok()
+        .map(|(path, _)| path)
 }
 
 /// The release's roots as the edge takes them for a managed server:
-/// each absolute, a relative one taken from the source and `media:` from
-/// the media part.
+/// each absolute, a relative one taken from the source, `media:` from
+/// the media part and a named place from where it is bound.
 pub fn sendfile_root_paths(
     roots: &[String],
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Vec<String> {
     roots
         .iter()
-        .filter_map(|root| sendfile_root(root, source, media))
+        .filter_map(|root| sendfile_root(root, source, provided))
         .map(|path| path.display().to_string())
         .collect()
 }
@@ -6396,12 +6432,12 @@ pub fn sendfile_root_paths(
 pub fn worker_root_paths(
     roots: &[String],
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Vec<String> {
-    let mut paths = sendfile_root_paths(roots, source, media);
+    let mut paths = sendfile_root_paths(roots, source, provided);
 
-    if let Some(media) = media {
-        let media = media.display().to_string();
+    if let Some(dirs) = provided.data {
+        let media = dirs.media.display().to_string();
 
         if !paths.contains(&media) {
             paths.push(media);
@@ -6409,6 +6445,47 @@ pub fn worker_root_paths(
     }
 
     paths
+}
+
+/// The roots among `roots` that lie in the media part through a named
+/// place (issue 1030), which are marked with the application's user as
+/// the media part itself is under a root daemon.
+pub fn media_root_paths(
+    roots: &[String],
+    source: &std::path::Path,
+    provided: &places::Provided<'_>,
+) -> Vec<String> {
+    roots
+        .iter()
+        .filter_map(|root| resolve_root(root, source, provided).ok())
+        .filter(|(_, base)| *base == places::Base::Media)
+        .map(|(path, _)| path.display().to_string())
+        .collect()
+}
+
+/// An upstream's `sendfile_roots` as the edge takes them (issue 1030):
+/// an absolute path as it is written, and a reference to one of the
+/// daemon's machine-wide places from where it is, or why not.
+pub fn upstream_root(
+    root: &str,
+    shared: &BTreeMap<String, places::Named>,
+) -> Result<std::path::PathBuf, String> {
+    if places::reference(root).is_none() {
+        return Ok(std::path::PathBuf::from(root));
+    }
+
+    let provided = places::Provided {
+        named: Some(shared),
+        ..Default::default()
+    };
+
+    match places::Place::parse_in(root, None)? {
+        place @ places::Place::Named(..) => place.resolve(std::path::Path::new("/"), &provided),
+        _ => Err(format!(
+            "{root:?}: an upstream's root is an absolute path or a place of the daemon's \
+             [places] table"
+        )),
+    }
 }
 
 /// Check that each relative or `source:` `sendfile_roots` entry is a
@@ -6445,15 +6522,34 @@ pub fn check_upstream(table: &Upstream) -> Result<(), String> {
     // An upstream has no source for a relative root to be in, which is
     // said before a relative one is read as a release's would be.
 
-    if let Some(root) = table
-        .sendfile_roots
-        .iter()
-        .find(|root| !root.trim().is_empty() && !root.starts_with('/'))
-    {
-        return Err(format!("sendfile_roots: {root:?} must be an absolute path"));
+    // Its roots are the operator's (issue 1030): absolute, or a place
+    // of the daemon's machine-wide table, which the daemon resolves.
+
+    for root in &table.sendfile_roots {
+        if root.trim().is_empty() || root.contains('\0') {
+            return Err(format!("sendfile_roots: {root:?} names no directory"));
+        }
+
+        match places::reference(root) {
+            Some(_) => {
+                let place = places::Place::parse_in(root, None)
+                    .map_err(|error| format!("sendfile_roots: {error}"))?;
+
+                if place.named().is_none() {
+                    return Err(format!(
+                        "sendfile_roots: {root:?}: an upstream belongs to no application, so its \
+                         root is an absolute path or a place of the daemon's [places] table"
+                    ));
+                }
+            }
+            None if root.starts_with('/') => {}
+            None => {
+                return Err(format!("sendfile_roots: {root:?} must be an absolute path"));
+            }
+        }
     }
 
-    check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
+    check_sendfile(&[], table.sendfile_header.as_deref())?;
 
     for address in &table.addresses {
         parse_upstream_address(address).map_err(|error| format!("addresses: {error}"))?;
@@ -6580,6 +6676,12 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "uploads"))]
     pub uploads_dir: Option<String>,
+    /// Where the application's named places are on this node, by name,
+    /// for every release of it: an absolute path, a path relative to the
+    /// file's directory or a place reference, or a table with `path`,
+    /// `create` and `mode`. Over the daemon's own `[places]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
     /// Environment variables every release deployed after this is
     /// applied takes, over the source's `[tool.muru.env]` and under the
     /// release's own; a secret is given by reference, never by value.
@@ -6789,6 +6891,7 @@ impl App {
             data_dir,
             media_dir,
             uploads_dir,
+            places,
             env,
             processes,
             threads,
@@ -6814,6 +6917,7 @@ impl App {
             || data_dir.is_some()
             || media_dir.is_some()
             || uploads_dir.is_some()
+            || !places.is_empty()
             || !env.is_empty()
             || processes.is_some()
             || threads.is_some()
@@ -6845,6 +6949,7 @@ impl App {
             data_dir,
             media_dir,
             uploads_dir,
+            places,
             env,
             processes,
             threads,
@@ -6870,6 +6975,7 @@ impl App {
         self.data_dir = data_dir;
         self.media_dir = media_dir;
         self.uploads_dir = uploads_dir;
+        self.places = places;
         self.env = env;
         self.processes = processes;
         self.threads = threads;
@@ -6978,6 +7084,14 @@ pub struct Document {
     /// Secret stores (section 10.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Secrets>,
+    /// Named places every application on the node may use, by name,
+    /// from the daemon's own file: an absolute path, a path
+    /// relative to the file's directory or a reference to another of the
+    /// table's places, or a table with `path`, `create` and `mode`. An
+    /// application's own `[app.NAME.places]` replaces one of the same
+    /// name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs>,
@@ -7066,6 +7180,7 @@ impl Document {
             error_pages,
             error_override,
             secrets,
+            places,
             logs,
             logging,
             shutdown,
@@ -7094,6 +7209,7 @@ impl Document {
             ("[error_pages]", !error_pages.is_empty()),
             ("[error_override]", error_override.is_some()),
             ("[secrets]", secrets.is_some()),
+            ("[places]", !places.is_empty()),
             ("[logs]", logs.is_some()),
             ("[logging]", logging.is_some()),
             ("[shutdown]", shutdown.is_some()),
@@ -7449,6 +7565,9 @@ pub struct LocalFile {
     /// `instance` (section 13.8): the named instance the commands run in
     /// this checkout reach, a fact about this machine alone.
     pub instance: Option<String>,
+    /// The `[places]` table (issue 1030): where the project's named
+    /// places are on this machine, over the project's run table's.
+    pub places: BTreeMap<String, places::Binding>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -7615,6 +7734,13 @@ pub struct RunSettings {
         "x-default" = "runs/NAME-HASH/data in the user state directory, never in the project"
     ))]
     pub data_dir: Option<String>,
+    /// Where the project's named places are for every checkout's run, by
+    /// name: a relative path in the project or a place reference, never
+    /// an absolute path, or a table with `path`, `create` and `mode`. A
+    /// key of the project's own run table; in muru.local.toml the table
+    /// is `[places]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
 }
 
 impl RunSettings {
@@ -7656,6 +7782,12 @@ impl RunSettings {
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
             env_file: over.env_file.clone().or_else(|| self.env_file.clone()),
             data_dir: over.data_dir.clone().or_else(|| self.data_dir.clone()),
+            places: self
+                .places
+                .iter()
+                .chain(&over.places)
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect(),
         }
     }
 
@@ -7855,6 +7987,11 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "staticfiles"))]
     pub static_dir: Option<String>,
+    /// Where the project's named places are in the container, by name:
+    /// an absolute path, a path relative to the project or a place
+    /// reference, or a table with `path`, `create` and `mode`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
     /// How long the listener keeps accepting after SIGTERM, readiness
     /// failing, with every connection closing after its response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8049,8 +8186,9 @@ pub struct ToolMuru {
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
-    /// Environment variables for the workers (section 10.8): a value, or
-    /// a secret reference resolved when the release starts.
+    /// Environment variables for the workers (section 10.8): a value, a
+    /// secret reference resolved when the release starts, or a place,
+    /// whose absolute path the variable is given.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect
@@ -8076,6 +8214,15 @@ pub struct ToolMuru {
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
+    /// The directories the application needs besides its source and its
+    /// data directory, by name: a default as a place reference such as
+    /// `media:reports` or a relative path in the source, a table with
+    /// `default`, `create` and `mode`, or `{}` for a place every way of
+    /// running must bind. `NAME:SUBDIR` names one in `sendfile_roots`,
+    /// a static entry's `dir` and an `env` value, and the application is
+    /// given `MURU_PLACE_NAME`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub error_pages: BTreeMap<String, ErrorPage>,
@@ -8423,10 +8570,11 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "lazy_imports"
                 | "import_report"
                 | "instance"
+                | "places"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report and instance; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance and [places]; the application's settings belong in {there}"
         ));
     }
 
@@ -8448,6 +8596,21 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
     };
 
     run.check().map_err(|error| format!("[run] {error}"))?;
+
+    if !run.places.is_empty() {
+        return Err(format!(
+            "[run.places] is a table of the project's own file; in {LOCAL_FILE} the places of \
+             this machine are bound in [places]"
+        ));
+    }
+
+    let places = match document.get("places") {
+        Some(places) => places
+            .clone()
+            .try_into::<BTreeMap<String, places::Binding>>()
+            .map_err(|error| format!("[places] {error}"))?,
+        None => BTreeMap::new(),
+    };
 
     // The build table here is for one machine: when alone, since extras
     // and groups describe the application and belong in the project.
@@ -8508,6 +8671,7 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         lazy_imports: flag("lazy_imports")?,
         import_report: flag("import_report")?,
         instance,
+        places,
     })
 }
 
@@ -8621,11 +8785,16 @@ mod tests {
     #[test]
     fn media_is_a_root_of_every_mount_and_static_data_and_uploads_are_refused() {
         let source = Path::new("/src/shop");
-        let media = Path::new("/srv/data/shop/media");
+        let dirs = places::DataDirs::new(PathBuf::from("/srv/data/shop"), None, None);
+        let with_data = places::Provided {
+            data: Some(&dirs),
+            ..Default::default()
+        };
+        let none = places::Provided::default();
         let roots = vec!["media:reports".to_owned(), "files".to_owned()];
 
         assert_eq!(
-            worker_root_paths(&roots, source, Some(media)),
+            worker_root_paths(&roots, source, &with_data),
             [
                 "/srv/data/shop/media/reports",
                 "/src/shop/files",
@@ -8633,10 +8802,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            worker_root_paths(&["media:".to_owned()], source, Some(media)),
+            worker_root_paths(&["media:".to_owned()], source, &with_data),
             ["/srv/data/shop/media"]
         );
-        assert_eq!(worker_root_paths(&roots, source, None), ["/src/shop/files"]);
+        assert_eq!(
+            worker_root_paths(&roots, source, &none),
+            ["/src/shop/files"]
+        );
         assert!(check_sendfile(&roots, None).is_ok());
 
         for (root, why) in [
@@ -8657,19 +8829,43 @@ mod tests {
     fn a_releases_relative_roots_are_taken_from_its_source_and_must_be_there() {
         let source = std::env::temp_dir().join(format!("muru-roots-{}", std::process::id()));
         std::fs::create_dir_all(source.join("media")).unwrap();
-        let roots = vec!["media".to_owned(), "/srv/elsewhere".to_owned()];
+        let elsewhere = BTreeMap::from([(
+            "elsewhere".to_owned(),
+            places::Named {
+                path: PathBuf::from("/srv/elsewhere"),
+                create: places::Create::No,
+                mode: None,
+                base: places::Base::Path,
+            },
+        )]);
+        let provided = places::Provided {
+            named: Some(&elsewhere),
+            ..Default::default()
+        };
+        let roots = vec!["media".to_owned(), "elsewhere:in".to_owned()];
 
         assert_eq!(
-            sendfile_root_paths(&roots, &source, None),
+            sendfile_root_paths(&roots, &source, &provided),
             [
                 source.join("media").display().to_string(),
-                "/srv/elsewhere".to_owned()
+                "/srv/elsewhere/in".to_owned()
             ]
         );
         assert!(check_sendfile(&roots, None).is_ok());
 
-        // An absolute root may be made later; a relative one is part of
-        // the release.
+        // Issue 1030: an absolute root is refused, naming what to
+        // declare, and a place that is not there resolves nowhere.
+
+        let refused = check_sendfile(&["/srv/elsewhere".to_owned()], None).unwrap_err();
+        assert_eq!(
+            refused,
+            "sendfile_roots: \"/srv/elsewhere\" is an absolute path; declare a place in \
+             [tool.muru.places] and bind it where the project runs"
+        );
+        assert!(sendfile_root("nowhere:", &source, &provided).is_none());
+
+        // A place may be bound or filled later; a relative root is part
+        // of the release.
 
         assert!(check_sendfile_dirs(&roots, &source).is_ok());
         let missing = check_sendfile_dirs(&["reports".to_owned()], &source).unwrap_err();

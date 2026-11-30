@@ -130,16 +130,17 @@ pub struct StaticSpec {
     pub redirect_slash: bool,
     /// Whether names may differ from the file's on disk in case.
     pub case_insensitive: bool,
-    /// The directory Muru provides that `dir` lies in, which is then
-    /// relative to it (issues 849 and 850): the application's media part
-    /// or the release's directory of built static files. Resolved each
-    /// time the edge is given the entry, since the media part may move.
+    /// The place that `dir` lies in, which is then relative to it
+    /// (issues 849, 850 and 1030): the application's media part, the
+    /// release's directory of built static files, its source or a named
+    /// place. Resolved each time the edge is given the entry, since the
+    /// media part and a place's binding may move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<Within>,
 }
 
-/// A directory Muru provides that a static entry names by its prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A place that a static entry names by its prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Within {
     /// `media:`, the application's media part.
@@ -149,15 +150,18 @@ pub enum Within {
     /// `source:`, or a relative path: the release's own source (issue
     /// 900).
     Source,
+    /// `NAME:`, a named place (issue 1030), by its name.
+    Place(String),
 }
 
 impl Within {
     /// The prefix configuration names it by.
-    pub fn prefix(self) -> &'static str {
+    pub fn prefix(&self) -> String {
         match self {
-            Self::Media => "media:",
-            Self::Static => "static:",
-            Self::Source => "source:",
+            Self::Media => "media:".to_owned(),
+            Self::Static => "static:".to_owned(),
+            Self::Source => "source:".to_owned(),
+            Self::Place(name) => format!("{name}:"),
         }
     }
 }
@@ -167,11 +171,12 @@ impl StaticSpec {
     /// it names, the release's `source` or a place Muru provides, or none
     /// when the release does not have it.
     pub fn directory(&self, source: &Path, places: &crate::places::Places) -> Option<PathBuf> {
-        let base = match self.within {
+        let base = match &self.within {
             None => return Some(self.dir.clone()),
             Some(Within::Source) => source.to_path_buf(),
             Some(Within::Media) => places.data.as_ref().map(|dirs| dirs.media.clone())?,
             Some(Within::Static) => places.static_dir.clone()?,
+            Some(Within::Place(name)) => places.named.get(name)?.path.clone(),
         };
 
         Some(if self.dir.as_os_str().is_empty() {
@@ -179,6 +184,19 @@ impl StaticSpec {
         } else {
             base.join(&self.dir)
         })
+    }
+
+    /// Whether the entry's directory lies in the media part: named
+    /// `media:`, or through a named place that leads there.
+    fn in_media(&self, places: &crate::places::Places) -> bool {
+        match &self.within {
+            Some(Within::Media) => true,
+            Some(Within::Place(name)) => places
+                .named
+                .get(name)
+                .is_some_and(|place| place.base == muru_config::places::Base::Media),
+            _ => false,
+        }
     }
 
     /// The entry as the snapshot carries it, or none when it names a
@@ -193,9 +211,7 @@ impl StaticSpec {
         let dir = self.directory(source, places)?;
 
         Some(muru_proto::edge::v1::StaticDir {
-            owner: (self.within == Some(Within::Media))
-                .then_some(places.owner)
-                .flatten(),
+            owner: self.in_media(places).then_some(places.owner).flatten(),
             path: self.path.clone(),
             dir: dir.display().to_string(),
             index: self.index.clone(),
@@ -213,7 +229,7 @@ impl StaticSpec {
     pub fn table(&self) -> muru_config::StaticDir {
         muru_config::StaticDir {
             path: self.path.clone(),
-            dir: match self.within {
+            dir: match &self.within {
                 Some(within) => format!("{}{}", within.prefix(), self.dir.display()),
                 None => self.dir.display().to_string(),
             },
@@ -660,6 +676,11 @@ pub struct ReleaseSpec {
     /// A second header honoured as X-Muru-Sendfile is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
+    /// The places the source's project declares (issue 1030), by name,
+    /// as declared: a default is resolved against this release's own
+    /// source, and the application's bindings replace it, at each start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, muru_config::places::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason; a
     /// relative file is taken from the source directory.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1353,11 +1374,19 @@ pub struct EnvSpec {
     /// Whether the secret is delivered as a file named by NAME_FILE.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_file: bool,
+    /// The place whose absolute path is the value (issue 1030), as a
+    /// reference, `NAME:` or `NAME:SUBDIR`, resolved at each start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 impl EnvSpec {
     /// The variable as a phrase that never shows a secret's value.
     pub fn describe(&self) -> String {
+        if let Some(place) = &self.place {
+            return format!("{}=place {place}", self.name);
+        }
+
         match (&self.secret_store, &self.secret_key) {
             (Some(store), Some(key)) => format!(
                 "{}=secret {store}/{key}{}",
@@ -1365,6 +1394,69 @@ impl EnvSpec {
                 if self.as_file { " as file" } else { "" }
             ),
             _ => format!("{}={}", self.name, self.value.clone().unwrap_or_default()),
+        }
+    }
+
+    /// The variable an admin message gives, checked: text, a secret by
+    /// its store and key, or a place by its reference.
+    pub fn from_entry(entry: &muru_proto::admin::v1::EnvEntry) -> Result<Self, String> {
+        muru_config::check_env_name(&entry.name)?;
+
+        if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
+            return Err(format!(
+                "env {}: a secret needs both a store and a key",
+                entry.name
+            ));
+        }
+
+        if !entry.place.is_empty() {
+            if !entry.secret_store.is_empty() {
+                return Err(format!(
+                    "env {}: a value is a secret or a place, not both",
+                    entry.name
+                ));
+            }
+
+            muru_config::check_env_place(&entry.name, &entry.place)?;
+
+            return Ok(Self {
+                value: None,
+                place: Some(muru_config::places::env_place_reference(&entry.place)),
+                ..Self::plain(&entry.name, "")
+            });
+        }
+
+        Ok(Self {
+            name: entry.name.clone(),
+            value: entry.secret_store.is_empty().then(|| entry.value.clone()),
+            secret_store: (!entry.secret_store.is_empty()).then(|| entry.secret_store.clone()),
+            secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
+            as_file: entry.as_file && !entry.secret_store.is_empty(),
+            place: None,
+        })
+    }
+
+    /// The variable as an admin message carries it.
+    pub fn entry(&self) -> muru_proto::admin::v1::EnvEntry {
+        muru_proto::admin::v1::EnvEntry {
+            name: self.name.clone(),
+            value: self.value.clone().unwrap_or_default(),
+            secret_store: self.secret_store.clone().unwrap_or_default(),
+            secret_key: self.secret_key.clone().unwrap_or_default(),
+            as_file: self.as_file,
+            place: self.place.clone().unwrap_or_default(),
+        }
+    }
+
+    /// A variable with a value as written.
+    pub fn plain(name: &str, value: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            secret_store: None,
+            secret_key: None,
+            as_file: false,
+            place: None,
         }
     }
 
@@ -1933,6 +2025,9 @@ pub struct App {
     pub media_dir: Option<String>,
     /// Where its uploads part is, a relative one in the data directory.
     pub uploads_dir: Option<String>,
+    /// Where its named places are on this node (issue 1030), by name,
+    /// for every release: each an absolute path or a place reference.
+    pub places: BTreeMap<String, muru_config::places::Binding>,
     /// The release settings every release deployed from now takes
     /// (issue 899).
     pub settings: crate::app_settings::AppSettings,

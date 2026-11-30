@@ -726,7 +726,11 @@ fn env_from(request: &pb::DeployRequest) -> Vec<(String, muru_config::EnvValue)>
         .env
         .iter()
         .map(|entry| {
-            let value = if entry.secret_store.is_empty() {
+            let value = if !entry.place.is_empty() {
+                muru_config::EnvValue::Place(muru_config::PlaceValue {
+                    place: entry.place.clone(),
+                })
+            } else if entry.secret_store.is_empty() {
                 muru_config::EnvValue::Plain(entry.value.clone())
             } else {
                 muru_config::EnvValue::Secret(muru_config::SecretValue {
@@ -759,7 +763,7 @@ preload = 'true'
 python = '3.13'
 max_requests = 5000
 max_body_size = '8MB'
-sendfile_roots = ['/srv/media']
+sendfile_roots = ['media:files']
 
 [tool.muru.build]
 extras = ['postgres']

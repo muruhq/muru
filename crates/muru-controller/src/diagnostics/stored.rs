@@ -347,13 +347,7 @@ mod tests {
     fn a_releases_record_masks_what_looks_like_a_secret() {
         let store = store();
         let mut spec = crate::store::tests::spec();
-        let variable = |name: &str, value: &str| crate::model::EnvSpec {
-            name: name.to_owned(),
-            value: Some(value.to_owned()),
-            secret_store: None,
-            secret_key: None,
-            as_file: false,
-        };
+        let variable = crate::model::EnvSpec::plain;
         spec.env = vec![
             variable("API_TOKEN", "abc123"),
             variable("DATABASE_URL", "postgres://shop:hunter2@db/shop"),
@@ -364,6 +358,7 @@ mod tests {
                 secret_store: Some("file".to_owned()),
                 secret_key: Some("stripe".to_owned()),
                 as_file: false,
+                place: None,
             },
         ];
         store.create_release("shop", "r3", &spec).unwrap();

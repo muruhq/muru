@@ -18,7 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `commands` | table of tables, {ref}`[tool.muru.commands.NAME] <config-project-tool-muru-commands-name>` |  | Commands the application declares, by name: run with the release on request, with inputs. |
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `entrypoint` | string |  | The application as module:callable. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` |  | Environment variables for the workers: a value, or a secret reference resolved when the release starts. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, or a place, whose absolute path the variable is given. |
 | `error_override` | table, {ref}`[tool.muru.error_override] <config-project-tool-muru-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[tool.muru.error_pages.STATUS] <config-project-tool-muru-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `factory` | boolean | `false` | Whether the entrypoint is a factory returning the application. |
@@ -40,6 +40,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `max_unavailable` | integer | `0` | How many workers a group may run under its count while workers are swapped. Both this and `max_surge` 0 is refused. |
 | `memory` | table, {ref}`[tool.muru.memory] <config-project-tool-muru-memory>` |  | The memory policy for the workers. |
 | `mounts` | table of tables, {ref}`[tool.muru.mounts.NAME] <config-project-tool-muru-mounts-name>` |  | Mounts by name. |
+| `places` | table of strings or tables, {ref}`[tool.muru.places.NAME] <config-project-tool-muru-places-name>` |  | The directories the application needs besides its source and its data directory, by name: a default as a place reference such as `media:reports` or a relative path in the source, a table with `default`, `create` and `mode`, or `{}` for a place every way of running must bind. `NAME:SUBDIR` names one in `sendfile_roots`, a static entry's `dir` and an `env` value, and the application is given `MURU_PLACE_NAME`. |
 | `preload` | string | `"auto"` | Whether the application is imported once, in the host, before the workers are forked from it. `auto`: Preload when the import check passes, otherwise import per worker. `true`: Preload, and fail the release when the import check does not pass. `false`: Import in every worker. |
 | `preload_modules` | array of strings |  | Modules the host imports after the entrypoint and the mounts, and before the `on_load` and `pre_fork` hooks, so a module the application only imports on first use is loaded once before the fork rather than in every worker. With per-worker imports each worker imports them as part of its load. A module that cannot be imported fails the load. |
 | `processes` | integer | `1`; under `muructl serve`, the container's CPU limit, else the CPU count | The default group's worker processes. |
@@ -138,6 +139,17 @@ Which secret: a store declared in the daemon's file, and a key in it.
 | --- | --- | --- | --- |
 | `key` | string | required | The key within the store. |
 | `store` | string | required | The store's name. |
+
+(config-project-tool-muru-env-name-placevalue)=
+## `[tool.muru.env.NAME]`
+
+A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.
+
+The same keys apply at `[tool.muru.services.NAME.env.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `place` | string | required | The place, as `NAME` or `NAME:SUBDIR`: one the project declares or a binding defines, or `data`, `media`, `uploads`, `static` or `source`. |
 
 (config-project-tool-muru-error-override)=
 ## `[tool.muru.error_override]`
@@ -289,6 +301,17 @@ The table form of a mount's threads.
 | `max` | integer | required | The most requests the mount runs at once, on its reserved threads and borrowed ones together. |
 | `reserved` | integer | required | Threads only the mount uses. |
 
+(config-project-tool-muru-places-name)=
+## `[tool.muru.places.NAME]`
+
+The table form of a place's declaration.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create` | string | `"no"` | Whether the directory is made when it is missing. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
+| `default` | string |  | The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound. |
+| `mode` | integer | what the umask leaves | The permissions of each directory that is made, as an octal number such as 0o750. |
+
 (config-project-tool-muru-run)=
 ## `[tool.muru.run]`
 
@@ -308,6 +331,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `https` | boolean | `false` | Serve HTTPS beside HTTP. Not used by a detour. |
 | `https_only` | boolean | `false` | Serve HTTPS alone, HTTP redirecting to it. Not used by a detour. |
 | `https_port` | integer or string | `8443`, or `auto` when `port` is | The HTTPS port, or `auto`. Not used by a detour. |
+| `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`. |
 | `port` | integer or string | `8080` | The HTTP port, or `auto`. Not used by a detour. |
 | `reload` | boolean | `true` | Reload on changes. |
 | `reload_dirs` | array of strings |  | Directories watched, relative to the project; the project when empty. |
@@ -320,6 +344,19 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
+
+(config-project-tool-muru-run-places-name)=
+## `[tool.muru.run.places.NAME]`
+
+The table form of a place's binding.
+
+The same keys apply at `[tool.muru.serve.places.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
+| `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
+| `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
 
 (config-project-tool-muru-scaling)=
 ## `[tool.muru.scaling]`
@@ -380,6 +417,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `media_dir` | string | `"media"` | The media part, the one part ever served, a relative one taken from the data directory. |
 | `memory` | array of strings |  | The memory policy as KEY=VALUE. |
 | `min_ready` | integer | `1` | The workers ready in every worker group for `/readyz` to pass. |
+| `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
 | `preload` | string | `"auto"` | Whether the application is imported before the workers are forked: `auto`, `true` or `false`. |
 | `processes` | integer or string | `"auto"` | Worker processes, or `auto` for the container's CPU limit, else the CPU count. |
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find. |
@@ -410,7 +448,7 @@ A service, one of the `[service.NAME]` tables: a named command the daemon keeps 
 | `command` | array of strings |  | The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory. |
 | `cwd` | string | a directory of the service's own under the state directory | The directory the command runs in. A relative path is taken from the file's directory. |
 | `description` | string |  | One line shown by `muructl service list` and `status`. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` |  | Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` |  | Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`. |
 | `group` | string | the user's primary group | The group the instances run as. |
 | `instances` | integer | `1` | How many copies of the command run. |
 | `liveness` | table, {ref}`[tool.muru.services.NAME.liveness] <config-project-tool-muru-services-name-liveness>` |  | A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again. |

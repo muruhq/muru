@@ -138,26 +138,7 @@ impl AppSettings {
         let mut env = BTreeMap::new();
 
         for entry in &message.env {
-            muru_config::check_env_name(&entry.name)?;
-
-            if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
-                return Err(format!(
-                    "env {}: a secret needs both a store and a key",
-                    entry.name
-                ));
-            }
-
-            env.insert(
-                entry.name.clone(),
-                EnvSpec {
-                    name: entry.name.clone(),
-                    value: entry.secret_store.is_empty().then(|| entry.value.clone()),
-                    secret_store: (!entry.secret_store.is_empty())
-                        .then(|| entry.secret_store.clone()),
-                    secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
-                    as_file: entry.as_file && !entry.secret_store.is_empty(),
-                },
-            );
+            env.insert(entry.name.clone(), EnvSpec::from_entry(entry)?);
         }
 
         let timeouts_ms = TIMEOUTS
@@ -220,17 +201,7 @@ impl AppSettings {
         let timeout = |key: &str| self.timeouts_ms.get(key).copied();
 
         pb::AppSettings {
-            env: self
-                .env
-                .iter()
-                .map(|entry| pb::EnvEntry {
-                    name: entry.name.clone(),
-                    value: entry.value.clone().unwrap_or_default(),
-                    secret_store: entry.secret_store.clone().unwrap_or_default(),
-                    secret_key: entry.secret_key.clone().unwrap_or_default(),
-                    as_file: entry.as_file,
-                })
-                .collect(),
+            env: self.env.iter().map(EnvSpec::entry).collect(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -678,6 +649,9 @@ impl AppSettings {
                         muru_config::EnvValue::Secret(secret) => {
                             format!("secret {}:{}", secret.secret.store, secret.secret.key)
                         }
+                        muru_config::EnvValue::Place(value) => {
+                            format!("place {}", value.place)
+                        }
                     },
                 ));
             }
@@ -698,13 +672,7 @@ impl AppSettings {
                 continue;
             }
 
-            request.env.push(pb::EnvEntry {
-                name: entry.name.clone(),
-                value: entry.value.clone().unwrap_or_default(),
-                secret_store: entry.secret_store.clone().unwrap_or_default(),
-                secret_key: entry.secret_key.clone().unwrap_or_default(),
-                as_file: entry.as_file,
-            });
+            request.env.push(entry.entry());
             given.push(crate::config::env_layer(&entry.name));
         }
 

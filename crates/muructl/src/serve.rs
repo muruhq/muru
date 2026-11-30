@@ -234,6 +234,13 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     static_dir: Option<String>,
 
+    /// Where one of the project's named places is in the container, as
+    /// NAME=DIR, over a MURU_SERVE_PLACE_NAME variable and the serve
+    /// table's places; a relative DIR is taken from the project.
+    /// Repeatable.
+    #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
+    places: Vec<(String, String)>,
+
     /// The most request bodies spooled to disk at once (default 1GB, or the memory headroom when the run directory is in memory under a memory limit).
     #[arg(long, value_name = "SIZE")]
     spool_quota: Option<String>,
@@ -566,6 +573,10 @@ pub struct Mode {
     pub limits: Option<Limits>,
     /// The data and static directories named (issues 849 and 850).
     pub places: crate::places::ServeDirs,
+    /// Where the project's named places are (issue 1030): the serve
+    /// table's, the `MURU_SERVE_PLACE_NAME` variables over them and
+    /// `--place` over both.
+    pub place_bindings: muru_config::places::Bindings,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -943,6 +954,16 @@ fn prepare(
             uploads: layered.text("uploads_dir").map(str::to_owned),
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
+        place_bindings: crate::places::serve_bindings(
+            &project,
+            &table
+                .as_ref()
+                .and_then(|(_, table)| table.serve.as_ref())
+                .map(|serve| serve.places.clone())
+                .unwrap_or_default(),
+            &crate::places::serve_variables(std::env::vars()),
+            &args.places,
+        )?,
         start_lines,
     };
 

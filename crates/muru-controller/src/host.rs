@@ -1827,6 +1827,18 @@ impl HostProcess {
             command.env_remove(name);
         }
 
+        // Issue 1030: a named place's variable likewise, whatever places
+        // the shell that started muructl had.
+
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_str()
+                .is_some_and(|name| name.starts_with(muru_config::places::PLACE_VARIABLE_PREFIX))
+            {
+                command.env_remove(name);
+            }
+        }
+
         command.envs(spec.env.iter().map(|(name, value)| (name, value)));
 
         // Issue 852: whether the run is a development one is Muru's to

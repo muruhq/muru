@@ -293,13 +293,18 @@ def test_a_root_daemon_runs_the_edge_and_applications_as_the_service_user() -> N
             ],
             check=True,
         )
+
+        # Issue 1030: the directory is a place the application's table
+        # binds, and the release's root names it.
+
+        hints = f"[app.plain.places]\nhints = '{media}'\n\n"
         daemon.apply(
-            "[app.plain]\nuser = 'daemon'\n\n[app.plain.release.r4]\n"
+            f"[app.plain]\nuser = 'daemon'\n\n{hints}[app.plain.release.r4]\n"
             f"source = '{FILES}'\n"
             "entrypoint = 'files:wsgi_app'\n"
             f"python = '{sys.executable}'\n"
             "processes = 1\n"
-            f"sendfile_roots = ['{media}']\n"
+            "sendfile_roots = ['hints:']\n"
             f"env = {{ FILES_DIR = '{media}' }}\n"
         )
         hinted = Daemon.request_static(daemon.port, f"/sendfile-path?path={media}/own.txt")
@@ -314,13 +319,29 @@ def test_a_root_daemon_runs_the_edge_and_applications_as_the_service_user() -> N
 
         data = daemon.base / "plain-data"
         daemon.apply(
-            f"[app.plain]\nuser = 'daemon'\ndata_dir = '{data}'\n\n[app.plain.release.r5]\n"
+            f"[app.plain]\nuser = 'daemon'\ndata_dir = '{data}'\n\n{hints}"
+            "[app.plain.places.made]\npath = 'data:made/deep'\ncreate = 'parents'\n"
+            "mode = 0o750\n\n"
+            "[app.plain.release.r5]\n"
             f"source = '{FILES}'\n"
             "entrypoint = 'files:wsgi_app'\n"
             f"python = '{sys.executable}'\n"
-            "processes = 1\n\n"
+            "processes = 1\n"
+            "env = { MADE_DIR = { place = 'made' } }\n\n"
             "[[app.plain.release.r5.static]]\npath = '/assets/'\ndir = 'static:'\n"
         )
+
+        # Issue 1030: a place that asks for its directory has it made as
+        # the application's user, each directory with the place's mode.
+
+        for part in (data / "made", data / "made" / "deep"):
+            made = subprocess.run(
+                ["sudo", "-n", "stat", "-c", "%u %a", str(part)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split()
+            assert made == [str(other.pw_uid), "750"], part
 
         for part in (data, data / "media", data / "uploads"):
             made = subprocess.run(

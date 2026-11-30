@@ -11,11 +11,18 @@
 //! locations and use the rest of this module as the daemon does: making
 //! what is missing, checking what a release serves, and describing the
 //! data directory for `muructl data show` and `muructl data check`.
+//!
+//! A release's named places are here too (issue 1030, ADR 0096): those
+//! its project declares, bound by its application's table and the
+//! daemon's machine-wide ones, resolved to directories for one start,
+//! made where a place asks for it, and given to the release's processes
+//! as `MURU_PLACE_NAME`.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use muru_config::places::{DataDirs, Provided};
+use muru_config::places::{Bindings, Create, DataDirs, Named, Provided};
 use muru_proto::admin::v1 as pb;
 
 use crate::model::ReleaseSpec;
@@ -39,6 +46,11 @@ pub struct Places {
     /// applications run as users of their own, so a link in its place
     /// cannot lead the edge or a worker into another user's directory.
     pub owner: Option<u32>,
+    /// The release's named places (issue 1030), resolved.
+    pub named: BTreeMap<String, Named>,
+    /// Why the named places could not be resolved, when they could not:
+    /// the release then has none, and does not start.
+    pub unresolved: Option<String>,
 }
 
 impl Places {
@@ -48,7 +60,19 @@ impl Places {
         Provided {
             data: self.data.as_ref(),
             static_dir: self.static_dir.as_deref(),
+            named: Some(&self.named),
         }
+    }
+
+    /// The places with a release's named places resolved against them,
+    /// or with why they could not be.
+    pub fn with_named(mut self, named: Result<BTreeMap<String, Named>, String>) -> Self {
+        match named {
+            Ok(named) => self.named = named,
+            Err(error) => self.unresolved = Some(error),
+        }
+
+        self
     }
 
     /// The media part, the one part ever served.
@@ -72,7 +96,281 @@ impl Places {
             ));
         }
 
+        variables.extend(self.named.iter().map(|(name, place)| {
+            (
+                muru_config::places::place_variable(name),
+                place.path.display().to_string(),
+            )
+        }));
+
         variables
+    }
+
+    /// The value of an `env` entry that names a place (issue 1030): the
+    /// absolute path of the place, or of the directory in it.
+    pub fn env_value(&self, source: &Path, variable: &str, place: &str) -> Result<String, String> {
+        if let Some(error) = &self.unresolved {
+            return Err(error.clone());
+        }
+
+        muru_config::places::Place::parse_any(place, Some(source))
+            .and_then(|place| place.resolve(source, &self.provided()))
+            .map(|path| path.display().to_string())
+            .map_err(|error| format!("env {variable}: {error}"))
+    }
+}
+
+/// The places a release's settings refer to by name (issue 1030), each
+/// with the setting that does: its file hint roots and its mounts', its
+/// static entries, and the `env` values of the release and its services.
+pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
+    use muru_config::places::{env_place_name, used_name};
+
+    let mut uses = Vec::new();
+    let mut add = |setting: String, name: Option<&str>| {
+        if let Some(name) = name {
+            uses.push((setting, name.to_owned()));
+        }
+    };
+
+    for root in &spec.sendfile_roots {
+        add("sendfile_roots".to_owned(), used_name(root));
+    }
+
+    for mount in &spec.mounts {
+        for root in &mount.sendfile_roots {
+            add(
+                format!("mount {}: sendfile_roots", mount.name),
+                used_name(root),
+            );
+        }
+    }
+
+    for entry in &spec.static_dirs {
+        if let Some(crate::model::Within::Place(name)) = &entry.within {
+            add(format!("static {}", entry.path), Some(name));
+        }
+    }
+
+    for entry in &spec.env {
+        add(
+            format!("env {}", entry.name),
+            entry.place.as_deref().and_then(env_place_name),
+        );
+    }
+
+    for (service, table) in &spec.services {
+        for (variable, value) in &table.env {
+            if let muru_config::EnvValue::Place(value) = value {
+                add(
+                    format!("service {service}: env {variable}"),
+                    env_place_name(&value.place),
+                );
+            }
+        }
+    }
+
+    uses
+}
+
+/// An application's bindings as its record keeps them, each directory
+/// absolute already or a place reference.
+pub fn app_bindings(app: &crate::model::App) -> Result<Bindings, String> {
+    let mut bound = Bindings::new();
+
+    muru_config::places::bind(
+        &mut bound,
+        &app.places,
+        Path::new("/"),
+        &format!("[app.{}.places]", app.name),
+        muru_config::places::Paths::Any,
+    )?;
+
+    Ok(bound)
+}
+
+/// Where an application's place is bound under the daemon, as the
+/// refusal of an unbound one says it.
+pub fn how_to_bind(app: &str, place: &str) -> String {
+    format!(
+        "[app.{app}.places] in a file muructl apply reads ({place} = \"DIR\"), or [places] in \
+         the daemon's configuration file"
+    )
+}
+
+/// Resolve a release's named places under the daemon (issue 1030): what
+/// its source declares, bound by its application's table over the
+/// machine-wide places, against the places Muru provides it.
+pub fn resolve_named(
+    app: &str,
+    spec: &ReleaseSpec,
+    bound: &Bindings,
+    shared: &Bindings,
+    provided: &Provided<'_>,
+) -> Result<BTreeMap<String, Named>, String> {
+    let how = |name: &str| how_to_bind(app, name);
+
+    muru_config::places::resolve_named(
+        &muru_config::places::Sources {
+            declared: &spec.places,
+            bound,
+            shared: Some(shared),
+            used: &uses(spec),
+            refuse_unused: false,
+        },
+        &spec.source,
+        provided,
+        &how,
+    )
+}
+
+/// The daemon's machine-wide places as an upstream's roots may name
+/// them (issue 1030): those whose value is a path, or a reference to
+/// another of them. One that refers to a place an application alone has
+/// is left out, and a root that names it is refused.
+pub fn shared_named(shared: &Bindings) -> BTreeMap<String, Named> {
+    let none = BTreeMap::new();
+    let mut named = BTreeMap::new();
+
+    for name in shared.keys() {
+        let used = [("[places]".to_owned(), name.clone())];
+
+        let resolved = muru_config::places::resolve_named(
+            &muru_config::places::Sources {
+                declared: &none,
+                bound: shared,
+                shared: None,
+                used: &used,
+                refuse_unused: false,
+            },
+            Path::new("/"),
+            &Provided::default(),
+            &|_| String::new(),
+        );
+
+        if let Ok(mut resolved) = resolved
+            && let Some(place) = resolved.remove(name)
+        {
+            named.insert(name.clone(), place);
+        }
+    }
+
+    named
+}
+
+/// Make the directory of each named place that asks for it and is
+/// missing (issue 1030), and refuse a missing one that does not. `mode`
+/// is set on each directory made, so the umask does not narrow it, and a
+/// directory that is there is left as it is. With `owner`, a uid and gid
+/// under a root daemon whose applications run as their own users, the
+/// directories are made by `mkdir` and `chmod` run as that user: never
+/// by the daemon as root, which a link the application left in a
+/// directory it controls could lead to make a directory elsewhere.
+pub fn make_named(
+    named: &BTreeMap<String, Named>,
+    owner: Option<(u32, u32)>,
+) -> Result<(), String> {
+    // A place inside another is made after it, whatever their names:
+    // the shorter path first.
+
+    let mut ordered: Vec<(&String, &Named)> = named.iter().collect();
+    ordered.sort_by_key(|(_, place)| place.path.components().count());
+
+    for (name, place) in ordered {
+        if place.path.is_dir() {
+            continue;
+        }
+
+        let missing = match place.create {
+            Create::No => {
+                return Err(format!(
+                    "place {name}: the directory {} does not exist; make it, or set create on \
+                     the place",
+                    place.path.display()
+                ));
+            }
+            Create::Dir => vec![place.path.clone()],
+            Create::Parents => missing_directories(&place.path),
+        };
+
+        let failed = |error: String| {
+            format!(
+                "place {name}: making the directory {} failed: {error}",
+                place.path.display()
+            )
+        };
+
+        match owner {
+            Some(owner) => make_as(&missing, place.mode, owner).map_err(failed)?,
+            None => make_here(&missing, place.mode).map_err(|error| failed(error.to_string()))?,
+        }
+    }
+
+    Ok(())
+}
+
+/// The directories on the way to `path` that are not there, the
+/// outermost first, `path` itself last.
+fn missing_directories(path: &Path) -> Vec<PathBuf> {
+    let mut missing: Vec<PathBuf> = path
+        .ancestors()
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    missing.reverse();
+    missing
+}
+
+/// Make directories as this process, each with `mode` when one is given.
+fn make_here(directories: &[PathBuf], mode: Option<u32>) -> std::io::Result<()> {
+    for directory in directories {
+        std::fs::create_dir(directory)?;
+
+        if let Some(mode) = mode {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Make directories as another user, with `mkdir` and `chmod` run as
+/// that user and group.
+fn make_as(directories: &[PathBuf], mode: Option<u32>, owner: (u32, u32)) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+
+    let run = |program: &str, first: Option<String>| {
+        let mut command = std::process::Command::new(program);
+        command
+            .args(first)
+            .arg("--")
+            .args(directories)
+            .uid(owner.0)
+            .gid(owner.1)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+
+        let output = command
+            .output()
+            .map_err(|error| format!("{program} could not be run: {error}"))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "as uid {}: {}",
+                owner.0,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))
+        }
+    };
+
+    run("/bin/mkdir", None)?;
+
+    match mode {
+        Some(mode) => run("/bin/chmod", Some(format!("{mode:o}"))),
+        None => Ok(()),
     }
 }
 
@@ -162,12 +460,15 @@ pub fn share_static(dir: &Path, owner: u32, edge_group: u32) -> std::io::Result<
 /// directory: the layout itself, every file hint root of every mount and
 /// every static entry's directory, so only the media part is ever served.
 pub fn check_release(spec: &ReleaseSpec, places: &Places) -> Result<(), String> {
-    let Some(dirs) = &places.data else {
-        return Ok(());
-    };
+    if let Some(error) = &places.unresolved {
+        return Err(error.clone());
+    }
 
-    dirs.check()?;
+    if let Some(dirs) = &places.data {
+        dirs.check()?;
+    }
 
+    let provided = places.provided();
     let mounts = std::iter::once(("", &spec.sendfile_roots)).chain(
         spec.mounts
             .iter()
@@ -182,14 +483,28 @@ pub fn check_release(spec: &ReleaseSpec, places: &Places) -> Result<(), String> 
         };
 
         for root in roots {
-            if let Some(path) = muru_config::sendfile_root(root, &spec.source, places.media()) {
+            // A root in a place the release does not have, media: with
+            // no data directory, is nowhere and is left out; a root in a
+            // named place says why it cannot be one.
+
+            let path = match muru_config::resolve_root(root, &spec.source, &provided) {
+                Ok((path, _)) => path,
+                Err(error) if muru_config::places::used_name(root).is_some() => {
+                    return Err(format!("{label}: {error}"));
+                }
+                Err(_) => continue,
+            };
+
+            if let Some(dirs) = &places.data {
                 muru_config::places::check_served(&label, &path, dirs)?;
             }
         }
     }
 
     for entry in &spec.static_dirs {
-        if let Some(dir) = entry.directory(&spec.source, places) {
+        if let Some(dir) = entry.directory(&spec.source, places)
+            && let Some(dirs) = &places.data
+        {
             muru_config::places::check_served(&format!("static {}", entry.path), &dir, dirs)?;
         }
     }
@@ -197,22 +512,53 @@ pub fn check_release(spec: &ReleaseSpec, places: &Places) -> Result<(), String> 
     Ok(())
 }
 
+/// The places a release is given under the daemon: its application's
+/// data directory as the application's table says now, the release's
+/// own static directory, and its named places, resolved from what its
+/// source declares, its application's bindings and the machine-wide
+/// `shared` ones (issue 1030). `owner` is the user its media part must
+/// belong to, under a root daemon.
+pub fn release_places(
+    state: &Path,
+    store: &crate::store::Store,
+    shared: &Bindings,
+    app: &str,
+    id: &str,
+    spec: &ReleaseSpec,
+    owner: Option<u32>,
+) -> Places {
+    let record = store.app(app).ok();
+
+    let places = Places {
+        data: record.as_ref().map(|record| app_data(state, record)),
+        static_dir: Some(static_dir(state, app, id)),
+        owner,
+        ..Places::default()
+    };
+
+    let named = record
+        .as_ref()
+        .map_or_else(|| Ok(Bindings::new()), app_bindings)
+        .and_then(|bound| resolve_named(app, spec, &bound, shared, &places.provided()));
+
+    places.with_named(named)
+}
+
 /// What a release's creation does with its places under the daemon:
-/// what it serves is checked against its application's data directory,
-/// as the application's table has it now, and its static directory is
-/// made empty, since a release of the same name may have left files.
+/// its named places are resolved, so one that is not bound or not
+/// declared fails the deploy, what it serves is checked against its
+/// application's data directory, as the application's table has it now,
+/// and its static directory is made empty, since a release of the same
+/// name may have left files.
 pub fn prepare_release(
     state: &Path,
     store: &crate::store::Store,
+    shared: &Bindings,
     app: &str,
     id: &str,
     spec: &ReleaseSpec,
 ) -> Result<(), String> {
-    let places = Places {
-        data: store.app(app).ok().map(|record| app_data(state, &record)),
-        static_dir: Some(static_dir(state, app, id)),
-        owner: None,
-    };
+    let places = release_places(state, store, shared, app, id, spec, None);
 
     check_release(spec, &places)?;
     empty_static(&static_dir(state, app, id))
@@ -492,12 +838,102 @@ mod tests {
     }
 
     #[test]
+    fn a_named_places_directory_is_made_only_when_it_asks_and_with_its_mode() {
+        // Issue 1030.
+
+        let base = std::env::temp_dir().join(format!("muru-named-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let place = |path: &str, create: Create, mode: Option<u32>| Named {
+            path: base.join(path),
+            create,
+            mode,
+            base: muru_config::places::Base::Path,
+        };
+
+        // A place inside another is made after it, whatever their names,
+        // and each directory made has the mode, whatever the umask.
+
+        let named = BTreeMap::from([
+            (
+                "archive".to_owned(),
+                place("reports/archive", Create::Dir, None),
+            ),
+            (
+                "reports".to_owned(),
+                place("reports", Create::Dir, Some(0o750)),
+            ),
+            (
+                "deep".to_owned(),
+                place("a/b/c", Create::Parents, Some(0o711)),
+            ),
+        ]);
+        make_named(&named, None).unwrap();
+        let mode = |path: &str| base.join(path).metadata().unwrap().mode() & 0o7777;
+        assert_eq!(mode("reports"), 0o750);
+        assert!(base.join("reports/archive").is_dir());
+        assert_eq!(
+            (mode("a"), mode("a/b"), mode("a/b/c")),
+            (0o711, 0o711, 0o711)
+        );
+
+        // What is there is left as it is, and made again is no error.
+
+        std::fs::set_permissions(base.join("reports"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        make_named(&named, None).unwrap();
+        assert_eq!(mode("reports"), 0o700);
+
+        // A missing directory nothing asked for is refused, and so is
+        // one whose parent is missing when the directory alone is asked.
+
+        let missing = BTreeMap::from([("gone".to_owned(), place("gone", Create::No, None))]);
+        let refused = make_named(&missing, None).unwrap_err();
+        assert!(
+            refused.starts_with("place gone: the directory ")
+                && refused.ends_with("does not exist; make it, or set create on the place"),
+            "{refused}"
+        );
+        let orphan = BTreeMap::from([("x".to_owned(), place("no/x", Create::Dir, None))]);
+        assert!(
+            make_named(&orphan, None)
+                .unwrap_err()
+                .starts_with("place x: making the directory ")
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn the_variables_name_each_place_the_release_has() {
         let places = Places {
             data: Some(DataDirs::new(PathBuf::from("/srv/data/shop"), None, None)),
             static_dir: Some(PathBuf::from("/srv/static/shop/r1")),
-            owner: None,
+            named: BTreeMap::from([(
+                "data_sets".to_owned(),
+                Named {
+                    path: PathBuf::from("/srv/research"),
+                    create: Create::No,
+                    mode: None,
+                    base: muru_config::places::Base::Path,
+                },
+            )]),
+            ..Places::default()
         };
+        assert_eq!(
+            places.variables().last().unwrap(),
+            &(
+                "MURU_PLACE_DATA_SETS".to_owned(),
+                "/srv/research".to_owned()
+            )
+        );
+        assert_eq!(
+            places.env_value(Path::new("/src"), "HF_HOME", "data_sets:hf"),
+            Ok("/srv/research/hf".to_owned())
+        );
+        assert_eq!(
+            places.env_value(Path::new("/src"), "DB", "data:"),
+            Ok("/srv/data/shop".to_owned())
+        );
         let names: Vec<String> = places
             .variables()
             .into_iter()
@@ -509,7 +945,8 @@ mod tests {
                 "MURU_DATA_DIR",
                 "MURU_MEDIA_DIR",
                 "MURU_UPLOADS_DIR",
-                "MURU_STATIC_DIR"
+                "MURU_STATIC_DIR",
+                "MURU_PLACE_DATA_SETS"
             ]
         );
         assert!(Places::default().variables().is_empty());

@@ -161,6 +161,10 @@ handbook = "/srv/handbook"
 HANDBOOK_DIR = { place = "handbook" }
 ```
 
+A file states an application's bindings in full: a binding the file
+no longer has is removed. The apply is refused when a release of the
+application still needs it, saying which release and which place.
+
 `muructl deployment export` writes an application's bindings with its
 table, and its releases' settings with the place references as they
 were written.

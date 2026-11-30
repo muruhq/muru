@@ -5825,6 +5825,18 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     }
 
     for entry in &plan.env {
+        // Issue 1030: a variable given a place's path says which place.
+
+        if !entry.place.is_empty() {
+            println!(
+                "  env {} = the place {} ({})",
+                entry.name,
+                entry.place.strip_suffix(':').unwrap_or(&entry.place),
+                entry.layer
+            );
+            continue;
+        }
+
         match (entry.secret.as_str(), entry.as_file) {
             ("", _) => println!("  env {} ({})", entry.name, entry.layer),
             (secret, false) => {
@@ -10602,6 +10614,15 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
     };
 
     for app in document.app.values_mut() {
+        // Issue 1030: a place bound to a relative path is beside the
+        // file, as a release's source is; a place reference is kept.
+
+        for binding in app.places.values_mut() {
+            if muru_config::places::reference(binding.path()).is_none() {
+                *binding = binding.with_path(absolute(binding.path()));
+            }
+        }
+
         for release in app.release.values_mut() {
             resolve(&mut release.source);
             resolve(&mut release.cwd);
@@ -10641,8 +10662,13 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
             resolve(&mut tls.ca);
         }
 
+        // A root that names one of the daemon's machine-wide places is
+        // the daemon's to resolve (issue 1030).
+
         for root in &mut upstream.sendfile_roots {
-            *root = absolute(root);
+            if muru_config::places::reference(root).is_none() {
+                *root = absolute(root);
+            }
         }
     }
 

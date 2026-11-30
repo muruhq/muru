@@ -3956,7 +3956,8 @@ impl Service {
 
             if let Action::SetAppIdentity { app, .. }
             | Action::SetAppPriority { app, .. }
-            | Action::SetAppData { app, .. } = &change.action
+            | Action::SetAppData { app, .. }
+            | Action::SetAppPlaces { app, .. } = &change.action
                 && !prepared.apps.contains(app)
                 && !prepared.settings.iter().any(|kept| &kept.name == app)
                 && let Ok(kept) = store.app(app)
@@ -3993,6 +3994,9 @@ impl Service {
                         uploads_dir.as_deref(),
                     )
                     .map(|()| "set".to_owned()),
+                Action::SetAppPlaces { app, places } => {
+                    store.set_app_places(app, places).map(|()| "set".to_owned())
+                }
                 Action::Deploy {
                     app,
                     id,
@@ -4035,6 +4039,7 @@ impl Service {
         crate::places::prepare_release(
             &self.handle.info.locations.state.path,
             store,
+            &self.handle.info.places.read().expect("places poisoned"),
             app,
             id,
             spec,
@@ -4376,7 +4381,8 @@ impl Service {
                         kept.media_dir.as_deref(),
                         kept.uploads_dir.as_deref(),
                     )
-                });
+                })
+                .and_then(|()| store.set_app_places(&kept.name, &kept.places));
 
             if let Err(why) = restored {
                 tracing::warn!(%why, "restoring {} after a failed apply failed", kept.name);
@@ -5174,6 +5180,7 @@ fn planned_env(app: &str, spec: &crate::model::ReleaseSpec, handle: &Handle) -> 
                 _ => String::new(),
             },
             as_file: entry.as_file,
+            place: entry.place.clone().unwrap_or_default(),
             layer: spec
                 .layers
                 .0

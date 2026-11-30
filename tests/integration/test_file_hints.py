@@ -48,17 +48,19 @@ def write_files(directory: Path) -> None:
 
 
 def write_project(project: Path, roots: Path) -> None:
-    """Copy the fixture module and write a muru.toml naming `roots`, and
-    `reports`, a root relative to the project with a file in it."""
+    """Copy the fixture module and write a muru.toml whose roots are the
+    place `files`, which a muru.local.toml binds to `roots` for a run
+    (issue 1030), and `reports`, a root relative to the project with a
+    file in it."""
 
     project.mkdir(parents=True, exist_ok=True)
     shutil.copy(FILES / "files.py", project / "files.py")
     (project / "reports").mkdir(exist_ok=True)
     (project / "reports" / "report.txt").write_bytes(b"a report\n")
     (project / "muru.toml").write_text(
-        f"""entrypoint = "files:wsgi_app"
+        """entrypoint = "files:wsgi_app"
 threads = 2
-sendfile_roots = ['{roots}', 'reports']
+sendfile_roots = ['files:', 'reports']
 
 [mounts.asgi]
 path = "/asgi"
@@ -74,8 +76,12 @@ sendfile_header = "X-Sendfile"
 path = "/starlette"
 entrypoint = "files:starlette_app"
 interface = "asgi"
+
+[places]
+files = {}
 """
     )
+    (project / "muru.local.toml").write_text(f"[places]\nfiles = '{roots}'\n")
 
 
 @pytest.fixture(scope="module")
@@ -390,7 +396,11 @@ def test_hints_from_a_release_and_a_trusted_upstream_under_the_daemon(
 ) -> None:
     files, outside, project = layout
     upstream = Upstream("hinting")
-    daemon = start_daemon(tmp_path, config_extra="")
+
+    # Issue 1030: the release's place is bound machine-wide, in the
+    # daemon's own file, and the upstream's root names the same place.
+
+    daemon = start_daemon(tmp_path, config_extra=f"[places]\nfiles = '{files}'\n")
 
     try:
         daemon.muructl(
@@ -417,7 +427,7 @@ def test_hints_from_a_release_and_a_trusted_upstream_under_the_daemon(
         # The applied keys round-trip through the export.
 
         exported = daemon.muructl("deployment", "export").stdout
-        assert f'sendfile_roots = [\n    "{files}",\n    "source:reports",\n]' in exported
+        assert 'sendfile_roots = [\n    "files:",\n    "source:reports",\n]' in exported
         assert 'sendfile_header = "X-Sendfile"' in exported
 
         config = tmp_path / "upstreams.toml"
@@ -431,7 +441,7 @@ env = {{ FILES_DIR = '{files}' }}
 [upstream.trusted]
 addresses = ['127.0.0.1:{upstream.port}']
 trust_muru_headers = true
-sendfile_roots = ['{files}']
+sendfile_roots = ['files:']
 
 [upstream.plain]
 addresses = ['127.0.0.1:{upstream.port}']

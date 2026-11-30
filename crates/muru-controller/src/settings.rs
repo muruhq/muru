@@ -87,6 +87,10 @@ pub struct NodeSettings {
     /// Section 8.7: the variables of the daemon's own environment passed
     /// to a release's processes beside the base, by name or `PREFIX*`.
     pub pass_env: Vec<String>,
+    /// `[places]`: the machine-wide named places (issue 1030), each
+    /// directory absolute, a relative one taken from the file's
+    /// directory, or a reference to another of them.
+    pub places: muru_config::places::Bindings,
     /// `[daemon] keep_command_runs`: how many ended runs of each command
     /// are kept (issue 688).
     pub keep_command_runs: usize,
@@ -272,6 +276,7 @@ impl NodeSettings {
             detours: daemon.and_then(|table| table.detours).unwrap_or(false),
             services: daemon.and_then(|table| table.services).unwrap_or_default(),
             pass_env: pass_env_from(daemon)?,
+            places: places_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
             budget,
             tools: document.tools.clone().unwrap_or_default(),
@@ -641,6 +646,64 @@ fn pass_env_from(daemon: Option<&muru_config::Daemon>) -> Result<Vec<String>, St
     }
 
     Ok(entries)
+}
+
+/// The `[places]` table (issue 1030): each directory absolute, a
+/// relative one taken from the file's directory, or a reference to
+/// another place of the table. A place Muru provides an application
+/// cannot be referred to here, since the table is no one application's.
+fn places_from(
+    document: &muru_config::Document,
+    path: &Path,
+) -> Result<muru_config::places::Bindings, String> {
+    let directory = config_directory(path);
+    let directory = std::path::absolute(&directory).unwrap_or(directory);
+    let mut places = muru_config::places::Bindings::new();
+
+    muru_config::places::bind(
+        &mut places,
+        &document.places,
+        &directory,
+        "[places]",
+        muru_config::places::Paths::Any,
+    )?;
+
+    for (name, place) in &places {
+        let Some((other, _)) = muru_config::places::reference(&place.value) else {
+            continue;
+        };
+
+        if !places.contains_key(other) {
+            return Err(format!(
+                "[places] {name}: {:?} refers to {other}, which is not a place of this table; a \
+                 machine-wide place is a path or a reference to another of them",
+                place.value
+            ));
+        }
+    }
+
+    // A cycle among them is said here, at the file, rather than by the
+    // first release that reaches one.
+
+    let none = std::collections::BTreeMap::new();
+
+    for name in places.keys() {
+        muru_config::places::resolve_named(
+            &muru_config::places::Sources {
+                declared: &none,
+                bound: &places,
+                shared: None,
+                used: &[],
+                refuse_unused: false,
+            },
+            Path::new("/"),
+            &muru_config::places::Provided::default(),
+            &|_| String::new(),
+        )
+        .map_err(|error| format!("[places] {name}: {error}"))?;
+    }
+
+    Ok(places)
 }
 
 /// The edge limits from the [limits] table, with the defaults for the

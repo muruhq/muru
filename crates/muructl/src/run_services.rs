@@ -166,6 +166,14 @@ impl RunServices {
         for (variable, value) in &table.env {
             match value {
                 muru_config::EnvValue::Plain(value) => env.push((variable.clone(), value.clone())),
+                muru_config::EnvValue::Place(value) => {
+                    muru_config::check_env_place(variable, &value.place)?;
+                    let place = muru_config::places::env_place_reference(&value.place);
+                    let path = context
+                        .places
+                        .env_value(&context.project, variable, &place)?;
+                    env.push((variable.clone(), path));
+                }
                 muru_config::EnvValue::Secret(_) => {
                     return Err(format!(
                         "env.{variable} is a secret reference, which a daemon resolves; here \

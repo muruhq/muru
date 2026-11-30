@@ -383,7 +383,7 @@ pub fn environment(
                 name.as_str(),
                 "MURU_APP" | "MURU_RELEASE" | "MURU_RELEASE_DIR"
             )
-            && !muru_config::places::VARIABLES.contains(&name.as_str())
+            && !muru_config::places::is_variable(name)
     });
 
     // What the process starts from, under the release's own and Muru's.
