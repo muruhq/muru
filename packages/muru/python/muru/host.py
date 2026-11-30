@@ -440,13 +440,18 @@ def prepare_fork() -> None:
 
     global _fork_prepared
 
-    if _fork_prepared or sys.platform != "darwin":
-        return
+    # The platform is tested on its own, so that a type checker run for
+    # another platform reads the body as that platform's and not as dead
+    # code after a return.
 
-    from muru import _native
+    if sys.platform == "darwin":
+        if _fork_prepared:
+            return
 
-    _native.before_fork()
-    _fork_prepared = True
+        from muru import _native
+
+        _native.before_fork()
+        _fork_prepared = True
 
 
 INTERFACES = ("auto", "wsgi", "asgi", "grpc")
