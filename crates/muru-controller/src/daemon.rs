@@ -3487,6 +3487,7 @@ fn daemon_record(
     record.files_dir = Some(locations.files());
     record.config = Some(locations.config.path.clone());
     record.log_dir = Some(locations.logs.path.clone());
+    record.cache_dir = Some(locations.cache.path.clone());
     record.dashboard = dashboard.map(|address| format!("http://{address}/"));
     record.edge_pid = edge_pid.filter(|pid| *pid != 0);
 

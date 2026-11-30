@@ -264,6 +264,10 @@ pub struct Record {
     /// A daemon's log directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<PathBuf>,
+    /// A daemon's cache directory (issue 1029), so that a command on its
+    /// files finds it while the daemon is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
     /// One entry for each listener in the configuration.
     #[serde(default)]
     pub listeners: Vec<Listener>,
@@ -323,6 +327,7 @@ impl Record {
             state_dir: None,
             config: None,
             log_dir: None,
+            cache_dir: None,
             listeners: Vec::new(),
             dashboard: None,
             edge_pid: None,

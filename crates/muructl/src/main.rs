@@ -1756,6 +1756,8 @@ fn main() -> anyhow::Result<()> {
     // time in front only where Muru's lines carry it (section 11.8: a
     // file such as daemon.log, or --timestamps), or a JSON record.
 
+    let result = result.map_err(admin::told_of_own_instance);
+
     match result {
         Err(error) if json => {
             let failure = serde_json::json!({ "error": format!("{error:#}") });

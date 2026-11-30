@@ -279,6 +279,89 @@ def test_prune_removes_what_is_stale_and_stops_a_detached_daemon_only_when_asked
             daemon.stop()
 
 
+def test_a_process_of_a_daemon_reaches_its_files_running_and_detached(tmp_path: Path) -> None:
+    # Issue 1029: a muructl that a daemon's release, command or service
+    # runs carries MURU_INSTANCE_ID and no location variable. The commands
+    # that work on a daemon's files take them from its registry record,
+    # while it runs and once it has detached, never from the defaults,
+    # which are another daemon's.
+
+    label = f"test-{uuid.uuid4().hex[:8]}"
+    base = tmp_path / "daemon"
+    base.mkdir()
+    daemon = start_daemon(base, env={"MURU_INSTANCE_LABEL": label})
+    socket = daemon.run_dir / "admin.sock"
+    path = support.muructl_path()
+    assert path is not None
+
+    locations = {
+        "MURU_STATE_DIR",
+        "MURU_RUN_DIR",
+        "MURU_LOG_DIR",
+        "MURU_CACHE_DIR",
+        "MURU_DAEMON_CONFIG",
+        "MURU_SOCKET",
+        "MURU_INSTANCE",
+    }
+    env = {key: value for key, value in os.environ.items() if key not in locations}
+    env["MURU_INSTANCE_ID"] = (base / "state" / "instance-id").read_text().strip()
+
+    def inside(*arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(path), *arguments],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=tmp_path,
+            timeout=60,
+        )
+
+    def its_files(status: dict[str, Any]) -> None:
+        assert status["socket"] == str(socket), status
+        assert status["state_dir"] == str(base / "state"), status
+        assert status["log_dir"] == str(base / "logs"), status
+        assert status["cache_dir"] == str(base / "cache"), status
+
+    try:
+        cache = inside("cache", "list")
+        assert f"DAEMON DATA in {base / 'state'}" in cache.stdout, cache.stdout + cache.stderr
+        its_files(json.loads(inside("daemon", "status", "--json").stdout))
+        (record,) = listed(label)["instances"]
+        assert record["cache_dir"] == str(base / "cache"), record
+
+        # Detached, its record stays and still says where its files are.
+
+        daemon.stop(shutdown=False)
+        wait_for(lambda: [row["state"] for row in listed(label)["instances"]] == ["detached"])
+
+        cache = inside("cache", "list")
+        assert f"DAEMON DATA in {base / 'state'}" in cache.stdout, cache.stdout + cache.stderr
+        stopped = inside("daemon", "status", "--json")
+        assert stopped.returncode == 3, stopped.stdout + stopped.stderr
+        status = json.loads(stopped.stdout)
+        assert status["kind"] == "stopped", status
+        its_files(status)
+
+        # A command that needs the daemon says it is this instance's that
+        # is not running, and how to start it again.
+
+        needs = inside("status")
+        assert needs.returncode == 1, needs.stdout
+        assert "the daemon of this instance (" in needs.stderr, needs.stderr
+        again = f"nothing is listening at {socket}; start it again with muructl daemon start"
+        assert f"{again} --run-dir {daemon.run_dir} --state-dir {base / 'state'} " in needs.stderr
+    finally:
+        # Whatever the detached daemon left serving is taken over by a
+        # second one and stopped with it.
+
+        if daemon.process.poll() is None:
+            daemon.stop()
+        else:
+            start_daemon(base, run_dir=daemon.run_dir, port=daemon.port).stop()
+
+    assert listed(label)["instances"] == []
+
+
 def test_named_instances_take_their_locations_from_their_names(tmp_path: Path) -> None:
     # Issue 810: two daemons on one machine, each a named instance whose
     # locations follow from its name, in a home directory of the test's.

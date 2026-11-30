@@ -85,13 +85,14 @@ pub fn instance_from_environment() -> Option<String> {
     instance_variable().filter(|value| muru_controller::locations::check_name(value).is_ok())
 }
 
-/// The running instance this process belongs to, by the
-/// `MURU_INSTANCE_ID` every process of an instance carries (issue 868),
-/// for a `muructl` command a web application, a project's command or
-/// anything else of the instance's runs. A run or a serve is passed over
-/// for a command only a daemon answers, which goes on to find a daemon
-/// as it would anywhere else. None outside an instance, or when the
-/// instance has gone.
+/// The instance this process belongs to, by the `MURU_INSTANCE_ID` every
+/// process of an instance carries (issue 868), for a `muructl` command a
+/// web application, a project's command or anything else of the
+/// instance's runs: the running one, or a daemon that has detached, whose
+/// record the registry keeps while its edge and hosts serve (issue 1029).
+/// A run or a serve is passed over for a command only a daemon answers,
+/// which goes on to find a daemon as it would anywhere else. None outside
+/// an instance, or when the instance has gone.
 pub fn own_instance() -> Option<muru_controller::registry::Record> {
     let id: muru_controller::registry::InstanceId =
         std::env::var(muru_controller::instance::ID_VARIABLE)
@@ -101,10 +102,95 @@ pub fn own_instance() -> Option<muru_controller::registry::Record> {
             .ok()?;
     let record = running_instances()
         .into_iter()
-        .find(|record| record.id == id)?;
+        .find(|record| record.id == id)
+        .or_else(|| detached_daemon(id))?;
     let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
 
     (!daemon_only || record.kind == muru_controller::registry::Kind::Daemon).then_some(record)
+}
+
+/// The record a daemon of `id` left when it detached: one no process
+/// holds the lock of. Only a daemon leaves one that still means
+/// something, and the process asking carries its ID, so it is one of
+/// the processes the daemon left serving.
+fn detached_daemon(
+    id: muru_controller::registry::InstanceId,
+) -> Option<muru_controller::registry::Record> {
+    use muru_controller::registry;
+
+    registry::readable_registries()
+        .iter()
+        .flat_map(|directory| registry::read(directory))
+        .find(|found| {
+            !found.live && found.record.id == id && found.record.kind == registry::Kind::Daemon
+        })
+        .map(|found| found.record)
+}
+
+/// The daemon this process runs under, when the command names nothing
+/// else to reach: the one whose files a command on a daemon's files
+/// works on (issue 1029).
+fn own_daemon(socket: &SocketArgs) -> Option<muru_controller::registry::Record> {
+    if socket.names_what_to_reach() {
+        return None;
+    }
+
+    own_instance().filter(|record| record.kind == muru_controller::registry::Kind::Daemon)
+}
+
+/// How to start the daemon of `record` again, as a command: by its name
+/// when it has one, else by the locations it was started with, since a
+/// process it started is given none of them in its environment.
+fn start_command(record: &muru_controller::registry::Record) -> String {
+    let mut command = "muructl daemon start".to_owned();
+
+    match record.name.as_deref() {
+        Some("user") => return command,
+        Some("system") => return format!("{command} --system"),
+        Some(name) => return format!("{command} --instance {name}"),
+        None => {}
+    }
+
+    for (flag, path) in [
+        ("--run-dir", Some(&record.run_dir)),
+        ("--state-dir", record.state_dir.as_ref()),
+        ("--config", record.config.as_ref()),
+        ("--log-dir", record.log_dir.as_ref()),
+        ("--cache-dir", record.cache_dir.as_ref()),
+    ] {
+        if let Some(path) = path {
+            command.push_str(&format!(" {flag} {}", path.display()));
+        }
+    }
+
+    command
+}
+
+/// An error as the command reports it. When nothing listens at the socket
+/// of the instance this process runs under, because its daemon has
+/// detached, the error says so, with the instance's socket and how to
+/// start its daemon again, in place of the words for a machine with no
+/// daemon at all (issue 1029).
+pub fn told_of_own_instance(error: anyhow::Error) -> anyhow::Error {
+    let Some(nothing) = error.downcast_ref::<client::NothingListening>() else {
+        return error;
+    };
+
+    let Some(record) = own_instance() else {
+        return error;
+    };
+
+    if record.admin.socket() != Some(nothing.socket.as_path()) {
+        return error;
+    }
+
+    anyhow::anyhow!(
+        "the daemon of this instance ({}) is not running, and what it started keeps serving: \
+         nothing is listening at {}; start it again with {}",
+        record.tag(),
+        nothing.socket.display(),
+        start_command(&record)
+    )
 }
 
 impl InstanceArgs {
@@ -773,15 +859,7 @@ impl SocketArgs {
     /// The daemon's log, for a command of the daemon's own that names
     /// it: where the instance's options and the daemon's files put it.
     pub(crate) fn daemon_log(&self, files: &DaemonFileArgs) -> PathBuf {
-        Locations::resolve(&Options {
-            run_dir: self.locations.run_dir.clone(),
-            system: self.locations.system,
-            log_dir: files.log_dir.clone(),
-            state_dir: files.state_dir.clone(),
-            instance: self.locations.instance(),
-            ..Options::default()
-        })
-        .daemon_log()
+        daemon_locations(self, files).daemon_log()
     }
 
     /// The options that find the instance, for `muructl up`.
@@ -12515,8 +12593,30 @@ struct LogDirectory {
     existing: Option<muru_controller::log_files::Existing>,
 }
 
-/// The locations the daemon's location options resolve to.
+/// The locations of the daemon whose files a command works on. For a
+/// command run inside a daemon's instance that names nothing else to
+/// reach, they are that daemon's, from its registry record, whether it
+/// runs or has detached (issue 1029): the process is given none of them
+/// in its environment, where the defaults would be another daemon's. An
+/// option still names one location. Otherwise they are what the daemon's
+/// location options and the environment resolve to.
 pub(crate) fn daemon_locations(socket: &SocketArgs, files: &DaemonFileArgs) -> Locations {
+    if let Some(record) = own_daemon(socket) {
+        let kept = |given: &Option<PathBuf>, recorded: &Option<PathBuf>| {
+            given.clone().or_else(|| recorded.clone())
+        };
+
+        return Locations::resolve(&Options {
+            config: kept(&files.config, &record.config),
+            state_dir: kept(&files.state_dir, &record.state_dir),
+            run_dir: Some(record.run_dir.clone()),
+            log_dir: kept(&files.log_dir, &record.log_dir),
+            cache_dir: kept(&files.cache_dir, &record.cache_dir),
+            system: record.scope == "system",
+            instance: record.name.clone(),
+        });
+    }
+
     Locations::resolve(&Options {
         config: files.config.clone(),
         state_dir: files.state_dir.clone(),

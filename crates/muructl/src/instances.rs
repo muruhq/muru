@@ -475,6 +475,7 @@ fn stopped_row(definition: muru_controller::catalogue::Definition, system: bool)
     record.state_dir = Some(locations.state.path.clone());
     record.config = Some(locations.config.path.clone());
     record.log_dir = Some(locations.logs.path.clone());
+    record.cache_dir = Some(locations.cache.path.clone());
     let (dashboard, listeners): (Vec<_>, Vec<_>) = configured(&locations)
         .into_iter()
         .partition(|listener| listener.name == "dashboard");
