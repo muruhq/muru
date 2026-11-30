@@ -916,6 +916,12 @@ pub struct Service {
     /// definition changed what they were started with; the one above
     /// starts once this one has nothing left.
     retiring: Option<Box<Supervisor>>,
+    /// The directories of the release the retiring instances were
+    /// started for, when a changeover to another release left them
+    /// behind: they hold that release's secret files, and are removed
+    /// once those instances have gone (issue 1047). Nothing keeps them
+    /// for a rollback, since every start resolves its secrets afresh.
+    retiring_dirs: Option<HostDirs>,
     /// Whether the instances are to be started once the retiring ones
     /// have gone.
     start_after_retiring: bool,
@@ -1024,6 +1030,7 @@ impl Service {
             setting,
             supervisor: Box::new(supervisor),
             retiring: None,
+            retiring_dirs: None,
             start_after_retiring: false,
             overlap_until: None,
             probes,
@@ -1398,7 +1405,7 @@ impl Service {
     /// start automatically is not carried over.
     pub fn replace(&mut self, setting: Setting, start_first: bool) {
         let start = autostart_of(&setting.table) && !self.held;
-        self.setting = setting;
+        let left = std::mem::replace(&mut self.setting, setting).dirs;
         self.readiness = Readiness::of(&self.setting.table);
         self.liveness = Liveness::of(&self.setting.table);
         self.removing = false;
@@ -1416,6 +1423,15 @@ impl Service {
         if let Some(earlier) = self.retiring.take() {
             earlier.kill_all();
             earlier.release();
+        }
+
+        // Its directories go with it, unless they are those of the
+        // release now current or of the one now retiring.
+
+        if let Some(dirs) = self.retiring_dirs.take()
+            && dirs != left
+        {
+            self.remove_dirs(dirs);
         }
 
         self.probes.clear();
@@ -1441,6 +1457,15 @@ impl Service {
         }
 
         self.retiring = Some(old);
+        self.retiring_dirs = Some(left);
+    }
+
+    /// Remove the directories of a release the service has changed over
+    /// from, unless they are those of the current release.
+    fn remove_dirs(&self, dirs: HostDirs) {
+        if dirs != self.setting.dirs {
+            dirs.remove();
+        }
     }
 
     /// Stop the instances without holding the service, as its
@@ -1528,6 +1553,10 @@ impl Service {
 
             if retiring.running() == 0 {
                 self.retiring = None;
+
+                if let Some(dirs) = self.retiring_dirs.take() {
+                    self.remove_dirs(dirs);
+                }
 
                 if std::mem::take(&mut self.start_after_retiring) {
                     for position in 0..self.supervisor.instances().count() {
@@ -2051,6 +2080,11 @@ impl Service {
         }
 
         self.supervisor.stop_until(kill_at).await;
+
+        if let Some(dirs) = self.retiring_dirs {
+            dirs.remove();
+        }
+
         self.setting.dirs.remove();
     }
 
@@ -2063,6 +2097,15 @@ impl Service {
         if let Some(retiring) = self.retiring {
             retiring.kill_all();
             retiring.release();
+        }
+
+        // Its directories are of no use to the next daemon, which could
+        // not take it over, and they hold its secret files.
+
+        if let Some(dirs) = self.retiring_dirs
+            && dirs != self.setting.dirs
+        {
+            dirs.remove();
         }
 
         self.supervisor.release();
@@ -2604,9 +2647,20 @@ mod tests {
                 files: dir.path().join(format!("files/r{release}")),
             };
             setting.owner = Some(("shop".to_owned(), format!("r{release}")));
+
+            // The daemon makes a release's directories when it works its
+            // setting out, its secret files among them.
+
+            setting.dirs.create().unwrap();
             setting
         };
         let pid = |service: &Service| service.status().instances[0].pid;
+        let kept = |release: u32| {
+            let sockets = dir.path().join(format!("run/r{release}")).exists();
+            let files = dir.path().join(format!("files/r{release}")).exists();
+            assert_eq!(sockets, files);
+            sockets
+        };
 
         // Whether a process is there, without reaping it, which would
         // keep its supervisor from seeing it end.
@@ -2627,6 +2681,12 @@ mod tests {
         settle(&mut service, |status| status.state == "running").await;
         let second = pid(&service);
         assert_ne!(second, first);
+
+        // The release it changed over from leaves nothing behind once
+        // its instance has gone (issue 1047).
+
+        assert!(!kept(1));
+        assert!(kept(2));
 
         // Starting first, there is no gap: the old one runs on until the
         // new is ready, and is stopped then.
@@ -2649,6 +2709,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        let _ = service.check().await;
+        assert!(!kept(2));
+        assert!(kept(3));
+
         // Nothing was counted as a restart or an exit of its own.
 
         assert_eq!(service.status().restarts, 0);
@@ -2663,7 +2727,59 @@ mod tests {
         settle(&mut service, |status| status.state == "stopped").await;
         assert!(service.held());
         assert!(!there(third));
+        assert!(!kept(3));
         service.stop_until(std::time::Instant::now()).await;
+        assert!(!kept(4));
+    }
+
+    #[tokio::test]
+    async fn a_changeover_ended_or_removed_midway_removes_what_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |release: u32| {
+            let table =
+                "command = ['/bin/sleep', '600']\nreadiness = { after = '30s', timeout = '1s' }\n";
+            let mut setting = setting(dir.path(), "shop/worker", table);
+            setting.dirs = HostDirs {
+                sockets: dir.path().join(format!("run/r{release}")),
+                files: dir.path().join(format!("files/r{release}")),
+            };
+            setting.owner = Some(("shop".to_owned(), format!("r{release}")));
+            setting.dirs.create().unwrap();
+            setting
+        };
+        let kept = |release: u32| dir.path().join(format!("files/r{release}")).exists();
+        let mut service = Service::begin(of(1), false, Begin::Start).unwrap();
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+
+        // A changeover that starts first keeps release 1's instance until
+        // release 2's is ready, which it never is here; going back to
+        // release 1 meanwhile ends it, and keeps release 1's directories,
+        // which are current again.
+
+        service.replace(of(2), true);
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+        assert!(kept(1));
+        service.replace(of(1), true);
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+        assert!(kept(1));
+        assert!(kept(2));
+
+        // Removed while release 2's instance retires, the service leaves
+        // nothing of release 2 once that instance has gone; the current
+        // release's directories are the daemon's to remove.
+
+        service.remove();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+
+        while !service.gone() {
+            assert!(std::time::Instant::now() < deadline, "never gone");
+            let _ = service.check().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(!kept(2));
+        assert!(kept(1));
+        service.dirs().remove();
     }
 
     #[tokio::test]
