@@ -962,7 +962,7 @@ def test_a_releases_directory_that_leaves_its_source_is_refused(daemon: Daemon) 
         said = applied.stdout + applied.stderr
         assert "nothing applied" in said, said
         assert refused + source in said, said
-        assert "or give an absolute path" in said, said
+        assert "or declare a place in [tool.muru.places] and bind it where the project runs" in said
 
     assert daemon.releases("shop") == []
 

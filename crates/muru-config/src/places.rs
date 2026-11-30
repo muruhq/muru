@@ -320,7 +320,8 @@ impl<'a> Place<'a> {
 
                 return Err(format!(
                     "{text:?} leaves the release's source{base}; name a directory in it, use \
-                     media:SUBDIR for files every release shares, or give an absolute path"
+                     media:SUBDIR for files every release shares, or declare a place in \
+                     [tool.muru.places] and bind it where the project runs"
                 ));
             }
 
@@ -1243,7 +1244,8 @@ mod tests {
         assert_eq!(
             Place::parse_in("../reports", Some(Path::new("/srv/site/app"))).unwrap_err(),
             "\"../reports\" leaves the release's source (/srv/site/app); name a directory in \
-             it, use media:SUBDIR for files every release shares, or give an absolute path"
+             it, use media:SUBDIR for files every release shares, or declare a place in \
+             [tool.muru.places] and bind it where the project runs"
         );
 
         // A name with dots in it is a name.
