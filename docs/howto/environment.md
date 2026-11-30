@@ -22,6 +22,7 @@ PATH = { template = "${place:tools}/bin:${env:PATH}" }
 | `[app.NAME.env]` in an applied file | Every release of the application created from then on |
 | `env` in a release's table, and `muructl deploy --env NAME=VALUE` and `--secret` | That release |
 | `env` in a service's table | That service, over its release's variables |
+| `env` in a command's table | Each run of that command, over its release's variables |
 
 A later row takes precedence over an earlier one, a variable by its
 name. The [variables Muru sets](../reference/environment-variables.md)
@@ -69,6 +70,24 @@ with:
 A template in a service's `env` may also use the service's `{index}`
 and `{run_dir}`, as its text values may.
 
+A template in a command's `env` may also use the command's inputs as
+`{name}`, as its text values may:
+
+```toml
+[tool.muru.commands.export]
+run = ["python", "export.py"]
+inputs.day = { required = true }
+
+[tool.muru.commands.export.env]
+EXPORT_FILE = { template = "${place:data:exports}/{day}.csv" }
+```
+
+An input is filled in the text written in the template. What a
+reference stands for is used as it is, so a brace in a place's path or
+in another variable's value is a brace. `${env:NAME}` in a command's
+template is a variable of the release's environment or another variable
+of the command's own table.
+
 ### Adding to a variable
 
 In the template of a variable, a reference to that same variable is
@@ -83,6 +102,9 @@ PATH = { template = "${place:tools}/bin:${env:PATH}" }
 The release's `PATH` is the place's `bin` directory, then the `PATH`
 the process inherits. Muru then puts the interpreter's directory first,
 as it does for a `PATH` written as text.
+
+In a service's table and a command's, the value below is the one the
+release has, so the same template there adds to the release's `PATH`.
 
 ### What is refused
 

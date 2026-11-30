@@ -122,7 +122,8 @@ impl Places {
 
 /// The places a release's settings refer to by name (issue 1030), each
 /// with the setting that does: its file hint roots and its mounts', its
-/// static entries, and the `env` values of the release and its services.
+/// static entries, and the `env` values of the release, its services and
+/// its commands.
 pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
     use muru_config::places::{env_place_name, used_name};
 
@@ -163,6 +164,17 @@ pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
             for place in value.places() {
                 add(
                     format!("service {service}: env {variable}"),
+                    env_place_name(&place),
+                );
+            }
+        }
+    }
+
+    for command in &spec.commands {
+        for entry in &command.env {
+            for place in entry.places() {
+                add(
+                    format!("command {}: env {}", command.name, entry.name),
                     env_place_name(&place),
                 );
             }

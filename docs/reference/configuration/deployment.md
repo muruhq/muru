@@ -61,7 +61,7 @@ An application's table and its releases.
 
 A secret reference in an `[env]` table.
 
-The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]` and `[app.NAME.service.NAME.env.NAME]`.
+The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]`, `[app.NAME.service.NAME.env.NAME]` and `[app.NAME.release.ID.commands.NAME.env.NAME]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ Which secret: a store declared in the daemon's file, and a key in it.
 
 A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.
 
-The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]` and `[app.NAME.service.NAME.env.NAME]`.
+The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]`, `[app.NAME.service.NAME.env.NAME]` and `[app.NAME.release.ID.commands.NAME.env.NAME]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 
 A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.
 
-The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]` and `[app.NAME.service.NAME.env.NAME]`.
+The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]`, `[app.NAME.service.NAME.env.NAME]` and `[app.NAME.release.ID.commands.NAME.env.NAME]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -213,7 +213,7 @@ A command an application declares, the `[tool.muru.commands.NAME]` or `[app.NAME
 | `before_promote` | boolean | `false` | A gate: a rollout's or blue/green promotion runs the command just before it moves all traffic to the release, and stops if it fails. |
 | `call` | string |  | A callable as module:function, called with the inputs as keyword arguments, instead of `run`. |
 | `description` | string |  | What the command does, for `muructl command list`. |
-| `env` | table of strings |  | Environment variables for this command alone, over the release's, with `{name}` where an input's value goes. |
+| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` |  | Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, and `{name}` in the text of a value or of a template is where an input's value goes. |
 | `every_start` | boolean | `false` | Run a `before_fork` gate at every start of the release's host, not only until it has passed once. |
 | `exclusive` | boolean | `false` | Run one at a time for the application: a run asked for while one is under way is refused. |
 | `inputs` | table of tables, {ref}`[app.NAME.release.ID.commands.NAME.inputs.NAME] <config-deployment-app-name-release-id-commands-name-inputs-name>` |  | The values the command takes, by name. |

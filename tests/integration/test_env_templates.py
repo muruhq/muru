@@ -51,6 +51,21 @@ PROJECT = textwrap.dedent(
     [tool.muru.places]
     tools = "tools"
     models = { default = "data:models", create = "parents" }
+    reports = { default = "data:reports", create = "parents" }
+
+    [tool.muru.commands.report]
+    run = [
+        "python", "-c",
+        "import os; print(*(os.environ[name] for name in os.environ['SHOWN'].split()), sep='|')",
+    ]
+    inputs.name = { required = true }
+
+    [tool.muru.commands.report.env]
+    SHOWN = "REPORT_DIR REPORT_FILE REPORT_FOR REPORT_URL"
+    REPORT_DIR = { place = "reports" }
+    REPORT_FILE = { template = "${place:reports:daily}/{name}.txt" }
+    REPORT_FOR = "{name} for $SITE_HOST"
+    REPORT_URL = { template = "${env:REPORT_URL}/{name}" }
 
     [tool.muru.services.note]
     command = ["python", "note.py"]
@@ -186,6 +201,38 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
     )
     assert alone.stdout.strip() == f"hi, shop.example.com {cache}"
 
+    # Issue 1034: a declared command's own table takes the same forms,
+    # over the project's variables: a place only the command uses, a
+    # template with a place and an input, text with an input, in which a
+    # dollar sign begins nothing, and a template that adds to the
+    # project's value of its own variable.
+
+    declared = subprocess.run(
+        [
+            str(support.muructl_path()),
+            "command",
+            "run",
+            "report",
+            "--input",
+            "name=june",
+            "--python",
+            sys.executable,
+        ],
+        cwd=project,
+        env={**os.environ, "MURU_TEST_GREETING": "hi"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert declared.returncode == 0, declared.stderr
+    reports = cache.split("/models/cache/")[0] + "/reports"
+    assert declared.stdout.strip().split("|") == [
+        reports,
+        f"{reports}/daily/june.txt",
+        "june for $SITE_HOST",
+        "https://shop.example.com/reports/$/june",
+    ]
+
 
 def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) -> None:
     site = tmp_path / "site"
@@ -256,6 +303,19 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
             "exec", "shop", "--", "python", "-c", "import os; print(os.environ['REPORT_URL'])"
         ).stdout
         assert shown.strip() == "https://app.example.com/reports/$"
+
+        # Issue 1034: a declared command's own table is one more over
+        # the release's, with every form: a place only the command uses,
+        # a template with a place and an input, text with an input, and
+        # a template that adds to the release's value of its variable.
+
+        declared = daemon.muructl("command", "run", "shop", "report", "--input", "name=june")
+        assert declared.stdout.strip().split("|") == [
+            str(data / "reports"),
+            f"{data / 'reports'}/daily/june.txt",
+            "june for $SITE_HOST",
+            "https://app.example.com/reports/$/june",
+        ]
 
         # A deploy's plan shows a template as written, with its value.
 

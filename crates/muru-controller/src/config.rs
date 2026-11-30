@@ -5149,6 +5149,13 @@ pub fn resolve_commands(
             }
         }
 
+        // Its own variables take every form an `env` table does (issue
+        // 1034). A placeholder goes in the text the table gives: a value
+        // written as text, and what a template has between its
+        // references.
+
+        let mut env = Vec::with_capacity(table.env.len());
+
         for (variable, value) in &table.env {
             if !crate::model::valid_env_name(variable) || variable.starts_with("MURU_") {
                 return Err(format!(
@@ -5156,16 +5163,38 @@ pub fn resolve_commands(
                 ));
             }
 
-            for placeholder in crate::commands::placeholders(value)
-                .map_err(|error| format!("{what}: env.{variable}: {error}"))?
-            {
-                if input(&placeholder).is_none() {
-                    return Err(format!(
-                        "{what}: env.{variable}: {{{placeholder}}} names no input"
-                    ));
+            let spec =
+                env_spec_from_table(variable, value).map_err(|error| format!("{what}: {error}"))?;
+
+            let texts: Vec<String> = match value {
+                muru_config::EnvValue::Plain(text) => vec![text.clone()],
+                muru_config::EnvValue::Template(value) => {
+                    muru_config::check_env_template(variable, &value.template)
+                        .map_err(|error| format!("{what}: {error}"))?
+                        .texts()
+                        .map(str::to_owned)
+                        .collect()
+                }
+                muru_config::EnvValue::Secret(_) | muru_config::EnvValue::Place(_) => Vec::new(),
+            };
+
+            for text in &texts {
+                for placeholder in crate::commands::placeholders(text)
+                    .map_err(|error| format!("{what}: env.{variable}: {error}"))?
+                {
+                    if input(&placeholder).is_none() {
+                        return Err(format!(
+                            "{what}: env.{variable}: {{{placeholder}}} names no input"
+                        ));
+                    }
                 }
             }
+
+            env.push(spec);
         }
+
+        muru_config::templates::check(&EnvSpec::declared_env(&env))
+            .map_err(|error| format!("{what}: {error}"))?;
 
         let timeout_ms = table
             .timeout
@@ -5231,7 +5260,7 @@ pub fn resolve_commands(
             description: table.description.clone().unwrap_or_default(),
             run: table.run.clone(),
             call,
-            env: table.env.clone().into_iter().collect(),
+            env,
             inputs,
             timeout_ms,
             stop_timeout_ms,
@@ -5353,7 +5382,7 @@ fn commands_table_from(
                 description: (!command.description.is_empty()).then(|| command.description.clone()),
                 run: command.run.clone(),
                 call: command.call.clone(),
-                env: command.env.iter().cloned().collect(),
+                env: env_table_from(&command.env),
                 inputs: command
                     .inputs
                     .iter()
@@ -7098,10 +7127,7 @@ fn parse_or<T: std::str::FromStr<Err = muru_config::ParseError>>(
 }
 
 /// One variable of an `[env]` table as the spec records it.
-pub(crate) fn env_spec_from_table(
-    name: &str,
-    value: &muru_config::EnvValue,
-) -> Result<EnvSpec, String> {
+pub fn env_spec_from_table(name: &str, value: &muru_config::EnvValue) -> Result<EnvSpec, String> {
     muru_config::check_env_name(name)?;
 
     Ok(match value {
@@ -10705,6 +10731,73 @@ inputs.pw = { secret = true }
 
         let exported = commands_table_from(&commands);
         assert_eq!(resolve_commands(&exported).unwrap(), commands);
+
+        // Issue 1034: a command's env takes every form an env table
+        // does, and exports with them.
+
+        let formed = resolved(
+            r#"
+            [train]
+            run = ["python", "train.py"]
+            inputs.run = { required = true }
+
+            [train.env]
+            NAME = "run-{run}"
+            MODELS = { place = "models" }
+            OUT = { template = "${place:data:runs}/{run}" }
+            PATH = { template = "${place:tools:bin}:${env:PATH}" }
+            TOKEN = { secret = { store = "vault", key = "train/token" }, as = "file" }
+            "#,
+        )
+        .unwrap();
+        let env = &formed[0].env;
+        let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(of("NAME").value.as_deref(), Some("run-{run}"));
+        assert_eq!(of("MODELS").place.as_deref(), Some("models:"));
+        assert_eq!(
+            of("OUT").template.as_deref(),
+            Some("${place:data:runs}/{run}")
+        );
+        assert_eq!(of("TOKEN").secret_store.as_deref(), Some("vault"));
+        assert!(of("TOKEN").as_file);
+        assert_eq!(
+            of("TOKEN").describe(),
+            "TOKEN=secret vault/train/token as file"
+        );
+        assert_eq!(
+            resolve_commands(&commands_table_from(&formed)).unwrap(),
+            formed
+        );
+
+        // A record written when a command's env held text alone reads
+        // as text.
+
+        let old: crate::model::CommandSpec = serde_json::from_str(
+            r#"{"name": "m", "run": ["x"], "env": [["A", "b"], {"name": "C", "place": "models:"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.env[0], EnvSpec::plain("A", "b"));
+        assert_eq!(old.env[1].place.as_deref(), Some("models:"));
+
+        let env_refused = |env: &str| refused(&format!("[m]\nrun = ['x']\n[m.env]\n{env}"));
+        assert!(
+            env_refused("A = { template = '${place:data}/{who}' }")
+                .contains("env.A: {who} names no input")
+        );
+        assert!(env_refused("A = { template = '$HOME' }").contains("commands.m: env A"));
+        assert!(env_refused("A = { place = '../up' }").contains("commands.m: env A"));
+        assert!(
+            env_refused("A = { secret = { store = '', key = 'k' } }")
+                .contains("a secret needs a store and a key")
+        );
+        assert!(
+            env_refused("A = { template = '${env:B}' }\nB = { template = '${env:A}' }")
+                .contains("refers to itself through other templates")
+        );
+        assert!(
+            env_refused("MURU_APP = { place = 'models' }")
+                .contains("is not a variable name a command can set")
+        );
 
         assert!(refused("[Migrate]\nrun = ['x']").contains("lowercase letters"));
         assert!(refused("[m]\nrun = ['x']\ncall = 'a:b'").contains("not both"));

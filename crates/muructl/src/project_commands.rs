@@ -195,13 +195,39 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
     };
 
     match (declared_command, request) {
-        (Some((command, given, values)), _) => muru_controller::commands::declared(
-            prepared,
-            &command,
-            &given,
-            &values,
-            &context.python,
-        ),
+        (Some((command, given, values)), _) => {
+            // Issue 1034: the command's own variables are one more table
+            // over the project's, read by the code a daemon uses. A
+            // secret is resolved by a daemon from its stores, and there
+            // is none here.
+
+            let own = muru_controller::commands::values_without_stores(
+                &muru_controller::commands::with_inputs(&command, &values)?,
+                &context.project,
+                &context.places,
+                &|variable| {
+                    format!(
+                        "the command {}: env.{variable} is a secret reference, which a daemon                          resolves; here the variable is given in the environment muructl is                          started with",
+                        command.name
+                    )
+                },
+            )?;
+
+            muru_controller::commands::declared(
+                prepared,
+                &command,
+                muru_controller::commands::Own {
+                    values: own,
+                    place: &|variable, place| {
+                        context.places.env_value(&context.project, variable, place)
+                    },
+                },
+                &given,
+                &values,
+                &context.python,
+            )
+            .map_err(|message| format!("the command {}: {message}", command.name))
+        }
         (None, CommandRequest::OneOff(argv)) => Ok(Prepared {
             argv: muru_controller::commands::with_interpreter(argv, &context.python),
             ..prepared

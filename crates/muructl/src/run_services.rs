@@ -158,41 +158,21 @@ impl RunServices {
             &context.project,
         ));
 
-        // A secret is resolved by a daemon from its stores, and there is
-        // none here: the value comes in the environment muructl has.
+        // Issues 1030 and 1031: the service's own table over what it
+        // starts from, its places and templates among it. A secret is
+        // resolved by a daemon from its stores, and there is none here:
+        // the value comes in the environment muructl has.
 
-        let mut env = Vec::new();
-
-        for (variable, value) in &table.env {
-            match value {
-                muru_config::EnvValue::Plain(value) => env.push((variable.clone(), value.clone())),
-                muru_config::EnvValue::Place(value) => {
-                    muru_config::check_env_place(variable, &value.place)?;
-                    let place = muru_config::places::env_place_reference(&value.place);
-                    let path = context
-                        .places
-                        .env_value(&context.project, variable, &place)?;
-                    env.push((variable.clone(), path));
-                }
-                muru_config::EnvValue::Template(value) => {
-                    muru_config::check_env_template(variable, &value.template)?;
-                }
-                muru_config::EnvValue::Secret(_) => {
-                    return Err(format!(
-                        "env.{variable} is a secret reference, which a daemon resolves; here \
-                         the variable is given in the environment muructl is started with"
-                    ));
-                }
-            }
-        }
-
-        // Issue 1031: the service's templates, over what it starts from.
-
-        let env = muru_config::templates::resolve_over(
-            env,
-            &muru_config::templates::declared_of(&table.env),
+        let env = crate::places::env_over(
+            &table.env,
+            &context.project,
+            &context.places,
             &base,
-            &|variable, place| context.places.env_value(&context.project, variable, place),
+            &|variable| {
+                format!(
+                    "env.{variable} is a secret reference, which a daemon resolves; here the                      variable is given in the environment muructl is started with"
+                )
+            },
         )?;
 
         let mut table = table.clone();

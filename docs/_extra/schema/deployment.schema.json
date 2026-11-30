@@ -695,9 +695,9 @@
         },
         "env": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables for this command alone, over the release's, with `{name}` where an input's value goes.",
+          "description": "Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, and `{name}` in the text of a value or of a template is where an input's value goes.",
           "type": "object"
         },
         "every_start": {

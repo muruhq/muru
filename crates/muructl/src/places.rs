@@ -176,8 +176,8 @@ pub enum Way {
 
 /// The places a project's settings refer to by name (issue 1030), each
 /// with the setting that does: its file hint roots and its mounts', the
-/// static entries in force, and the `env` values of the project and its
-/// services.
+/// static entries in force, and the `env` values of the project, its
+/// services and its commands.
 pub fn uses(
     table: &muru_config::ToolMuru,
     static_dirs: &[muru_config::StaticDir],
@@ -233,6 +233,15 @@ pub fn uses(
         for (variable, place) in places(&settings.env) {
             add(
                 format!("[tool.muru.services.{service}.env] {variable}"),
+                env_place_name(&place),
+            );
+        }
+    }
+
+    for (command, settings) in &table.commands {
+        for (variable, place) in places(&settings.env) {
+            add(
+                format!("[tool.muru.commands.{command}.env] {variable}"),
                 env_place_name(&place),
             );
         }
@@ -294,40 +303,51 @@ pub fn env_values(
     places: &Places,
     secret: impl Fn(&str) -> String,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut values = Vec::new();
+    // The environment is copied only for a template to refer to.
 
-    for (name, value) in env {
-        match value {
-            muru_config::EnvValue::Plain(text) => values.push((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => return Err(secret(name)),
-            muru_config::EnvValue::Place(value) => {
-                muru_config::check_env_place(name, &value.place)?;
-                let place = muru_config::places::env_place_reference(&value.place);
-                values.push((name.clone(), places.env_value(project, name, &place)?));
-            }
-            muru_config::EnvValue::Template(value) => {
-                muru_config::check_env_template(name, &value.template)?;
-            }
-        }
-    }
-
-    if !env
+    let templated = env
         .values()
-        .any(|value| matches!(value, muru_config::EnvValue::Template(_)))
-    {
-        return Ok(values);
-    }
+        .any(|value| matches!(value, muru_config::EnvValue::Template(_)));
 
-    let (set, unset) = variables(places);
-    let mut base: Vec<(String, String)> = std::env::vars()
-        .filter(|(name, _)| !unset.contains(name))
-        .collect();
-    base.extend(set);
+    let base = if templated {
+        let (set, unset) = variables(places);
+        let mut base: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| !unset.contains(name))
+            .collect();
+        base.extend(set);
+        base
+    } else {
+        Vec::new()
+    };
+
+    env_over(env, project, places, &base, &secret)
+}
+
+/// One `env` table laid over `base`, the environment its processes
+/// would otherwise start with, where there is no daemon: the project's
+/// own table over what muructl has, and a service's over what a command
+/// of the project runs with. The forms are read and the templates
+/// resolved by the code the daemon uses (issue 1034),
+/// `commands::values_without_stores` and `templates::resolve_over`; a
+/// secret is refused with `secret`, given the variable.
+pub fn env_over(
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    project: &Path,
+    places: &Places,
+    base: &[(String, String)],
+    secret: &dyn Fn(&str) -> String,
+) -> Result<Vec<(String, String)>, String> {
+    let specs = env
+        .iter()
+        .map(|(name, value)| muru_controller::config::env_spec_from_table(name, value))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
 
     muru_config::templates::resolve_over(
         values,
-        &muru_config::templates::declared_of(env),
-        &base,
+        &muru_controller::model::EnvSpec::declared_env(&specs),
+        base,
         &|variable, place| places.env_value(project, variable, place),
     )
 }

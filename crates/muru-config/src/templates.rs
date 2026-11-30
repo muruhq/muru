@@ -225,6 +225,18 @@ pub struct Resolver<'a> {
     /// The absolute path of a place, given the variable and the
     /// reference, `NAME:` or `NAME:SUBDIR`.
     pub place: &'a dyn Fn(&str, &str) -> Result<String, String>,
+    /// What a piece of the text written between a template's references
+    /// stands for, given the variable and the piece: itself (`as_written`)
+    /// wherever a table has no placeholders of its own, and the piece
+    /// with a command's inputs in place in a command's table (issue
+    /// 1034). What a reference brings in is never given to it.
+    pub written: &'a dyn Fn(&str, &str) -> Result<String, String>,
+}
+
+/// A piece of a template's text as it was written: what `Resolver` is
+/// given as `written` where a table has no placeholders to fill.
+pub fn as_written(_variable: &str, text: &str) -> Result<String, String> {
+    Ok(text.to_owned())
 }
 
 impl Resolver<'_> {
@@ -290,7 +302,7 @@ impl Resolver<'_> {
 
         for part in template.parts() {
             match part {
-                Part::Text(text) => value.push_str(text),
+                Part::Text(text) => value.push_str(&(self.written)(name, text)?),
                 Part::Place(place) => {
                     let reference = crate::places::env_place_reference(place);
                     value.push_str(&(self.place)(name, &reference)?);
@@ -374,6 +386,7 @@ pub fn check(declared: &BTreeMap<String, Vec<Declared>>) -> Result<(), String> {
         other: &|_| Some(String::new()),
         inherited: &|_| Some(String::new()),
         place: &|_, _| Ok(String::new()),
+        written: &as_written,
     }
     .resolve()
     .map(|_| ())
@@ -384,17 +397,37 @@ pub fn check(declared: &BTreeMap<String, Vec<Declared>>) -> Result<(), String> {
 /// tables' other variables, already resolved, and `base` is everything
 /// under them, in which a later entry replaces an earlier one. Answers
 /// with `values` and each template's value after them.
+///
+/// This is how one more table is laid over an environment that is
+/// already built: a service's over its release's or its node's, and a
+/// command's over its release's.
 pub fn resolve_over(
+    values: Vec<(String, String)>,
+    declared: &BTreeMap<String, Vec<Declared>>,
+    base: &[(String, String)],
+    place: &dyn Fn(&str, &str) -> Result<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    resolve_over_written(values, declared, base, place, &as_written)
+}
+
+/// As `resolve_over`, with `written` giving what each piece of text
+/// between a template's references stands for: a command's inputs are
+/// filled there (issue 1034), after the template is read, so that an
+/// input's value is never read as a reference, and never in what a
+/// reference brings in.
+pub fn resolve_over_written(
     mut values: Vec<(String, String)>,
     declared: &BTreeMap<String, Vec<Declared>>,
     base: &[(String, String)],
     place: &dyn Fn(&str, &str) -> Result<String, String>,
+    written: &dyn Fn(&str, &str) -> Result<String, String>,
 ) -> Result<Vec<(String, String)>, String> {
     let resolved = Resolver {
         declared,
         other: &|name| lookup(&values, name).or_else(|| lookup(base, name)),
         inherited: &|name| lookup(base, name),
         place,
+        written,
     }
     .resolve()?;
 

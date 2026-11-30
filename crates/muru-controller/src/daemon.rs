@@ -3663,7 +3663,9 @@ fn owned_roots(spec: &ReleaseSpec, places: &crate::places::Places) -> Vec<(Strin
 /// `secrets_dir` and the variable NAME_FILE names it. A template (issue
 /// 1031) is left out: it is resolved once what it may refer to is known,
 /// by `commands::resolved_environment` for a release's variables and by
-/// `templates::resolve_over` for a service's.
+/// `templates::resolve_over` for a service's and a command's, each one
+/// more table over an environment already built. `commands::given` reads
+/// each entry's form, as it does where there is no daemon.
 async fn resolve_env(
     stores: &[crate::secrets::Store],
     env: &[crate::model::EnvSpec],
@@ -3674,22 +3676,19 @@ async fn resolve_env(
     let mut resolved = Vec::with_capacity(env.len());
 
     for entry in env {
-        if entry.template.is_some() {
-            continue;
-        }
-
-        if let Some(place) = &entry.place {
-            resolved.push((
-                entry.name.clone(),
-                places.env_value(source, &entry.name, place)?,
-            ));
-            continue;
+        match crate::commands::given(entry, source, places)? {
+            crate::commands::Given::Value(value) => {
+                resolved.push((entry.name.clone(), value));
+                continue;
+            }
+            crate::commands::Given::Template => continue,
+            crate::commands::Given::Secret => {}
         }
 
         let (Some(store_name), Some(key)) = (&entry.secret_store, &entry.secret_key) else {
-            resolved.push((entry.name.clone(), entry.value.clone().unwrap_or_default()));
             continue;
         };
+
         let store = stores
             .iter()
             .find(|store| &store.name == store_name)
@@ -9221,6 +9220,39 @@ impl Daemon {
             }
         };
 
+        // Issue 1034: a declared command's own variables are one more
+        // table over the release's, read by the same code: its text with
+        // the inputs in place, its secrets from the stores, delivered
+        // beside the release's, and its places. Its templates follow
+        // once the release's environment is built.
+
+        let own = match &declared {
+            Some((command, _, values)) => {
+                let own = match crate::commands::with_inputs(command, values) {
+                    Ok(own) => {
+                        resolve_env(
+                            &self.secrets,
+                            &own,
+                            &secrets,
+                            &spec.source,
+                            &self.places(app, id, spec, identity),
+                        )
+                        .await
+                    }
+                    Err(message) => Err(message),
+                };
+
+                match own {
+                    Ok(own) => own,
+                    Err(message) => {
+                        let _ = std::fs::remove_dir_all(&secrets);
+                        return Err(format!("the command {}: {message}", command.name));
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+
         if let Some(identity) = identity {
             self.own_release_dirs(identity, &dirs, app, id)?;
             own_secret_files(identity, &secrets)?;
@@ -9273,6 +9305,8 @@ impl Daemon {
             &|variable, place| places.env_value(&spec.source, variable, place),
         )?;
 
+        let delivered = secrets.clone();
+
         let prepared = crate::commands::Prepared {
             app: app.to_owned(),
             release: id.to_owned(),
@@ -9293,9 +9327,24 @@ impl Daemon {
         };
 
         match (declared, request) {
-            (Some((command, given, values)), _) => {
-                crate::commands::declared(prepared, &command, &given, &values, &python)
-            }
+            (Some((command, given, values)), _) => crate::commands::declared(
+                prepared,
+                &command,
+                crate::commands::Own {
+                    values: own,
+                    place: &|variable, place| places.env_value(&spec.source, variable, place),
+                },
+                &given,
+                &values,
+                &python,
+            )
+            .map_err(|message| {
+                // What was delivered for a run that does not start goes
+                // with it.
+
+                let _ = std::fs::remove_dir_all(&delivered);
+                format!("the command {}: {message}", command.name)
+            }),
             (None, CommandRequest::OneOff(argv)) => Ok(crate::commands::Prepared {
                 argv: crate::commands::with_interpreter(argv, &python),
                 ..prepared

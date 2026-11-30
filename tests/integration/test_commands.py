@@ -35,6 +35,18 @@ env = { SECRET_WORD = "{word}" }
 inputs.who = { required = true, pattern = "[a-z]+", description = "Whom to greet" }
 inputs.word = { secret = true }
 
+[tool.muru.commands.token]
+run = [
+    "python", "-c",
+    "import os, sys; print(os.environ['TOKEN'], open(os.environ['COPY_FILE']).read(), sys.argv[1])",
+    "{who}",
+]
+inputs.who = { default = "nobody" }
+
+[tool.muru.commands.token.env]
+TOKEN = { secret = { store = "local", key = "word" } }
+COPY = { secret = { store = "local", key = "word" }, as = "file" }
+
 [tool.muru.commands.backup]
 call = "ops:backup"
 inputs.target = { default = "s3://backups" }
@@ -138,7 +150,7 @@ def test_declared_commands_run_with_their_inputs(tmp_path: Path) -> None:
         unknown = daemon.muructl("command", "run", "ops", "nothing", check=False)
         assert (
             "ops@r1 has no command named nothing; it declares backup, greet, hold, long, pool, "
-            "slow, stubborn" in (unknown.stderr)
+            "slow, stubborn, token" in (unknown.stderr)
         )
 
         # A value can come from standard input, or from a secret store
@@ -169,6 +181,17 @@ def test_declared_commands_run_with_their_inputs(tmp_path: Path) -> None:
             "word=local/word",
         )
         assert stored.stdout.strip() == "hello sam from-the-store", stored
+
+        # Issue 1034: a command's own env takes a secret as any env
+        # table does, in the variable or as a file that goes when the
+        # run ends, and its value is in no event.
+
+        own = daemon.muructl("command", "run", "ops", "token", "--input", "who=kim")
+        assert own.stdout.strip() == "from-the-store from-the-store kim", own
+        events = daemon.muructl("events").stdout
+        assert "token: started" in events and "from-the-store" not in events, events
+        delivered = list((tmp_path / "daemon" / "state").rglob("COPY"))
+        assert delivered == [], delivered
 
         # The list says how each command last went.
 

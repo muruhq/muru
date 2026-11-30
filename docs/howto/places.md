@@ -289,7 +289,8 @@ NLTK_DATA = { place = "datasets:nltk" }
 
 The value is the place's absolute path, or that of the directory in
 it. It is allowed wherever an `env` table is: `[tool.muru.env]`, an
-application's `[app.NAME.env]`, a release's and a service's. The places
+application's `[app.NAME.env]`, a release's, a service's and a
+command's. The places
 Muru provides may be named too: `data`, `media`, `uploads`, `static`
 and `source`.
 

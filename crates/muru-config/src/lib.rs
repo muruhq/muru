@@ -8328,10 +8328,12 @@ pub struct CommandTable {
     /// arguments, instead of `run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Environment variables for this command alone, over the release's,
-    /// with `{name}` where an input's value goes.
+    /// Environment variables for this command alone, over the release's.
+    /// A value is text, a secret reference, a place or a template, as in
+    /// any `env` table, and `{name}` in the text of a value or of a
+    /// template is where an input's value goes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvValue>,
     /// The values the command takes, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, CommandInput>,

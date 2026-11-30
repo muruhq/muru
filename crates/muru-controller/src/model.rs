@@ -803,6 +803,31 @@ impl ReleaseSpec {
     }
 }
 
+/// A command's variables as a record holds them. A record written before
+/// a command's table took every value form (issue 1034) holds each as a
+/// pair of name and text, which is the text form.
+fn recorded_command_env<'de, D>(deserializer: D) -> Result<Vec<EnvSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Recorded {
+        Spec(EnvSpec),
+        Pair(String, String),
+    }
+
+    let recorded = Vec::<Recorded>::deserialize(deserializer)?;
+
+    Ok(recorded
+        .into_iter()
+        .map(|entry| match entry {
+            Recorded::Spec(spec) => spec,
+            Recorded::Pair(name, value) => EnvSpec::plain(&name, &value),
+        })
+        .collect())
+}
+
 /// Section 9.12: a command the application declares, resolved and
 /// checked from its table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,9 +845,15 @@ pub struct CommandSpec {
     /// keyword arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Its own environment variables, with `{input}` placeholders.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<(String, String)>,
+    /// Its own environment variables, each in any form an `env` table
+    /// takes (issue 1034), with `{input}` placeholders in the text of a
+    /// value and of a template.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "recorded_command_env"
+    )]
+    pub env: Vec<EnvSpec>,
     /// The inputs it takes, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<CommandInputSpec>,
