@@ -33,7 +33,7 @@ An application's table and its releases.
 | `access_log_exclude` | array of strings |  | Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names. |
 | `concurrency` | integer | the source's, else 1000 | Requests an ASGI worker's event loop takes at once, for every release, over the source's. |
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
-| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
+| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
 | `group` | string | the user's primary group | The group, else the user's primary group. |
 | `max_lifetime` | string | the source's, else never | How long a worker lives before it is replaced, for every release, over the source's. |
 | `max_requests` | integer | the source's, else never | Requests a worker serves before it is replaced, for every release, over the source's. |
@@ -89,6 +89,17 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 | --- | --- | --- | --- |
 | `place` | string | required | The place, as `NAME` or `NAME:SUBDIR`: one the project declares or a binding defines, or `data`, `media`, `uploads`, `static` or `source`. |
 
+(config-deployment-app-name-env-name-templatevalue)=
+## `[app.NAME.env.NAME]`
+
+A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.
+
+The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME]` and `[app.NAME.service.NAME.env.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template` | string | required | The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. |
+
 (config-deployment-app-name-memory)=
 ## `[app.NAME.memory]`
 
@@ -133,7 +144,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `cwd` | string | `source` | The directory an `http` release's command runs in; `source` when absent, and one of the two is required. A relative path is taken from the file's directory. |
 | `entrypoint` | string | the source's `[tool.muru]` | The application as module:callable, else from the source's `[tool.muru]` table. |
-| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, or a place, whose absolute path the variable is given. |
+| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables. |
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `factory` | boolean | `false` | Whether the entrypoint is a factory. |
@@ -452,7 +463,7 @@ What a node's operator changes of a service a project declares, the `[app.NAME.s
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `autostart` | boolean |  | Whether the service starts with its release on this node. |
-| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` |  | Variables over the service's own, by name: a value, or a secret reference. |
+| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` |  | Variables over the service's own, by name: a value, a secret reference, a place or a template. |
 | `instances` | integer |  | How many copies of the command run. |
 | `on_idle` | string |  | Whether the service runs on while the application's host is stopped for idleness. `run`: It runs on. `stop`: It stops with the host and starts when a request wakes it. |
 | `restart` | table, {ref}`[service.NAME.restart] <config-deployment-service-name-restart>` |  | What happens when an instance exits, in place of the project's table. |
@@ -918,7 +929,7 @@ The same keys apply at `[app.NAME.release.ID.services.NAME]`.
 | `command` | array of strings |  | The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory. |
 | `cwd` | string | a directory of the service's own under the state directory | The directory the command runs in. A relative path is taken from the file's directory. |
 | `description` | string |  | One line shown by `muructl service list` and `status`. |
-| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` |  | Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`. |
+| `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` |  | Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template. `{index}` and `{run_dir}` are filled in a value and in a template's text as in `command`. |
 | `group` | string | the user's primary group | The group the instances run as. |
 | `instances` | integer | `1` | How many copies of the command run. |
 | `liveness` | table, {ref}`[service.NAME.liveness] <config-deployment-service-name-liveness>` |  | A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again. |

@@ -153,18 +153,17 @@ pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
     }
 
     for entry in &spec.env {
-        add(
-            format!("env {}", entry.name),
-            entry.place.as_deref().and_then(env_place_name),
-        );
+        for place in entry.places() {
+            add(format!("env {}", entry.name), env_place_name(&place));
+        }
     }
 
     for (service, table) in &spec.services {
         for (variable, value) in &table.env {
-            if let muru_config::EnvValue::Place(value) = value {
+            for place in value.places() {
                 add(
                     format!("service {service}: env {variable}"),
-                    env_place_name(&value.place),
+                    env_place_name(&place),
                 );
             }
         }

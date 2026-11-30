@@ -3660,7 +3660,10 @@ fn owned_roots(spec: &ReleaseSpec, places: &crate::places::Places) -> Vec<(Strin
 /// Sections 8.7 and 10.8: the environment a release's host starts with,
 /// its secrets resolved from the stores and its places from `places`
 /// (issue 1030); a secret delivered as a file is written under
-/// `secrets_dir` and the variable NAME_FILE names it.
+/// `secrets_dir` and the variable NAME_FILE names it. A template (issue
+/// 1031) is left out: it is resolved once what it may refer to is known,
+/// by `commands::resolved_environment` for a release's variables and by
+/// `templates::resolve_over` for a service's.
 async fn resolve_env(
     stores: &[crate::secrets::Store],
     env: &[crate::model::EnvSpec],
@@ -3671,6 +3674,10 @@ async fn resolve_env(
     let mut resolved = Vec::with_capacity(env.len());
 
     for entry in env {
+        if entry.template.is_some() {
+            continue;
+        }
+
         if let Some(place) = &entry.place {
             resolved.push((
                 entry.name.clone(),
@@ -6926,6 +6933,16 @@ impl Daemon {
         };
         let env = resolve_env(&self.secrets, &specs, &secrets_dir, &cwd, &places).await?;
 
+        // Issue 1031: the service's templates, over what it starts from.
+
+        let base = self.daemon_base(None, identity);
+        let env = muru_config::templates::resolve_over(
+            env,
+            &crate::model::EnvSpec::declared_env(&specs),
+            &base,
+            &|variable, place| places.env_value(&cwd, variable, place),
+        )?;
+
         if let Some(identity) = identity {
             owned.push(log.clone());
 
@@ -6948,7 +6965,7 @@ impl Daemon {
             table: table.clone(),
             dirs,
             cwd,
-            base: self.daemon_base(None, identity),
+            base,
             env,
             identity,
             log,
@@ -7119,7 +7136,7 @@ impl Daemon {
         let mut table = table.clone();
 
         let base = if spec.http.is_some() {
-            self.server_environment(release_env, app, id, spec, identity)
+            self.server_environment(release_env, app, id, spec, identity)?
         } else {
             // A release that builds its environment has it once it has
             // started.
@@ -7151,8 +7168,9 @@ impl Daemon {
             let base = self.daemon_base(bytecode, identity);
             table.command = crate::commands::with_interpreter(table.command, &python);
 
-            crate::commands::environment(
+            crate::commands::resolved_environment(
                 release_env,
+                &spec.env,
                 &crate::commands::Interpreter {
                     python: &python,
                     runtime: library.pythonpath.as_deref(),
@@ -7164,8 +7182,19 @@ impl Daemon {
                 app,
                 id,
                 &spec.source,
-            )
+                &|variable, place| places.env_value(&spec.source, variable, place),
+            )?
         };
+
+        // Issue 1031: the service's own templates, over the release's
+        // whole environment.
+
+        let env = muru_config::templates::resolve_over(
+            env,
+            &crate::model::EnvSpec::declared_env(&specs),
+            &base,
+            &|variable, place| places.env_value(&spec.source, variable, place),
+        )?;
 
         let cwd = match &table.cwd {
             Some(inside) => spec.source.join(inside),
@@ -7966,7 +7995,14 @@ impl Daemon {
                 return false;
             }
         };
-        let env = self.server_environment(env, app, id, &release.spec, identity);
+
+        let env = match self.server_environment(env, app, id, &release.spec, identity) {
+            Ok(env) => env,
+            Err(error) => {
+                tracing::info!(%error, "release {subject} could not be re-adopted");
+                return false;
+            }
+        };
 
         let relays = match self.server_relays(&subject) {
             Ok(relays) => relays,
@@ -9220,8 +9256,9 @@ impl Daemon {
             .map_err(|message| format!("{subject}: {message}"))?;
         let bytecode = Some(spec.bytecode.effective());
         let base = self.daemon_base(bytecode, identity);
-        let env = crate::commands::environment(
+        let env = crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &python,
                 runtime: library.pythonpath.as_deref(),
@@ -9233,7 +9270,8 @@ impl Daemon {
             app,
             id,
             &spec.source,
-        );
+            &|variable, place| places.env_value(&spec.source, variable, place),
+        )?;
 
         let prepared = crate::commands::Prepared {
             app: app.to_owned(),
@@ -9395,7 +9433,15 @@ impl Daemon {
         // instances instead of a host.
 
         if let Some(http) = spec.http.clone() {
-            let env = self.server_environment(env, app, id, spec, identity);
+            let env = match self.server_environment(env, app, id, spec, identity) {
+                Ok(env) => env,
+                Err(message) => {
+                    self.set_state(&release, ReleaseState::Failed, &message);
+                    self.events
+                        .emit("release.failed", &subject, "error", &message);
+                    return Err(message);
+                }
+            };
 
             return self
                 .start_servers(app, id, &release, &http, env, identity, &dirs, started)
@@ -9508,8 +9554,9 @@ impl Daemon {
 
         let bytecode = Some(spec.bytecode.effective());
         let base = self.daemon_base(bytecode, identity);
-        let env = crate::commands::environment(
+        let env = crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &python,
                 runtime: library.pythonpath.as_deref(),
@@ -9521,7 +9568,21 @@ impl Daemon {
             app,
             id,
             &spec.source,
+            &|variable, place| places.env_value(&spec.source, variable, place),
         );
+
+        // Issue 1031: a template with no value, such as one that refers
+        // to a variable that is not set, fails the start.
+
+        let env = match env {
+            Ok(env) => env,
+            Err(message) => {
+                self.set_state(&release, ReleaseState::Failed, &message);
+                self.events
+                    .emit("release.failed", &subject, "error", &message);
+                return Err(message);
+            }
+        };
 
         // Section 9.12 (issue 266): the before_fork gates still to pass
         // hold the host once it has preloaded.
@@ -15486,22 +15547,25 @@ impl Daemon {
         id: &str,
         spec: &crate::model::ReleaseSpec,
         identity: Option<crate::host::Identity>,
-    ) -> Vec<(String, String)> {
+    ) -> Result<Vec<(String, String)>, String> {
         let base = self.daemon_base(None, identity);
+        let places = self.places(app, id, spec, identity);
 
-        crate::commands::environment(
+        crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &spec.python,
                 runtime: None,
                 pycache: None,
                 bytecode: None,
                 base: Some(&base),
-                places: &self.places(app, id, spec, identity).variables(),
+                places: &places.variables(),
             },
             app,
             id,
             &spec.source,
+            &|variable, place| places.env_value(&spec.source, variable, place),
         )
     }
 

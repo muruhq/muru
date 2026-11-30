@@ -970,6 +970,9 @@ message DeployEnv {
   bool as_file = 3;                 // a secret delivered as the file NAME_FILE names
   string layer = 4;                 // --env, the application, [tool.muru.env], the release table or passed from the daemon
   string place = 5;                 // the place whose path is the value, NAME: or NAME:SUBDIR, otherwise empty
+  string template = 6;              // the template the value is built from, as written, otherwise empty
+  string value = 7;                 // a template's value as it resolves now
+  string error = 8;                 // why a template has no value now, otherwise empty
 }
 
 // One of a planned release's settings and the layer it would come from.
@@ -985,7 +988,10 @@ message StaticDir {
   string dir = 2;                   // the directory, relative to the source or absolute
 }
 
-// One environment variable: a value, or a secret reference.
+// One environment variable: a value, a secret reference, a place or a
+// template. A request may carry two entries of one name, the lower in the
+// precedence first, when the upper is a template that refers to its own
+// variable.
 message EnvEntry {
   string name = 1;
   string value = 2;                 // the value, when not a secret
@@ -993,6 +999,7 @@ message EnvEntry {
   string secret_key = 4;            // the key, for a secret
   bool as_file = 5;                 // deliver the secret as a file named by NAME_FILE
   string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
+  string template = 7;              // the template the value is built from, otherwise empty
 }
 
 message ListReleasesRequest {

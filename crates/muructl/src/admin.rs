@@ -5837,6 +5837,24 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
             continue;
         }
 
+        // Issue 1031: a template is shown as written, with the value it
+        // has now or why it has none.
+
+        if !entry.template.is_empty() {
+            println!(
+                "  env {} = the template {} ({})",
+                entry.name, entry.template, entry.layer
+            );
+
+            if entry.error.is_empty() {
+                println!("      now {}", entry.value);
+            } else {
+                println!("      no value now: {}", entry.error);
+            }
+
+            continue;
+        }
+
         match (entry.secret.as_str(), entry.as_file) {
             ("", _) => println!("  env {} ({})", entry.name, entry.layer),
             (secret, false) => {

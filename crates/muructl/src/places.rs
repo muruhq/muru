@@ -209,13 +209,15 @@ pub fn uses(
         add(format!("static {}", entry.path), used_name(&entry.dir));
     }
 
+    // Issue 1031: a template's places are used as a place value's is.
+
     let places = |env: &BTreeMap<String, muru_config::EnvValue>| {
         env.iter()
-            .filter_map(|(variable, value)| match value {
-                muru_config::EnvValue::Place(value) => {
-                    Some((variable.clone(), value.place.clone()))
-                }
-                _ => None,
+            .flat_map(|(variable, value)| {
+                value
+                    .places()
+                    .into_iter()
+                    .map(|place| (variable.clone(), place))
             })
             .collect::<Vec<_>>()
     };
@@ -281,29 +283,53 @@ pub fn with_named(
 }
 
 /// The value of each `env` entry of a project as a process is given it:
-/// text as written, and a place's absolute path (issue 1030). A secret
-/// is refused with `secret`, given the variable, since only a daemon
-/// resolves one.
+/// text as written, a place's absolute path (issue 1030) and a
+/// template's value (issue 1031), resolved against the environment
+/// muructl has, less the place variables its processes do not inherit,
+/// with the project's own place variables. A secret is refused with
+/// `secret`, given the variable, since only a daemon resolves one.
 pub fn env_values(
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
     secret: impl Fn(&str) -> String,
 ) -> Result<Vec<(String, String)>, String> {
-    env.iter()
-        .map(|(name, value)| match value {
-            muru_config::EnvValue::Plain(text) => Ok((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => Err(secret(name)),
+    let mut values = Vec::new();
+
+    for (name, value) in env {
+        match value {
+            muru_config::EnvValue::Plain(text) => values.push((name.clone(), text.clone())),
+            muru_config::EnvValue::Secret(_) => return Err(secret(name)),
             muru_config::EnvValue::Place(value) => {
                 muru_config::check_env_place(name, &value.place)?;
                 let place = muru_config::places::env_place_reference(&value.place);
-
-                places
-                    .env_value(project, name, &place)
-                    .map(|path| (name.clone(), path))
+                values.push((name.clone(), places.env_value(project, name, &place)?));
             }
-        })
-        .collect()
+            muru_config::EnvValue::Template(value) => {
+                muru_config::check_env_template(name, &value.template)?;
+            }
+        }
+    }
+
+    if !env
+        .values()
+        .any(|value| matches!(value, muru_config::EnvValue::Template(_)))
+    {
+        return Ok(values);
+    }
+
+    let (set, unset) = variables(places);
+    let mut base: Vec<(String, String)> = std::env::vars()
+        .filter(|(name, _)| !unset.contains(name))
+        .collect();
+    base.extend(set);
+
+    muru_config::templates::resolve_over(
+        values,
+        &muru_config::templates::declared_of(env),
+        &base,
+        &|variable, place| places.env_value(project, variable, place),
+    )
 }
 
 /// What `muructl serve` was told of the places: each setting as given.

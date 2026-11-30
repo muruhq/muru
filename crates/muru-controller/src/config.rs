@@ -6266,7 +6266,10 @@ fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSp
 /// Section 10.8: the environment, the table's entries with the
 /// request's over them, references kept as references.
 /// The release's variables, by name: its table's, then the request's,
-/// each with the layer it came from under `env.NAME` (section 3.3).
+/// each with the layer it came from under `env.NAME` (section 3.3). A
+/// template that refers to its own variable keeps the entry it is laid
+/// over (section 8.7.1), and the templates are checked together: none
+/// refers to a secret, and none is in a cycle.
 fn resolve_env_specs(
     table: &BTreeMap<String, muru_config::EnvValue>,
     table_layer: &str,
@@ -6281,11 +6284,15 @@ fn resolve_env_specs(
     }
 
     for entry in request {
-        env_table.insert(entry.name.clone(), EnvSpec::from_entry(entry)?);
+        let lower = env_table.remove(&entry.name);
+        env_table.insert(entry.name.clone(), EnvSpec::from_entry(entry)?.over(lower));
         layers.insert(env_layer(&entry.name), "--env".to_owned());
     }
 
-    Ok((env_table.into_values().collect(), layers))
+    let env: Vec<EnvSpec> = env_table.into_values().collect();
+    muru_config::templates::check(&EnvSpec::declared_env(&env))?;
+
+    Ok((env, layers))
 }
 
 /// The key a variable's layer is recorded under (section 3.3).
@@ -7095,6 +7102,7 @@ pub(crate) fn env_spec_from_table(
                 ..EnvSpec::plain(name, "")
             }
         }
+        muru_config::EnvValue::Template(value) => EnvSpec::templated(name, &value.template)?,
         muru_config::EnvValue::Secret(secret) => {
             if secret.secret.store.is_empty() || secret.secret.key.is_empty() {
                 return Err(format!("env {name}: a secret needs a store and a key"));
@@ -7109,12 +7117,11 @@ pub(crate) fn env_spec_from_table(
             };
 
             EnvSpec {
-                name: name.to_owned(),
                 value: None,
                 secret_store: Some(secret.secret.store.clone()),
                 secret_key: Some(secret.secret.key.clone()),
                 as_file,
-                place: None,
+                ..EnvSpec::plain(name, "")
             }
         }
     })
@@ -7301,6 +7308,11 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                 muru_config::EnvValue::Place(value) => pb::EnvEntry {
                     name: name.clone(),
                     place: value.place.clone(),
+                    ..Default::default()
+                },
+                muru_config::EnvValue::Template(value) => pb::EnvEntry {
+                    name: name.clone(),
+                    template: value.template.clone(),
                     ..Default::default()
                 },
             })
@@ -7535,10 +7547,21 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
     }
 }
 
-/// The environment as the table that declares it, secrets as references.
+/// The environment as the table that declares it, secrets as references
+/// and a template as written, without the entries it is laid over, which
+/// the tables they came from still give.
 pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::EnvValue> {
     env.iter()
         .map(|entry| {
+            if let Some(template) = &entry.template {
+                return (
+                    entry.name.clone(),
+                    muru_config::EnvValue::Template(muru_config::TemplateValue {
+                        template: template.clone(),
+                    }),
+                );
+            }
+
             if let Some(place) = &entry.place {
                 let place = place.strip_suffix(':').unwrap_or(place).to_owned();
 
@@ -10698,5 +10721,88 @@ inputs.pw = { secret = true }
             refused("[m]\nrun = ['x']\nenv = { MURU_APP = 'x' }")
                 .contains("not a variable name a command can set")
         );
+    }
+
+    #[test]
+    fn a_template_that_refers_to_itself_keeps_the_entries_it_is_laid_over() {
+        let template = |name: &str, text: &str| pb::EnvEntry {
+            name: name.to_owned(),
+            template: text.to_owned(),
+            ..Default::default()
+        };
+        let table: BTreeMap<String, muru_config::EnvValue> = toml::from_str(
+            "LIBS = '/project'\n\
+             PATH = { template = '${place:tools}/bin:${env:PATH}' }\n\
+             KEY = { secret = { store = 'local', key = 'k' } }\n",
+        )
+        .unwrap();
+
+        // The application's entry reaches the request ahead of the
+        // release's own, which stands on it and on the project's.
+
+        let request = [
+            template("LIBS", "/app:${env:LIBS}"),
+            template("LIBS", "/release:${env:LIBS}"),
+            template("PATH", "${place:tools}/bin:${env:PATH}"),
+            template("URL", "https://${env:HOST}/"),
+        ];
+        let (env, layers) = resolve_env_specs(&table, "[tool.muru.env]", &request).unwrap();
+        let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
+
+        assert_eq!(
+            of("LIBS").declared(),
+            [
+                muru_config::templates::Declared::Value("/project".to_owned()),
+                muru_config::templates::Declared::Template("/app:${env:LIBS}".to_owned()),
+                muru_config::templates::Declared::Template("/release:${env:LIBS}".to_owned()),
+            ]
+        );
+        assert_eq!(layers["env.LIBS"], "--env");
+
+        // An entry equal to the one below takes its place, so a release
+        // exported and applied again adds to PATH once; one that refers
+        // to another variable keeps nothing.
+
+        assert!(of("PATH").below.is_empty());
+        assert!(of("URL").below.is_empty());
+        assert_eq!(of("PATH").places(), ["tools"]);
+        assert_eq!(
+            env_table_from(&env)["LIBS"],
+            muru_config::EnvValue::Template(muru_config::TemplateValue {
+                template: "/release:${env:LIBS}".to_owned()
+            })
+        );
+
+        // What a release cannot have is refused when it is created: a
+        // secret in a template, a cycle, and a text that is no template.
+
+        for (entries, why) in [
+            (
+                vec![template("DB", "db://${env:KEY}@h")],
+                "whose value is a secret",
+            ),
+            (
+                vec![template("KEY", "k-${env:KEY}")],
+                "whose value is a secret",
+            ),
+            (
+                vec![template("A", "${env:B}"), template("B", "${env:A}")],
+                "env A: its template refers to itself through other templates: A -> B -> A",
+            ),
+            (
+                vec![template("A", "$HOME")],
+                "has a $ that begins no reference",
+            ),
+            (
+                vec![pb::EnvEntry {
+                    place: "data".to_owned(),
+                    ..template("A", "x")
+                }],
+                "a secret, a place or a template, not two of them",
+            ),
+        ] {
+            let error = resolve_env_specs(&table, "[tool.muru.env]", &entries).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
     }
 }

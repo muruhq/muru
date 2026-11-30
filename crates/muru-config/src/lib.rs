@@ -20,6 +20,7 @@ pub mod condition;
 pub mod cron;
 pub mod places;
 pub mod schema;
+pub mod templates;
 
 /// The interface an entrypoint speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1270,8 +1271,9 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
     /// Environment variables for the workers (section 10.8): a value, a
-    /// secret reference resolved when the release starts, or a place,
-    /// whose absolute path the variable is given.
+    /// secret reference resolved when the release starts, a place, whose
+    /// absolute path the variable is given, or a template built from
+    /// places and other variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect
@@ -1604,9 +1606,10 @@ pub struct Memory {
 
 /// A value in an `[env]` table (sections 8.7 and 10.8): the text
 /// itself, a reference to a secret in a store, delivered as the variable
-/// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, or
-/// the path of a place (issue 1030). Each table form is a struct of its
-/// own with its own key, so another form is added as another variant.
+/// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the
+/// path of a place (issue 1030), or a template built from places and
+/// other variables (issue 1031). Each table form is a struct of its own
+/// with its own key, so another form is added as another variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvValue {
@@ -1616,6 +1619,43 @@ pub enum EnvValue {
     Secret(SecretValue),
     /// The absolute path of a place.
     Place(PlaceValue),
+    /// A value built from places and other variables.
+    Template(TemplateValue),
+}
+
+impl EnvValue {
+    /// The places the value names, each as written, `NAME` or
+    /// `NAME:SUBDIR`: a place value's own, and those of a template.
+    pub fn places(&self) -> Vec<String> {
+        match self {
+            EnvValue::Place(value) => vec![value.place.clone()],
+            EnvValue::Template(value) => templates::Template::parse("", &value.template)
+                .map(|template| template.places().map(str::to_owned).collect())
+                .unwrap_or_default(),
+            EnvValue::Plain(_) | EnvValue::Secret(_) => Vec::new(),
+        }
+    }
+}
+
+/// A template in an `[env]` table: the variable is given the text with
+/// its references replaced, each time a process starts. A value written
+/// as a string is never a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateValue {
+    /// The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are
+    /// a place's absolute path, `${env:NAME}` is the value of another
+    /// variable the process starts with, and `$$` is a `$`. Any other `$`
+    /// is refused. A reference to the variable's own name is the value
+    /// it has without this entry; one to a variable that is not set, or
+    /// to a secret, is refused.
+    pub template: String,
+}
+
+/// Check the `template` of an `env` value, and answer with it read into
+/// its parts.
+pub fn check_env_template(name: &str, template: &str) -> Result<templates::Template, String> {
+    templates::Template::parse(name, template)
 }
 
 /// A place in an `[env]` table: the variable is given the absolute path
@@ -5340,9 +5380,10 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "a directory of the service's own under the state directory"))]
     pub cwd: Option<String>,
-    /// Environment variables: a value, or a secret reference resolved
-    /// each time an instance starts. `{index}` and `{run_dir}` are
-    /// filled in a value as in `command`.
+    /// Environment variables: a value, a secret reference resolved each
+    /// time an instance starts, a place or a template. `{index}` and
+    /// `{run_dir}` are filled in a value and in a template's text as in
+    /// `command`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// The user the instances run as, when the daemon runs as root.
@@ -5752,9 +5793,19 @@ pub fn check_service(table: &Service) -> Result<(), String> {
                 filled(&format!("env.{name}"), value)?;
             }
             EnvValue::Place(value) => check_env_place(name, &value.place)?,
+            EnvValue::Template(value) => {
+                // The service's placeholders go in the text between the
+                // references, and are filled once those are replaced.
+
+                for text in check_env_template(name, &value.template)?.texts() {
+                    filled(&format!("env.{name}"), text)?;
+                }
+            }
             EnvValue::Secret(_) => {}
         }
     }
+
+    templates::check(&templates::declared_of(&table.env))?;
 
     if table.user.is_none() && table.group.is_some() {
         return Err("group: a group needs the user it goes with".to_owned());
@@ -6762,8 +6813,8 @@ pub struct ServiceOverride {
     /// stopped for idleness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_idle: Option<ServiceIdle>,
-    /// Variables over the service's own, by name: a value, or a secret
-    /// reference.
+    /// Variables over the service's own, by name: a value, a secret
+    /// reference, a place or a template.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
 }
@@ -8187,8 +8238,9 @@ pub struct ToolMuru {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
     /// Environment variables for the workers (section 10.8): a value, a
-    /// secret reference resolved when the release starts, or a place,
-    /// whose absolute path the variable is given.
+    /// secret reference resolved when the release starts, a place, whose
+    /// absolute path the variable is given, or a template built from
+    /// places and other variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect

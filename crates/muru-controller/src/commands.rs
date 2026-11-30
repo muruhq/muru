@@ -403,6 +403,63 @@ pub fn environment(
     env
 }
 
+/// The value each template of a release's variables has (section 8.7.1,
+/// issue 1031), with why one has none. `env` are the release's other
+/// variables, already resolved; a reference to another variable is to
+/// the environment `environment` builds from them, and one to the
+/// template's own variable is to the entry below it, else to what the
+/// process starts from. `place` gives a place's path for a variable.
+pub fn template_values(
+    env: &[(String, String)],
+    specs: &[crate::model::EnvSpec],
+    interpreter: &Interpreter<'_>,
+    app: &str,
+    release: &str,
+    source: &Path,
+    place: &dyn Fn(&str, &str) -> Result<String, String>,
+) -> Vec<(String, Result<String, String>)> {
+    use muru_config::templates::lookup;
+
+    let declared = crate::model::EnvSpec::declared_env(specs);
+    let without = environment(env.to_vec(), interpreter, app, release, source);
+
+    let inherited = |name: &str| match interpreter.base {
+        Some(base) => lookup(base, name),
+        None => std::env::var(name).ok(),
+    };
+
+    muru_config::templates::Resolver {
+        declared: &declared,
+        other: &|name| lookup(&without, name).or_else(|| inherited(name)),
+        inherited: &inherited,
+        place,
+    }
+    .values()
+}
+
+/// A release's environment as `environment` builds it, with the
+/// templates among its variables resolved first (section 8.7.1): `env`
+/// are its other variables, already resolved, and `specs` its variables
+/// as recorded. Refused when a template has no value, saying why.
+pub fn resolved_environment(
+    mut env: Vec<(String, String)>,
+    specs: &[crate::model::EnvSpec],
+    interpreter: &Interpreter<'_>,
+    app: &str,
+    release: &str,
+    source: &Path,
+    place: &dyn Fn(&str, &str) -> Result<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    if specs.iter().any(|entry| entry.template.is_some()) {
+        for (name, value) in template_values(&env, specs, interpreter, app, release, source, place)
+        {
+            env.push((name, value?));
+        }
+    }
+
+    Ok(environment(env, interpreter, app, release, source))
+}
+
 /// The command line with `python` or `python3` as its program replaced by
 /// the release's interpreter, which a system interpreter's directory on
 /// PATH would not otherwise guarantee.
@@ -2641,6 +2698,61 @@ mod tests {
         assert_eq!(
             *kept.ended.lock().expect("ended"),
             [("migrate".to_owned(), 3)]
+        );
+    }
+
+    #[test]
+    fn a_releases_templates_are_resolved_against_the_environment_it_starts_with() {
+        let base = vec![("PATH".to_owned(), "/usr/bin".to_owned())];
+        let interpreter = Interpreter {
+            python: Path::new("/srv/env/bin/python"),
+            runtime: None,
+            pycache: None,
+            bytecode: None,
+            base: Some(&base),
+            places: &[("MURU_PLACE_TOOLS".to_owned(), "/srv/tools".to_owned())],
+        };
+        let place = |_: &str, place: &str| Ok(format!("/srv/{}", place.replace(':', "/")));
+        let templated =
+            |name: &str, text: &str| crate::model::EnvSpec::templated(name, text).unwrap();
+        let resolve = |specs: &[crate::model::EnvSpec]| {
+            resolved_environment(
+                vec![("SITE_HOST".to_owned(), "shop.example.com".to_owned())],
+                specs,
+                &interpreter,
+                "shop",
+                "r2",
+                Path::new("/srv/shop"),
+                &place,
+            )
+        };
+
+        // A place, another variable of the tables, one Muru sets, and
+        // the variable's own inherited value, to which Muru's addition
+        // is made as to any other.
+
+        let specs = [
+            crate::model::EnvSpec::plain("SITE_HOST", "shop.example.com"),
+            templated("CACHE", "${place:models:cache}/${env:MURU_APP}"),
+            templated("PATH", "${env:MURU_PLACE_TOOLS}/bin:${env:PATH}"),
+            templated("SEEN", "${env:PATH}"),
+            templated("URL", "https://${env:SITE_HOST}/$$"),
+        ];
+        let env = resolve(&specs).unwrap();
+        let get = |name: &str| muru_config::templates::lookup(&env, name).unwrap();
+
+        assert_eq!(get("CACHE"), "/srv/models/cache/shop");
+        assert_eq!(get("PATH"), "/srv/env/bin:/srv/tools/bin:/usr/bin");
+        assert_eq!(get("SEEN"), "/srv/tools/bin:/usr/bin");
+        assert_eq!(get("URL"), "https://shop.example.com/$");
+
+        // What is not set when the environment is built fails it.
+
+        assert_eq!(
+            resolve(&[templated("PYTHONPATH", "/x:${env:PYTHONPATH}")]).unwrap_err(),
+            "env PYTHONPATH: the template \"/x:${env:PYTHONPATH}\" refers to \
+             ${env:PYTHONPATH}, its own variable, which no env table below this one sets and \
+             the process does not inherit"
         );
     }
 }

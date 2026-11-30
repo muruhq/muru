@@ -353,12 +353,11 @@ mod tests {
             variable("DATABASE_URL", "postgres://shop:hunter2@db/shop"),
             variable("MODE", "production"),
             crate::model::EnvSpec {
-                name: "STRIPE".to_owned(),
                 value: None,
                 secret_store: Some("file".to_owned()),
                 secret_key: Some("stripe".to_owned()),
                 as_file: false,
-                place: None,
+                ..crate::model::EnvSpec::plain("STRIPE", "")
             },
         ];
         store.create_release("shop", "r3", &spec).unwrap();

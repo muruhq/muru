@@ -1378,6 +1378,15 @@ pub struct EnvSpec {
     /// reference, `NAME:` or `NAME:SUBDIR`, resolved at each start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// The template the value is built from (issue 1031), as written,
+    /// resolved at each start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The entries of the same variable below this one in the `env`
+    /// precedence, lowest first: kept only under a template that refers
+    /// to its own variable, which stands for the value they give.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below: Vec<EnvSpec>,
 }
 
 impl EnvSpec {
@@ -1385,6 +1394,10 @@ impl EnvSpec {
     pub fn describe(&self) -> String {
         if let Some(place) = &self.place {
             return format!("{}=place {place}", self.name);
+        }
+
+        if let Some(template) = &self.template {
+            return format!("{}=template {template}", self.name);
         }
 
         match (&self.secret_store, &self.secret_key) {
@@ -1398,9 +1411,20 @@ impl EnvSpec {
     }
 
     /// The variable an admin message gives, checked: text, a secret by
-    /// its store and key, or a place by its reference.
+    /// its store and key, a place by its reference, or a template.
     pub fn from_entry(entry: &muru_proto::admin::v1::EnvEntry) -> Result<Self, String> {
         muru_config::check_env_name(&entry.name)?;
+
+        if !entry.template.is_empty() {
+            if !entry.secret_store.is_empty() || !entry.place.is_empty() {
+                return Err(format!(
+                    "env {}: a value is a secret, a place or a template, not two of them",
+                    entry.name
+                ));
+            }
+
+            return Self::templated(&entry.name, &entry.template);
+        }
 
         if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
             return Err(format!(
@@ -1433,7 +1457,94 @@ impl EnvSpec {
             secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
             as_file: entry.as_file && !entry.secret_store.is_empty(),
             place: None,
+            template: None,
+            below: Vec::new(),
         })
+    }
+
+    /// A variable built from a template, which is checked.
+    pub fn templated(name: &str, template: &str) -> Result<Self, String> {
+        muru_config::check_env_template(name, template)?;
+
+        Ok(Self {
+            value: None,
+            template: Some(template.to_owned()),
+            ..Self::plain(name, "")
+        })
+    }
+
+    /// This entry laid over `lower`, the entry of the same variable
+    /// below it in the `env` precedence. A template that refers to its
+    /// own variable keeps what is below, which it stands on; any other
+    /// entry replaces it. An entry equal to the one below takes its
+    /// place, so a release written out and declared again is the same
+    /// release.
+    pub fn over(mut self, lower: Option<EnvSpec>) -> Self {
+        let Some(mut lower) = lower else {
+            return self;
+        };
+
+        let refers = self
+            .template
+            .as_deref()
+            .is_some_and(|text| muru_config::templates::refers_to_itself(&self.name, text));
+
+        if !refers {
+            return self;
+        }
+
+        let mut below = std::mem::take(&mut lower.below);
+
+        if lower != self {
+            below.push(lower);
+        }
+
+        self.below = below;
+        self
+    }
+
+    /// What the variable is given, as a template that refers to it sees
+    /// it: the entries below, lowest first, then this one.
+    pub fn declared(&self) -> Vec<muru_config::templates::Declared> {
+        use muru_config::templates::Declared;
+
+        let one = |entry: &EnvSpec| match (&entry.template, &entry.place) {
+            (Some(template), _) => Declared::Template(template.clone()),
+            (_, Some(place)) => Declared::Place(place.clone()),
+            _ if entry.secret_store.is_some() => Declared::Secret,
+            _ => Declared::Value(entry.value.clone().unwrap_or_default()),
+        };
+
+        self.below.iter().chain([self]).map(one).collect()
+    }
+
+    /// What each variable of an environment is given, for the
+    /// templates among them to be checked or resolved.
+    pub fn declared_env(
+        env: &[EnvSpec],
+    ) -> BTreeMap<String, Vec<muru_config::templates::Declared>> {
+        env.iter()
+            .map(|entry| (entry.name.clone(), entry.declared()))
+            .collect()
+    }
+
+    /// The places the variable names, each as written, `NAME:`, `NAME`
+    /// or `NAME:SUBDIR`: a place value's own and a template's, of this
+    /// entry and of those below it.
+    pub fn places(&self) -> Vec<String> {
+        self.below
+            .iter()
+            .chain([self])
+            .flat_map(|entry| {
+                let named = entry.template.as_deref().and_then(|text| {
+                    muru_config::check_env_template(&entry.name, text)
+                        .ok()
+                        .map(|template| template.places().map(str::to_owned).collect::<Vec<_>>())
+                });
+
+                entry.place.iter().cloned().chain(named.unwrap_or_default())
+            })
+            .collect()
     }
 
     /// The variable as an admin message carries it.
@@ -1445,6 +1556,7 @@ impl EnvSpec {
             secret_key: self.secret_key.clone().unwrap_or_default(),
             as_file: self.as_file,
             place: self.place.clone().unwrap_or_default(),
+            template: self.template.clone().unwrap_or_default(),
         }
     }
 
@@ -1457,6 +1569,8 @@ impl EnvSpec {
             secret_key: None,
             as_file: false,
             place: None,
+            template: None,
+            below: Vec::new(),
         }
     }
 

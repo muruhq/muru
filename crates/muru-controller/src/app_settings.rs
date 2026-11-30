@@ -360,6 +360,13 @@ impl AppSettings {
             ("memory.check_interval", self.memory_check_interval_ms),
         ];
 
+        // Section 8.7.1: the templates among the variables, as far as
+        // this table alone says: none refers to a secret of the table,
+        // and none is in a cycle. Each is checked again with the release
+        // it joins.
+
+        muru_config::templates::check(&EnvSpec::declared_env(&self.env))?;
+
         // Section 7.8: with both set here, they must leave a way to swap
         // a worker; one set alone is checked with the release it joins.
 
@@ -652,6 +659,9 @@ impl AppSettings {
                         muru_config::EnvValue::Place(value) => {
                             format!("place {}", value.place)
                         }
+                        muru_config::EnvValue::Template(value) => {
+                            format!("template {}", value.template)
+                        }
                     },
                 ));
             }
@@ -668,7 +678,20 @@ impl AppSettings {
         let mut given = Vec::new();
 
         for entry in &self.env {
-            if request.env.iter().any(|own| own.name == entry.name) {
+            // A variable the request gives is the request's. Where that
+            // is a template that refers to its own variable (issue
+            // 1031), this entry goes in ahead of it, as the value it
+            // stands on, unless the two are the same entry.
+
+            if let Some(at) = request.env.iter().position(|own| own.name == entry.name) {
+                let own = &request.env[at];
+
+                if muru_config::templates::refers_to_itself(&own.name, &own.template)
+                    && *own != entry.entry()
+                {
+                    request.env.insert(at, entry.entry());
+                }
+
                 continue;
             }
 
@@ -978,6 +1001,36 @@ mod tests {
             given,
             ["env.API_KEY", "timeouts.hard_timeout", "memory.soft_limit"]
         );
+
+        // Issue 1031: under a template of the request that refers to
+        // its own variable, the application's entry goes in ahead of it,
+        // unless it is the same entry.
+
+        let template = |text: &str| pb::EnvEntry {
+            name: "DATABASE_URL".to_owned(),
+            template: text.to_owned(),
+            ..Default::default()
+        };
+        let mut request = pb::DeployRequest {
+            env: vec![template("${env:DATABASE_URL}?sslmode=require")],
+            ..Default::default()
+        };
+        assert_eq!(settings().under(&mut request)[0], "env.API_KEY");
+        assert_eq!(request.env.len(), 3);
+        assert_eq!(request.env[0].value, "postgres://db/shop");
+        assert!(!request.env[1].template.is_empty());
+
+        let mut same = pb::DeployRequest {
+            env: vec![template("${env:DATABASE_URL}?x")],
+            ..Default::default()
+        };
+        let mut equal = settings();
+        equal.env.retain(|entry| entry.name != "DATABASE_URL");
+        equal.env.push(
+            crate::model::EnvSpec::templated("DATABASE_URL", "${env:DATABASE_URL}?x").unwrap(),
+        );
+        equal.under(&mut same);
+        assert_eq!(same.env.len(), 2);
 
         // A managed server takes the environment alone.
 

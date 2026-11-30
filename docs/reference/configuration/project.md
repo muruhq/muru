@@ -18,7 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `commands` | table of tables, {ref}`[tool.muru.commands.NAME] <config-project-tool-muru-commands-name>` |  | Commands the application declares, by name: run with the release on request, with inputs. |
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `entrypoint` | string |  | The application as module:callable. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, or a place, whose absolute path the variable is given. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` |  | Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables. |
 | `error_override` | table, {ref}`[tool.muru.error_override] <config-project-tool-muru-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[tool.muru.error_pages.STATUS] <config-project-tool-muru-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `factory` | boolean | `false` | Whether the entrypoint is a factory returning the application. |
@@ -150,6 +150,17 @@ The same keys apply at `[tool.muru.services.NAME.env.NAME]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `place` | string | required | The place, as `NAME` or `NAME:SUBDIR`: one the project declares or a binding defines, or `data`, `media`, `uploads`, `static` or `source`. |
+
+(config-project-tool-muru-env-name-templatevalue)=
+## `[tool.muru.env.NAME]`
+
+A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.
+
+The same keys apply at `[tool.muru.services.NAME.env.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template` | string | required | The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. |
 
 (config-project-tool-muru-error-override)=
 ## `[tool.muru.error_override]`
@@ -448,7 +459,7 @@ A service, one of the `[service.NAME]` tables: a named command the daemon keeps 
 | `command` | array of strings |  | The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory. |
 | `cwd` | string | a directory of the service's own under the state directory | The directory the command runs in. A relative path is taken from the file's directory. |
 | `description` | string |  | One line shown by `muructl service list` and `status`. |
-| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` |  | Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`. |
+| `env` | table of strings or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-placevalue>` or tables, {ref}`[tool.muru.env.NAME] <config-project-tool-muru-env-name-templatevalue>` |  | Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template. `{index}` and `{run_dir}` are filled in a value and in a template's text as in `command`. |
 | `group` | string | the user's primary group | The group the instances run as. |
 | `instances` | integer | `1` | How many copies of the command run. |
 | `liveness` | table, {ref}`[tool.muru.services.NAME.liveness] <config-project-tool-muru-services-name-liveness>` |  | A check that an instance still answers, made for as long as it runs; one that fails it is stopped and started again. |

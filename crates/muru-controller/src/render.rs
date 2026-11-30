@@ -726,7 +726,11 @@ fn env_from(request: &pb::DeployRequest) -> Vec<(String, muru_config::EnvValue)>
         .env
         .iter()
         .map(|entry| {
-            let value = if !entry.place.is_empty() {
+            let value = if !entry.template.is_empty() {
+                muru_config::EnvValue::Template(muru_config::TemplateValue {
+                    template: entry.template.clone(),
+                })
+            } else if !entry.place.is_empty() {
                 muru_config::EnvValue::Place(muru_config::PlaceValue {
                     place: entry.place.clone(),
                 })

@@ -174,6 +174,9 @@ impl RunServices {
                         .env_value(&context.project, variable, &place)?;
                     env.push((variable.clone(), path));
                 }
+                muru_config::EnvValue::Template(value) => {
+                    muru_config::check_env_template(variable, &value.template)?;
+                }
                 muru_config::EnvValue::Secret(_) => {
                     return Err(format!(
                         "env.{variable} is a secret reference, which a daemon resolves; here \
@@ -182,6 +185,15 @@ impl RunServices {
                 }
             }
         }
+
+        // Issue 1031: the service's templates, over what it starts from.
+
+        let env = muru_config::templates::resolve_over(
+            env,
+            &muru_config::templates::declared_of(&table.env),
+            &base,
+            &|variable, place| context.places.env_value(&context.project, variable, place),
+        )?;
 
         let mut table = table.clone();
         table.command = muru_controller::commands::with_interpreter(table.command, &context.python);
