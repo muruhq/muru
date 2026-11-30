@@ -5995,6 +5995,15 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         }
     }
 
+    // Issue 1053: each command line it would run, as written and as a
+    // dry run resolves it.
+
+    for command in &plan.commands {
+        for line in muru_controller::command_plan::lines(command) {
+            println!("  {line}");
+        }
+    }
+
     // Issue 1054: the release's places and vars beside its variables.
 
     for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {

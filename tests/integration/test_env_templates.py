@@ -346,6 +346,18 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
         assert "env PATH = the template /opt/shop/bin:${env:PATH} (the application)" in planned
         assert f"      now /opt/shop/bin:{project / 'tools'}/bin:/" in planned, planned
 
+        # Issue 1053: and each command line it would run, as written and
+        # as a dry run resolves it, an input left for the run.
+
+        assert (
+            "  service note, 1 instance ([tool.muru.services])\n"
+            "      command python note.py\n"
+            "      now python note.py\n"
+        ) in planned, planned
+        assert "  command report ([tool.muru.commands])\n" in planned, planned
+        assert f"{data / 'reports'}/daily/${{input:name}}-app.example.com" in planned, planned
+        assert "          (${input:name} is given when the command runs)" in planned, planned
+
         # The export writes each template as written, and applies back
         # with nothing to change: PATH is added to once.
 

@@ -4971,6 +4971,21 @@ fn resolve_settings(
     let commands = resolve_commands(tables.commands.unwrap_or(&table.commands))?;
     let services = resolve_services(tables.services.unwrap_or(&table.services))?;
 
+    // Issue 1053: where the command lines were written, which a dry run
+    // shows beside them.
+
+    for (key, declared) in [
+        ("commands", tables.commands.is_some()),
+        ("services", tables.services.is_some()),
+    ] {
+        let layer = match declared {
+            true => "the release table".to_owned(),
+            false => format!("[tool.muru.{key}]"),
+        };
+
+        layers.0.insert(key.to_owned(), layer);
+    }
+
     // Section 6.15: the instrumentation list is a table, so it comes from
     // the declaration, else the source, never the release before.
 
@@ -6888,7 +6903,20 @@ fn resolve_http_spec(
                 )
             }),
         }),
-        layers: crate::model::Layers(env_layers),
+        layers: crate::model::Layers({
+            // Issue 1053: where the command was written.
+
+            let mut layers = env_layers;
+            layers.insert(
+                "command".to_owned(),
+                match tables.declared {
+                    true => "the release table",
+                    false => "deploy flags",
+                }
+                .to_owned(),
+            );
+            layers
+        }),
         interpreter: None,
         build: crate::model::BuildSpec::default(),
         bytecode: crate::model::BytecodeSpec::default(),

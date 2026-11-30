@@ -498,6 +498,39 @@ command run` reads the project. A variable that is not set and a place
 with no directory are refused when the process is prepared, and it does
 not start.
 
+`muructl deploy --dry-run` lists every command line the release would
+run, each as written with where it came from, and under it the line as
+it resolves now. A reference only a start or a run gives a value is
+left as written, with when it gets one, and a service whose instances'
+lines differ has one line for each:
+
+```console
+$ muructl deploy shop /srv/shop/src --dry-run
+...
+  service worker, 2 instances ([tool.muru.services])
+      command celery -A shop worker -Q ${var:queue} -n worker${service:index}@%h
+      instance 0: celery -A shop worker -Q shop-production -n worker0@%h
+      instance 1: celery -A shop worker -Q shop-production -n worker1@%h
+  command export ([tool.muru.commands])
+      run python export.py --day ${input:day} --out ${place:data}/exports/${input:day}.csv
+      now python export.py --day ${input:day} --out /var/lib/muru/data/shop/exports/${input:day}.csv
+          (${input:day} is given when the command runs)
+```
+
+A line that would be refused when its process is prepared says why: a
+service's or a command's under it, as `would fail at start`, the deploy
+going ahead, and a managed server's as a refusal of the deploy, since
+its instances could not start:
+
+```console
+$ muructl deploy legacy /srv/legacy --server gunicorn --dry-run -- \
+    gunicorn --workers '${env:WEB_CONCURRENCY}' --bind '${server:bind}' legacy.wsgi:application
+...
+  server command gunicorn --workers ${env:WEB_CONCURRENCY} --bind ${server:bind} legacy.wsgi:application (deploy flags)
+      now gunicorn --workers 4 --bind ${server:bind} legacy.wsgi:application
+          (${server:bind} is each instance's socket, given at start)
+```
+
 `muructl command list`, `muructl service status` and `muructl release
 show` print a command line as it is written. The process is started
 with the references replaced.

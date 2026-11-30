@@ -1039,7 +1039,28 @@ impl Admin for Service {
             .map(|spec| release_listing(&request.app, &id, spec, &self.handle))
             .unwrap_or_default();
 
+        // Issue 1053: its command lines, as written and as far as a dry
+        // run resolves them. A managed server whose command would be
+        // refused when it is prepared would not start, which refuses the
+        // deploy; a service or a command that would fail at start does
+        // not fail the release, and is said under its line.
+
+        let commands = spec
+            .as_ref()
+            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle))
+            .unwrap_or_default();
+
+        for command in &commands {
+            if command.kind == crate::command_plan::SERVER && !command.error.is_empty() {
+                refusals.push(format!(
+                    "the server's command would be refused when its instances start: {}",
+                    command.error
+                ));
+            }
+        }
+
         Ok(Response::new(pb::DeployPlan {
+            commands,
             places: listing.places,
             vars: listing.vars,
             named_error: listing.error,
@@ -5350,6 +5371,87 @@ fn planned_templates(
     )
     .into_iter()
     .collect()
+}
+
+/// Issue 1053: the command lines a planned release would run, resolved
+/// against what its processes would start with now: the daemon's base,
+/// the release's variables that are text, a place or a template with a
+/// value, and what Muru sets, its secrets left out (`command_plan`).
+fn planned_commands(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> Vec<pb::PlannedCommand> {
+    if spec.http.is_none() && spec.services.is_empty() && spec.commands.is_empty() {
+        return Vec::new();
+    }
+
+    let identity = planned_identity(app, handle);
+    let places = crate::places::release_places(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.shared.read().expect("shared poisoned"),
+        app,
+        id,
+        spec,
+        None,
+    );
+
+    // The variables with a value as written, those that are places and
+    // the templates that have a value now.
+
+    let mut env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .filter(|entry| entry.template.is_none())
+        .filter_map(|entry| {
+            match crate::commands::given(entry, &spec.source, &places) {
+                Ok(crate::commands::Given::Value(value)) => Some(value),
+                _ => None,
+            }
+            .map(|value| (entry.name.clone(), value))
+        })
+        .collect();
+
+    env.extend(
+        planned_templates(app, id, spec, handle)
+            .into_iter()
+            .filter_map(|(name, value)| value.ok().map(|value| (name, value))),
+    );
+
+    let pass_env = handle
+        .info
+        .pass_env
+        .read()
+        .expect("pass_env poisoned")
+        .clone();
+    let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
+    let base = crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity);
+    let env = crate::commands::environment(
+        env,
+        &crate::commands::Interpreter {
+            python: &spec.python,
+            runtime: None,
+            pycache: None,
+            bytecode,
+            base: Some(&base),
+            places: &places.variables(),
+        },
+        app,
+        id,
+        &spec.source,
+    );
+
+    crate::command_plan::planned(
+        spec,
+        &crate::command_plan::Context {
+            env: &env,
+            places: &places,
+            source: &spec.source,
+            layers: &spec.layers.0,
+        },
+    )
 }
 
 /// Section 10.9: whom a release of the application would run as, as a

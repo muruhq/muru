@@ -964,6 +964,26 @@ message DeployPlan {
   repeated NamedValue places = 16;  // its places as a start would resolve them now (issue 1054)
   repeated NamedValue vars = 17;    // its vars, likewise
   string named_error = 18;          // why its named places and vars cannot be resolved now, when they cannot
+  repeated PlannedCommand commands = 19; // every command line it would run, as written and as a dry run resolves it (issue 1053)
+}
+
+// A command line a planned release would run (issue 1053): a managed
+// server's command, a service's or a declared command's run.
+message PlannedCommand {
+  string kind = 1;                  // server, service or command
+  string name = 2;                  // the service's or the command's; empty for a managed server's
+  string layer = 3;                 // where it was written
+  repeated string written = 4;      // the line as written, references in place
+  repeated PlannedLine lines = 5;   // as a dry run resolves it: one for each instance of a service whose instances' lines differ, else one; none when it would be refused
+  repeated string later = 6;        // each reference left as written, with when it is given its value, as "${input:day} is given when the command runs"
+  string error = 7;                 // why the line would be refused when it is prepared; empty otherwise
+  uint32 instances = 8;             // a service's instances
+}
+
+// One resolved line of a planned command.
+message PlannedLine {
+  optional uint32 instance = 1;     // the service's instance it is for, when the instances' lines differ
+  repeated string arguments = 2;
 }
 
 // A variable a planned release would get, and where it would come from.
