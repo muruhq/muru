@@ -807,11 +807,12 @@ def test_only_one_release_is_retained_per_application(daemon: Daemon) -> None:
     assert "superseded again" in daemon.muructl("release", "list", "shop").stdout
 
 
-def test_a_relative_or_deep_run_directory_is_refused_at_start(tmp_path: Path) -> None:
-    """A worker's socket path must fit the platform's limit and be bound
-    where the daemon says, so a run directory that is relative or leaves
-    no room is refused by muructl daemon start before the daemon exists,
-    rather than after a 30 s wait for a daemon that never answers."""
+def test_a_deep_run_directory_is_refused_at_start(tmp_path: Path) -> None:
+    """A worker's socket path must fit the platform's limit, so a run
+    directory that leaves no room is refused by muructl daemon start
+    before the daemon exists, rather than after a 30 s wait for a daemon
+    that never answers. A relative one is taken from where the command
+    runs (issue 1026), and it is that path's length that counts."""
 
     muructl = support.muructl_path()
 
@@ -843,14 +844,16 @@ def test_a_relative_or_deep_run_directory_is_refused_at_start(tmp_path: Path) ->
             timeout=30,
         )
 
-    relative = start("muru/run")
-    assert relative.returncode != 0
-    assert "is a relative path" in relative.stderr, relative.stderr
-
     deep = start("/tmp/" + "x" * 90)
     assert deep.returncode != 0
     assert "a worker's socket path under it can be" in deep.stderr, deep.stderr
     assert "shorter path" in deep.stderr
+
+    relative = start("muru/" + "x" * 90)
+    assert relative.returncode != 0
+    named = f"the run directory {Path.cwd() / 'muru' / ('x' * 90)} is "
+    assert named in relative.stderr, relative.stderr
+    assert "shorter path" in relative.stderr
 
 
 def test_the_daemons_file_is_named_only_where_it_is_read(daemon: Daemon, tmp_path: Path) -> None:

@@ -71,18 +71,23 @@ def test_an_environment_without_muru_gets_the_library_from_the_wheel_directory(
 
     # The second run finds it unpacked and says so without fetching. Its
     # cache is named relative to where the run starts, which is not the
-    # project the host starts in, and is still found (issue 308).
+    # project the host starts in, and is still found (issue 308). So is
+    # its state directory, which the run's data directory and its media
+    # root are under: the host is given them as absolute paths and starts
+    # (issue 1026).
 
     process, text = run_until_serving(
         prov.project(tmp_path / "project"),
         python,
-        {"MURU_OFFLINE": "1", "MURU_CACHE_DIR": "cache"},
+        {"MURU_OFFLINE": "1", "MURU_CACHE_DIR": "cache", "MURU_STATE_DIR": "state"},
         cwd=tmp_path,
     )
 
     try:
         assert "the runtime library muru-" not in text
         assert f"muru: runtime library {wanted} from {unpacked}" in text
+        assert f"muru: data     {tmp_path / 'state' / 'runs'}/" in text, text
+        assert f", written to {tmp_path / 'state' / 'run'}/" in text, text
     finally:
         prov.stop(process)
 

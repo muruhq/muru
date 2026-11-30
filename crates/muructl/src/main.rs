@@ -1258,6 +1258,23 @@ fn main() -> anyhow::Result<()> {
 
     muru_common::title::reserve();
 
+    // Section 13.8 (issue 1026): a location variable with a relative value
+    // names a place from the directory this command runs in, and is set
+    // back as that absolute path, so everything that reads it later, here
+    // and in every process started with this environment, means one place
+    // wherever it runs.
+
+    for (variable, path) in
+        muru_controller::locations::relative_location_variables(|name| std::env::var_os(name))
+    {
+        // SAFETY: no other thread exists yet; the runtime is built after
+        // this, and nothing above starts a thread.
+
+        unsafe {
+            std::env::set_var(variable, path);
+        }
+    }
+
     // A panic is reported as one of Muru's lines, stamped in a log file
     // as every other line there is (section 11.8).
 

@@ -1016,6 +1016,11 @@ override each, as do `MURU_STATE_DIR`, `MURU_RUN_DIR`, `MURU_LOG_DIR`,
 provides through `StateDirectory=` and its siblings are used when set.
 `muructl daemon run` prints every location and which rule chose it.
 
+A relative path, in a flag or a variable, is taken from the directory
+the command runs in. A variable exported in a shell with a relative
+value therefore names a different place after a `cd`; give an absolute
+path when every command must find the same one.
+
 The daemon's own commands take all five flags: the `muructl daemon`
 commands, `muructl up` and `muructl mcp serve --up`, so one set of
 flags starts, stops and reloads a daemon. So does `muructl secret`,
@@ -1066,9 +1071,9 @@ A host's directory is named by its release's number, which `muructl
 release show` prints as `number`, and a named group's sockets by the
 group's place among the named groups, so no socket's path carries an
 application's name, a release's ID or a group's name. The longest path
-is 30 bytes below the run directory, whatever anything is called. The
-run directory must be an absolute path, and one too long to leave those
-30 bytes is refused at start:
+is 30 bytes below the run directory, whatever anything is called. A
+run directory too long to leave those 30 bytes is refused at start, a
+relative one by the length of the path it names:
 
 ```console
 $ muructl daemon start --run-dir /srv/a/very/long/path/that/goes/on/for/eighty/bytes/and/then/some/more

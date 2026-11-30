@@ -245,6 +245,13 @@ which a database could otherwise be committed from by mistake. The run
 prints where they are when it starts, and `muructl status` shows them
 while it runs.
 
+A relative `MURU_STATE_DIR` is taken from the directory the command runs
+in, so `MURU_STATE_DIR=muru/state muructl run` in a project keeps the
+run's directories in `muru/state` there, and the application and every
+command the run starts see the same absolute path. The same variable in
+a shell names a different place after a `cd`, as `MURU_CACHE_DIR`,
+`MURU_LOG_DIR` and `MURU_RUN_DIR` do.
+
 `--data-dir DIR`, or `data_dir` in the run table or `muru.local.toml`,
 puts the data directory somewhere else, a relative one in the project;
 the static directory stays in the run's own. The run reads it at start,
