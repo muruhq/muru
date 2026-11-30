@@ -3378,8 +3378,18 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         triggers.abort();
     }
 
-    // The pid file goes before the socket, which muructl daemon stop waits
-    // on; an upgrade keeps it for the same pid, unless the exec fails.
+    // A daemon that stopped everything takes its registry entry away
+    // before the socket goes, since the socket is what muructl daemon stop
+    // waits on: the command then never returns while the registry still
+    // lists the daemon as running (issue 1025). A daemon that detaches or
+    // upgrades keeps its entry, whose lock its exit frees.
+
+    if drain_on_exit {
+        drop(registered);
+    }
+
+    // The pid file goes before the socket too; an upgrade keeps it for the
+    // same pid, unless the exec fails.
 
     if upgrade_to.is_none() {
         remove_pid_file(&daemon.locations);

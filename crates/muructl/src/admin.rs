@@ -1961,13 +1961,19 @@ pub async fn daemon_stop(
 
     // The daemon removes its socket as it exits; a process that has exited
     // but not been reaped would still answer kill(0), so the socket is the
-    // signal to wait for.
+    // signal to wait for. The socket goes a moment before the process
+    // does, and until then the daemon holds the lock of its registry
+    // entry, which reads as a running daemon holding its ports, so the
+    // lock is waited for too (issue 1025).
+
+    let entry = status.instance_id.parse().ok();
 
     while started.elapsed() < timeout {
         let remaining = timeout.saturating_sub(started.elapsed());
         let answering = status_within(&path, remaining.min(bound)).await.is_some();
+        let gone = !path.exists() || !process_alive(status.pid);
 
-        if !answering && (!path.exists() || !process_alive(status.pid)) {
+        if !answering && gone && !holds_registry_entry(entry) {
             if shutdown {
                 println!("muru: daemon stopped; releases drained and stopped");
             } else {
@@ -13824,6 +13830,19 @@ fn explain_debug(op: &str, status: tonic::Status) -> anyhow::Error {
          --worker{hint}",
         muru_controller::client::MAX_REPLY_MIB
     )
+}
+
+/// Whether a live process holds the lock of the registry entry of `id`,
+/// in the caller's registry or the system daemon's: the instance's daemon,
+/// until its process has gone.
+fn holds_registry_entry(id: Option<muru_controller::registry::InstanceId>) -> bool {
+    use muru_controller::registry;
+
+    id.is_some_and(|id| {
+        registry::readable_registries()
+            .iter()
+            .any(|directory| registry::entry_is_live(directory, id))
+    })
 }
 
 fn process_alive(pid: u32) -> bool {
