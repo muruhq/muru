@@ -836,6 +836,32 @@ RUN DJANGO_SECRET_KEY=build /app/.venv/bin/python manage.py collectstatic --noin
 `--static-dir`, `MURU_SERVE_STATIC_DIR` or `static_dir` in the serve
 table names another directory, a relative one taken from the project.
 
+A directory the project declares as a [named place](places.md), such as
+a volume of data sets, is bound for the container by a
+`MURU_SERVE_PLACE_NAME` variable, `--place NAME=DIR` or the
+`[tool.muru.serve.places]` table, with the variable over the table and
+the option over both:
+
+```toml
+[tool.muru.places]
+datasets = {}
+```
+
+```dockerfile
+ENV MURU_SERVE_PLACE_DATASETS=/datasets
+```
+
+```
+docker run -v research:/datasets -v shop-data:/data registry.example.com/shop
+```
+
+`muructl serve` does not start while a place with no default is not
+bound, and says which. The directory must be there at start unless the
+place says [`create`](places.md#making-the-directory). The application
+reads `MURU_PLACE_DATASETS`. Set the variable in the image's
+environment when a command is run in the image with `muructl command
+run`, which reads serve's variables and not its table.
+
 ## Services beside the application
 
 A project's [services](services.md#in-a-container), such as a queue's

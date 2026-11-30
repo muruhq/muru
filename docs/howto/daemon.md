@@ -298,7 +298,8 @@ clean environment, whoever started the daemon and from wherever:
 
 4. What the release declares, in `[tool.muru.env]`, on its application,
    with `--env` and as secrets, which overrides the base and `pass_env`
-   but not what Muru sets.
+   but not what Muru sets. A value may be `{ place = "NAME" }`, the
+   absolute path of one of the release's [places](places.md#in-the-application).
 
 Anything else the daemon's own environment holds does not reach a
 release. A release that needs another variable declares it, or the
@@ -344,7 +345,10 @@ them, are the exceptions, taken from its `source`, as its static
 directories are. A release's relative directories are taken from its
 source and may not leave it, so `sendfile_roots = ['../reports']` is
 refused, naming the source: the directory goes in the source, in the
-media part as `media:SUBDIR`, or is named by an absolute path. The
+media part as `media:SUBDIR`, or in a [named place](places.md) that the
+application's `[app.NAME.places]` table binds. An absolute path in a
+release's `sendfile_roots` or a static entry's `dir` is refused
+likewise. The
 other keys are those of the
 `[tool.muru]` table (`entrypoint`, `interface`, `factory`,
 `factory_phase`, `python`, `processes`, `threads`, `sync_threads`,
@@ -392,6 +396,32 @@ file says the rest:
 [app.shop.release.r1]
 source = "."
 ```
+
+The application's table also says where the application's [named
+places](places.md) are on this node, in `[app.NAME.places]`. A binding
+is an absolute path, a path relative to the file's directory, or a
+reference to another place, and it holds for every release of the
+application:
+
+```toml
+# /srv/site/shop.toml
+[app.shop.places]
+reports = "reports"
+datasets = "/srv/research/datasets"
+
+[app.shop.release.r1]
+source = "app"
+```
+
+Here the release's source is `/srv/site/app` and its `reports` place is
+`/srv/site/reports`, so `sendfile_roots = ["reports:"]` in the
+project's own file serves hints from the directory beside the source.
+A place the project declares with no default must be bound here, or in
+`[places]` in the [daemon's configuration
+file](#the-daemons-configuration-file), or the apply fails naming it. A
+name bound here that no release of the application declares or uses is
+refused, with the closest declared name. `muructl deployment export`
+writes the table.
 
 A file kept beside a project's code like this is named
 `muru.deploy.toml`. `muru.toml` there is the project's settings file,
@@ -1693,6 +1723,21 @@ muru: reloaded /home/me/.config/muru/muru.toml: changed [limits] (the edge has i
 A value that is TOML, such as `true`, `4` or `["a", "b"]`, is taken as
 it is, and anything else as a string. `unset` takes a key out. A key in
 a list of entries, such as a `[[listener]]`, is changed with `edit`.
+
+A `[places]` table names directories every application on the node
+may use as [named places](places.md#under-the-daemon): each key is a
+place and its value an absolute path, a path relative to the file's
+directory or a reference to another of the table's places. It binds a
+place of that name that an application's project declares, unless the
+application's own `[app.NAME.places]` binds it, and an upstream's
+`sendfile_roots` may refer to one:
+
+```toml
+[places]
+research = "/srv/research"
+```
+
+A reload applies a change to the releases started after it.
 
 A few settings are read only when the daemon starts. The file is
 written, and the reload says the daemon keeps what it started with:

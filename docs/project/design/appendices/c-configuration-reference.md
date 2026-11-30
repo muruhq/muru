@@ -119,6 +119,9 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | data_dir, media_dir, uploads_dir | application | STATE/data/APP, media, uploads (relative ones in data_dir) | 13.8 |
 | data_dir | `[tool.muru.run]`, muru.local.toml `[run]` | runs/NAME-HASH/data in the user state location | 13.8 |
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
+| places.NAME: a default (a place reference or a relative path in the source), or { default, create, mode }, or {} for none | `[tool.muru.places]` | none; create no, mode as the umask leaves it | 4.9 |
+| places.NAME: a path or a place reference, or { path, create, mode } | `[tool.muru.run.places]`, muru.local.toml `[places]`, `--place`; `[tool.muru.serve.places]`, `MURU_SERVE_PLACE_NAME`, `--place`; `[app.NAME.places]`; the daemon's `[places]` | the declaration's default | 13.8 |
+| env values with place = 'NAME' or 'NAME:SUBDIR' | wherever an env table is | none | 8.7 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | bytecode | release, variant | redirect | 8.2 |
 | commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |

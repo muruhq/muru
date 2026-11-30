@@ -110,8 +110,9 @@ dashboard = "off"
 
 Beside the `[run]` table it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
-which come before the project's, and [`tracing`](tracing.md#tracing-on-one-machine),
-which takes the place of the project's. Any other key is refused with a
+which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
+which takes the place of the project's, and a [`[places]`](#named-places)
+table. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -258,6 +259,42 @@ the static directory stays in the run's own. The run reads it at start,
 so a change takes a restart. A project's command run with no run up,
 `muructl command run` or `muructl exec`, reads `data_dir` from the run
 table and `muru.local.toml` too, and uses the same directory.
+
+## Named places
+
+The directories a project declares in `[tool.muru.places]` are
+[named places](places.md), and a run says where each is on this
+machine. `[tool.muru.run.places]` in the project's file gives every
+checkout a directory in the project, `[places]` in `muru.local.toml`
+replaces it for this machine, and `--place NAME=DIR` replaces both for
+one run:
+
+```toml
+# pyproject.toml
+[tool.muru.places]
+datasets = {}
+
+[tool.muru.run.places]
+datasets = "tests/sample-datasets"
+```
+
+```toml
+# muru.local.toml
+[places]
+datasets = "/Volumes/research/datasets"
+```
+
+```
+muructl run --place datasets=/tmp/datasets
+```
+
+A relative path in the run table is taken from the project, one in
+`muru.local.toml` from that file's directory and one given to `--place`
+from the directory the command runs in. The run table is committed, so
+an absolute path there is refused. The run prints each place when it
+starts and gives the application `MURU_PLACE_DATASETS`. A run with a
+place that has no default and no binding does not start, and says which
+place to bind.
 
 ## What wins
 

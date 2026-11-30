@@ -103,23 +103,31 @@ and means the same in every release and under `muructl run`, `muructl
 serve` and the daemon. A plain relative root means the same as
 `source:` with it. A release's relative roots are taken from its source
 and may not leave it: one with `..` in it, such as `../reports`, is
-refused, naming the source. An absolute root is used as written:
+refused, naming the source. A directory anywhere else is a [named
+place](places.md), which the project declares and each machine binds,
+and `NAME:` or `NAME:SUBDIR` names it as a root:
 
 ```toml
+[tool.muru.places]
+archive = {}
+
 [tool.muru]
 sendfile_roots = ['source:build/reports']
 
 [tool.muru.mounts.archive]
 path = '/archive'
 entrypoint = 'media.archive:application'
-sendfile_roots = ['media:archive', '/srv/archive']
+sendfile_roots = ['media:archive', 'archive:']
 ```
+
+A release's root is never an absolute path: `sendfile_roots =
+['/srv/archive']` is refused, saying to declare a place and bind it
+where the project runs.
 
 A root in the source must be a directory there when the release is
 deployed, or the deploy fails, as it does for a static
-entry's directory; `muructl run` refuses to start without it. An
-absolute root may be made or mounted later. The source directory as a
-whole is never a root unless it is named.
+entry's directory; `muructl run` refuses to start without it. The
+source directory as a whole is never a root unless it is named.
 
 The rest of the data directory is never served, whatever the
 configuration says. The data directory itself holds the application's
@@ -127,9 +135,10 @@ databases, with their `-wal` and `-shm` files, and its caches, and the
 uploads part holds files kept but never handed out, so neither, nor any
 directory containing either, can be a root or a static directory:
 `data:` and `uploads:` are refused, and so is a path that leads there,
-by its name or through a symbolic link, with a deploy failing and
-`muructl run` refusing to start, saying why. A directory whose name
-really starts with `media:` is written `./media:x`.
+by its name, through a named place or through a symbolic link, with a
+deploy failing and `muructl run` refusing to start, saying why. A
+directory whose name really starts with `media:`, or with any other
+lower-case name and a colon, is written `./media:x`.
 
 The release's roots apply to its default mount and to every mount that
 does not list its own; without any, and with no data directory, as
@@ -161,7 +170,8 @@ names nothing, or not a regular file, or a file or root that cannot be
 opened, is 404 `sendfile_missing`, and a file the application's user
 cannot read is logged with the reason in the application's output. `muructl deploy --sendfile-root
 DIR` sets the release's roots from the command line, a relative one
-taken from the source, and `muructl run` reads `sendfile_roots` from
+taken from the source and a place by its name, and `muructl run` reads
+`sendfile_roots` from
 the project's `[tool.muru]` table. In a file `muructl apply` reads, a
 release's roots, and its mounts', are taken from its `source` too.
 
@@ -190,7 +200,9 @@ sendfile_header = 'X-Sendfile'
 ```
 
 An upstream's roots are absolute; in a file `muructl apply` reads, a
-relative one is taken from the file's directory.
+relative one is taken from the file's directory. A root may also name
+one of the places in `[places]` in the daemon's configuration file, as
+`NAME:` or `NAME:SUBDIR`.
 
 A [managed HTTP server](managed-servers.md) release is trusted as an
 upstream, and its release's `sendfile_roots`, relative ones taken from
