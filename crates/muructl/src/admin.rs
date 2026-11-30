@@ -5162,8 +5162,8 @@ pub struct ReleaseArgs {
     #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = crate::parse_static_setting)]
     pub(crate) static_dirs: Vec<(String, String)>,
 
-    /// The command of a managed server, after `--`, with `{bind}` where
-    /// it takes its address; without `{bind}` the profile adds the
+    /// The command of a managed server, after `--`, with `${server:bind}`
+    /// where it takes its address; without it the profile adds the
     /// server's own flags.
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<String>,

@@ -32,6 +32,10 @@ pub struct Context {
     /// The project's environment variables (section 10.8), over those
     /// the process already has.
     pub env: Vec<(String, String)>,
+    /// What the process starts from in place of muructl's own
+    /// environment, when the project runs from a clean one (section
+    /// 8.7.4): the base and what `pass_env` names.
+    pub base: Option<Vec<(String, String)>>,
     /// The project settings file read in place of the one beside the
     /// code, when one is named (section 13.9).
     pub file: Option<PathBuf>,
@@ -167,7 +171,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
             runtime: context.pythonpath.as_deref(),
             pycache: None,
             bytecode: None,
-            base: None,
+            base: context.base.as_deref(),
             places: &places,
         },
         &context.app,
@@ -182,7 +186,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
         argv: Vec::new(),
         env,
         unset,
-        clean: false,
+        clean: context.base.is_some(),
         cwd: context.project.clone(),
         identity: None,
         log: None,
@@ -218,9 +222,8 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
                 &command,
                 muru_controller::commands::Own {
                     values: own,
-                    place: &|variable, place| {
-                        context.places.env_value(&context.project, variable, place)
-                    },
+                    names: &context.places.of(&context.project),
+                    secrets: &std::collections::BTreeSet::new(),
                 },
                 &given,
                 &values,
@@ -430,34 +433,55 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     // without --place, with serve's variables over them for the places
     // they name, as the data directory is chosen.
 
-    let mut bound = crate::places::run_bindings(
+    // Issue 1042: its vars from the same tables, in the same order.
+
+    let local_tables = local_file.as_ref().map(|(path, file)| {
+        (
+            path.as_path(),
+            crate::places::Tables {
+                places: file.places.clone(),
+                vars: file.vars.clone(),
+            },
+        )
+    });
+
+    let given = crate::places::command_given(
         &project,
-        &project_run.places,
-        local_file
-            .as_ref()
-            .map(|(path, file)| (path.as_path(), &file.places)),
-        &[],
+        &crate::places::Tables {
+            places: project_run.places.clone(),
+            vars: project_run.vars.clone(),
+        },
+        local_tables.as_ref().map(|(path, tables)| (*path, tables)),
+        &crate::places::Tables::of_serve_variables(std::env::vars()),
     )?;
-    muru_config::places::bind(
-        &mut bound,
-        &crate::places::serve_variables(std::env::vars()),
-        &project,
-        "MURU_SERVE_PLACE_NAME",
-        muru_config::places::Paths::Any,
-    )
-    .map_err(anyhow::Error::msg)?;
 
     let places = crate::places::with_named(
         places,
-        &table.places,
-        &bound,
+        &table,
+        &given,
         &crate::places::uses(&table, &table.static_dirs, &table.env),
+        &crate::places::var_uses(&table, &table.env),
         &project,
         crate::places::Way::Run,
     )?;
     crate::places::make(&places, muru_controller::places::DATA_MODE)?;
 
-    let env = crate::places::env_values(&table.env, &project, &places, |name| {
+    // Issue 1052: whether the command starts from a clean environment is
+    // the run's to say, its table with muru.local.toml's over it, and
+    // serve's two variables over those, as its places are bound.
+
+    let base = crate::clean_env::Start {
+        clean: settings.clean_env.or(run.clean_env).unwrap_or(false),
+        pass: settings
+            .pass_env
+            .clone()
+            .unwrap_or_else(|| run.pass_env.clone()),
+        serve: false,
+    }
+    .checked()?
+    .base();
+
+    let env = crate::places::env_values(&table.env, &project, &places, base.as_deref(), |name| {
         format!(
             "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for the \
              project cannot deliver them"
@@ -472,6 +496,7 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         python: python.python.clone(),
         pythonpath: library.pythonpath.clone(),
         env,
+        base,
         file: settings.file,
         places,
     })
@@ -489,6 +514,7 @@ mod tests {
             python: PathBuf::from("/venv/bin/python"),
             pythonpath: Some(PathBuf::from("/opt/muru")),
             env: vec![("SETTINGS".to_owned(), "shop.settings".to_owned())],
+            base: None,
             file: None,
             places: muru_controller::places::Places {
                 data: Some(muru_config::places::DataDirs::new(
@@ -523,7 +549,8 @@ mod tests {
     #[test]
     fn a_declared_command_runs_with_what_the_application_is_served_with() {
         let dir = project(
-            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '{target}']\n\
+            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '${input:target}', \
+             '--settings=${env:SETTINGS}']\n\
              inputs.target = { default = 'head' }\ntimeout = '30m'\nexclusive = true\n",
         );
         let prepared = prepare(
@@ -538,7 +565,13 @@ mod tests {
 
         assert_eq!(
             prepared.argv,
-            ["/venv/bin/python", "manage.py", "migrate", "head"]
+            [
+                "/venv/bin/python",
+                "manage.py",
+                "migrate",
+                "head",
+                "--settings=shop.settings"
+            ]
         );
         assert_eq!(prepared.cwd, dir.path());
         assert_eq!(prepared.log, None);
@@ -591,6 +624,31 @@ mod tests {
         .unwrap();
         assert_eq!(value(&prepared, "MURU_DEVELOPMENT"), Some("1"));
         assert_eq!(prepared.unset, ["MURU_WORKER_ID"]);
+    }
+
+    #[test]
+    fn a_command_of_a_clean_run_starts_from_the_base_alone() {
+        // Issue 1052: the base is under the project's variables, and is
+        // all the command has of the environment muructl was started
+        // with.
+
+        let dir = project("");
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let mut clean = context(dir.path());
+        clean.base = Some(vec![pair("TZ", "UTC"), pair("SETTINGS", "of the shell")]);
+
+        let prepared = prepare(&clean, CommandRequest::OneOff(vec!["true".to_owned()])).unwrap();
+        assert!(prepared.clean);
+        assert_eq!(value(&prepared, "TZ"), Some("UTC"));
+        assert_eq!(value(&prepared, "SETTINGS"), Some("shop.settings"));
+
+        let passed_on = prepare(
+            &context(dir.path()),
+            CommandRequest::OneOff(vec!["true".to_owned()]),
+        )
+        .unwrap();
+        assert!(!passed_on.clean);
+        assert_eq!(value(&passed_on, "TZ"), None);
     }
 
     #[test]

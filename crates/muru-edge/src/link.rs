@@ -1744,8 +1744,7 @@ pub(crate) fn failing<'a>(
         recording: Mutex::new(recording),
         dispatched: OnceLock::new(),
         errors: &context.errors,
-        host: requested_host(parts),
-        path: parts.uri.path().to_owned(),
+        asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
     }
 }
 
@@ -1955,8 +1954,7 @@ async fn handle_inner(
         recording: Mutex::new(None),
         dispatched: OnceLock::new(),
         errors: &context.errors,
-        host: requested_host(parts),
-        path: parts.uri.path().to_owned(),
+        asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
     };
 
     head.max_body_size = limits.max_body_size;
@@ -3024,9 +3022,8 @@ pub(crate) struct Failing<'a> {
     pub(crate) dispatched: OnceLock<Instant>,
     /// The custom pages in force (section 4.12).
     errors: &'a errors::Chain,
-    /// The host and path the client asked for, for templates.
-    host: String,
-    path: String,
+    /// What a template has of the request.
+    asked: errors::Asked<'a>,
 }
 
 impl Failing<'_> {
@@ -3060,8 +3057,7 @@ impl Failing<'_> {
                 request_id: self.request_id,
                 negotiation: &self.negotiation,
                 errors: self.errors,
-                host: &self.host,
-                path: &self.path,
+                request: &self.asked,
                 occasions: self.occasions,
             },
         );

@@ -75,7 +75,8 @@ tables, without the line `before_fork = true`, which the next step adds:
 `run` is a program and its arguments, run without a shell, and `python`
 is the release's interpreter. `call` names a function instead. An input
 is given with `--input NAME=VALUE`, can be required, have a default and
-a pattern its value must match, and fills `{name}` in `run`.
+a pattern its value must match, and is put where `run` has
+`${input:NAME}`.
 
 ```
 muructl daemon start
@@ -87,7 +88,7 @@ muructl command list catalog
 catalog@r1
 
 add-product: Add a product, or change its price
-  run: python manage.py add {name} {price}
+  run: python manage.py add ${input:name} ${input:price}
   input name (required): The product's name
   input price (default 1.00, matching [0-9]+[.][0-9][0-9])
 

@@ -91,6 +91,10 @@ pub struct NodeSettings {
     /// directory absolute, a relative one taken from the file's
     /// directory, or a reference to another of them.
     pub places: muru_config::places::Bindings,
+    /// `[vars]`: the machine-wide named values (issue 1042), each as
+    /// written, a template of other machine-wide vars and of the
+    /// machine-wide places.
+    pub vars: muru_config::vars::Settings,
     /// `[daemon] keep_command_runs`: how many ended runs of each command
     /// are kept (issue 688).
     pub keep_command_runs: usize,
@@ -277,6 +281,7 @@ impl NodeSettings {
             services: daemon.and_then(|table| table.services).unwrap_or_default(),
             pass_env: pass_env_from(daemon)?,
             places: places_from(document, path)?,
+            vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
             budget,
             tools: document.tools.clone().unwrap_or_default(),
@@ -636,14 +641,7 @@ fn pass_env_from(daemon: Option<&muru_config::Daemon>) -> Result<Vec<String>, St
         .map(|table| table.pass_env.clone())
         .unwrap_or_default();
 
-    for entry in &entries {
-        if !crate::commands::valid_pass_env(entry) {
-            return Err(format!(
-                "[daemon] pass_env: {entry:?} is not a variable name, optionally with a * suffix, \
-                 or one Muru sets itself"
-            ));
-        }
-    }
+    crate::commands::check_pass_env(&entries).map_err(|error| format!("[daemon] {error}"))?;
 
     Ok(entries)
 }
@@ -704,6 +702,24 @@ fn places_from(
     }
 
     Ok(places)
+}
+
+/// The `[vars]` table (issue 1042): each value a template that refers
+/// to other vars of the table and to the places of `[places]` alone,
+/// since the table is no one application's. A value that cannot be
+/// resolved from the two tables, a cycle among them included, is said
+/// here, at the file, rather than by the first release that reaches it.
+fn vars_from(
+    document: &muru_config::Document,
+    path: &Path,
+) -> Result<muru_config::vars::Settings, String> {
+    let mut vars = muru_config::vars::Settings::new();
+    muru_config::vars::set(&mut vars, &document.vars, "[vars]")?;
+
+    let places = crate::places::shared_named(&places_from(document, path)?);
+    crate::places::shared_vars(&vars, &places)?;
+
+    Ok(vars)
 }
 
 /// The edge limits from the [limits] table, with the defaults for the

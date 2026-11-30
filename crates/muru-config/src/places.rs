@@ -16,7 +16,7 @@
 //! absolute paths. Configuration names one as `NAME:` or `NAME:SUBDIR`,
 //! beside the places Muru provides.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use schemars::JsonSchema;
@@ -66,12 +66,13 @@ pub fn place_variable(name: &str) -> String {
     format!("{PLACE_VARIABLE_PREFIX}{}", name.to_ascii_uppercase())
 }
 
-/// Whether text has the form of a place's name: a lower-case identifier.
-fn identifier(text: &str) -> bool {
-    let mut bytes = text.bytes();
+use crate::named::identifier;
 
-    bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+/// Whether text has the form of a place's name, one a project declares
+/// or one Muru provides: what a template's `${place:NAME}` takes, with
+/// nothing after the name.
+pub fn is_name(text: &str) -> bool {
+    identifier(text)
 }
 
 /// Check a name a project or a binding gives a place: a lower-case
@@ -742,24 +743,10 @@ pub struct Named {
     pub base: Base,
 }
 
-/// What the named places of one release are resolved from.
-#[derive(Debug, Clone, Copy)]
-pub struct Sources<'a> {
-    /// The places the project declares.
-    pub declared: &'a BTreeMap<String, Declaration>,
-    /// The bindings of this way of running, which replace the defaults.
-    pub bound: &'a Bindings,
-    /// The daemon's machine-wide places: each is the release's only
-    /// when a declaration, a binding or a setting of the release reaches
-    /// it. None anywhere else.
-    pub shared: Option<&'a Bindings>,
-    /// The places the release's settings refer to, each with the
-    /// setting that does, for a message: `("sendfile_roots", "reports")`.
-    pub used: &'a [(String, String)],
-    /// Whether a bound place that nothing declares or uses is refused,
-    /// as it is where one release is all there is.
-    pub refuse_unused: bool,
-}
+/// What the named places of one release are resolved from: the places
+/// the project declares, the bindings of this way of running, the
+/// daemon's machine-wide ones and what the release's settings use.
+pub type Sources<'a> = crate::named::Sources<'a, Declaration, Bound>;
 
 /// The place a setting refers to by name, if it refers to one: the name
 /// before the colon of a reference that is not to a place Muru provides.
@@ -793,6 +780,8 @@ pub fn env_place_reference(text: &str) -> String {
 /// given its name), a reference to a place that is not there, a cycle,
 /// a place Muru provides that the release does not have and, when
 /// `refuse_unused` asks, a bound place that nothing declares or uses.
+/// The order and the refusals are `named::resolve`'s, which named values
+/// share.
 pub fn resolve_named(
     sources: &Sources<'_>,
     source: &Path,
@@ -801,191 +790,106 @@ pub fn resolve_named(
 ) -> Result<BTreeMap<String, Named>, String> {
     check_declarations(sources.declared)?;
 
-    let mut resolver = Resolver {
+    crate::named::resolve(
+        &PlaceKind {
+            source,
+            provided,
+            how,
+        },
         sources,
-        source,
-        provided,
-        how,
-        resolved: BTreeMap::new(),
-        chain: Vec::new(),
-    };
-
-    // A setting that refers to a place nobody defined is said first, by
-    // the setting, since that is what the reader wrote.
-
-    for (setting, name) in sources.used {
-        if !resolver.defined(name) {
-            return Err(format!(
-                "{setting}: {}",
-                undefined(name, resolver.names().iter().map(String::as_str))
-            ));
-        }
-    }
-
-    let own: BTreeSet<&String> = sources
-        .declared
-        .keys()
-        .chain(sources.bound.keys())
-        .chain(sources.used.iter().map(|(_, name)| name))
-        .collect();
-
-    for name in own {
-        resolver.place(name)?;
-    }
-
-    if sources.refuse_unused {
-        let used: BTreeSet<&str> = sources
-            .used
-            .iter()
-            .map(|(_, name)| name.as_str())
-            .chain(resolver.referred())
-            .collect();
-
-        for name in sources.bound.keys() {
-            if !sources.declared.contains_key(name) && !used.contains(name.as_str()) {
-                return Err(unused(name, sources.declared.keys().map(String::as_str)));
-            }
-        }
-    }
-
-    Ok(resolver.resolved)
+    )
 }
 
 /// What a bound place that nothing declares or uses is told, with the
 /// closest declared name.
 pub fn unused<'a>(name: &str, declared: impl Iterator<Item = &'a str>) -> String {
-    let hint = closest(name, declared)
-        .map(|close| format!("; did you mean {close:?}?"))
-        .unwrap_or_default();
-
-    format!("place {name:?} is bound but nothing declares or uses it{hint}")
+    crate::named::unused::<PlaceKind<'_>>(name, declared)
 }
 
 /// What a reference to a place that is not there is told, with the
 /// closest name there is.
 fn undefined<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> String {
-    match closest(name, names) {
-        Some(close) => format!("place {name:?} is not declared; did you mean {close:?}?"),
-        None => format!(
-            "place {name:?} is not declared; declare it in [tool.muru.places], or bind it where \
-             the project runs"
-        ),
-    }
+    crate::named::undefined::<PlaceKind<'_>>(name, names)
 }
 
-struct Resolver<'a> {
-    sources: &'a Sources<'a>,
+/// Named places as a kind of name (`named::Kind`): a place's value is a
+/// directory, with whether it is made and the place Muru provides that
+/// it lies in.
+pub struct PlaceKind<'a> {
+    /// The release's source, which a relative default is taken from.
     source: &'a Path,
+    /// The places Muru provides the release.
     provided: &'a Provided<'a>,
+    /// Where a place with no directory is bound, given its name.
     how: &'a dyn Fn(&str) -> String,
-    resolved: BTreeMap<String, Named>,
-    chain: Vec<String>,
 }
 
-impl Resolver<'_> {
-    /// Whether anything defines the place: a declaration, a binding or a
-    /// machine-wide place.
-    fn defined(&self, name: &str) -> bool {
-        self.sources.declared.contains_key(name)
-            || self.sources.bound.contains_key(name)
-            || self
-                .sources
-                .shared
-                .is_some_and(|shared| shared.contains_key(name))
+/// What defines a place: the value in force, a reference, a path in the
+/// source or an absolute path, with whether its directory is made and
+/// the mode.
+fn definition<'a>(
+    declared: Option<&'a Declaration>,
+    bound: Option<&'a Bound>,
+) -> Option<(&'a str, Create, Option<u32>)> {
+    let value = bound
+        .map(|bound| bound.value.as_str())
+        .or_else(|| declared.and_then(Declaration::default))?;
+    let create = bound
+        .and_then(|bound| bound.create)
+        .or_else(|| declared.and_then(Declaration::create))
+        .unwrap_or_default();
+    let mode = bound
+        .and_then(|bound| bound.mode)
+        .or_else(|| declared.and_then(Declaration::mode));
+
+    Some((value, create, mode))
+}
+
+impl crate::named::Kind for PlaceKind<'_> {
+    type Declared = Declaration;
+    type Bound = Bound;
+    type Value = Named;
+
+    const NOUN: &'static str = "place";
+    const BOUND: &'static str = "bound";
+    const DECLARE: &'static str =
+        "declare it in [tool.muru.places], or bind it where the project runs";
+
+    fn has_default(declared: &Declaration) -> bool {
+        declared.default().is_some()
     }
 
-    /// Every name that is defined.
-    fn names(&self) -> BTreeSet<String> {
-        self.sources
-            .declared
-            .keys()
-            .chain(self.sources.bound.keys())
-            .chain(self.sources.shared.into_iter().flat_map(BTreeMap::keys))
-            .cloned()
+    fn refers(declared: Option<&Declaration>, bound: Option<&Bound>) -> Vec<String> {
+        definition(declared, bound)
+            .and_then(|(value, _, _)| used_name(value))
+            .map(str::to_owned)
+            .into_iter()
             .collect()
     }
 
-    /// The places the definitions in force refer to.
-    fn referred(&self) -> Vec<&str> {
-        self.resolved
-            .keys()
-            .filter_map(|name| self.definition(name))
-            .filter_map(|(value, _, _)| used_name(value))
-            .collect()
-    }
-
-    /// What defines a place: the value in force, a reference, a path in
-    /// the source or an absolute path, with whether its directory is
-    /// made and the mode.
-    fn definition(&self, name: &str) -> Option<(&str, Create, Option<u32>)> {
-        let declared = self.sources.declared.get(name);
-        let shared = self.sources.shared.and_then(|shared| shared.get(name));
-        let bound = self.sources.bound.get(name).or(shared);
-
-        let value = bound
-            .map(|bound| bound.value.as_str())
-            .or_else(|| declared.and_then(Declaration::default))?;
-        let create = bound
-            .and_then(|bound| bound.create)
-            .or_else(|| declared.and_then(Declaration::create))
-            .unwrap_or_default();
-        let mode = bound
-            .and_then(|bound| bound.mode)
-            .or_else(|| declared.and_then(Declaration::mode));
-
-        Some((value, create, mode))
-    }
-
-    /// Resolve one place, and those it refers to first.
-    fn place(&mut self, name: &str) -> Result<(PathBuf, Base), String> {
-        if let Some(place) = self.resolved.get(name) {
-            return Ok((place.path.clone(), place.base));
-        }
-
-        if let Some(at) = self.chain.iter().position(|link| link == name) {
-            let mut chain = self.chain[at..].to_vec();
-            chain.push(name.to_owned());
-
-            return Err(format!(
-                "place {name} refers to itself: {}",
-                chain.join(" -> ")
-            ));
-        }
-
-        if !self.defined(name) {
-            return Err(undefined(name, self.names().iter().map(String::as_str)));
-        }
-
-        let Some((value, create, mode)) = self.definition(name) else {
+    fn value(
+        &self,
+        name: &str,
+        declared: Option<&Declaration>,
+        bound: Option<&Bound>,
+        other: &mut dyn FnMut(&str) -> Result<Named, String>,
+    ) -> Result<Named, String> {
+        let Some((value, create, mode)) = definition(declared, bound) else {
             return Err(format!(
                 "place {name} has no directory: bind it with {}",
                 (self.how)(name)
             ));
         };
-        let value = value.to_owned();
         let refused = |error: String| format!("place {name}: {error}");
 
-        let (path, base) = if Path::new(&value).is_absolute() {
-            (PathBuf::from(&value), Base::Path)
+        let (path, base) = if Path::new(value).is_absolute() {
+            (PathBuf::from(value), Base::Path)
         } else {
-            match Place::parse_any(&value, Some(self.source)).map_err(refused)? {
-                Place::Named(other, rest) => {
-                    self.chain.push(name.to_owned());
-                    let found = self.place(other);
-                    self.chain.pop();
+            match Place::parse_any(value, Some(self.source)).map_err(refused)? {
+                Place::Named(referred, rest) => {
+                    let place = other(referred)?;
 
-                    // A cycle is said once, by the chain, and anything
-                    // else by the place that refers to it.
-
-                    let (base_path, base) = found.map_err(|error| {
-                        if error.contains(" refers to itself: ") {
-                            error
-                        } else {
-                            refused(error)
-                        }
-                    })?;
-
-                    (under(&base_path, rest), base)
+                    (under(&place.path, rest), place.base)
                 }
                 place => place
                     .resolve_base(self.source, self.provided)
@@ -993,52 +897,16 @@ impl Resolver<'_> {
             }
         };
 
-        self.resolved.insert(
-            name.to_owned(),
-            Named {
-                path: path.clone(),
-                create,
-                mode,
-                base,
-            },
-        );
-
-        Ok((path, base))
+        Ok(Named {
+            path,
+            create,
+            mode,
+            base,
+        })
     }
 }
 
-/// The name closest to `name` among `names`, when one is close enough
-/// to be what was meant: within two edits, and at most half the name.
-pub fn closest<'a>(name: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    names
-        .filter(|candidate| *candidate != name)
-        .map(|candidate| (edits(name, candidate), candidate))
-        .filter(|(distance, _)| *distance <= 2 && *distance * 2 <= name.len())
-        .min()
-        .map(|(_, candidate)| candidate)
-}
-
-/// The edit distance between two names: insertions, deletions and
-/// substitutions.
-fn edits(left: &str, right: &str) -> usize {
-    let right: Vec<char> = right.chars().collect();
-    let mut row: Vec<usize> = (0..=right.len()).collect();
-
-    for (i, a) in left.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-
-        for (j, b) in right.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (diagonal + usize::from(a != *b))
-                .min(above + 1)
-                .min(row[j] + 1);
-            diagonal = above;
-        }
-    }
-
-    row[right.len()]
-}
+pub use crate::named::closest;
 
 /// Check a directory that would be served, by a static entry or as a
 /// file hint root, against the application's data directory: the data

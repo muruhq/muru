@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::host::Identity;
 use crate::model::{CommandRun, CommandSpec, now_unix_ms};
+use crate::secrets::SecretFiles;
 
 /// How long a command told to stop, at its timeout or when its caller
 /// goes away, gets before its session is killed, unless it declares its
@@ -131,61 +132,6 @@ impl Drop for Claim {
     }
 }
 
-/// A run's own directory of secret files (section 10.8), which goes when
-/// the last holder of this lets go of it: with the run's end, however it
-/// ends, and as much with a run that is refused before it starts, at
-/// whatever step (issue 1038), since the directory is named, and this
-/// made, before anything is written into it. The directory of the
-/// command runs goes with it when that leaves it empty. A detached run's
-/// outlives the daemon that started it, so `keep` leaves it to the run's
-/// record, by which its end removes it.
-#[derive(Debug, Clone)]
-pub struct SecretFiles(Arc<OwnDirectory>);
-
-/// The directory `SecretFiles` holds, and whether it is left in place.
-#[derive(Debug)]
-struct OwnDirectory {
-    path: PathBuf,
-    kept: std::sync::atomic::AtomicBool,
-}
-
-impl SecretFiles {
-    /// Hold the directory `path`, which need not exist yet.
-    pub fn new(path: PathBuf) -> Self {
-        Self(Arc::new(OwnDirectory {
-            path,
-            kept: std::sync::atomic::AtomicBool::new(false),
-        }))
-    }
-
-    /// The directory.
-    pub fn path(&self) -> &Path {
-        &self.0.path
-    }
-
-    /// Leave the directory in place from now on, for whatever else
-    /// removes it: a detached run that has started, whose record does.
-    pub fn keep(&self) {
-        self.0
-            .kept
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl Drop for OwnDirectory {
-    fn drop(&mut self) {
-        if *self.kept.get_mut() {
-            return;
-        }
-
-        let _ = std::fs::remove_dir_all(&self.path);
-
-        if let Some(runs) = self.path.parent() {
-            let _ = std::fs::remove_dir(runs);
-        }
-    }
-}
-
 /// A command ready to start: everything the daemon resolved from the
 /// release, so starting it needs nothing more from the daemon.
 #[derive(Debug, Clone)]
@@ -258,8 +204,9 @@ pub struct Interpreter<'a> {
     /// is left to Python and the environment, as in a development run.
     pub bytecode: Option<Bytecode>,
     /// What the process starts from under the daemon (section 8.7), from
-    /// `passed_from_daemon`; none for `muructl run` and `muructl serve`,
-    /// which pass on the environment they were started with.
+    /// `passed_from_daemon`, and under a `muructl run` or a `muructl
+    /// serve` told to start from a clean environment (section 8.7.4);
+    /// none for one that passes on the environment it was started with.
     pub base: Option<&'a [(String, String)]>,
     /// The variables naming the places Muru provides the release (issues
     /// 849 and 850): its data directory, media and uploads parts and its
@@ -293,6 +240,18 @@ pub fn valid_pass_env(entry: &str) -> bool {
     let name = entry.strip_suffix('*').unwrap_or(entry);
 
     !name.is_empty() && crate::model::valid_env_name(name) && !name.starts_with("MURU_")
+}
+
+/// Check a `pass_env` list, the daemon's or a run's (sections 8.7 and
+/// 8.7.4): every entry well formed, else which one is not and why.
+pub fn check_pass_env(entries: &[String]) -> Result<(), String> {
+    match entries.iter().find(|entry| !valid_pass_env(entry)) {
+        Some(entry) => Err(format!(
+            "pass_env: {entry:?} is not a variable name, optionally with a * suffix, or one \
+             Muru sets itself"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Section 8.7: what a release's processes start from under the daemon,
@@ -425,20 +384,32 @@ pub fn environment(
             && !muru_config::places::is_variable(name)
     });
 
+    env.extend(set);
+
     // What the process starts from, under the release's own and Muru's.
 
-    if let Some(base) = interpreter.base {
-        let carried: Vec<(String, String)> = base
-            .iter()
-            .filter(|(name, _)| {
-                !env.iter().any(|(key, _)| key == name) && !set.iter().any(|(key, _)| key == name)
-            })
-            .cloned()
-            .collect();
-        env.splice(0..0, carried);
+    match interpreter.base {
+        Some(base) => over_base(base, env),
+        None => env,
     }
+}
 
-    env.extend(set);
+/// Section 8.7: `env` laid over what a process starts from: the
+/// variables of `base` that `env` does not set, then `env`, which is
+/// then the whole environment. The step of `environment` that does it,
+/// which a run's host is given its clean environment by too (section
+/// 8.7.4).
+pub fn over_base(
+    base: &[(String, String)],
+    mut env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let carried: Vec<(String, String)> = base
+        .iter()
+        .filter(|(name, _)| !env.iter().any(|(key, _)| key == name))
+        .cloned()
+        .collect();
+
+    env.splice(0..0, carried);
     env
 }
 
@@ -447,7 +418,8 @@ pub fn environment(
 /// variables, already resolved; a reference to another variable is to
 /// the environment `environment` builds from them, and one to the
 /// template's own variable is to the entry below it, else to what the
-/// process starts from. `place` gives a place's path for a variable.
+/// process starts from. `names` gives a place's path and a var's value
+/// for a variable.
 pub fn template_values(
     env: &[(String, String)],
     specs: &[crate::model::EnvSpec],
@@ -455,7 +427,7 @@ pub fn template_values(
     app: &str,
     release: &str,
     source: &Path,
-    place: &dyn Fn(&str, &str) -> Result<String, String>,
+    names: &dyn muru_config::templates::Names,
 ) -> Vec<(String, Result<String, String>)> {
     use muru_config::templates::lookup;
 
@@ -471,8 +443,12 @@ pub fn template_values(
         declared: &declared,
         other: &|name| lookup(&without, name).or_else(|| inherited(name)),
         inherited: &inherited,
-        place,
-        written: &muru_config::templates::as_written,
+        references: muru_config::templates::References {
+            scope: muru_config::templates::Scope::ENV,
+            names,
+            own: &muru_config::templates::no_own,
+            secret: &muru_config::templates::no_secret,
+        },
     }
     .values()
 }
@@ -488,10 +464,10 @@ pub fn resolved_environment(
     app: &str,
     release: &str,
     source: &Path,
-    place: &dyn Fn(&str, &str) -> Result<String, String>,
+    names: &dyn muru_config::templates::Names,
 ) -> Result<Vec<(String, String)>, String> {
     if specs.iter().any(|entry| entry.template.is_some()) {
-        for (name, value) in template_values(&env, specs, interpreter, app, release, source, place)
+        for (name, value) in template_values(&env, specs, interpreter, app, release, source, names)
         {
             env.push((name, value?));
         }
@@ -523,6 +499,13 @@ pub fn given(
 ) -> Result<Given, String> {
     if entry.template.is_some() {
         return Ok(Given::Template);
+    }
+
+    // An input's value is the run's, which `with_inputs` puts in its
+    // place before a command's table comes here.
+
+    if entry.input.is_some() {
+        return Err(muru_config::input_elsewhere(&entry.name));
     }
 
     if let Some(place) = &entry.place {
@@ -599,10 +582,11 @@ pub fn find<'a>(
         })
 }
 
-/// A declared command's own variables with the inputs in the text of
-/// each that is written as text (section 9.12). A secret's and a place's
-/// have no text of the table's author to fill, and a template's is
-/// filled as it is resolved, by `declared`.
+/// A declared command's own variables with each that is an input's
+/// value (`{ input = "NAME" }`, section 9.12) given the value the run
+/// has for it, as text. The rest are as declared: a secret and a place
+/// are resolved by what reads the table next, and a template by
+/// `declared`.
 pub fn with_inputs(
     command: &CommandSpec,
     values: &BTreeMap<String, String>,
@@ -610,44 +594,83 @@ pub fn with_inputs(
     command
         .env
         .iter()
-        .map(|entry| {
-            let value = entry
-                .value
-                .as_deref()
-                .map(|text| substitute(text, values))
-                .transpose()?;
+        .map(|entry| match &entry.input {
+            Some(input) => {
+                let value = values.get(input).ok_or_else(|| {
+                    format!(
+                        "env {}: input = {input:?} names no input of the command",
+                        entry.name
+                    )
+                })?;
 
-            Ok(crate::model::EnvSpec {
-                value,
-                ..entry.clone()
-            })
+                Ok(crate::model::EnvSpec::plain(&entry.name, value))
+            }
+            None => Ok(entry.clone()),
+        })
+        .collect()
+}
+
+/// What each variable of a command's own table is given, for its
+/// templates to be checked or resolved: as `EnvSpec::declared_env`, with
+/// a variable whose value is a secret input a secret, which no template
+/// and no argument may refer to.
+pub fn declared_env(
+    env: &[crate::model::EnvSpec],
+    inputs: &[crate::model::CommandInputSpec],
+) -> BTreeMap<String, Vec<muru_config::templates::Declared>> {
+    use muru_config::templates::Declared;
+
+    let secret = |entry: &crate::model::EnvSpec| {
+        entry.input.as_ref().is_some_and(|name| {
+            inputs
+                .iter()
+                .any(|input| &input.name == name && input.secret)
+        })
+    };
+
+    env.iter()
+        .map(|entry| {
+            let declared = if secret(entry) {
+                vec![Declared::Secret]
+            } else {
+                entry.declared()
+            };
+
+            (entry.name.clone(), declared)
         })
         .collect()
 }
 
 /// A declared command's own variables, on the way to `declared`: the
 /// values of those that are no templates, from `with_inputs` and then
-/// the secret stores and the places, and how a place a template names is
-/// found.
+/// the secret stores and the places, and what a reference of its
+/// templates and of its command line is resolved from.
 pub struct Own<'a> {
-    /// The variables that are text, a secret or a place, resolved.
+    /// The variables that are text, a secret, a place or an input,
+    /// resolved.
     pub values: Vec<(String, String)>,
-    /// The absolute path of a place, given the variable and the
-    /// reference.
-    pub place: &'a dyn Fn(&str, &str) -> Result<String, String>,
+    /// What gives a place its path and a var its value.
+    pub names: &'a dyn muru_config::templates::Names,
+    /// The variables whose values are secrets in the release's tables,
+    /// under the command's own.
+    pub secrets: &'a std::collections::BTreeSet<String>,
 }
 
 /// A declared command ready to start, from what every command of the
-/// release runs with: its program with the inputs in place, or the
-/// runtime library's runner calling its callable with them as keyword
+/// release runs with: its program and arguments, or the runtime
+/// library's runner calling its callable with the inputs as keyword
 /// arguments (those given or with a default, in MURU_COMMAND_INPUTS),
 /// then its own variables over the release's and MURU_COMMAND.
 ///
 /// Its own variables are one more `env` table laid over the release's
 /// environment, `prepared.env`, as a service's are (issue 1034): the
 /// templates among them are resolved against that environment by
-/// `templates::resolve_over_written`, with the inputs filled in the text
-/// written between their references.
+/// `templates::resolve_over`. Every argument of `run` is a template too
+/// (section 8.7.2, issue 1039), resolved by `templates::arguments`
+/// against the environment the command starts with, its own variables
+/// included, before MURU_COMMAND and MURU_COMMAND_INPUTS are set. Both
+/// take the inputs through the one set of references, as
+/// `${input:NAME}`.
 pub fn declared(
     prepared: Prepared,
     command: &CommandSpec,
@@ -656,7 +679,38 @@ pub fn declared(
     values: &BTreeMap<String, String>,
     python: &Path,
 ) -> Result<Prepared, String> {
+    use muru_config::templates;
+
+    let input = |_: templates::Kind, name: &str| {
+        let declared = command.inputs.iter().find(|input| input.name == name);
+
+        match (declared, values.get(name)) {
+            (Some(input), _) if input.secret => Err(format!(
+                "names the secret input {name}, which is given whole, as an env value written \
+                 {{ input = \"{name}\" }}"
+            )),
+            (Some(_), Some(value)) => Ok(value.clone()),
+            _ => Err(format!(
+                "has ${{input:{name}}}, which names no input of the command"
+            )),
+        }
+    };
+
+    let references = templates::References {
+        scope: templates::Scope::COMMAND,
+        names: own.names,
+        own: &input,
+        secret: &|name| own.secrets.contains(name),
+    };
+
+    let table = declared_env(&command.env, &command.inputs);
     let mut env = prepared.env.clone();
+
+    for (variable, value) in templates::resolve_over(own.values, &table, &prepared.env, references)?
+    {
+        env.retain(|(name, _)| name != &variable);
+        env.push((variable, value));
+    }
 
     let argv = match &command.call {
         Some(target) => {
@@ -682,29 +736,10 @@ pub fn declared(
             ]
         }
         None => with_interpreter(
-            command
-                .run
-                .iter()
-                .map(|argument| substitute(argument, values))
-                .collect::<Result<_, _>>()?,
+            templates::arguments("run", &command.run, &env, &table, references)?,
             python,
         ),
     };
-
-    let own = muru_config::templates::resolve_over_written(
-        own.values,
-        &crate::model::EnvSpec::declared_env(&command.env),
-        &prepared.env,
-        own.place,
-        &|variable, text| {
-            substitute(text, values).map_err(|error| format!("env {variable}: {error}"))
-        },
-    )?;
-
-    for (variable, value) in own {
-        env.retain(|(name, _)| name != &variable);
-        env.push((variable, value));
-    }
 
     env.push(("MURU_COMMAND".to_owned(), command.name.clone()));
 
@@ -721,72 +756,6 @@ pub fn declared(
         inputs: describe_inputs(command, values),
         ..prepared
     })
-}
-
-/// The inputs a template names, in order: `{name}` is an input, `{{`
-/// and `}}` are literal braces, and anything else in braces is refused.
-pub fn placeholders(template: &str) -> Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    expand(template, |name| {
-        names.push(name.to_owned());
-        Ok(String::new())
-    })?;
-    Ok(names)
-}
-
-/// The template with each `{name}` replaced by the input's value.
-pub fn substitute(template: &str, values: &BTreeMap<String, String>) -> Result<String, String> {
-    expand(template, |name| {
-        values
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("{{{name}}} names no input"))
-    })
-}
-
-/// Walk a template, replacing each placeholder with what `value` gives.
-fn expand(
-    template: &str,
-    mut value: impl FnMut(&str) -> Result<String, String>,
-) -> Result<String, String> {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-
-    while let Some(at) = rest.find(['{', '}']) {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-
-        if let Some(after) = tail.strip_prefix("{{") {
-            out.push('{');
-            rest = after;
-        } else if let Some(after) = tail.strip_prefix("}}") {
-            out.push('}');
-            rest = after;
-        } else if let Some(after) = tail.strip_prefix('{') {
-            let Some(end) = after.find('}') else {
-                return Err(format!(
-                    "{template:?} has a {{ with no }}; write {{{{ for a brace"
-                ));
-            };
-            let name = &after[..end];
-
-            if !crate::model::valid_env_name(name) {
-                return Err(format!(
-                    "{template:?} has {{{name}}}, which is not an input name; write {{{{ for a brace"
-                ));
-            }
-
-            out.push_str(&value(name)?);
-            rest = &after[end + 1..];
-        } else {
-            return Err(format!(
-                "{template:?} has a }} with no {{; write }}}} for a brace"
-            ));
-        }
-    }
-
-    out.push_str(rest);
-    Ok(out)
 }
 
 /// The value of each input for a run: those given, checked against the
@@ -1845,6 +1814,39 @@ mod tests {
         assert!(!valid_pass_env("*"));
         assert!(!valid_pass_env("MURU_THING"));
         assert!(!valid_pass_env("not a name"));
+
+        // Issue 1052: one check for the daemon's list and a run's.
+
+        let list = |entries: &[&str]| {
+            check_pass_env(
+                &entries
+                    .iter()
+                    .map(|entry| (*entry).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(list(&["HTTP_PROXY", "AWS_*"]), Ok(()));
+        assert_eq!(
+            list(&["HOME", "MURU_HOME"]).unwrap_err(),
+            "pass_env: \"MURU_HOME\" is not a variable name, optionally with a * suffix, or one \
+             Muru sets itself"
+        );
+    }
+
+    #[test]
+    fn a_base_is_laid_under_what_is_set() {
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let base = [pair("PATH", "/usr/bin"), pair("TZ", "UTC")];
+        let env = vec![pair("TZ", "Australia/Sydney"), pair("SITE", "shop")];
+
+        assert_eq!(
+            over_base(&base, env),
+            [
+                pair("PATH", "/usr/bin"),
+                pair("TZ", "Australia/Sydney"),
+                pair("SITE", "shop")
+            ]
+        );
     }
 
     fn prepared(argv: &[&str], log: PathBuf) -> Prepared {
@@ -2161,7 +2163,7 @@ mod tests {
         CommandSpec {
             name: "add-user".to_owned(),
             description: String::new(),
-            run: vec!["add".to_owned(), "{username}".to_owned()],
+            run: vec!["add".to_owned(), "${input:username}".to_owned()],
             call: None,
             env: Vec::new(),
             inputs: vec![
@@ -2221,32 +2223,6 @@ mod tests {
     }
 
     #[test]
-    fn placeholders_name_inputs_and_doubled_braces_are_braces() {
-        assert_eq!(
-            placeholders("--user={username} {{literal}} {role}"),
-            Ok(vec!["username".to_owned(), "role".to_owned()])
-        );
-
-        let values = BTreeMap::from([("username".to_owned(), "bob".to_owned())]);
-        assert_eq!(
-            substitute("--user={username} {{x}}", &values),
-            Ok("--user=bob {x}".to_owned())
-        );
-        assert!(
-            substitute("{missing}", &values)
-                .unwrap_err()
-                .contains("names no input")
-        );
-        assert!(placeholders("{unclosed").unwrap_err().contains("no }"));
-        assert!(placeholders("stray }").unwrap_err().contains("no {"));
-        assert!(
-            placeholders("{not a name}")
-                .unwrap_err()
-                .contains("not an input name")
-        );
-    }
-
-    #[test]
     fn inputs_are_checked_against_the_declaration() {
         let command = declared();
         let given = |pairs: &[(&str, &str)]| {
@@ -2301,12 +2277,6 @@ mod tests {
         );
     }
 
-    /// A place in a test: none is declared, so a reference to one is
-    /// refused by its name.
-    fn no_place(variable: &str, place: &str) -> Result<String, String> {
-        Err(format!("env {variable}: no place {place}"))
-    }
-
     /// A command's own variables as they reach `declared` where there is
     /// no secret store.
     fn own<'a>(command: &CommandSpec, values: &BTreeMap<String, String>) -> Own<'a> {
@@ -2320,13 +2290,28 @@ mod tests {
                 &|variable| format!("{variable} is a secret"),
             )
             .expect("values"),
-            place: &no_place,
+            names: &muru_config::templates::NoNames,
+            secrets: &NO_SECRETS,
+        }
+    }
+
+    /// No variable of the release under a command is a secret.
+    static NO_SECRETS: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    /// A variable given an input's value.
+    fn of_input(name: &str, input: &str) -> crate::model::EnvSpec {
+        crate::model::EnvSpec {
+            value: None,
+            input: Some(input.to_owned()),
+            ..crate::model::EnvSpec::plain(name, "")
         }
     }
 
     #[test]
     fn a_commands_env_is_one_more_table_over_the_releases() {
         use crate::model::EnvSpec;
+
+        use muru_config::templates::Scope;
 
         let places = crate::places::Places {
             named: BTreeMap::from([(
@@ -2338,10 +2323,11 @@ mod tests {
                     base: muru_config::places::Base::Path,
                 },
             )]),
+            vars: BTreeMap::from([("queue".to_owned(), "shop-default".to_owned())]),
             ..Default::default()
         };
         let source = Path::new("/srv/shop");
-        let place = |variable: &str, place: &str| places.env_value(source, variable, place);
+        let place = places.of(source);
 
         let mut base = prepared(&[], PathBuf::from("/dev/null"));
         base.env = vec![
@@ -2350,18 +2336,31 @@ mod tests {
             ("REGION".to_owned(), "from-the-release".to_owned()),
         ];
 
+        let templated =
+            |name: &str, text: &str| EnvSpec::templated(Scope::COMMAND, name, text).unwrap();
+
         let mut command = declared();
-        command.run = vec!["python".to_owned(), "add.py".to_owned()];
+        command.run = vec![
+            "python".to_owned(),
+            "add.py".to_owned(),
+            "--cache=${place:models}/cache/${input:username}".to_owned(),
+            "--region=${env:REGION}".to_owned(),
+            "--who=${env:WHO}".to_owned(),
+            "--note=${input:note}{username}$$5".to_owned(),
+        ];
         command.env = vec![
-            EnvSpec::plain("WHO", "{username}@shop"),
+            templated("WHO", "${input:username}@shop"),
+            EnvSpec::plain("BRACES", "{username}"),
+            of_input("ROLE", "role"),
+            of_input("PASSWORD", "password"),
             EnvSpec {
                 value: None,
                 place: Some("models:".to_owned()),
                 ..EnvSpec::plain("MODELS", "")
             },
-            EnvSpec::templated("CACHE", "${place:models:cache}/{username}/$$5{{x}}").unwrap(),
-            EnvSpec::templated("PATH", "${place:models:bin}:${env:PATH}").unwrap(),
-            EnvSpec::templated("COPY", "${env:SETTINGS} for ${env:WHO}").unwrap(),
+            templated("CACHE", "${place:models}/cache/${input:username}/$$5{{x}}"),
+            templated("PATH", "${place:models}/bin:${env:PATH}"),
+            templated("COPY", "${env:SETTINGS} for ${env:WHO} as ${env:ROLE}"),
             EnvSpec::plain("REGION", "from-the-command"),
         ];
 
@@ -2371,6 +2370,11 @@ mod tests {
         ]);
         let values = input_values(&command, &given).expect("valid");
         let specs = with_inputs(&command, &values).expect("inputs");
+
+        // An input's value is in its variable's place before the table
+        // is read further.
+
+        assert_eq!(specs[2], EnvSpec::plain("ROLE", "staff"));
 
         // A secret is not text: nothing fills it, and with no store it
         // is refused by the variable's name.
@@ -2401,7 +2405,8 @@ mod tests {
             &command,
             Own {
                 values: own,
-                place: &place,
+                names: &place,
+                secrets: &NO_SECRETS,
             },
             &given,
             &values,
@@ -2411,22 +2416,41 @@ mod tests {
 
         let value = |name: &str| muru_config::templates::lookup(&ready.env, name).unwrap();
 
-        // Text has its input, a place its path, and a template its
-        // places, its input in the text it was written with, a dollar
-        // sign and a brace written twice, and the release's value of
-        // its own variable.
+        // A template has its input, a place its path, and a template
+        // its places, a dollar sign for two, and the release's value of
+        // its own variable. Text is text, and so are braces anywhere:
+        // the form that named an input with them is not read.
 
         assert_eq!(value("WHO"), "bob@shop");
+        assert_eq!(value("BRACES"), "{username}");
+        assert_eq!(value("ROLE"), "staff");
+        assert_eq!(value("PASSWORD"), "correcthorse");
         assert_eq!(value("MODELS"), "/srv/models");
-        assert_eq!(value("CACHE"), "/srv/models/cache/bob/$5{x}");
+        assert_eq!(value("CACHE"), "/srv/models/cache/bob/$5{{x}}");
         assert_eq!(value("PATH"), "/srv/models/bin:/usr/bin");
 
-        // A reference brings in a value as it is: the release's braces
-        // are no placeholders, and the command's own variable is the
-        // one with its input in place.
+        // A reference brings in a value as it is, and the command's own
+        // variable is the one with its input in place.
 
-        assert_eq!(value("COPY"), "{\"debug\": true} for bob@shop");
+        assert_eq!(value("COPY"), "{\"debug\": true} for bob@shop as staff");
         assert_eq!(value("TOKEN"), "s3cr{et");
+
+        // Every argument is a template with the same references: a
+        // place, an input, and a variable of the environment the command
+        // starts with, its own table's value over the release's. An
+        // input that is not given is empty.
+
+        assert_eq!(
+            ready.argv,
+            [
+                "/srv/env/bin/python",
+                "add.py",
+                "--cache=/srv/models/cache/bob",
+                "--region=from-the-command",
+                "--who=bob@shop",
+                "--note={username}$5",
+            ]
+        );
 
         // The command's table stands over the release's, once.
 
@@ -2443,21 +2467,92 @@ mod tests {
         // A template that refers to a variable no one sets is refused
         // when the command is prepared, by its variable.
 
-        command.env = vec![EnvSpec::templated("LOST", "${env:NOWHERE}").unwrap()];
-        let refused = super::declared(
+        let refused = |command: &CommandSpec, secrets: &[&str]| {
+            let secrets = secrets.iter().map(|name| (*name).to_owned()).collect();
+            let mut base = prepared(&[], PathBuf::from("/dev/null"));
+            base.env = vec![("DB_PASSWORD".to_owned(), "hunter2".to_owned())];
+
+            super::declared(
+                base,
+                command,
+                Own {
+                    values: vec![("PASSWORD".to_owned(), "correcthorse".to_owned())],
+                    names: &place,
+                    secrets: &secrets,
+                },
+                &given,
+                &values,
+                Path::new("/srv/env/bin/python"),
+            )
+            .unwrap_err()
+        };
+
+        command.env = vec![templated("LOST", "${env:NOWHERE}")];
+        let error = refused(&command, &[]);
+        assert!(error.contains("env LOST"), "{error}");
+        assert!(error.contains("which is not set"), "{error}");
+
+        // So is an argument that does, by its key.
+
+        command.env = Vec::new();
+        command.run = vec!["add".to_owned(), "--to=${env:NOWHERE}".to_owned()];
+        assert_eq!(
+            refused(&command, &[]),
+            "run: the argument \"--to=${env:NOWHERE}\" refers to ${env:NOWHERE}, which is not set"
+        );
+
+        // No secret reaches a command line: not a variable the release
+        // makes one, not one of the command's own, and not a variable
+        // that is a secret input. None of them shows the value.
+
+        command.run = vec!["add".to_owned(), "${env:DB_PASSWORD}".to_owned()];
+        let error = refused(&command, &["DB_PASSWORD"]);
+        assert!(error.contains("whose value is a secret"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+
+        command.env = vec![of_input("PASSWORD", "password")];
+        command.run = vec!["add".to_owned(), "${env:PASSWORD}".to_owned()];
+        let error = refused(&command, &[]);
+        assert!(error.contains("whose value is a secret"), "{error}");
+        assert!(!error.contains("correcthorse"), "{error}");
+
+        command.run = vec!["add".to_owned(), "${input:password}".to_owned()];
+        let error = refused(&command, &[]);
+        assert!(error.contains("names the secret input password"), "{error}");
+        assert!(!error.contains("correcthorse"), "{error}");
+
+        // Nor does a template take one, the release's or an input's.
+
+        command.run = vec!["add".to_owned()];
+        command.env = vec![templated("URL", "db://${env:DB_PASSWORD}@db")];
+        assert!(refused(&command, &["DB_PASSWORD"]).contains("whose value is a secret"));
+
+        command.env = vec![
+            of_input("PASSWORD", "password"),
+            templated("URL", "db://${env:PASSWORD}@db"),
+        ];
+        assert!(refused(&command, &[]).contains("whose value is a secret"));
+
+        // The command's own text over a release's secret is no secret.
+
+        command.env = vec![EnvSpec::plain("DB_PASSWORD", "public")];
+        command.run = vec!["add".to_owned(), "${env:DB_PASSWORD}".to_owned()];
+        let secrets = std::collections::BTreeSet::from(["DB_PASSWORD".to_owned()]);
+
+        let ready = super::declared(
             prepared(&[], PathBuf::from("/dev/null")),
             &command,
             Own {
-                values: Vec::new(),
-                place: &place,
+                values: vec![("DB_PASSWORD".to_owned(), "public".to_owned())],
+                names: &place,
+                secrets: &secrets,
             },
             &given,
             &values,
             Path::new("/srv/env/bin/python"),
         )
-        .unwrap_err();
-        assert!(refused.contains("env LOST"), "{refused}");
-        assert!(refused.contains("which is not set"), "{refused}");
+        .expect("ready");
+        assert_eq!(ready.argv, ["add", "public"]);
     }
 
     #[test]
@@ -2472,9 +2567,9 @@ mod tests {
         command.run = vec![
             "python".to_owned(),
             "add.py".to_owned(),
-            "--user={username}".to_owned(),
+            "--user=${input:username}".to_owned(),
         ];
-        command.env = vec![crate::model::EnvSpec::plain("PASSWORD", "{password}")];
+        command.env = vec![of_input("PASSWORD", "password")];
         command.timeout_ms = Some(5_000);
         command.stop_timeout_ms = Some(40_000);
         let given = BTreeMap::from([
@@ -3166,9 +3261,19 @@ mod tests {
             base: Some(&base),
             places: &[("MURU_PLACE_TOOLS".to_owned(), "/srv/tools".to_owned())],
         };
-        let place = |_: &str, place: &str| Ok(format!("/srv/{}", place.replace(':', "/")));
-        let templated =
-            |name: &str, text: &str| crate::model::EnvSpec::templated(name, text).unwrap();
+        let place = (
+            |_: &str, place: &str| {
+                Ok(format!(
+                    "/srv/{}",
+                    place.trim_end_matches(':').replace(':', "/")
+                ))
+            },
+            |_: &str, var: &str| Ok(format!("<{var}>")),
+        );
+        let templated = |name: &str, text: &str| {
+            crate::model::EnvSpec::templated(muru_config::templates::Scope::ENV, name, text)
+                .unwrap()
+        };
         let resolve = |specs: &[crate::model::EnvSpec]| {
             resolved_environment(
                 vec![("SITE_HOST".to_owned(), "shop.example.com".to_owned())],
@@ -3187,7 +3292,7 @@ mod tests {
 
         let specs = [
             crate::model::EnvSpec::plain("SITE_HOST", "shop.example.com"),
-            templated("CACHE", "${place:models:cache}/${env:MURU_APP}"),
+            templated("CACHE", "${place:models}/cache/${env:MURU_APP}"),
             templated("PATH", "${env:MURU_PLACE_TOOLS}/bin:${env:PATH}"),
             templated("SEEN", "${env:PATH}"),
             templated("URL", "https://${env:SITE_HOST}/$$"),

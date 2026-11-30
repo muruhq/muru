@@ -73,6 +73,14 @@ pub enum Action {
         /// empty for none.
         places: BTreeMap<String, muru_config::places::Binding>,
     },
+    /// Set the values of the application's named values (issue 1042),
+    /// for the processes started after it.
+    SetAppVars {
+        /// The application.
+        app: String,
+        /// The values, each as written; empty for none.
+        vars: BTreeMap<String, String>,
+    },
     /// Set the application's own access log choice (section 11.2).
     SetAppAccessLog {
         /// The application.
@@ -273,6 +281,7 @@ impl Action {
             Action::SetAppPriority { .. } => "set-priority",
             Action::SetAppData { .. } => "set-data",
             Action::SetAppPlaces { .. } => "set-places",
+            Action::SetAppVars { .. } => "set-vars",
             Action::SetAppAccessLog { .. } => "set-access-log",
             Action::SetAppSettings { .. } => "set-settings",
             Action::Deploy { .. } => "deploy",
@@ -315,6 +324,7 @@ impl Action {
             | Action::SetAppPriority { .. }
             | Action::SetAppData { .. }
             | Action::SetAppPlaces { .. }
+            | Action::SetAppVars { .. }
             | Action::Deploy { .. } => Phase::Prepare,
             Action::RemoveRelease { .. } | Action::RemoveApp { .. } => Phase::Finish,
             _ => Phase::Commit,
@@ -373,6 +383,7 @@ impl Change {
             | Action::SetAppPriority { app, .. }
             | Action::SetAppData { app, .. }
             | Action::SetAppPlaces { app, .. }
+            | Action::SetAppVars { app, .. }
             | Action::SetAppAccessLog { app, .. }
             | Action::SetAppSettings { app, .. } => app.clone(),
             Action::Deploy { app, id, .. }
@@ -682,6 +693,7 @@ pub fn plan_declared(
             hold,
             services: defined.services,
             places: &defined.places,
+            vars: &defined.vars,
         };
         promotions.extend(plan_app(
             store,
@@ -747,6 +759,8 @@ struct Applying<'a> {
     services: muru_config::ServicesAccepted,
     /// The daemon's machine-wide named places (issue 1030).
     places: &'a BTreeMap<String, muru_config::places::Named>,
+    /// The names of its machine-wide named values (issue 1042).
+    vars: &'a BTreeSet<String>,
 }
 
 /// The changes one application's table implies, and the promotion its
@@ -954,6 +968,37 @@ fn plan_app(
         });
     }
 
+    // Issue 1042: the values of the application's named values, which
+    // the processes started after the apply use.
+
+    let mut set = muru_config::vars::Settings::new();
+
+    if let Err(error) = muru_config::vars::set(&mut set, &app.vars, &format!("[app.{name}.vars]")) {
+        plan.errors.push(error);
+        return None;
+    }
+
+    if stored
+        .as_ref()
+        .map_or(!app.vars.is_empty(), |stored| stored.vars != app.vars)
+    {
+        plan.changes.push(Change {
+            action: Action::SetAppVars {
+                app: name.to_owned(),
+                vars: app.vars.clone(),
+            },
+            detail: if app.vars.is_empty() {
+                "no vars set".to_owned()
+            } else {
+                app.vars
+                    .iter()
+                    .map(|(var, value)| format!("{var} = {value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            },
+        });
+    }
+
     // Section 11.2: the application's own access log choice.
 
     let access_log = crate::model::AccessLogSpec::from_table(app);
@@ -1095,44 +1140,79 @@ fn plan_app(
     let releases: Vec<&(String, ReleaseSpec)> = kept.iter().chain(&deploys).collect();
     let specs: Vec<&ReleaseSpec> = releases.iter().map(|(_, spec)| spec).collect();
 
-    if let Some(refusal) = unused_binding(&bound, &specs) {
-        plan.errors.push(format!("[app.{name}.places]: {refusal}"));
-        return None;
+    // The same holds for a var the table sets (issue 1042), and the
+    // checks are one for both kinds of name (`muru_config::named`).
+
+    use muru_config::named::{Need, first_unused, needed};
+    use muru_config::places::PlaceKind;
+    use muru_config::vars::VarKind;
+
+    if !specs.is_empty() {
+        let places: Vec<_> = specs.iter().map(|spec| &spec.places).collect();
+        let used = specs.iter().flat_map(|spec| crate::places::uses(spec));
+
+        if let Some(refusal) =
+            first_unused::<PlaceKind<'_>>(&bound, &places, used.map(|(_, place)| place))
+        {
+            plan.errors.push(format!("[app.{name}.places]: {refusal}"));
+            return None;
+        }
+
+        let vars: Vec<_> = specs.iter().map(|spec| &spec.vars).collect();
+        let used = specs.iter().flat_map(|spec| crate::places::var_uses(spec));
+
+        if let Some(refusal) = first_unused::<VarKind<'_>>(&set, &vars, used.map(|(_, var)| var)) {
+            plan.errors.push(format!("[app.{name}.vars]: {refusal}"));
+            return None;
+        }
     }
 
     // The table states the bindings in full, so one a file leaves out
     // goes. A place a release declares with no default must still be
-    // bound, here or machine-wide, or the release could not start again.
+    // bound, here or machine-wide, or the release could not start again,
+    // and likewise a place the release's settings name and its source
+    // does not declare, which only a binding defines. A var is held to
+    // the same.
 
     for (id, spec) in &releases {
-        let unbound = spec.places.iter().find(|(place, declaration)| {
-            declaration.default().is_none()
-                && !bound.contains_key(*place)
-                && !applying.places.contains_key(*place)
-        });
+        let place_given =
+            |place: &str| bound.contains_key(place) || applying.places.contains_key(place);
 
-        if let Some((place, _)) = unbound {
-            plan.errors.push(format!(
-                "{name}@{id}: place {place} has no directory: bind it with {}",
-                crate::places::how_to_bind(name, place)
-            ));
+        let refusal =
+            match needed::<PlaceKind<'_>>(&spec.places, &crate::places::uses(spec), &place_given) {
+                Some(Need::Unset(place)) => Some(format!(
+                    "place {place} has no directory: bind it with {}",
+                    crate::places::how_to_bind(name, &place)
+                )),
+                Some(Need::Undeclared(setting, place)) => Some(format!(
+                    "{setting}: place {place:?} is not declared; bind it with {}",
+                    crate::places::how_to_bind(name, &place)
+                )),
+                None => None,
+            };
+
+        if let Some(refusal) = refusal {
+            plan.errors.push(format!("{name}@{id}: {refusal}"));
             return None;
         }
 
-        // Likewise a place the release's settings name and its source
-        // does not declare, which only a binding defines.
+        let var_given = |var: &str| set.contains_key(var) || applying.vars.contains(var);
 
-        let undefined = crate::places::uses(spec).into_iter().find(|(_, place)| {
-            !spec.places.contains_key(place)
-                && !bound.contains_key(place)
-                && !applying.places.contains_key(place)
-        });
+        let refusal =
+            match needed::<VarKind<'_>>(&spec.vars, &crate::places::var_uses(spec), &var_given) {
+                Some(Need::Unset(var)) => Some(format!(
+                    "var {var} has no value: set it with {}",
+                    crate::places::how_to_set(name, &var)
+                )),
+                Some(Need::Undeclared(setting, var)) => Some(format!(
+                    "{setting}: var {var:?} is not declared; set it with {}",
+                    crate::places::how_to_set(name, &var)
+                )),
+                None => None,
+            };
 
-        if let Some((setting, place)) = undefined {
-            plan.errors.push(format!(
-                "{name}@{id}: {setting}: place {place:?} is not declared; bind it with {}",
-                crate::places::how_to_bind(name, &place)
-            ));
+        if let Some(refusal) = refusal {
+            plan.errors.push(format!("{name}@{id}: {refusal}"));
             return None;
         }
     }
@@ -1375,6 +1455,8 @@ pub struct Defined {
     /// The machine-wide named places an upstream's roots may name (issue
     /// 1030), resolved.
     pub places: BTreeMap<String, muru_config::places::Named>,
+    /// The names of the machine-wide named values (issue 1042).
+    pub vars: BTreeSet<String>,
 }
 
 /// The refusal of a release that declares services on a node that
@@ -3531,6 +3613,7 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
             media_dir: app.media_dir.clone(),
             uploads_dir: app.uploads_dir.clone(),
             places: app.places.clone(),
+            vars: app.vars.clone(),
             ..AppTable::default()
         };
         app.settings.write_table(&mut table);
@@ -4963,10 +5046,12 @@ fn resolve_settings(
     // release, each default resolved against its own source at a start.
 
     muru_config::places::check_declarations(&table.places)?;
+    muru_config::vars::check_declarations(&table.vars)?;
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
         places: table.places.clone(),
+        vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
         source,
         entrypoint,
@@ -5043,8 +5128,9 @@ pub fn resolve_services(
 /// Section 9.12: a release's commands from their tables, checked: a
 /// valid name, `run` or `call` but not both, a timeout that parses, and
 /// inputs with names Python accepts as keywords, patterns that compile,
-/// no default where one is required or secret, and every placeholder an
-/// input, a secret one only in `env`, where no command line shows it.
+/// no default where one is required or secret, and every
+/// `${input:NAME}` and `input = "NAME"` a declared input, a secret one
+/// only as a whole value of `env`, where no command line shows it.
 pub fn resolve_commands(
     tables: &BTreeMap<String, muru_config::CommandTable>,
 ) -> Result<Vec<crate::model::CommandSpec>, String> {
@@ -5128,31 +5214,44 @@ pub fn resolve_commands(
             });
         }
 
-        // Every placeholder names an input; a secret's value goes only
-        // into the environment.
+        // Every argument is a template (section 8.7.2, issue 1039), and
+        // each input it names is one the command declares. A secret's
+        // value goes only into the environment, as a whole value.
+
+        use muru_config::templates::Scope;
 
         let input = |name: &str| inputs.iter().find(|input| input.name == name);
 
-        for argument in &table.run {
-            for placeholder in crate::commands::placeholders(argument)
-                .map_err(|error| format!("{what}: run: {error}"))?
-            {
-                match input(&placeholder) {
-                    None => return Err(format!("{what}: run: {{{placeholder}}} names no input")),
+        let named = |key: &str, template: &muru_config::templates::Template| {
+            for (_, name) in template.own() {
+                match input(name) {
+                    None => {
+                        return Err(format!(
+                            "{what}: {key}: ${{input:{name}}} names no input of the command"
+                        ));
+                    }
                     Some(input) if input.secret => {
                         return Err(format!(
-                            "{what}: run: the secret input {placeholder} goes in env, where no command line shows it"
+                            "{what}: {key}: the secret input {name} is given whole, as an env \
+                             value written {{ input = \"{name}\" }}, where no command line and \
+                             no other value shows it"
                         ));
                     }
                     Some(_) => {}
                 }
             }
+
+            Ok(())
+        };
+
+        for template in muru_config::templates::check_arguments(Scope::COMMAND, "run", &table.run)
+            .map_err(|error| format!("{what}: {error}"))?
+        {
+            named("run", &template)?;
         }
 
         // Its own variables take every form an `env` table does (issue
-        // 1034). A placeholder goes in the text the table gives: a value
-        // written as text, and what a template has between its
-        // references.
+        // 1034), and an input's value as a form of its own.
 
         let mut env = Vec::with_capacity(table.env.len());
 
@@ -5163,38 +5262,34 @@ pub fn resolve_commands(
                 ));
             }
 
-            let spec =
-                env_spec_from_table(variable, value).map_err(|error| format!("{what}: {error}"))?;
+            let spec = env_spec_from_table(Scope::COMMAND, variable, value)
+                .map_err(|error| format!("{what}: {error}"))?;
 
-            let texts: Vec<String> = match value {
-                muru_config::EnvValue::Plain(text) => vec![text.clone()],
+            match value {
                 muru_config::EnvValue::Template(value) => {
-                    muru_config::check_env_template(variable, &value.template)
-                        .map_err(|error| format!("{what}: {error}"))?
-                        .texts()
-                        .map(str::to_owned)
-                        .collect()
-                }
-                muru_config::EnvValue::Secret(_) | muru_config::EnvValue::Place(_) => Vec::new(),
-            };
+                    let template =
+                        muru_config::check_env_template(Scope::COMMAND, variable, &value.template)
+                            .map_err(|error| format!("{what}: {error}"))?;
 
-            for text in &texts {
-                for placeholder in crate::commands::placeholders(text)
-                    .map_err(|error| format!("{what}: env.{variable}: {error}"))?
-                {
-                    if input(&placeholder).is_none() {
-                        return Err(format!(
-                            "{what}: env.{variable}: {{{placeholder}}} names no input"
-                        ));
-                    }
+                    named(&format!("env.{variable}"), &template)?;
                 }
+                muru_config::EnvValue::Input(value) if input(&value.input).is_none() => {
+                    return Err(format!(
+                        "{what}: env.{variable}: input = {:?} names no input of the command",
+                        value.input
+                    ));
+                }
+                _ => {}
             }
 
             env.push(spec);
         }
 
-        muru_config::templates::check(&EnvSpec::declared_env(&env))
-            .map_err(|error| format!("{what}: {error}"))?;
+        muru_config::templates::check(
+            Scope::COMMAND,
+            &crate::commands::declared_env(&env, &inputs),
+        )
+        .map_err(|error| format!("{what}: {error}"))?;
 
         let timeout_ms = table
             .timeout
@@ -6143,44 +6238,6 @@ fn resolve_static_dirs(
     Ok(by_path.into_values().collect())
 }
 
-/// The first of an application's bound places that none of its releases
-/// declares or uses (issue 1030), as the refusal says it, with the
-/// closest name a release declares; none when every one is needed, or
-/// when the application has no release to need one.
-fn unused_binding(bound: &muru_config::places::Bindings, specs: &[&ReleaseSpec]) -> Option<String> {
-    if specs.is_empty() {
-        return None;
-    }
-
-    let declared: BTreeSet<&str> = specs
-        .iter()
-        .flat_map(|spec| spec.places.keys().map(String::as_str))
-        .collect();
-    let mut used: BTreeSet<String> = specs
-        .iter()
-        .flat_map(|spec| crate::places::uses(spec))
-        .map(|(_, place)| place)
-        .collect();
-
-    // What a declared place's default or a binding refers to is used too.
-
-    let defaults = specs
-        .iter()
-        .flat_map(|spec| spec.places.values())
-        .filter_map(muru_config::places::Declaration::default);
-
-    for value in defaults.chain(bound.values().map(|place| place.value.as_str())) {
-        if let Some(place) = muru_config::places::used_name(value) {
-            used.insert(place.to_owned());
-        }
-    }
-
-    bound
-        .keys()
-        .find(|place| !declared.contains(place.as_str()) && !used.contains(place.as_str()))
-        .map(|place| muru_config::places::unused(place, declared.iter().copied()))
-}
-
 /// A directory in the source as a release records it: relative, with
 /// `.` left out, so `./assets`, `assets/` and `source:assets` are one.
 /// What reaches here was read by `Place::parse`, which refuses a path
@@ -6306,7 +6363,10 @@ fn resolve_env_specs(
     let mut layers: BTreeMap<String, String> = BTreeMap::new();
 
     for (name, value) in table {
-        env_table.insert(name.clone(), env_spec_from_table(name, value)?);
+        env_table.insert(
+            name.clone(),
+            env_spec_from_table(muru_config::templates::Scope::ENV, name, value)?,
+        );
         layers.insert(env_layer(name), table_layer.to_owned());
     }
 
@@ -6317,7 +6377,10 @@ fn resolve_env_specs(
     }
 
     let env: Vec<EnvSpec> = env_table.into_values().collect();
-    muru_config::templates::check(&EnvSpec::declared_env(&env))?;
+    muru_config::templates::check(
+        muru_config::templates::Scope::ENV,
+        &EnvSpec::declared_env(&env),
+    )?;
 
     Ok((env, layers))
 }
@@ -6735,6 +6798,7 @@ fn resolve_http_spec(
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
         places: BTreeMap::new(),
+        vars: BTreeMap::new(),
         limits: tables
             .limits
             .map(|declared| crate::model::ServedLimits::from_settings(&declared))
@@ -7126,11 +7190,28 @@ fn parse_or<T: std::str::FromStr<Err = muru_config::ParseError>>(
         .map_err(|error: muru_config::ParseError| error.to_string())
 }
 
-/// One variable of an `[env]` table as the spec records it.
-pub fn env_spec_from_table(name: &str, value: &muru_config::EnvValue) -> Result<EnvSpec, String> {
+/// One variable of an `[env]` table as the spec records it. `scope`
+/// says whose table it is, and so which references a template of it
+/// takes and whether an input may be its value.
+pub fn env_spec_from_table(
+    scope: muru_config::templates::Scope,
+    name: &str,
+    value: &muru_config::EnvValue,
+) -> Result<EnvSpec, String> {
     muru_config::check_env_name(name)?;
 
     Ok(match value {
+        muru_config::EnvValue::Input(value) => {
+            if scope != muru_config::templates::Scope::COMMAND {
+                return Err(muru_config::input_elsewhere(name));
+            }
+
+            EnvSpec {
+                value: None,
+                input: Some(value.input.clone()),
+                ..EnvSpec::plain(name, "")
+            }
+        }
         muru_config::EnvValue::Plain(text) => EnvSpec::plain(name, text),
         muru_config::EnvValue::Place(value) => {
             muru_config::check_env_place(name, &value.place)?;
@@ -7141,7 +7222,7 @@ pub fn env_spec_from_table(name: &str, value: &muru_config::EnvValue) -> Result<
                 ..EnvSpec::plain(name, "")
             }
         }
-        muru_config::EnvValue::Template(value) => EnvSpec::templated(name, &value.template)?,
+        muru_config::EnvValue::Template(value) => EnvSpec::templated(scope, name, &value.template)?,
         muru_config::EnvValue::Secret(secret) => {
             if secret.secret.store.is_empty() || secret.secret.key.is_empty() {
                 return Err(format!("env {name}: a secret needs a store and a key"));
@@ -7352,6 +7433,11 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                 muru_config::EnvValue::Template(value) => pb::EnvEntry {
                     name: name.clone(),
                     template: value.template.clone(),
+                    ..Default::default()
+                },
+                muru_config::EnvValue::Input(value) => pb::EnvEntry {
+                    name: name.clone(),
+                    input: value.input.clone(),
                     ..Default::default()
                 },
             })
@@ -7607,6 +7693,15 @@ pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::E
                 return (
                     entry.name.clone(),
                     muru_config::EnvValue::Place(muru_config::PlaceValue { place }),
+                );
+            }
+
+            if let Some(input) = &entry.input {
+                return (
+                    entry.name.clone(),
+                    muru_config::EnvValue::Input(muru_config::InputValue {
+                        input: input.clone(),
+                    }),
                 );
             }
 
@@ -7884,6 +7979,20 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
             .join(", ")
     };
     compare("places", places(declared), places(recorded));
+
+    // Issue 1042: the vars it declares, likewise.
+
+    let vars = |spec: &ReleaseSpec| {
+        spec.vars
+            .iter()
+            .map(|(name, declaration)| match declaration.default() {
+                Some(value) => format!("{name} = {value:?}"),
+                None => format!("{name} (no value)"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    compare("vars", vars(declared), vars(recorded));
     compare(
         "max_requests",
         declared
@@ -10705,8 +10814,8 @@ inputs.pw = { secret = true }
             exclusive = true
 
             [add-user]
-            run = ["python", "manage.py", "createsuperuser", "--username", "{username}"]
-            env = { DJANGO_SUPERUSER_PASSWORD = "{password}" }
+            run = ["python", "manage.py", "createsuperuser", "--username", "${input:username}"]
+            env = { DJANGO_SUPERUSER_PASSWORD = { input = "password" } }
             inputs.username = { required = true, pattern = "[a-z]+" }
             inputs.password = { required = true, secret = true }
 
@@ -10742,21 +10851,26 @@ inputs.pw = { secret = true }
             inputs.run = { required = true }
 
             [train.env]
-            NAME = "run-{run}"
+            NAME = { template = "run-${input:run}" }
+            BRACES = "run-{run}"
+            RUN = { input = "run" }
             MODELS = { place = "models" }
-            OUT = { template = "${place:data:runs}/{run}" }
-            PATH = { template = "${place:tools:bin}:${env:PATH}" }
+            OUT = { template = "${place:data}/runs/${input:run}" }
+            PATH = { template = "${place:tools}/bin:${env:PATH}" }
             TOKEN = { secret = { store = "vault", key = "train/token" }, as = "file" }
             "#,
         )
         .unwrap();
         let env = &formed[0].env;
         let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
-        assert_eq!(of("NAME").value.as_deref(), Some("run-{run}"));
+        assert_eq!(of("NAME").template.as_deref(), Some("run-${input:run}"));
+        assert_eq!(of("BRACES").value.as_deref(), Some("run-{run}"));
+        assert_eq!(of("RUN").input.as_deref(), Some("run"));
+        assert_eq!(of("RUN").value, None);
         assert_eq!(of("MODELS").place.as_deref(), Some("models:"));
         assert_eq!(
             of("OUT").template.as_deref(),
-            Some("${place:data:runs}/{run}")
+            Some("${place:data}/runs/${input:run}")
         );
         assert_eq!(of("TOKEN").secret_store.as_deref(), Some("vault"));
         assert!(of("TOKEN").as_file);
@@ -10781,8 +10895,8 @@ inputs.pw = { secret = true }
 
         let env_refused = |env: &str| refused(&format!("[m]\nrun = ['x']\n[m.env]\n{env}"));
         assert!(
-            env_refused("A = { template = '${place:data}/{who}' }")
-                .contains("env.A: {who} names no input")
+            env_refused("A = { template = '${place:data}/${input:who}' }")
+                .contains("env.A: ${input:who} names no input of the command")
         );
         assert!(env_refused("A = { template = '$HOME' }").contains("commands.m: env A"));
         assert!(env_refused("A = { place = '../up' }").contains("commands.m: env A"));
@@ -10808,10 +10922,52 @@ inputs.pw = { secret = true }
             refused("[m]\nrun = ['x']\nstop_timeout = '0s'")
                 .contains("stop_timeout must be longer than nothing")
         );
-        assert!(refused("[m]\nrun = ['x', '{who}']").contains("{who} names no input"));
         assert!(
-            refused("[m]\nrun = ['x', '{pw}']\ninputs.pw = { secret = true }")
-                .contains("the secret input pw goes in env")
+            refused("[m]\nrun = ['x', '${input:who}']")
+                .contains("run: ${input:who} names no input of the command")
+        );
+        assert!(
+            env_refused("A = { input = 'who' }")
+                .contains("env.A: input = \"who\" names no input of the command")
+        );
+
+        // Braces are text, and a dollar sign that begins no reference,
+        // or a prefix that is another's, is refused.
+
+        assert!(resolved("[m]\nrun = ['x', '{who}', '{{', '$$HOME']").is_ok());
+        assert!(refused("[m]\nrun = ['sh', '-c', 'echo $HOME']").contains(
+            "commands.m: run: the argument \"echo $HOME\" has a $ that begins no reference"
+        ));
+        assert!(
+            refused("[m]\nrun = ['x', '${service:index}']")
+                .contains("which belongs in a service's command")
+        );
+        assert!(
+            env_refused("A = { template = '${server:bind}' }")
+                .contains("which belongs in the command of a managed HTTP server's release")
+        );
+
+        // A secret input is a whole value: not part of a template, and
+        // not what a template or an argument refers to.
+
+        let secret = "inputs.pw = { secret = true }";
+
+        assert!(
+            refused(&format!(
+                "[m]\nrun = ['x']\n{secret}\nenv = {{ A = {{ template = 'p-${{input:pw}}' }} }}"
+            ))
+            .contains("env.A: the secret input pw is given whole")
+        );
+        assert!(
+            refused(&format!(
+                "[m]\nrun = ['x']\n{secret}\n\
+                 env = {{ P = {{ input = 'pw' }}, A = {{ template = '${{env:P}}' }} }}"
+            ))
+            .contains("whose value is a secret")
+        );
+        assert!(
+            refused("[m]\nrun = ['x', '${input:pw}']\ninputs.pw = { secret = true }")
+                .contains("run: the secret input pw is given whole")
         );
         assert!(
             refused("[m]\nrun = ['x']\ninputs.n = { required = true, default = 'a' }")

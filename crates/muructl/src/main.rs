@@ -9,6 +9,7 @@
 
 mod admin;
 mod browser;
+mod clean_env;
 mod daemon_config;
 mod daemon_reset;
 mod dashboard;
@@ -856,6 +857,26 @@ struct RunArgs {
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
 
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
+    /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
+    /// what Muru sets, in place of everything this command was started
+    /// with.
+    #[arg(long, conflicts_with = "no_clean_env")]
+    clean_env: bool,
+
+    /// Pass everything this command was started with on to the
+    /// application for this run, over a run table or muru.local.toml that
+    /// sets clean_env.
+    #[arg(long)]
+    no_clean_env: bool,
+
+    /// A variable a clean environment lets through, by name, or a name
+    /// with a * suffix such as 'AWS_*', added to pass_env in the run
+    /// table and muru.local.toml. Repeatable.
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pass_env: Vec<String>,
+
     /// Print the settings the run would use, each with where it came
     /// from, in the shape of the project's file, and exit.
     #[arg(long)]
@@ -960,6 +981,13 @@ struct RunArgs {
     /// and NAME:SUBDIR names a directory in another place. Repeatable.
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
     places: Vec<(String, String)>,
+
+    /// The value of one of the project's named values, as NAME=VALUE,
+    /// over [tool.muru.run.vars] and the [vars] table of
+    /// muru.local.toml; in VALUE, ${place:NAME} is a place's path,
+    /// ${var:NAME} another named value and $$ a dollar sign. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_var_setting)]
+    vars: Vec<(String, String)>,
 
     /// Edge-to-worker link: unix (sockets in a run directory) or tcp
     /// (loopback ports from --tcp-base-port), the latter for experiments.
@@ -1869,6 +1897,19 @@ pub(crate) fn parse_static_setting(text: &str) -> Result<(String, String), Strin
     Ok((entry.path, entry.dir))
 }
 
+/// Parse NAME=VALUE for --var: a var's name and its value, which may be
+/// empty.
+pub(crate) fn parse_var_setting(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not NAME=VALUE, for example queue=shop-default"))?;
+    let name = name.trim();
+    muru_config::vars::check_name(name)?;
+    muru_config::vars::read(name, value)?;
+
+    Ok((name.to_owned(), value.to_owned()))
+}
+
 /// Parse NAME=DIR for --place: a place's name and its directory.
 pub(crate) fn parse_place_setting(text: &str) -> Result<(String, String), String> {
     let (name, directory) = text
@@ -2362,6 +2403,9 @@ struct Serving {
     local: Option<PathBuf>,
     /// The application's data directory, when one is named (issue 849).
     data_dir: Option<PathBuf>,
+    /// Whether the application's processes start from a clean
+    /// environment, and what is let through to one (issue 1052).
+    start: clean_env::Start,
 }
 
 impl Serving {
@@ -2491,6 +2535,12 @@ impl Serving {
                 .data_dir
                 .clone()
                 .or_else(|| settings.data_dir.as_deref().map(PathBuf::from)),
+            start: clean_env::Start {
+                clean: !args.no_clean_env && (args.clean_env || settings.clean_env == Some(true)),
+                pass: strings(&settings.pass_env, &args.pass_env),
+                serve: false,
+            }
+            .checked()?,
         })
     }
 
@@ -2599,9 +2649,10 @@ struct Resolved {
     env_file_names: Vec<String>,
     /// How the run serves (section 13.1).
     serving: Serving,
-    /// Where this way of running binds the project's named places
-    /// (issue 1030), with where each binding was written.
-    place_bindings: muru_config::places::Bindings,
+    /// Where this way of running binds the project's named places and
+    /// what it sets its vars to (issues 1030 and 1042), with where each
+    /// was written.
+    given: places::Given,
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
@@ -2757,9 +2808,12 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         None => muru_config::load_local(&project, source.as_deref())?,
     };
 
-    let local_places = local_file
+    let local_names = local_file
         .as_ref()
-        .map(|(_, file)| file.places.clone())
+        .map(|(_, file)| places::Tables {
+            places: file.places.clone(),
+            vars: file.vars.clone(),
+        })
         .unwrap_or_default();
 
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
@@ -2837,7 +2891,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     let layers = print_config::Layers::new(&table, &run_table, &local_run);
-    let serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    let mut serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    serving.start.serve = serve.is_some();
 
     // Section 13.1: the run's .env file, named explicitly, over what the
     // project's table declares. The file is read once, as the run starts.
@@ -2986,24 +3041,29 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         ),
     };
 
-    // Issue 1030: the project's named places, bound as this way of
-    // running binds them and resolved against the places above.
+    // Issues 1030 and 1042: the project's named places and its vars,
+    // given as this way of running gives them and resolved against the
+    // places above.
 
-    let bound = match serve {
-        Some(mode) => mode.place_bindings.clone(),
-        None => places::run_bindings(
+    let given = match serve {
+        Some(mode) => mode.given.clone(),
+        None => places::run_given(
             &absolute,
-            &run_table.places,
-            serving.local.as_deref().map(|file| (file, &local_places)),
-            &args.places,
+            &places::Tables {
+                places: run_table.places.clone(),
+                vars: run_table.vars.clone(),
+            },
+            serving.local.as_deref().map(|file| (file, &local_names)),
+            &places::Tables::of_flags(&args.places, &args.vars),
         )?,
     };
 
     let places = places::with_named(
         places,
-        &table.places,
-        &bound,
+        &table,
+        &given,
         &places::uses(&table, &static_dirs, &env),
+        &places::var_uses(&table, &env),
         &absolute,
         if serve.is_some() {
             places::Way::Serve
@@ -3107,7 +3167,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         env,
         env_file_names,
         serving,
-        place_bindings: bound,
+        given,
         places,
         layers,
     })
@@ -3537,6 +3597,7 @@ async fn take_services(
         python,
         pythonpath,
         env: served.env.clone(),
+        base: served.base.clone(),
         file: served.file.clone(),
         places: places.clone(),
     };
@@ -4149,12 +4210,23 @@ fn host_spec(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let env = places::env_values(&resolved.env, &resolved.project, &resolved.places, |name| {
-        format!(
-            "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
+    // Issue 1052: what the application's processes start from when the
+    // environment is clean, which a template's ${env:NAME} sees.
+
+    let base = resolved.serving.start.base();
+
+    let env = places::env_values(
+        &resolved.env,
+        &resolved.project,
+        &resolved.places,
+        base.as_deref(),
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
                  cannot deliver them"
-        )
-    })
+            )
+        },
+    )
     .map_err(anyhow::Error::msg)?;
 
     // Issues 849 and 850: the places, which Muru alone names, over what
@@ -4170,12 +4242,26 @@ fn host_spec(
         .collect();
     env.extend(resolved.places.variables());
 
+    // Section 8.7.4: a clean environment is the base under these, and is
+    // then all the host has. Its values are shown by debug inspect, as a
+    // daemon's base is.
+
+    let mut shown_env: Vec<String> = resolved.env.keys().cloned().collect();
+
+    let env = match &base {
+        Some(base) => {
+            shown_env.extend(base.iter().map(|(name, _)| name.clone()));
+            muru_controller::commands::over_base(base, env)
+        }
+        None => env,
+    };
+
     let mut spec = HostSpec {
         python,
         pythonpath,
         pycache_prefix: None,
         bytecode: None,
-        clean_env: false,
+        clean_env: base.is_some(),
         development: !args.allow_public,
         app: resolved.entrypoint.clone(),
         name: Some(label.to_owned()),
@@ -4245,7 +4331,7 @@ fn host_spec(
         memory,
         cgroup: serve.and_then(serve::Mode::cgroup),
         env,
-        shown_env: resolved.env.keys().cloned().collect(),
+        shown_env,
         identity: None,
         sendfile_roots: muru_config::worker_root_paths(
             &resolved.sendfile_roots,
@@ -4279,6 +4365,7 @@ async fn error_policy(resolved: &Resolved) -> anyhow::Result<Arc<muru_edge::erro
     }
 
     let policy = muru_edge::errors::ErrorPolicy::load(
+        "the project",
         &muru_controller::daemon::error_pages_message(
             &resolved.error_pages,
             Some(&resolved.project),
@@ -4957,6 +5044,7 @@ async fn run_with(
     let served = Arc::new(run_admin::Served {
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
+        base: resolved.serving.start.base(),
         file: args.settings_file.clone(),
     });
 
@@ -5256,6 +5344,12 @@ async fn run_with(
     }
 
     for line in places::lines(&resolved.places) {
+        muru_common::muru_println!("{line}");
+    }
+
+    // Issue 1052: a clean environment is said, with how much was passed.
+
+    if let Some(line) = resolved.serving.start.line() {
         muru_common::muru_println!("{line}");
     }
 

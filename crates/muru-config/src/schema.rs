@@ -155,6 +155,11 @@ struct LocalFile {
     /// to this file's directory or a place reference, or a table with
     /// `path`, `create` and `mode`.
     places: Option<std::collections::BTreeMap<String, crate::places::Binding>>,
+    /// The values of the project's named values on this machine, by
+    /// name, over `[tool.muru.run.vars]`: text in which `${place:NAME}`
+    /// is a place's absolute path, `${var:NAME}` another named value and
+    /// `$$` a `$`.
+    vars: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The `[build]` table of muru.local.toml.

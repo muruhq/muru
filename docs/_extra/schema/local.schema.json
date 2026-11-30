@@ -148,6 +148,11 @@
           "description": "What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone).",
           "type": "string"
         },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with.",
+          "type": "boolean"
+        },
         "compression": {
           "default": true,
           "description": "Whether responses are compressed; `false` is `--no-compression`. Not used by a detour, whose responses the daemon's edge compresses.",
@@ -188,6 +193,13 @@
           "$ref": "#/$defs/RunPort",
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
+        },
+        "pass_env": {
+          "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "places": {
           "additionalProperties": {
@@ -258,6 +270,13 @@
         "tracing": {
           "$ref": "#/$defs/Tracing",
           "description": "Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's."
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -330,6 +349,13 @@
     "tracing": {
       "$ref": "#/$defs/Tracing",
       "description": "Tracing with wrapture for this machine's runs, in place of the project's `tracing`."
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The values of the project's named values on this machine, by name, over `[tool.muru.run.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+      "type": "object"
     }
   },
   "title": "muru.local.toml",

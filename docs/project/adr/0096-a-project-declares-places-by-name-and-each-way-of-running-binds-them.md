@@ -155,3 +155,8 @@ Issue 1030, following 1027 (a relative directory that leaves the
 source). Sections 4.9, 8.7 and 13.8, appendices C and D. A value built
 from a place and other text is issue 1031. Left out: a Python accessor
 for the places, which waits for a need.
+
+ADR 0099 declares values by name in the same way, set beside each
+table that binds places, and makes what resolves named places a core
+that both use (`muru_config::named`). Nothing of this record's
+decision changes.

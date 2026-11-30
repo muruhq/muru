@@ -1000,6 +1000,7 @@ message EnvEntry {
   bool as_file = 5;                 // deliver the secret as a file named by NAME_FILE
   string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
   string template = 7;              // the template the value is built from, otherwise empty
+  string input = 8;                 // the input of a command whose value it is; a release's own variable takes none
 }
 
 message ListReleasesRequest {

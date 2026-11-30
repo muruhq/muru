@@ -303,6 +303,17 @@ MODEL_CACHE = { template = "${place:models}/cache" }
 PATH = { template = "${place:tools}/bin:${env:PATH}" }
 ```
 
+A [command line](environment.md#command-lines) names a place the same
+way, in any argument of a command's `run`, a service's `command` or a
+managed server's `command`:
+
+```toml
+[tool.muru.services.thumbnailer]
+command = ["thumbnailer", "--cache", "${place:data}/thumbs"]
+```
+
+A place named there counts as used, like one an `env` value names.
+
 ## Making the directory
 
 A place's directory must exist when the release starts. A missing one
@@ -357,3 +368,20 @@ place reports   /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b4
 
 `muructl run --print-config` and `muructl serve --print-config` show
 the bindings in force and where each came from.
+
+## A value built from a place
+
+A directory in a place that several settings name is declared once as
+a [named value](environment.md#named-values) and referred to as
+`${var:NAME}`:
+
+```toml
+[tool.muru.vars]
+workers_dir = "${place:data}/workers"
+
+[tool.muru.services.worker]
+command = ["worker", "--state", "${var:workers_dir}"]
+
+[tool.muru.env]
+WORKERS_DIR = { template = "${var:workers_dir}" }
+```

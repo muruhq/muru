@@ -59,7 +59,7 @@ def test_a_release_starts_from_a_clean_environment(tmp_path: Path) -> None:
         # A managed server, the same.
 
         daemon.muructl("drain", "shop@r1")
-        command = [sys.executable, "server.py", "--bind", "{bind}"]
+        command = [sys.executable, "server.py", "--bind", "${server:bind}"]
         deployed = daemon.muructl(
             "deploy",
             "legacy",

@@ -607,6 +607,9 @@ pub struct Served {
     pub interpreter: Mutex<(PathBuf, Option<PathBuf>)>,
     /// The project's environment variables.
     pub env: Vec<(String, String)>,
+    /// What the application's processes start from when the environment
+    /// is clean (issue 1052); none when the run passes its own on.
+    pub base: Option<Vec<(String, String)>>,
     /// The project settings file muructl serve was given, read in place
     /// of the one beside the code.
     pub file: Option<PathBuf>,
@@ -637,6 +640,7 @@ impl RunState {
             python,
             pythonpath,
             env: self.served.env.clone(),
+            base: self.served.base.clone(),
             file: self.served.file.clone(),
             places: self.places.clone(),
         }

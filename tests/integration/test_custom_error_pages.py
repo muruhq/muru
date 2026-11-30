@@ -55,6 +55,20 @@ def shop_copy(base: Path) -> Path:
     return copy
 
 
+# The release's page, for an error after an application was chosen.
+
+NOT_FOUND_PAGE = "release {{ status }} {{ reason }} {{ path }} by {{ app }}@{{ release }}"
+
+# A host's page that uses every value of the request, with branches for
+# the two that are none before an application is chosen.
+
+NO_ROUTE_PAGE = (
+    "no route on {{ host }}{{ path }} ({{ request_id }}): {{ method }} {{ url }}, "
+    "{{ scheme }}, {{ query }}{% if app %}, {{ app }}{% endif %}"
+    "{% if retry_after %}, later{% endif %}"
+)
+
+
 @pytest.fixture(scope="module")
 def site(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Daemon]:
     """A daemon serving the shop with pages at every level."""
@@ -75,8 +89,8 @@ error_override = {{ statuses = [401, 404, 500], when = 'html_only' }}
 [app.shop.release.r1.error_pages]
 "503:maintenance" = {{ file = 'pages/maintenance.html' }}
 500 = {{ path = '/error-page' }}
-401 = {{ template = 'release {{status}} {{title}}' }}
-404 = {{ template = 'release {{status}} {{reason}} {{path}}', content_type = 'text/plain' }}
+401 = {{ template = 'release {{{{ status }}}} {{{{ title }}}}' }}
+404 = {{ template = '{NOT_FOUND_PAGE}', content_type = 'text/plain' }}
 
 [app.shop.release.r1.maintenance]
 exempt_paths = ['/health']
@@ -92,7 +106,7 @@ default = true
 names = ['bare.test']
 
 [host.bare.error_pages."404:no_route"]
-template = 'no route on {{host}}{{path}} ({{request_id}})'
+template = '{NO_ROUTE_PAGE}'
 content_type = 'text/plain'
 
 [[route]]
@@ -107,7 +121,7 @@ app = 'shop'
 error_override = {{ statuses = [404], when = 'all' }}
 
 [route.error_pages]
-500 = {{ template = '<p>route {{status}} {{reason}} {{path}}</p>' }}
+500 = {{ template = '<p>route {{{{ status }}}} {{{{ reason }}}} {{{{ path }}}} {{status}}</p>' }}
 404 = {{ path = '/error-fail' }}
 
 [[route]]
@@ -146,14 +160,20 @@ def test_a_host_page_answers_what_the_host_refuses(site: Daemon) -> None:
     assert response.header("Content-Type") == "text/plain"
     assert response.header("Cache-Control") == "no-store"
     request_id = response.header("X-Request-ID")
-    assert response.body.decode() == f"no route on bare.test/missing ({request_id})"
+
+    # Every value of the request is given; no application was chosen, so
+    # app is none, and the response has no Retry-After.
+
+    assert response.body.decode() == (
+        f"no route on bare.test/missing ({request_id}): GET http://bare.test/missing?x=1, http, x=1"
+    )
 
     # A status:reason page is only for that reason: the host's 404 page
     # does not answer the override's 404s, which the release's does.
 
     response = call(site.port, "/app/status/404", host="bare.test", headers={"Accept": "text/html"})
     assert response.status == 404
-    assert response.body.decode() == "release 404 error_override /app/status/404"
+    assert response.body.decode() == "release 404 error_override /app/status/404 by shop@r1"
 
 
 def test_the_override_replaces_the_applications_own_error_page(site: Daemon) -> None:
@@ -163,7 +183,7 @@ def test_the_override_replaces_the_applications_own_error_page(site: Daemon) -> 
     response = call(site.port, "/status/404", headers={"Accept": "text/html"})
     assert response.status == 404
     assert response.header("Content-Type") == "text/plain"
-    assert response.body.decode() == "release 404 error_override /status/404"
+    assert response.body.decode() == "release 404 error_override /status/404 by shop@r1"
 
     response = call(site.port, "/status/404?body=json", headers={"Accept": "application/json"})
     assert response.status == 404
@@ -199,7 +219,7 @@ def test_not_json_keeps_json_documents(site: Daemon) -> None:
 
     response = call(site.port, "/api/status/404?body=html")
     assert response.status == 404
-    assert response.body.decode() == "release 404 error_override /api/status/404"
+    assert response.body.decode() == "release 404 error_override /api/status/404 by shop@r1"
 
 
 def test_an_application_path_serves_the_page_with_the_errors_status(site: Daemon) -> None:
@@ -229,7 +249,10 @@ def test_a_route_page_wins_over_the_releases(site: Daemon) -> None:
     response = call(site.port, "/plain/error")
     assert response.status == 500
     assert response.header("Content-Type") == "text/html; charset=utf-8"
-    assert response.body.decode() == "<p>route 500 app_error /plain/error</p>"
+
+    # Values are escaped in an HTML page, and a single brace is text.
+
+    assert response.body.decode() == "<p>route 500 app_error &#x2f;plain&#x2f;error {status}</p>"
 
 
 def test_a_failing_handler_leaves_the_built_in_page(site: Daemon) -> None:
@@ -327,6 +350,25 @@ names = ['extra.test']
     )
     assert "exactly one of file, template and path" in refused(
         "error_pages = { 404 = { template = 'x', path = '/x' } }"
+    )
+
+    # A template is compiled when it is applied: one that is not well
+    # formed, names a value a page does not have, even in a branch, or
+    # reaches for another template is refused with its page and line.
+
+    assert "host extra: error_pages: 404: template: line 1: syntax error" in refused(
+        "error_pages = { 404 = { template = '{{ status }' } }"
+    )
+    assert (
+        "error_pages: 503:maintenance: template: line 2: retry_afte is not a value a page has, "
+        "which are status, title, reason, description, request_id, retry_after, host, path, "
+        "method, scheme, query, url, app, release"
+    ) in refused(
+        """error_pages = { '503:maintenance' = { template = '''{{ title }}
+{% if reason == "maintenance" %}{{ retry_afte }}{% endif %}''' } }"""
+    )
+    assert "error_pages: 404: template: line 1: {% include %} is not a tag a page has" in refused(
+        "error_pages = { 404 = { template = '{% include \"other\" %}' } }"
     )
 
     # A relative file is taken from the applied file's directory, where

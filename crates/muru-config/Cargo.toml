@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 jiff = { workspace = true }
+muru-common = { workspace = true, features = ["pages"] }
 regex = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }

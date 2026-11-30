@@ -129,7 +129,8 @@ impl RunServices {
     }
 
     /// What a service starts from: what a command of the project runs
-    /// with, over muructl's own environment, in the project's directory,
+    /// with, over muructl's own environment, or over the clean one's
+    /// base alone (section 8.7.4), in the project's directory,
     /// with `python` as its first word standing for the interpreter the
     /// application is served with.
     fn setting(
@@ -140,9 +141,14 @@ impl RunServices {
     ) -> Result<Setting, String> {
         let (places, mut unset) = crate::places::variables(&context.places);
         unset.push(muru_controller::host::WORKER_ID_VARIABLE.to_owned());
-        let mut base: Vec<(String, String)> = std::env::vars()
-            .filter(|(variable, _)| !unset.contains(variable))
-            .collect();
+
+        let mut base: Vec<(String, String)> = match context.base {
+            Some(_) => Vec::new(),
+            None => std::env::vars()
+                .filter(|(variable, _)| !unset.contains(variable))
+                .collect(),
+        };
+
         base.extend(muru_controller::commands::environment(
             context.env.clone(),
             &muru_controller::commands::Interpreter {
@@ -150,7 +156,7 @@ impl RunServices {
                 runtime: context.pythonpath.as_deref(),
                 pycache: None,
                 bytecode: None,
-                base: None,
+                base: context.base.as_deref(),
                 places: &places,
             },
             &context.app,
@@ -158,16 +164,17 @@ impl RunServices {
             &context.project,
         ));
 
-        // Issues 1030 and 1031: the service's own table over what it
-        // starts from, its places and templates among it. A secret is
-        // resolved by a daemon from its stores, and there is none here:
-        // the value comes in the environment muructl has.
+        // Issues 1030, 1031 and 1039: the service's own table over what
+        // it starts from, its places among it, with its templates and
+        // those of its command line resolved for each instance. A secret
+        // is resolved by a daemon from its stores, and there is none
+        // here: the value comes in the environment muructl has.
 
-        let env = crate::places::env_over(
+        let (specs, env) = crate::places::env_read(
+            muru_config::templates::Scope::SERVICE,
             &table.env,
             &context.project,
             &context.places,
-            &base,
             &|variable| {
                 format!(
                     "env.{variable} is a secret reference, which a daemon resolves; here the                      variable is given in the environment muructl is started with"
@@ -176,7 +183,23 @@ impl RunServices {
         )?;
 
         let mut table = table.clone();
-        table.command = muru_controller::commands::with_interpreter(table.command, &context.python);
+
+        // Each word of the command is a template, so the interpreter's
+        // path is written as one that is taken as it is.
+
+        table.command = muru_controller::commands::with_interpreter(
+            table.command,
+            Path::new(&muru_config::templates::literal(
+                &context.python.display().to_string(),
+            )),
+        );
+
+        let templates = muru_controller::services::Templates::of(
+            &table,
+            &specs,
+            std::collections::BTreeSet::new(),
+            &context.places.of(&context.project),
+        )?;
 
         // A required service that never comes up has to end the
         // container, so it gives up where another would go on trying.
@@ -206,19 +229,24 @@ impl RunServices {
             }
         }));
 
-        Ok(Setting {
+        let setting = Setting {
             name: name.to_owned(),
             table,
             dirs: HostDirs::together(&self.run_dir.join(name)),
             cwd,
             base,
             env,
+            templates: Arc::new(templates),
             identity: None,
             log: PathBuf::new(),
             relays: None,
             owner: None,
             sink: Some(sink),
-        })
+        };
+
+        setting.check()?;
+
+        Ok(setting)
     }
 
     /// Whether a service is started when it is begun: it starts

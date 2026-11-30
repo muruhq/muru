@@ -31,6 +31,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `secrets` | table, {ref}`[secrets] <config-daemon-secrets>` |  | Secret stores. |
 | `shutdown` | table, {ref}`[shutdown] <config-daemon-shutdown>` |  | What SIGTERM means to the daemon, and how a shutdown runs. |
 | `tools` | table, {ref}`[tools] <config-daemon-tools>` |  | uv and interpreter installs. |
+| `vars` | table of strings |  | Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name. |
 
 (config-daemon-client-class)=
 ## `[[client_class]]`
@@ -133,7 +134,7 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute. |
 | `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
-| `template` | string |  | A template the edge renders, with `{status}`, `{title}`, `{reason}`, `{description}`, `{request_id}`, `{retry_after}`, `{host}` and `{path}` filled in. |
+| `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-daemon-events)=
 ## `[events]`
@@ -354,7 +355,7 @@ One `[secrets.store.NAME]` table.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `command` | array of strings |  | For an exec store, the command and arguments, with `{key}` where the key goes. |
+| `command` | array of strings |  | For an exec store, the command and arguments, with `${store:key}` where the key goes; `$$` is a `$`, and any other `$` is refused. |
 | `kind` | string | `""` | `file`, `env` or `exec`. |
 | `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. |
 | `timeout` | string | `"5s"` | For an exec store, how long the command may take. |

@@ -351,7 +351,7 @@
           "type": "string"
         },
         "template": {
-          "description": "A template the edge renders, with `{status}`, `{title}`, `{reason}`, `{description}`, `{request_id}`, `{retry_after}`, `{host}` and `{path}` filled in.",
+          "description": "A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied.",
           "type": "string"
         }
       },
@@ -952,7 +952,7 @@
       "description": "One `[secrets.store.NAME]` table.",
       "properties": {
         "command": {
-          "description": "For an exec store, the command and arguments, with `{key}` where the key goes.",
+          "description": "For an exec store, the command and arguments, with `${store:key}` where the key goes; `$$` is a `$`, and any other `$` is refused.",
           "items": {
             "type": "string"
           },
@@ -1179,6 +1179,13 @@
     "tools": {
       "$ref": "#/$defs/Tools",
       "description": "uv and interpreter installs."
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
+      "type": "object"
     }
   },
   "title": "The daemon's configuration",

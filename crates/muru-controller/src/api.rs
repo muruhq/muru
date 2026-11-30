@@ -3957,7 +3957,8 @@ impl Service {
             if let Action::SetAppIdentity { app, .. }
             | Action::SetAppPriority { app, .. }
             | Action::SetAppData { app, .. }
-            | Action::SetAppPlaces { app, .. } = &change.action
+            | Action::SetAppPlaces { app, .. }
+            | Action::SetAppVars { app, .. } = &change.action
                 && !prepared.apps.contains(app)
                 && !prepared.settings.iter().any(|kept| &kept.name == app)
                 && let Ok(kept) = store.app(app)
@@ -3996,6 +3997,9 @@ impl Service {
                     .map(|()| "set".to_owned()),
                 Action::SetAppPlaces { app, places } => {
                     store.set_app_places(app, places).map(|()| "set".to_owned())
+                }
+                Action::SetAppVars { app, vars } => {
+                    store.set_app_vars(app, vars).map(|()| "set".to_owned())
                 }
                 Action::Deploy {
                     app,
@@ -4039,7 +4043,7 @@ impl Service {
         crate::places::prepare_release(
             &self.handle.info.locations.state.path,
             store,
-            &self.handle.info.places.read().expect("places poisoned"),
+            &self.handle.info.shared.read().expect("shared poisoned"),
             app,
             id,
             spec,
@@ -4382,7 +4386,8 @@ impl Service {
                         kept.uploads_dir.as_deref(),
                     )
                 })
-                .and_then(|()| store.set_app_places(&kept.name, &kept.places));
+                .and_then(|()| store.set_app_places(&kept.name, &kept.places))
+                .and_then(|()| store.set_app_vars(&kept.name, &kept.vars));
 
             if let Err(why) = restored {
                 tracing::warn!(%why, "restoring {} after a failed apply failed", kept.name);
@@ -5261,7 +5266,7 @@ fn planned_templates(
     let places = crate::places::release_places(
         &handle.info.locations.state.path,
         &handle.store,
-        &handle.info.places.read().expect("places poisoned"),
+        &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
         spec,
@@ -5307,7 +5312,7 @@ fn planned_templates(
         app,
         id,
         &spec.source,
-        &place,
+        &places.of(&spec.source),
     )
     .into_iter()
     .collect()

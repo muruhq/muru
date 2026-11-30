@@ -17,6 +17,12 @@
 //! daemon's machine-wide ones, resolved to directories for one start,
 //! made where a place asks for it, and given to the release's processes
 //! as `MURU_PLACE_NAME`.
+//!
+//! So are its named values (issue 1042, ADR 0099): a var may be built
+//! from a place, so the two are resolved together for a start, by one
+//! function for the daemon, `muructl run` and `muructl serve`
+//! (`with_names`), and a template takes both from the result
+//! (`Places::of`).
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -48,9 +54,30 @@ pub struct Places {
     pub owner: Option<u32>,
     /// The release's named places (issue 1030), resolved.
     pub named: BTreeMap<String, Named>,
-    /// Why the named places could not be resolved, when they could not:
-    /// the release then has none, and does not start.
+    /// The release's named values (issue 1042), resolved against the
+    /// places: what `${var:NAME}` stands for in its templates.
+    pub vars: BTreeMap<String, String>,
+    /// Why the named places or the named values could not be resolved,
+    /// when they could not: the release then has none, and does not
+    /// start.
     pub unresolved: Option<String>,
+}
+
+/// A release's places and vars as its templates take them
+/// (`templates::Names`), a relative place taken from its source.
+pub struct Of<'a> {
+    places: &'a Places,
+    source: &'a Path,
+}
+
+impl muru_config::templates::Names for Of<'_> {
+    fn place(&self, by: &str, reference: &str) -> Result<String, String> {
+        self.places.env_value(self.source, by, reference)
+    }
+
+    fn var(&self, by: &str, name: &str) -> Result<String, String> {
+        self.places.var_value(by, name)
+    }
 }
 
 impl Places {
@@ -73,6 +100,28 @@ impl Places {
         }
 
         self
+    }
+
+    /// The places with a release's vars resolved against them, or with
+    /// why they could not be.
+    pub fn with_vars(mut self, vars: Result<BTreeMap<String, String>, String>) -> Self {
+        match vars {
+            Ok(vars) => self.vars = vars,
+            Err(error) => {
+                self.unresolved.get_or_insert(error);
+            }
+        }
+
+        self
+    }
+
+    /// What the templates of a release whose source is `source` take
+    /// their places and vars from.
+    pub fn of<'a>(&'a self, source: &'a Path) -> Of<'a> {
+        Of {
+            places: self,
+            source,
+        }
     }
 
     /// The media part, the one part ever served.
@@ -113,72 +162,216 @@ impl Places {
             return Err(error.clone());
         }
 
+        self.path(source, place)
+            .map_err(|error| format!("env {variable}: {error}"))
+    }
+
+    /// The absolute path of a place, or of a directory in it, by its
+    /// reference, or why it has none.
+    pub fn path(&self, source: &Path, place: &str) -> Result<String, String> {
         muru_config::places::Place::parse_any(place, Some(source))
             .and_then(|place| place.resolve(source, &self.provided()))
             .map(|path| path.display().to_string())
-            .map_err(|error| format!("env {variable}: {error}"))
     }
+
+    /// The value of a var a template of `variable` names (issue 1042).
+    pub fn var_value(&self, variable: &str, name: &str) -> Result<String, String> {
+        if let Some(error) = &self.unresolved {
+            return Err(error.clone());
+        }
+
+        self.vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("env {variable}: var {name:?} is not declared"))
+    }
+}
+
+/// Where a place with no directory is bound and a var with no value is
+/// set, each given its name, as one way of running says it.
+#[derive(Clone, Copy)]
+pub struct How<'a> {
+    /// Where a place is bound.
+    pub place: &'a dyn Fn(&str) -> String,
+    /// Where a var is set.
+    pub var: &'a dyn Fn(&str) -> String,
+}
+
+/// The places with a release's named places and its vars resolved
+/// against them (issues 1030 and 1042), or with why they could not be:
+/// the one resolution for the daemon, `muructl run` and `muructl serve`.
+/// The places come first, with those the vars in force name counted as
+/// used, and then the vars, whose values may hold a place's path.
+pub fn with_names(
+    places: Places,
+    source: &Path,
+    named: &muru_config::places::Sources<'_>,
+    vars: &muru_config::vars::Sources<'_>,
+    how: How<'_>,
+) -> Places {
+    let of_vars = muru_config::vars::places(vars, how.var);
+
+    let used: Vec<(String, String)> = named
+        .used
+        .iter()
+        .cloned()
+        .chain(
+            of_vars
+                .iter()
+                .flatten()
+                .filter(|(_, place)| muru_config::places::env_place_name(place).is_some())
+                .cloned(),
+        )
+        .collect();
+
+    // With the vars not resolved, the places they name are not known,
+    // so a bound place is not called unused: the vars' own refusal says
+    // what is wrong.
+
+    let resolved = muru_config::places::resolve_named(
+        &muru_config::places::Sources {
+            used: &used,
+            refuse_unused: named.refuse_unused && of_vars.is_ok(),
+            ..*named
+        },
+        source,
+        &places.provided(),
+        how.place,
+    );
+    let places = places.with_named(resolved);
+
+    if places.unresolved.is_some() {
+        return places;
+    }
+
+    let values = of_vars.and_then(|_| {
+        muru_config::vars::resolve(vars, &|_, place| places.path(source, place), how.var)
+    });
+
+    places.with_vars(values)
 }
 
 /// The places a release's settings refer to by name (issue 1030), each
 /// with the setting that does: its file hint roots and its mounts', its
-/// static entries, and the `env` values of the release, its services and
-/// its commands.
+/// static entries, and the `env` values and the command lines of the
+/// release, its services and its commands.
 pub fn uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
-    use muru_config::places::{env_place_name, used_name};
+    names_used(spec, Family::Places)
+}
+
+/// The vars a release's templates refer to (issue 1042), each with the
+/// setting that does: the `env` templates and the command lines of the
+/// release, its services and its commands.
+pub fn var_uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
+    names_used(spec, Family::Vars)
+}
+
+/// Which kind of name a walk of a release's settings looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Places,
+    Vars,
+}
+
+impl Family {
+    /// The names of the kind a text names when it is read as a
+    /// template: for places, those that are no place Muru provides.
+    fn in_text(self, text: &str) -> Vec<String> {
+        match self {
+            Family::Places => named_places(muru_config::templates::places_in(text)),
+            Family::Vars => muru_config::templates::vars_in(text),
+        }
+    }
+}
+
+/// The named places among the places a setting names, each written
+/// `NAME` or `NAME:SUBDIR`.
+fn named_places(places: Vec<String>) -> Vec<String> {
+    places
+        .iter()
+        .filter_map(|place| muru_config::places::env_place_name(place))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The one walk of a release's settings for the names of a kind they
+/// refer to: what only a place is named by (a root, a static entry),
+/// then every `env` table and every command line, which name places and
+/// vars alike.
+fn names_used(spec: &ReleaseSpec, family: Family) -> Vec<(String, String)> {
+    use muru_config::places::used_name;
 
     let mut uses = Vec::new();
-    let mut add = |setting: String, name: Option<&str>| {
-        if let Some(name) = name {
-            uses.push((setting, name.to_owned()));
+    let mut add = |setting: String, names: Vec<String>| {
+        uses.extend(names.into_iter().map(|name| (setting.clone(), name)));
+    };
+    let root = |root: &String| used_name(root).map(str::to_owned).into_iter().collect();
+
+    if family == Family::Places {
+        for entry in &spec.sendfile_roots {
+            add("sendfile_roots".to_owned(), root(entry));
         }
+
+        for mount in &spec.mounts {
+            for entry in &mount.sendfile_roots {
+                add(format!("mount {}: sendfile_roots", mount.name), root(entry));
+            }
+        }
+
+        for entry in &spec.static_dirs {
+            if let Some(crate::model::Within::Place(name)) = &entry.within {
+                add(format!("static {}", entry.path), vec![name.clone()]);
+            }
+        }
+    }
+
+    let of_entry = |entry: &crate::model::EnvSpec| match family {
+        Family::Places => named_places(entry.places()),
+        Family::Vars => entry.vars(),
+    };
+    let of_value = |value: &muru_config::EnvValue| match family {
+        Family::Places => named_places(value.places()),
+        Family::Vars => value.vars(),
     };
 
-    for root in &spec.sendfile_roots {
-        add("sendfile_roots".to_owned(), used_name(root));
-    }
-
-    for mount in &spec.mounts {
-        for root in &mount.sendfile_roots {
-            add(
-                format!("mount {}: sendfile_roots", mount.name),
-                used_name(root),
-            );
-        }
-    }
-
-    for entry in &spec.static_dirs {
-        if let Some(crate::model::Within::Place(name)) = &entry.within {
-            add(format!("static {}", entry.path), Some(name));
-        }
-    }
-
     for entry in &spec.env {
-        for place in entry.places() {
-            add(format!("env {}", entry.name), env_place_name(&place));
-        }
+        add(format!("env {}", entry.name), of_entry(entry));
     }
+
+    // Issue 1039: a name an argument of a command line refers to is
+    // used as one a variable's template refers to is.
 
     for (service, table) in &spec.services {
         for (variable, value) in &table.env {
-            for place in value.places() {
-                add(
-                    format!("service {service}: env {variable}"),
-                    env_place_name(&place),
-                );
-            }
+            add(
+                format!("service {service}: env {variable}"),
+                of_value(value),
+            );
+        }
+
+        for (key, _, text) in table.texts() {
+            add(format!("service {service}: {key}"), family.in_text(text));
         }
     }
 
     for command in &spec.commands {
         for entry in &command.env {
-            for place in entry.places() {
-                add(
-                    format!("command {}: env {}", command.name, entry.name),
-                    env_place_name(&place),
-                );
-            }
+            add(
+                format!("command {}: env {}", command.name, entry.name),
+                of_entry(entry),
+            );
         }
+
+        for argument in &command.run {
+            add(
+                format!("command {}: run", command.name),
+                family.in_text(argument),
+            );
+        }
+    }
+
+    for argument in spec.http.iter().flat_map(|http| &http.command) {
+        add("command".to_owned(), family.in_text(argument));
     }
 
     uses
@@ -200,38 +393,111 @@ pub fn app_bindings(app: &crate::model::App) -> Result<Bindings, String> {
     Ok(bound)
 }
 
+/// An application's vars as its record keeps them (issue 1042).
+pub fn app_vars(app: &crate::model::App) -> Result<muru_config::vars::Settings, String> {
+    let mut set = muru_config::vars::Settings::new();
+    muru_config::vars::set(&mut set, &app.vars, &format!("[app.{}.vars]", app.name))?;
+
+    Ok(set)
+}
+
+/// Where an application's var is set under the daemon, as the refusal
+/// of one with no value says it.
+pub fn how_to_set(app: &str, var: &str) -> String {
+    format!(
+        "[app.{app}.vars] in a file muructl apply reads ({var} = \"VALUE\"), or [vars] in the \
+         daemon's configuration file"
+    )
+}
+
+/// What the daemon's own file gives every application: its
+/// machine-wide places and vars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shared {
+    /// The `[places]` table.
+    pub places: Bindings,
+    /// The `[vars]` table (issue 1042).
+    pub vars: muru_config::vars::Settings,
+}
+
+impl Shared {
+    /// The machine-wide places and vars by themselves, for what belongs
+    /// to no application: a node's own service, whose templates may name
+    /// them alone.
+    pub fn resolved(&self) -> Places {
+        let places = Places {
+            named: shared_named(&self.places),
+            ..Places::default()
+        };
+
+        let vars = shared_vars(&self.vars, &places.named);
+
+        places.with_vars(vars)
+    }
+}
+
+/// The daemon's machine-wide vars resolved by themselves (issue 1042):
+/// each refers to other machine-wide vars and to the machine-wide
+/// places `named` alone, so that it has a value with no release. This is
+/// what the daemon checks its own `[vars]` table with.
+pub fn shared_vars(
+    shared: &muru_config::vars::Settings,
+    named: &BTreeMap<String, Named>,
+) -> Result<BTreeMap<String, String>, String> {
+    // A var of another table is said here in the table's own terms: no
+    // project declares a machine-wide var.
+
+    for (name, var) in shared {
+        let other = muru_config::templates::vars_in(&var.value)
+            .into_iter()
+            .find(|other| !shared.contains_key(other));
+
+        if let Some(other) = other {
+            return Err(format!(
+                "[vars] var {name}: ${{var:{other}}} names no var of this table; a machine-wide \
+                 var refers to other machine-wide vars and to the daemon's [places] alone"
+            ));
+        }
+    }
+
+    let none = BTreeMap::new();
+    let used: Vec<(String, String)> = shared
+        .keys()
+        .map(|name| ("[vars]".to_owned(), name.clone()))
+        .collect();
+
+    muru_config::vars::resolve(
+        &muru_config::vars::Sources {
+            declared: &none,
+            bound: shared,
+            shared: None,
+            used: &used,
+            refuse_unused: false,
+        },
+        &|_, reference| {
+            let place = reference.trim_end_matches(':');
+
+            named
+                .get(place)
+                .map(|place| place.path.display().to_string())
+                .ok_or_else(|| {
+                    format!(
+                        "${{place:{place}}} names no place of the daemon's [places] table; a \
+                         machine-wide var cannot refer to a place an application alone has"
+                    )
+                })
+        },
+        &|_| "the daemon's [vars] table".to_owned(),
+    )
+    .map_err(|error| format!("[vars] {error}"))
+}
+
 /// Where an application's place is bound under the daemon, as the
 /// refusal of an unbound one says it.
 pub fn how_to_bind(app: &str, place: &str) -> String {
     format!(
         "[app.{app}.places] in a file muructl apply reads ({place} = \"DIR\"), or [places] in \
          the daemon's configuration file"
-    )
-}
-
-/// Resolve a release's named places under the daemon (issue 1030): what
-/// its source declares, bound by its application's table over the
-/// machine-wide places, against the places Muru provides it.
-pub fn resolve_named(
-    app: &str,
-    spec: &ReleaseSpec,
-    bound: &Bindings,
-    shared: &Bindings,
-    provided: &Provided<'_>,
-) -> Result<BTreeMap<String, Named>, String> {
-    let how = |name: &str| how_to_bind(app, name);
-
-    muru_config::places::resolve_named(
-        &muru_config::places::Sources {
-            declared: &spec.places,
-            bound,
-            shared: Some(shared),
-            used: &uses(spec),
-            refuse_unused: false,
-        },
-        &spec.source,
-        provided,
-        &how,
     )
 }
 
@@ -532,7 +798,7 @@ pub fn check_release(spec: &ReleaseSpec, places: &Places) -> Result<(), String> 
 pub fn release_places(
     state: &Path,
     store: &crate::store::Store,
-    shared: &Bindings,
+    shared: &Shared,
     app: &str,
     id: &str,
     spec: &ReleaseSpec,
@@ -547,12 +813,42 @@ pub fn release_places(
         ..Places::default()
     };
 
-    let named = record
-        .as_ref()
-        .map_or_else(|| Ok(Bindings::new()), app_bindings)
-        .and_then(|bound| resolve_named(app, spec, &bound, shared, &places.provided()));
+    // The application's own tables, over the machine-wide ones.
 
-    places.with_named(named)
+    let bound = record
+        .as_ref()
+        .map_or_else(|| Ok(Bindings::new()), app_bindings);
+    let set = record
+        .as_ref()
+        .map_or_else(|| Ok(muru_config::vars::Settings::new()), app_vars);
+
+    let (bound, set) = match (bound, set) {
+        (Ok(bound), Ok(set)) => (bound, set),
+        (Err(error), _) | (_, Err(error)) => return places.with_named(Err(error)),
+    };
+
+    with_names(
+        places,
+        &spec.source,
+        &muru_config::places::Sources {
+            declared: &spec.places,
+            bound: &bound,
+            shared: Some(&shared.places),
+            used: &uses(spec),
+            refuse_unused: false,
+        },
+        &muru_config::vars::Sources {
+            declared: &spec.vars,
+            bound: &set,
+            shared: Some(&shared.vars),
+            used: &var_uses(spec),
+            refuse_unused: false,
+        },
+        How {
+            place: &|name| how_to_bind(app, name),
+            var: &|name| how_to_set(app, name),
+        },
+    )
 }
 
 /// What a release's creation does with its places under the daemon:
@@ -564,7 +860,7 @@ pub fn release_places(
 pub fn prepare_release(
     state: &Path,
     store: &crate::store::Store,
-    shared: &Bindings,
+    shared: &Shared,
     app: &str,
     id: &str,
     spec: &ReleaseSpec,
@@ -961,6 +1257,167 @@ mod tests {
             ]
         );
         assert!(Places::default().variables().is_empty());
+    }
+
+    #[test]
+    fn a_releases_vars_are_resolved_with_its_places_and_its_templates_take_both() {
+        use muru_config::templates::Names as _;
+
+        let places = || Places {
+            data: Some(DataDirs::new(PathBuf::from("/srv/data/shop"), None, None)),
+            ..Places::default()
+        };
+        let how = How {
+            place: &|name| format!("--place {name}=DIR"),
+            var: &|name| format!("--var {name}=VALUE"),
+        };
+
+        let declared: BTreeMap<String, muru_config::vars::Declaration> = toml::from_str(
+            "queue = 'shop'\nwork_dir = '${place:data}/work/${var:queue}'\n\
+             cache = '${place:scratch}/cache'\nbroker = {}\n",
+        )
+        .unwrap();
+        let mut set = muru_config::vars::Settings::new();
+        let table = BTreeMap::from([("broker".to_owned(), "redis://b".to_owned())]);
+        muru_config::vars::set(&mut set, &table, "--var").unwrap();
+
+        // A place only a var's value names is the release's, as one a
+        // setting names is, and is not a binding nothing uses.
+
+        let mut bound = Bindings::new();
+        muru_config::places::bind(
+            &mut bound,
+            &BTreeMap::from([(
+                "scratch".to_owned(),
+                muru_config::places::Binding::Path("/mnt/scratch".to_owned()),
+            )]),
+            Path::new("/"),
+            "--place",
+            muru_config::places::Paths::Any,
+        )
+        .unwrap();
+
+        let resolve = |set: &muru_config::vars::Settings, used: &[(String, String)]| {
+            with_names(
+                places(),
+                Path::new("/src"),
+                &muru_config::places::Sources {
+                    declared: &BTreeMap::new(),
+                    bound: &bound,
+                    shared: None,
+                    used: &[],
+                    refuse_unused: true,
+                },
+                &muru_config::vars::Sources {
+                    declared: &declared,
+                    bound: set,
+                    shared: None,
+                    used,
+                    refuse_unused: true,
+                },
+                how,
+            )
+        };
+
+        let resolved = resolve(&set, &[]);
+        assert_eq!(resolved.unresolved, None);
+        assert_eq!(resolved.vars["work_dir"], "/srv/data/shop/work/shop");
+        assert_eq!(resolved.vars["cache"], "/mnt/scratch/cache");
+        assert_eq!(resolved.named["scratch"].path, Path::new("/mnt/scratch"));
+
+        // A template takes a var as it takes a place, and no variable
+        // names one.
+
+        let names = resolved.of(Path::new("/src"));
+        assert_eq!(names.var("QUEUE", "queue"), Ok("shop".to_owned()));
+        assert_eq!(
+            names.var("QUEUE", "nope"),
+            Err("env QUEUE: var \"nope\" is not declared".to_owned())
+        );
+        assert!(
+            resolved
+                .variables()
+                .iter()
+                .all(|(_, value)| value != "shop")
+        );
+
+        // What cannot be resolved is why the release has none of either.
+
+        let unset = resolve(&muru_config::vars::Settings::new(), &[]);
+        assert_eq!(
+            unset.unresolved.as_deref(),
+            Some("var broker has no value: set it with --var broker=VALUE")
+        );
+        assert_eq!(
+            unset.of(Path::new("/src")).var("QUEUE", "queue"),
+            Err("var broker has no value: set it with --var broker=VALUE".to_owned())
+        );
+
+        let used = [("env QUEUE".to_owned(), "queu".to_owned())];
+        assert_eq!(
+            resolve(&set, &used).unresolved.as_deref(),
+            Some("env QUEUE: var \"queu\" is not declared; did you mean \"queue\"?")
+        );
+    }
+
+    #[test]
+    fn a_machine_wide_var_is_built_from_machine_wide_vars_and_places_alone() {
+        let mut shared = Shared::default();
+        muru_config::places::bind(
+            &mut shared.places,
+            &BTreeMap::from([(
+                "research".to_owned(),
+                muru_config::places::Binding::Path("/srv/research".to_owned()),
+            )]),
+            Path::new("/"),
+            "[places]",
+            muru_config::places::Paths::Any,
+        )
+        .unwrap();
+
+        let vars = |entries: &[(&str, &str)]| {
+            let table = entries
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            let mut set = muru_config::vars::Settings::new();
+            muru_config::vars::set(&mut set, &table, "[vars]").unwrap();
+            set
+        };
+
+        shared.vars = vars(&[
+            ("broker", "redis://node"),
+            ("index", "${place:research}/index/${var:broker}"),
+        ]);
+
+        // A node's own service takes them, with no release.
+
+        let resolved = shared.resolved();
+        assert_eq!(resolved.unresolved, None);
+        assert_eq!(resolved.vars["index"], "/srv/research/index/redis://node");
+
+        // A place an application alone has, and a var that is not the
+        // table's, give a machine-wide var no value.
+
+        let named = shared_named(&shared.places);
+
+        let error = shared_vars(&vars(&[("work", "${place:data}/work")]), &named).unwrap_err();
+        assert_eq!(
+            error,
+            "[vars] var work: ${place:data} names no place of the daemon's [places] table; a \
+             machine-wide var cannot refer to a place an application alone has"
+        );
+
+        let error = shared_vars(&vars(&[("a", "${var:b}"), ("b", "${var:a}")]), &named);
+        assert_eq!(
+            error.unwrap_err(),
+            "[vars] var a refers to itself: a -> b -> a"
+        );
+        assert_eq!(
+            shared_vars(&vars(&[("a", "${var:queue}")]), &named).unwrap_err(),
+            "[vars] var a: ${var:queue} names no var of this table; a machine-wide var refers \
+             to other machine-wide vars and to the daemon's [places] alone"
+        );
     }
 
     #[test]

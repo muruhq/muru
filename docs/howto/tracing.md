@@ -242,7 +242,9 @@ What it sends events to, its sinks, starts in each worker:
 
 Each worker writes its own output. A file sink names a file per process
 with `{pid}` in its path, as in `path = "traces/trace-{pid}.jsonl"`, and a
-relative path is relative to the configuration file's directory. What a
+relative path is relative to the configuration file's directory. The
+path is a setting of wrapture's configuration file and is written in
+wrapture's form, which Muru passes on as it is. What a
 sink holds is delivered as the worker stops.
 
 ## Beside other instrumentation modules

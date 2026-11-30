@@ -16,7 +16,7 @@ kind = 'env'                        # variables of the daemon's own environment
 
 [secrets.store.vault]
 kind = 'exec'                       # a command that prints the value for a key
-command = ['/usr/local/bin/vault-read', '{key}']
+command = ['/usr/local/bin/vault-read', '${store:key}']
 timeout = '5s'
 ```
 
@@ -34,10 +34,13 @@ muructl secret remove local shop-db-password
 
 An env store takes the value from the daemon's environment, for
 container and CI deployments where the platform injects it. An exec
-store runs the command with `{key}` replaced by the key and takes its
-output, which is how Vault, a cloud secret manager or the 1Password
-command line are adapted; the command's exit status and the timeout
-decide whether the value counts.
+store runs the command with `${store:key}` replaced by the key and
+takes its output, which is how Vault, a cloud secret manager or the
+1Password command line are adapted; the command's exit status and the
+timeout decide whether the value counts. In each word of the command
+`$$` is a `$`, any other `$` is refused when the daemon reads its file,
+and braces are text, so a shell's variable in an argument of `sh -c` is
+written `$$NAME`.
 
 The stores are read from the daemon's configuration file when the daemon
 starts and again on `muructl daemon reload` (or SIGHUP), so a store added
@@ -72,7 +75,8 @@ is written to a file in the daemon's state directory, under
 owner can read, and `NAME_FILE` holds the path, following the
 `NAME_FILE` convention that Docker and many applications use. The file
 is removed when the release's host stops, and written again when it
-starts. A command run with the release gets files of its own, removed
+starts; a release that fails to start leaves none. A command run with
+the release gets files of its own, removed
 when it ends, and a command that is refused before it starts leaves
 none. Values are resolved when the release starts, from the stores as they are then;
 rotating a secret therefore means deploying a new release, which gets

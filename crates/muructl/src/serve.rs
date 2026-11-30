@@ -241,6 +241,12 @@ pub struct ServeArgs {
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
     places: Vec<(String, String)>,
 
+    /// The value of one of the project's named values in the container,
+    /// as NAME=VALUE, over a MURU_SERVE_VAR_NAME variable and the serve
+    /// table's vars. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = crate::parse_var_setting)]
+    vars: Vec<(String, String)>,
+
     /// The most request bodies spooled to disk at once (default 1GB, or the memory headroom when the run directory is in memory under a memory limit).
     #[arg(long, value_name = "SIZE")]
     spool_quota: Option<String>,
@@ -267,6 +273,19 @@ pub struct ServeArgs {
     /// not finished is killed (default 8s).
     #[arg(long, value_name = "DURATION")]
     shutdown_budget: Option<String>,
+
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
+    /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
+    /// what Muru sets, in place of everything the container has.
+    #[arg(long)]
+    clean_env: bool,
+
+    /// A variable a clean environment lets through, by name, or a name
+    /// with a * suffix such as 'AWS_*', in place of MURU_SERVE_PASS_ENV
+    /// and the serve table's pass_env. Repeatable.
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pass_env: Vec<String>,
 
     /// Print the settings that would be used, each with where it came
     /// from, and exit.
@@ -331,6 +350,8 @@ const KEYS: &[(&str, Kind)] = &[
     ("services", Kind::List),
     ("shutdown_delay", Kind::Text),
     ("shutdown_budget", Kind::Text),
+    ("clean_env", Kind::Flag),
+    ("pass_env", Kind::List),
 ];
 
 /// A setting's value.
@@ -441,6 +462,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("access_log_exclude", &args.access_log_exclude),
         ("trusted_proxy", &args.trusted_proxy),
         ("services", &args.services),
+        ("pass_env", &args.pass_env),
     ] {
         if !items.is_empty() {
             layer.insert(key, Value::List(items.clone()));
@@ -452,6 +474,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("factory", args.factory),
         ("no_compression", args.no_compression),
         ("timestamps", args.timestamps),
+        ("clean_env", args.clean_env),
     ] {
         if on {
             layer.insert(key, Value::Flag(true));
@@ -573,10 +596,11 @@ pub struct Mode {
     pub limits: Option<Limits>,
     /// The data and static directories named (issues 849 and 850).
     pub places: crate::places::ServeDirs,
-    /// Where the project's named places are (issue 1030): the serve
-    /// table's, the `MURU_SERVE_PLACE_NAME` variables over them and
-    /// `--place` over both.
-    pub place_bindings: muru_config::places::Bindings,
+    /// Where the project's named places are and what its vars are set
+    /// to (issues 1030 and 1042): the serve table's, the
+    /// `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables over
+    /// them, and `--place` and `--var` over both.
+    pub given: crate::places::Given,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -770,6 +794,12 @@ pub struct CommandSettings {
     /// The project settings file named in place of the one beside the
     /// code.
     pub file: Option<PathBuf>,
+    /// `MURU_SERVE_CLEAN_ENV`, when it is set (issue 1052): serve's
+    /// variable alone, as the command's places and vars are taken, and
+    /// not the serve table's key.
+    pub clean_env: Option<bool>,
+    /// `MURU_SERVE_PASS_ENV`, when it is set.
+    pub pass_env: Option<Vec<String>>,
 }
 
 /// The settings a command takes: each flag, else what `serve` would use,
@@ -800,11 +830,34 @@ pub fn command_settings(
 
     layered.over(flags, "command line");
 
+    // Issue 1052: serve's two variables for a clean environment, which a
+    // command on its own takes over the run's settings.
+
+    let variable = |key: &str| {
+        layered
+            .values
+            .get(key)
+            .filter(|(_, source)| source.starts_with(ENV_PREFIX))
+            .map(|(value, _)| value.clone())
+    };
+
+    let clean_env = match variable("clean_env") {
+        Some(Value::Flag(on)) => Some(on),
+        _ => None,
+    };
+
+    let pass_env = match variable("pass_env") {
+        Some(Value::List(names)) => Some(names),
+        _ => None,
+    };
+
     Ok(CommandSettings {
         python: python_setting(&layered, &project, &read),
         runtime_dir: layered.text("runtime_dir").map(PathBuf::from),
         project,
         file,
+        clean_env,
+        pass_env,
     })
 }
 
@@ -954,15 +1007,18 @@ fn prepare(
             uploads: layered.text("uploads_dir").map(str::to_owned),
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
-        place_bindings: crate::places::serve_bindings(
+        given: crate::places::serve_given(
             &project,
             &table
                 .as_ref()
                 .and_then(|(_, table)| table.serve.as_ref())
-                .map(|serve| serve.places.clone())
+                .map(|serve| crate::places::Tables {
+                    places: serve.places.clone(),
+                    vars: serve.vars.clone(),
+                })
                 .unwrap_or_default(),
-            &crate::places::serve_variables(std::env::vars()),
-            &args.places,
+            &crate::places::Tables::of_serve_variables(std::env::vars()),
+            &crate::places::Tables::of_flags(&args.places, &args.vars),
         )?,
         start_lines,
     };
@@ -1060,6 +1116,7 @@ fn prepare(
         ("memory", "--memory"),
         ("static", "--static"),
         ("access_log_exclude", "--access-log-exclude"),
+        ("pass_env", "--pass-env"),
     ] {
         for item in layered.list(key) {
             argv.extend([flag.to_owned(), item.clone()]);
@@ -1070,6 +1127,7 @@ fn prepare(
         ("factory", "--factory"),
         ("no_compression", "--no-compression"),
         ("timestamps", "--timestamps"),
+        ("clean_env", "--clean-env"),
     ] {
         if layered.flag(key) {
             argv.push(flag.to_owned());
@@ -1134,6 +1192,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         ("slow", "1s".into()),
         ("log_format", "text".into()),
         ("timestamps", false.into()),
+        ("clean_env", false.into()),
         ("run_dir", DEFAULT_RUN_DIR.into()),
         ("runtime_dir", DEFAULT_RUNTIME_DIR.into()),
         ("static_dir", muru_config::places::SERVE_STATIC_DIR.into()),
@@ -1186,6 +1245,17 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
 
     let mut trailer = vec![mode.shutdown.describe()];
     trailer.extend(mode.start_lines.iter().cloned());
+
+    // Issue 1052: a list that is given and not applied is said.
+
+    trailer.extend(
+        crate::clean_env::Start {
+            clean: layered.flag("clean_env"),
+            pass: layered.list("pass_env").to_vec(),
+            serve: true,
+        }
+        .not_applied(),
+    );
 
     crate::print_config::Serve {
         rows,

@@ -39,7 +39,7 @@ APP = textwrap.dedent(
 )
 
 PROJECT = textwrap.dedent(
-    """
+    '''
     [project]
     name = "shop"
     version = "0"
@@ -56,32 +56,37 @@ PROJECT = textwrap.dedent(
     [tool.muru.commands.report]
     run = [
         "python", "-c",
-        "import os; print(*(os.environ[name] for name in os.environ['SHOWN'].split()), sep='|')",
+        """import os, sys; shown = os.environ['SHOWN'].split(); \
+        print(*(os.environ[name] for name in shown), *sys.argv[1:], sep='|')""",
+        "${place:reports}/daily/${input:name}-${env:SITE_HOST}",
+        "{name} $$",
     ]
     inputs.name = { required = true }
 
     [tool.muru.commands.report.env]
-    SHOWN = "REPORT_DIR REPORT_FILE REPORT_FOR REPORT_URL"
+    SHOWN = "REPORT_DIR REPORT_FILE REPORT_FOR REPORT_URL REPORT_AS REPORT_NAME"
     REPORT_DIR = { place = "reports" }
-    REPORT_FILE = { template = "${place:reports:daily}/{name}.txt" }
-    REPORT_FOR = "{name} for $SITE_HOST"
-    REPORT_URL = { template = "${env:REPORT_URL}/{name}" }
+    REPORT_FILE = { template = "${place:reports}/daily/${input:name}.txt" }
+    REPORT_FOR = { template = "${input:name} for $$SITE_HOST" }
+    REPORT_URL = { template = "${env:REPORT_URL}/${input:name}" }
+    REPORT_AS = "{name} for $SITE_HOST"
+    REPORT_NAME = { input = "name" }
 
     [tool.muru.services.note]
     command = ["python", "note.py"]
     readiness = { after = "200ms" }
 
     [tool.muru.services.note.env]
-    NOTE = { template = "${env:REPORT_URL} {index}" }
-    NOTE_FILE = { template = "${place:tools}/note-{index}" }
+    NOTE = { template = "${env:REPORT_URL} ${service:index}" }
+    NOTE_FILE = { template = "${place:tools}/note-${service:index}" }
 
     [tool.muru.env]
     SITE_HOST = "shop.example.com"
     REPORT_URL = { template = "https://${env:SITE_HOST}/reports/$$" }
-    MODEL_CACHE = { template = "${place:models:cache}/${env:MURU_PLACE_TOOLS}" }
+    MODEL_CACHE = { template = "${place:models}/cache/${env:MURU_PLACE_TOOLS}" }
     PATH = { template = "${place:tools}/bin:${env:PATH}" }
     LITERAL = "${env:SITE_HOST} $HOME"
-    """
+    '''
 )
 
 NOTE = textwrap.dedent(
@@ -231,6 +236,10 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
         f"{reports}/daily/june.txt",
         "june for $SITE_HOST",
         "https://shop.example.com/reports/$/june",
+        "{name} for $SITE_HOST",
+        "june",
+        f"{reports}/daily/june-shop.example.com",
+        "{name} $",
     ]
 
 
@@ -315,6 +324,10 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
             f"{data / 'reports'}/daily/june.txt",
             "june for $SITE_HOST",
             "https://app.example.com/reports/$/june",
+            "{name} for $SITE_HOST",
+            "june",
+            f"{data / 'reports'}/daily/june-app.example.com",
+            "{name} $",
         ]
 
         # A deploy's plan shows a template as written, with its value.

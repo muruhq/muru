@@ -76,7 +76,7 @@ names = ['site.test']
 default = true
 
 [host.site.error_pages."403:auth_denied"]
-template = 'no entry for {{path}}'
+template = 'no entry for {{{{ path }}}}'
 content_type = 'text/plain'
 
 [[route]]

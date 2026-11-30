@@ -87,6 +87,42 @@ development mode:
 }
 ```
 
+## Values of a template page
+
+A custom page given as a `template` is rendered with these values, by
+name. The [error pages guide](../howto/error-pages.md#templates) shows
+how a template is written.
+
+| Name | Value |
+| --- | --- |
+| `status` | The status, a number, such as `503` |
+| `title` | The status's standard phrase, such as `Service Unavailable` |
+| `reason` | The reason, from the table above, such as `maintenance` |
+| `description` | One sentence saying what happened, as the built-in page has it |
+| `request_id` | The request id |
+| `retry_after` | The seconds of the response's `Retry-After`, a number; none when the response has no `Retry-After` |
+| `host` | The host the client asked for, without a port |
+| `path` | The path the client asked for |
+| `method` | The request's method, such as `GET` |
+| `scheme` | `http` or `https` |
+| `query` | The query string without its question mark; empty when the request has none |
+| `url` | The address the client asked for: the scheme, the host with its port when the client sent one, the path, and the query when there is one |
+| `app` | The application's name; none when the error came before an application was chosen, as for `no_route` |
+| `release` | The application's release; none when `app` is |
+
+A value that is none is false in `{% if %}` and is written as nothing.
+A template is not given the traceback of development mode, the client's
+address or the request's headers.
+
+| A template may use | |
+| --- | --- |
+| Tags | `if` with `elif` and `else`, `for`, `set`, `with`, `filter`, `raw` |
+| Filters | `capitalize`, `escape` (or `e`), `int`, `length`, `lower`, `replace`, `string`, `title`, `trim`, `upper`, `urlencode` |
+| Tests | `none`, `startingwith`, `endingwith` |
+| Expressions | literals, comparisons, arithmetic, `and`, `or`, `not`, `in`, `~` to join text, and the inline `if` |
+
+A template is at most 64 KiB.
+
 ## Finding the request
 
 The request id in the page is the one in the access log line and in the

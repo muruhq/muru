@@ -620,7 +620,10 @@ entrypoint = 'app:application'
 env = { GREETING = 'hello' }
 
 [tool.muru.commands.greet]
-run = ['python', '-c', 'import os, sys; print(os.environ["GREETING"], sys.argv[1])', '{name}']
+run = [
+    'python', '-c', 'import os, sys; print(os.environ["GREETING"], sys.argv[1])',
+    '${input:name}',
+]
 inputs.name = { default = 'pod' }
 """
     )

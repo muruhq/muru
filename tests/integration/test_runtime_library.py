@@ -19,10 +19,16 @@ def run_until_serving(
     directory: Path, python: Path, env: dict[str, str], cwd: Path | None = None
 ) -> tuple[subprocess.Popen[bytes], str]:
     """Start muructl run on the project with that interpreter and return
-    the process once it serves, with its output so far."""
+    the process once it serves, with its output as far as the line that
+    says its process id."""
 
     process, log = prov.run_until_serving(directory, env, python=python, cwd=cwd)
-    return process, log.read_text(errors="replace")
+
+    # The run says its process id after the line that says it serves and
+    # the lines for its places, so the output is read once that line is
+    # there (issue 1056).
+
+    return process, prov.wait_for(log, "muru: pid ")
 
 
 def test_a_matching_environment_copy_is_used_and_nothing_fetched(tmp_path: Path) -> None:

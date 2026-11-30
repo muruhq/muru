@@ -32,9 +32,9 @@ description = "Say hello"
 run = [
     "python", "-c",
     "import os, sys; print('hello', sys.argv[1], os.environ['SECRET_WORD'])",
-    "{who}",
+    "${input:who}",
 ]
-env = { SECRET_WORD = "{word}" }
+env = { SECRET_WORD = { input = "word" } }
 inputs.who = { required = true, pattern = "[a-z]+", description = "Whom to greet" }
 inputs.word = { secret = true }
 
@@ -42,7 +42,7 @@ inputs.word = { secret = true }
 run = [
     "python", "-c",
     "import os, sys; print(os.environ['TOKEN'], open(os.environ['COPY_FILE']).read(), sys.argv[1])",
-    "{who}",
+    "${input:who}",
 ]
 inputs.who = { default = "nobody" }
 
@@ -70,7 +70,7 @@ run = [
 ]
 
 [tool.muru.commands.pool]
-run = ["sh", "pool.sh", "{file}"]
+run = ["sh", "pool.sh", "${input:file}"]
 inputs.file = { required = true }
 
 [tool.muru.commands.stubborn]

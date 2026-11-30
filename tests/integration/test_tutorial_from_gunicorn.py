@@ -48,7 +48,7 @@ def test_the_gunicorn_tutorial(tmp_path: Path) -> None:
             "--workers",
             "2",
             "--bind",
-            "{bind}",
+            "${server:bind}",
             "legacy:app",
         ).stdout.strip()
         assert out == "muru: release legacy@r1 is ready and serving"
