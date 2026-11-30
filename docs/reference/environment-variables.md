@@ -6,7 +6,8 @@ The variables Muru sets for an application's host and workers, its
 them: a variable of the same name in `[tool.muru.env]`, from `muructl
 deploy --env` or in the shell that started `muructl` is replaced, and a
 place the application does not have is left unset rather than
-inherited.
+inherited. An `env` [template](../howto/environment.md#templates) refers
+to one as `${env:NAME}`.
 
 | Variable | Set to |
 | --- | --- |

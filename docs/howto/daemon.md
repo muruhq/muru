@@ -299,7 +299,9 @@ clean environment, whoever started the daemon and from wherever:
 4. What the release declares, in `[tool.muru.env]`, on its application,
    with `--env` and as secrets, which overrides the base and `pass_env`
    but not what Muru sets. A value may be `{ place = "NAME" }`, the
-   absolute path of one of the release's [places](places.md#in-the-application).
+   absolute path of one of the release's [places](places.md#in-the-application),
+   or `{ template = "..." }`, built from places and other variables
+   (see [environment variables](environment.md#templates)).
 
 Anything else the daemon's own environment holds does not reach a
 release. A release that needs another variable declares it, or the

@@ -40,6 +40,9 @@ Recipes for specific tasks, assuming you already know the basics. The
   interpreter, environment and settings.
 - [Database migrations](migrations.md): changing a schema while two
   releases share it.
+- [Environment variables](environment.md): the variables a project
+  gives its processes, as text, secrets, places and templates built
+  from places and other variables.
 - [Keeping data between releases](data-directory.md): the data
   directory every release of an application shares, for databases and
   saved files.
@@ -179,6 +182,7 @@ commands-and-files
 systemd
 users
 secrets
+environment
 commands
 migrations
 data-directory

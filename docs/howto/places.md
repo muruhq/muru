@@ -289,9 +289,18 @@ NLTK_DATA = { place = "datasets:nltk" }
 
 The value is the place's absolute path, or that of the directory in
 it. It is allowed wherever an `env` table is: `[tool.muru.env]`, an
-application's `[app.NAME.env]`, a release's, a command's and a
-service's. The places Muru provides may be named too: `data`, `media`,
-`uploads`, `static` and `source`.
+application's `[app.NAME.env]`, a release's and a service's. The places
+Muru provides may be named too: `data`, `media`, `uploads`, `static`
+and `source`.
+
+A value that needs more than the path is a
+[template](environment.md#templates), with the place inside it:
+
+```toml
+[tool.muru.env]
+MODEL_CACHE = { template = "${place:models}/cache" }
+PATH = { template = "${place:tools}/bin:${env:PATH}" }
+```
 
 ## Making the directory
 

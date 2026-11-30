@@ -62,6 +62,10 @@ API_KEY = { secret = { store = 'vault', key = 'shop/api-key' }, as = 'file' }
 `muructl deploy` takes the same with `--env NAME=VALUE` and `--secret
 NAME=STORE:KEY`, or `--secret NAME=STORE:KEY:file`, over the table.
 
+A secret is the whole of a variable's value. A
+[template](environment.md#templates) cannot refer to a variable that
+holds one.
+
 By default the value is delivered as the variable. With `as = 'file'` it
 is written to a file in the daemon's state directory, under
 `run/h/NUMBER/secrets` for the release's number, that only its
