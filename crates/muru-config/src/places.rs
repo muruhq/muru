@@ -176,7 +176,16 @@ impl<'a> Place<'a> {
     /// a directory whose name starts with `media:` is written
     /// `./media:x`. A relative path stays a path, though it names a
     /// directory in the source as `source:` does: see [`Place::in_source`].
+    /// Like what follows `source:`, it may not leave the source with `..`
+    /// (issue 1027).
     pub fn parse(text: &'a str) -> Result<Self, String> {
+        Self::parse_in(text, None)
+    }
+
+    /// [`Place::parse`] where the release's source is known, so that the
+    /// refusal of a relative path that leaves it names the directory the
+    /// path was taken from.
+    pub fn parse_in(text: &'a str, source: Option<&Path>) -> Result<Self, String> {
         let prefixed = |prefix: &str| text.strip_prefix(prefix);
 
         if prefixed("data:").is_some() {
@@ -200,6 +209,28 @@ impl<'a> Place<'a> {
         } else if let Some(rest) = prefixed("source:") {
             (Self::Source(rest), rest)
         } else {
+            // A release's directories stay in its source, so that a canary
+            // or a rollback serves its own files and the path means the
+            // same however the release runs: `..` is refused, never
+            // resolved. An absolute path is the operator's to name.
+
+            let path = Path::new(text);
+            let leaves = !path.is_absolute()
+                && path
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir));
+
+            if leaves {
+                let base = source
+                    .map(|source| format!(" ({})", source.display()))
+                    .unwrap_or_default();
+
+                return Err(format!(
+                    "{text:?} leaves the release's source{base}; name a directory in it, use \
+                     media:SUBDIR for files every release shares, or give an absolute path"
+                ));
+            }
+
             return Ok(Self::Path(text));
         };
 
@@ -459,6 +490,35 @@ mod tests {
         );
         assert!(Place::parse("media:../x").unwrap_err().contains("no .."));
         assert!(Place::parse("media:/etc").unwrap_err().contains("no .."));
+    }
+
+    #[test]
+    fn a_relative_path_that_leaves_the_source_is_refused_naming_what_to_write() {
+        // Issue 1027: with no prefix as after source:, and never resolved.
+
+        for text in ["../reports", "a/../../reports", "reports/.."] {
+            let refused = Place::parse(text).unwrap_err();
+            assert!(
+                refused.starts_with(&format!("{text:?} leaves the release's source; ")),
+                "{refused}"
+            );
+        }
+
+        assert_eq!(
+            Place::parse_in("../reports", Some(Path::new("/srv/site/app"))).unwrap_err(),
+            "\"../reports\" leaves the release's source (/srv/site/app); name a directory in \
+             it, use media:SUBDIR for files every release shares, or give an absolute path"
+        );
+
+        // An absolute path is the operator's to name, and a name with
+        // dots in it is a name.
+
+        assert_eq!(
+            Place::parse("/srv/site/../reports"),
+            Ok(Place::Path("/srv/site/../reports"))
+        );
+        assert_eq!(Place::parse("..reports"), Ok(Place::Path("..reports")));
+        assert_eq!(Place::parse("./reports"), Ok(Place::Path("./reports")));
     }
 
     #[test]

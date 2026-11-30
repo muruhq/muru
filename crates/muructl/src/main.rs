@@ -2892,9 +2892,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the file hint keys, the release's and each mount's
     // over them.
 
-    muru_config::check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())
-        .and_then(|()| muru_config::check_sendfile_dirs(&table.sendfile_roots, &project))
-        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let release_source = std::path::absolute(&project).unwrap_or_else(|_| project.clone());
+    muru_config::check_release_sendfile(
+        &table.sendfile_roots,
+        table.sendfile_header.as_deref(),
+        &release_source,
+    )
+    .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     for (name, mount) in &table.mounts {
         let roots = mount
@@ -2905,8 +2909,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .sendfile_header
             .as_deref()
             .or(table.sendfile_header.as_deref());
-        muru_config::check_sendfile(roots, header)
-            .and_then(|()| muru_config::check_sendfile_dirs(roots, &project))
+        muru_config::check_release_sendfile(roots, header, &release_source)
             .map_err(|error| anyhow::anyhow!("[tool.muru] mount {name}: {error}"))?;
     }
 
@@ -2920,7 +2923,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the table's static directories, a flag replacing the
     // entry with its prefix or adding one.
 
-    muru_config::check_static(&table.static_dirs)
+    muru_config::check_release_static(&table.static_dirs, &release_source)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
     let mut static_dirs = table.static_dirs.clone();
 

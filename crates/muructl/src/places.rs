@@ -213,7 +213,7 @@ pub fn static_directory(
     project: &Path,
     places: &Places,
 ) -> anyhow::Result<(PathBuf, Option<Within>)> {
-    let place = Place::parse(dir).map_err(anyhow::Error::msg)?;
+    let place = Place::parse_in(dir, Some(project)).map_err(anyhow::Error::msg)?;
     let resolved = place
         .resolve(project, &places.provided())
         .map_err(anyhow::Error::msg)?;

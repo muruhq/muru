@@ -340,8 +340,12 @@ a route's or an overlay's `static` directory, an upstream's
 `sendfile_roots`, a host's certificate and key, a host's and a route's
 error page files, an upstream's `tls.ca` and a client class's lists. A
 release's error page files and its `sendfile_roots`, its mounts' among
-them, are the exceptions, taken from its `source`. The other keys are
-those of the
+them, are the exceptions, taken from its `source`, as its static
+directories are. A release's relative directories are taken from its
+source and may not leave it, so `sendfile_roots = ['../reports']` is
+refused, naming the source: the directory goes in the source, in the
+media part as `media:SUBDIR`, or is named by an absolute path. The
+other keys are those of the
 `[tool.muru]` table (`entrypoint`, `interface`, `factory`,
 `factory_phase`, `python`, `processes`, `threads`, `sync_threads`,
 `concurrency`, `preload`, `hooks` and `preload_modules`), and what a

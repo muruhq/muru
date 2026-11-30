@@ -4920,6 +4920,19 @@ pub fn find_unwrapt_config(dir: &Path, variable: Option<&str>) -> Option<PathBuf
 /// is a prefix below `/`, no two share one, each names a directory, and
 /// the settings parse.
 pub fn check_static(entries: &[StaticDir]) -> Result<(), String> {
+    check_static_from(entries, None)
+}
+
+/// [`check_static`] for a release whose source is known: a relative
+/// directory that leaves the source is refused naming it (issue 1027).
+pub fn check_release_static(entries: &[StaticDir], source: &std::path::Path) -> Result<(), String> {
+    check_static_from(entries, Some(source))
+}
+
+fn check_static_from(
+    entries: &[StaticDir],
+    source: Option<&std::path::Path>,
+) -> Result<(), String> {
     for (index, entry) in entries.iter().enumerate() {
         let label = format!("static {:?}", entry.path);
 
@@ -4937,7 +4950,7 @@ pub fn check_static(entries: &[StaticDir]) -> Result<(), String> {
             return Err(format!("{label}: dir names the directory served"));
         }
 
-        places::Place::parse(&entry.dir).map_err(|error| format!("{label}: {error}"))?;
+        places::Place::parse_in(&entry.dir, source).map_err(|error| format!("{label}: {error}"))?;
 
         if let Some(other) = entries[..index]
             .iter()
@@ -6264,6 +6277,26 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
 /// relative roots are taken from its source, which
 /// [`check_sendfile_dirs`] checks; an upstream's must be absolute.
 pub fn check_sendfile(roots: &[String], header: Option<&str>) -> Result<(), String> {
+    check_sendfile_from(roots, header, None)
+}
+
+/// [`check_sendfile`] and [`check_sendfile_dirs`] for a release whose
+/// source is known: a relative root that leaves the source is refused
+/// naming it (issue 1027), and one in it must be a directory there.
+pub fn check_release_sendfile(
+    roots: &[String],
+    header: Option<&str>,
+    source: &std::path::Path,
+) -> Result<(), String> {
+    check_sendfile_from(roots, header, Some(source))?;
+    check_sendfile_dirs(roots, source)
+}
+
+fn check_sendfile_from(
+    roots: &[String],
+    header: Option<&str>,
+    source: Option<&std::path::Path>,
+) -> Result<(), String> {
     for root in roots {
         if root.trim().is_empty() || root.contains('\0') {
             return Err(format!("sendfile_roots: {root:?} names no directory"));
@@ -6272,7 +6305,10 @@ pub fn check_sendfile(roots: &[String], header: Option<&str>) -> Result<(), Stri
         // Issues 849 and 850: media: names the media part; static: is a
         // release's built files, which a static entry serves.
 
-        match places::Place::parse(root).map_err(|error| format!("sendfile_roots: {error}"))? {
+        let place = places::Place::parse_in(root, source)
+            .map_err(|error| format!("sendfile_roots: {error}"))?;
+
+        match place {
             places::Place::Static(_) => {
                 return Err(format!(
                     "sendfile_roots: {root:?}: static: names the release's built static files, \
@@ -6406,15 +6442,18 @@ pub fn check_upstream(table: &Upstream) -> Result<(), String> {
         return Err("addresses names nowhere".to_owned());
     }
 
-    check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
+    // An upstream has no source for a relative root to be in, which is
+    // said before a relative one is read as a release's would be.
 
     if let Some(root) = table
         .sendfile_roots
         .iter()
-        .find(|root| !root.starts_with('/'))
+        .find(|root| !root.trim().is_empty() && !root.starts_with('/'))
     {
         return Err(format!("sendfile_roots: {root:?} must be an absolute path"));
     }
+
+    check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
 
     for address in &table.addresses {
         parse_upstream_address(address).map_err(|error| format!("addresses: {error}"))?;
@@ -8639,6 +8678,35 @@ mod tests {
             "{missing}"
         );
         assert!(check_sendfile(&[" ".to_owned()], None).is_err());
+
+        // Issue 1027: one that leaves the source is refused, with the
+        // source named where it is known, in a root and a static entry.
+
+        let outside = ["../media".to_owned()];
+        let named = format!("leaves the release's source ({})", source.display());
+        let refused = check_release_sendfile(&outside, None, &source).unwrap_err();
+        assert!(
+            refused.starts_with("sendfile_roots: \"../media\" "),
+            "{refused}"
+        );
+        assert!(refused.contains(&named), "{refused}");
+        let refused = check_sendfile(&outside, None).unwrap_err();
+        assert!(
+            refused.contains("leaves the release's source; "),
+            "{refused}"
+        );
+
+        let entry = StaticDir {
+            path: "/assets/".to_owned(),
+            dir: "../media".to_owned(),
+            ..Default::default()
+        };
+        let refused = check_release_static(std::slice::from_ref(&entry), &source).unwrap_err();
+        assert!(
+            refused.starts_with("static \"/assets/\": \"../media\" "),
+            "{refused}"
+        );
+        assert!(refused.contains(&named), "{refused}");
 
         // An upstream's roots have no source to be taken from.
 

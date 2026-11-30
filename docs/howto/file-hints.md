@@ -101,7 +101,9 @@ start_response("200 OK", [("X-Muru-Sendfile", path)])
 the release's source directory, so the setting travels with the project
 and means the same in every release and under `muructl run`, `muructl
 serve` and the daemon. A plain relative root means the same as
-`source:` with it. An absolute root is used as written:
+`source:` with it. A release's relative roots are taken from its source
+and may not leave it: one with `..` in it, such as `../reports`, is
+refused, naming the source. An absolute root is used as written:
 
 ```toml
 [tool.muru]

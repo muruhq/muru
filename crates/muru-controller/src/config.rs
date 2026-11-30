@@ -4440,8 +4440,7 @@ fn resolve_settings(
         .sendfile_header
         .clone()
         .or_else(|| table.sendfile_header.clone());
-    muru_config::check_sendfile(&sendfile_roots, sendfile_header.as_deref())?;
-    muru_config::check_sendfile_dirs(&sendfile_roots, &source)?;
+    muru_config::check_release_sendfile(&sendfile_roots, sendfile_header.as_deref(), &source)?;
 
     // Section 6.13: the origins gRPC-Web answers with CORS, likewise.
 
@@ -4463,8 +4462,7 @@ fn resolve_settings(
             .sendfile_header
             .clone()
             .or_else(|| sendfile_header.clone());
-        muru_config::check_sendfile(&mount_roots, mount_header.as_deref())
-            .and_then(|()| muru_config::check_sendfile_dirs(&mount_roots, &source))
+        muru_config::check_release_sendfile(&mount_roots, mount_header.as_deref(), &source)
             .map_err(|error| format!("mount {name}: {error}"))?;
 
         // Section 4.10: a mount's redirect settings, with the release's
@@ -5951,7 +5949,7 @@ fn resolve_static_dirs(
     request: &[pb::StaticDir],
     source: &Path,
 ) -> Result<Vec<StaticSpec>, String> {
-    muru_config::check_static(table)?;
+    muru_config::check_release_static(table, source)?;
     let mut by_path: BTreeMap<String, StaticSpec> = BTreeMap::new();
 
     for entry in table {
@@ -5964,7 +5962,7 @@ fn resolve_static_dirs(
             dir: entry.dir.clone(),
             ..Default::default()
         };
-        muru_config::check_static(std::slice::from_ref(&table_entry))?;
+        muru_config::check_release_static(std::slice::from_ref(&table_entry), source)?;
         by_path.insert(prefix_key(&entry.path), static_spec(&table_entry, source)?);
     }
 
@@ -5973,10 +5971,22 @@ fn resolve_static_dirs(
 
 /// A directory in the source as a release records it: relative, with
 /// `.` left out, so `./assets`, `assets/` and `source:assets` are one.
+/// What reaches here was read by `Place::parse`, which refuses a path
+/// that leaves the source or is absolute (issue 1027), so there is no
+/// other component to leave out.
 fn in_source(within: &str) -> PathBuf {
+    use std::path::Component;
+
+    debug_assert!(
+        Path::new(within)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+        "{within:?} is not a directory in the source"
+    );
+
     Path::new(within)
         .components()
-        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .filter(|component| matches!(component, Component::Normal(_)))
         .collect()
 }
 
@@ -6006,7 +6016,7 @@ fn prefix_key(path: &str) -> String {
 /// place too, so the release's own source is what it names, and is
 /// checked to be a directory there.
 fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSpec, String> {
-    let place = muru_config::places::Place::parse(&entry.dir)
+    let place = muru_config::places::Place::parse_in(&entry.dir, Some(source))
         .map_err(|error| format!("static {}: {error}", entry.path))?;
 
     let (dir, within) = match (place, place.in_source()) {
@@ -6494,8 +6504,11 @@ fn resolve_http_spec(
     let (env, env_layers) = resolve_env_specs(&BTreeMap::new(), "", &request.env)?;
     let (error_pages, error_override, maintenance) =
         resolve_error_tables(tables, &BTreeMap::new(), None, None, &source)?;
-    muru_config::check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
-    muru_config::check_sendfile_dirs(&table.sendfile_roots, &source)?;
+    muru_config::check_release_sendfile(
+        &table.sendfile_roots,
+        table.sendfile_header.as_deref(),
+        &source,
+    )?;
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
@@ -8557,6 +8570,16 @@ mod tests {
         assert_eq!(root_by_place("source:./downloads"), "source:downloads");
         assert_eq!(root_by_place("media:"), "media:");
         assert_eq!(root_by_place("/srv/files"), "/srv/files");
+
+        // Issue 1027: a path that leaves the source is never rewritten
+        // as one in it, so the check that follows refuses what was given.
+
+        assert_eq!(root_by_place("../downloads"), "../downloads");
+        let error = static_spec(&entry("../assets"), source.path()).unwrap_err();
+        assert!(
+            error.contains("\"../assets\" leaves the release's source ("),
+            "{error}"
+        );
     }
 
     #[test]
