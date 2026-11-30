@@ -61,6 +61,8 @@ Per-worker imports keep everything else the same: worker groups, mounts, variant
 
 What collection still costs a worker after this sequence is measured rather than assumed: each worker times its collections and reports them with its other signals (section 11.1). Limits: reference count updates still write to objects that are used, so frequently used objects still diverge (immortal objects in Python 3.12 and later cover only some core objects). Objects not tracked by the collector, such as strings and numbers, are unaffected. Frozen garbage is never collected, which costs only shared memory. Behaviour on free-threaded builds, whose collector works differently, is to be verified in the phase 0 spike. Shared and private memory per worker (PSS and USS) are reported so the effect can be measured.
 
+**The fork on macOS (issue 1021).** On macOS a forked child runs libSystem's fork handlers, and libnotify's aborts the child with SIGKILL when another thread of the parent was setting libnotify up at the moment of the fork, as the first account lookup of a process does (issue 1005). A host has other threads, the extension's and any an instrumentation module or the application's preload starts, so before it forks its first worker it has the extension set libnotify up, once (`_native.before_fork`, which calls libSystem's `notify_is_valid_token`), as the controller does before it starts a command by fork and exec. Nothing is called on any other platform.
+
 ## 6.3 Hooks
 
 Hooks live in a module named by the hooks setting. Each receives a context object with app, release, group, worker_id, interface, process_model and development.

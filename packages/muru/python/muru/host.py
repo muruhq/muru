@@ -424,6 +424,31 @@ def flush_streams() -> None:
             pass
 
 
+_fork_prepared = False
+
+
+def prepare_fork() -> None:
+    """Make the host safe to fork its workers from, once, before the first.
+
+    On macOS a forked child is killed with SIGKILL by libSystem's own fork
+    handler when another thread of the host (the extension's, an
+    instrumentation module's, one the application's preload started) was
+    setting libnotify up at the moment of the fork, as a first account
+    lookup does (issue 1021). The extension sets it up first, so no fork
+    finds it half done. Elsewhere nothing is called.
+    """
+
+    global _fork_prepared
+
+    if _fork_prepared or sys.platform != "darwin":
+        return
+
+    from muru import _native
+
+    _native.before_fork()
+    _fork_prepared = True
+
+
 INTERFACES = ("auto", "wsgi", "asgi", "grpc")
 HANDOFFS = ("asgi", "wsgi")
 
@@ -1826,6 +1851,11 @@ class Host:
         # once by each process.
 
         flush_streams()
+
+        # Issue 1021: nothing of libSystem's is left half set up for the
+        # fork to catch, which on macOS would kill the worker.
+
+        prepare_fork()
 
         # Issue 673: the worker gets the stop, reopen and reclaim signals
         # only once its own handlers are in place.
