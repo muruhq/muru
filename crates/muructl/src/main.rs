@@ -4308,6 +4308,7 @@ async fn error_policy(resolved: &Resolved) -> anyhow::Result<Arc<muru_edge::erro
     }
 
     let policy = muru_edge::errors::ErrorPolicy::load(
+        "the project",
         &muru_controller::daemon::error_pages_message(
             &resolved.error_pages,
             Some(&resolved.project),

@@ -9,15 +9,17 @@
 //! Custom pages replace the built-in ones by status or status and reason
 //! at any of four levels, most specific first: the route, the release,
 //! the host and the node. A page is a file read when the snapshot is
-//! compiled, a template rendered here, or an application path the edge
-//! asks for the page as a sub-request, which [`crate::serve`] runs when
-//! it finds a [`Handler`] on the response.
+//! compiled, a MiniJinja template compiled then and rendered here for
+//! each error (ADR 0100), or an application path the edge asks for the
+//! page as a sub-request, which [`crate::serve`] runs when it finds a
+//! [`Handler`] on the response.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::convert::Infallible;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +29,7 @@ use http::header::{
 };
 use http::{HeaderMap, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
+use muru_common::pages;
 use muru_proto::edge::v1 as pb;
 
 use crate::ResponseBody;
@@ -81,9 +84,9 @@ impl Problem {
 pub enum PageKind {
     /// A file's contents, read when the snapshot was compiled.
     File(Bytes),
-    /// A template with `{status}`, `{title}`, `{reason}`, `{description}`,
-    /// `{request_id}`, `{retry_after}`, `{host}` and `{path}`.
-    Template(String),
+    /// A template, compiled when the snapshot was and rendered for each
+    /// error with the values of [`pages::Values`].
+    Template(pages::Template),
     /// An application path asked for the page as a sub-request.
     Path(String),
 }
@@ -95,6 +98,35 @@ pub struct Page {
     pub kind: PageKind,
     /// The content type a file or template is sent with.
     pub content_type: HeaderValue,
+    /// Whose page it is and its key, for the log: `host shop: error page
+    /// 503:maintenance`.
+    name: String,
+    /// Whether a failure to render the template has been logged, which
+    /// is done once for a page and not once a request.
+    failed: AtomicBool,
+}
+
+impl Page {
+    /// The template rendered for one error, or none when rendering
+    /// fails, which is logged the first time: the built-in page is sent
+    /// in its place.
+    fn render(&self, template: &pages::Template, values: &pages::Values<'_>) -> Option<String> {
+        match template.render(values) {
+            Ok(body) => Some(body),
+            Err(error) => {
+                if !self.failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        page = %self.name,
+                        %error,
+                        "an error page's template could not be rendered, so the built-in page is \
+                         sent in its place; this is logged once for the page"
+                    );
+                }
+
+                None
+            }
+        }
+    }
 }
 
 /// When a listed status of an application's own response is replaced.
@@ -127,8 +159,11 @@ pub struct ErrorPolicy {
 
 impl ErrorPolicy {
     /// Compile one level's pages and override from the snapshot, reading
-    /// each page file now. A file that cannot be read is reported.
+    /// each page file and compiling each template now. A file that
+    /// cannot be read and a template that does not compile are reported.
+    /// `level` says whose pages they are, for the log.
     pub async fn load(
+        level: &str,
         pages: &[pb::ErrorPage],
         override_: Option<&pb::ErrorOverride>,
     ) -> Result<Self, String> {
@@ -158,7 +193,7 @@ impl ErrorPolicy {
                 )
             } else if !page.template.is_empty() {
                 let content_type = if page.content_type.is_empty() {
-                    HeaderValue::from_static("text/html; charset=utf-8")
+                    HeaderValue::from_static(pages::DEFAULT_CONTENT_TYPE)
                 } else {
                     HeaderValue::from_str(&page.content_type).map_err(|_| {
                         format!(
@@ -167,7 +202,14 @@ impl ErrorPolicy {
                         )
                     })?
                 };
-                (PageKind::Template(page.template.clone()), content_type)
+
+                // What applied the configuration compiled the template
+                // by this function, so it compiles here.
+
+                let html = content_type.to_str().is_ok_and(pages::is_html);
+                let template = pages::Template::compile(&page.template, html)
+                    .map_err(|error| format!("error page {}: template: {error}", page.key))?;
+                (PageKind::Template(template), content_type)
             } else if page.path.starts_with('/') {
                 (
                     PageKind::Path(page.path.clone()),
@@ -180,7 +222,15 @@ impl ErrorPolicy {
                 ));
             };
 
-            compiled.insert(page.key.clone(), Arc::new(Page { kind, content_type }));
+            compiled.insert(
+                page.key.clone(),
+                Arc::new(Page {
+                    kind,
+                    content_type,
+                    name: format!("{level}: error page {}", page.key),
+                    failed: AtomicBool::new(false),
+                }),
+            );
         }
 
         let override_ = match override_ {
@@ -288,12 +338,101 @@ pub struct Rendering<'a> {
     pub negotiation: &'a Negotiation,
     /// The custom pages in force.
     pub errors: &'a Chain,
-    /// The host the client asked for, for templates.
-    pub host: &'a str,
-    /// The path the client asked for, for templates.
-    pub path: &'a str,
+    /// What a template has of the request (ADR 0100).
+    pub request: &'a Asked<'a>,
     /// What the run was told about the traceback page's seasonal themes.
     pub occasions: occasions::Setting,
+}
+
+/// What a template is given of the request it answers, kept as the
+/// request has it: the texts a template sees are made from it only when
+/// a template is rendered, so a request that fails nowhere pays nothing
+/// for them.
+#[derive(Debug, Default)]
+pub struct Asked<'a> {
+    /// The Host header as the client sent it.
+    pub host: Option<HeaderValue>,
+    /// The request's target.
+    pub uri: http::Uri,
+    /// The request's method.
+    pub method: http::Method,
+    /// http or https, as the application would see it.
+    pub scheme: &'static str,
+    /// The application the request was given to, empty before one was
+    /// chosen.
+    pub app: &'a str,
+    /// Its release, empty likewise.
+    pub release: &'a str,
+}
+
+impl<'a> Asked<'a> {
+    /// What a request asked for, from its head.
+    pub fn new(
+        parts: &http::request::Parts,
+        scheme: &'static str,
+        app: &'a str,
+        release: &'a str,
+    ) -> Self {
+        Self {
+            host: parts.headers.get(http::header::HOST).cloned(),
+            uri: parts.uri.clone(),
+            method: parts.method.clone(),
+            scheme,
+            app,
+            release,
+        }
+    }
+
+    /// A page's template rendered for a problem of this request; none
+    /// when rendering fails.
+    fn render(
+        &self,
+        page: &Page,
+        template: &pages::Template,
+        problem: &Problem,
+        title: &str,
+        request_id: &str,
+    ) -> Option<String> {
+        // The host is the Host header, or the authority of the target,
+        // as sent: with its port in the address and without it alone.
+
+        let host = self
+            .host
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .or_else(|| self.uri.authority().map(http::uri::Authority::as_str))
+            .unwrap_or("")
+            .trim();
+        let path = self.uri.path();
+        let query = self.uri.query().unwrap_or("");
+        let scheme = self.scheme;
+
+        let url = if query.is_empty() {
+            format!("{scheme}://{host}{path}")
+        } else {
+            format!("{scheme}://{host}{path}?{query}")
+        };
+
+        page.render(
+            template,
+            &pages::Values {
+                status: problem.status.as_u16(),
+                title,
+                reason: problem.reason,
+                description: &problem.description,
+                request_id,
+                retry_after: problem.retry_after,
+                host: &crate::routing::host_only(host),
+                path,
+                method: self.method.as_str(),
+                scheme,
+                query,
+                url: &url,
+                app: Some(self.app).filter(|app| !app.is_empty()),
+                release: Some(self.release).filter(|release| !release.is_empty()),
+            },
+        )
+    }
 }
 
 /// What the response depends on from the request.
@@ -373,36 +512,39 @@ pub fn respond(problem: &Problem, rendering: &Rendering<'_>) -> Response<Respons
         .page(problem.status.as_u16(), problem.reason);
     let mut handler = None;
 
+    let built_in = || {
+        built_in(
+            problem,
+            title,
+            rendering.request_id,
+            negotiation.format,
+            detail,
+            theme,
+        )
+    };
+
     let (content_type, body) = match page.as_deref() {
         Some(Page {
             kind: PageKind::File(content),
             content_type,
+            ..
         }) => (content_type.clone(), content.clone()),
-        Some(Page {
-            kind: PageKind::Template(template),
-            content_type,
-        }) => {
-            let html = content_type
-                .to_str()
-                .is_ok_and(|value| value.starts_with("text/html"));
-            let retry_after = problem
-                .retry_after
-                .map(|seconds| seconds.to_string())
-                .unwrap_or_default();
-            let values = [
-                ("status", problem.status.as_u16().to_string()),
-                ("title", title.to_owned()),
-                ("reason", problem.reason.to_owned()),
-                ("description", problem.description.clone()),
-                ("request_id", rendering.request_id.to_owned()),
-                ("retry_after", retry_after),
-                ("host", rendering.host.to_owned()),
-                ("path", rendering.path.to_owned()),
-            ];
-            (
-                content_type.clone(),
-                Bytes::from(render(template, html, &values)),
-            )
+        Some(
+            page @ Page {
+                kind: PageKind::Template(template),
+                content_type,
+                ..
+            },
+        ) => {
+            let rendered =
+                rendering
+                    .request
+                    .render(page, template, problem, title, rendering.request_id);
+
+            match rendered {
+                Some(body) => (content_type.clone(), Bytes::from(body)),
+                None => built_in(),
+            }
         }
         Some(Page {
             kind: PageKind::Path(path),
@@ -420,23 +562,9 @@ pub fn respond(problem: &Problem, rendering: &Rendering<'_>) -> Response<Respons
                 reason: problem.reason,
                 headers,
             });
-            built_in(
-                problem,
-                title,
-                rendering.request_id,
-                negotiation.format,
-                detail,
-                theme,
-            )
+            built_in()
         }
-        None => built_in(
-            problem,
-            title,
-            rendering.request_id,
-            negotiation.format,
-            detail,
-            theme,
-        ),
+        None => built_in(),
     };
 
     let length = body.len();
@@ -503,44 +631,6 @@ fn built_in(
     };
 
     (HeaderValue::from_static(content_type), Bytes::from(body))
-}
-
-/// Fill a template's `{name}` placeholders from `values`, escaping them
-/// for HTML when the page is HTML; anything else is left as written.
-fn render(template: &str, html: bool, values: &[(&str, String)]) -> String {
-    let mut out = String::with_capacity(template.len() + 64);
-    let mut rest = template;
-
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-
-        match after.find('}') {
-            Some(end) if values.iter().any(|(name, _)| *name == &after[..end]) => {
-                let name = &after[..end];
-                let value = values
-                    .iter()
-                    .find(|(candidate, _)| *candidate == name)
-                    .map(|(_, value)| value.as_str())
-                    .unwrap_or_default();
-
-                if html {
-                    out.push_str(&escape(value));
-                } else {
-                    out.push_str(value);
-                }
-
-                rest = &after[end + 1..];
-            }
-            _ => {
-                out.push('{');
-                rest = after;
-            }
-        }
-    }
-
-    out.push_str(rest);
-    out
 }
 
 fn text(problem: &Problem, title: &str, request_id: &str, detail: Option<&str>) -> String {
@@ -797,16 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn templates_fill_their_placeholders_and_escape_html() {
-        let values = [("status", "404".to_owned()), ("path", "/a<b>".to_owned())];
-        assert_eq!(
-            render("{status} at {path} {unknown} {", true, &values),
-            "404 at /a&lt;b&gt; {unknown} {"
-        );
-        assert_eq!(render("{path}", false, &values), "/a<b>");
-    }
-
-    #[test]
     fn a_theme_marks_the_html_traceback_page_and_nothing_else() {
         let forced = occasions::Setting::Forced("christmas");
         assert!(theme(Some("Traceback"), Format::Html, forced).is_some());
@@ -891,23 +971,143 @@ mod tests {
                     ..Default::default()
                 })
                 .collect();
-            Arc::new(ErrorPolicy::load(&pages, None).await.unwrap())
+            Arc::new(ErrorPolicy::load("test", &pages, None).await.unwrap())
         }
         let route = level(vec![("500", "route")]).await;
         let host = level(vec![("404:no_route", "host"), ("404", "host-any")]).await;
         let node = level(vec![("404:internal_only", "node")]).await;
         let chain = Chain::new(vec![route, Arc::new(ErrorPolicy::default()), host, node]);
+        let asked = Asked::default();
+        let problem = Problem::new(StatusCode::NOT_FOUND, "no_route", "Nothing.");
         let text = |page: Option<Arc<Page>>| match page.as_deref() {
-            Some(Page {
-                kind: PageKind::Template(template),
-                ..
-            }) => template.clone(),
+            Some(
+                page @ Page {
+                    kind: PageKind::Template(template),
+                    ..
+                },
+            ) => asked
+                .render(page, template, &problem, "Not Found", "id")
+                .unwrap(),
             _ => String::new(),
         };
         assert_eq!(text(chain.page(500, "app_error")), "route");
         assert_eq!(text(chain.page(404, "no_route")), "host");
         assert_eq!(text(chain.page(404, "internal_only")), "host-any");
         assert_eq!(text(chain.page(503, "no_workers")), "");
+    }
+
+    #[tokio::test]
+    async fn a_template_page_is_rendered_and_one_that_fails_gives_the_built_in_page() {
+        let page = |key: &str, template: &str, content_type: &str| pb::ErrorPage {
+            key: key.to_owned(),
+            template: template.to_owned(),
+            content_type: content_type.to_owned(),
+            ..Default::default()
+        };
+
+        // The 503 page is accepted, its samples being short, and runs
+        // out of fuel on a long path.
+
+        let pages = [
+            page(
+                "404",
+                "<p>{{ method }} {{ url }} {{ query }} on {{ host }}: {{ status }} {{ title }}, \
+                 {{ reason }}, {{ description }} {{ request_id }} \
+                 {% if app %}{{ app }}@{{ release }}{% else %}no app{% endif %}\
+                 {% if retry_after %} retry {{ retry_after }}{% endif %}</p>",
+                "",
+            ),
+            page("429", "{{ path }} in {{ retry_after }}s", "text/plain"),
+            page(
+                "503",
+                "{% for a in path %}{% for b in path %}{% for c in path %}.{% endfor %}{% endfor %}{% endfor %}",
+                "text/plain",
+            ),
+        ];
+        let policy = Arc::new(ErrorPolicy::load("host shop", &pages, None).await.unwrap());
+        let chain = Chain::new(vec![policy.clone()]);
+        let negotiation = Negotiation {
+            format: Format::Text,
+            development: true,
+        };
+
+        let (mut parts, ()) = http::Request::post("/a'b?q=1&r=2")
+            .header(http::header::HOST, "Shop.test:8443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let asked = Asked::new(&parts, "https", "", "");
+
+        let body = |problem: &Problem, asked: &Asked| {
+            let response = respond(
+                problem,
+                &Rendering {
+                    request_id: "01ARZ3",
+                    negotiation: &negotiation,
+                    errors: &chain,
+                    request: asked,
+                    occasions: occasions::Setting::Off,
+                },
+            );
+            let content_type = response.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = futures::executor::block_on(response.into_body().collect())
+                .unwrap()
+                .to_bytes();
+            (content_type, String::from_utf8(body.to_vec()).unwrap())
+        };
+
+        // Before an application is chosen, with no Retry-After, in HTML.
+
+        let mut problem = Problem::new(StatusCode::NOT_FOUND, "no_route", "Nothing <here>.");
+        problem.detail = Some("Traceback".to_owned());
+        assert_eq!(
+            body(&problem, &asked),
+            (
+                "text/html; charset=utf-8".to_owned(),
+                "<p>POST https:&#x2f;&#x2f;Shop.test:8443&#x2f;a&#x27;b?q=1&amp;r=2 q=1&amp;r=2 \
+                 on Shop.test: 404 Not Found, no_route, Nothing &lt;here&gt;. 01ARZ3 no app</p>"
+                    .to_owned()
+            )
+        );
+
+        // After one is, with a Retry-After, in a type that is not HTML.
+
+        let asked = Asked::new(&parts, "https", "shop", "r1");
+        let mut problem = Problem::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Slow.");
+        problem.retry_after = Some(7);
+        assert_eq!(
+            body(&problem, &asked),
+            ("text/plain".to_owned(), "/a'b in 7s".to_owned())
+        );
+
+        // A render that fails gives the built-in page for the error, and
+        // is noted once for the page.
+
+        parts.uri = format!("/{}", "x".repeat(200)).parse().unwrap();
+        let asked = Asked::new(&parts, "http", "shop", "r1");
+        let problem = Problem::new(StatusCode::SERVICE_UNAVAILABLE, "no_workers", "None.");
+        let failing = policy.page(503, "no_workers").unwrap();
+        assert!(!failing.failed.load(Ordering::Relaxed));
+
+        for _ in 0..2 {
+            let (content_type, text) = body(&problem, &asked);
+            assert_eq!(content_type, "text/plain; charset=utf-8");
+            assert!(text.starts_with("503 Service Unavailable\nreason: no_workers"));
+            assert!(failing.failed.load(Ordering::Relaxed));
+        }
+
+        // A template that does not compile is refused with its page.
+
+        let refused = ErrorPolicy::load("test", &[page("500", "{{ nothing }}", "")], None)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("error page 500: template: line 1: nothing is not a value"),
+            "{refused}"
+        );
     }
 
     #[test]

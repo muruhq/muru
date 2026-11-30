@@ -5130,9 +5130,11 @@ pub struct ErrorPage {
     /// the path is absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// A template the edge renders, with `{status}`, `{title}`,
-    /// `{reason}`, `{description}`, `{request_id}`, `{retry_after}`,
-    /// `{host}` and `{path}` filled in.
+    /// A MiniJinja template the edge renders for each error, such as
+    /// `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`,
+    /// `title`, `reason`, `description`, `request_id`, `retry_after`,
+    /// `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and
+    /// `release`. It is checked when the configuration is applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// An application path the edge asks for the page, as an internal
@@ -5183,8 +5185,10 @@ pub struct Maintenance {
 
 /// Check an `error_pages` table: the keys name a status, with a reason
 /// after a colon or not, and each page is exactly one of a file, a
-/// template or a path. With `relative_files` a file may be a relative
-/// path, which a release resolves against its source.
+/// template or a path, a template being one that compiles (ADR 0100),
+/// by the function the edge compiles it with. With `relative_files` a
+/// file may be a relative path, which a release resolves against its
+/// source.
 pub fn check_error_pages(
     pages: &BTreeMap<String, ErrorPage>,
     relative_files: bool,
@@ -5248,6 +5252,19 @@ pub fn check_error_pages(
             return Err(format!(
                 "error_pages: {key}: content_type goes with a template"
             ));
+        }
+
+        if let Some(template) = &page.template {
+            let content_type = page
+                .content_type
+                .as_deref()
+                .unwrap_or(muru_common::pages::DEFAULT_CONTENT_TYPE);
+
+            muru_common::pages::Template::compile(
+                template,
+                muru_common::pages::is_html(content_type),
+            )
+            .map_err(|error| format!("error_pages: {key}: template: {error}"))?;
         }
     }
 
@@ -8875,6 +8892,30 @@ pub fn parse_pyproject(text: &str) -> Result<Option<ToolMuru>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_page_template_is_compiled_when_its_table_is_checked() {
+        let pages = |template: &str| {
+            BTreeMap::from([(
+                "503:maintenance".to_owned(),
+                ErrorPage {
+                    template: Some(template.to_owned()),
+                    ..ErrorPage::default()
+                },
+            )])
+        };
+
+        assert!(check_error_pages(&pages("<h1>{{ status }}</h1> {status}"), false).is_ok());
+
+        let refused =
+            check_error_pages(&pages("ok\n{% if app %}{{ nmae }}{% endif %}"), false).unwrap_err();
+        assert!(
+            refused.starts_with(
+                "error_pages: 503:maintenance: template: line 2: nmae is not a value a page has"
+            ),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn release_metadata_is_kept_within_its_limits() {
