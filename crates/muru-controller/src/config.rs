@@ -4798,12 +4798,9 @@ fn resolve_settings(
 
     let (env, env_layers) = resolve_env_specs(
         &table.env,
-        if tables.declared {
-            "the release table"
-        } else {
-            "[tool.muru.env]"
-        },
+        "[tool.muru.env]",
         &request.env,
+        request_env_layer(tables.declared),
     )?;
 
     if request.max_requests == Some(0)
@@ -6274,6 +6271,7 @@ fn resolve_env_specs(
     table: &BTreeMap<String, muru_config::EnvValue>,
     table_layer: &str,
     request: &[pb::EnvEntry],
+    request_layer: &str,
 ) -> Result<(Vec<EnvSpec>, BTreeMap<String, String>), String> {
     let mut env_table: BTreeMap<String, EnvSpec> = BTreeMap::new();
     let mut layers: BTreeMap<String, String> = BTreeMap::new();
@@ -6286,13 +6284,23 @@ fn resolve_env_specs(
     for entry in request {
         let lower = env_table.remove(&entry.name);
         env_table.insert(entry.name.clone(), EnvSpec::from_entry(entry)?.over(lower));
-        layers.insert(env_layer(&entry.name), "--env".to_owned());
+        layers.insert(env_layer(&entry.name), request_layer.to_owned());
     }
 
     let env: Vec<EnvSpec> = env_table.into_values().collect();
     muru_config::templates::check(&EnvSpec::declared_env(&env))?;
 
     Ok((env, layers))
+}
+
+/// The layer of a variable the request gives (issue 1035): a declared
+/// release's own table, else a deploy's `--env`.
+fn request_env_layer(declared: bool) -> &'static str {
+    if declared {
+        "the release table"
+    } else {
+        "--env"
+    }
 }
 
 /// The key a variable's layer is recorded under (section 3.3).
@@ -6677,7 +6685,12 @@ fn resolve_http_spec(
         ..crate::model::MemoryPolicy::default()
     };
 
-    let (env, env_layers) = resolve_env_specs(&BTreeMap::new(), "", &request.env)?;
+    let (env, env_layers) = resolve_env_specs(
+        &BTreeMap::new(),
+        "",
+        &request.env,
+        request_env_layer(tables.declared),
+    )?;
     let (error_pages, error_override, maintenance) =
         resolve_error_tables(tables, &BTreeMap::new(), None, None, &source)?;
     muru_config::check_release_sendfile(
@@ -10746,7 +10759,8 @@ inputs.pw = { secret = true }
             template("PATH", "${place:tools}/bin:${env:PATH}"),
             template("URL", "https://${env:HOST}/"),
         ];
-        let (env, layers) = resolve_env_specs(&table, "[tool.muru.env]", &request).unwrap();
+        let (env, layers) =
+            resolve_env_specs(&table, "[tool.muru.env]", &request, "--env").unwrap();
         let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
 
         assert_eq!(
@@ -10758,6 +10772,8 @@ inputs.pw = { secret = true }
             ]
         );
         assert_eq!(layers["env.LIBS"], "--env");
+        assert_eq!(layers["env.KEY"], "[tool.muru.env]");
+        assert_eq!(request_env_layer(true), "the release table");
 
         // An entry equal to the one below takes its place, so a release
         // exported and applied again adds to PATH once; one that refers
@@ -10801,7 +10817,8 @@ inputs.pw = { secret = true }
                 "a secret, a place or a template, not two of them",
             ),
         ] {
-            let error = resolve_env_specs(&table, "[tool.muru.env]", &entries).unwrap_err();
+            let error =
+                resolve_env_specs(&table, "[tool.muru.env]", &entries, "--env").unwrap_err();
             assert!(error.contains(why), "{error}");
         }
     }
