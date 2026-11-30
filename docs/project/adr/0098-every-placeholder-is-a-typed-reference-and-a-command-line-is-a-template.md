@@ -168,3 +168,7 @@ file, which wrapture reads and fills itself with its own placeholders;
 Muru's `tracing` setting names the file and reads none of it. Nothing
 of Muru's fills it, so it is left as it is, and whether Muru should
 take it over is issue 1049.
+
+ADR 0099 adds the prefix for a project's own values, `${var:NAME}`,
+taken wherever this record's templates are read but in an exec secret
+store's command.

@@ -111,8 +111,8 @@ dashboard = "off"
 Beside the `[run]` table it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
 which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
-which takes the place of the project's, and a [`[places]`](#named-places)
-table. Any other key is refused with a
+which takes the place of the project's, a [`[places]`](#named-places)
+table and a [`[vars]`](#named-values) table. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -295,6 +295,38 @@ an absolute path there is refused. The run prints each place when it
 starts and gives the application `MURU_PLACE_DATASETS`. A run with a
 place that has no default and no binding does not start, and says which
 place to bind.
+
+## Named values
+
+The values a project declares in `[tool.muru.vars]` are [named
+values](environment.md#named-values), and a run may set each for this
+machine. `[tool.muru.run.vars]` in the project's file sets one for
+every checkout, `[vars]` in `muru.local.toml` replaces it for this
+machine, and `--var NAME=VALUE` replaces both for one run:
+
+```toml
+# pyproject.toml
+[tool.muru.vars]
+queue = "shop-default"
+broker = {}
+
+[tool.muru.run.vars]
+broker = "redis://localhost:6379/0"
+```
+
+```toml
+# muru.local.toml
+[vars]
+broker = "redis://localhost:6380/0"
+```
+
+```
+muructl run --var queue=shop-experiment
+```
+
+The run prints each value when it starts. A run with a value that is
+declared as `{}` and set nowhere does not start, and says which value
+to set.
 
 ## What wins
 

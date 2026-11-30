@@ -855,6 +855,23 @@ ENV MURU_SERVE_PLACE_DATASETS=/datasets
 docker run -v research:/datasets -v shop-data:/data registry.example.com/shop
 ```
 
+A [named value](environment.md#named-values) the project declares is
+set for the container the same way, by a `MURU_SERVE_VAR_NAME`
+variable, `--var NAME=VALUE` or the `[tool.muru.serve.vars]` table:
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+broker = {}
+```
+
+```
+docker run -e MURU_SERVE_VAR_BROKER=redis://queue:6379/0 registry.example.com/shop
+```
+
+`muructl serve` does not start while a named value with no value is
+not set, and says which.
+
 `muructl serve` does not start while a place with no default is not
 bound, and says which. The directory must be there at start unless the
 place says [`create`](places.md#making-the-directory). The application

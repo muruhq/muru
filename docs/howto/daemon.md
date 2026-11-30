@@ -425,6 +425,22 @@ name bound here that no release of the application declares or uses is
 refused, with the closest declared name. `muructl deployment export`
 writes the table.
 
+The application's `[app.NAME.vars]` table sets the project's [named
+values](environment.md#named-values) on this node in the same way, for
+every release of the application:
+
+```toml
+[app.shop.vars]
+queue = "shop-production"
+broker = "redis://queue.internal:6379/0"
+```
+
+A value the project declares with no value must be set here, or in
+`[vars]` in the daemon's configuration file, or the apply fails naming
+it. A name set here that no release of the application declares or
+uses is refused, with the closest declared name. `muructl deployment
+export` writes the table.
+
 A file kept beside a project's code like this is named
 `muru.deploy.toml`. `muru.toml` there is the project's settings file,
 which has other keys, and a file in this format saved under that name is
@@ -1746,6 +1762,22 @@ research = "/srv/research"
 
 A reload applies a change to the releases started after it.
 
+A `[vars]` table sets [named values](environment.md#named-values) for
+every application on the node: each key is a name and its value the
+text, which may refer to another value of the table as `${var:NAME}`
+and to a place of the `[places]` table as `${place:NAME}`. It gives a
+value to a name that an application's project declares, unless the
+application's own `[app.NAME.vars]` sets it, and a service of the
+daemon's own `[service.NAME]` tables may refer to one:
+
+```toml
+[vars]
+broker = "redis://queue.internal:6379/0"
+research_index = "${place:research}/index"
+```
+
+A reload applies a change to the processes started after it.
+
 A few settings are read only when the daemon starts. The file is
 written, and the reload says the daemon keeps what it started with:
 
@@ -1912,7 +1944,10 @@ file again, checks it whole, and applies what changed:
 - `[daemon] pass_env`, for releases started from then on;
 
 - the machine-wide [named places](places.md#under-the-daemon),
-  `[places]`, for releases started from then on.
+  `[places]`, for releases started from then on;
+
+- the machine-wide [named values](environment.md#named-values),
+  `[vars]`, for processes started from then on.
 
 The rest of the file is read when the daemon starts: the `[metrics]`
 table, the `[dashboard]` table's `listen` address, the

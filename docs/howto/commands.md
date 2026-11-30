@@ -74,6 +74,7 @@ Every argument of `run` is a template:
 | --- | --- |
 | `${input:NAME}` | The value the run has for the input NAME |
 | `${place:NAME}` | The absolute path of a [place](places.md) |
+| `${var:NAME}` | A [named value](environment.md#named-values) of the project |
 | `${env:NAME}` | The value of a variable the command starts with, one of its own `env` among them |
 | `$$` | A `$` |
 
@@ -91,6 +92,22 @@ named in an argument has to be one the command declares, and a
 [secret input](#inputs) is not taken in an argument at all. See
 [command lines](environment.md#command-lines) for the rules every
 command line follows.
+
+A value that several commands and services share, such as a queue's
+name, is declared once in `[tool.muru.vars]` and named as
+`${var:NAME}`:
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+
+[tool.muru.commands.purge]
+run = ["celery", "-A", "shop", "purge", "-Q", "${var:queue}"]
+```
+
+A command run with `muructl command run` and no run up takes the
+values `[tool.muru.run.vars]` and `muru.local.toml` set, as it takes
+their places.
 
 ## A command's variables
 

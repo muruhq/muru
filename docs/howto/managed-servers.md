@@ -86,6 +86,7 @@ addresses it takes:
 | --- | --- |
 | `${server:index}` | The instance's index, from 0 |
 | `${place:NAME}` | The absolute path of a [place](places.md) of the release |
+| `${var:NAME}` | A [named value](environment.md#named-values) of the release |
 | `${env:NAME}` | The value of a variable of the release's environment |
 | `$$` | A `$` |
 

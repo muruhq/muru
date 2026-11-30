@@ -73,6 +73,7 @@ Every argument of `command` is a template, and so is each template of
 | `${service:index}` | The instance's index, from 0 |
 | `${service:run_dir}` | The same directory as `MURU_SERVICE_RUN_DIR` |
 | `${place:NAME}` | The absolute path of a [place](places.md) |
+| `${var:NAME}` | A [named value](environment.md#named-values) of the project |
 | `${env:NAME}` | The value of a variable the instance starts with, one of the service's `env` among them |
 | `$$` | A `$` |
 
@@ -84,9 +85,15 @@ where NAME is a secret, and the three `MURU_SERVICE` variables are
 named by the references above, not by `${env:...}`. See [command
 lines](environment.md#command-lines).
 
+A [named value](environment.md#named-values) is one a project's
+service takes from its project's `[tool.muru.vars]`, with what the
+application's `[app.NAME.vars]` sets. A service in the daemon's own
+`[service.NAME]` table belongs to no project, and takes the values of
+the daemon's `[vars]` table.
+
 A service whose references cannot be resolved, because a variable is
-not set or a place has no directory, is not started, and the
-`service.failed` event says which.
+not set, a place has no directory or a named value has no value, is
+not started, and the `service.failed` event says which.
 
 Standard input is `/dev/null`. Standard output and standard error go to
 the service's log. Each instance leads a session of its own, so a signal

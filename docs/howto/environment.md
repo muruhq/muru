@@ -2,7 +2,8 @@
 
 A project gives its processes variables in an `env` table. A value is
 text, a [secret](secrets.md), the path of a [place](places.md), or a
-template built from places and other variables:
+template built from places, other variables and the project's
+[named values](#named-values):
 
 ```toml
 [tool.muru.env]
@@ -45,6 +46,7 @@ starts:
 | --- | --- |
 | `${place:NAME}` | The absolute path of the place NAME |
 | `${env:NAME}` | The value of the variable NAME |
+| `${var:NAME}` | The [named value](#named-values) NAME |
 | `$$` | A `$` |
 
 Any other `$` in a template is refused, and the message says where it
@@ -120,6 +122,7 @@ applied and when `muructl run` or `muructl serve` starts:
 | A `$` that begins no reference, `${` with no `}`, a reference the table does not take | The variable, the template and the position |
 | A reference that belongs elsewhere, such as `${input:NAME}` outside a command's table | The variable, the template and where the reference belongs |
 | A place that is neither declared nor Muru's | The variable and the place |
+| A named value that nothing declares or sets | The table, the variable and the name, with the closest name there is |
 | A reference to a variable whose value is a secret, and `${secret:...}` | The variable and the reference |
 | Templates that refer to each other in a cycle | The variables of the cycle, in order |
 
@@ -133,6 +136,147 @@ such as a database URL with a password, is kept whole as one secret.
 This holds for a secret of any table the variable can see: a template
 in a service's or a command's `env` that refers to a secret of its
 release is refused too.
+
+## Named values
+
+A value that several settings need is declared once, by name, in
+`[tool.muru.vars]`, or `[vars]` in a `muru.toml`, and each setting
+refers to it as `${var:NAME}`:
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+log_level = "info"
+workers_dir = "${place:data}/workers"
+
+[tool.muru.services.worker]
+command = ["celery", "-A", "shop", "worker", "-Q", "${var:queue}",
+           "--loglevel", "${var:log_level}"]
+
+[tool.muru.commands.purge]
+run = ["celery", "-A", "shop", "purge", "-Q", "${var:queue}"]
+
+[tool.muru.env]
+CELERY_QUEUE = { template = "${var:queue}" }
+```
+
+`${var:NAME}` is taken wherever a template is: a `template` value of
+any `env` table and every argument of a [command
+line](#command-lines). A setting that is not a template, such as
+`processes` or a directory, takes none.
+
+A named value is not an environment variable. A process is given it
+only where an `env` entry or an argument names it: above, the
+application has `CELERY_QUEUE` and nothing called `log_level`.
+
+A named value is plain text and is shown wherever settings are. A
+secret is kept as a [secret](secrets.md) in an `env` table.
+
+### Declaring a value
+
+| Written as | Means |
+| --- | --- |
+| `queue = "shop-default"` | The value. |
+| `workers_dir = "${place:data}/workers"` | A value built from a place. |
+| `error_queue = "${var:queue}-errors"` | A value built from another named value. |
+| `broker = {}` | A named value with no value. Every way the project runs must set it. |
+| `queue = { default = "shop-default" }` | The table form of a value. |
+
+A name is lower-case letters, digits and underscores, starting with a
+letter.
+
+Every value is a template, with no `template` key to say so:
+
+| In the value | Becomes |
+| --- | --- |
+| `${place:NAME}` | The absolute path of the place NAME |
+| `${var:NAME}` | The named value NAME |
+| `$$` | A `$` |
+
+Any other `$` is refused. A value takes no `${env:NAME}`, no
+`${input:NAME}` and no reference of a service's or a managed server's
+instance, so a named value is the same in every process of a release.
+Values that refer to each other are resolved in the order their
+references need, and values that refer to each other in a cycle are
+refused, with the names of the cycle in order.
+
+### Setting a value where the project runs
+
+Each way of running sets named values beside the table that [binds its
+places](places.md#binding-a-place). A value set there replaces the
+declared one, and is written as a declared one is.
+
+| Running under | Set in, each replacing the one before |
+| --- | --- |
+| `muructl run` | `[tool.muru.run.vars]` in the project's file (`[run.vars]` in a `muru.toml`); `[vars]` in `muru.local.toml`; `--var NAME=VALUE`, which may be repeated |
+| `muructl serve` | `[tool.muru.serve.vars]` in the project's file, or `[serve.vars]` in the settings file `--config` or `MURU_SERVE_CONFIG` names; `MURU_SERVE_VAR_NAME`, the name in upper case; `--var NAME=VALUE`, which may be repeated |
+| The daemon | `[vars]` in the [daemon's configuration file](daemon.md#the-daemons-configuration-file), for every application on the node; `[app.NAME.vars]` in a file `muructl apply` reads, for every release of the application |
+
+```toml
+# pyproject.toml
+[tool.muru.vars]
+queue = "shop-default"
+broker = {}
+
+[tool.muru.run.vars]
+broker = "redis://localhost:6379/0"
+```
+
+```toml
+# /srv/site/shop.toml
+[app.shop.vars]
+queue = "shop-production"
+broker = "redis://queue.internal:6379/0"
+```
+
+```
+muructl run --var queue=shop-experiment
+```
+
+`muructl command run` and `muructl exec` with no run up use the values
+from `[tool.muru.run.vars]` and `muru.local.toml`, and a
+`MURU_SERVE_VAR_NAME` variable over them.
+
+Under the daemon a change to `[app.NAME.vars]` or to `[vars]` applies
+to the processes started after it. A value in the daemon's own `[vars]`
+refers only to other values of that table and to the places of the
+daemon's `[places]` table. A file states an application's values in
+full: one the file no longer has is removed. A file may set a value
+the project does not declare, for a template the file itself adds.
+`muructl deployment export` writes an application's values with its
+table.
+
+### What is refused
+
+| Refused | When | The message names |
+| --- | --- | --- |
+| `${var:NAME}` where nothing declares or sets NAME | When the project is read, a release is created or a file is applied | The setting and the name, with the closest name there is |
+| A value with no value, declared as `{}` and set nowhere | When the release, command, service or run starts | The name and where to set it |
+| A value set for a name that nothing declares and no template uses | At the start of `muructl run` and `muructl serve`, and when a file is applied | The name, with the closest declared name |
+| A `$` that begins no reference, or a reference a value does not take | When the project is read | The name, the value and the position |
+| Values that refer to each other in a cycle | When the project is read | The names of the cycle, in order |
+
+```
+var broker has no value: set it with [vars] in muru.local.toml or --var broker=VALUE
+var "queu" is set but nothing declares or uses it; did you mean "queue"?
+```
+
+Under the daemon a name in `[app.NAME.vars]` is refused only when no
+release of the application declares or uses it. The daemon's own
+`[vars]` are not checked this way.
+
+### Seeing the values
+
+`muructl run` and `muructl serve` print each named value when they
+start, after the places:
+
+```
+var queue        shop-experiment
+var workers_dir  /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b40/data/workers
+```
+
+`muructl run --print-config` and `muructl serve --print-config` show
+each value and where it came from.
 
 ## Command lines
 
@@ -155,6 +299,8 @@ command = ["thumbnailer", "--cache", "${place:data}/thumbs",
 In an argument:
 
 - `${place:NAME}` is a place's absolute path.
+
+- `${var:NAME}` is a [named value](#named-values).
 
 - `${env:NAME}` is a variable of the environment the process starts
   with, the process's own `env` table included. The variables Muru sets

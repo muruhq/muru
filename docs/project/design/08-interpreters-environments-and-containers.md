@@ -245,6 +245,7 @@ An `env` value may be `{ template = "TEXT" }` (issue 1031, ADR 0097), allowed wh
 
 - `${place:NAME}` is the absolute path of a place, one the project declares or one Muru provides, resolved as the `place` form resolves it. The reference takes a name and nothing else (issue 1039, ADR 0098): a directory in the place is text written after it, `${place:data}/exports`, and a reference with anything after the name names no place and is refused. The `NAME:SUBDIR` form stays where a setting is a place reference by itself: `sendfile_roots`, a static entry's `dir`, a place's default and binding, and `{ place = "NAME:SUBDIR" }`.
 - `${env:NAME}` is the variable NAME of the environment the process starts with: an entry of the `env` tables, a variable Muru sets (item 4 above), or one the process inherits (items 1 and 2 under the daemon; the environment muructl was started with under `muructl run` and `muructl serve`).
+- `${var:NAME}` is the value of a var, a value the project declares by name or a way of running sets (section 8.7.3, issue 1042, ADR 0099). It is the same in every process of the release.
 - `$$` is a `$`. Any other `$` is refused, with its position.
 
 The rules:
@@ -275,17 +276,49 @@ Braces mean nothing by themselves: `{name}`, `{{` and `}}` are text wherever the
 
 **A command line is a template.** A list of strings has no table form to say so, so every argument of a declared command's `run`, of a service's `command` and of a managed server's `command` is a template, the program included, and so is each address and each argument that a service's `readiness` and `liveness` probe with. The rules are those of section 8.7.1:
 
-- Each takes its own prefix, and `${place:NAME}` and `${env:NAME}`. `$$` is a `$`, and any other `$` is refused with its position when the configuration is read, so a shell's variable in an argument of `sh -c` is written `$$NAME`.
+- Each takes its own prefix, and `${place:NAME}`, `${env:NAME}` and `${var:NAME}` (section 8.7.3). `$$` is a `$`, and any other `$` is refused with its position when the configuration is read, so a shell's variable in an argument of `sh -c` is written `$$NAME`.
 - `${env:NAME}` is the variable NAME of the environment the process starts with, its own `env` table included, the templates of that table resolved. One that is not set is refused when the process is prepared, and so is a place with no path.
 - What Muru sets for the one process is not among those variables: `PORT`, `MURU_HTTP_BIND` and `MURU_SERVER_INDEX` of a managed server's instance, `MURU_SERVICE`, `MURU_SERVICE_INDEX` and `MURU_SERVICE_RUN_DIR` of a service's, and `MURU_COMMAND` and `MURU_COMMAND_INPUTS` of a command. The prefixes name those values.
 - **No secret reaches a command line**, which other users of the machine can read. A secret input in an argument is refused when the project is read, and `${env:NAME}` in an argument is refused where NAME is a secret, whether the process's own table or one under it makes it one and however it is delivered. The message never holds the value. A process that needs a secret takes it from its environment.
 - The program follows the same rules. `python` or `python3` as the first word of a command's `run` and of a project's service's `command` still stands for the release's interpreter.
 - A one-off command, `muructl exec APP -- COMMAND`, is the words given and no template.
 
-**An exec secret store's `command`** takes `${store:key}` and `$$` and nothing else: the daemon runs it with no release, so there is no place and no environment of one to refer to.
+**An exec secret store's `command`** takes `${store:key}` and `$$` and nothing else: the daemon runs it with no release, so there is no place, no var and no environment of one to refer to.
 
 **Where a line is shown.** Listings, records and exports hold a command line as written, references in place. The process is started with the resolved line, which is what the system's own tools show. `muructl deploy --dry-run`, which shows a template of the release's `env` with its value, lists no command line (issue 1053).
 
 **When.** The form of every argument, the prefix it may take and the names an input reference uses are checked where a template's form is: when a release is created, when a file is applied, when the daemon reads its own file and when `muructl run`, `muructl serve` and `muructl command run` read the project. Values are resolved each time a process is prepared: a command at each run (`commands::declared`), a service's instance and what probes it at each start and each probe (`services::Setting`), a managed server's instance at each start (`servers::arguments_for`), and a store's command each time a secret is resolved. A service's templates are all resolved once for its first instance before anything of it starts (`Setting::check`), and a managed server's for every instance before the first is started, so what cannot be resolved refuses the start with its reason.
 
-**One reader, one resolver.** `Template::read` reads every template, with a `Scope` that says which references it takes there; `Resolver` resolves the variables of a table and `templates::arguments` a command line, both from one set of `References` (a place's path, a value of the configuration's own, and which variables under the table are secrets). `Known` keeps the places and the secrets of a service or a managed server for its later instances. A further prefix, as for a project's own variables (issue 1042), is another `Part` beside `Place` and `Env`.
+**One reader, one resolver.** `Template::read` reads every template, with a `Scope` that says which references it takes there; `Resolver` resolves the variables of a table and `templates::arguments` a command line, both from one set of `References` (a place's path, a var's value, a value of the configuration's own, and which variables under the table are secrets). `Known` keeps the places, the vars and the secrets of a service or a managed server for its later instances. A project's own values are one more `Part`, `Var`, beside `Place` and `Env` (section 8.7.3).
+
+### 8.7.3 Named values
+
+A project declares values by name and refers to them from its templates (issue 1042, ADR 0099), so that a queue's name, a log level or a directory built from a place is written once. Such a value is a var.
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+log_level = "info"
+workers_dir = "${place:data}/workers"
+broker = {}
+
+[tool.muru.services.worker]
+command = ["celery", "-A", "shop", "worker", "-Q", "${var:queue}", "--loglevel", "${var:log_level}"]
+
+[tool.muru.env]
+CELERY_QUEUE = { template = "${var:queue}" }
+```
+
+**Declaring.** `[tool.muru.vars]` (a `muru.toml`'s `[vars]`) has one entry for each var: a string is its value, `{}` declares one with no value, which each way of running must set, and `{ default = "..." }` is the table form of a value (`muru_config::vars::Declaration`). A name is a lower-case identifier, as a place's is, and none is reserved.
+
+**A var's value is a template**, always, since the table has no other use. It takes `${place:NAME}`, `${var:NAME}` and `$$` (`Scope::VAR`). It takes no `${env:NAME}`, no `${input:NAME}` and no prefix of one process, so a var has one value for the release. Vars resolve by reference, in any order; a cycle is refused, naming the chain, and a var that refers to itself is a cycle of one. An empty value is a value.
+
+**Using.** `${var:NAME}` is taken wherever a template is read: the `template` values of every `env` table (section 8.7.1) and every command line (section 8.7.2). A setting that is no template takes none. A var is not a variable of any process's environment: it reaches a process only where an `env` entry or an argument names it. It holds no secret: its value is shown in listings, in `--print-config` and by a dry run.
+
+**Overrides.** Each way of running sets vars in a table of strings beside the one that binds its places (section 13.8): `[tool.muru.run.vars]`, `[vars]` in `muru.local.toml` and `--var NAME=VALUE` for a run; `[serve.vars]`, `MURU_SERVE_VAR_NAME` and `--var` for serve; the daemon's machine-wide `[vars]` and an application's `[app.NAME.vars]`. An override replaces the declared value and is a template with the same rules, whichever table, variable or option gives it.
+
+**Refused.** When the configuration is read: a `${var:NAME}` that nothing declares or sets, with the closest name; a value that is no template or takes a reference a var does not; a cycle. When a process is prepared: a var declared with no value that nothing sets, with how to set it where the project runs, and a place in a var's value that has no path. An override of a var that nothing declares and no template uses is refused with the closest declared name, as a place's binding is: at start under `muructl run` and `muructl serve`, and under the daemon when a file is applied and no release of the application declares or uses it. The machine-wide `[vars]` are exempt.
+
+**When.** A release records the vars its source declares, as written, with its places. They are resolved, with the overrides in force, each time a process of the release is prepared, after its places and before its templates, so an override changed by an apply or a reload is the value of what starts after it.
+
+**One code path.** A var's value is read by `Template::read` and `${var:NAME}` is the `Part::Var` of every template. What defines a name and how it resolves is one core for places and vars, `muru_config::named`: `Sources` holds the declarations, the overrides of one way of running, the machine-wide ones and what the settings use; `named::resolve` resolves each name by reference with a cycle refused, and gives the refusals of a name that is not declared and of one that is set and unused; `named::needed` and `named::first_unused` are what an apply checks an application's table with. `places` and `vars` each say what a value is (`named::Kind`): a directory with its `create` and `mode`, or a text. The layers of each way of running are laid in one order for both (`muructl`'s `places::run_layers` and `serve_layers`), and one walk of a release's settings finds the places and the vars they name (`places::uses` and `places::var_uses`).
