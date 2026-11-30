@@ -1471,7 +1471,10 @@ container that is the default; see below.
 `muructl daemon run` runs it in the foreground, for a service manager or
 a terminal; SIGTERM or an interrupt detaches it the same way, and
 `muructl daemon stop --timeout` bounds how long the command waits for the
-daemon to exit. The [systemd
+daemon to exit. When another daemon has started over the same locations
+by the time the command looks, as when a service manager restarts the
+unit at once, the command says the daemon stopped and names the one that
+now runs in its place. The [systemd
 guide](systemd.md) has the unit and what it does. Commands find the
 daemon through its admin socket: `--socket` or `MURU_SOCKET`, else a
 `muructl serve` in the run directory, else a development run or a

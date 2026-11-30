@@ -1991,6 +1991,84 @@ pub(crate) async fn status_within(path: &Path, bound: Duration) -> Option<pb::St
     tokio::time::timeout(bound, exchange).await.ok().flatten()
 }
 
+/// The process a daemon runs in: its pid and when the operating system
+/// says that process started, since a pid alone can be reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DaemonProcess {
+    pid: u32,
+    started_unix_ms: Option<u64>,
+}
+
+impl DaemonProcess {
+    /// The process with `pid` as the operating system has it now.
+    fn running_as(pid: u32) -> Self {
+        Self {
+            pid,
+            started_unix_ms: muru_controller::processes::read(pid)
+                .and_then(|process| process.started_unix_ms),
+        }
+    }
+
+    /// Whether `other` is another process than this one: it has another
+    /// pid, or the same pid and another start time. A start time that
+    /// could not be read says nothing either way.
+    fn is_another(self, other: Self) -> bool {
+        let restarted = self
+            .started_unix_ms
+            .zip(other.started_unix_ms)
+            .is_some_and(|(ours, theirs)| ours != theirs);
+
+        self.pid != other.pid || restarted
+    }
+}
+
+/// What one look of `daemon stop` finds of the daemon it asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopping {
+    /// It still answers, or still holds its registry entry.
+    Waiting,
+    /// It has gone and nothing is in its place.
+    Gone,
+    /// It has gone and the daemon with this pid runs in its place.
+    Replaced(u32),
+}
+
+/// Decide what a look found (issue 1032). `answering` is the daemon that
+/// answers at the admin socket, `gone` whether the socket or the process
+/// of `stopped` is no longer there, `held` whether a process holds the
+/// lock of the registry entry and `holder` who its record says that is.
+///
+/// The daemon that was asked to stop is known twice over: as `stopped`,
+/// what the operating system said of its pid, which is what is known of
+/// a daemon that answers, and as `recorded`, what its registry record
+/// said, which is what is known of the entry's holder. Each is compared
+/// with its own kind, since a start time the daemon recorded when it
+/// started and one read now can differ where the system's clock has been
+/// set since.
+///
+/// A daemon started over the same locations answers at the same socket
+/// path and takes the same registry entry over, so either being another
+/// process means the one that was stopped has gone: the entry's lock is
+/// its until its process exits.
+fn stopping(
+    stopped: DaemonProcess,
+    recorded: DaemonProcess,
+    answering: Option<DaemonProcess>,
+    gone: bool,
+    held: bool,
+    holder: Option<DaemonProcess>,
+) -> Stopping {
+    let another = answering
+        .filter(|found| stopped.is_another(*found))
+        .or(holder.filter(|found| recorded.is_another(*found)));
+
+    match another {
+        Some(another) => Stopping::Replaced(another.pid),
+        None if answering.is_none() && gone && !held => Stopping::Gone,
+        None => Stopping::Waiting,
+    }
+}
+
 /// Stop the daemon through its API and wait for its process to go.
 ///
 /// Every exchange with the daemon is bounded, so a daemon that accepts a
@@ -2028,6 +2106,21 @@ pub async fn daemon_stop(
         })??
         .into_inner();
 
+    // The daemon that is asked to stop, as the operating system and its
+    // registry record have it, kept so that another daemon found in its
+    // place while waiting is not taken for it (issue 1032).
+
+    let entry = status.instance_id.parse().ok();
+    let stopped = DaemonProcess::running_as(status.pid);
+
+    let recorded = registry_entry_holder(entry)
+        .1
+        .filter(|holder| holder.pid == status.pid)
+        .unwrap_or(DaemonProcess {
+            pid: status.pid,
+            started_unix_ms: None,
+        });
+
     // The daemon may close the connection as it exits, or take its time
     // answering; whether it did exit is checked below either way.
 
@@ -2042,21 +2135,34 @@ pub async fn daemon_stop(
     // signal to wait for. The socket goes a moment before the process
     // does, and until then the daemon holds the lock of its registry
     // entry, which reads as a running daemon holding its ports, so the
-    // lock is waited for too (issue 1025).
-
-    let entry = status.instance_id.parse().ok();
+    // lock is waited for too (issue 1025). A daemon started over the same
+    // locations straight away answers at the socket and holds the entry
+    // in its turn, and is told from the one that was stopped by its pid
+    // and start time.
 
     while started.elapsed() < timeout {
         let remaining = timeout.saturating_sub(started.elapsed());
-        let answering = status_within(&path, remaining.min(bound)).await.is_some();
+        let answering = status_within(&path, remaining.min(bound))
+            .await
+            .map(|status| DaemonProcess::running_as(status.pid));
         let gone = !path.exists() || !process_alive(status.pid);
+        let (held, holder) = registry_entry_holder(entry);
+        let found = stopping(stopped, recorded, answering, gone, held, holder);
 
-        if !answering && gone && !holds_registry_entry(entry) {
+        if found != Stopping::Waiting {
             if shutdown {
                 println!("muru: daemon stopped; releases drained and stopped");
             } else {
                 println!("muru: daemon detached; hosts and the edge keep serving");
             }
+
+            if let Stopping::Replaced(pid) = found {
+                println!(
+                    "muru: another daemon (pid {pid}) has started in its place and now runs at {}",
+                    path.display()
+                );
+            }
+
             return Ok(());
         }
 
@@ -13977,16 +14083,33 @@ fn explain_debug(op: &str, status: tonic::Status) -> anyhow::Error {
 }
 
 /// Whether a live process holds the lock of the registry entry of `id`,
-/// in the caller's registry or the system daemon's: the instance's daemon,
-/// until its process has gone.
-fn holds_registry_entry(id: Option<muru_controller::registry::InstanceId>) -> bool {
+/// in the caller's registry or the system daemon's, and which process the
+/// entry's record says it is: the instance's daemon, until its process
+/// has gone, then whichever daemon took the entry over.
+fn registry_entry_holder(
+    id: Option<muru_controller::registry::InstanceId>,
+) -> (bool, Option<DaemonProcess>) {
     use muru_controller::registry;
 
-    id.is_some_and(|id| {
-        registry::readable_registries()
-            .iter()
-            .any(|directory| registry::entry_is_live(directory, id))
-    })
+    let Some(id) = id else {
+        return (false, None);
+    };
+
+    let registries = registry::readable_registries();
+
+    let held = registries
+        .iter()
+        .any(|directory| registry::entry_is_live(directory, id));
+
+    let holder = registries
+        .iter()
+        .find_map(|directory| registry::live_record(directory, id))
+        .map(|record| DaemonProcess {
+            pid: record.pid,
+            started_unix_ms: record.process_started_unix_ms,
+        });
+
+    (held, holder)
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -14008,6 +14131,108 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_stop_tells_the_daemon_it_stopped_from_one_in_its_place() {
+        use super::{DaemonProcess, Stopping, stopping};
+
+        let process = |pid: u32, started: u64| DaemonProcess {
+            pid,
+            started_unix_ms: Some(started),
+        };
+
+        let stopped = process(100, 5000);
+
+        // It still answers, or has left its socket and still holds its
+        // registry entry: not gone yet.
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(stopped), false, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, false, false, None),
+            Stopping::Waiting
+        );
+
+        // An entry that is held and whose record cannot be read is still
+        // held.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, None),
+            Stopping::Waiting
+        );
+
+        // Nothing answers and the entry's lock is free.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, false, None),
+            Stopping::Gone
+        );
+
+        // Another daemon answers at the socket, or holds the entry before
+        // it answers: by another pid, or by the same pid started later.
+
+        let next = process(200, 9000);
+        let reused = process(100, 9000);
+
+        for another in [next, reused] {
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, None, true, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, false, None),
+                Stopping::Replaced(another.pid)
+            );
+        }
+
+        // A start time that could not be read leaves the pid to decide.
+
+        let unread = DaemonProcess {
+            pid: 100,
+            started_unix_ms: None,
+        };
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(unread), false, true, Some(unread)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(unread, unread, Some(next), false, true, None),
+            Stopping::Replaced(200)
+        );
+
+        // The daemon's record and the operating system may give its start
+        // differently: the holder is compared with the record, and a
+        // daemon that answers with what the system says.
+
+        let recorded = process(100, 4000);
+
+        assert_eq!(
+            stopping(
+                stopped,
+                recorded,
+                Some(stopped),
+                false,
+                true,
+                Some(recorded)
+            ),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, recorded, None, true, true, Some(next)),
+            Stopping::Replaced(200)
+        );
+    }
+
     #[test]
     fn an_initial_count_is_the_releases_or_one_groups() {
         use super::parse_initial_processes as parse;

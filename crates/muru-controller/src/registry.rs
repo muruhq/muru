@@ -931,6 +931,19 @@ pub fn entry_is_live(registry: &Path, id: InstanceId) -> bool {
     directory.join(RECORD).exists() && is_live(&directory)
 }
 
+/// The record of the entry of `id` in `registry` when its owner holds its
+/// lock: who the owner is, by the pid and process start time it wrote
+/// (issue 1032). None when the lock is free, or the record cannot be read.
+pub fn live_record(registry: &Path, id: InstanceId) -> Option<Record> {
+    let directory = registry.join(id.to_string());
+
+    if !is_live(&directory) {
+        return None;
+    }
+
+    serde_json::from_slice(&std::fs::read(directory.join(RECORD)).ok()?).ok()
+}
+
 /// Whether the entry at `directory` has a live owner: its lock cannot be
 /// shared. A lock that cannot be opened counts as live, since only its
 /// owner could say otherwise.
