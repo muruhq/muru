@@ -60,7 +60,7 @@ managed HTTP server, with the gunicorn command line after `--`:
 
 ```
 muructl daemon start
-muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bind '{bind}' legacy:app
+muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bind '${server:bind}' legacy:app
 ```
 
 ```
@@ -68,7 +68,7 @@ muru: release legacy@r1 is ready and serving
 ```
 
 `--server gunicorn` picks the profile that knows how gunicorn binds and
-how it is stopped. The daemon replaced `{bind}` with a Unix socket of the
+how it is stopped. The daemon replaced `${server:bind}` with a Unix socket of the
 release's own, started gunicorn in the source directory, waited until it
 answered, and routed the application's requests to it through the edge
 on port 8080:

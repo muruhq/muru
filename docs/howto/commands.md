@@ -31,8 +31,8 @@ exclusive = true
 [tool.muru.commands.add-user]
 description = "Create an administrator"
 run = ["python", "manage.py", "createsuperuser", "--noinput",
-       "--username", "{username}", "--email", "{email}"]
-env = { DJANGO_SUPERUSER_PASSWORD = "{password}" }
+       "--username", "${input:username}", "--email", "${input:email}"]
+env = { DJANGO_SUPERUSER_PASSWORD = { input = "password" } }
 inputs.username = { required = true, pattern = "[a-z][a-z0-9_]*" }
 inputs.email = { required = true, description = "Where account mail goes" }
 inputs.password = { required = true, secret = true }
@@ -45,7 +45,7 @@ inputs.target = { default = "s3://backups/shop" }
 
 | Key | Meaning |
 | --- | --- |
-| `run` | The program and its arguments, run without a shell. `python` is the release's interpreter, and its directory comes first on `PATH`, so a script the environment installed is found too |
+| `run` | The program and its arguments, run without a shell, each argument a [template](#inputs-in-the-command-line). `python` is the release's interpreter, and its directory comes first on `PATH`, so a script the environment installed is found too |
 | `call` | Instead of `run`, a function as `module:function`, called with the inputs as keyword arguments |
 | `description` | What the command does, shown by `muructl command list` |
 | `env` | Environment variables for this command, over the release's: see [a command's variables](#a-commands-variables) |
@@ -58,9 +58,7 @@ inputs.target = { default = "s3://backups/shop" }
 | `before_promote` | `true` makes the command a gate run just before a rollout or blue/green promotion moves all traffic to the release |
 | `every_start` | `true` runs a `before_fork` gate at every start of the release's host, not only until it has passed once |
 
-`{name}` in an argument of `run`, or in the text of a value of `env`, is
-replaced by the input's value; `{{` and `}}` are literal braces. A command's name is
-lowercase letters, digits and hyphens. A [declared
+A command's name is lowercase letters, digits and hyphens. A [declared
 release](daemon.md#declaring-applications-in-files) can carry a
 `commands` table of its own, which replaces the project's.
 
@@ -68,11 +66,37 @@ Since commands are part of a release, a new or changed command takes
 effect with the next deploy, and each release runs the commands its own
 code declares.
 
+## Inputs in the command line
+
+Every argument of `run` is a template:
+
+| In an argument | Becomes |
+| --- | --- |
+| `${input:NAME}` | The value the run has for the input NAME |
+| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) |
+| `${env:NAME}` | The value of a variable the command starts with, one of its own `env` among them |
+| `$$` | A `$` |
+
+```toml
+[tool.muru.commands.export]
+run = ["python", "export.py", "--day", "${input:day}",
+       "--out", "${place:data:exports}/${input:day}.csv"]
+inputs.day = { required = true }
+```
+
+An input's value goes in whole, as part of the one argument: it cannot
+become two arguments, and nothing in it is read as a reference. Any
+other `$` in an argument is refused, and braces are text. An input
+named in an argument has to be one the command declares, and a
+[secret input](#inputs) is not taken in an argument at all. See
+[command lines](environment.md#command-lines) for the rules every
+command line follows.
+
 ## A command's variables
 
 A command's `env` is an [`env` table](environment.md) like the
 project's, for that command alone. A value is text, a secret, the path
-of a place, or a template:
+of a place, a template, or the value of one of the command's inputs:
 
 ```toml
 [tool.muru.commands.export]
@@ -80,9 +104,10 @@ run = ["python", "export.py"]
 inputs.day = { required = true }
 
 [tool.muru.commands.export.env]
-EXPORT_LABEL = "export-{day}"
+EXPORT_DAY = { input = "day" }
+EXPORT_LABEL = { template = "export-${input:day}" }
 EXPORT_DIR = { place = "data:exports" }
-EXPORT_FILE = { template = "${place:data:exports}/{day}.csv" }
+EXPORT_FILE = { template = "${place:data:exports}/${input:day}.csv" }
 EXPORT_KEY = { secret = { store = "vault", key = "shop/export-key" } }
 PATH = { template = "${place:tools}/bin:${env:PATH}" }
 ```
@@ -92,9 +117,10 @@ is run:
 
 | Value | The command is given |
 | --- | --- |
-| Text | The text, with each `{name}` replaced by the input's value |
+| Text | The text as it is written |
+| `{ input = "NAME" }` | The value the run has for the input NAME, whole |
 | `{ place = "NAME" }` or `{ place = "NAME:SUBDIR" }` | The absolute path of the [place](places.md) |
-| `{ template = "..." }` | The [template](environment.md#templates) with its places and variables in it, and each `{name}` in its text replaced by the input's value |
+| `{ template = "..." }` | The [template](environment.md#templates) with its places and variables in it, and each `${input:NAME}` replaced by the input's value |
 | `{ secret = { store = "...", key = "..." } }` | The [secret](secrets.md)'s value, or with `as = "file"` the path of a file that holds it, in `NAME_FILE` |
 
 `${env:NAME}` in a command's template is a variable of the release's
@@ -102,9 +128,13 @@ environment or another variable of the command's table, and a
 reference to the template's own variable is the value the release has
 for it.
 
-An input's value is filled only in text written in the table. A
-secret's value, a place's path and what `${env:NAME}` stands for are
-used as they are, braces included.
+A secret input is given to a variable as `{ input = "NAME" }` and in no
+other way. A template that names one, or that refers to a variable
+whose value is one, is refused when the project is read.
+
+An input's value, a secret's value, a place's path and what
+`${env:NAME}` stands for are used as they are: nothing in them is read
+as a reference.
 
 A secret in a command's `env` is read from the daemon's stores when
 the command is run. Its value is not shown by `muructl command list`,
@@ -124,7 +154,7 @@ declared for a command alone.
 | `required` | A run without a value is refused |
 | `default` | The value when none is given |
 | `pattern` | A regular expression the whole value must match |
-| `secret` | The value is never shown, logged or put in an event, and may only be used in `env`, never in `run`, where the process's command line would show it |
+| `secret` | The value is never shown, logged or put in an event. It is given to the command only as a whole value of `env`, written `{ input = "NAME" }`, never in `run`, where the process's command line would show it |
 | `description` | What the value is, shown by `muructl command list` and when asked for |
 
 An input that is neither given nor has a default is empty in `run` and
@@ -143,7 +173,7 @@ migrate: Apply database migrations
   last run: 2026-11-01T10:02:13Z with r7, exited with status 0 after 3s
 
 add-user: Create an administrator
-  run: python manage.py createsuperuser --noinput --username {username} --email {email}
+  run: python manage.py createsuperuser --noinput --username ${input:username} --email ${input:email}
   input email (required): Where account mail goes
   input password (required, secret)
   input username (required, matching [a-z][a-z0-9_]*)
@@ -211,7 +241,8 @@ orders
 
 Everything after `--` is the command and its arguments, run as `run` is,
 without a shell, so quote them as you would for any program rather than
-for a shell line. Name a release to run with that one instead, a held
+for a shell line. They are given to the program as they are: nothing in
+a one-off command is a reference. Name a release to run with that one instead, a held
 candidate before it takes traffic say:
 
 ```

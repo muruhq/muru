@@ -65,10 +65,28 @@ the daemon. Over that come the service's `env` and these:
 | `MURU_SERVICE_INDEX` | the instance's index, from 0 |
 | `MURU_SERVICE_RUN_DIR` | a directory of the instance's own under the runtime directory, for a socket; it is removed when the service is removed and when the daemon shuts down |
 
-In `command`, in the values of `env` and in the addresses of
-`readiness`, `{index}` is replaced by the instance's index and
-`{run_dir}` by the same directory as `MURU_SERVICE_RUN_DIR`. `{{` and
-`}}` are literal braces.
+Every argument of `command` is a template, and so is each template of
+`env` and each address and argument of `readiness` and `liveness`:
+
+| In them | Becomes |
+| --- | --- |
+| `${service:index}` | The instance's index, from 0 |
+| `${service:run_dir}` | The same directory as `MURU_SERVICE_RUN_DIR` |
+| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) |
+| `${env:NAME}` | The value of a variable the instance starts with, one of the service's `env` among them |
+| `$$` | A `$` |
+
+Any other `$` is refused when the table is read, so a variable of the
+shell in an argument of `sh -c` is written `$$NAME`. Braces are text. A
+value of `env` written as a string is text too: `${service:index}` goes
+in a `{ template = "..." }`. `${env:NAME}` in an argument is refused
+where NAME is a secret, and the three `MURU_SERVICE` variables are
+named by the references above, not by `${env:...}`. See [command
+lines](environment.md#command-lines).
+
+A service whose references cannot be resolved, because a variable is
+not set or a place has no directory, is not started, and the
+`service.failed` event says which.
 
 Standard input is `/dev/null`. Standard output and standard error go to
 the service's log. Each instance leads a session of its own, so a signal
@@ -147,9 +165,9 @@ Four copies of one command, each with a port of its own:
 
 ```toml
 [service.thumbnailer]
-command = ['thumbnailer', '--listen', '127.0.0.1:91{index}0']
+command = ['thumbnailer', '--listen', '127.0.0.1:91${service:index}0']
 instances = 4
-readiness = { tcp = '127.0.0.1:91{index}0' }
+readiness = { tcp = '127.0.0.1:91${service:index}0' }
 stop_signal = 'INT'
 ```
 
@@ -164,7 +182,7 @@ reload_signal = 'HUP'
 ```
 
 Muru gives a service no port. Instances that each need one work it out
-from `{index}`, and nothing checks that two services do not choose the
+from `${service:index}`, and nothing checks that two services do not choose the
 same.
 
 ## States
@@ -192,7 +210,7 @@ list` shows.
 | --- | --- |
 | `{ after = '1s' }` (the default) | the process has stayed up that long |
 | `{ tcp = '127.0.0.1:6379' }` | a TCP connection to the address is accepted |
-| `{ unix = '{run_dir}/control.sock' }` | a connection to the socket is accepted |
+| `{ unix = '${service:run_dir}/control.sock' }` | a connection to the socket is accepted |
 | `{ http = 'http://127.0.0.1:9187/metrics' }` | a GET answers 2xx or 3xx |
 | `{ command = ['redis-cli', 'ping'] }` | the command, run as the service's user with its environment, exits 0 |
 
@@ -374,7 +392,7 @@ exporter         running   1/1   48211   3d 4h     0         multi-exporter --co
 importer         exited    0/1   -       12m       0         /opt/importer/bin/importer --queue incoming
 pgbouncer-debug  stopped   0/1   -       -         0         pgbouncer -v /etc/pgbouncer/debug.ini
 redis            running   1/1   48213   3d 4h     0         redis-server /etc/redis/muru.conf --daemonize no
-thumbnailer      backoff   3/4   -       40s       7         thumbnailer --listen 127.0.0.1:91{index}0
+thumbnailer      backoff   3/4   -       40s       7         thumbnailer --listen 127.0.0.1:91${service:index}0
 tunnel           running   1/1   50377   6h        2         cloudflared tunnel --no-autoupdate run shop
 ```
 
@@ -394,11 +412,11 @@ monitoring check.
 $ muructl service status thumbnailer
 service      thumbnailer
 state        backoff since 2026-11-06T09:41:20Z (40s)
-command      thumbnailer --listen 127.0.0.1:91{index}0
+command      thumbnailer --listen 127.0.0.1:91${service:index}0
 cwd          /var/lib/muru/services/thumbnailer
 autostart    yes
 restart      always, 1s to 60s, stable after 60s
-readiness    tcp 127.0.0.1:91{index}0 within 60s
+readiness    tcp 127.0.0.1:91${service:index}0 within 60s
 stop         INT, killed after 10s
 log          /var/log/muru/services/thumbnailer.log
 instance 0   running, pid 61002, up 2d 1h, 38MB pss
@@ -662,14 +680,14 @@ entrypoint = 'shop.wsgi:application'
 
 [tool.muru.services.worker]
 description = 'Task queue workers'
-command = ['celery', '-A', 'shop', 'worker', '--hostname', 'worker{index}@%h']
+command = ['celery', '-A', 'shop', 'worker', '--hostname', 'worker${service:index}@%h']
 instances = 4
 stop_timeout = '2m'
 switch = 'start-first'
 
 [tool.muru.services.beat]
 description = 'Periodic task scheduler'
-command = ['celery', '-A', 'shop', 'beat', '--schedule', '{run_dir}/beat-schedule']
+command = ['celery', '-A', 'shop', 'beat', '--schedule', '${service:run_dir}/beat-schedule']
 restart = { give_up_after = 5 }
 
 [tool.muru.services.reindex]
@@ -753,9 +771,9 @@ application, as `shop/worker`:
 ```console
 $ muructl service list --app shop
 SERVICE       STATE     UP    PID    SINCE  RESTARTS  COMMAND
-shop/beat     running   1/1   71002  12s    0         celery -A shop beat --schedule {run_dir}/beat-schedule
+shop/beat     running   1/1   71002  12s    0         celery -A shop beat --schedule ${service:run_dir}/beat-schedule
 shop/reindex  stopped   0/1   -      -      0         python manage.py reindex --watch
-shop/worker   running   4/4   -      14s    0         celery -A shop worker --hostname worker{index}@%h
+shop/worker   running   4/4   -      14s    0         celery -A shop worker --hostname worker${service:index}@%h
 ```
 
 | Moment | What happens to the services |

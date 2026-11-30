@@ -31,9 +31,10 @@ take precedence over them all.
 ## Text
 
 A value written as a string is given to the process as it is written.
-Nothing in it is expanded: `"$HOME/x"` is those eight characters. The
-same holds for `--env NAME=VALUE` and for each line of a run's `.env`
-file.
+Nothing in it is expanded: `"$HOME/x"` is those eight characters, and
+`"{name}"` is those six. This holds in every `env` table, a service's
+and a command's among them, and for `--env NAME=VALUE` and each line of
+a run's `.env` file.
 
 ## Templates
 
@@ -67,11 +68,12 @@ with:
   under `muructl run` and `muructl serve` it is the environment muructl
   was started with.
 
-A template in a service's `env` may also use the service's `{index}`
-and `{run_dir}`, as its text values may.
+A template in a service's `env` also takes `${service:index}`, the
+instance's index, and `${service:run_dir}`, its own directory (see
+[services](services.md#what-an-instance-is-given)).
 
-A template in a command's `env` may also use the command's inputs as
-`{name}`, as its text values may:
+A template in a command's `env` also takes `${input:NAME}`, the value
+of one of the command's inputs:
 
 ```toml
 [tool.muru.commands.export]
@@ -79,14 +81,15 @@ run = ["python", "export.py"]
 inputs.day = { required = true }
 
 [tool.muru.commands.export.env]
-EXPORT_FILE = { template = "${place:data:exports}/{day}.csv" }
+EXPORT_FILE = { template = "${place:data:exports}/${input:day}.csv" }
 ```
 
-An input is filled in the text written in the template. What a
-reference stands for is used as it is, so a brace in a place's path or
-in another variable's value is a brace. `${env:NAME}` in a command's
-template is a variable of the release's environment or another variable
-of the command's own table.
+What a reference stands for is used as it is: nothing in an input's
+value, a place's path or another variable's value is read as a
+reference. `${env:NAME}` in a command's template is a variable of the
+release's environment or another variable of the command's own table.
+
+Braces mean nothing in a template: `{name}`, `{{` and `}}` are text.
 
 ### Adding to a variable
 
@@ -113,7 +116,8 @@ applied and when `muructl run` or `muructl serve` starts:
 
 | Refused | The message names |
 | --- | --- |
-| A `$` that begins no reference, `${` with no `}`, a reference that is neither `place:` nor `env:` | The variable, the template and the position |
+| A `$` that begins no reference, `${` with no `}`, a reference the table does not take | The variable, the template and the position |
+| A reference that belongs elsewhere, such as `${input:NAME}` outside a command's table | The variable, the template and where the reference belongs |
 | A place that is neither declared nor Muru's | The variable and the place |
 | A reference to a variable whose value is a secret, and `${secret:...}` | The variable and the reference |
 | Templates that refer to each other in a cycle | The variables of the cycle, in order |
@@ -125,6 +129,66 @@ reference. A variable set to nothing is set.
 
 A secret is not part of a template. A value that needs one inside it,
 such as a database URL with a password, is kept whole as one secret.
+This holds for a secret of any table the variable can see: a template
+in a service's or a command's `env` that refers to a secret of its
+release is refused too.
+
+## Command lines
+
+Every argument of a command line Muru starts from configuration is a
+template, with the references a template in `env` takes and one kind of
+its own:
+
+| Command line | Its own references |
+| --- | --- |
+| The `run` of a [declared command](commands.md) | `${input:NAME}`, the value of an input |
+| The `command` of a [service](services.md), and what its `readiness` and `liveness` probe | `${service:index}` and `${service:run_dir}`, the instance's index and its own directory |
+| The `command` of a [managed HTTP server](managed-servers.md) | `${server:bind}`, `${server:socket}`, `${server:port}` and `${server:index}`, the instance's address and index |
+
+```toml
+[tool.muru.services.thumbnailer]
+command = ["thumbnailer", "--cache", "${place:data:thumbs}",
+           "--origin", "https://${env:SITE_HOST}/media/"]
+```
+
+In an argument:
+
+- `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute
+  path.
+
+- `${env:NAME}` is a variable of the environment the process starts
+  with, the process's own `env` table included. The variables Muru sets
+  for the one process, such as `PORT`, `MURU_SERVICE_INDEX` and
+  `MURU_COMMAND`, are named by the references above and not by
+  `${env:...}`.
+
+- `$$` is a `$`, and any other `$` is refused. A variable of the shell
+  in an argument of `sh -c` is written `$$NAME`:
+
+  ```toml
+  command = ["/bin/sh", "-c", "exec worker --name \"$$HOSTNAME\""]
+  ```
+
+- Braces are text: `{name}` is passed to the program as it is written.
+
+- The first word, the program, follows the same rules.
+
+A command line takes no secret. `${env:NAME}` where NAME is a secret is
+refused, as is a secret input, and the message does not show the
+value. A process that needs a secret reads it from its environment.
+
+The form of each argument is checked when a release is created, when a
+file is applied and when `muructl run`, `muructl serve` or `muructl
+command run` reads the project. A variable that is not set and a place
+with no directory are refused when the process is prepared, and it does
+not start.
+
+`muructl command list`, `muructl service status` and `muructl release
+show` print a command line as it is written. The process is started
+with the references replaced.
+
+The command of an [exec secret store](secrets.md), in the daemon's
+file, takes `${store:key}` and `$$` and no other reference.
 
 ## Seeing the values
 

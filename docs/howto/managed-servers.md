@@ -17,7 +17,7 @@ traffic to native workers of the same application a step at a time.
 [app.legacy.release.r9]
 kind = 'http'
 profile = 'gunicorn'
-command = ['gunicorn', '--workers', '4', '--bind', '{bind}', 'legacy.wsgi:application']
+command = ['gunicorn', '--workers', '4', '--bind', '${server:bind}', 'legacy.wsgi:application']
 cwd = '/srv/legacy'
 env = { DJANGO_SETTINGS_MODULE = 'legacy.settings' }
 bind = 'unix'
@@ -43,7 +43,7 @@ the command after `--`:
 
 ```console
 $ muructl deploy legacy /srv/legacy --server gunicorn --readiness /healthz -- \
-    gunicorn --workers 4 --bind '{bind}' legacy.wsgi:application
+    gunicorn --workers 4 --bind '${server:bind}' legacy.wsgi:application
 muru: release legacy@r9 is ready and serving
 ```
 
@@ -60,17 +60,46 @@ socket directory, which is named by the release's number (`h/7` in the
 daemon's run directory for the release numbered 7), or a loopback port. The command says where the
 server takes it:
 
-- `{bind}` is replaced by the address in the server's own form: for
+- `${server:bind}` is the address in the server's own form: for
   gunicorn and generic `unix:/path` or `127.0.0.1:PORT`, for uvicorn,
   Granian and uWSGI the socket path or `127.0.0.1:PORT`.
-- `{socket}` is replaced by the socket path and `{port}` by the port
+- `${server:socket}` is the socket path and `${server:port}` the port
   number, for servers with a flag of their own for each.
-- A command naming none of them gets the profile's flags appended:
+  `${server:port}` needs `bind = 'port'` and `${server:socket}`
+  `bind = 'unix'`.
+- A command naming none of the three gets the profile's flags appended:
   `--bind ADDRESS` for gunicorn, `--uds PATH` or
   `--host 127.0.0.1 --port PORT` for uvicorn and Granian,
   `--host 127.0.0.1 --port PORT` for mod_wsgi-express, which binds a
   port only, and `--http-socket ADDRESS` for uWSGI. A generic command must
-  name `{bind}` or read the environment.
+  name `${server:bind}` or read the environment.
+
+On a shell's command line the reference is quoted, as above, so that
+the shell passes it on as it is written.
+
+## The command line
+
+Every argument of the command is a template. Beside the three
+addresses it takes:
+
+| In an argument | Becomes |
+| --- | --- |
+| `${server:index}` | The instance's index, from 0 |
+| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) of the release |
+| `${env:NAME}` | The value of a variable of the release's environment |
+| `$$` | A `$` |
+
+```toml
+command = ['gunicorn', '--workers', '4', '--bind', '${server:bind}',
+           '--pid', '${place:data}/gunicorn-${server:index}.pid',
+           'legacy.wsgi:application']
+```
+
+Any other `$` is refused when the release is created, and braces are
+text. `${env:NAME}` is refused where NAME is a secret of the release,
+and `PORT`, `MURU_HTTP_BIND` and `MURU_SERVER_INDEX` are named by the
+`server` references, not by `${env:...}`. See [command
+lines](environment.md#command-lines).
 
 Every instance also has `MURU_HTTP_BIND` (the address as `unix:/path` or
 `127.0.0.1:PORT`), `PORT` when it binds a port, and `MURU_SERVER_INDEX`,

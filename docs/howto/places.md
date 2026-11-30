@@ -303,6 +303,17 @@ MODEL_CACHE = { template = "${place:models}/cache" }
 PATH = { template = "${place:tools}/bin:${env:PATH}" }
 ```
 
+A [command line](environment.md#command-lines) names a place the same
+way, in any argument of a command's `run`, a service's `command` or a
+managed server's `command`:
+
+```toml
+[tool.muru.services.thumbnailer]
+command = ["thumbnailer", "--cache", "${place:data:thumbs}"]
+```
+
+A place named there counts as used, like one an `env` value names.
+
 ## Making the directory
 
 A place's directory must exist when the release starts. A missing one

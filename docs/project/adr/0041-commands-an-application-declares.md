@@ -102,3 +102,11 @@ release, overridable by a declared release's table, as argument vectors
 
 Specification section 9.12, Appendices A to C, section 10.11. ADR 0040.
 Issue #96.
+
+The form of a placeholder, `{name}` with doubled braces for a brace, is
+superseded by
+[ADR 0098](0098-every-placeholder-is-a-typed-reference-and-a-command-line-is-a-template.md):
+an input is `${input:NAME}` in an argument and in a template of `env`,
+and `{ input = "NAME" }` as a whole `env` value, which is the only way a
+secret input is given. That a value is substituted whole, with no shell,
+stands.

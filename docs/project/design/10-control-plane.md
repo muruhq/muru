@@ -122,7 +122,7 @@ Browsers cannot speak native gRPC, so the dashboard uses the JSON gateway: plain
 
 Applications need credentials, and the configuration model refers to them by name so that exports, events, logs and dry runs never contain their values.
 
-- **Stores.** Secret stores are declared in the daemon configuration, each with a name and a kind: file (a directory of files readable only by the daemon), env (variables in the daemon's own environment, for container and CI deployments), or exec (a configured command that prints the value for a given key, used as the adapter for Vault, cloud secret managers or the 1Password CLI).
+- **Stores.** Secret stores are declared in the daemon configuration, each with a name and a kind: file (a directory of files readable only by the daemon), env (variables in the daemon's own environment, for container and CI deployments), or exec (a configured command that prints the value for a given key, used as the adapter for Vault, cloud secret managers or the 1Password CLI). Each word of an exec store's `command` is a template that takes `${store:key}`, the key asked for, and `$$` for a `$`, and nothing else (section 8.7.2, issue 1039): the daemon runs it with no release, so it has no place and no release's variable to name. The form is checked when the daemon reads its file.
 
 ```toml
 [secrets.store.local]
@@ -133,7 +133,7 @@ kind = 'env'
 
 [secrets.store.vault]
 kind = 'exec'
-command = ['/usr/local/bin/vault-read', '{key}']
+command = ['/usr/local/bin/vault-read', '${store:key}']
 timeout = '5s'
 ```
 
