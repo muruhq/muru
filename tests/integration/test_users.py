@@ -97,14 +97,27 @@ def root_prerequisites() -> Path:
 
 class RootDaemon:
     """A daemon run as root through sudo, in the Linux virtual machine: the
-    interpreter and the source tree must be readable by the users chosen."""
+    interpreter and the source tree must be readable by the users chosen.
+    `config` is the text of the configuration file it reads, when it has
+    one, and `env` is added to its environment."""
 
-    def __init__(self, muructl: Path, *arguments: str) -> None:
+    def __init__(
+        self,
+        muructl: Path,
+        *arguments: str,
+        config: str = "",
+        env: dict[str, str] | None = None,
+    ) -> None:
         self.muructl = muructl
         self.base = Path(tempfile.mkdtemp(prefix="muru-root-", dir="/tmp"))
         os.chmod(self.base, 0o755)
         self.port = support.free_port()
         self.run_dir = self.base / "run"
+
+        if config:
+            (self.base / "muru.toml").write_text(config)
+            arguments = (*arguments, "--config", str(self.base / "muru.toml"))
+
         self.process = subprocess.Popen(
             [
                 "sudo",
@@ -125,21 +138,27 @@ class RootDaemon:
             ],
             stdout=(self.base / "daemon.out").open("ab"),
             stderr=subprocess.STDOUT,
-            env={**os.environ},
+            env={**os.environ, **(env or {})},
         )
 
     def output(self) -> str:
         return (self.base / "daemon.out").read_text()
 
     def muru(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        # The socket is named before a `--`, after which every word is
+        # the command that `muructl exec` runs.
+
+        split = arguments.index("--") if "--" in arguments else len(arguments)
+
         return subprocess.run(
             [
                 "sudo",
                 "-n",
                 str(self.muructl),
-                *arguments,
+                *arguments[:split],
                 "--socket",
                 str(self.run_dir / "admin.sock"),
+                *arguments[split:],
             ],
             capture_output=True,
             text=True,
@@ -167,6 +186,18 @@ class RootDaemon:
 
     def info(self) -> dict[str, Any]:
         return json.loads(Daemon.request_static(self.port, "/info").body)
+
+    def runtime_files(self, *tests: str) -> list[str]:
+        """The paths among the daemon's runtime files, which only root can
+        list, that `find` gives for `tests`."""
+
+        found = subprocess.run(
+            ["sudo", "-n", "find", str(self.base / "state" / "run"), *tests],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return sorted(found.stdout.split())
 
     def stop(self) -> None:
         if self.process.poll() is None:
@@ -233,7 +264,13 @@ def test_a_root_daemon_runs_the_edge_and_applications_as_the_service_user() -> N
     muructl = root_prerequisites()
     service = pwd.getpwnam("nobody")
     other = pwd.getpwnam("daemon")
-    daemon = RootDaemon(muructl, "--user", "nobody")
+    daemon = RootDaemon(
+        muructl,
+        "--user",
+        "nobody",
+        config="[secrets.store.ci]\nkind = 'env'\n",
+        env={"MURU_TEST_TOKEN": "token-of-the-root-daemon"},
+    )
 
     try:
         daemon.wait()
@@ -385,5 +422,120 @@ def test_a_root_daemon_runs_the_edge_and_applications_as_the_service_user() -> N
         subprocess.run(["sudo", "-n", "ln", "-s", str(foreign), str(data / "media")], check=True)
         refused = Daemon.request_static(daemon.port, f"/sendfile-path?path={data}/media/report.txt")
         assert refused.status == 500, refused
+
+        # Issue 1041: a secret delivered as a file is the application's
+        # user's, with the directory it is in, for a release's host and
+        # for each command run with the release, which has files of its
+        # own that go when it ends.
+
+        work = daemon.base / "work"
+        subprocess.run(["sudo", "-n", "install", "-d", "-o", "daemon", str(work)], check=True)
+
+        # The places the releases before use stay bound, and the data
+        # directory is one of its own, clear of the link made above.
+
+        application = (
+            f"[app.plain]\nuser = 'daemon'\ndata_dir = '{daemon.base / 'ops-data'}'\n\n"
+            f"{hints.rstrip()}\nwork = '{work}'\n\n"
+            "[app.plain.places.made]\npath = 'data:made/deep'\ncreate = 'parents'\n\n"
+        )
+
+        def release(name: str, env: str = "") -> str:
+            return (
+                f"[app.plain.release.{name}]\n"
+                f"source = '{FILES}'\n"
+                "entrypoint = 'files:wsgi_app'\n"
+                f"python = '{sys.executable}'\n"
+                "processes = 1\n" + env
+            )
+
+        token = "TOKEN = { secret = { store = 'ci', key = 'MURU_TEST_TOKEN' }, as = 'file' }"
+        daemon.apply(
+            application
+            + release(
+                "r6", f"\n[app.plain.release.r6.env]\n{token}\nWORK_DIR = {{ place = 'work' }}\n"
+            )
+        )
+        (host_token,) = daemon.runtime_files("-path", "*/h/*", "-name", "TOKEN")
+        owner = subprocess.run(
+            ["sudo", "-n", "stat", "-c", "%u %a", host_token, str(Path(host_token).parent)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        assert owner == [str(other.pw_uid), "400", str(other.pw_uid), "700"]
+
+        read = (
+            "import os; path = os.environ['TOKEN_FILE']; "
+            "print(path, open(path).read(), os.stat(path).st_uid, os.getuid())"
+        )
+        ran = daemon.muru("exec", "plain", "--", "python", "-c", read)
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+        path, *rest = ran.stdout.split()[-4:]
+        assert rest == ["token-of-the-root-daemon", str(other.pw_uid), str(other.pw_uid)]
+        assert path != host_token and "/c/" in path
+        assert daemon.runtime_files("-path", "*/c/*") == []
+
+        # A run that is refused once its files are written and given to
+        # that user, here because a place's directory has gone, leaves
+        # none (issue 1038).
+
+        subprocess.run(["sudo", "-n", "rmdir", str(work)], check=True)
+        refused_run = daemon.muru("exec", "plain", "--", "python", "-c", read)
+        assert refused_run.returncode != 0, refused_run
+        assert "place work: the directory" in refused_run.stderr, refused_run.stderr
+        assert daemon.runtime_files("-path", "*/c/*") == []
+
+        # Issue 1040: nor does a release whose start is given up at the
+        # same step, started again here by a rollback to it once its
+        # host has stopped.
+
+        subprocess.run(["sudo", "-n", "install", "-d", "-o", "daemon", str(work)], check=True)
+        daemon.apply(application + release("r7"))
+        assert daemon.muru("drain", "plain@r6").returncode == 0
+        assert daemon.runtime_files("-name", "TOKEN") == []
+        subprocess.run(["sudo", "-n", "rmdir", str(work)], check=True)
+        rolled_back = daemon.muru("rollback", "plain")
+        assert rolled_back.returncode != 0, rolled_back
+        assert "place work: the directory" in rolled_back.stderr, rolled_back.stderr
+        assert daemon.runtime_files("-name", "TOKEN") == []
+
+        # A service that cannot be started, its template having no value,
+        # leaves none either; once it can be, its file is its user's.
+
+        keeper = (
+            "[service.keeper]\n"
+            "command = ['/bin/sh', '-c', 'cat \"$KEEPER_TOKEN_FILE\"; echo; sleep 600']\n"
+            "user = 'daemon'\n\n"
+            "[service.keeper.env]\n"
+            "KEEPER_TOKEN = { secret = { store = 'ci', key = 'MURU_TEST_TOKEN' }, as = 'file' }\n"
+        )
+        daemon.apply(keeper + 'BROKEN = { template = "${env:MURU_TEST_NEVER_SET}" }\n')
+        deadline = time.monotonic() + 20
+
+        while "service.failed" not in daemon.muru("events").stdout:
+            assert time.monotonic() < deadline, daemon.muru("events").stdout
+            time.sleep(0.2)
+
+        assert daemon.runtime_files("-name", "KEEPER_TOKEN") == []
+
+        daemon.apply(keeper)
+        (keeper_token,) = daemon.runtime_files("-path", "*/s/*", "-name", "KEEPER_TOKEN")
+        owner = subprocess.run(
+            ["sudo", "-n", "stat", "-c", "%u %a", keeper_token],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        assert owner == [str(other.pw_uid), "400"]
+        deadline = time.monotonic() + 20
+
+        while "token-of-the-root-daemon" not in daemon.muru("service", "logs", "keeper").stdout:
+            assert time.monotonic() < deadline, daemon.muru("service", "logs", "keeper").stdout
+            time.sleep(0.2)
     finally:
         daemon.stop()
+
+    # A shutdown stops what ran, and none of the files is left.
+
+    assert daemon.runtime_files("-name", "*TOKEN") == []
