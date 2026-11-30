@@ -309,7 +309,7 @@ managed server's `command`:
 
 ```toml
 [tool.muru.services.thumbnailer]
-command = ["thumbnailer", "--cache", "${place:data:thumbs}"]
+command = ["thumbnailer", "--cache", "${place:data}/thumbs"]
 ```
 
 A place named there counts as used, like one an `env` value names.

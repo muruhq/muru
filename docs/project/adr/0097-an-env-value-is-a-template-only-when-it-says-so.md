@@ -129,5 +129,7 @@ and secrets in a template through an encoding filter.
 [ADR 0098](0098-every-placeholder-is-a-typed-reference-and-a-command-line-is-a-template.md)
 widens where a template is: every argument of a command line is one,
 and a command's and a service's templates take a prefix of their own.
-The rules here stand, and a string in an `env` table is still never a
-template.
+It also removes `${place:NAME:SUBDIR}`: a reference takes a place's
+name alone, and a directory in it is text after the reference. The
+other rules here stand, and a string in an `env` table is still never
+a template.

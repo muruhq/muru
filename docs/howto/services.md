@@ -72,7 +72,7 @@ Every argument of `command` is a template, and so is each template of
 | --- | --- |
 | `${service:index}` | The instance's index, from 0 |
 | `${service:run_dir}` | The same directory as `MURU_SERVICE_RUN_DIR` |
-| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) |
+| `${place:NAME}` | The absolute path of a [place](places.md) |
 | `${env:NAME}` | The value of a variable the instance starts with, one of the service's `env` among them |
 | `$$` | A `$` |
 

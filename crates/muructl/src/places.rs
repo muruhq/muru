@@ -670,7 +670,7 @@ mod tests {
     fn a_place_a_command_line_names_is_used() {
         let table: muru_config::ToolMuru = toml::from_str(
             "entrypoint = 'shop:app'\n\
-             [services.thumbs]\ncommand = ['thumbs', '--cache', '${place:cache:thumbs}']\n\
+             [services.thumbs]\ncommand = ['thumbs', '--cache', '${place:cache}/thumbs']\n\
              readiness = { unix = '${place:sockets}/thumbs.sock' }\n\
              liveness = { command = ['probe', '${place:probes}'] }\n\
              [commands.export]\nrun = ['export', '${place:exports}/${input:day}', '{models}']\n\

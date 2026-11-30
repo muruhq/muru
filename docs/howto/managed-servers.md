@@ -85,7 +85,7 @@ addresses it takes:
 | In an argument | Becomes |
 | --- | --- |
 | `${server:index}` | The instance's index, from 0 |
-| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) of the release |
+| `${place:NAME}` | The absolute path of a [place](places.md) of the release |
 | `${env:NAME}` | The value of a variable of the release's environment |
 | `$$` | A `$` |
 

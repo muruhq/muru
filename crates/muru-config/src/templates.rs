@@ -1,8 +1,8 @@
 //! Templates (sections 8.7.1 and 8.7.2, ADRs 0097 and 0098, issues 1031
 //! and 1039): the one reading of a text with references in it, wherever
 //! configuration has one. A reference is typed, `${KIND:NAME}`:
-//! `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute
-//! path, `${env:NAME}` is another variable of the environment the
+//! `${place:NAME}` is a place's absolute path, with a directory in it
+//! written as text after the reference, `${env:NAME}` is another variable of the environment the
 //! process starts with, and each kind of configuration has a prefix of
 //! its own (`Kind`) for what only it knows: a command's inputs, a
 //! service's instance, a managed server's address, a secret store's key.
@@ -161,8 +161,7 @@ impl Scope {
 pub enum Part {
     /// Text given as it is.
     Text(String),
-    /// A place, as an `env` value's `place` names one: `NAME` or
-    /// `NAME:SUBDIR`.
+    /// A place, by its name.
     Place(String),
     /// Another variable, by its name.
     Env(String),
@@ -226,6 +225,19 @@ impl Template {
 
             let part = match (prefix, kind) {
                 ("place", _) if scope.general => {
+                    // A place is named and nothing more: a directory in
+                    // it is text after the reference.
+
+                    if !crate::places::is_name(name) {
+                        return Err(refused(
+                            at,
+                            format!(
+                                "names no place with ${{{reference}}} ({name:?} is not a place's \
+                                 name)"
+                            ),
+                        ));
+                    }
+
                     crate::check_env_place("", name).map_err(|error| {
                         let error = error.strip_prefix("env : ").unwrap_or(&error);
 
@@ -317,7 +329,7 @@ impl Template {
         &self.parts
     }
 
-    /// The places it names, each as written: `NAME` or `NAME:SUBDIR`.
+    /// The places it names.
     pub fn places(&self) -> impl Iterator<Item = &str> {
         self.parts.iter().filter_map(|part| match part {
             Part::Place(place) => Some(place.as_str()),
@@ -367,9 +379,8 @@ impl Template {
     }
 }
 
-/// The places a text names when it is read as a template, each as
-/// written, `NAME` or `NAME:SUBDIR`; none for a text that is no
-/// template. This is how a setting's places are counted as used, for a
+/// The places a text names when it is read as a template; none for a
+/// text that is no template. This is how a setting's places are counted as used, for a
 /// variable's template and for an argument of a command line alike.
 pub fn places_in(text: &str) -> Vec<String> {
     Template::read(Scope::ANY, "", text)
@@ -878,7 +889,12 @@ mod tests {
     fn references(scope: Scope) -> References<'static> {
         References {
             scope,
-            place: &|_, place| Ok(format!("/places/{}", place.replace(':', "/"))),
+            place: &|_, place| {
+                Ok(format!(
+                    "/places/{}",
+                    place.trim_end_matches(':').replace(':', "/")
+                ))
+            },
             own: &|_, name| Ok(name.to_uppercase()),
             secret: &|name| name == "UNDER_KEY",
         }
@@ -890,19 +906,19 @@ mod tests {
 
     #[test]
     fn a_template_is_read_into_text_places_and_variables() {
-        let template = parse("${place:models}/a$$b:${place:data:hf}:${env:PATH}").unwrap();
+        let template = parse("${place:models}/a$$b:${place:data}/hf:${env:PATH}").unwrap();
 
         assert_eq!(
             template.parts(),
             [
                 Part::Place("models".to_owned()),
                 Part::Text("/a$b:".to_owned()),
-                Part::Place("data:hf".to_owned()),
-                Part::Text(":".to_owned()),
+                Part::Place("data".to_owned()),
+                Part::Text("/hf:".to_owned()),
                 Part::Env("PATH".to_owned()),
             ]
         );
-        assert_eq!(template.places().collect::<Vec<_>>(), ["models", "data:hf"]);
+        assert_eq!(template.places().collect::<Vec<_>>(), ["models", "data"]);
         assert!(template.refers_to("PATH"));
         assert!(!template.refers_to("X"));
         assert!(refers_to_itself("PATH", "/opt/bin:${env:PATH}"));
@@ -938,6 +954,12 @@ mod tests {
             ("${env:2X}", "not a variable name", 1),
             ("${env:}", "not a variable name", 1),
             ("${place:Bad Name}", "names no place", 1),
+            ("${place:data:hf}", "(\"data:hf\" is not a place's name)", 1),
+            (
+                "${place:models:}",
+                "names no place with ${place:models:}",
+                1,
+            ),
             ("é${secret:vault:key}", "which a template never takes", 2),
         ] {
             let error = parse(text).unwrap_err();
@@ -961,7 +983,7 @@ mod tests {
 
         let template = read(
             Scope::COMMAND,
-            "--to=${input:who}@${env:SITE_HOST} ${place:data:out}",
+            "--to=${input:who}@${env:SITE_HOST} ${place:data}/out",
         )
         .unwrap();
         assert_eq!(template.own().collect::<Vec<_>>(), [(Kind::Input, "who")]);
@@ -1037,7 +1059,7 @@ mod tests {
         };
 
         assert_eq!(
-            line("--out=${place:data:out}/${input:who}@${env:SITE_HOST} {who} $$").unwrap(),
+            line("--out=${place:data}/out/${input:who}@${env:SITE_HOST} {who} $$").unwrap(),
             [
                 "report",
                 "--out=/places/data/out/WHO@shop.example.com {who} $"
@@ -1166,7 +1188,7 @@ mod tests {
             ("CACHE", &[template("${place:models}/cache")]),
             (
                 "NLTK",
-                &[template("${place:data:nltk}:${env:PLAIN}${env:EMPTY}")],
+                &[template("${place:data}/nltk:${env:PLAIN}${env:EMPTY}")],
             ),
             ("PLAIN", &[value("p")]),
         ]);
@@ -1176,7 +1198,7 @@ mod tests {
             value_of(&resolved, "A_URL"),
             "https://www.shop.example.com/reports/"
         );
-        assert_eq!(value_of(&resolved, "CACHE"), "/places/models//cache");
+        assert_eq!(value_of(&resolved, "CACHE"), "/places/models/cache");
         assert_eq!(value_of(&resolved, "NLTK"), "/places/data/nltk:p");
     }
 

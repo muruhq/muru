@@ -160,7 +160,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
 
 (config-project-tool-muru-env-name-inputvalue)=
 ## `[tool.muru.env.NAME]`

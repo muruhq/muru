@@ -58,7 +58,7 @@ PROJECT = textwrap.dedent(
         "python", "-c",
         """import os, sys; shown = os.environ['SHOWN'].split(); \
         print(*(os.environ[name] for name in shown), *sys.argv[1:], sep='|')""",
-        "${place:reports:daily}/${input:name}-${env:SITE_HOST}",
+        "${place:reports}/daily/${input:name}-${env:SITE_HOST}",
         "{name} $$",
     ]
     inputs.name = { required = true }
@@ -66,7 +66,7 @@ PROJECT = textwrap.dedent(
     [tool.muru.commands.report.env]
     SHOWN = "REPORT_DIR REPORT_FILE REPORT_FOR REPORT_URL REPORT_AS REPORT_NAME"
     REPORT_DIR = { place = "reports" }
-    REPORT_FILE = { template = "${place:reports:daily}/${input:name}.txt" }
+    REPORT_FILE = { template = "${place:reports}/daily/${input:name}.txt" }
     REPORT_FOR = { template = "${input:name} for $$SITE_HOST" }
     REPORT_URL = { template = "${env:REPORT_URL}/${input:name}" }
     REPORT_AS = "{name} for $SITE_HOST"
@@ -83,7 +83,7 @@ PROJECT = textwrap.dedent(
     [tool.muru.env]
     SITE_HOST = "shop.example.com"
     REPORT_URL = { template = "https://${env:SITE_HOST}/reports/$$" }
-    MODEL_CACHE = { template = "${place:models:cache}/${env:MURU_PLACE_TOOLS}" }
+    MODEL_CACHE = { template = "${place:models}/cache/${env:MURU_PLACE_TOOLS}" }
     PATH = { template = "${place:tools}/bin:${env:PATH}" }
     LITERAL = "${env:SITE_HOST} $HOME"
     '''

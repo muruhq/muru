@@ -2290,7 +2290,7 @@ mod tests {
         command.run = vec![
             "python".to_owned(),
             "add.py".to_owned(),
-            "--cache=${place:models:cache}/${input:username}".to_owned(),
+            "--cache=${place:models}/cache/${input:username}".to_owned(),
             "--region=${env:REGION}".to_owned(),
             "--who=${env:WHO}".to_owned(),
             "--note=${input:note}{username}$$5".to_owned(),
@@ -2305,8 +2305,8 @@ mod tests {
                 place: Some("models:".to_owned()),
                 ..EnvSpec::plain("MODELS", "")
             },
-            templated("CACHE", "${place:models:cache}/${input:username}/$$5{{x}}"),
-            templated("PATH", "${place:models:bin}:${env:PATH}"),
+            templated("CACHE", "${place:models}/cache/${input:username}/$$5{{x}}"),
+            templated("PATH", "${place:models}/bin:${env:PATH}"),
             templated("COPY", "${env:SETTINGS} for ${env:WHO} as ${env:ROLE}"),
             EnvSpec::plain("REGION", "from-the-command"),
         ];
@@ -3208,7 +3208,12 @@ mod tests {
             base: Some(&base),
             places: &[("MURU_PLACE_TOOLS".to_owned(), "/srv/tools".to_owned())],
         };
-        let place = |_: &str, place: &str| Ok(format!("/srv/{}", place.replace(':', "/")));
+        let place = |_: &str, place: &str| {
+            Ok(format!(
+                "/srv/{}",
+                place.trim_end_matches(':').replace(':', "/")
+            ))
+        };
         let templated = |name: &str, text: &str| {
             crate::model::EnvSpec::templated(muru_config::templates::Scope::ENV, name, text)
                 .unwrap()
@@ -3231,7 +3236,7 @@ mod tests {
 
         let specs = [
             crate::model::EnvSpec::plain("SITE_HOST", "shop.example.com"),
-            templated("CACHE", "${place:models:cache}/${env:MURU_APP}"),
+            templated("CACHE", "${place:models}/cache/${env:MURU_APP}"),
             templated("PATH", "${env:MURU_PLACE_TOOLS}/bin:${env:PATH}"),
             templated("SEEN", "${env:PATH}"),
             templated("URL", "https://${env:SITE_HOST}/$$"),

@@ -74,6 +74,13 @@ fn identifier(text: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// Whether text has the form of a place's name, one a project declares
+/// or one Muru provides: what a template's `${place:NAME}` takes, with
+/// nothing after the name.
+pub fn is_name(text: &str) -> bool {
+    identifier(text)
+}
+
 /// Check a name a project or a binding gives a place: a lower-case
 /// identifier that is not reserved.
 pub fn check_place_name(name: &str) -> Result<(), String> {

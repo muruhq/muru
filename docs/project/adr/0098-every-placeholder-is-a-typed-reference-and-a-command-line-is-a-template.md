@@ -73,8 +73,7 @@ of a service's `command` and of a managed server's `command`, the
 program included, is a template, implicitly, since a list of strings
 has no table form. So is each address and each argument a service's
 `readiness` and `liveness` probe with. The rules are those of an `env`
-template (ADR 0097): `${place:NAME}`, `${place:NAME:SUBDIR}`,
-`${env:NAME}`, the prefix of its own, `$$` for a `$`, and any other `$`
+template (ADR 0097): `${place:NAME}`, `${env:NAME}`, the prefix of its own, `$$` for a `$`, and any other `$`
 refused when the configuration is read. `${env:NAME}` is a variable of
 the environment the process starts with, its own `env` table included.
 One that is not set is refused when the process is prepared, as in a
@@ -82,6 +81,18 @@ variable's template. What Muru sets for the one process (`PORT`,
 `MURU_HTTP_BIND`, `MURU_SERVER_INDEX`, `MURU_SERVICE_INDEX`,
 `MURU_SERVICE_RUN_DIR`, `MURU_COMMAND`, `MURU_COMMAND_INPUTS`) is not
 among them: the prefixes are how those values are named.
+
+**A place by its name alone.** `${place:NAME}` takes a place's name
+and nothing else, in a variable's template and in a command line
+alike. A directory in the place is text after the reference,
+`${place:data}/exports/${input:day}.csv`, which reads as the path it
+makes. The `${place:NAME:SUBDIR}` form of ADR 0097 goes: with anything
+after the name the reference names no place and is refused as any
+other name that is not one is. The places Muru provides are named the
+same way. Outside a template nothing changes: `NAME:SUBDIR` is still
+how `sendfile_roots`, a static entry's `dir`, a place's default and
+binding and the `env` value `{ place = "NAME:SUBDIR" }` name a
+directory in a place.
 
 **Braces mean nothing.** `{name}`, `{{` and `}}` are text wherever they
 are written. There is no check for a brace form left behind: a command
@@ -145,8 +156,9 @@ removed.
 ## More information
 
 Issue 1039, following ADR 0097 and issues 1031 and 1034. It supersedes
-the placeholder sentences of ADR 0041 and ADR 0091 and widens the scope
-of ADR 0097, whose rules for a template stand. Sections 8.7, 8.7.1 and
+the placeholder sentences of ADR 0041 and ADR 0091, widens the scope
+of ADR 0097 and removes its `${place:NAME:SUBDIR}`; its other rules
+for a template stand. Sections 8.7, 8.7.1 and
 8.7.2, 9.9, 9.12, 9.17 and 10.8. Error page templates, which the edge
 renders for each request, are issue 1043.
 

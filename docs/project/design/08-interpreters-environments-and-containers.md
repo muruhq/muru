@@ -243,7 +243,7 @@ One function builds this for the host, for commands and for managed servers (`co
 
 An `env` value may be `{ template = "TEXT" }` (issue 1031, ADR 0097), allowed wherever the `place` form is. A value written as a string is never a template: values with a `$` in them are common, and a string means what it says. In the text:
 
-- `${place:NAME}` and `${place:NAME:SUBDIR}` are the absolute path of a place, as the `place` form names one, resolved the same way.
+- `${place:NAME}` is the absolute path of a place, one the project declares or one Muru provides, resolved as the `place` form resolves it. The reference takes a name and nothing else (issue 1039, ADR 0098): a directory in the place is text written after it, `${place:data}/exports`, and a reference with anything after the name names no place and is refused. The `NAME:SUBDIR` form stays where a setting is a place reference by itself: `sendfile_roots`, a static entry's `dir`, a place's default and binding, and `{ place = "NAME:SUBDIR" }`.
 - `${env:NAME}` is the variable NAME of the environment the process starts with: an entry of the `env` tables, a variable Muru sets (item 4 above), or one the process inherits (items 1 and 2 under the daemon; the environment muructl was started with under `muructl run` and `muructl serve`).
 - `$$` is a `$`. Any other `$` is refused, with its position.
 
@@ -275,7 +275,7 @@ Braces mean nothing by themselves: `{name}`, `{{` and `}}` are text wherever the
 
 **A command line is a template.** A list of strings has no table form to say so, so every argument of a declared command's `run`, of a service's `command` and of a managed server's `command` is a template, the program included, and so is each address and each argument that a service's `readiness` and `liveness` probe with. The rules are those of section 8.7.1:
 
-- Each takes its own prefix, and `${place:NAME}`, `${place:NAME:SUBDIR}` and `${env:NAME}`. `$$` is a `$`, and any other `$` is refused with its position when the configuration is read, so a shell's variable in an argument of `sh -c` is written `$$NAME`.
+- Each takes its own prefix, and `${place:NAME}` and `${env:NAME}`. `$$` is a `$`, and any other `$` is refused with its position when the configuration is read, so a shell's variable in an argument of `sh -c` is written `$$NAME`.
 - `${env:NAME}` is the variable NAME of the environment the process starts with, its own `env` table included, the templates of that table resolved. One that is not set is refused when the process is prepared, and so is a place with no path.
 - What Muru sets for the one process is not among those variables: `PORT`, `MURU_HTTP_BIND` and `MURU_SERVER_INDEX` of a managed server's instance, `MURU_SERVICE`, `MURU_SERVICE_INDEX` and `MURU_SERVICE_RUN_DIR` of a service's, and `MURU_COMMAND` and `MURU_COMMAND_INPUTS` of a command. The prefixes name those values.
 - **No secret reaches a command line**, which other users of the machine can read. A secret input in an argument is refused when the project is read, and `${env:NAME}` in an argument is refused where NAME is a secret, whether the process's own table or one under it makes it one and however it is delivered. The message never holds the value. A process that needs a secret takes it from its environment.

@@ -10793,8 +10793,8 @@ inputs.pw = { secret = true }
             BRACES = "run-{run}"
             RUN = { input = "run" }
             MODELS = { place = "models" }
-            OUT = { template = "${place:data:runs}/${input:run}" }
-            PATH = { template = "${place:tools:bin}:${env:PATH}" }
+            OUT = { template = "${place:data}/runs/${input:run}" }
+            PATH = { template = "${place:tools}/bin:${env:PATH}" }
             TOKEN = { secret = { store = "vault", key = "train/token" }, as = "file" }
             "#,
         )
@@ -10808,7 +10808,7 @@ inputs.pw = { secret = true }
         assert_eq!(of("MODELS").place.as_deref(), Some("models:"));
         assert_eq!(
             of("OUT").template.as_deref(),
-            Some("${place:data:runs}/${input:run}")
+            Some("${place:data}/runs/${input:run}")
         );
         assert_eq!(of("TOKEN").secret_store.as_deref(), Some("vault"));
         assert!(of("TOKEN").as_file);

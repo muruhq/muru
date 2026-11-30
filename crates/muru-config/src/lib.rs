@@ -1647,8 +1647,7 @@ impl EnvValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateValue {
-    /// The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are
-    /// a place's absolute path, `${env:NAME}` is the value of another
+    /// The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another
     /// variable the process starts with, and `$$` is a `$`. Any other `$`
     /// is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
@@ -10764,7 +10763,7 @@ mod service_tests {
         let document: Document = toml::from_str(
             "[service.redis]\ndescription = 'Cache'\n\
              command = ['redis-server', '--port', '63${service:index}9', '--dir', \
-             '${place:data:redis}', '--save', '{60 1}', '--requirepass', '${env:REDIS_USER}$$']\n\
+             '${place:data}/redis', '--save', '{60 1}', '--requirepass', '${env:REDIS_USER}$$']\n\
              user = 'redis'\n\
              instances = 2\nstop_timeout = '30s'\nstop_group = true\nreload_signal = 'HUP'\n\
              env = { SOCKET = { template = '${service:run_dir}/redis.sock' }, BRACES = '{run_dir}' }\n\

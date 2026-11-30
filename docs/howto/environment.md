@@ -44,7 +44,6 @@ starts:
 | In the template | Becomes |
 | --- | --- |
 | `${place:NAME}` | The absolute path of the place NAME |
-| `${place:NAME:SUBDIR}` | The absolute path of SUBDIR in the place NAME |
 | `${env:NAME}` | The value of the variable NAME |
 | `$$` | A `$` |
 
@@ -52,7 +51,9 @@ Any other `$` in a template is refused, and the message says where it
 is.
 
 A place is one the project declares in `[tool.muru.places]` or one Muru
-provides: `data`, `media`, `uploads`, `static` and `source`.
+provides: `data`, `media`, `uploads`, `static` and `source`. The
+reference takes the place's name and nothing else, and a directory in
+the place is written after it: `${place:data}/exports`.
 
 `${env:NAME}` is a variable of the environment the process starts
 with:
@@ -81,7 +82,7 @@ run = ["python", "export.py"]
 inputs.day = { required = true }
 
 [tool.muru.commands.export.env]
-EXPORT_FILE = { template = "${place:data:exports}/${input:day}.csv" }
+EXPORT_FILE = { template = "${place:data}/exports/${input:day}.csv" }
 ```
 
 What a reference stands for is used as it is: nothing in an input's
@@ -147,14 +148,13 @@ its own:
 
 ```toml
 [tool.muru.services.thumbnailer]
-command = ["thumbnailer", "--cache", "${place:data:thumbs}",
+command = ["thumbnailer", "--cache", "${place:data}/thumbs",
            "--origin", "https://${env:SITE_HOST}/media/"]
 ```
 
 In an argument:
 
-- `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute
-  path.
+- `${place:NAME}` is a place's absolute path.
 
 - `${env:NAME}` is a variable of the environment the process starts
   with, the process's own `env` table included. The variables Muru sets

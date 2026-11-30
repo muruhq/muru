@@ -73,14 +73,14 @@ Every argument of `run` is a template:
 | In an argument | Becomes |
 | --- | --- |
 | `${input:NAME}` | The value the run has for the input NAME |
-| `${place:NAME}`, `${place:NAME:SUBDIR}` | The absolute path of a [place](places.md) |
+| `${place:NAME}` | The absolute path of a [place](places.md) |
 | `${env:NAME}` | The value of a variable the command starts with, one of its own `env` among them |
 | `$$` | A `$` |
 
 ```toml
 [tool.muru.commands.export]
 run = ["python", "export.py", "--day", "${input:day}",
-       "--out", "${place:data:exports}/${input:day}.csv"]
+       "--out", "${place:data}/exports/${input:day}.csv"]
 inputs.day = { required = true }
 ```
 
@@ -107,7 +107,7 @@ inputs.day = { required = true }
 EXPORT_DAY = { input = "day" }
 EXPORT_LABEL = { template = "export-${input:day}" }
 EXPORT_DIR = { place = "data:exports" }
-EXPORT_FILE = { template = "${place:data:exports}/${input:day}.csv" }
+EXPORT_FILE = { template = "${place:data}/exports/${input:day}.csv" }
 EXPORT_KEY = { secret = { store = "vault", key = "shop/export-key" } }
 PATH = { template = "${place:tools}/bin:${env:PATH}" }
 ```
