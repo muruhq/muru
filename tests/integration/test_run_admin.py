@@ -1031,8 +1031,17 @@ def test_a_stalled_terminal_leaves_the_run_answering(runtime: Path, tmp_path: Pa
         status = muructl(runtime, "status", cwd=tmp_path)
         assert "spewing" in status.stdout, status.stdout + status.stderr
     finally:
-        process.kill()
-        process.communicate(timeout=30)
+        # Reading its output lets the run write again, so it stops as any
+        # run does and removes its registry entry (issue 1036).
+
+        process.send_signal(signal.SIGINT)
+
+        try:
+            process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=30)
+            raise
 
 
 def test_a_runs_access_log_file_is_reopened_after_a_rename(runtime: Path, tmp_path: Path) -> None:

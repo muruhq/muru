@@ -152,7 +152,8 @@ def pytest_fixture_setup(
 
 @pytest.fixture(autouse=True)
 def nothing_left_running(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Fail a test that leaves an instance running, or a process of one.
+    """Fail a test that leaves an instance running, a process of one, or
+    the registry entry of one that was killed.
 
     The session's instances in the registry before the test, a module's
     or the session's fixtures' among them, are left alone; fixtures of the
@@ -168,6 +169,10 @@ def nothing_left_running(request: pytest.FixtureRequest) -> Iterator[None]:
     yield
 
     new = instances.labelled_ids(label) - before
+
+    for entry in new:
+        instances.MADE_BY.setdefault(entry, request.node.nodeid)
+
     started_now = any(id(started) not in known for started in [*daemons.STARTED, *server.STARTED])
 
     if not new and not started_now:
@@ -189,7 +194,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     # Whatever is still labelled for the session, detached instances
     # left on purpose among them, is stopped and its entries removed.
 
-    swept = instances.sweep(instances.label())
+    swept, entries = instances.sweep(instances.label())
 
     if swept and (swept.get("stopped") or swept.get("removed")):
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
@@ -199,6 +204,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
                 f"muru: the session's end stopped {len(swept['stopped'])} processes and "
                 f"removed {len(swept['removed'])} registry entries"
             )
+
+            for entry in entries:
+                reporter.write_line(f"muru:   {entry}")
 
     server.remove_short_dirs()
 
