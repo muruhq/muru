@@ -24,6 +24,9 @@ version = "0.1.0"
 entrypoint = "app:application"
 processes = 1
 
+[tool.muru.places]
+workdir = {}
+
 [tool.muru.commands.greet]
 description = "Say hello"
 run = [
@@ -34,6 +37,18 @@ run = [
 env = { SECRET_WORD = "{word}" }
 inputs.who = { required = true, pattern = "[a-z]+", description = "Whom to greet" }
 inputs.word = { secret = true }
+
+[tool.muru.commands.token]
+run = [
+    "python", "-c",
+    "import os, sys; print(os.environ['TOKEN'], open(os.environ['COPY_FILE']).read(), sys.argv[1])",
+    "{who}",
+]
+inputs.who = { default = "nobody" }
+
+[tool.muru.commands.token.env]
+TOKEN = { secret = { store = "local", key = "word" } }
+COPY = { secret = { store = "local", key = "word" }, as = "file" }
 
 [tool.muru.commands.backup]
 call = "ops:backup"
@@ -88,6 +103,13 @@ def backup(target, label="none"):
 """
 
 
+def config(tmp_path: Path) -> str:
+    """The daemon's configuration: the store the commands' secrets are in
+    and the directory of the place the project declares."""
+
+    return f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n[secrets.store.local]\nkind = 'file'\n"
+
+
 def deployed(tmp_path: Path) -> Daemon:
     project = tmp_path / "ops"
     project.mkdir()
@@ -95,11 +117,9 @@ def deployed(tmp_path: Path) -> Daemon:
     (project / "app.py").write_text(APP)
     (project / "ops.py").write_text(OPS)
     (project / "pool.sh").write_text(POOL)
+    (tmp_path / "workdir").mkdir()
     (tmp_path / "daemon").mkdir()
-    daemon = start_daemon(
-        tmp_path / "daemon",
-        config_extra="[secrets.store.local]\nkind = 'file'\n",
-    )
+    daemon = start_daemon(tmp_path / "daemon", config_extra=config(tmp_path))
     assert daemon.deploy("ops", project) == "muru: release ops@r1 is ready and serving"
     return daemon
 
@@ -138,7 +158,7 @@ def test_declared_commands_run_with_their_inputs(tmp_path: Path) -> None:
         unknown = daemon.muructl("command", "run", "ops", "nothing", check=False)
         assert (
             "ops@r1 has no command named nothing; it declares backup, greet, hold, long, pool, "
-            "slow, stubborn" in (unknown.stderr)
+            "slow, stubborn, token" in (unknown.stderr)
         )
 
         # A value can come from standard input, or from a secret store
@@ -169,6 +189,31 @@ def test_declared_commands_run_with_their_inputs(tmp_path: Path) -> None:
             "word=local/word",
         )
         assert stored.stdout.strip() == "hello sam from-the-store", stored
+
+        # Issue 1034: a command's own env takes a secret as any env
+        # table does, in the variable or as a file that goes when the
+        # run ends, and its value is in no event.
+
+        own = daemon.muructl("command", "run", "ops", "token", "--input", "who=kim")
+        assert own.stdout.strip() == "from-the-store from-the-store kim", own
+        events = daemon.muructl("events").stdout
+        assert "token: started" in events and "from-the-store" not in events, events
+        delivered = list((tmp_path / "daemon" / "state").rglob("COPY"))
+        assert delivered == [], delivered
+
+        # Issue 1038: a run refused while it is prepared, here because a
+        # place's directory has gone, leaves nothing of what was
+        # delivered for it, however far its preparation went.
+
+        (tmp_path / "workdir").rmdir()
+        refused = daemon.muructl("command", "run", "ops", "token", check=False)
+        assert refused.returncode != 0, refused
+        assert "place workdir: the directory" in refused.stderr, refused.stderr
+        delivered = list((tmp_path / "daemon" / "state").rglob("COPY"))
+        assert delivered == [], delivered
+        runs = daemon.files_dir / "c"
+        assert not runs.exists() or list(runs.iterdir()) == [], list(runs.iterdir())
+        (tmp_path / "workdir").mkdir()
 
         # The list says how each command last went.
 
@@ -279,14 +324,25 @@ def test_a_detached_run_outlives_its_caller_and_a_daemon_restart(tmp_path: Path)
         # is still under way.
 
         daemon.stop(shutdown=False)
+        runs = daemon.files_dir / "c"
+        (own,) = runs.iterdir()
+        left = runs / "left-0"
+        left.mkdir()
+        (left / "TOKEN").write_text("left by a daemon that was killed")
         daemon = start_daemon(
             tmp_path / "daemon",
             run_dir=daemon.run_dir,
             listeners=daemon.listeners,
-            config_extra="[secrets.store.local]\nkind = 'file'\n",
+            config_extra=config(tmp_path),
         )
         status = json.loads(daemon.muructl("command", "status", str(run), "--json").stdout)
         assert status["under_way"], status
+
+        # Issue 1038: the daemon that starts removes the directory of a
+        # run that is over, which holds its secret files, and leaves
+        # that of the run it took over.
+
+        assert list(runs.iterdir()) == [own], list(runs.iterdir())
 
         # The release's log is rotated while the run writes to it: its
         # relay opens the new file, so its last line lands there.

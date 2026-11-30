@@ -3,7 +3,7 @@
 //! 10.2). Every access goes through one connection behind a mutex; the
 //! store is small and the reconciler is the only writer.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 const EVENT_RETENTION: u64 = 10_000;
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop those past retention. A time ahead of the clock is
@@ -620,7 +620,7 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                  user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                 serving_origin FROM apps ORDER BY name",
+                 serving_origin, places FROM apps ORDER BY name",
             )?;
             let rows = statement.query_map([], app_from_row)?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -635,7 +635,7 @@ impl Store {
                 .query_row(
                     "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                      user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                     serving_origin FROM apps WHERE name = ?1",
+                     serving_origin, places FROM apps WHERE name = ?1",
                     [name],
                     app_from_row,
                 )
@@ -700,6 +700,34 @@ impl Store {
                 "UPDATE apps SET data_dir = ?2, media_dir = ?3, uploads_dir = ?4, \
                  resource_version = resource_version + 1 WHERE name = ?1",
                 params![name, data_dir, media_dir, uploads_dir],
+            )?;
+
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("application {name}")));
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Set where the application's named places are (issue 1030), each
+    /// an absolute path or a place reference; none for no bindings.
+    pub fn set_app_places(
+        &self,
+        name: &str,
+        places: &BTreeMap<String, muru_config::places::Binding>,
+    ) -> Result<(), StoreError> {
+        let encoded = if places.is_empty() {
+            None
+        } else {
+            Some(toml::to_string(places).map_err(|error| StoreError::Decode(error.to_string()))?)
+        };
+
+        self.with(|connection| {
+            let changed = connection.execute(
+                "UPDATE apps SET places = ?2, resource_version = resource_version + 1 \
+                 WHERE name = ?1",
+                params![name, encoded],
             )?;
 
             if changed == 0 {
@@ -2226,6 +2254,12 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
         data_dir: row.get(10)?,
         media_dir: row.get(11)?,
         uploads_dir: row.get(12)?,
+        places: match row.get::<_, Option<String>>(15)? {
+            Some(encoded) => {
+                decode(&encoded).map_err(|error: StoreError| undecodable(15, error))?
+            }
+            None => BTreeMap::new(),
+        },
         settings: match row.get::<_, Option<String>>(13)? {
             Some(encoded) => {
                 decode(&encoded).map_err(|error: StoreError| undecodable(13, error))?
@@ -2236,9 +2270,10 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 }
 
 /// Add the identity columns of version 4, the priority of version 9, the
-/// access log choice of version 11 and the data directory of version 21
-/// to an applications table that predates them, and a run's grace after
-/// SIGTERM of version 27 to a runs table that does.
+/// access log choice of version 11, the data directory of version 21 and
+/// the named places of version 28 to an applications table that predates
+/// them, and a run's grace after SIGTERM of version 27 to a runs table
+/// that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
     add_columns(
         connection,
@@ -2259,6 +2294,7 @@ fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
             ("uploads_dir", "TEXT"),
             ("settings", "TEXT"),
             ("serving_origin", "TEXT"),
+            ("places", "TEXT"),
         ],
     )?;
     add_columns(
@@ -2753,6 +2789,7 @@ pub(crate) mod tests {
     pub(crate) fn spec() -> ReleaseSpec {
         ReleaseSpec {
             metadata: std::collections::BTreeMap::new(),
+            places: std::collections::BTreeMap::new(),
             limits: crate::model::ServedLimits::default(),
             source: PathBuf::from("/srv/shop"),
             entrypoint: "shop.wsgi:application".to_owned(),

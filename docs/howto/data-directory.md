@@ -136,6 +136,11 @@ why. A media part that contains the data directory or the uploads part
 is refused too. A relative directory whose name really starts with
 `media:` is written `./media:x`.
 
+A [named place](places.md) may be inside the data directory, such as
+`models = "data:models"` in `[tool.muru.places]`. The application is
+given it as `MURU_PLACE_MODELS`, and it is refused as a
+`sendfile_roots` entry or a static directory as the data directory is.
+
 ## SQLite on it
 
 A SQLite database belongs in `MURU_DATA_DIR`, and needs three things
@@ -332,3 +337,11 @@ docker run -v shop-data:/data -e MURU_SERVE_DATA_DIR=/data registry.example.com/
 
 [In a container](containers.md#keeping-data) and [a Kubernetes
 Deployment](kubernetes.md#keeping-data) show the volumes.
+
+## Other directories
+
+A directory the application needs that is neither its source nor in
+its data directory, such as a library of data sets on a disk of its
+own, is a [named place](places.md): the project declares it by name in
+`[tool.muru.places]`, each machine says where it is, and the
+application reads `MURU_PLACE_NAME`.

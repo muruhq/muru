@@ -83,6 +83,14 @@ def claim_signals() -> None:
     serves is acted on once it does (issue 673).
     """
 
+def before_fork() -> None:
+    """Make the process safe to fork while its other threads run.
+
+    On macOS it sets libnotify up, once, so that a fork made while
+    another thread is doing so cannot leave the child to be killed
+    (issue 1021). Elsewhere it does nothing.
+    """
+
 def set_title(title: str, short: str) -> None:
     """Set the process title ps shows, and on Linux the short name top shows."""
 

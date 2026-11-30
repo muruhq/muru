@@ -5,6 +5,7 @@ leaves running is found through the instance registry."""
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import uuid
@@ -38,6 +39,38 @@ def test_a_labelled_leftover_is_found_and_stopped() -> None:
         assert instances.leftovers(label, set(), allow_detached=False) == ([], [])
     finally:
         process.kill()
+
+
+def test_an_entry_left_by_a_killed_run_is_found_and_removed() -> None:
+    # Issue 1036: a run that is killed cannot remove its registry entry,
+    # which nothing running stands behind, and the test that left it is
+    # failed for it. The run has a label of its own, so that it is this
+    # test that looks at it and not the check that follows every test.
+
+    label = f"test-{uuid.uuid4().hex[:8]}"
+    run = support.start(
+        "plain_wsgi:application", workers=1, threads=1, env={instances.LABEL_VARIABLE: label}
+    )
+
+    try:
+        made = instances.labelled_ids(label)
+        assert len(made) == 1, made
+
+        run.process.send_signal(signal.SIGKILL)
+        run.process.wait(timeout=10)
+
+        rows, orphans = instances.leftovers(label, made, allow_detached=False)
+        assert [(row["id"], row["state"]) for row in rows] == [(next(iter(made)), "stale")], rows
+        assert orphans == [], orphans
+        assert "run " in instances.describe(rows, orphans)
+        assert "(stale, pid " in instances.describe(rows, orphans)
+
+        instances.end(rows, label)
+        assert instances.labelled_ids(label) == set()
+        assert instances.leftovers(label, made, allow_detached=False) == ([], [])
+    finally:
+        run.stop()
+        instances.sweep(label)
 
 
 def test_the_session_labels_what_it_starts() -> None:

@@ -72,6 +72,26 @@ def test_python_is_posix() -> None:
     assert hasattr(host.os, "fork")
 
 
+def test_libnotify_is_set_up_once_before_the_first_fork_on_macos_alone(
+    native: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue 1021: the host has the extension set libnotify up before it
+    # forks its first worker, once, and calls nothing elsewhere.
+
+    calls: list[str] = []
+    monkeypatch.setattr(native, "before_fork", lambda: calls.append("set up"), raising=False)
+    monkeypatch.setattr(host, "_fork_prepared", False)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    host.prepare_fork()
+    assert calls == []
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    host.prepare_fork()
+    host.prepare_fork()
+    assert calls == ["set up"]
+
+
 def test_socket_paths_carry_the_generation_of_a_replacement(tmp_path: Path) -> None:
     release = host.Release("plain_wsgi:application", None, host.Context(app="plain_wsgi"))
     instance = host.Host(release, str(tmp_path), workers=2, threads=1)

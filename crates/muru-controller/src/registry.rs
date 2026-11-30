@@ -264,6 +264,10 @@ pub struct Record {
     /// A daemon's log directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<PathBuf>,
+    /// A daemon's cache directory (issue 1029), so that a command on its
+    /// files finds it while the daemon is detached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<PathBuf>,
     /// One entry for each listener in the configuration.
     #[serde(default)]
     pub listeners: Vec<Listener>,
@@ -323,6 +327,7 @@ impl Record {
             state_dir: None,
             config: None,
             log_dir: None,
+            cache_dir: None,
             listeners: Vec::new(),
             dashboard: None,
             edge_pid: None,
@@ -924,6 +929,19 @@ pub fn live(registry: &Path) -> Vec<Record> {
 pub fn entry_is_live(registry: &Path, id: InstanceId) -> bool {
     let directory = registry.join(id.to_string());
     directory.join(RECORD).exists() && is_live(&directory)
+}
+
+/// The record of the entry of `id` in `registry` when its owner holds its
+/// lock: who the owner is, by the pid and process start time it wrote
+/// (issue 1032). None when the lock is free, or the record cannot be read.
+pub fn live_record(registry: &Path, id: InstanceId) -> Option<Record> {
+    let directory = registry.join(id.to_string());
+
+    if !is_live(&directory) {
+        return None;
+    }
+
+    serde_json::from_slice(&std::fs::read(directory.join(RECORD)).ok()?).ok()
 }
 
 /// Whether the entry at `directory` has a live owner: its lock cannot be

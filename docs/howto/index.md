@@ -40,9 +40,15 @@ Recipes for specific tasks, assuming you already know the basics. The
   interpreter, environment and settings.
 - [Database migrations](migrations.md): changing a schema while two
   releases share it.
+- [Environment variables](environment.md): the variables a project
+  gives its processes, as text, secrets, places and templates built
+  from places and other variables.
 - [Keeping data between releases](data-directory.md): the data
   directory every release of an application shares, for databases and
   saved files.
+- [Named places](places.md): directories a project declares by name and
+  each machine binds, for data sets, reports and other files outside the
+  source.
 - [In a container](containers.md): an image and `muructl serve` as its
   main process.
 - [A Kubernetes Deployment](kubernetes.md): probes, rolling updates and
@@ -176,9 +182,11 @@ commands-and-files
 systemd
 users
 secrets
+environment
 commands
 migrations
 data-directory
+places
 containers
 kubernetes
 upgrading

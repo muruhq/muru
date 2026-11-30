@@ -50,8 +50,13 @@ Each entry names a path prefix and a directory, with `index`,
 route has them. `source:SUBDIR` names a directory in the project, and
 `source:` the project itself. A plain relative path, `dir =
 'shop/static'`, means the same; `source:` says so where `static:` or
-`media:` entries sit beside it. Neither may climb out with `..`. An
-absolute path names that directory wherever the release comes from.
+`media:` entries sit beside it. A release's relative directories are
+taken from its source and may not leave it: `dir = '../assets'` is
+refused, naming the source, as `source:../assets` is. A directory
+outside the source is a [named place](places.md), declared in
+`[tool.muru.places]` and bound on each machine, and `dir =
+'datasets:public'` names a directory in it; an absolute path is
+refused, saying to declare a place.
 `--static /static/=DIR`, repeatable on `muructl run` and `muructl
 deploy`, adds an entry or replaces the one with its prefix for that run
 or release. A deploy without the flag takes the source's entries alone,

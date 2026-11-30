@@ -298,7 +298,10 @@ clean environment, whoever started the daemon and from wherever:
 
 4. What the release declares, in `[tool.muru.env]`, on its application,
    with `--env` and as secrets, which overrides the base and `pass_env`
-   but not what Muru sets.
+   but not what Muru sets. A value may be `{ place = "NAME" }`, the
+   absolute path of one of the release's [places](places.md#in-the-application),
+   or `{ template = "..." }`, built from places and other variables
+   (see [environment variables](environment.md#templates)).
 
 Anything else the daemon's own environment holds does not reach a
 release. A release that needs another variable declares it, or the
@@ -340,8 +343,15 @@ a route's or an overlay's `static` directory, an upstream's
 `sendfile_roots`, a host's certificate and key, a host's and a route's
 error page files, an upstream's `tls.ca` and a client class's lists. A
 release's error page files and its `sendfile_roots`, its mounts' among
-them, are the exceptions, taken from its `source`. The other keys are
-those of the
+them, are the exceptions, taken from its `source`, as its static
+directories are. A release's relative directories are taken from its
+source and may not leave it, so `sendfile_roots = ['../reports']` is
+refused, naming the source: the directory goes in the source, in the
+media part as `media:SUBDIR`, or in a [named place](places.md) that the
+application's `[app.NAME.places]` table binds. An absolute path in a
+release's `sendfile_roots` or a static entry's `dir` is refused
+likewise. The
+other keys are those of the
 `[tool.muru]` table (`entrypoint`, `interface`, `factory`,
 `factory_phase`, `python`, `processes`, `threads`, `sync_threads`,
 `concurrency`, `preload`, `hooks` and `preload_modules`), and what a
@@ -388,6 +398,32 @@ file says the rest:
 [app.shop.release.r1]
 source = "."
 ```
+
+The application's table also says where the application's [named
+places](places.md) are on this node, in `[app.NAME.places]`. A binding
+is an absolute path, a path relative to the file's directory, or a
+reference to another place, and it holds for every release of the
+application:
+
+```toml
+# /srv/site/shop.toml
+[app.shop.places]
+reports = "reports"
+datasets = "/srv/research/datasets"
+
+[app.shop.release.r1]
+source = "app"
+```
+
+Here the release's source is `/srv/site/app` and its `reports` place is
+`/srv/site/reports`, so `sendfile_roots = ["reports:"]` in the
+project's own file serves hints from the directory beside the source.
+A place the project declares with no default must be bound here, or in
+`[places]` in the [daemon's configuration
+file](#the-daemons-configuration-file), or the apply fails naming it. A
+name bound here that no release of the application declares or uses is
+refused, with the closest declared name. `muructl deployment export`
+writes the table.
 
 A file kept beside a project's code like this is named
 `muru.deploy.toml`. `muru.toml` there is the project's settings file,
@@ -1016,6 +1052,11 @@ override each, as do `MURU_STATE_DIR`, `MURU_RUN_DIR`, `MURU_LOG_DIR`,
 provides through `StateDirectory=` and its siblings are used when set.
 `muructl daemon run` prints every location and which rule chose it.
 
+A relative path, in a flag or a variable, is taken from the directory
+the command runs in. A variable exported in a shell with a relative
+value therefore names a different place after a `cd`; give an absolute
+path when every command must find the same one.
+
 The daemon's own commands take all five flags: the `muructl daemon`
 commands, `muructl up` and `muructl mcp serve --up`, so one set of
 flags starts, stops and reloads a daemon. So does `muructl secret`,
@@ -1066,9 +1107,9 @@ A host's directory is named by its release's number, which `muructl
 release show` prints as `number`, and a named group's sockets by the
 group's place among the named groups, so no socket's path carries an
 application's name, a release's ID or a group's name. The longest path
-is 30 bytes below the run directory, whatever anything is called. The
-run directory must be an absolute path, and one too long to leave those
-30 bytes is refused at start:
+is 30 bytes below the run directory, whatever anything is called. A
+run directory too long to leave those 30 bytes is refused at start, a
+relative one by the length of the path it names:
 
 ```console
 $ muructl daemon start --run-dir /srv/a/very/long/path/that/goes/on/for/eighty/bytes/and/then/some/more
@@ -1081,7 +1122,8 @@ your account, under your home directory, whatever `--state-dir`,
 the system daemon's is `/run/muru/registry`, which every user can read.
 
 A daemon started over files from before a reboot removes the ones with
-nothing behind them: the run directory is emptied at boot and the state
+nothing behind them, those of a host that is gone and of a command run
+that is over: the run directory is emptied at boot and the state
 directory is not.
 
 The configuration file is optional. Its `[[listener]]` entries name the
@@ -1430,7 +1472,10 @@ container that is the default; see below.
 `muructl daemon run` runs it in the foreground, for a service manager or
 a terminal; SIGTERM or an interrupt detaches it the same way, and
 `muructl daemon stop --timeout` bounds how long the command waits for the
-daemon to exit. The [systemd
+daemon to exit. When another daemon has started over the same locations
+by the time the command looks, as when a service manager restarts the
+unit at once, the command says the daemon stopped and names the one that
+now runs in its place. The [systemd
 guide](systemd.md) has the unit and what it does. Commands find the
 daemon through its admin socket: `--socket` or `MURU_SOCKET`, else a
 `muructl serve` in the run directory, else a development run or a
@@ -1685,6 +1730,21 @@ A value that is TOML, such as `true`, `4` or `["a", "b"]`, is taken as
 it is, and anything else as a string. `unset` takes a key out. A key in
 a list of entries, such as a `[[listener]]`, is changed with `edit`.
 
+A `[places]` table names directories every application on the node
+may use as [named places](places.md#under-the-daemon): each key is a
+place and its value an absolute path, a path relative to the file's
+directory or a reference to another of the table's places. It binds a
+place of that name that an application's project declares, unless the
+application's own `[app.NAME.places]` binds it, and an upstream's
+`sendfile_roots` may refer to one:
+
+```toml
+[places]
+research = "/srv/research"
+```
+
+A reload applies a change to the releases started after it.
+
 A few settings are read only when the daemon starts. The file is
 written, and the reload says the daemon keeps what it started with:
 
@@ -1848,7 +1908,10 @@ file again, checks it whole, and applies what changed:
 
 - the dashboard's `actions` switch, `[dashboard] actions`;
 
-- `[daemon] pass_env`, for releases started from then on.
+- `[daemon] pass_env`, for releases started from then on;
+
+- the machine-wide [named places](places.md#under-the-daemon),
+  `[places]`, for releases started from then on.
 
 The rest of the file is read when the daemon starts: the `[metrics]`
 table, the `[dashboard]` table's `listen` address, the

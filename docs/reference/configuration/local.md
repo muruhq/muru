@@ -16,6 +16,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `instance` | string |  | The named instance the muructl commands run in this checkout reach, such as `muructl deploy` and `muructl status`, unless `--instance`, `--socket`, `MURU_INSTANCE` or `MURU_SOCKET` names another; a development run of the checkout still answers the commands it can. A key of this file alone, never of the project's. |
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-local-instrumentation>` |  | Instrumentation modules for this machine's runs, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt for this machine's runs, in place of the project's `lazy_imports`. |
+| `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are on this machine, by name, over `[tool.muru.run.places]`: an absolute path, a path relative to this file's directory or a place reference, or a table with `path`, `create` and `mode`. |
 | `run` | table, {ref}`[run] <config-local-run>` |  | How `muructl run` serves the project, over `[tool.muru.run]`. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for this machine's runs, in place of the project's `tracing`. |
 
@@ -38,6 +39,19 @@ One instrumentation module of a release: a tool such as an import timer or an AP
 | `module` | string | required | The module, as a dotted Python module name. |
 | `settings` | table |  | The settings its `configure` function is given, as a table of any values. |
 
+(config-local-places-name)=
+## `[places.NAME]`
+
+The table form of a place's binding.
+
+The same keys apply at `[run.places.NAME]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
+| `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
+| `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
 (config-local-run)=
 ## `[run]`
 
@@ -57,6 +71,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `https` | boolean | `false` | Serve HTTPS beside HTTP. Not used by a detour. |
 | `https_only` | boolean | `false` | Serve HTTPS alone, HTTP redirecting to it. Not used by a detour. |
 | `https_port` | integer or string | `8443`, or `auto` when `port` is | The HTTPS port, or `auto`. Not used by a detour. |
+| `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`. |
 | `port` | integer or string | `8080` | The HTTP port, or `auto`. Not used by a detour. |
 | `reload` | boolean | `true` | Reload on changes. |
 | `reload_dirs` | array of strings |  | Directories watched, relative to the project; the project when empty. |

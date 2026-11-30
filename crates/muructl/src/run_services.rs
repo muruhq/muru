@@ -158,22 +158,22 @@ impl RunServices {
             &context.project,
         ));
 
-        // A secret is resolved by a daemon from its stores, and there is
-        // none here: the value comes in the environment muructl has.
+        // Issues 1030 and 1031: the service's own table over what it
+        // starts from, its places and templates among it. A secret is
+        // resolved by a daemon from its stores, and there is none here:
+        // the value comes in the environment muructl has.
 
-        let mut env = Vec::new();
-
-        for (variable, value) in &table.env {
-            match value {
-                muru_config::EnvValue::Plain(value) => env.push((variable.clone(), value.clone())),
-                muru_config::EnvValue::Secret(_) => {
-                    return Err(format!(
-                        "env.{variable} is a secret reference, which a daemon resolves; here \
-                         the variable is given in the environment muructl is started with"
-                    ));
-                }
-            }
-        }
+        let env = crate::places::env_over(
+            &table.env,
+            &context.project,
+            &context.places,
+            &base,
+            &|variable| {
+                format!(
+                    "env.{variable} is a secret reference, which a daemon resolves; here the                      variable is given in the environment muructl is started with"
+                )
+            },
+        )?;
 
         let mut table = table.clone();
         table.command = muru_controller::commands::with_interpreter(table.command, &context.python);

@@ -932,6 +932,41 @@ routes.files.target = {{ static = 'snapshot' }}
     assert (missed.status, missed.body) == (404, b"host page")
 
 
+def test_a_releases_directory_that_leaves_its_source_is_refused(daemon: Daemon) -> None:
+    """Issue 1027: a release's relative file hint root or static directory
+    is taken from its source and may not leave it with `..`. It is refused
+    as it was written, with the source named, and never read as the
+    directory of that name in the source, which is here too."""
+
+    site = daemon.base / "outside"
+
+    for directory in ("reports", "assets", "app/reports", "app/assets"):
+        (site / directory).mkdir(parents=True)
+
+    release = (
+        "[app.shop.release.r1]\nsource = 'app'\nentrypoint = 'shop:application'\n"
+        f"python = '{sys.executable}'\n"
+    )
+    source = f"leaves the release's source ({site / 'app'}); name a directory in it, "
+
+    for setting, refused in (
+        ("sendfile_roots = ['../reports']\n", 'sendfile_roots: "../reports" '),
+        (
+            "\n[[app.shop.release.r1.static]]\npath = '/assets/'\ndir = '../assets'\n",
+            'static "/assets/": "../assets" ',
+        ),
+    ):
+        (site / "site.toml").write_text(release + setting)
+        applied = daemon.muructl("apply", "-f", str(site / "site.toml"), check=False)
+        assert applied.returncode != 0, applied.stdout
+        said = applied.stdout + applied.stderr
+        assert "nothing applied" in said, said
+        assert refused + source in said, said
+        assert "or declare a place in [tool.muru.places] and bind it where the project runs" in said
+
+    assert daemon.releases("shop") == []
+
+
 def test_a_file_named_by_a_relative_path_gives_absolute_paths(daemon: Daemon) -> None:
     """The paths resolved from an applied file's directory come out absolute
     whether `-f` named the file by an absolute or a relative path, since

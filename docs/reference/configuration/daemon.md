@@ -25,6 +25,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `logs` | table, {ref}`[logs] <config-daemon-logs>` |  | Log rotation and the access log. |
 | `metrics` | table, {ref}`[metrics] <config-daemon-metrics>` |  | The metrics listener. |
 | `overlay_webhook` | table, {ref}`[overlay_webhook] <config-daemon-overlay-webhook>` |  | The overlays' external trigger. |
+| `places` | table of strings or tables, {ref}`[places.NAME] <config-daemon-places-name>` |  | Named places every application on the node may use, by name, from the daemon's own file: an absolute path, a path relative to the file's directory or a reference to another of the table's places, or a table with `path`, `create` and `mode`. An application's own `[app.NAME.places]` replaces one of the same name. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | Trusted proxies and the headers taken from them. |
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-daemon-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
 | `secrets` | table, {ref}`[secrets] <config-daemon-secrets>` |  | Secret stores. |
@@ -285,6 +286,17 @@ The `[overlay_webhook]` table: where the daemon takes signed requests from monit
 | `listen` | string | required | The address served, such as 0.0.0.0:9466. |
 | `secret` | string |  | The key requests are signed with. |
 | `secret_file` | string |  | A file holding the key, in place of `secret`. |
+
+(config-daemon-places-name)=
+## `[places.NAME]`
+
+The table form of a place's binding.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
+| `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
+| `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
 
 (config-daemon-proxy)=
 ## `[proxy]`

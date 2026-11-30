@@ -158,8 +158,11 @@ def test_the_daemon_keeps_data_across_releases_and_a_static_directory_per_releas
 
         for arguments, why in (
             (["--sendfile-root", "data:"], "the data directory is never served"),
-            (["--static", f"/files/={data / 'uploads'}"], "is the uploads part"),
-            (["--sendfile-root", str(state)], "contains the data directory"),
+            (
+                ["--static", "/files/=uploads:"],
+                "the uploads part holds files kept but never served",
+            ),
+            (["--sendfile-root", str(state)], "is an absolute path; declare a place"),
         ):
             refused = daemon.muructl(
                 "deploy", "shop", str(project), "--python", sys.executable, *arguments, check=False

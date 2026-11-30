@@ -1040,7 +1040,7 @@ impl Admin for Service {
                 .map(|spec| spec.metadata.clone())
                 .unwrap_or_default(),
             app: request.app.clone(),
-            release: id,
+            release: id.clone(),
             new_app: app.is_none(),
             description: spec.as_ref().map(config::describe).unwrap_or_default(),
             settings: spec
@@ -1059,7 +1059,7 @@ impl Admin for Service {
                 .unwrap_or_default(),
             env: spec
                 .as_ref()
-                .map(|spec| planned_env(&request.app, spec, &self.handle))
+                .map(|spec| planned_env(&request.app, &id, spec, &self.handle))
                 .unwrap_or_default(),
             builds: spec.as_ref().is_some_and(|spec| spec.build.builds),
             serving: app.and_then(|app| app.current).unwrap_or_default(),
@@ -3956,7 +3956,8 @@ impl Service {
 
             if let Action::SetAppIdentity { app, .. }
             | Action::SetAppPriority { app, .. }
-            | Action::SetAppData { app, .. } = &change.action
+            | Action::SetAppData { app, .. }
+            | Action::SetAppPlaces { app, .. } = &change.action
                 && !prepared.apps.contains(app)
                 && !prepared.settings.iter().any(|kept| &kept.name == app)
                 && let Ok(kept) = store.app(app)
@@ -3993,6 +3994,9 @@ impl Service {
                         uploads_dir.as_deref(),
                     )
                     .map(|()| "set".to_owned()),
+                Action::SetAppPlaces { app, places } => {
+                    store.set_app_places(app, places).map(|()| "set".to_owned())
+                }
                 Action::Deploy {
                     app,
                     id,
@@ -4035,6 +4039,7 @@ impl Service {
         crate::places::prepare_release(
             &self.handle.info.locations.state.path,
             store,
+            &self.handle.info.places.read().expect("places poisoned"),
             app,
             id,
             spec,
@@ -4376,7 +4381,8 @@ impl Service {
                         kept.media_dir.as_deref(),
                         kept.uploads_dir.as_deref(),
                     )
-                });
+                })
+                .and_then(|()| store.set_app_places(&kept.name, &kept.places));
 
             if let Err(why) = restored {
                 tracing::warn!(%why, "restoring {} after a failed apply failed", kept.name);
@@ -5162,18 +5168,37 @@ fn shared_counts(
 /// never by value, with where each comes from: what it declares, then
 /// what the daemon would pass on, through the code a start uses. Under
 /// another user, `HOME`, `USER` and `LOGNAME` are that user's and so are
-/// Muru's rather than the daemon's.
-fn planned_env(app: &str, spec: &crate::model::ReleaseSpec, handle: &Handle) -> Vec<pb::DeployEnv> {
+/// Muru's rather than the daemon's. A template (section 8.7.1) is the
+/// exception to never by value: it is given as written with the value
+/// it has now, which holds no secret, or why it has none.
+fn planned_env(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> Vec<pb::DeployEnv> {
+    let templates = planned_templates(app, id, spec, handle);
+
     let mut planned: Vec<pb::DeployEnv> = spec
         .env
         .iter()
         .map(|entry| pb::DeployEnv {
+            template: entry.template.clone().unwrap_or_default(),
+            value: match templates.get(&entry.name) {
+                Some(Ok(value)) => value.clone(),
+                _ => String::new(),
+            },
+            error: match templates.get(&entry.name) {
+                Some(Err(error)) => error.clone(),
+                _ => String::new(),
+            },
             name: entry.name.clone(),
             secret: match (&entry.secret_store, &entry.secret_key) {
                 (Some(store), Some(key)) => format!("{store}/{key}"),
                 _ => String::new(),
             },
             as_file: entry.as_file,
+            place: entry.place.clone().unwrap_or_default(),
             layer: spec
                 .layers
                 .0
@@ -5215,6 +5240,77 @@ fn planned_env(app: &str, spec: &crate::model::ReleaseSpec, handle: &Handle) -> 
         }
     }));
     planned
+}
+
+/// Section 8.7.1: the value each template of a planned release has now,
+/// or why it has none, resolved as a start resolves it but for the
+/// secrets, which no template may refer to, and the interpreter of an
+/// environment that is not built yet, for which the release's own
+/// stands.
+fn planned_templates(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> BTreeMap<String, Result<String, String>> {
+    if spec.env.iter().all(|entry| entry.template.is_none()) {
+        return BTreeMap::new();
+    }
+
+    let identity = planned_identity(app, handle);
+    let places = crate::places::release_places(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.places.read().expect("places poisoned"),
+        app,
+        id,
+        spec,
+        None,
+    );
+    let place = |variable: &str, place: &str| places.env_value(&spec.source, variable, place);
+
+    // The variables with a value as written, and those that are places.
+
+    let env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .filter_map(|entry| {
+            match (&entry.place, &entry.value) {
+                (Some(reference), _) => place(&entry.name, reference).ok(),
+                (None, Some(value)) if entry.template.is_none() => Some(value.clone()),
+                _ => None,
+            }
+            .map(|value| (entry.name.clone(), value))
+        })
+        .collect();
+
+    let pass_env = handle
+        .info
+        .pass_env
+        .read()
+        .expect("pass_env poisoned")
+        .clone();
+    let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
+    let base = crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity);
+
+    crate::commands::template_values(
+        &env,
+        &spec.env,
+        &crate::commands::Interpreter {
+            python: &spec.python,
+            runtime: None,
+            pycache: None,
+            bytecode,
+            base: Some(&base),
+            places: &places.variables(),
+        },
+        app,
+        id,
+        &spec.source,
+        &place,
+    )
+    .into_iter()
+    .collect()
 }
 
 /// Section 10.9: whom a release of the application would run as, as a

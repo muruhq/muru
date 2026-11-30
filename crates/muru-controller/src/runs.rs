@@ -186,7 +186,7 @@ impl Runs {
             secrets: prepared
                 .secrets
                 .as_ref()
-                .map(|dir| dir.display().to_string())
+                .map(|dir| dir.path().display().to_string())
                 .unwrap_or_default(),
             ..RunRecord::default()
         };
@@ -322,6 +322,14 @@ impl Runs {
 
         match spawn_relay(&prepared, sockets, id, &file, &release_log, executable).await {
             Ok((relay, started)) => {
+                // The run has started and outlives this daemon: its
+                // directory is its record's from here, which its end
+                // removes it by, here or under the next daemon.
+
+                if let Some(secrets) = &prepared.secrets {
+                    secrets.keep();
+                }
+
                 if let Err(error) = self.0.store.set_run_process(
                     id,
                     started.pid,
@@ -511,6 +519,43 @@ impl Runs {
         }
     }
 
+    /// Section 13.8 (issue 1038): remove what earlier daemons left of
+    /// runs that are over, for a daemon that starts, once `adopt` has
+    /// taken over the runs still under way. A run's directory among the
+    /// runtime files, under `files`, holds its secret files, and goes
+    /// with the run's end or with the run's being refused; a daemon that
+    /// was killed removed neither. Every directory there, and every one
+    /// of a relay's socket, that no run under way names is removed.
+    pub fn remove_stale(&self, files: &Path) {
+        let under_way = match self.0.store.runs_under_way() {
+            Ok(runs) => runs,
+            Err(error) => {
+                tracing::warn!(%error, "reading the runs under way failed");
+                return;
+            }
+        };
+
+        let kept: Vec<std::ffi::OsString> = under_way
+            .iter()
+            .filter_map(run_dir)
+            .filter_map(|dir| dir.file_name().map(std::ffi::OsStr::to_owned))
+            .collect();
+
+        for base in [files, self.0.sockets.as_path()] {
+            let Ok(entries) = std::fs::read_dir(base) else {
+                continue;
+            };
+
+            for entry in entries.flatten() {
+                if !kept.contains(&entry.file_name()) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+
+            let _ = std::fs::remove_dir(base);
+        }
+    }
+
     /// Stop every detached run because of `why`, and wait for them until
     /// `deadline`, for a daemon that shuts down. One still there then is
     /// killed, with a moment to go.
@@ -581,7 +626,8 @@ async fn spawn_relay(
 ) -> anyhow::Result<Spawned> {
     let dir = prepared
         .secrets
-        .clone()
+        .as_ref()
+        .map(|dir| dir.path().to_path_buf())
         .context("a detached run needs a directory of its own")?;
     let sockets = sockets.context("a detached run needs a directory for its relay's socket")?;
 

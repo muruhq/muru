@@ -48,7 +48,7 @@ inputs.target = { default = "s3://backups/shop" }
 | `run` | The program and its arguments, run without a shell. `python` is the release's interpreter, and its directory comes first on `PATH`, so a script the environment installed is found too |
 | `call` | Instead of `run`, a function as `module:function`, called with the inputs as keyword arguments |
 | `description` | What the command does, shown by `muructl command list` |
-| `env` | Environment variables for this command, over the release's |
+| `env` | Environment variables for this command, over the release's: see [a command's variables](#a-commands-variables) |
 | `inputs.NAME` | An input the command takes (see below) |
 | `timeout` | How long it may run before it is stopped, such as `10m`; no limit when absent |
 | `stop_timeout` | How long it has after SIGTERM, when it is stopped, before it is killed, such as `30s`; `10s` when absent (see [stopping a command](#stopping-a-command)) |
@@ -58,8 +58,8 @@ inputs.target = { default = "s3://backups/shop" }
 | `before_promote` | `true` makes the command a gate run just before a rollout or blue/green promotion moves all traffic to the release |
 | `every_start` | `true` runs a `before_fork` gate at every start of the release's host, not only until it has passed once |
 
-`{name}` in an argument of `run`, or in a value of `env`, is replaced by
-the input's value; `{{` and `}}` are literal braces. A command's name is
+`{name}` in an argument of `run`, or in the text of a value of `env`, is
+replaced by the input's value; `{{` and `}}` are literal braces. A command's name is
 lowercase letters, digits and hyphens. A [declared
 release](daemon.md#declaring-applications-in-files) can carry a
 `commands` table of its own, which replaces the project's.
@@ -67,6 +67,55 @@ release](daemon.md#declaring-applications-in-files) can carry a
 Since commands are part of a release, a new or changed command takes
 effect with the next deploy, and each release runs the commands its own
 code declares.
+
+## A command's variables
+
+A command's `env` is an [`env` table](environment.md) like the
+project's, for that command alone. A value is text, a secret, the path
+of a place, or a template:
+
+```toml
+[tool.muru.commands.export]
+run = ["python", "export.py"]
+inputs.day = { required = true }
+
+[tool.muru.commands.export.env]
+EXPORT_LABEL = "export-{day}"
+EXPORT_DIR = { place = "data:exports" }
+EXPORT_FILE = { template = "${place:data:exports}/{day}.csv" }
+EXPORT_KEY = { secret = { store = "vault", key = "shop/export-key" } }
+PATH = { template = "${place:tools}/bin:${env:PATH}" }
+```
+
+The table is laid over the release's variables each time the command
+is run:
+
+| Value | The command is given |
+| --- | --- |
+| Text | The text, with each `{name}` replaced by the input's value |
+| `{ place = "NAME" }` or `{ place = "NAME:SUBDIR" }` | The absolute path of the [place](places.md) |
+| `{ template = "..." }` | The [template](environment.md#templates) with its places and variables in it, and each `{name}` in its text replaced by the input's value |
+| `{ secret = { store = "...", key = "..." } }` | The [secret](secrets.md)'s value, or with `as = "file"` the path of a file that holds it, in `NAME_FILE` |
+
+`${env:NAME}` in a command's template is a variable of the release's
+environment or another variable of the command's table, and a
+reference to the template's own variable is the value the release has
+for it.
+
+An input's value is filled only in text written in the table. A
+secret's value, a place's path and what `${env:NAME}` stands for are
+used as they are, braces included.
+
+A secret in a command's `env` is read from the daemon's stores when
+the command is run. Its value is not shown by `muructl command list`,
+in an event or in the run's record, and a file that holds one is
+removed when the run ends, or when the run is refused before it
+starts. A command run without the daemon, through
+`muructl run`, `muructl serve` or on its own, is refused when its `env`
+has a secret, and the message names the variable.
+
+A place a command's `env` names counts as used, so a place may be
+declared for a command alone.
 
 ## Inputs
 
@@ -509,7 +558,8 @@ What differs by where a command runs:
 | `schedule` | Run by the daemon | Listed at start by `muructl run`, not run | Not run; a CronJob runs the command |
 
 A project whose `[tool.muru.env]` takes a value from a secret store is
-served by the daemon alone, and its commands are run there too. The
+served by the daemon alone, and its commands are run there too, as is a
+command whose own `env` takes one. The
 secrets a container is given are in its environment or mounted as files,
 and a command sees them as the application does.
 

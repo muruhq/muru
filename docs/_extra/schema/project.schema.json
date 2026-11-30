@@ -1,5 +1,42 @@
 {
   "$defs": {
+    "Binding": {
+      "anyOf": [
+        {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/BindingTable",
+          "description": "The table form."
+        }
+      ],
+      "description": "Where a place is in one way of running, an entry of a `[places]` table of bindings: the directory as a string, or a table."
+    },
+    "BindingTable": {
+      "additionalProperties": false,
+      "description": "The table form of a place's binding.",
+      "properties": {
+        "create": {
+          "$ref": "#/$defs/Create",
+          "description": "Whether the directory is made when it is missing, in place of what the declaration says."
+        },
+        "mode": {
+          "description": "The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
     "BorrowedThreads": {
       "additionalProperties": false,
       "description": "The table form of a mount's threads.",
@@ -210,9 +247,9 @@
         },
         "env": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables for this command alone, over the release's, with `{name}` where an input's value goes.",
+          "description": "Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, and `{name}` in the text of a value or of a template is where an input's value goes.",
           "type": "object"
         },
         "every_start": {
@@ -270,6 +307,62 @@
       ],
       "description": "A count given as a number or as a word such as `auto`."
     },
+    "Create": {
+      "description": "Whether Muru makes a named place's directory when it is missing.",
+      "oneOf": [
+        {
+          "const": "no",
+          "description": "Nothing is made, and a missing directory stops the start.",
+          "type": "string"
+        },
+        {
+          "const": "dir",
+          "description": "The directory alone is made; its parent must exist.",
+          "type": "string"
+        },
+        {
+          "const": "parents",
+          "description": "The directory and every missing directory above it are made.",
+          "type": "string"
+        }
+      ]
+    },
+    "Declaration": {
+      "anyOf": [
+        {
+          "description": "The default: a place reference such as `media:reports`, or a relative path in the source.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DeclarationTable",
+          "description": "The table form."
+        }
+      ],
+      "description": "A place a project declares, an entry of `[tool.muru.places]`: its default as a string, or a table, where `{}` declares a place with no default, which every way of running must bind."
+    },
+    "DeclarationTable": {
+      "additionalProperties": false,
+      "description": "The table form of a place's declaration.",
+      "properties": {
+        "create": {
+          "$ref": "#/$defs/Create",
+          "default": "no",
+          "description": "Whether the directory is made when it is missing."
+        },
+        "default": {
+          "description": "The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "The permissions of each directory that is made, as an octal number such as 0o750.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "what the umask leaves"
+        }
+      },
+      "type": "object"
+    },
     "EnvValue": {
       "anyOf": [
         {
@@ -279,9 +372,17 @@
         {
           "$ref": "#/$defs/SecretValue",
           "description": "A secret reference."
+        },
+        {
+          "$ref": "#/$defs/PlaceValue",
+          "description": "The absolute path of a place."
+        },
+        {
+          "$ref": "#/$defs/TemplateValue",
+          "description": "A value built from places and other variables."
         }
       ],
-      "description": "A value in an `[env]` table: the text itself, or a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`."
+      "description": "A value in an `[env]` table: the text itself, a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the path of a place (issue 1030), or a template built from places and other variables (issue 1031). Each table form is a struct of its own with its own key, so another form is added as another variant."
     },
     "ErrorOverride": {
       "additionalProperties": false,
@@ -782,6 +883,20 @@
       ],
       "description": "A mount's own threads: a fixed pool, `threads = 4`, or a reserved minimum that borrows threads of the shared pool up to a maximum, `threads = { reserved = 2, max = 6 }`."
     },
+    "PlaceValue": {
+      "additionalProperties": false,
+      "description": "A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.",
+      "properties": {
+        "place": {
+          "description": "The place, as `NAME` or `NAME:SUBDIR`: one the project declares or a binding defines, or `data`, `media`, `uploads`, `static` or `source`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "place"
+      ],
+      "type": "object"
+    },
     "Preload": {
       "description": "Whether the application is imported in the host before forking.",
       "oneOf": [
@@ -985,6 +1100,13 @@
           "$ref": "#/$defs/RunPort",
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
+        },
+        "places": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          },
+          "description": "Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`.",
+          "type": "object"
         },
         "port": {
           "$ref": "#/$defs/RunPort",
@@ -1357,6 +1479,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "places": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          },
+          "description": "Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`.",
+          "type": "object"
+        },
         "preload": {
           "default": "auto",
           "description": "Whether the application is imported before the workers are forked: `auto`, `true` or `false`.",
@@ -1493,7 +1622,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`.",
+          "description": "Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template. `{index}` and `{run_dir}` are filled in a value and in a template's text as in `command`.",
           "type": "object"
         },
         "group": {
@@ -1731,6 +1860,20 @@
       ],
       "type": "object"
     },
+    "TemplateValue": {
+      "additionalProperties": false,
+      "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
+      "properties": {
+        "template": {
+          "description": "The text, in which `${place:NAME}` and `${place:NAME:SUBDIR}` are a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "template"
+      ],
+      "type": "object"
+    },
     "Timeouts": {
       "additionalProperties": false,
       "description": "The `[timeouts]` table of a release or a `[tool.muru]` table: the timeouts the host enforces on its workers, and the four the edge enforces on a request the release serves, which are otherwise the virtual host's or the daemon's `[limits]`.",
@@ -1868,7 +2011,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/EnvValue"
       },
-      "description": "Environment variables for the workers: a value, or a secret reference resolved when the release starts.",
+      "description": "Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables.",
       "type": "object"
     },
     "error_override": {
@@ -1982,6 +2125,13 @@
         "$ref": "#/$defs/Mount"
       },
       "description": "Mounts by name.",
+      "type": "object"
+    },
+    "places": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Declaration"
+      },
+      "description": "The directories the application needs besides its source and its data directory, by name: a default as a place reference such as `media:reports` or a relative path in the source, a table with `default`, `create` and `mode`, or `{}` for a place every way of running must bind. `NAME:SUBDIR` names one in `sendfile_roots`, a static entry's `dir` and an `env` value, and the application is given `MURU_PLACE_NAME`.",
       "type": "object"
     },
     "preload": {

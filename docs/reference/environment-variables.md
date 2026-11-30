@@ -6,7 +6,8 @@ The variables Muru sets for an application's host and workers, its
 them: a variable of the same name in `[tool.muru.env]`, from `muructl
 deploy --env` or in the shell that started `muructl` is replaced, and a
 place the application does not have is left unset rather than
-inherited.
+inherited. An `env` [template](../howto/environment.md#templates) refers
+to one as `${env:NAME}`.
 
 | Variable | Set to |
 | --- | --- |
@@ -17,6 +18,7 @@ inherited.
 | `MURU_MEDIA_DIR` | The data directory's media part, the one part ever served, by [file hints](../howto/file-hints.md) and `media:` static entries |
 | `MURU_UPLOADS_DIR` | The data directory's uploads part, never served, where `upload.save()` puts a file by default |
 | `MURU_STATIC_DIR` | The release's own directory of built static files, named `static:` in [static entries](../howto/static-files.md#built-files) |
+| `MURU_PLACE_NAME` | One for each [named place](../howto/places.md) of the application, `NAME` the place's name in upper case: the absolute path of its directory |
 | `MURU_COMMAND` | The declared command that runs, in a command |
 | `MURU_GROUP` | The worker's group, in a worker |
 | `MURU_WORKER_ID` | The worker's index within its group, from 0, in a worker: the same as `muru.context().worker_id`, and given to the worker that replaces it. Not set in the host or a command |

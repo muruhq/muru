@@ -683,6 +683,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     }
 
     trailer.extend(unwrapt_note(resolved));
+    trailer.extend(place_notes(resolved));
 
     // Section 13.8: the instance this checkout's commands reach, which
     // the run does not read but its layer does say.
@@ -712,6 +713,27 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         rows,
         trailer,
     }
+}
+
+/// The lines of the report naming each of the project's named places
+/// (issue 1030): its directory, and the binding or the declaration it
+/// came from.
+fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .places
+        .named
+        .iter()
+        .map(|(name, place)| {
+            let from = resolved
+                .place_bindings
+                .get(name)
+                .map_or("its default in [tool.muru.places]", |bound| {
+                    bound.origin.as_str()
+                });
+
+            format!("place {name} is {} ({from}).", place.path.display())
+        })
+        .collect()
 }
 
 /// The line of the report naming the unwrapt configuration the host finds
@@ -885,6 +907,7 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
     }
 
     trailer.extend(unwrapt_note(resolved));
+    trailer.extend(place_notes(resolved));
 
     trailer.extend(serve.trailer);
 

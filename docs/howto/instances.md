@@ -140,6 +140,20 @@ reaches the instance it runs under, which it knows from the
 only a daemon answers, such as `muructl deploy`, run inside a
 development run, goes to the daemon it would reach from anywhere else.
 
+The commands that work on a daemon's files do the same: `muructl cache`,
+and `muructl logs`, `muructl daemon status`, `muructl diagnostics`,
+`muructl daemon config` and `muructl daemon reset` when no daemon
+answers, work on the state, log and cache directories and the
+configuration file of the daemon the command runs under. That holds
+while the daemon is detached, when its edge and hosts keep serving: a
+command that needs the daemon itself then says so, with how to start it
+again.
+
+```console
+$ muructl status
+muru: error: the daemon of this instance (dev) is not running, and what it started keeps serving: nothing is listening at /tmp/muru-501/instances/dev/admin.sock; start it again with muructl daemon start --instance dev
+```
+
 The commands that start a daemon, `muructl daemon start`, `muructl
 daemon run` and `muructl up`, and the commands that define or remove a
 named instance take a name and nothing else, since the daemon's

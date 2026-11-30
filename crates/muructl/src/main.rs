@@ -954,6 +954,13 @@ struct RunArgs {
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Where one of the project's named places is, as NAME=DIR, over
+    /// [tool.muru.run.places] and the [places] table of muru.local.toml;
+    /// a relative DIR is taken from the directory the command runs in,
+    /// and NAME:SUBDIR names a directory in another place. Repeatable.
+    #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
+    places: Vec<(String, String)>,
+
     /// Edge-to-worker link: unix (sockets in a run directory) or tcp
     /// (loopback ports from --tcp-base-port), the latter for experiments.
     #[arg(long, default_value = "unix")]
@@ -1257,6 +1264,23 @@ fn main() -> anyhow::Result<()> {
     // taken while nothing but this thread runs (issue 606).
 
     muru_common::title::reserve();
+
+    // Section 13.8 (issue 1026): a location variable with a relative value
+    // names a place from the directory this command runs in, and is set
+    // back as that absolute path, so everything that reads it later, here
+    // and in every process started with this environment, means one place
+    // wherever it runs.
+
+    for (variable, path) in
+        muru_controller::locations::relative_location_variables(|name| std::env::var_os(name))
+    {
+        // SAFETY: no other thread exists yet; the runtime is built after
+        // this, and nothing above starts a thread.
+
+        unsafe {
+            std::env::set_var(variable, path);
+        }
+    }
 
     // A panic is reported as one of Muru's lines, stamped in a log file
     // as every other line there is (section 11.8).
@@ -1739,6 +1763,8 @@ fn main() -> anyhow::Result<()> {
     // time in front only where Muru's lines carry it (section 11.8: a
     // file such as daemon.log, or --timestamps), or a JSON record.
 
+    let result = result.map_err(admin::told_of_own_instance);
+
     match result {
         Err(error) if json => {
             let failure = serde_json::json!({ "error": format!("{error:#}") });
@@ -1841,6 +1867,21 @@ pub(crate) fn parse_static_setting(text: &str) -> Result<(String, String), Strin
     };
     muru_config::check_static(std::slice::from_ref(&entry))?;
     Ok((entry.path, entry.dir))
+}
+
+/// Parse NAME=DIR for --place: a place's name and its directory.
+pub(crate) fn parse_place_setting(text: &str) -> Result<(String, String), String> {
+    let (name, directory) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not NAME=DIR, for example datasets=/srv/datasets"))?;
+    let (name, directory) = (name.trim(), directory.trim());
+    muru_config::places::check_place_name(name)?;
+
+    if directory.is_empty() {
+        return Err(format!("{text:?} names no directory for {name}"));
+    }
+
+    Ok((name.to_owned(), directory.to_owned()))
 }
 
 /// Parse KEY=VALUE for --memory, checking the key and the value's form.
@@ -2558,6 +2599,9 @@ struct Resolved {
     env_file_names: Vec<String>,
     /// How the run serves (section 13.1).
     serving: Serving,
+    /// Where this way of running binds the project's named places
+    /// (issue 1030), with where each binding was written.
+    place_bindings: muru_config::places::Bindings,
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
@@ -2712,6 +2756,11 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         Some(_) => None,
         None => muru_config::load_local(&project, source.as_deref())?,
     };
+
+    let local_places = local_file
+        .as_ref()
+        .map(|(_, file)| file.places.clone())
+        .unwrap_or_default();
 
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
@@ -2875,9 +2924,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the file hint keys, the release's and each mount's
     // over them.
 
-    muru_config::check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())
-        .and_then(|()| muru_config::check_sendfile_dirs(&table.sendfile_roots, &project))
-        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let release_source = std::path::absolute(&project).unwrap_or_else(|_| project.clone());
+    muru_config::check_release_sendfile(
+        &table.sendfile_roots,
+        table.sendfile_header.as_deref(),
+        &release_source,
+    )
+    .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     for (name, mount) in &table.mounts {
         let roots = mount
@@ -2888,8 +2941,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .sendfile_header
             .as_deref()
             .or(table.sendfile_header.as_deref());
-        muru_config::check_sendfile(roots, header)
-            .and_then(|()| muru_config::check_sendfile_dirs(roots, &project))
+        muru_config::check_release_sendfile(roots, header, &release_source)
             .map_err(|error| anyhow::anyhow!("[tool.muru] mount {name}: {error}"))?;
     }
 
@@ -2903,7 +2955,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the table's static directories, a flag replacing the
     // entry with its prefix or adding one.
 
-    muru_config::check_static(&table.static_dirs)
+    muru_config::check_release_static(&table.static_dirs, &release_source)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
     let mut static_dirs = table.static_dirs.clone();
 
@@ -2933,6 +2985,32 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             serving.data_dir.as_deref(),
         ),
     };
+
+    // Issue 1030: the project's named places, bound as this way of
+    // running binds them and resolved against the places above.
+
+    let bound = match serve {
+        Some(mode) => mode.place_bindings.clone(),
+        None => places::run_bindings(
+            &absolute,
+            &run_table.places,
+            serving.local.as_deref().map(|file| (file, &local_places)),
+            &args.places,
+        )?,
+    };
+
+    let places = places::with_named(
+        places,
+        &table.places,
+        &bound,
+        &places::uses(&table, &static_dirs, &env),
+        &absolute,
+        if serve.is_some() {
+            places::Way::Serve
+        } else {
+            places::Way::Run
+        },
+    )?;
 
     check_places(&places, &absolute, &table, &static_dirs)?;
 
@@ -3029,6 +3107,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         env,
         env_file_names,
         serving,
+        place_bindings: bound,
         places,
         layers,
     })
@@ -3043,12 +3122,11 @@ fn check_places(
     table: &muru_config::ToolMuru,
     static_dirs: &[muru_config::StaticDir],
 ) -> anyhow::Result<()> {
-    let Some(dirs) = &places.data else {
-        return Ok(());
-    };
+    if let Some(dirs) = &places.data {
+        dirs.check().map_err(anyhow::Error::msg)?;
+    }
 
-    dirs.check().map_err(anyhow::Error::msg)?;
-
+    let provided = places.provided();
     let mounts = std::iter::once(("", &table.sendfile_roots)).chain(table.mounts.iter().map(
         |(name, mount)| {
             (
@@ -3069,12 +3147,28 @@ fn check_places(
         };
 
         for root in roots {
-            if let Some(path) = muru_config::sendfile_root(root, project, places.media()) {
+            // A root in a place the run does not have, media: with no
+            // data directory, is nowhere; one in a named place says why
+            // it cannot be a root.
+
+            let path = match muru_config::resolve_root(root, project, &provided) {
+                Ok((path, _)) => path,
+                Err(error) if muru_config::places::used_name(root).is_some() => {
+                    anyhow::bail!("{label}: {error}")
+                }
+                Err(_) => continue,
+            };
+
+            if let Some(dirs) = &places.data {
                 muru_config::places::check_served(&label, &path, dirs)
                     .map_err(anyhow::Error::msg)?;
             }
         }
     }
+
+    let Some(dirs) = &places.data else {
+        return Ok(());
+    };
 
     for entry in static_dirs {
         let (dir, _) = places::static_directory(&entry.dir, project, places)
@@ -4055,17 +4149,13 @@ fn host_spec(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let env = resolved
-        .env
-        .iter()
-        .map(|(name, value)| match value {
-            muru_config::EnvValue::Plain(text) => Ok((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => Err(anyhow::anyhow!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development \
-                 run cannot deliver them"
-            )),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let env = places::env_values(&resolved.env, &resolved.project, &resolved.places, |name| {
+        format!(
+            "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
+                 cannot deliver them"
+        )
+    })
+    .map_err(anyhow::Error::msg)?;
 
     // Issues 849 and 850: the places, which Muru alone names, over what
     // the project's variables say.
@@ -4073,7 +4163,7 @@ fn host_spec(
     let mut env: Vec<(String, String)> = env
         .into_iter()
         .filter(|(name, _)| {
-            !muru_config::places::VARIABLES.contains(&name.as_str())
+            !muru_config::places::is_variable(name)
                 && name != muru_controller::host::DEVELOPMENT_VARIABLE
                 && name != muru_controller::host::WORKER_ID_VARIABLE
         })
@@ -4127,7 +4217,7 @@ fn host_spec(
                         .as_deref()
                         .unwrap_or(&resolved.sendfile_roots),
                     &resolved.project,
-                    resolved.places.media(),
+                    &resolved.places.provided(),
                 ),
                 sendfile_header: mount
                     .sendfile_header
@@ -4160,7 +4250,7 @@ fn host_spec(
         sendfile_roots: muru_config::worker_root_paths(
             &resolved.sendfile_roots,
             &resolved.project,
-            resolved.places.media(),
+            &resolved.places.provided(),
         ),
         sendfile_header: resolved.sendfile_header.clone(),
         owned_roots: Vec::new(),

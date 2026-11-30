@@ -85,13 +85,14 @@ pub fn instance_from_environment() -> Option<String> {
     instance_variable().filter(|value| muru_controller::locations::check_name(value).is_ok())
 }
 
-/// The running instance this process belongs to, by the
-/// `MURU_INSTANCE_ID` every process of an instance carries (issue 868),
-/// for a `muructl` command a web application, a project's command or
-/// anything else of the instance's runs. A run or a serve is passed over
-/// for a command only a daemon answers, which goes on to find a daemon
-/// as it would anywhere else. None outside an instance, or when the
-/// instance has gone.
+/// The instance this process belongs to, by the `MURU_INSTANCE_ID` every
+/// process of an instance carries (issue 868), for a `muructl` command a
+/// web application, a project's command or anything else of the
+/// instance's runs: the running one, or a daemon that has detached, whose
+/// record the registry keeps while its edge and hosts serve (issue 1029).
+/// A run or a serve is passed over for a command only a daemon answers,
+/// which goes on to find a daemon as it would anywhere else. None outside
+/// an instance, or when the instance has gone.
 pub fn own_instance() -> Option<muru_controller::registry::Record> {
     let id: muru_controller::registry::InstanceId =
         std::env::var(muru_controller::instance::ID_VARIABLE)
@@ -101,10 +102,95 @@ pub fn own_instance() -> Option<muru_controller::registry::Record> {
             .ok()?;
     let record = running_instances()
         .into_iter()
-        .find(|record| record.id == id)?;
+        .find(|record| record.id == id)
+        .or_else(|| detached_daemon(id))?;
     let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
 
     (!daemon_only || record.kind == muru_controller::registry::Kind::Daemon).then_some(record)
+}
+
+/// The record a daemon of `id` left when it detached: one no process
+/// holds the lock of. Only a daemon leaves one that still means
+/// something, and the process asking carries its ID, so it is one of
+/// the processes the daemon left serving.
+fn detached_daemon(
+    id: muru_controller::registry::InstanceId,
+) -> Option<muru_controller::registry::Record> {
+    use muru_controller::registry;
+
+    registry::readable_registries()
+        .iter()
+        .flat_map(|directory| registry::read(directory))
+        .find(|found| {
+            !found.live && found.record.id == id && found.record.kind == registry::Kind::Daemon
+        })
+        .map(|found| found.record)
+}
+
+/// The daemon this process runs under, when the command names nothing
+/// else to reach: the one whose files a command on a daemon's files
+/// works on (issue 1029).
+fn own_daemon(socket: &SocketArgs) -> Option<muru_controller::registry::Record> {
+    if socket.names_what_to_reach() {
+        return None;
+    }
+
+    own_instance().filter(|record| record.kind == muru_controller::registry::Kind::Daemon)
+}
+
+/// How to start the daemon of `record` again, as a command: by its name
+/// when it has one, else by the locations it was started with, since a
+/// process it started is given none of them in its environment.
+fn start_command(record: &muru_controller::registry::Record) -> String {
+    let mut command = "muructl daemon start".to_owned();
+
+    match record.name.as_deref() {
+        Some("user") => return command,
+        Some("system") => return format!("{command} --system"),
+        Some(name) => return format!("{command} --instance {name}"),
+        None => {}
+    }
+
+    for (flag, path) in [
+        ("--run-dir", Some(&record.run_dir)),
+        ("--state-dir", record.state_dir.as_ref()),
+        ("--config", record.config.as_ref()),
+        ("--log-dir", record.log_dir.as_ref()),
+        ("--cache-dir", record.cache_dir.as_ref()),
+    ] {
+        if let Some(path) = path {
+            command.push_str(&format!(" {flag} {}", path.display()));
+        }
+    }
+
+    command
+}
+
+/// An error as the command reports it. When nothing listens at the socket
+/// of the instance this process runs under, because its daemon has
+/// detached, the error says so, with the instance's socket and how to
+/// start its daemon again, in place of the words for a machine with no
+/// daemon at all (issue 1029).
+pub fn told_of_own_instance(error: anyhow::Error) -> anyhow::Error {
+    let Some(nothing) = error.downcast_ref::<client::NothingListening>() else {
+        return error;
+    };
+
+    let Some(record) = own_instance() else {
+        return error;
+    };
+
+    if record.admin.socket() != Some(nothing.socket.as_path()) {
+        return error;
+    }
+
+    anyhow::anyhow!(
+        "the daemon of this instance ({}) is not running, and what it started keeps serving: \
+         nothing is listening at {}; start it again with {}",
+        record.tag(),
+        nothing.socket.display(),
+        start_command(&record)
+    )
 }
 
 impl InstanceArgs {
@@ -773,15 +859,7 @@ impl SocketArgs {
     /// The daemon's log, for a command of the daemon's own that names
     /// it: where the instance's options and the daemon's files put it.
     pub(crate) fn daemon_log(&self, files: &DaemonFileArgs) -> PathBuf {
-        Locations::resolve(&Options {
-            run_dir: self.locations.run_dir.clone(),
-            system: self.locations.system,
-            log_dir: files.log_dir.clone(),
-            state_dir: files.state_dir.clone(),
-            instance: self.locations.instance(),
-            ..Options::default()
-        })
-        .daemon_log()
+        daemon_locations(self, files).daemon_log()
     }
 
     /// The options that find the instance, for `muructl up`.
@@ -1913,6 +1991,84 @@ pub(crate) async fn status_within(path: &Path, bound: Duration) -> Option<pb::St
     tokio::time::timeout(bound, exchange).await.ok().flatten()
 }
 
+/// The process a daemon runs in: its pid and when the operating system
+/// says that process started, since a pid alone can be reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DaemonProcess {
+    pid: u32,
+    started_unix_ms: Option<u64>,
+}
+
+impl DaemonProcess {
+    /// The process with `pid` as the operating system has it now.
+    fn running_as(pid: u32) -> Self {
+        Self {
+            pid,
+            started_unix_ms: muru_controller::processes::read(pid)
+                .and_then(|process| process.started_unix_ms),
+        }
+    }
+
+    /// Whether `other` is another process than this one: it has another
+    /// pid, or the same pid and another start time. A start time that
+    /// could not be read says nothing either way.
+    fn is_another(self, other: Self) -> bool {
+        let restarted = self
+            .started_unix_ms
+            .zip(other.started_unix_ms)
+            .is_some_and(|(ours, theirs)| ours != theirs);
+
+        self.pid != other.pid || restarted
+    }
+}
+
+/// What one look of `daemon stop` finds of the daemon it asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopping {
+    /// It still answers, or still holds its registry entry.
+    Waiting,
+    /// It has gone and nothing is in its place.
+    Gone,
+    /// It has gone and the daemon with this pid runs in its place.
+    Replaced(u32),
+}
+
+/// Decide what a look found (issue 1032). `answering` is the daemon that
+/// answers at the admin socket, `gone` whether the socket or the process
+/// of `stopped` is no longer there, `held` whether a process holds the
+/// lock of the registry entry and `holder` who its record says that is.
+///
+/// The daemon that was asked to stop is known twice over: as `stopped`,
+/// what the operating system said of its pid, which is what is known of
+/// a daemon that answers, and as `recorded`, what its registry record
+/// said, which is what is known of the entry's holder. Each is compared
+/// with its own kind, since a start time the daemon recorded when it
+/// started and one read now can differ where the system's clock has been
+/// set since.
+///
+/// A daemon started over the same locations answers at the same socket
+/// path and takes the same registry entry over, so either being another
+/// process means the one that was stopped has gone: the entry's lock is
+/// its until its process exits.
+fn stopping(
+    stopped: DaemonProcess,
+    recorded: DaemonProcess,
+    answering: Option<DaemonProcess>,
+    gone: bool,
+    held: bool,
+    holder: Option<DaemonProcess>,
+) -> Stopping {
+    let another = answering
+        .filter(|found| stopped.is_another(*found))
+        .or(holder.filter(|found| recorded.is_another(*found)));
+
+    match another {
+        Some(another) => Stopping::Replaced(another.pid),
+        None if answering.is_none() && gone && !held => Stopping::Gone,
+        None => Stopping::Waiting,
+    }
+}
+
 /// Stop the daemon through its API and wait for its process to go.
 ///
 /// Every exchange with the daemon is bounded, so a daemon that accepts a
@@ -1950,6 +2106,21 @@ pub async fn daemon_stop(
         })??
         .into_inner();
 
+    // The daemon that is asked to stop, as the operating system and its
+    // registry record have it, kept so that another daemon found in its
+    // place while waiting is not taken for it (issue 1032).
+
+    let entry = status.instance_id.parse().ok();
+    let stopped = DaemonProcess::running_as(status.pid);
+
+    let recorded = registry_entry_holder(entry)
+        .1
+        .filter(|holder| holder.pid == status.pid)
+        .unwrap_or(DaemonProcess {
+            pid: status.pid,
+            started_unix_ms: None,
+        });
+
     // The daemon may close the connection as it exits, or take its time
     // answering; whether it did exit is checked below either way.
 
@@ -1961,18 +2132,37 @@ pub async fn daemon_stop(
 
     // The daemon removes its socket as it exits; a process that has exited
     // but not been reaped would still answer kill(0), so the socket is the
-    // signal to wait for.
+    // signal to wait for. The socket goes a moment before the process
+    // does, and until then the daemon holds the lock of its registry
+    // entry, which reads as a running daemon holding its ports, so the
+    // lock is waited for too (issue 1025). A daemon started over the same
+    // locations straight away answers at the socket and holds the entry
+    // in its turn, and is told from the one that was stopped by its pid
+    // and start time.
 
     while started.elapsed() < timeout {
         let remaining = timeout.saturating_sub(started.elapsed());
-        let answering = status_within(&path, remaining.min(bound)).await.is_some();
+        let answering = status_within(&path, remaining.min(bound))
+            .await
+            .map(|status| DaemonProcess::running_as(status.pid));
+        let gone = !path.exists() || !process_alive(status.pid);
+        let (held, holder) = registry_entry_holder(entry);
+        let found = stopping(stopped, recorded, answering, gone, held, holder);
 
-        if !answering && (!path.exists() || !process_alive(status.pid)) {
+        if found != Stopping::Waiting {
             if shutdown {
                 println!("muru: daemon stopped; releases drained and stopped");
             } else {
                 println!("muru: daemon detached; hosts and the edge keep serving");
             }
+
+            if let Stopping::Replaced(pid) = found {
+                println!(
+                    "muru: another daemon (pid {pid}) has started in its place and now runs at {}",
+                    path.display()
+                );
+            }
+
             return Ok(());
         }
 
@@ -5741,6 +5931,36 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     }
 
     for entry in &plan.env {
+        // Issue 1030: a variable given a place's path says which place.
+
+        if !entry.place.is_empty() {
+            println!(
+                "  env {} = the place {} ({})",
+                entry.name,
+                entry.place.strip_suffix(':').unwrap_or(&entry.place),
+                entry.layer
+            );
+            continue;
+        }
+
+        // Issue 1031: a template is shown as written, with the value it
+        // has now or why it has none.
+
+        if !entry.template.is_empty() {
+            println!(
+                "  env {} = the template {} ({})",
+                entry.name, entry.template, entry.layer
+            );
+
+            if entry.error.is_empty() {
+                println!("      now {}", entry.value);
+            } else {
+                println!("      no value now: {}", entry.error);
+            }
+
+            continue;
+        }
+
         match (entry.secret.as_str(), entry.as_file) {
             ("", _) => println!("  env {} ({})", entry.name, entry.layer),
             (secret, false) => {
@@ -10518,6 +10738,15 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
     };
 
     for app in document.app.values_mut() {
+        // Issue 1030: a place bound to a relative path is beside the
+        // file, as a release's source is; a place reference is kept.
+
+        for binding in app.places.values_mut() {
+            if muru_config::places::reference(binding.path()).is_none() {
+                *binding = binding.with_path(absolute(binding.path()));
+            }
+        }
+
         for release in app.release.values_mut() {
             resolve(&mut release.source);
             resolve(&mut release.cwd);
@@ -10557,8 +10786,13 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
             resolve(&mut tls.ca);
         }
 
+        // A root that names one of the daemon's machine-wide places is
+        // the daemon's to resolve (issue 1030).
+
         for root in &mut upstream.sendfile_roots {
-            *root = absolute(root);
+            if muru_config::places::reference(root).is_none() {
+                *root = absolute(root);
+            }
         }
     }
 
@@ -12509,8 +12743,30 @@ struct LogDirectory {
     existing: Option<muru_controller::log_files::Existing>,
 }
 
-/// The locations the daemon's location options resolve to.
+/// The locations of the daemon whose files a command works on. For a
+/// command run inside a daemon's instance that names nothing else to
+/// reach, they are that daemon's, from its registry record, whether it
+/// runs or has detached (issue 1029): the process is given none of them
+/// in its environment, where the defaults would be another daemon's. An
+/// option still names one location. Otherwise they are what the daemon's
+/// location options and the environment resolve to.
 pub(crate) fn daemon_locations(socket: &SocketArgs, files: &DaemonFileArgs) -> Locations {
+    if let Some(record) = own_daemon(socket) {
+        let kept = |given: &Option<PathBuf>, recorded: &Option<PathBuf>| {
+            given.clone().or_else(|| recorded.clone())
+        };
+
+        return Locations::resolve(&Options {
+            config: kept(&files.config, &record.config),
+            state_dir: kept(&files.state_dir, &record.state_dir),
+            run_dir: Some(record.run_dir.clone()),
+            log_dir: kept(&files.log_dir, &record.log_dir),
+            cache_dir: kept(&files.cache_dir, &record.cache_dir),
+            system: record.scope == "system",
+            instance: record.name.clone(),
+        });
+    }
+
     Locations::resolve(&Options {
         config: files.config.clone(),
         state_dir: files.state_dir.clone(),
@@ -13826,6 +14082,36 @@ fn explain_debug(op: &str, status: tonic::Status) -> anyhow::Error {
     )
 }
 
+/// Whether a live process holds the lock of the registry entry of `id`,
+/// in the caller's registry or the system daemon's, and which process the
+/// entry's record says it is: the instance's daemon, until its process
+/// has gone, then whichever daemon took the entry over.
+fn registry_entry_holder(
+    id: Option<muru_controller::registry::InstanceId>,
+) -> (bool, Option<DaemonProcess>) {
+    use muru_controller::registry;
+
+    let Some(id) = id else {
+        return (false, None);
+    };
+
+    let registries = registry::readable_registries();
+
+    let held = registries
+        .iter()
+        .any(|directory| registry::entry_is_live(directory, id));
+
+    let holder = registries
+        .iter()
+        .find_map(|directory| registry::live_record(directory, id))
+        .map(|record| DaemonProcess {
+            pid: record.pid,
+            started_unix_ms: record.process_started_unix_ms,
+        });
+
+    (held, holder)
+}
+
 fn process_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 checks for the process and sends nothing.
 
@@ -13845,6 +14131,108 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_stop_tells_the_daemon_it_stopped_from_one_in_its_place() {
+        use super::{DaemonProcess, Stopping, stopping};
+
+        let process = |pid: u32, started: u64| DaemonProcess {
+            pid,
+            started_unix_ms: Some(started),
+        };
+
+        let stopped = process(100, 5000);
+
+        // It still answers, or has left its socket and still holds its
+        // registry entry: not gone yet.
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(stopped), false, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, false, false, None),
+            Stopping::Waiting
+        );
+
+        // An entry that is held and whose record cannot be read is still
+        // held.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, None),
+            Stopping::Waiting
+        );
+
+        // Nothing answers and the entry's lock is free.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, false, None),
+            Stopping::Gone
+        );
+
+        // Another daemon answers at the socket, or holds the entry before
+        // it answers: by another pid, or by the same pid started later.
+
+        let next = process(200, 9000);
+        let reused = process(100, 9000);
+
+        for another in [next, reused] {
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, None, true, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, false, None),
+                Stopping::Replaced(another.pid)
+            );
+        }
+
+        // A start time that could not be read leaves the pid to decide.
+
+        let unread = DaemonProcess {
+            pid: 100,
+            started_unix_ms: None,
+        };
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(unread), false, true, Some(unread)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(unread, unread, Some(next), false, true, None),
+            Stopping::Replaced(200)
+        );
+
+        // The daemon's record and the operating system may give its start
+        // differently: the holder is compared with the record, and a
+        // daemon that answers with what the system says.
+
+        let recorded = process(100, 4000);
+
+        assert_eq!(
+            stopping(
+                stopped,
+                recorded,
+                Some(stopped),
+                false,
+                true,
+                Some(recorded)
+            ),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, recorded, None, true, true, Some(next)),
+            Stopping::Replaced(200)
+        );
+    }
+
     #[test]
     fn an_initial_count_is_the_releases_or_one_groups() {
         use super::parse_initial_processes as parse;

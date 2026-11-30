@@ -10,10 +10,17 @@
 //! in the project, filled when the image is built. A command run on its
 //! own uses the run's, unless serve's variables name others, so a
 //! migration run beside `muructl run` migrates the database it serves.
+//!
+//! The project's named places (issue 1030) are bound here for each of
+//! the three: a run by its project's run table, `muru.local.toml` and
+//! `--place`, serve by its table, `MURU_SERVE_PLACE_NAME` and `--place`,
+//! and a command on its own by the run's with serve's variables over
+//! them.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use muru_config::places::{DataDirs, Place};
+use muru_config::places::{Binding, Bindings, DataDirs, Declaration, Paths, Place};
 use muru_controller::model::Within;
 use muru_controller::places::Places;
 
@@ -57,8 +64,292 @@ pub fn for_run(project: &Path, name: &str, data_dir: Option<&Path>) -> Places {
     Places {
         data: Some(DataDirs::new(data, None, None)),
         static_dir: Some(location.join("static")),
-        owner: None,
+        ..Places::default()
     }
+}
+
+/// `--place NAME=DIR` as a table of bindings.
+fn flag_bindings(flags: &[(String, String)]) -> BTreeMap<String, Binding> {
+    flags
+        .iter()
+        .map(|(name, dir)| (name.clone(), Binding::Path(dir.clone())))
+        .collect()
+}
+
+/// A development run's bindings of the project's named places (issue
+/// 1030), each over the one before: the project's run table, which
+/// names directories in the project alone; `[places]` of the
+/// muru.local.toml at `local`, a relative path taken from that file's
+/// directory; and `--place`, a relative path taken from where the
+/// command runs.
+pub fn run_bindings(
+    project: &Path,
+    table: &BTreeMap<String, Binding>,
+    local: Option<(&Path, &BTreeMap<String, Binding>)>,
+    flags: &[(String, String)],
+) -> anyhow::Result<Bindings> {
+    let mut bound = Bindings::new();
+    muru_config::places::bind(
+        &mut bound,
+        table,
+        project,
+        "[tool.muru.run.places]",
+        Paths::InProject,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    if let Some((file, places)) = local {
+        let directory = file.parent().unwrap_or(project);
+        let directory = std::path::absolute(directory).unwrap_or(directory.to_path_buf());
+
+        muru_config::places::bind(
+            &mut bound,
+            places,
+            &directory,
+            &format!("[places] in {}", muru_config::LOCAL_FILE),
+            Paths::Any,
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+
+    let here = std::env::current_dir().unwrap_or_else(|_| project.to_path_buf());
+    muru_config::places::bind(
+        &mut bound,
+        &flag_bindings(flags),
+        &here,
+        "--place",
+        Paths::Any,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    Ok(bound)
+}
+
+/// The places `MURU_SERVE_PLACE_NAME` variables bind, by the place's
+/// name in lower case, from an environment.
+pub fn serve_variables(
+    variables: impl Iterator<Item = (String, String)>,
+) -> BTreeMap<String, Binding> {
+    variables
+        .filter_map(|(name, value)| {
+            let place = name.strip_prefix(muru_config::places::SERVE_PLACE_VARIABLE_PREFIX)?;
+            Some((place.to_ascii_lowercase(), Binding::Path(value)))
+        })
+        .filter(|(place, _)| !place.is_empty())
+        .collect()
+}
+
+/// `muructl serve`'s bindings of the project's named places (issue
+/// 1030), each over the one before: the serve table's, the
+/// `MURU_SERVE_PLACE_NAME` variables and `--place`. A relative path is
+/// taken from the project in all three, and an absolute one is allowed,
+/// since a container's layout is its image's.
+pub fn serve_bindings(
+    project: &Path,
+    table: &BTreeMap<String, Binding>,
+    variables: &BTreeMap<String, Binding>,
+    flags: &[(String, String)],
+) -> anyhow::Result<Bindings> {
+    let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+    let mut bound = Bindings::new();
+
+    for (table, origin) in [
+        (table, "[tool.muru.serve.places]"),
+        (variables, "MURU_SERVE_PLACE_NAME"),
+        (&flag_bindings(flags), "--place"),
+    ] {
+        muru_config::places::bind(&mut bound, table, &project, origin, Paths::Any)
+            .map_err(anyhow::Error::msg)?;
+    }
+
+    Ok(bound)
+}
+
+/// How each way of running says a place with no directory is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// `muructl run`, and a command run on its own.
+    Run,
+    /// `muructl serve`.
+    Serve,
+}
+
+/// The places a project's settings refer to by name (issue 1030), each
+/// with the setting that does: its file hint roots and its mounts', the
+/// static entries in force, and the `env` values of the project, its
+/// services and its commands.
+pub fn uses(
+    table: &muru_config::ToolMuru,
+    static_dirs: &[muru_config::StaticDir],
+    env: &BTreeMap<String, muru_config::EnvValue>,
+) -> Vec<(String, String)> {
+    use muru_config::places::{env_place_name, used_name};
+
+    let mut uses = Vec::new();
+    let mut add = |setting: String, name: Option<&str>| {
+        if let Some(name) = name {
+            uses.push((setting, name.to_owned()));
+        }
+    };
+
+    for root in &table.sendfile_roots {
+        add("[tool.muru] sendfile_roots".to_owned(), used_name(root));
+    }
+
+    for (mount, settings) in &table.mounts {
+        for root in settings.sendfile_roots.iter().flatten() {
+            add(
+                format!("[tool.muru] mount {mount}: sendfile_roots"),
+                used_name(root),
+            );
+        }
+    }
+
+    for entry in static_dirs {
+        add(format!("static {}", entry.path), used_name(&entry.dir));
+    }
+
+    // Issue 1031: a template's places are used as a place value's is.
+
+    let places = |env: &BTreeMap<String, muru_config::EnvValue>| {
+        env.iter()
+            .flat_map(|(variable, value)| {
+                value
+                    .places()
+                    .into_iter()
+                    .map(|place| (variable.clone(), place))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    for (variable, place) in places(env) {
+        add(
+            format!("[tool.muru.env] {variable}"),
+            env_place_name(&place),
+        );
+    }
+
+    for (service, settings) in &table.services {
+        for (variable, place) in places(&settings.env) {
+            add(
+                format!("[tool.muru.services.{service}.env] {variable}"),
+                env_place_name(&place),
+            );
+        }
+    }
+
+    for (command, settings) in &table.commands {
+        for (variable, place) in places(&settings.env) {
+            add(
+                format!("[tool.muru.commands.{command}.env] {variable}"),
+                env_place_name(&place),
+            );
+        }
+    }
+
+    uses
+}
+
+/// The places with the project's named places resolved against them
+/// (issue 1030): what the project declares, bound as this way of
+/// running binds them. Refused, saying which place and why: one with
+/// neither default nor binding, one that is not declared, a cycle, and
+/// a bound place that nothing declares or uses.
+pub fn with_named(
+    places: Places,
+    declared: &BTreeMap<String, Declaration>,
+    bound: &Bindings,
+    uses: &[(String, String)],
+    project: &Path,
+    way: Way,
+) -> anyhow::Result<Places> {
+    let how = |name: &str| match way {
+        Way::Run => format!("[places] in muru.local.toml or --place {name}=DIR"),
+        Way::Serve => format!(
+            "--place {name}=DIR, {} or [tool.muru.serve.places]",
+            muru_config::places::place_variable(name).replace(
+                muru_config::places::PLACE_VARIABLE_PREFIX,
+                muru_config::places::SERVE_PLACE_VARIABLE_PREFIX
+            )
+        ),
+    };
+
+    let named = muru_config::places::resolve_named(
+        &muru_config::places::Sources {
+            declared,
+            bound,
+            shared: None,
+            used: uses,
+            refuse_unused: true,
+        },
+        project,
+        &places.provided(),
+        &how,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    Ok(places.with_named(Ok(named)))
+}
+
+/// The value of each `env` entry of a project as a process is given it:
+/// text as written, a place's absolute path (issue 1030) and a
+/// template's value (issue 1031), resolved against the environment
+/// muructl has, less the place variables its processes do not inherit,
+/// with the project's own place variables. A secret is refused with
+/// `secret`, given the variable, since only a daemon resolves one.
+pub fn env_values(
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    project: &Path,
+    places: &Places,
+    secret: impl Fn(&str) -> String,
+) -> Result<Vec<(String, String)>, String> {
+    // The environment is copied only for a template to refer to.
+
+    let templated = env
+        .values()
+        .any(|value| matches!(value, muru_config::EnvValue::Template(_)));
+
+    let base = if templated {
+        let (set, unset) = variables(places);
+        let mut base: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| !unset.contains(name))
+            .collect();
+        base.extend(set);
+        base
+    } else {
+        Vec::new()
+    };
+
+    env_over(env, project, places, &base, &secret)
+}
+
+/// One `env` table laid over `base`, the environment its processes
+/// would otherwise start with, where there is no daemon: the project's
+/// own table over what muructl has, and a service's over what a command
+/// of the project runs with. The forms are read and the templates
+/// resolved by the code the daemon uses (issue 1034),
+/// `commands::values_without_stores` and `templates::resolve_over`; a
+/// secret is refused with `secret`, given the variable.
+pub fn env_over(
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    project: &Path,
+    places: &Places,
+    base: &[(String, String)],
+    secret: &dyn Fn(&str) -> String,
+) -> Result<Vec<(String, String)>, String> {
+    let specs = env
+        .iter()
+        .map(|(name, value)| muru_controller::config::env_spec_from_table(name, value))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
+
+    muru_config::templates::resolve_over(
+        values,
+        &muru_controller::model::EnvSpec::declared_env(&specs),
+        base,
+        &|variable, place| places.env_value(project, variable, place),
+    )
 }
 
 /// What `muructl serve` was told of the places: each setting as given.
@@ -123,7 +414,7 @@ pub fn for_serve(project: &Path, dirs: &ServeDirs) -> anyhow::Result<Places> {
         } else {
             project.join(static_dir)
         }),
-        owner: None,
+        ..Places::default()
     })
 }
 
@@ -159,7 +450,8 @@ pub fn check_volume(places: &Places) -> anyhow::Result<()> {
 }
 
 /// Make what is missing of the places: the data directory and its parts
-/// with `mode`, and the static directory.
+/// with `mode`, the static directory, and the directory of each named
+/// place that asks for it, a missing one that does not being refused.
 pub fn make(places: &Places, mode: u32) -> anyhow::Result<()> {
     if let Some(dirs) = &places.data {
         muru_controller::places::make_data(dirs, None, mode).map_err(anyhow::Error::msg)?;
@@ -174,7 +466,7 @@ pub fn make(places: &Places, mode: u32) -> anyhow::Result<()> {
         })?;
     }
 
-    Ok(())
+    muru_controller::places::make_named(&places.named, None).map_err(anyhow::Error::msg)
 }
 
 /// The places' lines at start-up: each part, where a link leads, and
@@ -202,6 +494,14 @@ pub fn lines(places: &Places) -> Vec<String> {
         lines.push(format!("static   {}", shown(dir)));
     }
 
+    // Issue 1030: each named place, lined up by the longest name.
+
+    let width = places.named.keys().map(String::len).max().unwrap_or(0);
+
+    for (name, place) in &places.named {
+        lines.push(format!("place {name:width$}  {}", shown(&place.path)));
+    }
+
     lines
 }
 
@@ -213,15 +513,16 @@ pub fn static_directory(
     project: &Path,
     places: &Places,
 ) -> anyhow::Result<(PathBuf, Option<Within>)> {
-    let place = Place::parse(dir).map_err(anyhow::Error::msg)?;
+    let place = Place::parse_in(dir, Some(project)).map_err(anyhow::Error::msg)?;
     let resolved = place
         .resolve(project, &places.provided())
         .map_err(anyhow::Error::msg)?;
 
     let within = match place {
-        Place::Path(_) | Place::Source(_) => None,
         Place::Media(_) => Some(Within::Media),
         Place::Static(_) => Some(Within::Static),
+        Place::Named(name, _) => Some(Within::Place(name.to_owned())),
+        Place::Path(_) | Place::Source(_) | Place::Data(_) | Place::Uploads(_) => None,
     };
 
     Ok((resolved, within))
@@ -263,7 +564,7 @@ pub fn for_command(
         } else {
             run.static_dir
         },
-        owner: None,
+        ..Places::default()
     })
 }
 
@@ -271,10 +572,16 @@ pub fn for_command(
 /// those it must not inherit because it has no such place.
 pub fn variables(places: &Places) -> (Vec<(String, String)>, Vec<String>) {
     let set = places.variables();
+    let inherited: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with(muru_config::places::PLACE_VARIABLE_PREFIX))
+        .collect();
+
     let unset = muru_config::places::VARIABLES
         .iter()
-        .filter(|name| !set.iter().any(|(key, _)| key == *name))
         .map(|name| (*name).to_owned())
+        .chain(inherited)
+        .filter(|name| !set.iter().any(|(key, _)| key == name))
         .collect();
 
     (set, unset)
