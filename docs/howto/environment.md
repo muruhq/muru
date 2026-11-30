@@ -416,6 +416,37 @@ var workers_dir  /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b
 `muructl run --print-config` and `muructl serve --print-config` show
 each value and where it came from.
 
+Under the daemon, `muructl release show` lists a release's values as a
+start of it resolves them now, each with where it came from: the
+project, `[app.NAME.vars]` or the daemon's `[vars]`. A value built from
+others shows its template:
+
+```console
+$ muructl release show shop@r3
+...
+vars
+  broker       "redis://node" (the daemon's [vars])
+  error_queue  "shop-production-errors" (the project; the template ${var:queue}-errors)
+  queue        "shop-production" ([app.shop.vars])
+places and vars are what a start resolves now; a change reaches the processes started after it
+```
+
+A process that is running keeps the values it started with, so a value
+changed since then reaches the processes started after the change. The
+same list is shown by `muructl release show --json`, `muructl deploy
+--dry-run` for the release it would create, `muructl debug inspect`
+(under `muructl run` and `muructl serve` too, with the layer of the run
+that set each) and `muructl deployment show --effective`. `muructl
+apply --dry-run` and `muructl deployment diff` name the running
+releases that take a change to `[app.NAME.vars]` when their processes
+next start:
+
+```console
+$ muructl apply -f shop.toml --dry-run
+muru: plan (nothing changed)
+  set-vars        shop                     queue = "shop-staging"; shop@r3 takes it when its processes next start
+```
+
 ## Command lines
 
 Every argument of a command line Muru starts from configuration is a

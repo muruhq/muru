@@ -937,7 +937,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "release",
-            description: "One release in full: its state and message, source, settings, mounts and worker groups, and whether it serves.",
+            description: "One release in full: its state and message, source, settings, mounts and worker groups, whether it serves, and its places and vars with the value a start resolves for each now and where each came from.",
             changes: false,
             properties: json!({"release": {"type": "string", "description": "app@release, such as shop@r3"}}),
             required: &["release"],

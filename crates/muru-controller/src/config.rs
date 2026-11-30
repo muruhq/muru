@@ -763,6 +763,28 @@ struct Applying<'a> {
     vars: &'a BTreeSet<String>,
 }
 
+/// Issue 1054: the releases of `app` that run and take a change to its
+/// places or vars when their processes next start, as a plan's change
+/// says it; nothing when none runs.
+fn taken_by(store: &Store, app: &str) -> String {
+    let running: Vec<String> = store
+        .releases(Some(app))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| release.state.is_running())
+        .map(|release| format!("{app}@{}", release.id))
+        .collect();
+
+    match running.as_slice() {
+        [] => String::new(),
+        [one] => format!("; {one} takes it when its processes next start"),
+        [rest @ .., last] => format!(
+            "; {} and {last} take it when their processes next start",
+            rest.join(", ")
+        ),
+    }
+}
+
 /// The changes one application's table implies, and the promotion its
 /// `serving` asks for, which the plan carries out after the routes.
 /// `named` holds the releases the document's routes' traffic and its
@@ -964,7 +986,7 @@ fn plan_app(
                     .map(|(place, binding)| format!("{place} at {}", binding.path()))
                     .collect::<Vec<_>>()
                     .join(", ")
-            },
+            } + &taken_by(store, name),
         });
     }
 
@@ -995,7 +1017,7 @@ fn plan_app(
                     .map(|(var, value)| format!("{var} = {value:?}"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            },
+            } + &taken_by(store, name),
         });
     }
 

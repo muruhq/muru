@@ -195,6 +195,26 @@ def test_a_run_sets_the_projects_vars_and_its_templates_take_them(tmp_path: Path
         assert given == {"QUEUE": "shop-flag", "LITERAL": "${var:queue}", "leaked": []}
         assert work.endswith("/data/work/shop-flag"), work
         assert noted(project) == "shop-flag-errors/0"
+
+        # Issue 1054: inspect leads with the run's vars, each with the
+        # layer of the run that set it.
+
+        inspected = subprocess.run(
+            [
+                str(support.muructl_path()),
+                "debug",
+                "inspect",
+                "--socket",
+                str(server.admin_socket()),
+            ],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        lines = [line.split(None, 2) for line in inspected.splitlines()]
+        assert ["queue", '"shop-flag"', "(--var)"] in lines, inspected
+        assert inspected.index("shop-flag") < inspected.index("worker "), inspected
     finally:
         server.stop()
 
@@ -211,7 +231,9 @@ def test_a_run_sets_the_projects_vars_and_its_templates_take_them(tmp_path: Path
 def test_the_daemon_sets_an_applications_vars_from_applied_files(tmp_path: Path) -> None:
     site = tmp_path / "site"
     project = site / "app"
-    write_project(project)
+    write_project(
+        project, '\n[tool.muru.places]\nreports = { default = "media:reports", create = "dir" }\n'
+    )
     (tmp_path / "daemon").mkdir()
 
     daemon = start_daemon(
@@ -270,6 +292,68 @@ def test_the_daemon_sets_an_applications_vars_from_applied_files(tmp_path: Path)
 
         exported = daemon.muructl("deployment", "export").stdout
         assert '[app.shop.vars]\nqueue = "shop-production"' in exported, exported
+
+        # Issue 1054: release show lists the release's places and vars as
+        # a start resolves them now, each with its layer, and so do its
+        # JSON, inspect, the effective state and a deploy's plan.
+
+        note = (
+            "places and vars are what a start resolves now; a change reaches the processes "
+            "started after it"
+        )
+        shown_release = daemon.muructl("release", "show", "shop@r1").stdout
+        lines = [line.split() for line in shown_release.splitlines()]
+        assert ["data", str(data), "(Muru)"] in lines, shown_release
+        assert [
+            "reports",
+            str(data / "media" / "reports"),
+            "(the",
+            "project;",
+            "as",
+            "media:reports)",
+        ] in lines, shown_release
+        assert ["queue", '"shop-production"', "([app.shop.vars])"] in lines, shown_release
+        assert ["broker", '"redis://node"', "(the", "daemon's", "[vars])"] in lines, shown_release
+        assert [
+            "error_queue",
+            '"shop-production-errors"',
+            "(the",
+            "project;",
+            "the",
+            "template",
+            "${var:queue}-errors)",
+        ] in lines, shown_release
+        assert shown_release.rstrip().endswith(note), shown_release
+
+        as_json = json.loads(daemon.muructl("release", "show", "shop@r1", "--json").stdout)
+        assert {
+            "name": "queue",
+            "value": "shop-production",
+            "layer": "[app.shop.vars]",
+        }.items() <= next(var for var in as_json["vars"] if var["name"] == "queue").items(), (
+            as_json["vars"]
+        )
+
+        inspected = daemon.muructl("debug", "inspect", "shop").stdout
+        assert inspected.index('"shop-production"') < inspected.index("worker "), inspected
+        inspected_json = json.loads(daemon.muructl("debug", "inspect", "shop", "--json").stdout)
+        assert any(var["name"] == "broker" for var in inspected_json["vars"]), inspected_json
+
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert 'shop@r1: var queue = "shop-production" ([app.shop.vars])' in effective, effective
+
+        planned = daemon.muructl(
+            "deploy", "shop", str(project), "--python", sys.executable, "--dry-run"
+        ).stdout
+        assert "vars" in planned and '"shop-production"' in planned, planned
+        assert note in planned, planned
+
+        # A change to the application's vars says which running releases
+        # take it when their processes next start.
+
+        file.write_text(release)
+        planned = daemon.muructl("apply", "-f", str(file), "--dry-run", check=False).stdout
+        assert "shop@r1 takes it when its processes next start" in planned, planned
 
         # A table that no longer sets a var leaves the machine-wide one
         # in force for what starts next.

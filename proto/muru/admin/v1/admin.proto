@@ -961,6 +961,9 @@ message DeployPlan {
   string retained = 13;             // what the release it replaces would keep, such as "1 worker to a group"
   repeated DeployEnv env = 14;      // the variables and secrets it would get, by name, never by value
   map<string, string> metadata = 15; // the metadata it would record, as checked
+  repeated NamedValue places = 16;  // its places as a start would resolve them now (issue 1054)
+  repeated NamedValue vars = 17;    // its vars, likewise
+  string named_error = 18;          // why its named places and vars cannot be resolved now, when they cannot
 }
 
 // A variable a planned release would get, and where it would come from.
@@ -1380,6 +1383,19 @@ message Release {
   string surge_short = 46;          // what left that allowance short of max_surge: traffic, workers, memory or cpu; empty when nothing did
   RestartStatus restart = 47;       // a restart of every worker under way, and how far it has got; absent when none is
   optional uint32 initial_processes = 48; // the workers the default group starts with and keeps while the release takes no traffic; absent when that is its processes
+  repeated NamedValue places = 49;  // its places, Muru's and its named ones, as a start resolves them now (issue 1054)
+  repeated NamedValue vars = 50;    // its vars, likewise
+  string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
+}
+
+// One of a release's places or vars as a start resolves it now (issue
+// 1054), which the processes started after a change take.
+message NamedValue {
+  string name = 1;
+  string value = 2;                 // a place's absolute path, a var's text
+  string layer = 3;                 // where it came from: the project, [app.NAME.places] or [app.NAME.vars], the daemon's [places] or [vars], Muru for data, media, uploads and static, or a development run's own layer
+  string written = 4;               // what it was written as, when the value is built from it: a place given through another (research:datasets), a var's template; otherwise empty
+  bool undeclared = 5;              // given a binding or a value that the project does not declare
 }
 
 // A gate a release passed: a run of a command at a point in its life.
@@ -1521,6 +1537,9 @@ message DebugResponse {
   repeated WorkerDebug workers = 1;
   string release = 2;               // the release asked
   string host_json = 3;             // for imports: the import report of the host's load, as the host sent it, when it did (issue 741)
+  repeated NamedValue places = 4;   // for inspect: the release's places as a start resolves them now (issue 1054)
+  repeated NamedValue vars = 5;     // for inspect: its vars, likewise
+  string named_error = 6;           // for inspect: why its named places and vars cannot be resolved now, when they cannot
 }
 
 // One worker's answer.

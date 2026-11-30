@@ -2656,6 +2656,10 @@ struct Resolved {
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
+    /// The places and vars the project declares, for a listing of where
+    /// each value came from (issue 1054).
+    declared_places: std::collections::BTreeMap<String, muru_config::places::Declaration>,
+    declared_vars: std::collections::BTreeMap<String, muru_config::vars::Declaration>,
     /// The tables as they were read, for --print-config.
     layers: print_config::Layers,
 }
@@ -2664,9 +2668,27 @@ impl Resolved {
     /// These settings, read again for a reload, with what only a restart
     /// applies kept as `running` has it: the run table, the interpreter
     /// and the limits on a request (issue 783).
+    /// The places and vars as `debug inspect` lists them for the run
+    /// (issue 1054), each with the layer of the run that gave it.
+    fn listing(&self) -> muru_controller::places::Listing {
+        self.places.listing(&muru_controller::places::Given {
+            declared_places: &self.declared_places,
+            declared_vars: &self.declared_vars,
+            bound: &self.given.places,
+            set: &self.given.vars,
+            shared: None,
+        })
+    }
+
     fn keeping_restart_only(mut self, mut running: Resolved) -> Resolved {
         std::mem::swap(&mut self.serving, &mut running.serving);
         std::mem::swap(&mut self.places, &mut running.places);
+
+        // What the kept places were given from goes with them.
+
+        std::mem::swap(&mut self.given, &mut running.given);
+        std::mem::swap(&mut self.declared_places, &mut running.declared_places);
+        std::mem::swap(&mut self.declared_vars, &mut running.declared_vars);
         std::mem::swap(&mut self.python, &mut running.python);
         std::mem::swap(&mut self.layers.run, &mut running.layers.run);
         std::mem::swap(&mut self.layers.local, &mut running.layers.local);
@@ -3169,6 +3191,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         serving,
         given,
         places,
+        declared_places: table.places.clone(),
+        declared_vars: table.vars.clone(),
         layers,
     })
 }
@@ -4076,6 +4100,7 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
                 .unwrap_or_default()
                 .to_owned(),
             host_json: imports.to_string(),
+            ..muru_proto::admin::v1::DebugResponse::default()
         };
         let found = imports::document(&response, None, &imports::Filters::default())?;
         print!("{}", imports::render(&found));
@@ -5837,6 +5862,7 @@ async fn run_with(
             imports: Arc::clone(&import_reports),
             services: Arc::clone(&services),
             places: resolved.places.clone(),
+            named: resolved.listing(),
             spool: serve.as_ref().map(|mode| mode.run_dir.join("spool")),
         });
 

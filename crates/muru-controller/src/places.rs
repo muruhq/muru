@@ -851,6 +851,205 @@ pub fn release_places(
     )
 }
 
+/// The layer a listing gives Muru's own places, `data`, `media`,
+/// `uploads` and `static` (issue 1054).
+pub const MURU_LAYER: &str = "Muru";
+
+/// The layer a listing gives a place or a var whose value is the one the
+/// project declares.
+pub const PROJECT_LAYER: &str = "the project";
+
+/// The line beneath every listing of a release's places and vars.
+pub const LISTING_NOTE: &str = "places and vars are what a start resolves now; a change reaches the processes started after it";
+
+/// What a release's named places and vars were given from, beside what
+/// they resolved to, for a listing (issue 1054): what the project
+/// declares, what its way of running binds and sets (an application's
+/// tables under the daemon, a run's layers without one) and, under a
+/// daemon, its machine-wide tables.
+pub struct Given<'a> {
+    /// The places the project declares.
+    pub declared_places: &'a BTreeMap<String, muru_config::places::Declaration>,
+    /// The vars the project declares.
+    pub declared_vars: &'a BTreeMap<String, muru_config::vars::Declaration>,
+    /// What the way of running binds.
+    pub bound: &'a Bindings,
+    /// What the way of running sets.
+    pub set: &'a muru_config::vars::Settings,
+    /// The daemon's machine-wide places and vars, when there is a
+    /// daemon.
+    pub shared: Option<&'a Shared>,
+}
+
+/// A release's places and vars as the listings show them (issue 1054):
+/// `release show`, a deploy's plan, `debug inspect` and the effective
+/// state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listing {
+    /// Muru's places, then the named ones.
+    pub places: Vec<pb::NamedValue>,
+    /// The vars.
+    pub vars: Vec<pb::NamedValue>,
+    /// Why the named places and vars cannot be resolved now, when they
+    /// cannot; empty otherwise.
+    pub error: String,
+}
+
+impl Places {
+    /// The places and vars as a listing shows them, each with the layer
+    /// that gave its value: the way of running's own, else the daemon's
+    /// machine-wide one, else the project's declaration, as they are
+    /// resolved (`named::resolve`).
+    pub fn listing(&self, given: &Given<'_>) -> Listing {
+        let muru = |name: &str, path: &Path| pb::NamedValue {
+            name: name.to_owned(),
+            value: path.display().to_string(),
+            layer: MURU_LAYER.to_owned(),
+            ..pb::NamedValue::default()
+        };
+
+        let mut places = Vec::new();
+
+        if let Some(dirs) = &self.data {
+            places.push(muru("data", &dirs.data));
+            places.push(muru("media", &dirs.media));
+            places.push(muru("uploads", &dirs.uploads));
+        }
+
+        if let Some(dir) = &self.static_dir {
+            places.push(muru("static", dir));
+        }
+
+        let shared_places = given.shared.map(|shared| &shared.places);
+        let shared_vars = given.shared.map(|shared| &shared.vars);
+
+        for (name, place) in &self.named {
+            let shared = shared_places.and_then(|shared| shared.get(name));
+
+            let (layer, written) = match (given.bound.get(name), shared) {
+                (Some(bound), _) => (bound.origin.clone(), Some(bound.value.as_str())),
+                (None, Some(shared)) => (
+                    format!("the daemon's {}", shared.origin),
+                    Some(shared.value.as_str()),
+                ),
+                (None, None) => (
+                    PROJECT_LAYER.to_owned(),
+                    given
+                        .declared_places
+                        .get(name)
+                        .and_then(muru_config::places::Declaration::default),
+                ),
+            };
+
+            // A place given through another says which.
+
+            places.push(pb::NamedValue {
+                name: name.clone(),
+                value: place.path.display().to_string(),
+                layer,
+                written: written
+                    .filter(|text| muru_config::places::reference(text).is_some())
+                    .unwrap_or_default()
+                    .to_owned(),
+                undeclared: !given.declared_places.contains_key(name),
+            });
+        }
+
+        let vars = self
+            .vars
+            .iter()
+            .map(|(name, value)| {
+                let shared = shared_vars.and_then(|shared| shared.get(name));
+
+                let (layer, written) = match (given.set.get(name), shared) {
+                    (Some(set), _) => (set.origin.clone(), Some(set.value.as_str())),
+                    (None, Some(shared)) => (
+                        format!("the daemon's {}", shared.origin),
+                        Some(shared.value.as_str()),
+                    ),
+                    (None, None) => (
+                        PROJECT_LAYER.to_owned(),
+                        given
+                            .declared_vars
+                            .get(name)
+                            .and_then(muru_config::vars::Declaration::default),
+                    ),
+                };
+
+                // A var built from a template shows the template.
+
+                pb::NamedValue {
+                    name: name.clone(),
+                    value: value.clone(),
+                    layer,
+                    written: written
+                        .filter(|text| text.contains("${"))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    undeclared: !given.declared_vars.contains_key(name),
+                }
+            })
+            .collect();
+
+        Listing {
+            places,
+            vars,
+            error: self.unresolved.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// What a listing says of where one place or var came from, after its
+/// value: its layer, the place it was given through or the template it
+/// was built from, and that the project does not declare it.
+pub fn described(entry: &pb::NamedValue, place: bool) -> String {
+    let mut parts = vec![entry.layer.clone()];
+
+    if !entry.written.is_empty() {
+        parts.push(match place {
+            true => format!("as {}", entry.written),
+            false => format!("the template {}", entry.written),
+        });
+    }
+
+    if entry.undeclared {
+        parts.push("not declared by the project".to_owned());
+    }
+
+    parts.join("; ")
+}
+
+/// A release's places and vars as a start under the daemon would resolve
+/// them now (issue 1054): its application's tables as they are, over the
+/// daemon's machine-wide ones, over what its source declares.
+pub fn release_listing(
+    state: &Path,
+    store: &crate::store::Store,
+    shared: &Shared,
+    app: &str,
+    id: &str,
+    spec: &ReleaseSpec,
+) -> Listing {
+    let places = release_places(state, store, shared, app, id, spec, None);
+    let record = store.app(app).ok();
+    let bound = record
+        .as_ref()
+        .and_then(|record| app_bindings(record).ok())
+        .unwrap_or_default();
+    let set = record
+        .as_ref()
+        .and_then(|record| app_vars(record).ok())
+        .unwrap_or_default();
+
+    places.listing(&Given {
+        declared_places: &spec.places,
+        declared_vars: &spec.vars,
+        bound: &bound,
+        set: &set,
+        shared: Some(shared),
+    })
+}
+
 /// What a release's creation does with its places under the daemon:
 /// its named places are resolved, so one that is not bound or not
 /// declared fails the deploy, what it serves is checked against its
@@ -1357,6 +1556,109 @@ mod tests {
         assert_eq!(
             resolve(&set, &used).unresolved.as_deref(),
             Some("env QUEUE: var \"queu\" is not declared; did you mean \"queue\"?")
+        );
+    }
+
+    #[test]
+    fn a_listing_says_where_each_place_and_var_came_from() {
+        // Issue 1054: Muru's places, then the named ones, and the vars,
+        // each with the layer that gave its value: the way of running's
+        // own over the daemon's machine-wide one over the project's.
+
+        let declared_places: BTreeMap<String, muru_config::places::Declaration> =
+            toml::from_str("reports = 'media:reports'\n").unwrap();
+        let declared_vars: BTreeMap<String, muru_config::vars::Declaration> =
+            toml::from_str("queue = 'shop'\nerrors = '${var:queue}-errors'\nbroker = {}\n")
+                .unwrap();
+
+        let mut bound = Bindings::new();
+        muru_config::places::bind(
+            &mut bound,
+            &BTreeMap::from([(
+                "scratch".to_owned(),
+                muru_config::places::Binding::Path("/mnt/scratch".to_owned()),
+            )]),
+            Path::new("/"),
+            "[app.shop.places]",
+            muru_config::places::Paths::Any,
+        )
+        .unwrap();
+
+        let mut set = muru_config::vars::Settings::new();
+        let table = BTreeMap::from([("broker".to_owned(), "redis://app".to_owned())]);
+        muru_config::vars::set(&mut set, &table, "[app.shop.vars]").unwrap();
+
+        let mut shared = Shared::default();
+        let table = BTreeMap::from([("queue".to_owned(), "node-queue".to_owned())]);
+        muru_config::vars::set(&mut shared.vars, &table, "[vars]").unwrap();
+
+        let places = with_names(
+            Places {
+                data: Some(DataDirs::new(PathBuf::from("/srv/data/shop"), None, None)),
+                static_dir: Some(PathBuf::from("/srv/static/shop/r1")),
+                ..Places::default()
+            },
+            Path::new("/src"),
+            &muru_config::places::Sources {
+                declared: &declared_places,
+                bound: &bound,
+                shared: Some(&shared.places),
+                used: &[],
+                refuse_unused: false,
+            },
+            &muru_config::vars::Sources {
+                declared: &declared_vars,
+                bound: &set,
+                shared: Some(&shared.vars),
+                used: &[],
+                refuse_unused: false,
+            },
+            How {
+                place: &|name| format!("--place {name}=DIR"),
+                var: &|name| format!("--var {name}=VALUE"),
+            },
+        );
+
+        let listing = places.listing(&Given {
+            declared_places: &declared_places,
+            declared_vars: &declared_vars,
+            bound: &bound,
+            set: &set,
+            shared: Some(&shared),
+        });
+        let lines = |entries: &[pb::NamedValue], place: bool| {
+            entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {} ({})",
+                        entry.name,
+                        entry.value,
+                        described(entry, place)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(listing.error, "");
+        assert_eq!(
+            lines(&listing.places, true),
+            [
+                "data /srv/data/shop (Muru)",
+                "media /srv/data/shop/media (Muru)",
+                "uploads /srv/data/shop/uploads (Muru)",
+                "static /srv/static/shop/r1 (Muru)",
+                "reports /srv/data/shop/media/reports (the project; as media:reports)",
+                "scratch /mnt/scratch ([app.shop.places]; not declared by the project)",
+            ]
+        );
+        assert_eq!(
+            lines(&listing.vars, false),
+            [
+                "broker redis://app ([app.shop.vars])",
+                "errors node-queue-errors (the project; the template ${var:queue}-errors)",
+                "queue node-queue (the daemon's [vars])",
+            ]
         );
     }
 

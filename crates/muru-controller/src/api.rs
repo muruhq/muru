@@ -1034,7 +1034,15 @@ impl Admin for Service {
             })
             .unwrap_or_default();
 
+        let listing = spec
+            .as_ref()
+            .map(|spec| release_listing(&request.app, &id, spec, &self.handle))
+            .unwrap_or_default();
+
         Ok(Response::new(pb::DeployPlan {
+            places: listing.places,
+            vars: listing.vars,
+            named_error: listing.error,
             metadata: spec
                 .as_ref()
                 .map(|spec| spec.metadata.clone())
@@ -1464,7 +1472,16 @@ impl Admin for Service {
             .store
             .release(&request.app, &request.release)
             .map_err(not_found)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+
+        // Issue 1054: one release in full has its places and vars, as a
+        // start would resolve them now.
+
+        let listing = release_listing(&release.app, &release.id, &release.spec, &self.handle);
+        let mut message = release_message(release, &self.handle);
+        message.places = listing.places;
+        message.vars = listing.vars;
+        message.named_error = listing.error;
+        Ok(Response::new(message))
     }
 
     async fn wait_release(
@@ -2458,7 +2475,23 @@ impl Admin for Service {
             answered => answered.map_err(Status::failed_precondition)?,
         };
 
+        // Issue 1054: inspect leads with the release's places and vars
+        // as a start would resolve them now.
+
+        let listing = if request.op == "inspect" {
+            self.handle
+                .store
+                .release(&request.app, &release)
+                .map(|found| release_listing(&found.app, &found.id, &found.spec, &self.handle))
+                .unwrap_or_default()
+        } else {
+            crate::places::Listing::default()
+        };
+
         Ok(Response::new(pb::DebugResponse {
+            places: listing.places,
+            vars: listing.vars,
+            named_error: listing.error,
             workers: answered
                 .into_iter()
                 .map(|reply| pb::WorkerDebug {
@@ -3774,6 +3807,7 @@ impl Admin for Service {
                     .map_err(internal)?,
             );
             layers.extend(config::route_layers(&self.handle.store, &document, &limits));
+            layers.extend(named_layers(&document, &self.handle));
             (attributions, layers)
         } else {
             (Vec::new(), Vec::new())
@@ -5572,6 +5606,73 @@ fn surge_short(surge: Option<&crate::budget::Surge>) -> String {
         .to_owned()
 }
 
+/// Issue 1054: a line for each place and var of each release the
+/// exported document holds, with its value as a start would resolve it
+/// now and its layer, as for its settings, and the note that says when
+/// a change is taken.
+fn named_layers(document: &muru_config::Document, handle: &Handle) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    for (app, table) in &document.app {
+        for id in table.release.keys() {
+            let Ok(release) = handle.store.release(app, id) else {
+                continue;
+            };
+
+            let listing = release_listing(app, id, &release.spec, handle);
+
+            if !listing.error.is_empty() {
+                lines.push(format!(
+                    "{app}@{id}: its places and vars cannot be resolved now: {}",
+                    listing.error
+                ));
+            }
+
+            for place in &listing.places {
+                lines.push(format!(
+                    "{app}@{id}: place {} = {} ({})",
+                    place.name,
+                    place.value,
+                    crate::places::described(place, true)
+                ));
+            }
+
+            for var in &listing.vars {
+                lines.push(format!(
+                    "{app}@{id}: var {} = {:?} ({})",
+                    var.name,
+                    var.value,
+                    crate::places::described(var, false)
+                ));
+            }
+        }
+    }
+
+    if !lines.is_empty() {
+        lines.push(crate::places::LISTING_NOTE.to_owned());
+    }
+
+    lines
+}
+
+/// A release's places and vars as a start would resolve them now, with
+/// the layer of each (issue 1054).
+fn release_listing(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> crate::places::Listing {
+    crate::places::release_listing(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.shared.read().expect("shared poisoned"),
+        app,
+        id,
+        spec,
+    )
+}
+
 fn release_message(release: Release, handle: &Handle) -> pb::Release {
     let serving = handle
         .store
@@ -5836,6 +5937,9 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
             })
             .collect(),
         initial_processes: release.spec.initial_processes,
+        places: Vec::new(),
+        vars: Vec::new(),
+        named_error: String::new(),
         detected_interface,
         websockets,
     }
