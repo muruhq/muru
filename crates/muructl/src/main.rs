@@ -9,6 +9,7 @@
 
 mod admin;
 mod browser;
+mod clean_env;
 mod daemon_config;
 mod daemon_reset;
 mod dashboard;
@@ -855,6 +856,26 @@ struct RunArgs {
     /// unless this or env_file in the run table names one.
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
+
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
+    /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
+    /// what Muru sets, in place of everything this command was started
+    /// with.
+    #[arg(long, conflicts_with = "no_clean_env")]
+    clean_env: bool,
+
+    /// Pass everything this command was started with on to the
+    /// application for this run, over a run table or muru.local.toml that
+    /// sets clean_env.
+    #[arg(long)]
+    no_clean_env: bool,
+
+    /// A variable a clean environment lets through, by name, or a name
+    /// with a * suffix such as 'AWS_*', added to pass_env in the run
+    /// table and muru.local.toml. Repeatable.
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pass_env: Vec<String>,
 
     /// Print the settings the run would use, each with where it came
     /// from, in the shape of the project's file, and exit.
@@ -2382,6 +2403,9 @@ struct Serving {
     local: Option<PathBuf>,
     /// The application's data directory, when one is named (issue 849).
     data_dir: Option<PathBuf>,
+    /// Whether the application's processes start from a clean
+    /// environment, and what is let through to one (issue 1052).
+    start: clean_env::Start,
 }
 
 impl Serving {
@@ -2511,6 +2535,12 @@ impl Serving {
                 .data_dir
                 .clone()
                 .or_else(|| settings.data_dir.as_deref().map(PathBuf::from)),
+            start: clean_env::Start {
+                clean: !args.no_clean_env && (args.clean_env || settings.clean_env == Some(true)),
+                pass: strings(&settings.pass_env, &args.pass_env),
+                serve: false,
+            }
+            .checked()?,
         })
     }
 
@@ -2861,7 +2891,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     let layers = print_config::Layers::new(&table, &run_table, &local_run);
-    let serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    let mut serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    serving.start.serve = serve.is_some();
 
     // Section 13.1: the run's .env file, named explicitly, over what the
     // project's table declares. The file is read once, as the run starts.
@@ -3566,6 +3597,7 @@ async fn take_services(
         python,
         pythonpath,
         env: served.env.clone(),
+        base: served.base.clone(),
         file: served.file.clone(),
         places: places.clone(),
     };
@@ -4178,12 +4210,23 @@ fn host_spec(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let env = places::env_values(&resolved.env, &resolved.project, &resolved.places, |name| {
-        format!(
-            "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
+    // Issue 1052: what the application's processes start from when the
+    // environment is clean, which a template's ${env:NAME} sees.
+
+    let base = resolved.serving.start.base();
+
+    let env = places::env_values(
+        &resolved.env,
+        &resolved.project,
+        &resolved.places,
+        base.as_deref(),
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
                  cannot deliver them"
-        )
-    })
+            )
+        },
+    )
     .map_err(anyhow::Error::msg)?;
 
     // Issues 849 and 850: the places, which Muru alone names, over what
@@ -4199,12 +4242,26 @@ fn host_spec(
         .collect();
     env.extend(resolved.places.variables());
 
+    // Section 8.7.4: a clean environment is the base under these, and is
+    // then all the host has. Its values are shown by debug inspect, as a
+    // daemon's base is.
+
+    let mut shown_env: Vec<String> = resolved.env.keys().cloned().collect();
+
+    let env = match &base {
+        Some(base) => {
+            shown_env.extend(base.iter().map(|(name, _)| name.clone()));
+            muru_controller::commands::over_base(base, env)
+        }
+        None => env,
+    };
+
     let mut spec = HostSpec {
         python,
         pythonpath,
         pycache_prefix: None,
         bytecode: None,
-        clean_env: false,
+        clean_env: base.is_some(),
         development: !args.allow_public,
         app: resolved.entrypoint.clone(),
         name: Some(label.to_owned()),
@@ -4274,7 +4331,7 @@ fn host_spec(
         memory,
         cgroup: serve.and_then(serve::Mode::cgroup),
         env,
-        shown_env: resolved.env.keys().cloned().collect(),
+        shown_env,
         identity: None,
         sendfile_roots: muru_config::worker_root_paths(
             &resolved.sendfile_roots,
@@ -4987,6 +5044,7 @@ async fn run_with(
     let served = Arc::new(run_admin::Served {
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
+        base: resolved.serving.start.base(),
         file: args.settings_file.clone(),
     });
 
@@ -5286,6 +5344,12 @@ async fn run_with(
     }
 
     for line in places::lines(&resolved.places) {
+        muru_common::muru_println!("{line}");
+    }
+
+    // Issue 1052: a clean environment is said, with how much was passed.
+
+    if let Some(line) = resolved.serving.start.line() {
         muru_common::muru_println!("{line}");
     }
 

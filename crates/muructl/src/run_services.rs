@@ -129,7 +129,8 @@ impl RunServices {
     }
 
     /// What a service starts from: what a command of the project runs
-    /// with, over muructl's own environment, in the project's directory,
+    /// with, over muructl's own environment, or over the clean one's
+    /// base alone (section 8.7.4), in the project's directory,
     /// with `python` as its first word standing for the interpreter the
     /// application is served with.
     fn setting(
@@ -140,9 +141,14 @@ impl RunServices {
     ) -> Result<Setting, String> {
         let (places, mut unset) = crate::places::variables(&context.places);
         unset.push(muru_controller::host::WORKER_ID_VARIABLE.to_owned());
-        let mut base: Vec<(String, String)> = std::env::vars()
-            .filter(|(variable, _)| !unset.contains(variable))
-            .collect();
+
+        let mut base: Vec<(String, String)> = match context.base {
+            Some(_) => Vec::new(),
+            None => std::env::vars()
+                .filter(|(variable, _)| !unset.contains(variable))
+                .collect(),
+        };
+
         base.extend(muru_controller::commands::environment(
             context.env.clone(),
             &muru_controller::commands::Interpreter {
@@ -150,7 +156,7 @@ impl RunServices {
                 runtime: context.pythonpath.as_deref(),
                 pycache: None,
                 bytecode: None,
-                base: None,
+                base: context.base.as_deref(),
                 places: &places,
             },
             &context.app,

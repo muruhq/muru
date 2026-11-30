@@ -1071,7 +1071,8 @@ pub struct HostSpec {
     /// is left to Python and the environment, as in a development run.
     pub bytecode: Option<muru_config::Bytecode>,
     /// Whether `env` is the whole environment rather than laid over this
-    /// process's own (section 8.7), as it is under the daemon.
+    /// process's own (section 8.7), as it is under the daemon, and under
+    /// a run or a serve told to start from a clean one (section 8.7.4).
     pub clean_env: bool,
     /// Whether the host and its workers are a development run's, which
     /// `MURU_DEVELOPMENT=1` tells them (issue 852): `muructl run` without
@@ -1893,7 +1894,10 @@ impl HostProcess {
                 .iter()
                 .find(|(name, _)| name == "PYTHONPATH")
                 .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var("PYTHONPATH").ok())
+                .or_else(|| match spec.clean_env {
+                    true => None,
+                    false => std::env::var("PYTHONPATH").ok(),
+                })
                 .filter(|value| !value.is_empty());
 
             let value = match existing {

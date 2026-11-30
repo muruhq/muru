@@ -1102,6 +1102,11 @@
           "description": "What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone).",
           "type": "string"
         },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with.",
+          "type": "boolean"
+        },
         "compression": {
           "default": true,
           "description": "Whether responses are compressed; `false` is `--no-compression`. Not used by a detour, whose responses the daemon's edge compresses.",
@@ -1142,6 +1147,13 @@
           "$ref": "#/$defs/RunPort",
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
+        },
+        "pass_env": {
+          "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "places": {
           "additionalProperties": {
@@ -1414,6 +1426,11 @@
           "description": "Whether `/status` is served on the admin port.",
           "type": "boolean"
         },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything the container has.",
+          "type": "boolean"
+        },
         "compression": {
           "default": true,
           "description": "Whether responses are compressed.",
@@ -1527,6 +1544,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "pass_env": {
+          "description": "Variables of the container's environment that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "places": {
           "additionalProperties": {

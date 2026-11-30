@@ -641,14 +641,7 @@ fn pass_env_from(daemon: Option<&muru_config::Daemon>) -> Result<Vec<String>, St
         .map(|table| table.pass_env.clone())
         .unwrap_or_default();
 
-    for entry in &entries {
-        if !crate::commands::valid_pass_env(entry) {
-            return Err(format!(
-                "[daemon] pass_env: {entry:?} is not a variable name, optionally with a * suffix, \
-                 or one Muru sets itself"
-            ));
-        }
-    }
+    crate::commands::check_pass_env(&entries).map_err(|error| format!("[daemon] {error}"))?;
 
     Ok(entries)
 }

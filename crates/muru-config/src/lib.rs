@@ -7851,6 +7851,19 @@ pub struct RunSettings {
     /// this names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+    /// `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's
+    /// `env` and what Muru sets, in place of everything `muructl run` was
+    /// started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub clean_env: Option<bool>,
+    /// Variables of the environment `muructl run` was started with that
+    /// a clean environment lets through. Each is a name, or a name with
+    /// a `*` suffix such as `AWS_*`. Applied only with `clean_env`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
     /// The application's data directory, shared by every run of the
     /// project, a relative one taken from the project; its media and
     /// uploads parts are made in it.
@@ -7914,6 +7927,8 @@ impl RunSettings {
             timestamps: over.timestamps.or(self.timestamps),
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
             env_file: over.env_file.clone().or_else(|| self.env_file.clone()),
+            clean_env: over.clean_env.or(self.clean_env),
+            pass_env: join(&self.pass_env, &over.pass_env),
             data_dir: over.data_dir.clone().or_else(|| self.data_dir.clone()),
             places: self
                 .places
@@ -8137,6 +8152,19 @@ pub struct ServeSettings {
     /// `${var:NAME}` another named value and `$$` a `$`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+    /// `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's
+    /// `env` and what Muru sets, in place of everything the container
+    /// has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub clean_env: Option<bool>,
+    /// Variables of the container's environment that a clean environment
+    /// lets through. Each is a name, or a name with a `*` suffix such as
+    /// `AWS_*`. Applied only with `clean_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
     /// How long the listener keeps accepting after SIGTERM, readiness
     /// failing, with every connection closing after its response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10086,14 +10114,29 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             port: Some(RunPort::Number(9000)),
             hosts: vec!["a".to_owned()],
             reload: Some(false),
+            clean_env: Some(true),
+            pass_env: vec!["DATABASE_URL".to_owned()],
             ..RunSettings::default()
         };
         let over = RunSettings {
             port: Some(RunPort::Number(9001)),
             hosts: vec!["b".to_owned()],
+            pass_env: vec!["PYDEVD_*".to_owned()],
             ..RunSettings::default()
         };
         let layered = under.layered(&over);
+
+        // Issue 1052: the local file's list joins the project's, and its
+        // clean_env, when it has one, is over the project's.
+
+        assert_eq!(layered.clean_env, Some(true));
+        assert_eq!(layered.pass_env, ["DATABASE_URL", "PYDEVD_*"]);
+        let off = RunSettings {
+            clean_env: Some(false),
+            ..RunSettings::default()
+        };
+        assert_eq!(under.layered(&off).clean_env, Some(false));
+
         assert_eq!(layered.port, Some(RunPort::Number(9001)));
         assert_eq!(layered.hosts, vec!["a".to_owned(), "b".to_owned()]);
         assert_eq!(layered.reload, Some(false));

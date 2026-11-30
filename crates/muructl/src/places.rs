@@ -572,14 +572,17 @@ pub fn with_named(
 
 /// The value of each `env` entry of a project as a process is given it:
 /// text as written, a place's absolute path (issue 1030) and a
-/// template's value (issue 1031), resolved against the environment
-/// muructl has, less the place variables its processes do not inherit,
-/// with the project's own place variables. A secret is refused with
-/// `secret`, given the variable, since only a daemon resolves one.
+/// template's value (issue 1031), resolved against what the process
+/// starts from, less the place variables its processes do not inherit,
+/// with the project's own place variables. What it starts from is
+/// `start`, the clean environment's base (issue 1052), or with none the
+/// environment muructl has. A secret is refused with `secret`, given the
+/// variable, since only a daemon resolves one.
 pub fn env_values(
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
+    start: Option<&[(String, String)]>,
     secret: impl Fn(&str) -> String,
 ) -> Result<Vec<(String, String)>, String> {
     // The environment is copied only for a template to refer to.
@@ -590,7 +593,14 @@ pub fn env_values(
 
     let base = if templated {
         let (set, unset) = variables(places);
-        let mut base: Vec<(String, String)> = std::env::vars()
+
+        let started: Vec<(String, String)> = match start {
+            Some(start) => start.to_vec(),
+            None => std::env::vars().collect(),
+        };
+
+        let mut base: Vec<(String, String)> = started
+            .into_iter()
             .filter(|(name, _)| !unset.contains(name))
             .collect();
         base.extend(set);

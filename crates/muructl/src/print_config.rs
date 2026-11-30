@@ -571,6 +571,23 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    // Issue 1052: whether the application starts from a clean
+    // environment, and the list every layer adds to.
+
+    rows.push(Row::new(
+        "clean_env",
+        serving.start.clean,
+        run(args.clean_env || args.no_clean_env, "clean_env"),
+    ));
+
+    if !serving.start.pass.is_empty() {
+        rows.push(Row::new(
+            "pass_env",
+            &serving.start.pass,
+            list(!args.pass_env.is_empty(), "pass_env"),
+        ));
+    }
+
     rows.push(Row::new("reload", serving.reload, reload));
 
     let paths = |paths: &[std::path::PathBuf]| -> Vec<String> {
@@ -684,6 +701,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
 
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(place_notes(resolved));
+    trailer.extend(serving.start.not_applied());
 
     // Section 13.8: the instance this checkout's commands reach, which
     // the run does not read but its layer does say.

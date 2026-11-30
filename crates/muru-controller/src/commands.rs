@@ -204,8 +204,9 @@ pub struct Interpreter<'a> {
     /// is left to Python and the environment, as in a development run.
     pub bytecode: Option<Bytecode>,
     /// What the process starts from under the daemon (section 8.7), from
-    /// `passed_from_daemon`; none for `muructl run` and `muructl serve`,
-    /// which pass on the environment they were started with.
+    /// `passed_from_daemon`, and under a `muructl run` or a `muructl
+    /// serve` told to start from a clean environment (section 8.7.4);
+    /// none for one that passes on the environment it was started with.
     pub base: Option<&'a [(String, String)]>,
     /// The variables naming the places Muru provides the release (issues
     /// 849 and 850): its data directory, media and uploads parts and its
@@ -239,6 +240,18 @@ pub fn valid_pass_env(entry: &str) -> bool {
     let name = entry.strip_suffix('*').unwrap_or(entry);
 
     !name.is_empty() && crate::model::valid_env_name(name) && !name.starts_with("MURU_")
+}
+
+/// Check a `pass_env` list, the daemon's or a run's (sections 8.7 and
+/// 8.7.4): every entry well formed, else which one is not and why.
+pub fn check_pass_env(entries: &[String]) -> Result<(), String> {
+    match entries.iter().find(|entry| !valid_pass_env(entry)) {
+        Some(entry) => Err(format!(
+            "pass_env: {entry:?} is not a variable name, optionally with a * suffix, or one \
+             Muru sets itself"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Section 8.7: what a release's processes start from under the daemon,
@@ -371,20 +384,32 @@ pub fn environment(
             && !muru_config::places::is_variable(name)
     });
 
+    env.extend(set);
+
     // What the process starts from, under the release's own and Muru's.
 
-    if let Some(base) = interpreter.base {
-        let carried: Vec<(String, String)> = base
-            .iter()
-            .filter(|(name, _)| {
-                !env.iter().any(|(key, _)| key == name) && !set.iter().any(|(key, _)| key == name)
-            })
-            .cloned()
-            .collect();
-        env.splice(0..0, carried);
+    match interpreter.base {
+        Some(base) => over_base(base, env),
+        None => env,
     }
+}
 
-    env.extend(set);
+/// Section 8.7: `env` laid over what a process starts from: the
+/// variables of `base` that `env` does not set, then `env`, which is
+/// then the whole environment. The step of `environment` that does it,
+/// which a run's host is given its clean environment by too (section
+/// 8.7.4).
+pub fn over_base(
+    base: &[(String, String)],
+    mut env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let carried: Vec<(String, String)> = base
+        .iter()
+        .filter(|(name, _)| !env.iter().any(|(key, _)| key == name))
+        .cloned()
+        .collect();
+
+    env.splice(0..0, carried);
     env
 }
 
@@ -1789,6 +1814,39 @@ mod tests {
         assert!(!valid_pass_env("*"));
         assert!(!valid_pass_env("MURU_THING"));
         assert!(!valid_pass_env("not a name"));
+
+        // Issue 1052: one check for the daemon's list and a run's.
+
+        let list = |entries: &[&str]| {
+            check_pass_env(
+                &entries
+                    .iter()
+                    .map(|entry| (*entry).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(list(&["HTTP_PROXY", "AWS_*"]), Ok(()));
+        assert_eq!(
+            list(&["HOME", "MURU_HOME"]).unwrap_err(),
+            "pass_env: \"MURU_HOME\" is not a variable name, optionally with a * suffix, or one \
+             Muru sets itself"
+        );
+    }
+
+    #[test]
+    fn a_base_is_laid_under_what_is_set() {
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let base = [pair("PATH", "/usr/bin"), pair("TZ", "UTC")];
+        let env = vec![pair("TZ", "Australia/Sydney"), pair("SITE", "shop")];
+
+        assert_eq!(
+            over_base(&base, env),
+            [
+                pair("PATH", "/usr/bin"),
+                pair("TZ", "Australia/Sydney"),
+                pair("SITE", "shop")
+            ]
+        );
     }
 
     fn prepared(argv: &[&str], log: PathBuf) -> Prepared {
