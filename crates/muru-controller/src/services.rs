@@ -1500,6 +1500,18 @@ impl Service {
             self.supervisor.stop(position, kill_at);
         }
 
+        // The instances a changeover that starts first was keeping until
+        // the new ones were ready are stopped now too: the new ones never
+        // will be (issue 1059).
+
+        if self.overlap_until.take().is_some()
+            && let Some(retiring) = &mut self.retiring
+        {
+            for position in 0..retiring.instances().count() {
+                retiring.stop(position, kill_at);
+            }
+        }
+
         self.removing = true;
         self.start_after_retiring = false;
         self.rolling.clear();
@@ -2737,7 +2749,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let of = |release: u32| {
             let table =
-                "command = ['/bin/sleep', '600']\nreadiness = { after = '30s', timeout = '1s' }\n";
+                "command = ['/bin/sleep', '600']\nreadiness = { after = '30s', timeout = '60s' }\n";
             let mut setting = setting(dir.path(), "shop/worker", table);
             setting.dirs = HostDirs {
                 sockets: dir.path().join(format!("run/r{release}")),
@@ -2764,9 +2776,11 @@ mod tests {
         assert!(kept(1));
         assert!(kept(2));
 
-        // Removed while release 2's instance retires, the service leaves
-        // nothing of release 2 once that instance has gone; the current
-        // release's directories are the daemon's to remove.
+        // Removed while release 2's instance retires, the service stops
+        // it at once rather than when the readiness timeout has passed
+        // (issue 1059), and leaves nothing of release 2 once it has
+        // gone; the current release's directories are the daemon's to
+        // remove.
 
         service.remove();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
