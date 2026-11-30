@@ -1734,6 +1734,11 @@ struct StartPrep {
     env: Vec<(String, String)>,
     identity: Option<crate::host::Identity>,
     dirs: HostDirs,
+    /// Issue 1040: the directory of the secrets delivered as files for
+    /// this start, which goes with a start that is given up at any stage
+    /// and is the host's or the instances' once they are taken into what
+    /// runs.
+    secrets: crate::secrets::SecretFiles,
     started: Instant,
     /// Once built: the runtime library the host was started with.
     library: Option<muru_provision::Provided>,
@@ -3600,6 +3605,38 @@ const SECRETS_DIR: &str = "secrets";
 /// The directories, in the runtime location and in the runtime files,
 /// that hold one directory per detached command run.
 pub const COMMANDS_DIR: &str = "c";
+
+/// Whether the runtime files of a service in `files` have the record of
+/// instances a daemon left running there.
+fn recorded_instances(files: &Path) -> bool {
+    read_record::<crate::supervisor::Record>(&files.join(crate::services::RECORD))
+        .is_some_and(|record| !record.instances.is_empty())
+}
+
+/// Issue 1040: remove the secret files that a daemon which was killed
+/// while it started a service left among the services' runtime files
+/// `services`: those in the directory of a node's service, and of each
+/// release of a project's, that has no record of instances to take over.
+/// A service that is begun after this has its files written again.
+fn remove_stale_service_secrets(services: &Path) {
+    let within = |directory: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+
+    for service in within(services) {
+        let releases = within(&service)
+            .into_iter()
+            .filter(|path| path.is_dir() && !path.ends_with(SECRETS_DIR));
+
+        for files in std::iter::once(service.clone()).chain(releases) {
+            if !recorded_instances(&files) {
+                let _ = std::fs::remove_dir_all(files.join(SECRETS_DIR));
+            }
+        }
+    }
+}
 
 /// Remove what a stopped release's host kept: its sockets, its record,
 /// its secret files and whatever else is in its two directories.
@@ -6876,16 +6913,19 @@ impl Daemon {
     /// Section 9.17: what a service's instances start from: its
     /// directories made and given to its user, the directory its command
     /// runs in, the daemon's clean environment, its own variables with
-    /// their secrets resolved, and its log.
+    /// their secrets resolved, and its log. With it comes the hold on the
+    /// directory of its secret files (`service_secrets`), for the caller
+    /// to keep once the service has the setting.
     async fn service_setting(
         &self,
         stored: &crate::store::StoredService,
-    ) -> Result<crate::services::Setting, String> {
+    ) -> Result<(crate::services::Setting, crate::secrets::SecretFiles), String> {
         let name = &stored.name;
         let table = &stored.service;
         let identity = self.service_identity(name, table)?;
         let dirs = self.locations.service_dirs(stored.number);
-        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let secrets = self.service_secrets(name, &dirs);
+        let secrets_dir = secrets.path().to_path_buf();
         let log = self.locations.service_log(name);
 
         // A directory the table names is the operator's; the one a
@@ -6962,7 +7002,7 @@ impl Daemon {
             }
         }
 
-        Ok(crate::services::Setting {
+        let setting = crate::services::Setting {
             name: name.clone(),
             table: table.clone(),
             dirs,
@@ -6974,7 +7014,33 @@ impl Daemon {
             relays: Some(self.server_relays(name)?),
             owner: None,
             sink: None,
-        })
+        };
+
+        Ok((setting, secrets))
+    }
+
+    /// Issue 1040: hold the directory of the secrets delivered as files
+    /// to the service at `address`, whose directories are `dirs`, before
+    /// anything is written into it, so that a setting that cannot be
+    /// worked out, or that no service is begun with, leaves no file. A
+    /// directory already in use is kept from the start, whatever follows,
+    /// since what runs reads its files and is started again from them: a
+    /// service under this daemon with these directories, running or not,
+    /// whose setting is worked out again, and the instances a daemon
+    /// before recorded there, which are taken over.
+    fn service_secrets(&self, address: &str, dirs: &HostDirs) -> crate::secrets::SecretFiles {
+        let secrets = crate::secrets::SecretFiles::new(dirs.files.join(SECRETS_DIR));
+
+        let under_daemon = self
+            .services
+            .get(address)
+            .is_some_and(|service| service.dirs() == dirs);
+
+        if under_daemon || recorded_instances(&dirs.files) {
+            secrets.keep();
+        }
+
+        secrets
     }
 
     /// Section 9.17: bring a recorded service under this daemon. With
@@ -6995,7 +7061,7 @@ impl Daemon {
         let record = read_record::<crate::supervisor::Record>(&record_path)
             .filter(|record| !record.instances.is_empty());
 
-        let setting = match self.service_setting(&stored).await {
+        let (setting, secrets) = match self.service_setting(&stored).await {
             Ok(setting) => setting,
             Err(error) => {
                 self.events.emit(
@@ -7040,6 +7106,10 @@ impl Daemon {
                     );
                 }
 
+                // Issue 1040: the service exists, and its secret files
+                // go with its directories when it is done with.
+
+                secrets.keep();
                 write_record(&record_path, &service.record());
                 self.services.insert(name, service);
             }
@@ -7061,14 +7131,16 @@ impl Daemon {
     /// release's service has that release's environment and no
     /// interpreter. Its directories are numbered for the service and,
     /// under that, for the release, since two releases' instances run
-    /// side by side in a changeover that starts first.
+    /// side by side in a changeover that starts first. The hold on the
+    /// directory of its secret files comes with it, as for a node's
+    /// service.
     async fn app_service_setting(
         &self,
         release: &Release,
         name: &str,
         table: &muru_config::Service,
         number: u64,
-    ) -> Result<crate::services::Setting, String> {
+    ) -> Result<(crate::services::Setting, crate::secrets::SecretFiles), String> {
         let (app, id) = (release.app.as_str(), release.id.as_str());
         let spec = &release.spec;
         let subject = format!("{app}@{id}");
@@ -7080,7 +7152,8 @@ impl Daemon {
             sockets: of_service.sockets.join(&own),
             files: of_service.files.join(&own),
         };
-        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let secrets = self.service_secrets(&address, &dirs);
+        let secrets_dir = secrets.path().to_path_buf();
         let log = self.locations.app_service_log(app, name);
         let owned = [
             dirs.sockets.clone(),
@@ -7203,7 +7276,7 @@ impl Daemon {
             None => spec.source.clone(),
         };
 
-        Ok(crate::services::Setting {
+        let setting = crate::services::Setting {
             name: address.clone(),
             table,
             dirs,
@@ -7215,7 +7288,9 @@ impl Daemon {
             relays: Some(self.server_relays(&address)?),
             owner: Some((app.to_owned(), id.to_owned())),
             sink: None,
-        })
+        };
+
+        Ok((setting, secrets))
     }
 
     /// Section 9.17: make each application's services those of its
@@ -7298,7 +7373,7 @@ impl Daemon {
                 }
             };
 
-            let setting = match self
+            let (setting, secrets) = match self
                 .app_service_setting(&release, &name, &table, number)
                 .await
             {
@@ -7328,9 +7403,12 @@ impl Daemon {
             let subject = format!("{}@{}", release.app, release.id);
 
             if let Some(service) = self.services.get_mut(&address) {
-                // Another release's instances run: they change over.
+                // Another release's instances run: they change over, and
+                // the secret files are those of this release's (issue
+                // 1040).
 
                 service.replace(setting, start_first);
+                secrets.keep();
                 write_record(&record_path, &service.record());
                 self.events.emit(
                     "service.changed",
@@ -7390,6 +7468,7 @@ impl Daemon {
                     };
 
                     self.events.emit(kind, &address, "info", &message);
+                    secrets.keep();
                     write_record(&record_path, &service.record());
                     self.services.insert(address, service);
                 }
@@ -7432,6 +7511,10 @@ impl Daemon {
 
             let _ = std::fs::remove_dir_all(
                 self.locations.files().join(crate::locations::SERVICES_DIR),
+            );
+        } else {
+            remove_stale_service_secrets(
+                &self.locations.files().join(crate::locations::SERVICES_DIR),
             );
         }
 
@@ -7523,7 +7606,7 @@ impl Daemon {
             }
 
             match self.service_setting(&stored).await {
-                Ok(setting) => {
+                Ok((setting, _)) => {
                     if let Some(service) = self.services.get_mut(&name) {
                         let difference = service.update(setting);
                         self.events.emit(
@@ -7562,7 +7645,7 @@ impl Daemon {
         };
 
         match self.service_setting(&stored).await {
-            Ok(setting) => {
+            Ok((setting, _)) => {
                 if let Some(service) = self.services.get_mut(name) {
                     service.refresh(setting);
                 }
@@ -9212,7 +9295,7 @@ impl Daemon {
         // starting, and every way the prepared run is given up after it,
         // removes what was delivered.
 
-        let delivered = crate::commands::SecretFiles::new(secrets.clone());
+        let delivered = crate::secrets::SecretFiles::new(secrets.clone());
 
         let env = resolve_env(
             &self.secrets,
@@ -9417,11 +9500,16 @@ impl Daemon {
 
         // Section 10.8: secrets are resolved now, for this start, and
         // delivered as variables or as files only the host can read.
+        // Issue 1040: the files' directory is held from here, before
+        // anything is written into it, through every stage of the start,
+        // so a start given up at any of them leaves none of them.
+
+        let secrets = crate::secrets::SecretFiles::new(dirs.files.join(SECRETS_DIR));
 
         let env = match resolve_env(
             &self.secrets,
             &spec.env,
-            &dirs.files.join(SECRETS_DIR),
+            secrets.path(),
             &spec.source,
             &self.places(app, id, spec, identity),
         )
@@ -9479,7 +9567,9 @@ impl Daemon {
             };
 
             return self
-                .start_servers(app, id, &release, &http, env, identity, &dirs, started)
+                .start_servers(
+                    app, id, &release, &http, env, identity, &dirs, secrets, started,
+                )
                 .map(|()| false);
         }
 
@@ -9528,6 +9618,7 @@ impl Daemon {
                     env,
                     identity,
                     dirs,
+                    secrets,
                     started,
                     library: None,
                 }),
@@ -9564,6 +9655,7 @@ impl Daemon {
             env,
             identity,
             dirs,
+            secrets,
             started,
             ..
         } = prep;
@@ -9797,6 +9889,7 @@ impl Daemon {
                     env: Vec::new(),
                     identity,
                     dirs,
+                    secrets,
                     started,
                     library: Some(library),
                 });
@@ -9844,10 +9937,18 @@ impl Daemon {
         let StartPrep {
             release,
             dirs,
+            secrets,
             started,
             library,
             ..
         } = prep;
+
+        // Issue 1040: the host is taken into what runs, and its secret
+        // files are its own from here: they go with its directories when
+        // it stops.
+
+        secrets.keep();
+
         let library = library.unwrap_or_else(|| muru_provision::Provided {
             pythonpath: None,
             version: String::new(),
@@ -10084,6 +10185,7 @@ impl Daemon {
         env: Vec<(String, String)>,
         identity: Option<crate::host::Identity>,
         dirs: &HostDirs,
+        secrets: crate::secrets::SecretFiles,
         started: Instant,
     ) -> Result<(), String> {
         let subject = format!("{app}@{id}");
@@ -10172,6 +10274,7 @@ impl Daemon {
                     env: Vec::new(),
                     identity,
                     dirs: dirs.clone(),
+                    secrets,
                     started,
                     library: None,
                 }),
@@ -10199,9 +10302,16 @@ impl Daemon {
         let StartPrep {
             release,
             dirs,
+            secrets,
             started,
             ..
         } = prep;
+
+        // Issue 1040: the instances are taken into what runs, and their
+        // secret files are their own from here.
+
+        secrets.keep();
+
         let subject = format!("{app}@{id}");
         let describe = release
             .spec
@@ -17494,6 +17604,44 @@ mod tests {
             "/usr/bin/muructl is version 1.3.0, and the daemon runs version 1.2.0, so a \
              restart would upgrade it: use muructl daemon upgrade"
         );
+    }
+
+    /// Issue 1040: a daemon that starts removes the secret files of a
+    /// service that a daemon which was killed left with nothing running
+    /// from them, and leaves those of instances it can take over.
+    #[test]
+    fn a_starting_daemon_removes_the_secret_files_no_service_runs_from() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = directory.path().join("s");
+
+        let delivered = |files: PathBuf, instances: Option<&str>| {
+            std::fs::create_dir_all(files.join(SECRETS_DIR)).unwrap();
+            std::fs::write(files.join(SECRETS_DIR).join("TOKEN"), "value").unwrap();
+
+            if let Some(instances) = instances {
+                std::fs::write(files.join(crate::services::RECORD), instances).unwrap();
+            }
+
+            files.join(SECRETS_DIR)
+        };
+
+        let running = "[[instances]]\nindex = 0\npid = 4242\n";
+        let begun = delivered(services.join("1"), None);
+        let stopped = delivered(services.join("2"), Some("instances = []\n"));
+        let taken_over = delivered(services.join("3"), Some(running));
+        let of_release = delivered(services.join("4").join("r7"), None);
+        let of_running_release = delivered(services.join("4").join("r8"), Some(running));
+
+        remove_stale_service_secrets(&services);
+        assert!(!begun.exists());
+        assert!(!stopped.exists());
+        assert!(taken_over.join("TOKEN").is_file());
+        assert!(!of_release.exists());
+        assert!(of_running_release.join("TOKEN").is_file());
+
+        // Where there are no services there is nothing to do.
+
+        remove_stale_service_secrets(&directory.path().join("none"));
     }
 
     #[test]

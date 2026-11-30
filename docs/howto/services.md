@@ -87,6 +87,12 @@ applied, when the daemon starts, and on `muructl service start` and
 `muructl service restart`. An instance started again after an exit of
 its own has the values its service was started with.
 
+A secret with `as = 'file'` is written to a file that only the
+service's user can read, in the daemon's state directory under
+`run/s/NUMBER/secrets`, and `NAME_FILE` holds its path. The files are
+removed when the service is, and a service that cannot be started
+leaves none.
+
 ### More examples
 
 A service that is defined and not started. It runs only between

@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::host::Identity;
 use crate::model::{CommandRun, CommandSpec, now_unix_ms};
+use crate::secrets::SecretFiles;
 
 /// How long a command told to stop, at its timeout or when its caller
 /// goes away, gets before its session is killed, unless it declares its
@@ -127,61 +128,6 @@ impl Drop for Claim {
                 .lock()
                 .expect("exclusive commands poisoned")
                 .remove(&key);
-        }
-    }
-}
-
-/// A run's own directory of secret files (section 10.8), which goes when
-/// the last holder of this lets go of it: with the run's end, however it
-/// ends, and as much with a run that is refused before it starts, at
-/// whatever step (issue 1038), since the directory is named, and this
-/// made, before anything is written into it. The directory of the
-/// command runs goes with it when that leaves it empty. A detached run's
-/// outlives the daemon that started it, so `keep` leaves it to the run's
-/// record, by which its end removes it.
-#[derive(Debug, Clone)]
-pub struct SecretFiles(Arc<OwnDirectory>);
-
-/// The directory `SecretFiles` holds, and whether it is left in place.
-#[derive(Debug)]
-struct OwnDirectory {
-    path: PathBuf,
-    kept: std::sync::atomic::AtomicBool,
-}
-
-impl SecretFiles {
-    /// Hold the directory `path`, which need not exist yet.
-    pub fn new(path: PathBuf) -> Self {
-        Self(Arc::new(OwnDirectory {
-            path,
-            kept: std::sync::atomic::AtomicBool::new(false),
-        }))
-    }
-
-    /// The directory.
-    pub fn path(&self) -> &Path {
-        &self.0.path
-    }
-
-    /// Leave the directory in place from now on, for whatever else
-    /// removes it: a detached run that has started, whose record does.
-    pub fn keep(&self) {
-        self.0
-            .kept
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-impl Drop for OwnDirectory {
-    fn drop(&mut self) {
-        if *self.kept.get_mut() {
-            return;
-        }
-
-        let _ = std::fs::remove_dir_all(&self.path);
-
-        if let Some(runs) = self.path.parent() {
-            let _ = std::fs::remove_dir(runs);
         }
     }
 }

@@ -6,6 +6,7 @@
 //! recorded, exported, logged or passed on a command line.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Where a store's values come from.
@@ -177,6 +178,67 @@ pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
         .open(path)?;
     file.write_all(value.as_bytes())?;
     Ok(())
+}
+
+/// A directory of secrets delivered as files (section 10.8) for something
+/// that is being started, which goes when the last holder of this lets go
+/// of it, unless it was kept by then. It is made when the directory is
+/// named, before anything is written into it, so whatever gives the start
+/// up, at whatever step, leaves no file behind (issues 1038 and 1040); the
+/// directory it is in goes with it when that leaves it empty.
+///
+/// A command's run has a directory of its own, which this holds to the
+/// run's end; a detached run's outlives the daemon that started it, so
+/// `keep` leaves it to the run's record, by which its end removes it. A
+/// release's host, a managed server's instances and a service have one
+/// that each start writes over, and `keep` leaves it to them once they
+/// exist: it is removed with their other directories when they stop.
+#[derive(Debug, Clone)]
+pub struct SecretFiles(Arc<OwnDirectory>);
+
+/// The directory `SecretFiles` holds, and whether it is left in place.
+#[derive(Debug)]
+struct OwnDirectory {
+    path: PathBuf,
+    kept: std::sync::atomic::AtomicBool,
+}
+
+impl SecretFiles {
+    /// Hold the directory `path`, which need not exist yet.
+    pub fn new(path: PathBuf) -> Self {
+        Self(Arc::new(OwnDirectory {
+            path,
+            kept: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    /// The directory.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Leave the directory in place from now on, for whatever else
+    /// removes it: the record of a detached run that has started, or the
+    /// host, the instances or the service that was started with it.
+    pub fn keep(&self) {
+        self.0
+            .kept
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for OwnDirectory {
+    fn drop(&mut self) {
+        if *self.kept.get_mut() {
+            return;
+        }
+
+        let _ = std::fs::remove_dir_all(&self.path);
+
+        if let Some(within) = self.path.parent() {
+            let _ = std::fs::remove_dir(within);
+        }
+    }
 }
 
 #[cfg(test)]

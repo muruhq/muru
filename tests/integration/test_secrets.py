@@ -9,6 +9,9 @@ import json
 import stat
 import subprocess
 import sys
+import textwrap
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from support import server as support
@@ -234,6 +237,164 @@ def test_declared_releases_carry_env_tables_and_unknown_stores_are_refused(
         assert "no secret store named nowhere" in refused.stdout + refused.stderr
     finally:
         daemon.stop()
+
+
+PLAIN_PROJECT = textwrap.dedent(
+    """
+    [project]
+    name = "plain"
+    version = "0"
+
+    [tool.muru]
+    entrypoint = "plain_wsgi:application"
+    processes = 1
+
+    [tool.muru.env]
+    A_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+    """
+)
+
+SERVICE_PROJECT = textwrap.dedent(
+    """
+    [project]
+    name = "shop"
+    version = "0"
+
+    [tool.muru]
+    entrypoint = "plain_wsgi:application"
+    processes = 1
+
+    [tool.muru.env]
+    SHOP_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+
+    [tool.muru.services.worker]
+    command = ["python", "-c", "import time; time.sleep(600)"]
+
+    [tool.muru.services.worker.env]
+    WORKER_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+    """
+)
+
+# A template that has no value when the process is started: nothing sets
+# the variable it refers to.
+
+NO_VALUE = '{ template = "${env:MURU_TEST_NEVER_SET}" }'
+
+
+def wait_until(condition: Callable[[], bool], timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    assert condition()
+
+
+def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None:
+    """Issue 1040: a release or a service whose start is given up after its
+    secrets delivered as files were written has none left on disk."""
+
+    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
+    files = daemon.files_dir
+    applied_file = tmp_path / "applied.toml"
+
+    def apply(text: str) -> tuple[int, str]:
+        applied_file.write_text(text)
+        done = daemon.muructl("apply", "-f", str(applied_file), check=False)
+        return done.returncode, done.stdout + done.stderr
+
+    def delivered(name: str) -> list[Path]:
+        return sorted(files.rglob(name))
+
+    def failed(kind: str, subject: str) -> list[str]:
+        lines = daemon.muructl("events").stdout.splitlines()
+        return [line for line in lines if f" {kind} " in line and f" {subject} " in line]
+
+    def deploy_failing(env: str) -> str:
+        (plain / "pyproject.toml").write_text(PLAIN_PROJECT + env)
+        done = daemon.muructl(
+            "deploy", "plain", str(plain), "--python", sys.executable, check=False
+        )
+        assert done.returncode != 0, done
+        return done.stdout + done.stderr
+
+    try:
+        daemon.muructl("secret", "set", "local", "greeting", stdin="hello\n")
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        (plain / "plain_wsgi.py").write_text((PLAIN / "plain_wsgi.py").read_text())
+
+        # A release whose second secret is not in its store: the first
+        # was written by then, and the start ends there.
+
+        said = deploy_failing("B_TOKEN = { secret = { store = 'local', key = 'missing' } }\n")
+        assert "secret local/missing: not found" in said, said
+        assert daemon.releases("plain")[0]["state"] == "failed"
+        assert delivered("A_NOTE") == []
+
+        # A release whose template has no value: that is found once its
+        # environment is built, in a later stage of the start.
+
+        said = deploy_failing(f"BROKEN = {NO_VALUE}\n")
+        assert "MURU_TEST_NEVER_SET" in said, said
+        assert daemon.releases("plain")[0]["state"] == "failed"
+        assert delivered("A_NOTE") == []
+        hosts = files / "h"
+        assert not hosts.exists() or list(hosts.rglob("secrets")) == []
+
+        # A service of the node's own that cannot be started.
+
+        code, said = apply(
+            "[service.keeper]\n"
+            "command = ['/bin/sh', '-c', 'sleep 600']\n\n"
+            "[service.keeper.env]\n"
+            "KEEPER_NOTE = { secret = { store = 'local', key = 'greeting' }, as = 'file' }\n"
+            f"BROKEN = {NO_VALUE}\n"
+        )
+        assert code == 0, said
+        wait_until(lambda: failed("service.failed", "keeper") != [])
+        assert "MURU_TEST_NEVER_SET" in failed("service.failed", "keeper")[0]
+        assert delivered("KEEPER_NOTE") == []
+
+        # A project's service that cannot be started, which is tried
+        # again at each check: neither its own secret nor the release's,
+        # delivered for the service, is left between the attempts, while
+        # the release's host keeps its own.
+
+        project = tmp_path / "shop"
+        project.mkdir()
+        (project / "plain_wsgi.py").write_text((PLAIN / "plain_wsgi.py").read_text())
+        (project / "pyproject.toml").write_text(SERVICE_PROJECT + f"BROKEN = {NO_VALUE}\n")
+        assert daemon.deploy("shop", project) == "muru: release shop@r1 is ready and serving"
+        wait_until(lambda: failed("service.failed", "shop/worker") != [])
+        assert "MURU_TEST_NEVER_SET" in failed("service.failed", "shop/worker")[0]
+        host_note = daemon.host_files("shop@r1") / "secrets" / "SHOP_NOTE"
+        assert host_note.exists()
+        wait_until(lambda: delivered("WORKER_NOTE") == [])
+        wait_until(lambda: delivered("SHOP_NOTE") == [host_note])
+
+        # The same service once it can be started has both, beside those
+        # of the hosts of the two releases.
+
+        (project / "pyproject.toml").write_text(SERVICE_PROJECT)
+        assert daemon.deploy("shop", project, "--wait-services") == (
+            "muru: release shop@r2 is ready and serving"
+        )
+        (worker_note,) = delivered("WORKER_NOTE")
+        assert worker_note.read_text() == "hello"
+        assert delivered("SHOP_NOTE") == sorted(
+            [
+                host_note,
+                daemon.host_files("shop@r2") / "secrets" / "SHOP_NOTE",
+                worker_note.parent / "SHOP_NOTE",
+            ]
+        )
+    finally:
+        daemon.stop()
+
+    # What ran has stopped with the daemon, and nothing is left.
+
+    assert sorted(files.rglob("*NOTE")) == []
 
 
 def test_the_secret_commands_need_a_file_store() -> None:
