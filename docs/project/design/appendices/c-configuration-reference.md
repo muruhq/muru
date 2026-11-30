@@ -125,6 +125,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | env values with template = 'TEXT', where `${place:NAME}`, `${env:NAME}` and `${var:NAME}` are replaced and `$$` is a `$` | wherever an env table is | none | 8.7.1 |
 | vars.NAME: a value, a template of `${place:NAME}`, `${var:NAME}` and `$$`, or { default }, or {} for none | `[tool.muru.vars]` | none | 8.7.3 |
 | vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
+| clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | bytecode | release, variant | redirect | 8.2 |
 | commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |

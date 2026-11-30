@@ -311,7 +311,11 @@ shows the values of what Muru sets, the base, what is passed through and
 what the release declares.
 
 `muructl run` keeps the environment of the shell that started it, and
-`muructl serve` keeps the container's.
+`muructl serve` keeps the container's, unless their own `clean_env` is
+set, when they start the application from the same base and what their
+own `pass_env` names. The daemon does not read a project's `pass_env`
+(see [variables from outside the
+project](environment.md#variables-from-outside-the-project)).
 
 ## Declaring applications in files
 

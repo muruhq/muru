@@ -240,6 +240,53 @@ The `[run]` table is `muructl run`'s and is not read here, so a setting
 both commands have, such as `access_log` or `slow`, is set again under
 `[serve]`.
 
+### A clean environment
+
+`muructl serve` gives the application the container's whole
+environment, with what the project declares in `[tool.muru.env]` and
+what Muru sets over it. An image that sets `clean_env` starts the
+application from a clean environment instead, and `pass_env` lists the
+variables of the container it is given:
+
+```toml
+[tool.muru.serve]
+clean_env = true
+pass_env = ["DATABASE_URL", "SENTRY_DSN", "AWS_*"]
+```
+
+The application's host and workers, the project's commands and its
+services then start with `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+every variable that begins `LC_`, `TZ` and `TMPDIR`, the variables
+`pass_env` names, what the project declares and what Muru sets. A name
+ending in `*` stands for every variable that begins with it. A name
+that begins `MURU_`, and `*` alone, are refused at start, and a name
+the container does not hold passes nothing.
+
+| Setting | Flag | Variable |
+| --- | --- | --- |
+| `clean_env` | `--clean-env` | `MURU_SERVE_CLEAN_ENV`, `true` or `false` |
+| `pass_env` | `--pass-env NAME`, which may be repeated | `MURU_SERVE_PASS_ENV`, the names separated by commas |
+
+```
+docker run -e MURU_SERVE_CLEAN_ENV=true -e MURU_SERVE_PASS_ENV='DATABASE_URL,AWS_*' -e DATABASE_URL=postgres://db/shop registry.example.com/shop
+```
+
+Both are off unless set. `pass_env` without `clean_env` changes
+nothing, and `muructl serve --print-config` says the list is not
+applied. `muructl serve` reads its own `MURU_SERVE_*` settings from
+the container's environment either way, and says at start that the
+environment is clean and how many variables were passed.
+
+A deployment that fills the container's environment for the
+application, with `envFrom` on Kubernetes or `environment` in a Compose
+file, leaves `clean_env` off: every variable it sets then reaches the
+application with no list to keep in step.
+
+`muructl command run` and `muructl exec` in the container run through
+`muructl serve` and start with what it gives the application. Run in
+the image with no serve up, they read `MURU_SERVE_CLEAN_ENV` and
+`MURU_SERVE_PASS_ENV` and not the serve table.
+
 ### A settings file from outside the image
 
 `--config FILE`, or `MURU_SERVE_CONFIG`, names a project settings file

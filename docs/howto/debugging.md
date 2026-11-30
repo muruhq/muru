@@ -201,11 +201,16 @@ these:
 
 - under the daemon, what it passes on: `HOME`, `USER`, `LOGNAME` (the
   release's own user's, when it runs as another user), `TMPDIR` and the
-  variables `[daemon] pass_env` names.
+  variables `[daemon] pass_env` names;
 
-Every other variable is named without its value. Under `muructl run`
-and `muructl serve`, which keep the environment they were started with,
-that is most of them:
+- under `muructl run` and `muructl serve` with
+  [`clean_env`](environment.md#variables-from-outside-the-project),
+  the same: `HOME`, `USER`, `LOGNAME`, `TMPDIR` and the variables their
+  own `pass_env` names.
+
+Every other variable is named without its value. Under a `muructl run`
+or a `muructl serve` without `clean_env`, which keeps the environment
+it was started with, that is most of them:
 
 ```
   environment (64 values left out; --env shows them):
@@ -214,6 +219,19 @@ that is most of them:
     MURU_APP=shop
     PATH=/usr/bin:/bin
     SENTRY_ENVIRONMENT
+```
+
+With `clean_env` the worker has the variables listed above, each shown
+with its value, and at most a few the operating system adds itself:
+
+```
+  environment (1 values left out; --env shows them):
+    DATABASE_URL=postgres://shop:***@db/shop
+    HOME=/Users/me
+    MURU_DEVELOPMENT=1
+    PATH=/usr/bin:/bin
+    SENTRY_ENVIRONMENT=staging
+    __CF_USER_TEXT_ENCODING
 ```
 
 `muructl debug inspect --env` shows every variable's value. In `--json`,

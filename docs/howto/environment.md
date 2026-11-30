@@ -29,6 +29,142 @@ A later row takes precedence over an earlier one, a variable by its
 name. The [variables Muru sets](../reference/environment-variables.md)
 take precedence over them all.
 
+## Variables from outside the project
+
+A process also has variables that no `env` table declares: those of the
+shell, the container or the service manager that started Muru. Which of
+them reach the application depends on how it runs.
+
+| Running under | The application's processes start with |
+| --- | --- |
+| The daemon | The base, what `pass_env` in the daemon's file names, what the release declares and what Muru sets. Nothing else the daemon has reaches a release. |
+| `muructl run` | Everything the shell that started it has, with what the project declares and what Muru sets over it. With `clean_env = true`: the base, what the run's `pass_env` names, what the project declares and what Muru sets. |
+| `muructl serve` | Everything the container has, with what the project declares and what Muru sets over it. With `clean_env = true`: the base, what serve's `pass_env` names, what the project declares and what Muru sets. |
+
+The base is `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, every variable
+that begins `LC_`, `TZ` and `TMPDIR`, each when it is set.
+
+`muructl run` passes the shell's environment on for convenience: a
+project runs with nothing to list. The application can then read
+anything the shell holds, and a variable it depends on is written
+nowhere in the project. Under a daemon that variable is not there.
+
+### Saying what the project takes
+
+Turn `clean_env` on in the run table, and list the variables the
+application takes from outside in `pass_env`. This is the recommended
+way to set a project up:
+
+```toml
+[tool.muru.run]
+clean_env = true
+pass_env = ["DATABASE_URL", "SENTRY_DSN", "AWS_*"]
+```
+
+The application's host and workers, the project's
+[commands](commands.md) and its [services](services.md) then start with
+the base, the variables the list names, `[tool.muru.env]` and what Muru
+sets, and with nothing else of the shell. The project states what it
+takes from outside, and it runs as it does under a daemon: a variable
+the application reads that none of these gives it is missing in the
+run too.
+
+- An entry is a variable's name, or a name ending in `*` for every
+  variable that begins with it, such as `AWS_*`.
+
+- A name that begins `MURU_`, and `*` alone, are refused when the run
+  starts.
+
+- A name the shell does not hold passes nothing, and is not an error.
+
+- What the project declares in `[tool.muru.env]`, and the run's
+  [`.env` file](run-settings.md#variables-from-a-env-file), take
+  precedence over a variable that is passed.
+
+- `${env:NAME}` in a [template](#templates) sees the clean
+  environment. A template that refers to a variable of the shell that
+  `pass_env` does not name is refused when the run starts.
+
+- `pass_env` without `clean_env` changes nothing: everything is passed.
+  The list still records what the project expects, and `muructl run
+  --print-config` says it is not applied.
+
+`muructl` itself keeps the environment it was started with. It reads
+`MURU_STATE_DIR` and the other location variables, uv's settings and a
+proxy for a download from it as before, and a build, the reload, HTTPS
+with the development certificate and `muructl debug attach` are not
+changed by `clean_env`.
+
+A variable only one developer's tools need goes in `muru.local.toml`,
+whose list is added to the project's:
+
+```toml
+# muru.local.toml
+[run]
+pass_env = ["SSH_AUTH_SOCK", "PYDEVD_*"]
+```
+
+`muru.local.toml` may also set `clean_env` for one machine. For one
+run, `--pass-env NAME` adds a name and may be repeated, `--clean-env`
+turns the setting on and `--no-clean-env` turns a file's setting off:
+
+```
+muructl run --clean-env --pass-env DATABASE_URL --pass-env 'AWS_*'
+```
+
+When the run starts it says that the environment is clean and how many
+variables `pass_env` passed:
+
+```
+clean environment: 4 variables passed by pass_env
+```
+
+`muructl command run` and `muructl exec` with no run up read
+`clean_env` and `pass_env` from the run table and `muru.local.toml`,
+and `MURU_SERVE_CLEAN_ENV` and `MURU_SERVE_PASS_ENV` in their place
+when those are set.
+
+### Under the daemon
+
+A release always starts from a clean environment under a daemon, and
+the daemon does not read the project's `pass_env`: what a node passes
+on to the applications on it is set in the [daemon's
+file](daemon.md#what-a-releases-environment-holds).
+
+```toml
+# the daemon's configuration file
+[daemon]
+pass_env = ["HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE"]
+```
+
+Each variable in a project's `pass_env` is given to the release in one
+of two ways:
+
+- Declared for the application: `[app.NAME.env]` in an applied file,
+  `muructl deploy --env NAME=VALUE`, or a [secret](secrets.md) for a
+  value such as a database URL with a password.
+
+  ```toml
+  # /srv/site/shop.toml
+  [app.shop.env]
+  SENTRY_DSN = "https://key@sentry.example.com/4"
+  DATABASE_URL = { secret = { store = "vault", key = "shop/database-url" } }
+  ```
+
+- Passed by the node, where the variable is the machine's and is set in
+  the daemon's own environment: add its name to `pass_env` in the
+  daemon's file.
+
+`muructl deploy --dry-run` lists each variable a release would have and
+where it comes from, by name.
+
+### In a container
+
+`muructl serve` takes the same two settings in its `[tool.muru.serve]`
+table, as `--clean-env` and `--pass-env NAME`, and as the
+`MURU_SERVE_CLEAN_ENV` and `MURU_SERVE_PASS_ENV` variables (see
+[containers](containers.md#a-clean-environment)).
+
 ## Text
 
 A value written as a string is given to the process as it is written.
@@ -66,10 +202,12 @@ with:
 
 - A variable Muru sets, such as `MURU_APP` or `MURU_PLACE_MODELS`.
 
-- A variable the process inherits. Under the daemon that is the base
-  and what `pass_env` names (see [the daemon](daemon.md#what-a-releases-environment-holds));
-  under `muructl run` and `muructl serve` it is the environment muructl
-  was started with.
+- A variable the process inherits (see [variables from outside the
+  project](#variables-from-outside-the-project)). Under the daemon
+  that is the base and what the daemon's `pass_env` names. Under
+  `muructl run` and `muructl serve` it is the environment muructl was
+  started with, or with `clean_env` the base and what their own
+  `pass_env` names.
 
 A template in a service's `env` also takes `${service:index}`, the
 instance's index, and `${service:run_dir}`, its own directory (see
@@ -352,3 +490,6 @@ $ muructl deploy shop /srv/shop/src --dry-run
 
 `muructl debug inspect` shows the value each variable has in a running
 worker.
+
+`muructl run --print-config` and `muructl serve --print-config` show
+`clean_env` and `pass_env`, each with where it came from.
