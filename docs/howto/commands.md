@@ -109,7 +109,8 @@ used as they are, braces included.
 A secret in a command's `env` is read from the daemon's stores when
 the command is run. Its value is not shown by `muructl command list`,
 in an event or in the run's record, and a file that holds one is
-removed when the run ends. A command run without the daemon, through
+removed when the run ends, or when the run is refused before it
+starts. A command run without the daemon, through
 `muructl run`, `muructl serve` or on its own, is refused when its `env`
 has a secret, and the message names the variable.
 

@@ -131,18 +131,57 @@ impl Drop for Claim {
     }
 }
 
-/// A run's own secret files, removed when it ends, however it ends, with
-/// the directory of the release's command runs when that leaves it empty.
-struct SecretFiles(Option<PathBuf>);
+/// A run's own directory of secret files (section 10.8), which goes when
+/// the last holder of this lets go of it: with the run's end, however it
+/// ends, and as much with a run that is refused before it starts, at
+/// whatever step (issue 1038), since the directory is named, and this
+/// made, before anything is written into it. The directory of the
+/// command runs goes with it when that leaves it empty. A detached run's
+/// outlives the daemon that started it, so `keep` leaves it to the run's
+/// record, by which its end removes it.
+#[derive(Debug, Clone)]
+pub struct SecretFiles(Arc<OwnDirectory>);
 
-impl Drop for SecretFiles {
+/// The directory `SecretFiles` holds, and whether it is left in place.
+#[derive(Debug)]
+struct OwnDirectory {
+    path: PathBuf,
+    kept: std::sync::atomic::AtomicBool,
+}
+
+impl SecretFiles {
+    /// Hold the directory `path`, which need not exist yet.
+    pub fn new(path: PathBuf) -> Self {
+        Self(Arc::new(OwnDirectory {
+            path,
+            kept: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    /// The directory.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Leave the directory in place from now on, for whatever else
+    /// removes it: a detached run that has started, whose record does.
+    pub fn keep(&self) {
+        self.0
+            .kept
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for OwnDirectory {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(&dir);
+        if *self.kept.get_mut() {
+            return;
+        }
 
-            if let Some(runs) = dir.parent() {
-                let _ = std::fs::remove_dir(runs);
-            }
+        let _ = std::fs::remove_dir_all(&self.path);
+
+        if let Some(runs) = self.path.parent() {
+            let _ = std::fs::remove_dir(runs);
         }
     }
 }
@@ -189,8 +228,8 @@ pub struct Prepared {
     /// Its inputs as its events show them.
     pub inputs: String,
     /// The directory of its own secret files (section 10.8), removed when
-    /// it ends.
-    pub secrets: Option<PathBuf>,
+    /// it ends, or when this is dropped without the run having started.
+    pub secrets: Option<SecretFiles>,
 }
 
 impl Prepared {
@@ -994,7 +1033,7 @@ fn start(
     record: Arc<dyn Record>,
 ) -> Result<(Running, tokio::task::JoinHandle<()>, Option<u64>), String> {
     let grace = prepared.stop_timeout;
-    let secrets = SecretFiles(prepared.secrets.clone());
+    let secrets = prepared.secrets.clone();
     let run = record.begin(&prepared)?;
 
     // Where runs are kept, the claim is kept with them (issue 688);
@@ -1844,6 +1883,129 @@ mod tests {
 
     fn store() -> Arc<crate::store::Store> {
         Arc::new(crate::store::Store::in_memory().expect("a store"))
+    }
+
+    /// A run's directory under `base`, with a secret file in it.
+    fn delivered(base: &Path, name: &str) -> PathBuf {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).expect("the run's directory");
+        std::fs::write(dir.join("TOKEN"), "swordfish").expect("a secret file");
+        dir
+    }
+
+    /// The runs of a daemon whose relays bind their sockets under
+    /// `sockets`.
+    fn runs(sockets: PathBuf) -> crate::runs::Runs {
+        let store = store();
+        let logs = sockets.join("logs");
+
+        crate::runs::Runs::new(
+            store.clone(),
+            crate::events::Events::new(store),
+            logs,
+            sockets,
+            crate::runs::DEFAULT_KEEP,
+        )
+    }
+
+    /// Issue 1038: what was delivered for a run goes with a run that
+    /// never starts, whoever gives it up and wherever.
+    #[tokio::test]
+    async fn a_run_that_never_starts_leaves_no_secret_files() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("c");
+        let log = dir.path().join("r1.log");
+
+        // A prepared run given up, as a gate is when the one before it
+        // fails: the directory goes with the last holder, and the
+        // directory of the runs with it once it is empty.
+
+        let first = delivered(&files, "a-0");
+        let command = Prepared {
+            secrets: Some(SecretFiles::new(first.clone())),
+            ..prepared(&["true"], log.clone())
+        };
+        let gate = command.clone();
+        drop(command);
+        assert!(first.join("TOKEN").is_file(), "a holder is left");
+        drop(gate);
+        assert!(!files.exists(), "nothing is left of it");
+
+        // A detached run refused after it was prepared, because a run of
+        // its exclusive command is under way.
+
+        let runs = runs(dir.path().join("sockets"));
+        let exclusive = |secrets: Option<SecretFiles>| Prepared {
+            declared: Some("migrate".to_owned()),
+            exclusive: true,
+            secrets,
+            ..prepared(&["true"], log.clone())
+        };
+        runs.recorded(crate::runs::MANUAL, "you")
+            .begin(&exclusive(None))
+            .expect("the first run begins");
+
+        let second = delivered(&files, "a-1");
+        let refused = runs
+            .start_detached(
+                exclusive(Some(SecretFiles::new(second.clone()))),
+                crate::runs::MANUAL,
+                "you",
+                Path::new("/nonexistent/muructl"),
+            )
+            .await
+            .expect_err("one run at a time");
+        assert!(refused.contains("runs one at a time"), "{refused}");
+        assert!(!files.exists(), "nothing is left of it");
+
+        // A directory that is kept, as a detached run's is once it has
+        // started, is its record's to remove.
+
+        let third = delivered(&files, "a-2");
+        let kept = SecretFiles::new(third.clone());
+        kept.keep();
+        drop(kept);
+        assert!(third.join("TOKEN").is_file());
+    }
+
+    /// Issue 1038: a daemon that starts removes the directories of runs
+    /// that are over, which a daemon that was killed left, and leaves
+    /// those of the runs still under way.
+    #[test]
+    fn a_starting_daemon_removes_the_directories_no_run_owns() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("c");
+        let sockets = dir.path().join("sockets");
+        let runs = runs(sockets.clone());
+
+        let live = delivered(&files, "a-0");
+        let held = SecretFiles::new(live.clone());
+        held.keep();
+        runs.recorded(crate::runs::MANUAL, "you")
+            .begin(&Prepared {
+                secrets: Some(held),
+                ..prepared(&["true"], dir.path().join("r1.log"))
+            })
+            .expect("the run begins");
+
+        let stale = delivered(&files, "a-1");
+        let live_socket = delivered(&sockets, "a-0");
+        let stale_socket = delivered(&sockets, "a-1");
+
+        runs.remove_stale(&files);
+        assert!(live.join("TOKEN").is_file());
+        assert!(live_socket.is_dir());
+        assert!(!stale.exists());
+        assert!(!stale_socket.exists());
+
+        // With no run under way nothing is left, the directories of the
+        // runs included.
+
+        let other = self::runs(dir.path().join("other"));
+        delivered(&dir.path().join("other"), "b-0");
+        other.remove_stale(&files);
+        assert!(!files.exists());
+        assert!(!dir.path().join("other").exists());
     }
 
     async fn collect(mut receiver: mpsc::Receiver<pb::CommandOutput>) -> Vec<pb::CommandOutput> {

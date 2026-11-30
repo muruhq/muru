@@ -73,7 +73,8 @@ owner can read, and `NAME_FILE` holds the path, following the
 `NAME_FILE` convention that Docker and many applications use. The file
 is removed when the release's host stops, and written again when it
 starts. A command run with the release gets files of its own, removed
-when it ends. Values are resolved when the release starts, from the stores as they are then;
+when it ends, and a command that is refused before it starts leaves
+none. Values are resolved when the release starts, from the stores as they are then;
 rotating a secret therefore means deploying a new release, which gets
 the usual drain and rollback. A missing key, an unknown store or a
 failing command fails the release with a message naming the store and

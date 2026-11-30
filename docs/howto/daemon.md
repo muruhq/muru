@@ -1122,7 +1122,8 @@ your account, under your home directory, whatever `--state-dir`,
 the system daemon's is `/run/muru/registry`, which every user can read.
 
 A daemon started over files from before a reboot removes the ones with
-nothing behind them: the run directory is emptied at boot and the state
+nothing behind them, those of a host that is gone and of a command run
+that is over: the run directory is emptied at boot and the state
 directory is not.
 
 The configuration file is optional. Its `[[listener]]` entries name the

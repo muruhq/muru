@@ -6728,9 +6728,12 @@ impl Daemon {
     /// Re-adopt the hosts a previous daemon left running (section 10.2),
     /// and start again the release that served if its host is gone.
     async fn restore(&mut self) {
-        // Issue 688: the runs a previous daemon left under way.
+        // Issue 688: the runs a previous daemon left under way, and
+        // issue 1038: the directories of those it left that are over.
 
         self.runs.adopt();
+        self.runs
+            .remove_stale(&self.locations.files().join(COMMANDS_DIR));
         self.load_conditions();
 
         // Section 9.17: the services start before the applications that
@@ -9204,21 +9207,21 @@ impl Daemon {
             .join(COMMANDS_DIR)
             .join(crate::runs::directory_name(self.info.started_unix_ms, run));
 
-        let env = match resolve_env(
+        // Issue 1038: the directory is held from here, before anything is
+        // written into it, so every way out of this without the run
+        // starting, and every way the prepared run is given up after it,
+        // removes what was delivered.
+
+        let delivered = crate::commands::SecretFiles::new(secrets.clone());
+
+        let env = resolve_env(
             &self.secrets,
             &spec.env,
             &secrets,
             &spec.source,
             &self.places(app, id, spec, identity),
         )
-        .await
-        {
-            Ok(env) => env,
-            Err(message) => {
-                let _ = std::fs::remove_dir_all(&secrets);
-                return Err(message);
-            }
-        };
+        .await?;
 
         // Issue 1034: a declared command's own variables are one more
         // table over the release's, read by the same code: its text with
@@ -9228,27 +9231,18 @@ impl Daemon {
 
         let own = match &declared {
             Some((command, _, values)) => {
-                let own = match crate::commands::with_inputs(command, values) {
-                    Ok(own) => {
-                        resolve_env(
-                            &self.secrets,
-                            &own,
-                            &secrets,
-                            &spec.source,
-                            &self.places(app, id, spec, identity),
-                        )
-                        .await
-                    }
-                    Err(message) => Err(message),
-                };
+                let own = crate::commands::with_inputs(command, values)
+                    .map_err(|message| format!("the command {}: {message}", command.name))?;
 
-                match own {
-                    Ok(own) => own,
-                    Err(message) => {
-                        let _ = std::fs::remove_dir_all(&secrets);
-                        return Err(format!("the command {}: {message}", command.name));
-                    }
-                }
+                resolve_env(
+                    &self.secrets,
+                    &own,
+                    &secrets,
+                    &spec.source,
+                    &self.places(app, id, spec, identity),
+                )
+                .await
+                .map_err(|message| format!("the command {}: {message}", command.name))?
             }
             None => Vec::new(),
         };
@@ -9305,8 +9299,6 @@ impl Daemon {
             &|variable, place| places.env_value(&spec.source, variable, place),
         )?;
 
-        let delivered = secrets.clone();
-
         let prepared = crate::commands::Prepared {
             app: app.to_owned(),
             release: id.to_owned(),
@@ -9323,7 +9315,7 @@ impl Daemon {
             declared: None,
             exclusive: false,
             inputs: String::new(),
-            secrets: Some(secrets),
+            secrets: Some(delivered),
         };
 
         match (declared, request) {
@@ -9338,13 +9330,7 @@ impl Daemon {
                 &values,
                 &python,
             )
-            .map_err(|message| {
-                // What was delivered for a run that does not start goes
-                // with it.
-
-                let _ = std::fs::remove_dir_all(&delivered);
-                format!("the command {}: {message}", command.name)
-            }),
+            .map_err(|message| format!("the command {}: {message}", command.name)),
             (None, CommandRequest::OneOff(argv)) => Ok(crate::commands::Prepared {
                 argv: crate::commands::with_interpreter(argv, &python),
                 ..prepared
