@@ -123,7 +123,9 @@ Configuration comes in three kinds:
 
 - **Project settings** say what a release of the code is: its
   entrypoint, its workers, its static files. They live in `[tool.muru]`
-  in `pyproject.toml`, or in `muru.toml`, and change with the code.
+  in `pyproject.toml`, or in `muru.toml`, and change with the code. A
+  `muru.local.toml` beside them holds a developer's own settings for
+  `muructl run`.
 
 - **The daemon's configuration** says how the daemon runs: its
   addresses, limits, logs and metrics. It is one file, changed with
@@ -134,9 +136,11 @@ Configuration comes in three kinds:
   daemon's state, changed by commands such as `muructl deploy` or files
   given to `muructl apply`.
 
-`muructl run` and `muructl serve` take their settings from the project,
-their flags and the environment, and have no daemon configuration and no
-deployments. [Three kinds of configuration](configuration.md) says more.
+`muructl run` takes its settings from the project, `muru.local.toml`
+and its flags, and `muructl serve` from the project, `MURU_SERVE_`
+environment variables and its flags. Neither has a daemon configuration
+or deployments. [Three kinds of configuration](configuration.md) says
+more.
 
 ## Going further
 

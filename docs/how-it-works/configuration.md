@@ -1,111 +1,168 @@
 # Three kinds of configuration
 
-Under the daemon, configuration is of three kinds. Each says a
-different thing, lives in one place and is changed in one way. This
-page describes the three and how a release's settings are drawn from
-them. The how-to guides on [the daemon](../howto/daemon.md) and on
-[commands and files](../howto/commands-and-files.md) cover the commands,
-and the [configuration reference](../reference/configuration/index.md)
-lists every key.
+Muru's settings are of three kinds, each with its own place:
 
 | | What it says | Where it lives | How it changes |
 | --- | --- | --- | --- |
-| Project settings | What a release of this code is: its entrypoint, its workers, its static files | `[tool.muru]` in the project's `pyproject.toml`, or a `muru.toml` beside it | Edited with the code; the next release takes them |
-| The daemon's configuration | How this daemon runs: the addresses it listens on, limits, logs, metrics | One file, whose path `muructl daemon config path` prints | `muructl daemon config`, then a reload |
-| Deployments | What the daemon serves: applications with their settings on this node, their releases, hosts and routes | The daemon's state store | Commands such as `muructl deploy`, or files given to `muructl apply` |
+| Project settings | What the application is: its entrypoint, workers, timeouts | `[tool.muru]` in `pyproject.toml`, or `muru.toml`; `muru.local.toml` for one machine | Edited with the code |
+| The daemon's configuration | How the daemon runs: listeners, limits, logs | One file of the daemon's | `muructl daemon config` |
+| Deployments | What the daemon serves: applications, releases, hosts, routes | The daemon's state | Commands, or files given to `muructl apply` |
 
-`muructl run` and `muructl serve` take their settings from the project,
-their flags and the environment. They have no daemon configuration file
-and no deployments.
+`muructl run` and `muructl serve` use project settings, with their own
+flags, and no daemon configuration or deployments. The daemon uses all
+three.
 
-## The daemon's configuration says how it runs
+## Project settings
 
-The daemon reads one file of its own. It holds the listeners, the
-limits, the proxy settings, the secret stores, the logs and the like:
-what is true of this daemon whatever it serves. The file is read when
-the daemon starts and again on a reload, and it need not exist.
+Project settings live with the code, in the `[tool.muru]` table of
+`pyproject.toml` or at the top level of a `muru.toml`; a project with
+both reads only the `muru.toml`. They say what the application is,
+wherever it runs:
 
-It never holds an application, a host or a route. A daemon does not
-start, and does not reload, with one in its file, and says to give it
-to `muructl apply`.
+```toml
+[tool.muru]
+entrypoint = "shop.wsgi:application"
+processes = 2
 
-## Deployments say what it serves
+[tool.muru.run]
+port = 9000
+```
 
-What the daemon serves is held in its state store, in deployments: sets
-of applications, their releases, hosts, routes, upstreams and overlays.
-Commands change it, and so do files: `muructl apply` reads files that
-declare those objects and makes the store match them. The store is the
-only copy the daemon uses. The daemon does not read an applied file
-again by itself.
+`[tool.muru.run]` says how `muructl run` serves the project, and
+`[tool.muru.serve]` how `muructl serve` does. The daemon reads neither.
 
-An applied file never holds a listener or a limit. An apply fails on a
-table of the daemon's own configuration, and says where it goes.
+`muru.local.toml`, beside the project and never committed, holds one
+developer's settings for `muructl run` on one machine: its own `[run]`
+table, where the project's places are, its named values, tracing. The
+entrypoint, the workers and the rest of what the application is are
+refused there, and the daemon and `muructl serve` do not read it.
 
-A deployment has a name. Files say theirs with a `deployment` key, and
-files without one belong to the deployment named `default`, as does
-everything commands make. A node with one set of files, or none, names
-nothing. Each object belongs to the deployment that declared it, which
-alone changes or removes it, while names are shared: a route in one
-deployment may send requests to an application in another.
+## Without a daemon
 
-## Three kinds of definition are in both
+`muructl run` takes each setting from the first of its flags,
+`muru.local.toml`, the project's file and the default. `--print-config`
+prints what a run would use, each setting with where it came from:
 
-Client classes, rate limits and conditions may be defined in either
-place. Those the daemon's file defines are the node's: every deployment
-may use them, and none may define one of the same name. One that
-belongs to an application, or to the upstream it watches, goes in that
-deployment's files, and other deployments use it by name.
+```text
+$ muructl run --print-config --threads 2
+# The settings this muructl run would use, and where each came from.
+...
+entrypoint = "shop.wsgi:application"    # [tool.muru] in ./pyproject.toml
+processes = 2                           # [tool.muru] in ./pyproject.toml
+threads = 2                             # command line
+...
 
-The daemon's file needs nothing a deployment defines in order to load.
-A condition there may still name an application in a signal's labels,
-which only picks out figures: with no such application the condition
-reads `unknown`.
+[run]
+port = 9000                  # [tool.muru.run] in ./pyproject.toml
+access_log = "errors"        # [run] in ./muru.local.toml
+...
+```
 
-## Where a release's setting comes from
+`muructl serve` takes each from the first of its flags, a
+`MURU_SERVE_` variable such as `MURU_SERVE_PROCESSES`, the project's
+file (or the one `--config` names in its place) and the default, and
+also has `--print-config`.
 
-A release records its settings when it is made. Each setting is the
-first that is given of:
+[Settings for muructl run](../howto/run-settings.md) and
+[in a container](../howto/containers.md#settings) give the details.
+
+## The daemon's configuration
+
+The daemon reads one file of its own: `/etc/muru/muru.toml` for the
+system daemon, or `muru.toml` in a user's configuration directory. It
+says how the daemon runs, whatever it serves: the listeners, the
+request limits, the trusted proxies, the secret stores, logs and
+metrics. It also holds what the node gives every application: Python
+logging defaults, variables passed through from the daemon's
+environment, and named places and values.
+
+```console
+$ muructl daemon config path
+$ muructl daemon config set limits.max_body_size 50MB
+$ muructl daemon config show --full
+```
+
+`set`, `edit` and `replace` check the file as the daemon would, write
+it and have the daemon reload it. A file edited by hand takes effect
+with `muructl daemon reload`, and the few settings read only at start,
+which the reload names, with `muructl daemon restart`.
+
+An application, a host or a route in this file is refused, with a
+message to give it to `muructl apply`. Client classes, rate limits and
+conditions may be defined here, for every deployment to use.
+[The daemon](../howto/daemon.md#the-daemons-configuration-file) covers
+the file, and [its reference](../reference/configuration/daemon.md)
+lists every key.
+
+## Deployments
+
+What the daemon serves is in its state: applications, their releases,
+hosts, routes, upstreams and overlays. Commands change it:
+`muructl deploy` makes a release, `muructl app set` puts settings on an
+application, `muructl rollback` moves traffic back. Files change it
+too: `muructl apply -f deploy.d/` makes the state match what the files
+declare. Hosts and routes come from files alone.
+
+An applied file is read when it is applied, by `muructl apply` or by
+`--apply` on `muructl daemon start`, and not watched after. A listener,
+a limit or another table of the daemon's own file in it is refused.
+
+Files say which deployment they belong to with a `deployment` key, and
+those without one, like everything commands make, belong to `default`.
+A deployment is applied and pruned as a unit, and `muructl deployment
+list` shows them. `muructl deployment show` prints the state as files
+would declare it.
+
+[Commands and files](../howto/commands-and-files.md) shows each way of
+working and what happens where they meet, and [applied
+files](../reference/configuration/deployment.md) lists every key.
+
+## Where a release's settings come from
+
+A release records its settings when it is made, and keeps them. Each
+is the first that is given of:
 
 1. the release's own: a flag of `muructl deploy`, or a key of the
    release's table in an applied file;
-2. the application's: `muructl app set`, or the application's own table
-   in an applied file;
-3. the project's: `[tool.muru]`;
-4. the daemon's configuration, then the default.
 
-Environment variables and secrets are layered by name across all of
-them.
+2. the application's: `muructl app set`, or the application's
+   `[app.NAME]` table in an applied file, for the environment, secrets,
+   worker counts, recycling, the host's timeouts and the memory policy;
 
-So a setting goes where it belongs. One that follows the code, the same
-on every node, goes in the project. One that belongs to this node, such
-as a database URL, a secret or a worker count, goes on the application.
-One for a single release goes on the release.
+3. the project's settings in the release's source;
 
-## An application is the files' or the command line's
+4. the default.
 
-An application that applied files declare has its releases and its
-settings from those files. One that no file declares has them from
-`muructl deploy` and `muructl app set`. Hosts and routes are declared in
-files either way, and a route may name an application no file declares.
+Nothing comes from the release before. Environment variables and
+secrets are taken by name from all three, over what the daemon passes
+through. Tables such as worker groups, mounts and logging come from the
+project, or from the release's table in an applied file, which
+replaces them. The daemon's logging defaults and request limits lie
+under the release's own, and places and named values are resolved each
+time the release's processes start.
 
-Where the two meet, Muru refuses or says what happens:
+So a setting that follows the code goes in the project. One that belongs
+to this machine, such as a database URL, a secret or a worker count,
+goes on the application. One for a single release goes on the release.
 
-- `muructl deploy` on an application the files declare works, and warns
-  that the files do not have the release.
-- `muructl app set` on an application a named deployment owns is
-  refused, since that deployment's files state its settings in full.
-- An apply does not put back in traffic a release that `muructl
-  rollback` took out of it, and says when it moves traffic away from a
-  release a command made serving.
-- `muructl release remove` leaves a release that applied files declare,
-  since their next apply would create it again.
+`muructl deploy --dry-run` shows each setting a deploy would give and
+where from, `muructl app show` the application's, and `muructl release
+show` a release's. `muructl deployment show --effective` lists every
+serving release's:
 
-## A deployment file is written for one node
+```console
+$ muructl deployment show --app shop --effective
+# Muru effective state: muructl 1.0.0 on web1, 2026-11-02T02:10:00Z, state version 812.
+# No active overlay changes this configuration.
 
-An application's own table holds what belongs to this node: its data
-directory, the user it runs as, its environment and its worker counts.
-Source paths, host names and certificates are as particular. A set of
-deployment files therefore describes one node. Nodes that share most of
-a deployment keep the shared part in one file and each node's part in
-another, with the same `deployment` key, and apply the two together.
-An application's own settings are declared in one file of an apply.
+# The releases' settings, places and vars and the routes' limits, and the layer each came from:
+#   shop@r3: entrypoint = shop.wsgi:application ([tool.muru])
+#   shop@r3: processes = 4 (deploy flags)
+#   shop@r3: threads = 8 (the application)
+#   shop@r3: sync_threads = 8 (default)
+...
+```
+
+[The daemon](../howto/daemon.md#settings-on-the-application),
+[environment variables](../howto/environment.md) and
+[named places](../howto/places.md) say more.
