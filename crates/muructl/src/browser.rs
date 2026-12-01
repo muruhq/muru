@@ -143,13 +143,27 @@ const FAIL_WITHIN: Duration = Duration::from_secs(1);
 /// printing the URL either way. Never fails the command: with nowhere to
 /// open it, the URL is what the user needs.
 pub fn open(url: &str) {
-    match choose(&Environment::current(), on_path) {
-        Launcher::Run(program, arguments) => match launch(&program, &arguments, url) {
-            Ok(()) => println!("muru: opened {url}"),
-            Err(why) => nowhere(url, &why),
-        },
-        Launcher::Nowhere(why) => nowhere(url, &why),
+    if open_quietly(url) {
+        println!("muru: opened {url}");
     }
+}
+
+/// Open `url` as [`open`] does, but with no line saying it was opened,
+/// for a caller that has said already what it opens, as `muructl
+/// preview` does for its one-time entry link. Where it cannot be opened,
+/// the URL is printed with why, as by [`open`]. True when it was opened.
+pub fn open_quietly(url: &str) -> bool {
+    let why = match choose(&Environment::current(), on_path) {
+        Launcher::Run(program, arguments) => match launch(&program, &arguments, url) {
+            Ok(()) => return true,
+            Err(why) => why,
+        },
+        Launcher::Nowhere(why) => why,
+    };
+
+    nowhere(url, &why);
+
+    false
 }
 
 /// Run the launcher with the URL as its last argument, its output thrown

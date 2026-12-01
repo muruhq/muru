@@ -4516,7 +4516,8 @@ struct Reread {
 
 /// Read the project's settings again, as the run first read them, and
 /// check what a release takes from them; the interpreter stays the one
-/// `spec` runs, which only a build changes.
+/// `spec` runs, which only a build changes, and so does a detour's
+/// release ID.
 async fn reread(
     args: &RunArgs,
     serve: Option<&serve::Mode>,
@@ -4538,15 +4539,18 @@ async fn reread(
         resolved.threads = 1;
     }
 
-    let spec = host_spec(
-        args,
-        &resolved,
-        serve,
-        label,
-        release,
-        spec.python.clone(),
-        spec.pythonpath.clone(),
-    )?;
+    let spec = HostSpec {
+        release: spec.release.clone(),
+        ..host_spec(
+            args,
+            &resolved,
+            serve,
+            label,
+            release,
+            spec.python.clone(),
+            spec.pythonpath.clone(),
+        )?
+    };
     let static_paths = static_paths(&resolved)?;
     let errors = error_policy(&resolved).await?;
 
@@ -4838,7 +4842,8 @@ async fn run_with(
     // Issues 849 and 850: serve's data directory is a volume it is given;
     // what is missing of the places is made, as the daemon makes them,
     // serve's group-writable since it runs under an arbitrary user with
-    // group 0 (section 13.9).
+    // group 0 (section 13.9), all but serve's static directory, which is
+    // the image's (issue 1102).
 
     if serve.is_some() {
         places::check_volume(&resolved.places)?;
@@ -4855,6 +4860,7 @@ async fn run_with(
             } else {
                 muru_controller::places::DATA_MODE
             },
+            serve.is_none(),
         )?;
     }
 
@@ -5080,7 +5086,7 @@ async fn run_with(
                     media: PathBuf::from(&opened.media_dir),
                     uploads: PathBuf::from(&opened.uploads_dir),
                 });
-                places::make(&resolved.places, muru_controller::places::DATA_MODE)?;
+                places::make(&resolved.places, muru_controller::places::DATA_MODE, true)?;
             }
 
             Some((listener, stream, opened, request))
@@ -5101,11 +5107,7 @@ async fn run_with(
         None => None,
     };
 
-    let release_name = |number: u32| {
-        detour_release
-            .clone()
-            .unwrap_or_else(|| format!("r{number}"))
-    };
+    let release_name = |number: u32| run_admin::release_name(detour_release.as_deref(), number);
 
     let mut spec = host_spec(
         &args,
@@ -5116,6 +5118,11 @@ async fn run_with(
         python.python.clone(),
         library.pythonpath.clone(),
     )?;
+
+    // Issue 1107: a detour's host gives muru.context() the detour's ID
+    // as MURU_RELEASE does, through every reload; a run's each rN.
+
+    spec.release.clone_from(&detour_release);
 
     // Section 9.12: what the application is served with, which a command
     // of the project run through the admin socket runs with too.
@@ -5839,6 +5846,7 @@ async fn run_with(
         let state = Arc::new(RunState {
             app: label.clone(),
             release: Arc::clone(&release_number),
+            detour_release: detour_release.clone(),
             project: project.clone(),
             run_dir: run_dir.clone(),
             socket: registration.socket.clone(),

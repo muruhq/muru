@@ -104,11 +104,12 @@ def test_the_deploy_and_roll_back_tutorial(tmp_path: Path) -> None:
         assert greeting(daemon) == "Hello from hello@r1\n"
         assert "release.adopted" in daemon.events()
 
-        # Clean up: after a shutdown, the next start serves r1 again.
+        # Clean up: the application goes with its releases and its data
+        # directory, so the next tutorial starts from an empty daemon.
 
-        daemon.stop()
-        daemon = start_daemon(tmp_path / "daemon", run_dir=daemon.run_dir, port=daemon.port)
-        daemon.muructl("release", "wait", "hello@r1")
-        assert greeting(daemon) == "Hello from hello@r1\n"
+        removed = daemon.muructl("app", "remove", "hello", "--data", "--yes").stdout
+        assert "muru: removed the data directory" in removed, removed
+        assert daemon.muructl("app", "list").stdout.strip() == "no applications"
+        assert daemon.get().status == 503
     finally:
         daemon.stop()

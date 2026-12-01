@@ -51,6 +51,7 @@ zstd = { workspace = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = "3"
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

@@ -176,8 +176,8 @@ muructl logs --access
 ```
 
 ```
-10:11:13.430 200 GET /static/admin/css/base.css 24kB 0.0ms release=mysite@r1 host=127.0.0.1 reason=static id=01M60ZW3WNC5HY2QHF3EFRTZQS
-10:11:13.436 200 GET /admin/login/ 4294B 21ms release=mysite@r1 host=127.0.0.1 queue=0.0ms app=21ms worker=0 id=01M60ZW3WWC5HY2QHF3EFRTZQS
+2026-11-02T10:11:13.430Z 200 GET /static/admin/css/base.css 24kB 0.0ms release=mysite@r1 host=127.0.0.1 reason=static id=01M60ZW3WNC5HY2QHF3EFRTZQS
+2026-11-02T10:11:13.436Z 200 GET /admin/login/ 4294B 21ms release=mysite@r1 host=127.0.0.1 queue=0.0ms app=21ms worker=0 id=01M60ZW3WWC5HY2QHF3EFRTZQS
 ```
 
 The stylesheet was served by the edge from the release's own static
@@ -206,9 +206,16 @@ has the settings.
 
 ## Clean up
 
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
+
 ```
+muructl app remove mysite --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

@@ -1,10 +1,11 @@
-# Architecture decision records
+# Decision records
 
-Decision records capture the significant choices behind Muru, with the
-context, the alternatives considered and the consequences, so that the
-reasoning survives beyond the people and conversations that produced it. They
-use the MADR format and are numbered sequentially. Each has a status
-(proposed, accepted, deprecated, or superseded by a later record) and a date.
+Architecture decision records (ADRs) capture the significant choices behind
+Muru, with the context, the alternatives considered and the consequences, so
+that the reasoning survives beyond the people and conversations that
+produced it. They use the MADR format and are numbered sequentially. Each
+has a status (proposed, accepted, deprecated, or superseded by a later
+record) and a date.
 
 The records explain the choices behind the
 [design specification](../design/index.md). When implementation shows that

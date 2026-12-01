@@ -39,7 +39,10 @@ muructl run app:application      # http://127.0.0.1:8080
 ```
 
 Muru is in alpha: the 0.1.0 pre-releases are on PyPI, and commands and
-configuration may change between them.
+configuration may change between them. 0.1.0 is the release for learning
+Muru and developing with it, and 1.0.0 the first for production. The
+[roadmap](https://docs.muruhq.dev/en/latest/project/roadmap.html) says
+what each version means.
 
 **[Read the documentation](https://docs.muruhq.dev/)** for the tutorials,
 a guide to each feature, and how Muru works.

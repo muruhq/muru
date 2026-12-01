@@ -385,9 +385,19 @@ and the group scales in by the autoscaler's usual slow rules.
 
 ## Clean up
 
+Everything this tutorial deployed and applied is in the daemon's
+`default` deployment, since neither the commands nor the files named
+another. Remove it, with the application's data directory, then stop
+the daemon and everything it runs:
+
 ```
+muructl deployment remove default --data --yes
 muructl daemon stop --shutdown
 ```
+
+The application, its release, the host, the route, the client class,
+the rate limit, the condition and both overlays go, and the next
+tutorial starts from an empty daemon.
 
 ## From here
 

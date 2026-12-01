@@ -255,9 +255,15 @@ fn open_link(link: &pb::PreviewLink, others: usize, release: &str) {
         count => format!(" ({count} other addresses: muructl preview --list)"),
     };
 
+    // This line says what is opened; the entry link the browser is given
+    // is used once and is no use to the reader, so the browser helper
+    // prints it only when it cannot open it.
+
     muru_common::muru_println!("opened {} in preview of {release}{others}", link.address);
     let url = link.url.clone();
-    std::thread::spawn(move || crate::browser::open(&url));
+    std::thread::spawn(move || {
+        crate::browser::open_quietly(&url);
+    });
 }
 
 /// Run `muructl preview`.

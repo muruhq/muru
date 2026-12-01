@@ -21,8 +21,8 @@ Split a change that would break the old release into three steps:
 
 3. **Contract.** Once no release that uses the old schema serves or is
    retained for a rollback, remove what only it used: drop the old column,
-   make the new one required. This is a migration of its own, shipped in
-   a later release.
+   make the new one required. This is a migration of its own, shipped
+   with a release that comes after the one that deployed the new schema.
 
 Renaming a column is the usual example. Expand adds the new column and
 has the new code write both and read the new one, falling back to the

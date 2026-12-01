@@ -16,7 +16,7 @@ longer than the [queue timeout](timeouts.md).
 ## Take the resource in the worker
 
 A release's code is imported once, in the release's host, and the
-workers are forked from it ([preloading](../explanation/preload.md)).
+workers are forked from it ([preloading](../how-it-works/preload.md)).
 The host runs for as long as the release does, so a resource taken
 when a module is imported is held by the host, and is still held while
 a worker is replaced. Take it in the worker instead, in a `post_fork`

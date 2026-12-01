@@ -1022,6 +1022,7 @@ impl SocketArgs {
 
         let records = running_instances();
         let reach = |run: &crate::run_admin::RunInfo| reach_run(&run.socket, &records);
+        let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
         let discovery = discovered(
             &runs,
             here.as_deref(),
@@ -1029,6 +1030,7 @@ impl SocketArgs {
             daemon_listening,
             denied,
             &reach,
+            daemon_only,
         )?;
 
         // A command may look for its socket more than once; the note that
@@ -1039,7 +1041,7 @@ impl SocketArgs {
         let note = discovery
             .note
             .clone()
-            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path));
+            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path, daemon_only));
 
         if let Some(note) = note {
             NOTED.call_once(|| muru_common::muru_eprintln!("{note}"));
@@ -1052,12 +1054,14 @@ impl SocketArgs {
 /// What to say when discovery chose `socket` while other instances it
 /// could have reached run (issue 868): which one it is, and how to choose
 /// another. The candidates are the running instances under the caller's
-/// run directory, as discovery itself sees them. None when there was no
-/// other, or nothing running has the socket.
-fn chosen_among_several(socket: &Path, run_dir: &Path) -> Option<String> {
+/// run directory, as discovery itself sees them, and only the daemons
+/// for a command only a daemon answers. None when there was no other, or
+/// nothing running has the socket.
+fn chosen_among_several(socket: &Path, run_dir: &Path, daemon_only: bool) -> Option<String> {
     let records: Vec<muru_controller::registry::Record> = running_instances()
         .into_iter()
         .filter(|record| record.run_dir.starts_with(run_dir))
+        .filter(|record| !daemon_only || record.kind == muru_controller::registry::Kind::Daemon)
         .collect();
 
     if records.len() < 2 {
@@ -1111,7 +1115,12 @@ fn may_not_enter(path: &Path) -> bool {
 /// chosen while runs listen, the note says how to reach them. `reach`
 /// gives the option that reaches a run, `--instance` with what
 /// `muructl instance list` shows for it; the notes name few runs and
-/// point at that list for the rest (issue 885).
+/// point at that list for the rest (issue 885). A command only a daemon
+/// answers passes over every run while the daemon listens, since no run
+/// could answer it, so from a run's project or a detour's checkout it
+/// reaches the daemon, quietly (issue 1106); with no daemon listening it
+/// reaches the run as any command does, whose answer says that it is a
+/// development run and the command needs the daemon.
 fn discovered(
     runs: &[crate::run_admin::RunInfo],
     here: Option<&Path>,
@@ -1119,7 +1128,14 @@ fn discovered(
     daemon_listening: bool,
     denied: Option<PathBuf>,
     reach: &dyn Fn(&crate::run_admin::RunInfo) -> String,
+    daemon_only: bool,
 ) -> anyhow::Result<Discovery> {
+    let runs = if daemon_only && daemon_listening {
+        &[][..]
+    } else {
+        runs
+    };
+
     // The runs whose project is this directory, else those started from
     // it; of several, the newest (issue 714), with a note naming the
     // others and how to reach them.
@@ -9325,33 +9341,70 @@ pub async fn release_list(
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} SOURCE",
-        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
-    );
-
-    for release in releases {
-        println!(
-            "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} {}",
-            format!("{}@{}", release.app, release.id),
-            release.state,
-            if release.serving { "yes" } else { "" },
-            workers_column(&release),
-            commit_column(&release.metadata),
-            human_size(release.disk_bytes),
-            release.source
-        );
-
-        if !release.message.is_empty() {
-            println!("{:<24} {}", "", release.message);
-        }
-
-        if !release.traffic.is_empty() {
-            println!("{:<24} traffic: {}", "", release.traffic);
-        }
+    for line in release_table(&releases) {
+        println!("{line}");
     }
 
     Ok(())
+}
+
+/// The lines of `muructl release list`: each column as wide as its
+/// widest value, a detour's WORKERS cell included, and no narrower than
+/// it always was.
+fn release_table(releases: &[pb::Release]) -> Vec<String> {
+    let rows: Vec<[String; 7]> = releases
+        .iter()
+        .map(|release| {
+            [
+                format!("{}@{}", release.app, release.id),
+                release.state.clone(),
+                if release.serving { "yes" } else { "" }.to_owned(),
+                workers_column(release),
+                commit_column(&release.metadata),
+                human_size(release.disk_bytes),
+                release.source.clone(),
+            ]
+        })
+        .collect();
+    let width = |column: usize, least: usize| {
+        rows.iter()
+            .map(|row| row[column].len())
+            .max()
+            .unwrap_or(0)
+            .max(least)
+    };
+    let (name, state, serving, workers, commit, disk) = (
+        width(0, 24),
+        width(1, 10),
+        width(2, 8),
+        width(3, 16),
+        width(4, 13),
+        width(5, 9),
+    );
+    let mut lines = vec![format!(
+        "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} SOURCE",
+        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
+    )];
+
+    // A release's message and traffic go on lines of their own below
+    // it, under the STATE column.
+
+    for (row, release) in rows.iter().zip(releases) {
+        lines.push(format!(
+            "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} {}",
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+        ));
+
+        if !release.message.is_empty() {
+            lines.push(format!("{:<name$} {}", "", release.message));
+        }
+
+        if !release.traffic.is_empty() {
+            lines.push(format!("{:<name$} traffic: {}", "", release.traffic));
+        }
+    }
+
+    lines
 }
 
 /// Remove old releases.
@@ -14663,6 +14716,7 @@ tls = { ca = "ca.pem" }
                 listening,
                 denied.map(Path::to_path_buf),
                 &reach,
+                false,
             )
             .expect("found")
             .socket
@@ -14713,6 +14767,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!(found.socket, runs[1].socket);
@@ -14745,6 +14800,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         let note = found.note.expect("a note");
@@ -14762,6 +14818,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!((one.socket, one.note), (runs[0].socket.clone(), None));
@@ -14805,6 +14862,7 @@ tls = { ca = "ca.pem" }
                 true,
                 None,
                 &reach,
+                false,
             )
             .expect("found")
         };
@@ -14850,6 +14908,7 @@ tls = { ca = "ca.pem" }
             false,
             None,
             &reach,
+            false,
         )
         .expect_err("two runs and no daemon")
         .to_string();
@@ -14859,6 +14918,53 @@ tls = { ca = "ca.pem" }
              from its project directory:\n  --instance run:18380  shop on http://127.0.0.1:18380 \
              from /work/shop\n  --instance run:18381  api on http://127.0.0.1:18381 from /work"
         );
+    }
+
+    #[test]
+    fn a_command_only_a_daemon_answers_passes_over_the_runs_of_the_directory() {
+        use std::path::{Path, PathBuf};
+
+        use crate::run_admin::RunInfo;
+
+        let detour = RunInfo {
+            pid: 1,
+            app: "welcome".to_owned(),
+            project: PathBuf::from("/work/welcome"),
+            started_from: None,
+            listen: "unix:/user/runs/detour-a4de/app.sock".to_owned(),
+            detour: true,
+            serve: false,
+            socket: PathBuf::from("/user/runs/detour-a4de/admin.sock"),
+            runtime: Vec::new(),
+            started_unix_ms: 0,
+        };
+        let daemon = PathBuf::from("/user/admin.sock");
+        let reach = |run: &RunInfo| format!("--socket {}", run.socket.display());
+        let found = |listening, daemon_only| {
+            super::discovered(
+                std::slice::from_ref(&detour),
+                Some(Path::new("/work/welcome")),
+                daemon.clone(),
+                listening,
+                None,
+                &reach,
+                daemon_only,
+            )
+            .expect("found")
+        };
+
+        // From the detour's checkout, any other command reaches its run.
+
+        assert_eq!(found(true, false).socket, detour.socket);
+
+        // One only a daemon answers reaches the daemon while it listens,
+        // saying nothing of the run it passed over; with no daemon it
+        // reaches the run, whose answer says it is a development run and
+        // the command needs the daemon.
+
+        let chosen = found(true, true);
+        assert_eq!((chosen.socket, chosen.note), (daemon.clone(), None));
+        assert_eq!(found(false, true).socket, detour.socket);
     }
 
     #[test]
@@ -14944,6 +15050,56 @@ tls = { ca = "ca.pem" }
             ..server
         };
         assert_eq!(super::workers_column(&running), "1 (2 gunicorn)");
+    }
+
+    #[test]
+    fn the_release_list_lines_up_with_a_detour_in_it() {
+        // Issue 1109: a detour's WORKERS cell is wider than the column
+        // once was, and the columns after it moved on its row alone.
+
+        let deployed = pb::Release {
+            app: "welcome".to_owned(),
+            id: "r1".to_owned(),
+            state: "active".to_owned(),
+            serving: true,
+            kind: "workers".to_owned(),
+            processes: 1,
+            threads: 4,
+            host_running: true,
+            workers: vec![pb::Worker::default()],
+            disk_bytes: 4096,
+            source: "/Users/you/site".to_owned(),
+            traffic: "previews only".to_owned(),
+            ..Default::default()
+        };
+        let detour = pb::Release {
+            id: "dev-03ba".to_owned(),
+            serving: false,
+            detour: Some(pb::Detour {
+                pid: 92078,
+                ..Default::default()
+            }),
+            source: "/Users/you/site/work".to_owned(),
+            traffic: String::new(),
+            ..deployed.clone()
+        };
+        let lines = super::release_table(&[deployed, detour]);
+        let header = &lines[0];
+        let disk = header.find("DISK").unwrap() + "DISK".len();
+        let source = header.find("SOURCE").unwrap();
+        let rows = [&lines[1], &lines[3]];
+
+        assert!(lines[3].contains("- (detour, pid 92078) "), "{lines:#?}");
+        assert_eq!(
+            lines[2].find("traffic:"),
+            header.find("STATE"),
+            "{lines:#?}"
+        );
+
+        for row in rows {
+            assert_eq!(row.find("/Users/you/site"), Some(source), "{lines:#?}");
+            assert!(row[..disk].ends_with(" 4.0KB"), "{lines:#?}");
+        }
     }
 
     #[test]

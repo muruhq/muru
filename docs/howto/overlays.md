@@ -345,9 +345,9 @@ headed by what each active overlay sets that is in force, and then by
 where each release setting came from (see the
 [daemon guide](daemon.md#declaring-applications-in-files)):
 
-```console
+```text
 $ muructl deployment show --app shop --effective
-# Muru effective state: muructl 0.1.0 on web1, 2026-11-02T02:10:00Z, state version 812.
+# Muru effective state: muructl 1.0.0 on web1, 2026-11-02T02:10:00Z, state version 812.
 # The active overlays set, and the routes below include:
 #   route shop-root: methods.deny = POST, PUT, PATCH, DELETE (overlay nightly-backup)
 #   route shop-root: mode = read-only (overlay nightly-backup)
@@ -380,7 +380,7 @@ The applied files still declare the routes as they were, and may name
 the serving release with `serving`, so the next `muructl apply` would
 undo the promotion. Promote prints what to put in the files to keep it:
 
-```console
+```text
 $ muructl overlay promote cutover-r43
 muru: overlay cutover-r43 promoted: its changes are now the base configuration; shop@r43 serves in place of shop@r42, which is retained
 muru: the next apply undoes this unless the applied files say the same: put this in them, and remove overlay cutover-r43
@@ -405,10 +405,10 @@ release, and `muructl scale status` the same for the release it shows:
 
 ```console
 $ muructl release list shop
-RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
-shop@r43                 ready               2 (2x4)             48.0MB /srv/shop/r43
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r43                 ready               2 (2x4)          -                 4.9MB /srv/shop/r43
                          traffic: shop-root 100% (overlay cutover-r43)
-shop@r42                 ready      yes      2 (2x4)             48.0MB /srv/shop/r42
+shop@r42                 ready      yes      2 (2x4)          -                 4.9MB /srv/shop/r42
                          traffic: none, shop-root sends 100% to r43 (overlay cutover-r43)
 ```
 

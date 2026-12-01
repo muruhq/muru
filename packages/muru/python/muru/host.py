@@ -1,10 +1,13 @@
 """Host process entry point, run as ``python -m muru.host``.
 
 The host preloads the application, forks and supervises workers (design
-specification sections 6.1 to 6.3). It is single-threaded: no threads, event
-loop or Rust runtime exist before fork. Each worker enables garbage collection
-after fork and serves the worker link on its own Unix socket through the
-native extension.
+specification sections 6.1 to 6.3). It starts no thread, event loop or
+Rust runtime of its own before the first fork: the extension's threads start
+in a worker, when it serves, so the threads a preloading host can have when
+it forks are ones started where the import check of section 6.2 does not
+look, such as an instrumentation module's. Each worker enables garbage
+collection after fork and serves the worker link on its own Unix socket
+through the native extension.
 
 Preload has three modes. With auto, the default, the host imports the
 application and runs the import check of section 6.2; if the import left
@@ -431,11 +434,12 @@ def prepare_fork() -> None:
     """Make the host safe to fork its workers from, once, before the first.
 
     On macOS a forked child is killed with SIGKILL by libSystem's own fork
-    handler when another thread of the host (the extension's, an
-    instrumentation module's, one the application's preload started) was
-    setting libnotify up at the moment of the fork, as a first account
-    lookup does (issue 1021). The extension sets it up first, so no fork
-    finds it half done. Elsewhere nothing is called.
+    handler when another thread of the host (an instrumentation module's,
+    or one a library started after the import check, never Muru's own)
+    was setting libnotify up at the moment of the fork, as a first account
+    lookup does (issue 1021). The extension sets it up first, on this
+    thread and starting none, so no fork finds it half done (issue 1063).
+    Elsewhere nothing is called.
     """
 
     global _fork_prepared

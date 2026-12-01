@@ -42,7 +42,6 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[overlay.NAME]` | application files | overlays and triggers |
 | `[[client_class]]` | daemon or application files | classification rules |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
-| `[app.NAME.release.ID.variants.NAME]` and .groups.NAME under it | application files | release variants and their worker groups |
 
 ## C.2 Key settings
 
@@ -51,8 +50,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | entrypoint, interface (auto, wsgi, asgi or grpc), factory, factory_phase | release, mount | interface detected, factory_phase worker | 6.8, 6.13 |
 | reflection | release | false (gRPC server reflection for the registered services) | 6.13 |
 | handoff | release, mount | none (`asgi` on a WSGI application, `wsgi` on an ASGI one: the interface its requests may be handed to) | 6.14 |
-| source or image, python (a path, or a request in uv's syntax), runtime_source | release, variant for python | none, none, image | 8.1 to 8.5 |
-| build.when, build.extras, build.groups, build.source_builds, build.compile_bytecode | release, variant, `[tool.muru.build]`, and `when` in muru.local.toml | auto, none, none, false, true | 8.2 |
+| source or image, python (a path, or a request in uv's syntax), runtime_source | release | none, none, image | 8.1 to 8.5 |
+| build.when, build.extras, build.groups, build.source_builds, build.compile_bytecode | release, `[tool.muru.build]`, and `when` in muru.local.toml | auto, none, none, false, true | 8.2 |
 | tools.uv, tools.uv_version, tools.uv_config, tools.python_downloads, tools.python_install_dir, tools.offline, tools.wheel_dir | daemon | the lookup order, the tested range, none, automatic, STATE/python, false, none | 8.4 |
 | preload | release | auto (preload with the import check, falling back to per-worker imports) | 6.1, 6.2 |
 | processes, threads, sync_threads | release, group, mount | 2, 8 for WSGI, 1 loop for ASGI | 6.4 |
@@ -127,7 +126,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
 | clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
-| bytecode | release, variant | redirect | 8.2 |
+| bytecode | release | redirect | 8.2 |
 | commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 
 ## C.3 Error statuses and reasons

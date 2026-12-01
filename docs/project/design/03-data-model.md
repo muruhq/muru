@@ -50,7 +50,6 @@ erDiagram
 | Overlay | overlays/nightly-backup | partial configuration, trigger, preconditions, warm-up, latch, advisory, priority | Yes |
 | Client class | client-classes/ai-crawler | ordered match rules, lists, verification | Yes |
 | Rate limit | rate-limits/crawlers | match, key, rate, burst, action | Yes |
-| Variant | part of a release | interpreter, environment build, environment variables, worker groups | No, as part of the release |
 
 ## 3.2 Identity and naming
 

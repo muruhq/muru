@@ -47,7 +47,7 @@ or `on_ready` stops that process with a traceback in the log; exceptions in
 the other three are logged and otherwise ignored. With `--single` there is
 no fork, so `pre_fork` does not run.
 
-[Preload and fork safety](../explanation/preload.md) explains what the
+[Preload and fork safety](../how-it-works/preload.md) explains what the
 hooks are for.
 
 ## Signals Muru keeps

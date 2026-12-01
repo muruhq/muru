@@ -54,17 +54,21 @@ it adds.
   Thread-locals do persist, because the application threads live for the
   whole worker: a `threading.local` database connection set up by one
   request is there for later requests on that thread.
+
 - **start_response is checked.** A status that is not three digits, a
   space and a reason, headers that are not a list of `(str, str)` tuples,
   names or values with control characters, or a second call without
   `exc_info` all raise (`ValueError` for a bad value, `TypeError` for a
   wrong type). The reason phrase reaches HTTP/1.1 clients.
+
 - **Content-Length is enforced.** Output beyond a declared length is
   dropped; a body that ends short of it fails the response and closes the
   connection, with a line in the log.
+
 - **100 Continue is the edge's job.** A client that sends
   `Expect: 100-continue` gets the interim response when your code first
   reads `wsgi.input`, or at once when the body was buffered. Over HTTP/2 the
-  interim response is not sent yet.
+  interim response is not sent.
+
 - **Exceptions are a 500, never a dead worker.** This includes
   `SystemExit` and `KeyboardInterrupt` raised by application code.

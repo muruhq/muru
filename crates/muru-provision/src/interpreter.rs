@@ -47,7 +47,7 @@ impl Python {
 pub enum Source {
     /// `--python` on the command line.
     Flag,
-    /// `python` in `[tool.muru]`, or on a variant.
+    /// `python` in `[tool.muru]`.
     Table,
     /// The project's `.python-version` file, uv's own pin.
     VersionFile,

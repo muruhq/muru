@@ -170,7 +170,7 @@ deploy. `muructl deployment show --effective` lists each key in force for
 each release with where it comes from: `daemon configuration`,
 `[tool.muru]` or `the release table`:
 
-```console
+```text
 $ muructl deployment show --app shop --effective
 ...
 #   shop@r3: logging.python.format = json (daemon configuration)

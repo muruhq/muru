@@ -317,7 +317,7 @@ stands out in the rest, which [has a section of its own](#hints):
   fork or by an earlier request in the worker, costs nothing and is not
   shown, so the row is on a worker's first request to a page and gone
   from the second. Loading such modules before the worker serves is
-  what the [`preload_modules`](../explanation/preload.md#modules-loaded-on-first-use)
+  what the [`preload_modules`](../how-it-works/preload.md#modules-loaded-on-first-use)
   setting does.
 
   - **waiting for an import**, each wait for a module another request

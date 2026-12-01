@@ -55,12 +55,15 @@ is `0.1.0a1` on PyPI (maturin converts the version to PEP 440 form, and the
 release workflow checks the result). While a project has only pre-releases,
 pip and uv both install the newest of them by default; once a final release
 exists, later pre-releases need `--pre` or an explicit version. The first
-final release, `0.1.0`, is the first version that serves requests.
+final release, `0.1.0`, is the first version for learning Muru and
+developing with it, and `1.0.0` the first for production, as the
+[roadmap](roadmap.md) says.
 
 ## Versioning
 
 Semantic versioning, shared by muructl and muru. Before 1.0, minor versions
 may contain breaking changes, which are listed in the changelog. The worker
 protocol and admin API carry their own versions and compatibility windows.
-Configuration files carry a schema version, and older schema versions are
-accepted with deprecation warnings for at least one minor release.
+From 1.0, configuration files carry a schema version, and older schema
+versions are accepted with deprecation warnings for at least one minor
+release.

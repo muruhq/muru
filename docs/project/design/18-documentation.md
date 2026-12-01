@@ -9,7 +9,7 @@ behaviour. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
-User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, organised by the Diátaxis model (tutorials, how-to guides, reference, explanation). Reference pages are generated from the same definitions the code uses, so they cannot drift from the implementation.
+User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, organised by the Diátaxis model (tutorials, how-to guides, reference, and explanation, which the site calls How Muru works). Reference pages are generated from the same definitions the code uses, so they cannot drift from the implementation.
 
 ## 18.1 Tooling
 
@@ -25,7 +25,7 @@ User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, 
 | Tutorials | Install muructl. Run your first WSGI app. Run an ASGI app with WebSockets. Deploy with the daemon and roll back. Your first canary |
 | How-to guides | Django, Flask, FastAPI and Starlette. Migrating from mod_wsgi, gunicorn and uvicorn. Running under systemd. Virtual hosts and TLS. Behind a load balancer or CDN (trusted proxies). Worker groups and mounts. Uploads and authorised downloads (internal redirects), including recipes for Django, Flask and Starlette upload adapters. Custom error pages and maintenance mode. Scaling, schedules and memory limits. Timeouts. Logging and log rotation. Containers and images. uv and Python versions. Event webhooks and OpenTelemetry. Configuration in version control (export and apply). Database migrations during overlapping releases. Upgrading Muru |
 | Reference | CLI (generated from clap). Configuration (generated from the muru-config schema, with the JSON Schema download). Admin API (generated from the .proto files, with the JSON gateway paths). Python API (autodoc). WSGI environ keys and ASGI scope extensions. Environment variables. Event types. Metrics. Error statuses and reasons. Supported platforms and Python versions |
-| Explanation | Architecture. Releases and traffic policies. The worker protocol. Preload and fork safety. Process models, threads and the GIL. How scaling decides. Security model |
+| How Muru works | An introduction: the parts, the path a request takes, the ways of running them, releases and the kinds of configuration. Process models, threads and the GIL. Preload and fork safety. Three kinds of configuration. Releases and traffic policies. How scaling decides. The worker protocol. Security model |
 | Project | Changelog. Contributing (building, testing, docs). Release process. Security policy. About the project and its creator, including the statement on AI use (section 18.6). Design specification (one page per major section). Architecture decision records. Roadmap. This part appears last in the navigation and is aimed at contributors (section 18.5) |
 
 ## 18.3 Generated references

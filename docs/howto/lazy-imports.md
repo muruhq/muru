@@ -409,7 +409,7 @@ rather than one to leave on.
 
 ## Beside `preload_modules`
 
-[`preload_modules`](../explanation/preload.md#modules-loaded-on-first-use)
+[`preload_modules`](../how-it-works/preload.md#modules-loaded-on-first-use)
 works the other way: it loads before the fork a module the application
 imports only on first use, so no worker loads it on a request.
 `lazy_imports` takes a module the application imports as it loads out of

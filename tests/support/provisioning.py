@@ -50,11 +50,18 @@ def muructl_version() -> str:
     return release + {"alpha": "a", "beta": "b", "rc": "rc"}[kind] + number
 
 
-def wheel_tag() -> str:
-    """The wheel tag of this interpreter and platform, as maturin names it."""
+def abi_tag() -> str:
+    """The ABI tag of this interpreter: cp315, or cp315t for a free-threaded build."""
 
     major, minor = sys.version_info[:2]
-    abi = f"cp{major}{minor}" + ("t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "")
+    return f"cp{major}{minor}" + ("t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "")
+
+
+def wheel_tag(abi: str | None = None) -> str:
+    """The wheel tag of an interpreter, this one unless `abi` names
+    another, and this platform, as maturin names it."""
+
+    abi = abi or abi_tag()
     machine = os.uname().machine
 
     if sys.platform == "darwin":
@@ -62,23 +69,31 @@ def wheel_tag() -> str:
     else:
         platform = f"manylinux_2_28_{'aarch64' if machine in ('aarch64', 'arm64') else machine}"
 
-    return f"cp{major}{minor}-{abi}-{platform}"
+    return f"{abi.rstrip('t')}-{abi}-{platform}"
 
 
-def build_wheel(directory: Path, wheel_version: str) -> Path:
-    """A muru wheel for this interpreter in `directory/wheels`, made from
-    the development checkout's Python sources, the extension this
-    interpreter imports, and a minimal dist-info, so no network and no
-    maturin are needed.
+def build_wheel(
+    directory: Path, wheel_version: str, extension: Path | None = None, abi: str | None = None
+) -> Path:
+    """A muru wheel in `directory/wheels`, made from the development
+    checkout's Python sources, an extension, and a minimal dist-info, so
+    no network and no maturin are needed. Wheels for several interpreters
+    can go into the one directory.
 
-    The extension comes from the running interpreter's installed muru, not
-    the checkout, which holds only the builds `maturin develop` made: a
-    free-threaded pass that installed its own build from a wheel has none
-    of its own there."""
+    Without `extension`, the wheel is for this interpreter, with the
+    extension it imports: its installed muru's, not the checkout's, which
+    holds only the builds `maturin develop` made, and a free-threaded pass
+    that installed its own build from a wheel has none of its own there.
+    With it, the wheel is for the interpreter `abi` names."""
 
-    from muru import _native
+    if extension is None:
+        from muru import _native
 
-    staging = directory / "staging"
+        extension = Path(_native.__file__)
+        abi = abi_tag()
+
+    assert abi is not None
+    staging = directory / "staging" / abi
     package = staging / "muru"
 
     shutil.copytree(
@@ -87,7 +102,7 @@ def build_wheel(directory: Path, wheel_version: str) -> Path:
         ignore=shutil.ignore_patterns("__pycache__", "_native.*.so", "_native.*.pyd"),
     )
 
-    shutil.copy(_native.__file__, package / Path(_native.__file__).name)
+    shutil.copy(extension, package / extension.name)
     dist_info = staging / f"muru-{wheel_version}.dist-info"
     dist_info.mkdir()
     (dist_info / "METADATA").write_text(
@@ -98,8 +113,8 @@ def build_wheel(directory: Path, wheel_version: str) -> Path:
     )
     (dist_info / "RECORD").write_text("")
     wheels = directory / "wheels"
-    wheels.mkdir()
-    wheel = wheels / f"muru-{wheel_version}-{wheel_tag()}.whl"
+    wheels.mkdir(exist_ok=True)
+    wheel = wheels / f"muru-{wheel_version}-{wheel_tag(abi)}.whl"
     subprocess.run(
         [sys.executable, "-m", "zipfile", "-c", str(wheel), str(package), str(dist_info)],
         check=True,

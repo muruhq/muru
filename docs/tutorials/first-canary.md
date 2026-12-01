@@ -13,17 +13,24 @@ and watch the daemon roll it back, then run one of a good release,
 check it yourself on the way, approve its second step and see it
 promoted.
 
-This tutorial carries on from [deploy with the daemon and roll
-back](deploy-and-roll-back.md), in the same `site` directory with the
-same daemon.
+This tutorial uses the `site` directory of [deploy with the daemon and
+roll back](deploy-and-roll-back.md), and its releases.
 
-## Start where you left off
+## Deploy the first release
 
-Start the daemon again if it is not running. It serves `r1`, the release
-the last tutorial rolled back to:
+Start the daemon if it is not running, and, in `site`, deploy `v1`
+again:
 
 ```
 muructl daemon start
+muructl deploy hello v1
+```
+
+```
+muru: release hello@r1 is ready and serving
+```
+
+```
 curl http://127.0.0.1:8080/
 ```
 
@@ -33,7 +40,7 @@ Hello from hello@r1
 
 ## A release with a bug
 
-Make release `v4`, which has a new greeting and a bug that fails one
+Make the release `v4`, which has a new greeting and a bug that fails one
 request in four:
 
 ```
@@ -52,10 +59,11 @@ muructl deploy hello v4 --hold
 ```
 
 ```
-muru: release hello@r4 is ready and held: not serving
-muru: muructl preview hello@r4 opens a preview of it
+muru: release hello@r2 is ready and held: not serving
+muru: muructl preview hello@r2 opens a preview of it
 ```
 
+The daemon numbers the releases of `hello` itself, so `v4` is `r2`.
 Every request still goes to `r1`.
 
 ## Traffic to judge it by
@@ -76,14 +84,14 @@ the same release from one page to the next.
 ## Run the canary
 
 ```
-muructl rollout canary hello@r4 --steps 10,50 --hold 30s
+muructl rollout canary hello@r2 --steps 10,50 --hold 30s
 ```
 
 ```
-muru: rollout 1 of hello@r4 started against r1: step 1 of 2: 10% for 30s
+muru: rollout 1 of hello@r2 started against r1: step 1 of 2: 10% for 30s
 ```
 
-The candidate, `r4`, now gets 10% of the requests, and the release that
+The candidate, `r2`, now gets 10% of the requests, and the release that
 serves, `r1`, is the baseline it is compared with. The plan is to hold
 each step for 30 seconds and go from 10% to 50% and then to all of it.
 Follow the rollout:
@@ -92,7 +100,7 @@ Follow the rollout:
 muructl rollout status hello --wait
 ```
 
-Within seconds, the loop shows a few `Howdy from hello@r4` lines among
+Within seconds, the loop shows a few `Howdy from hello@r2` lines among
 the `Hello from hello@r1` ones, and then the occasional error page:
 
 ```
@@ -110,10 +118,10 @@ muru: rollout 1 rolled_back: gate failed at 10%: 5xx rate 24.53% over the limit 
 ```
 
 The loop is back to `Hello from hello@r1` alone. Of the requests the
-loop made during the canary, only those that drew `r4` and then hit the
+loop made during the canary, only those that drew `r2` and then hit the
 bug failed: a few dozen, where a plain deploy would have failed a quarter
 of everything until someone noticed. The candidate is kept running out
-of traffic, so its log (`muructl logs hello@r4`) can be read, and the
+of traffic, so its log (`muructl logs hello@r2`) can be read, and the
 events have the whole story:
 
 ```
@@ -121,9 +129,9 @@ muructl events
 ```
 
 ```
-    27 09:56:32 notice   rollout.started      hello@r4                 rollout 1 against r1: 10% for 30s, 50% for 30s
-    28 09:56:38 warning  rollout.gate_failed  hello@r4                 step 1 at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%)
-    29 09:56:38 warning  rollout.rolled_back  hello@r4                 rollout 1: gate failed at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%); the candidate is kept for inspection
+    27 09:56:32 notice   rollout.started      hello@r2                 rollout 1 against r1: 10% for 30s, 50% for 30s
+    28 09:56:38 warning  rollout.gate_failed  hello@r2                 step 1 at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%)
+    29 09:56:38 warning  rollout.rolled_back  hello@r2                 rollout 1: gate failed at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%); the candidate is kept for inspection
 ```
 
 A gate only fails when the candidate is worse than the baseline over the
@@ -132,7 +140,7 @@ has gone away, does not roll a candidate back.
 
 ## A good release
 
-Fix the bug in a fifth release, keeping the new greeting:
+Fix the bug in another release, `v5`, keeping the new greeting:
 
 ```
 cp -R v1 v5
@@ -147,11 +155,16 @@ cp -R v1 v5
 muructl deploy hello v5 --hold
 ```
 
+```
+muru: release hello@r3 is ready and held: not serving
+muru: muructl preview hello@r3 opens a preview of it
+```
+
 This time, ask the daemon to wait for your approval before each step
 after the first:
 
 ```
-muructl rollout canary hello@r5 --steps 10,50 --hold 30s --approve-each-step
+muructl rollout canary hello@r3 --steps 10,50 --hold 30s --approve-each-step
 ```
 
 ## Check it yourself
@@ -161,16 +174,16 @@ that carries the release's `Muru-Preview` header goes to that release
 whatever share it has, and `muructl preview --header` prints the header:
 
 ```
-curl -H "$(muructl preview hello@r5 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview hello@r3 --header)" http://127.0.0.1:8080/
 ```
 
 ```
-Howdy from hello@r5
+Howdy from hello@r3
 ```
 
 The header carries the release's ID and a secret the daemon keeps for
 it, so nobody reaches a release by guessing its ID. `muructl preview
-hello@r5` on its own opens the release in a browser, which gets a cookie
+hello@r3` on its own opens the release in a browser, which gets a cookie
 that does the same.
 
 ## Approve the next step
@@ -184,8 +197,8 @@ muructl rollout status hello
 
 ```
 APP              ROLLOUT  CANDIDATE    BASELINE     STATE              TRAFFIC  MESSAGE
-hello            1        r4           r1           rolled_back        0%       gate failed at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%)
-hello            2        r5           r1           awaiting_approval  10%      step 2 of 2: 50% for 30s awaits approval: muructl rollout resume hello
+hello            1        r2           r1           rolled_back        0%       gate failed at 10%: 5xx rate 24.53% over the limit of 1.00% (baseline 0.00%)
+hello            2        r3           r1           awaiting_approval  10%      step 2 of 2: 50% for 30s awaits approval: muructl rollout resume hello
 ```
 
 The candidate keeps its 10% until you decide. Approve the step and
@@ -197,22 +210,28 @@ muructl rollout status hello --wait
 ```
 
 ```
+muru: rollout 2 running: step 2 of 2: 50% for 30s
 muru: rollout 2 running step 2 of 2: 50% for 30s
 muru: rollout 2 promoted: every step passed its gates
 ```
 
 Half the loop's lines say `Howdy` for 30 seconds, and then all of them
-do. The last step passing promoted `r5`: it serves every request, and
+do. The last step passing promoted `r3`: it serves every request, and
 `r1` is kept warm, so `muructl rollout abort`, before the end, or
 `muructl rollback hello`, after it, would still put things back at once.
 
 ## Clean up
 
-Stop the loop with Ctrl-C. When you have finished with the daemon:
+Stop the loop with Ctrl-C. Remove the application, with its releases
+and its data directory, then stop the daemon and everything it runs:
 
 ```
+muructl app remove hello --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 
