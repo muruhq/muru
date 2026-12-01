@@ -134,6 +134,10 @@ releases to it, roll back, and serve a working copy through it.
   a working copy served through the daemon as a detour, changed, broken
   and fixed, then closed.
 
+- [Move to a new Python version](tutorials/a-new-python-version.md):
+  the same source on 3.13 and on the free-threaded 3.14t, side by side,
+  with the traffic moved to the new one and rolled back.
+
 - [The daemon](howto/daemon.md): starting it and deploying
   applications.
 

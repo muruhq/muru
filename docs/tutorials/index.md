@@ -13,6 +13,7 @@ asgi-websockets
 deploy-and-roll-back
 first-canary
 developing-behind-a-daemon
+a-new-python-version
 commands-and-migrations
 a-background-service
 from-gunicorn
