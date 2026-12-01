@@ -210,25 +210,26 @@ impl RunEvents {
             _ => "info",
         };
 
-        let event = {
-            let mut kept = self.kept.lock().expect("run events poisoned");
-            kept.0 += 1;
-            let event = pb::Event {
-                sequence: kept.0,
-                time_unix_ms: time_unix_ms.map_or(now, |happened| happened.min(now)),
-                r#type: kind.to_owned(),
-                subject: subject.to_owned(),
-                level: level.to_owned(),
-                message: message.to_owned(),
-            };
-
-            if kept.1.len() == Self::KEPT {
-                kept.1.pop_front();
-            }
-
-            kept.1.push_back(event.clone());
-            event
+        let mut kept = self.kept.lock().expect("run events poisoned");
+        kept.0 += 1;
+        let event = pb::Event {
+            sequence: kept.0,
+            time_unix_ms: time_unix_ms.map_or(now, |happened| happened.min(now)),
+            r#type: kind.to_owned(),
+            subject: subject.to_owned(),
+            level: level.to_owned(),
+            message: message.to_owned(),
         };
+
+        if kept.1.len() == Self::KEPT {
+            kept.1.pop_front();
+        }
+
+        kept.1.push_back(event.clone());
+
+        // Sent while the sequence is held, so watchers receive events
+        // in their order (issue 1126): one numbered later never
+        // overtakes this one, which a watcher would drop as sent.
 
         let _ = self.sender.send(event);
     }
@@ -2633,6 +2634,50 @@ mod tests {
             [259, 260]
         );
         assert_eq!(events.after(0, 3).len(), 3);
+    }
+
+    #[test]
+    fn events_recorded_from_many_threads_are_sent_in_sequence_order() {
+        // Issue 1126: a watcher drops an event numbered at or below the
+        // last it sent, so events must be sent in their order. Each round
+        // stays within the channel's capacity, so the receiver never lags.
+
+        const THREADS: usize = 16;
+        const EACH: usize = 15;
+        let expected: Vec<u64> = (1..=(THREADS * EACH) as u64).collect();
+
+        for _ in 0..50 {
+            let events = std::sync::Arc::new(RunEvents::default());
+            let mut receiver = events.subscribe();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+
+            let recorders: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let events = std::sync::Arc::clone(&events);
+                    let barrier = std::sync::Arc::clone(&barrier);
+
+                    std::thread::spawn(move || {
+                        barrier.wait();
+
+                        for _ in 0..EACH {
+                            events.record("worker.started", "shop@r1", "info", "started");
+                        }
+                    })
+                })
+                .collect();
+
+            for recorder in recorders {
+                recorder.join().unwrap();
+            }
+
+            let mut received = Vec::new();
+
+            while let Ok(event) = receiver.try_recv() {
+                received.push(event.sequence);
+            }
+
+            assert_eq!(received, expected);
+        }
     }
 
     #[test]
