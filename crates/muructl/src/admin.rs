@@ -11268,14 +11268,35 @@ pub async fn events(
             return print_answer(&answer);
         }
 
-        for event in answer.events {
-            println!("{}", format_event(&event));
+        for line in events_table(&answer.events) {
+            println!("{line}");
         }
 
         return Ok(());
     }
 
     // Followed, each event is a line of its own: JSON lines with --json.
+    // The events stored already are read first, so their rows are sized
+    // as a table, and the live ones keep those widths.
+
+    let backlog = client
+        .list_events(pb::ListEventsRequest { after, limit: 1000 })
+        .await
+        .map_err(explain)?
+        .into_inner()
+        .events;
+    let widths = EventWidths::of(&backlog);
+    let after = backlog.last().map_or(after, |event| event.sequence);
+
+    if json {
+        for event in &backlog {
+            println!("{}", serde_json::to_string(event)?);
+        }
+    } else {
+        for line in events_table(&backlog) {
+            println!("{line}");
+        }
+    }
 
     let mut stream = client
         .watch_events(pb::WatchEventsRequest { after })
@@ -11289,7 +11310,7 @@ pub async fn events(
         if json {
             println!("{}", serde_json::to_string(&event)?);
         } else {
-            println!("{}", format_event(&event));
+            println!("{}", format_event(&event, &widths));
         }
     }
 
@@ -14167,15 +14188,57 @@ fn format_access_line(line: &str, timed: bool) -> String {
     out
 }
 
-fn format_event(event: &pb::Event) -> String {
+/// The widths of the columns of `muructl events`: each as wide as its
+/// widest cell, and no narrower than it always was.
+#[derive(Clone, Copy, Debug)]
+struct EventWidths {
+    sequence: usize,
+    level: usize,
+    kind: usize,
+    subject: usize,
+}
+
+impl EventWidths {
+    /// The widths that fit every one of these events.
+    fn of(events: &[pb::Event]) -> Self {
+        let widest = |cell: fn(&pb::Event) -> usize, least: usize| {
+            events.iter().map(cell).max().unwrap_or(0).max(least)
+        };
+
+        Self {
+            sequence: widest(|event| event.sequence.to_string().len(), 6),
+            level: widest(|event| event.level.chars().count(), 8),
+            kind: widest(|event| event.r#type.chars().count(), 20),
+            subject: widest(|event| event.subject.chars().count(), 24),
+        }
+    }
+}
+
+/// The lines of `muructl events`, each column as wide as its widest cell.
+fn events_table(events: &[pb::Event]) -> Vec<String> {
+    let widths = EventWidths::of(events);
+    events
+        .iter()
+        .map(|event| format_event(event, &widths))
+        .collect()
+}
+
+fn format_event(event: &pb::Event, widths: &EventWidths) -> String {
     // Section 11.8: a short clock is the reader's local time (issue 625);
     // `--json` keeps the full UTC time.
 
     let at = std::time::UNIX_EPOCH + Duration::from_millis(event.time_unix_ms);
     let clock = muru_common::log::clock(at);
     let time = clock.split('.').next().unwrap_or_default();
+    let EventWidths {
+        sequence,
+        level,
+        kind,
+        subject,
+    } = *widths;
+
     format!(
-        "{:>6} {time} {:<8} {:<20} {:<24} {}",
+        "{:>sequence$} {time} {:<level$} {:<kind$} {:<subject$} {}",
         event.sequence, event.level, event.r#type, event.subject, event.message
     )
 }
@@ -15100,6 +15163,32 @@ tls = { ca = "ca.pem" }
             assert_eq!(row.find("/Users/you/site"), Some(source), "{lines:#?}");
             assert!(row[..disk].ends_with(" 4.0KB"), "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn the_events_columns_fit_the_longest_kind() {
+        let event = |sequence: u64, kind: &str| pb::Event {
+            sequence,
+            time_unix_ms: 1_700_000_000_000,
+            r#type: kind.to_owned(),
+            subject: "shop@r1".to_owned(),
+            level: "info".to_owned(),
+            message: "a message".to_owned(),
+        };
+        let lines = super::events_table(&[
+            event(9, "release.ready"),
+            event(10, "traffic_policy.release_unavailable"),
+            event(1234567, "release.ready"),
+        ]);
+        let column = lines[0].find("shop@r1").unwrap();
+
+        for line in &lines {
+            assert_eq!(line.find("shop@r1"), Some(column), "{lines:#?}");
+            assert_eq!(line.find("a message"), lines[0].find("a message"));
+        }
+
+        assert!(lines[0].starts_with("      9 "), "{lines:#?}");
+        assert!(lines[2].starts_with("1234567 "), "{lines:#?}");
     }
 
     #[test]
