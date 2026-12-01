@@ -222,9 +222,16 @@ muru: busy@r2 default unpinned; the autoscaler decides again
 
 ## Clean up
 
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
+
 ```
+muructl app remove busy --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

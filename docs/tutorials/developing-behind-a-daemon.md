@@ -21,7 +21,7 @@ As in the deploy tutorial, a release is a source directory, here `v1`,
 sharing the project's virtualenv:
 
 ```
-mkdir site && cd site
+mkdir welcome && cd welcome
 uv init --bare
 uv venv
 mkdir v1
@@ -64,9 +64,9 @@ muructl daemon start
 muru: daemon started (pid 94392), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
-If the daemon is already running, from the deploy tutorial, add
-`--restart` to the `daemon config set` command, which restarts it with
-the new setting while its releases keep serving.
+If the daemon is already running, add `--restart` to the `daemon
+config set` command, which restarts it with the new setting while its
+releases keep serving.
 
 ## Deploy the release
 
@@ -122,9 +122,9 @@ muru: development mode: error pages show tracebacks, no releases are kept, the r
 muru: toolbar on: the edge inserts it into HTML pages, with each request's record under /_muru/toolbar/
 muru: dashboard on http://127.0.0.1:56653/
 ...
-muru: muructl commands run from /Users/you/site/work reach this run
+muru: muructl commands run from /Users/you/welcome/work reach this run
 muru: opened http://localhost:8080/ in preview of welcome@dev-03ba
-muru: watching /Users/you/site/work for changes to **/*.py
+muru: watching /Users/you/welcome/work for changes to **/*.py
 ```
 
 The daemon opened the detour as a release of `welcome` with the ID
@@ -141,7 +141,7 @@ Served by welcome@dev-03ba
 
 with the toolbar's badge in the bottom right corner, which says
 `detour: preview`. Every other client still gets the release you
-deployed. In another terminal, in `site/work`:
+deployed. In another terminal, in `welcome/work`:
 
 ```
 curl http://127.0.0.1:8080/
@@ -194,7 +194,7 @@ muructl detour list
 
 ```
 APP      RELEASE   LABEL  PID    TRAFFIC  SINCE  DIRECTORY
-welcome  dev-03ba  -      94418  preview  7s     /Users/you/site/work
+welcome  dev-03ba  -      94418  preview  7s     /Users/you/welcome/work
 ```
 
 ## Change the code
@@ -209,7 +209,7 @@ Change `work/app.py` so that it greets whoever the query string names:
 When you save the file the run reloads, and its terminal says so:
 
 ```
-muru: reloading, /Users/you/site/work/app.py changed
+muru: reloading, /Users/you/welcome/work/app.py changed
 muru.host[94570]: preloaded app:application in 2 ms
 muru.host[94570]: app:application is served as WSGI
 muru.host[94570]: worker 0 started as pid 94571
@@ -247,7 +247,7 @@ Reason      app_error
 Request id  01M8R9H6T20CG7KGH7MKMTYQK0
 
 Traceback (most recent call last):
-  File "/Users/you/site/work/app.py", line 20, in application
+  File "/Users/you/welcome/work/app.py", line 20, in application
     greeting = f"Welcome, {escape(query['name'][0])}"
                                   ~~~~~^^^^^^^^
 KeyError: 'name'
@@ -260,7 +260,7 @@ request's line:
 ```
 muru.worker[0]: ERROR muru: the application raised an exception
 muru.worker[0]: Traceback (most recent call last):
-muru.worker[0]:   File "/Users/you/site/work/app.py", line 20, in application
+muru.worker[0]:   File "/Users/you/welcome/work/app.py", line 20, in application
 muru.worker[0]:     greeting = f"Welcome, {escape(query['name'][0])}"
 muru.worker[0]:                                   ~~~~~^^^^^^^^
 muru.worker[0]: KeyError: 'name'
@@ -297,14 +297,15 @@ muructl events
 ```
 
 ```
-     8 18:53:46 info     detour.opened        welcome@dev-03ba         detour welcome@dev-03ba opened by the development run with pid 94418 in /Users/you/site/work, taking preview
-     9 18:54:02 info     detour.closed        welcome@dev-03ba         detour welcome@dev-03ba of the development run with pid 94418 in /Users/you/site/work closed: its run went away
+     8 18:53:46 info     detour.opened        welcome@dev-03ba         detour welcome@dev-03ba opened by the development run with pid 94418 in /Users/you/welcome/work, taking preview
+     9 18:54:02 info     detour.closed        welcome@dev-03ba         detour welcome@dev-03ba of the development run with pid 94418 in /Users/you/welcome/work closed: its run went away
 ```
 
 The change is still only in `work`. Deploying it is a release like any
-other:
+other, from the project directory:
 
 ```
+cd ..
 muructl deploy welcome work
 ```
 
@@ -314,12 +315,16 @@ muru: release welcome@r2 is ready and serving
 
 ## Clean up
 
-Stop the daemon and everything it runs:
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
 
 ```
+muructl app remove welcome --data --yes
 muructl daemon stop --shutdown
 ```
 
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 Detours stay on in the daemon's configuration for the next time.
 
 ## From here

@@ -164,7 +164,20 @@ muru: release legacy@r1 is stopped
 The daemon stopped taking requests for it, waited for those in flight,
 and sent gunicorn the signal its profile names, after which gunicorn
 shut its workers down as it always does; its log ends with
-`Shutting down: Master`. Stop the loop with Ctrl-C.
+`Shutting down: Master`.
+
+## Clean up
+
+Stop the loop with Ctrl-C. Remove the application, with its releases
+and its data directory, then stop the daemon and everything it runs:
+
+```
+muructl app remove legacy --data --yes
+muructl daemon stop --shutdown
+```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

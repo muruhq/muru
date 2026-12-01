@@ -56,11 +56,10 @@ the daemon's own configuration. Save this as `node.toml`:
 :language: toml
 ```
 
-The daemon reads its listeners when it starts, so stop the one from
-the earlier tutorials and start it with this file:
+The daemon reads its listeners when it starts. If it is running, stop
+it with `muructl daemon stop --shutdown`, then start it with this file:
 
 ```
-muructl daemon stop --shutdown
 muructl daemon start --config node.toml
 ```
 
@@ -209,14 +208,19 @@ the shop's release, as one file to keep.
 
 ## Clean up
 
+Everything this tutorial deployed and applied is in the daemon's
+`default` deployment, since neither the commands nor the files named
+another. Remove it, with the shop's data directory, then stop the
+daemon and everything it runs:
+
 ```
+muructl deployment remove default --data --yes
 muructl daemon stop --shutdown
 ```
 
-The next `muructl daemon start` without `--config` uses the default
-listener, plain HTTP on port 8080, but keeps the hosts and routes you
-applied. `muructl apply --prune` with a file that leaves them out
-removes them.
+The shop, its release, the three hosts, their routes and the upstream
+go. The next `muructl daemon start` without `--config` uses the default
+listener, plain HTTP on port 8080.
 
 ## From here
 

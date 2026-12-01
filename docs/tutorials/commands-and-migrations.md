@@ -180,7 +180,11 @@ RUN    COMMAND     RELEASE  TRIGGER              STARTED              STATE
 1      migrate     r1       manual               2026-11-02T10:01:31Z exited with status 0 after 19ms
 ```
 
-and `muructl release show catalog@r2` lists the gate the release passed:
+Run numbers count the runs of every application the daemon has had, so
+yours are higher if an earlier tutorial ran a command. Where a command
+below names a run, use the number your daemon printed.
+
+`muructl release show catalog@r2` lists the gate the release passed:
 
 ```
 gate migrate before_fork passed 2026-11-02T10:02:16Z, run 3
@@ -443,9 +447,16 @@ daemon is running is not made up later.
 
 ## Clean up
 
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
+
 ```
+muructl app remove catalog --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

@@ -59,19 +59,17 @@ def test_the_first_canary_tutorial(tmp_path: Path) -> None:
     daemon = start_daemon(tmp_path / "daemon")
 
     try:
-        # Where the deploy tutorial left off: r1 serving after r2 failed
-        # and r3 was rolled back.
+        # The first release, deployed again from the deploy tutorial's
+        # site directory.
 
-        daemon.deploy("hello", releases / "v1")
-        daemon.muructl("deploy", "hello", str(releases / "v2"), check=False)
-        daemon.muructl("deploy", "hello", str(releases / "v3"))
-        daemon.muructl("rollback", "hello")
+        out = daemon.deploy("hello", releases / "v1")
+        assert out == "muru: release hello@r1 is ready and serving"
         assert greetings(daemon) == {"Hello from hello@r1\n"}
 
         # A release with a bug, held out of traffic.
 
         held = daemon.muructl("deploy", "hello", str(releases / "v4"), "--hold").stdout
-        assert held.strip() == "muru: release hello@r4 is ready and held: not serving"
+        assert held.strip() == "muru: release hello@r2 is ready and held: not serving"
         assert greetings(daemon) == {"Hello from hello@r1\n"}
 
         # Its canary is rolled back by the error rate gate, long before
@@ -79,13 +77,13 @@ def test_the_first_canary_tutorial(tmp_path: Path) -> None:
 
         with loop(daemon) as bodies:
             started = daemon.muructl(
-                "rollout", "canary", "hello@r4", "--steps", "10,50", "--hold", "30s"
+                "rollout", "canary", "hello@r2", "--steps", "10,50", "--hold", "30s"
             ).stdout
-            assert "rollout 1 of hello@r4 started against r1: step 1 of 2: 10% for 30s" in started
+            assert "rollout 1 of hello@r2 started against r1: step 1 of 2: 10% for 30s" in started
             followed = daemon.muructl("rollout", "status", "hello", "--wait").stdout
 
         assert "rollout 1 rolled_back: gate failed at 10%: 5xx rate" in followed
-        assert b"Howdy from hello@r4\n" in bodies
+        assert b"Howdy from hello@r2\n" in bodies
         assert any(body.startswith(b"500 Internal Server Error") for body in bodies)
         assert "rollout.gate_failed" in daemon.events()
         assert greetings(daemon) == {"Hello from hello@r1\n"}
@@ -99,7 +97,7 @@ def test_the_first_canary_tutorial(tmp_path: Path) -> None:
             daemon.muructl(
                 "rollout",
                 "canary",
-                "hello@r5",
+                "hello@r3",
                 "--steps",
                 "10,50",
                 "--hold",
@@ -108,8 +106,8 @@ def test_the_first_canary_tutorial(tmp_path: Path) -> None:
                 "20",
                 "--approve-each-step",
             )
-            preview = daemon.request("/", headers=daemon.preview_header("hello@r5"))
-            assert preview.body == b"Howdy from hello@r5\n"
+            preview = daemon.request("/", headers=daemon.preview_header("hello@r3"))
+            assert preview.body == b"Howdy from hello@r3\n"
 
             deadline = time.monotonic() + 30
             status = ""
@@ -123,6 +121,6 @@ def test_the_first_canary_tutorial(tmp_path: Path) -> None:
             followed = daemon.muructl("rollout", "status", "hello", "--wait").stdout
 
         assert "rollout 2 promoted: every step passed its gates" in followed
-        assert greetings(daemon) == {"Howdy from hello@r5\n"}
+        assert greetings(daemon) == {"Howdy from hello@r3\n"}
     finally:
         daemon.stop()

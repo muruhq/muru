@@ -65,14 +65,6 @@ muructl daemon start
 muru: daemon started (pid 41560), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
-With no hosts declared, the daemon serves one application, and refuses
-to deploy a second. If it still serves `hello` from the deploy tutorial,
-remove that first, with its releases:
-
-```
-muructl app remove hello --yes
-```
-
 Deploy the project as the application `versions`:
 
 ```
@@ -285,11 +277,16 @@ rollback would take you back to it.
 
 ## Clean up
 
-When you have finished with the daemon:
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
 
 ```
+muructl app remove versions --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

@@ -99,10 +99,10 @@ muructl logs reports
 ```
 
 ```
-muru.worker[0]:   File "/home/you/reports/report.py", line 14, in summarise
-muru.worker[0]:     total += row * row % 7
-muru.worker[0]:     ^^^^^
-muru.worker[0]: muru.RequestTimeout
+2026-11-02T10:31:31.284Z muru.worker[0]:   File "/Users/you/reports/report.py", line 14, in summarise
+2026-11-02T10:31:31.284Z muru.worker[0]:     total += row * row % 7
+2026-11-02T10:31:31.284Z muru.worker[0]:     ^^^^^
+2026-11-02T10:31:31.284Z muru.worker[0]: muru.RequestTimeout
 ```
 
 An application that wants to answer for itself can catch
@@ -128,13 +128,13 @@ how long it has been running, and where it is now:
 ```
 muru-app-2 in worker 0:
   serving GET /report?months=6 for 1.5 s (request 01M6111F89VA1Y37K66FTQF77W)
-  File "/home/you/reports/.venv/lib/python3.14/site-packages/muru/_pool.py", line 20, in serve_jobs
+  File "/Users/you/Library/Application Support/muru/runtime/1.0.0/cp314/muru/_pool.py", line 30, in serve_jobs
     serve()
-  File "/home/you/reports/report.py", line 29, in application
+  File "/Users/you/reports/report.py", line 29, in application
     body = build_report(months)
-  File "/home/you/reports/report.py", line 21, in build_report
+  File "/Users/you/reports/report.py", line 21, in build_report
     return f"{months} months: {summarise(rows)}\n"
-  File "/home/you/reports/report.py", line 14, in summarise
+  File "/Users/you/reports/report.py", line 14, in summarise
     total += row * row % 7
 ```
 
@@ -175,9 +175,16 @@ release that serves real traffic is safe. Stop the loop with Ctrl-C.
 
 ## Clean up
 
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
+
 ```
+muructl app remove reports --data --yes
 muructl daemon stop --shutdown
 ```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

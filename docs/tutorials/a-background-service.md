@@ -406,12 +406,16 @@ deploy.
 
 ## Clean up
 
-Stop the daemon and everything it runs:
+Remove the application, with its releases and its data directory, then
+stop the daemon and everything it runs:
 
 ```
+muructl app remove jobs --data --yes
 muructl daemon stop --shutdown
 ```
 
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 The store and its key stay in the daemon's configuration and state for
 the next time.
 
