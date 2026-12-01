@@ -7,6 +7,7 @@
 pub mod build;
 pub mod interpreter;
 pub mod probe;
+pub mod record;
 pub mod resolve;
 pub mod runtime;
 pub mod specifier;
@@ -15,6 +16,7 @@ pub mod uv;
 pub use build::{Build, BuildError};
 pub use interpreter::{Python, Request, Source};
 pub use probe::{Probe, ProbeError};
+pub use record::Record;
 pub use resolve::{Chosen, Inputs, Mode, ResolveError, Resolved, resolve};
 pub use runtime::{How, Provided, RuntimeError};
 pub use specifier::{SpecifierSet, Version};

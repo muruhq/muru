@@ -2006,6 +2006,26 @@ impl StartContext {
         .map_err(|error| error.to_string())?;
 
         outcome?;
+
+        // Issue 1105: the record of the build, a deployment one, owned
+        // by the release's user as the environment is.
+
+        let record = muru_provision::Record::new(
+            muru_provision::record::Kind::Deployment,
+            &muru_provision::runtime::pep440(env!("CARGO_PKG_VERSION")),
+            &spec.source,
+            None,
+        );
+        record.write(&environment).map_err(|error| {
+            format!("recording the build in {}: {error}", environment.display())
+        })?;
+
+        if let Some(identity) = identity {
+            let path = muru_provision::record::path(&environment);
+            std::os::unix::fs::chown(&path, Some(identity.uid), Some(identity.gid))
+                .map_err(|error| format!("owning {}: {error}", path.display()))?;
+        }
+
         self.events.emit(
             "release.built",
             &subject,
