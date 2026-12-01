@@ -102,7 +102,8 @@ PID    ROLE           WHAT                          UP    CPU      RSS   REQ/S  
 - **`muructl serve`** runs one application in a container. As under
   `muructl run`, one process holds the controller and the edge, here set
   for production, with the probes and metrics on a port of their own.
-  [In a container](../howto/containers.md) describes it.
+  [Serve your app in a container](../tutorials/serving-in-a-container.md)
+  starts here, and [In a container](../howto/containers.md) describes it.
 
 ## Releases
 

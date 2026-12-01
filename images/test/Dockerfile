@@ -2,7 +2,8 @@
 # specification section 15.2, the requires_docker marker): muructl and the
 # runtime library built from the working tree, with the fixture applications,
 # on a plain Python image. tests/integration/test_containers.py builds it
-# from the repository root; nothing else uses it.
+# from the repository root, and test_tutorial_serving_in_a_container.py
+# takes muructl and the runtime library's wheel from it.
 
 FROM python:3.13-slim-bookworm AS build
 
@@ -39,8 +40,10 @@ FROM python:3.13-slim-bookworm
 RUN useradd --system --no-create-home --shell /usr/sbin/nologin muru
 
 COPY --from=build /src/target/debug/muructl /usr/local/bin/muructl
+# The wheel stays in /wheels, where the tutorial test's image unpacks it
+# as the runtime library.
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl && rm -rf /wheels
+RUN pip install --no-cache-dir /wheels/*.whl
 COPY tests/fixtures/apps /apps
 COPY tests/fixtures/projects /projects
 WORKDIR /apps

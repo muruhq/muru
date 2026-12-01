@@ -317,6 +317,10 @@ On a server:
 
 In a container:
 
+- [Serve your app in a container](tutorials/serving-in-a-container.md):
+  an image under Docker and Compose, its health check, a clean stop and
+  a new version.
+
 - [In a container](howto/containers.md): an image with `muructl serve`
   as its main process.
 

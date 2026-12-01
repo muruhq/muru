@@ -1,0 +1,9 @@
+services:
+  hello:
+    build: .
+    image: hello
+    ports: ["8080:8080"]
+    environment:
+      MURU_SERVE_PROCESSES: "2"
+    read_only: true
+    tmpfs: ["/run/muru:uid=10001,gid=0,mode=0770", /tmp]
