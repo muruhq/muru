@@ -11248,18 +11248,33 @@ pub(crate) fn format_time(unix_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Show or follow the events.
+/// Show or follow the events: the newest `tail` of them, or with
+/// `after` the first `tail` after that sequence number.
 pub async fn events(
     follow: bool,
-    after: u64,
+    after: Option<u64>,
+    tail: u32,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
 
     if !follow {
+        let request = match after {
+            Some(after) => pb::ListEventsRequest {
+                after,
+                limit: tail,
+                last: 0,
+            },
+            None => pb::ListEventsRequest {
+                after: 0,
+                limit: 0,
+                last: tail,
+            },
+        };
+
         let answer = client
-            .list_events(pb::ListEventsRequest { after, limit: 200 })
+            .list_events(request)
             .await
             .map_err(explain)?
             .into_inner();
@@ -11279,8 +11294,13 @@ pub async fn events(
     // The events stored already are read first, so their rows are sized
     // as a table, and the live ones keep those widths.
 
+    let after = after.unwrap_or(0);
     let backlog = client
-        .list_events(pb::ListEventsRequest { after, limit: 1000 })
+        .list_events(pb::ListEventsRequest {
+            after,
+            limit: 1000,
+            last: 0,
+        })
         .await
         .map_err(explain)?
         .into_inner()

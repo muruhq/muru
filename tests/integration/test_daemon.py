@@ -14,10 +14,12 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 import tomllib
+from contextlib import closing
 from pathlib import Path
 
 from support import instances
@@ -48,6 +50,36 @@ def test_status_before_any_release(daemon: Daemon) -> None:
     assert record["state_dir"] == str(daemon.base / "state")
     assert record["admin"]["path"] == str(daemon.run_dir / "admin.sock")
     assert record["listeners"][0]["bound"] == f"127.0.0.1:{daemon.port}"
+
+
+def test_events_shows_the_newest_and_after_0_the_oldest_kept(daemon: Daemon) -> None:
+    # Issue 1119: past 200 events, `muructl events` shows the newest 200
+    # and `--after 0` lists forward from the oldest kept. The events are
+    # written into the store, which the daemon reads them from.
+
+    now = int(time.time() * 1000)
+    fillers = [(now, f"filler {number}") for number in range(250)]
+
+    with closing(sqlite3.connect(daemon.base / "state" / "muru.sqlite")) as connection:
+        with connection:
+            connection.executemany(
+                "INSERT INTO events (time_unix_ms, type, subject, level, message) "
+                "VALUES (?, 'test.filler', 'daemon', 'info', ?)",
+                fillers,
+            )
+
+    def sequences(*arguments: str) -> list[int]:
+        answer = json.loads(daemon.muructl("events", "--json", *arguments).stdout)
+        return [event["sequence"] for event in answer["events"]]
+
+    newest = sequences()
+    assert len(newest) == 200 and newest == sorted(newest)
+    assert newest[0] > 1
+    assert "filler 249" in daemon.muructl("events", "-n", "3").stdout
+
+    oldest = sequences("--after", "0")
+    assert len(oldest) == 200 and oldest[0] == 1
+    assert sequences("--after", "0", "--tail", "5") == [1, 2, 3, 4, 5]
 
 
 def test_deploy_serves_and_records_the_release(daemon: Daemon) -> None:

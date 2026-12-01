@@ -247,6 +247,23 @@ impl RunEvents {
             .collect()
     }
 
+    /// The newest `count` events kept after a sequence number, oldest
+    /// first.
+    pub fn latest(&self, after: u64, count: usize) -> Vec<pb::Event> {
+        let kept = self.kept.lock().expect("run events poisoned");
+        let mut events: Vec<pb::Event> = kept
+            .1
+            .iter()
+            .rev()
+            .take_while(|event| event.sequence > after)
+            .take(count)
+            .cloned()
+            .collect();
+
+        events.reverse();
+        events
+    }
+
     /// Watch for events from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<pb::Event> {
         self.sender.subscribe()
@@ -2397,9 +2414,15 @@ impl Admin for Service {
             request.limit as usize
         };
 
-        Ok(Response::new(pb::ListEventsResponse {
-            events: self.state.events.after(request.after, limit),
-        }))
+        let events = if request.last > 0 {
+            self.state
+                .events
+                .latest(request.after, request.last as usize)
+        } else {
+            self.state.events.after(request.after, limit)
+        };
+
+        Ok(Response::new(pb::ListEventsResponse { events }))
     }
 
     async fn watch_events(
@@ -2592,6 +2615,28 @@ mod tests {
             [259, 260]
         );
         assert_eq!(events.after(0, 3).len(), 3);
+    }
+
+    #[test]
+    fn the_newest_events_kept_are_listed_oldest_first() {
+        let events = RunEvents::default();
+
+        for index in 0..250 {
+            events.record("worker.started", "shop@r1", "info", &format!("{index}"));
+        }
+
+        let sequences = |kept: Vec<super::pb::Event>| -> Vec<u64> {
+            kept.iter().map(|event| event.sequence).collect()
+        };
+        assert_eq!(
+            sequences(events.latest(0, 200)),
+            (51..=250).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            sequences(events.latest(245, 200)),
+            (246..=250).collect::<Vec<u64>>()
+        );
+        assert!(events.latest(250, 200).is_empty());
     }
 
     #[test]

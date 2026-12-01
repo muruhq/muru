@@ -576,6 +576,7 @@ impl Installation {
         within(live.client.list_events(pb::ListEventsRequest {
             after: 0,
             limit: EVERY_EVENT,
+            last: 0,
         }))
         .await
         .map(|answer| answer.events)

@@ -1484,7 +1484,8 @@ message Worker {
 
 message ListEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
-  uint32 limit = 2;
+  uint32 limit = 2;                 // the first this many after it, 100 when 0
+  uint32 last = 3;                  // when set, the newest this many after it instead
 }
 
 message ListEventsResponse {

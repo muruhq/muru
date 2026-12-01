@@ -2383,11 +2383,18 @@ impl Admin for Service {
         } else {
             request.limit as usize
         };
-        let events = self
-            .handle
-            .store
-            .events_after(request.after, limit)
-            .map_err(internal)?;
+        let store = &self.handle.store;
+
+        // The newest when a count of them is asked for, as a log's tail
+        // reads; otherwise the first after the sequence, to page forward.
+
+        let events = if request.last > 0 {
+            store.events_latest(request.after, request.last as usize)
+        } else {
+            store.events_after(request.after, limit)
+        }
+        .map_err(internal)?;
+
         Ok(Response::new(pb::ListEventsResponse {
             events: events.into_iter().map(event_message).collect(),
         }))
