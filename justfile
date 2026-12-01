@@ -119,6 +119,12 @@ docs-latex:
 docs-linkcheck:
     uv run sphinx-build -b linkcheck docs docs/_build/linkcheck
 
+# A page renamed or removed stays in docs/_build until it is cleaned, as do
+# the docs' own extensions' bytecode.
+# Remove the documentation build output, for a build from nothing.
+docs-clean:
+    rm -rf docs/_build docs/_ext/__pycache__
+
 # Build the documentation and open it in the browser.
 docs-open: docs
     #!/usr/bin/env bash
