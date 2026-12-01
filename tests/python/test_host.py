@@ -1817,3 +1817,109 @@ def test_a_replacement_nobody_acknowledges_takes_the_path_the_edge_has(
             held.close()
 
         instance.drop_supervisor()
+
+
+# Issue 1128: a worker started again after a crash is routed to only once
+# it has reported, and one that never reports is killed as a failed start.
+
+
+def report_lines(instance: host.Host, pid: int, *lines: dict[str, Any]) -> None:
+    """Have the worker with this pid write these lines on its report pipe."""
+
+    read_end, write_end = os.pipe()
+    instance.reports[read_end] = pid
+
+    try:
+        os.write(write_end, b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+        instance.read_report(read_end)
+    finally:
+        del instance.reports[read_end]
+        os.close(read_end)
+        os.close(write_end)
+
+
+def test_a_worker_started_again_after_a_crash_is_routed_to_once_it_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch)
+
+    # The crash takes the worker out of routing at once.
+
+    exits(monkeypatch, (states[0].pid, signal.SIGKILL))
+    instance.reap()
+    assert instance.routed[0] is None and instance.routed[1] == "w1.sock"
+    assert [message["sockets"] for message in sent if message.get("type") == "workers"] == [
+        ["w1.sock"]
+    ]
+
+    # Started again on a socket of the next generation, and out of
+    # routing until it reports.
+
+    instance.restart_after[0] = 0.0
+    instance.restart_due()
+    ((index, pid),) = forks
+    assert index == 0 and instance.generation[0] == 1 and 0 in instance.starting
+    assert instance.states[pid].path == "w0-g1.sock" and instance.routed[0] is None
+
+    # An event or the interfaces it settled say nothing of its serving.
+
+    report_lines(
+        instance,
+        pid,
+        {"interfaces": {"": "wsgi"}},
+        {"event": "worker.note", "level": "info", "message": "hello"},
+    )
+    assert not instance.states[pid].ready and instance.routed[0] is None
+
+    # Its first status line does.
+
+    report_lines(instance, pid, {"requests": 0, "in_flight": 0})
+    assert instance.states[pid].ready and instance.routed[0] == "w0-g1.sock"
+    assert 0 not in instance.starting
+    assert sent[-1]["type"] == "workers" and sorted(sent[-1]["sockets"]) == [
+        "w0-g1.sock",
+        "w1.sock",
+    ]
+
+
+def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch)
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, signum: signals.append((pid, signum)))
+    exits(monkeypatch, (states[0].pid, signal.SIGKILL))
+    instance.reap()
+    instance.restart_after[0] = 0.0
+    instance.restart_due()
+    ((_index, pid),) = forks
+    state = instance.states[pid]
+
+    # Within the timeout it is left alone, however quiet.
+
+    now = time.monotonic()
+    instance.check_start(state, now)
+    assert signals == []
+
+    # Past it, its stacks are asked for, and a moment later it is killed.
+
+    started = state.started_at
+    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.1)
+    assert signals == [(pid, signal.SIGQUIT)]
+    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.5)
+    assert signals == [(pid, signal.SIGQUIT)]
+    instance.check_start(
+        state, started + host.WORKER_START_TIMEOUT_SECONDS + host.START_KILL_SECONDS + 0.2
+    )
+    assert signals == [(pid, signal.SIGQUIT), (pid, signal.SIGKILL)]
+
+    # Its exit is a start that failed, however long it took, and it is
+    # started again.
+
+    instance.spawned_at[pid] = 0.0
+    exits(monkeypatch, (pid, signal.SIGKILL))
+    instance.reap()
+    assert instance.start_failures[0] == 1
+    assert sent[-1]["kind"] == "worker.exited" and sent[-1]["reason"] == "start_failed"
+    assert "did not report within the start timeout" in str(sent[-1]["message"])
+    assert 0 in instance.restart_after

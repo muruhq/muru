@@ -270,6 +270,22 @@ call that never returns. The [worker recycling guide](recycling.md)
 describes the replacement itself, which is the same path a recycled
 worker takes.
 
+## Starting a worker
+
+A worker takes requests once it has said it is ready, which it does as
+soon as it serves: after the `post_fork` and `on_ready` hooks, the
+application's factory and lifespan startup. A worker started in place of
+one that crashed, a replacement and a worker a scale-out adds each
+listen on a socket of their own, and the edge is given that socket only
+then, so no request waits on a worker that is still starting.
+
+A worker that has not said it is ready within 120 seconds of its start,
+the time a release is given to start, has its threads' stacks written to
+the log and is killed, with a `worker.exited` event whose reason is
+`start_failed`. It is started again, and counts as a failed start, as a
+worker that exits as it starts does: three in a row stop the release,
+or give up a worker of an [optional group](worker-groups.md).
+
 ## Stopping a worker
 
 Every worker stops the same way, whether its release is drained, rolled

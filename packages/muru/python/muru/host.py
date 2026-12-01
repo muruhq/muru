@@ -178,6 +178,14 @@ WORKER_OOM_SCORE_ADJ = 500
 
 STARTUP_WINDOW_SECONDS = 5.0
 
+# Section 7.6 (issue 1128): how long a worker has from its fork to its
+# first status report, the time the daemon gives a release's host to be
+# ready; one that has not reported by then has its stacks written to the
+# log and is killed this much later, as a start that failed.
+
+WORKER_START_TIMEOUT_SECONDS = 120.0
+START_KILL_SECONDS = 1.0
+
 # Consecutive start failures of one worker before the host gives up.
 
 MAX_START_FAILURES = 3
@@ -1307,6 +1315,13 @@ class WorkerState:
 
     queued: bool = False
 
+    # Section 7.6 (issue 1128): when a worker that did not report within
+    # the start timeout is killed, once its stacks have been asked for,
+    # and whether it has been.
+
+    start_kill_at: float | None = None
+    start_killed: bool = False
+
 
 @dataclass
 class PastDeadline:
@@ -1631,8 +1646,11 @@ class Host:
 
         self.restart: RestartAll | None = None
 
-        # Section 7.4: indices forked by a scale-out and not yet ready, and
-        # indices a scale-in emptied, to be used again by the next one.
+        # Section 7.4: indices forked and not yet ready, which enter routing
+        # at their first report (a scale-out, an optional group's worker, a
+        # worker started again after a crash, a replacement forked after
+        # its predecessor stopped), and indices a scale-in emptied, to be
+        # used again by the next one.
 
         self.starting: set[int] = set()
         self.retired: set[int] = set()
@@ -1825,8 +1843,9 @@ class Host:
     def spawn(self, index: int, replacing: bool = False) -> int:
         """Fork one worker and return its pid. The child never returns.
 
-        A worker that is not a replacement is routed to at once; a
-        replacement enters routing when its first report arrives.
+        A worker of the first fork is routed to at once; any other, a
+        replacement or a worker started again, enters routing when its
+        first status report arrives.
         """
 
         threads = preload.thread_count()
@@ -4136,6 +4155,7 @@ class Host:
             return
 
         measured = False
+        status = False
 
         for line in data.splitlines():
             try:
@@ -4204,6 +4224,7 @@ class Host:
 
                 continue
 
+            status = True
             state.last_report_at = time.monotonic()
             state.requests = int(report.get("requests", state.requests))
             state.modules = int(report.get("modules", state.modules))
@@ -4237,7 +4258,11 @@ class Host:
                     if key in report
                 }
 
-        if not state.ready:
+        # Issue 1128: a worker is ready at its first status line, which its
+        # native report thread writes once it serves; an event or the
+        # interfaces it settled come before that and say nothing of it.
+
+        if status and not state.ready:
             state.ready = True
             self.worker_ready(state)
 
@@ -4549,6 +4574,9 @@ class Host:
         for state in list(self.states.values()):
             self.raise_past_deadline(state, now)
 
+            if not state.ready and not state.replaced:
+                self.check_start(state, now)
+
             if state.replaced or state.index in self.replacing or not state.ready:
                 continue
 
@@ -4610,6 +4638,32 @@ class Host:
 
         for pending in list(self.pending.values()):
             self.finish_if_answered(pending, expired=now >= pending.deadline)
+
+    def check_start(self, state: WorkerState, now: float) -> None:
+        """Kill a worker that has not reported within the start timeout (issue 1128).
+
+        Its threads' stacks go to the log first, on SIGQUIT, which
+        faulthandler answers with no GIL, and it is killed a moment
+        later. reap() counts the exit as a start that failed and starts
+        the worker again, until it has failed too many times in a row.
+        """
+
+        if state.start_kill_at is None:
+            if now - state.started_at <= WORKER_START_TIMEOUT_SECONDS:
+                return
+
+            log(
+                f"worker {self.worker_name(state.index)} (pid {state.pid}) did not report "
+                f"within the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s; "
+                "writing its stacks to the log and killing it"
+            )
+            self.signal(state.pid, signal.SIGQUIT)
+            state.start_kill_at = now + START_KILL_SECONDS
+            return
+
+        if not state.start_killed and now >= state.start_kill_at:
+            state.start_killed = True
+            self.signal(state.pid, signal.SIGKILL)
 
     def replace(
         self,
@@ -5652,9 +5706,14 @@ class Host:
 
             # A worker that dies at once, again and again, is a release that
             # cannot start (a failing factory or hook): give up rather than
-            # fork it forever.
+            # fork it forever. One killed for not reporting within the start
+            # timeout failed to start however long it took (issue 1128).
 
-            if status != 0 and time.monotonic() - spawned_at < STARTUP_WINDOW_SECONDS:
+            timed_out = gone is not None and gone.start_kill_at is not None
+
+            if status != 0 and (
+                timed_out or time.monotonic() - spawned_at < STARTUP_WINDOW_SECONDS
+            ):
                 self.start_failures[index] = self.start_failures.get(index, 0) + 1
 
                 if self.start_failures[index] >= MAX_START_FAILURES:
@@ -5700,11 +5759,27 @@ class Host:
             else:
                 self.start_failures[index] = 0
 
+            # Issue 1128: the worker leaves routing until the one started in
+            # its place has reported, on a socket of its own.
+
+            if self.routed.get(index) is not None:
+                self.routed[index] = None
+                self.announce()
+
             if oom_killed:
                 self.report_oom_kill(
                     index,
                     f"worker {self.worker_name(index)} (pid {pid}) "
                     "was killed by the kernel for memory, restarting",
+                )
+            elif timed_out:
+                self.emit(
+                    "worker.exited",
+                    "error",
+                    f"worker {self.worker_name(index)} (pid {pid}) did not report within "
+                    f"the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s, restarting",
+                    group=self.group_of(index).name,
+                    reason="start_failed",
                 )
             else:
                 self.emit(
@@ -5772,14 +5847,22 @@ class Host:
         )
 
     def restart_due(self) -> None:
-        """Start replacements whose delay has passed."""
+        """Start again, once their delay has passed, the workers that exited.
+
+        Issue 1128: a worker started again after a crash listens on a
+        socket of the next generation and enters routing at its first
+        status report, as a replacement does, so the edge never sends a
+        request to a worker that has not said it serves.
+        """
 
         now = time.monotonic()
 
         for index, when in list(self.restart_after.items()):
             if when <= now:
                 del self.restart_after[index]
-                self.spawn(index, replacing=index in self.starting)
+                self.generation[index] = self.generation.get(index, 0) + 1
+                self.starting.add(index)
+                self.spawn(index, replacing=True)
 
     def adopt_orphans(self, index: int, pid: int) -> None:
         """Take charge of what a worker that has just gone left running.

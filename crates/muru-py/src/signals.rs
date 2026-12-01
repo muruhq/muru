@@ -91,20 +91,33 @@ fn cpu_ms() -> u64 {
     ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
-/// Whether the interpreter runs with a GIL: always, unless it is a
-/// free-threaded build with the GIL off. Asked once.
-pub(crate) fn gil_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
+/// Whether the interpreter runs with a GIL, once it has been asked.
+static GIL_ENABLED: OnceLock<bool> = OnceLock::new();
 
-    *ENABLED.get_or_init(|| {
-        Python::attach(|py| {
-            py.import("sys")
-                .and_then(|sys| sys.getattr("_is_gil_enabled"))
-                .and_then(|is_enabled| is_enabled.call0())
-                .and_then(|enabled| enabled.extract())
-                .unwrap_or(true)
-        })
-    })
+/// Ask the interpreter whether it runs with a GIL: always, unless it is
+/// a free-threaded build with the GIL off.
+fn ask_gil_enabled(py: Python<'_>) -> bool {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("_is_gil_enabled"))
+        .and_then(|is_enabled| is_enabled.call0())
+        .and_then(|enabled| enabled.extract())
+        .unwrap_or(true)
+}
+
+/// Settle whether the interpreter runs with a GIL while the caller holds
+/// the interpreter, as `serve()` does before it detaches (issue 1128), so
+/// the report thread's first status line needs no GIL: a worker whose
+/// Python is stuck from the start still says it serves, and the host can
+/// tell it apart from one that never got that far.
+pub(crate) fn settle_gil_enabled(py: Python<'_>) {
+    GIL_ENABLED.get_or_init(|| ask_gil_enabled(py));
+}
+
+/// Whether the interpreter runs with a GIL: always, unless it is a
+/// free-threaded build with the GIL off. Asked once, with the interpreter
+/// taken only if `settle_gil_enabled` has not run.
+pub(crate) fn gil_enabled() -> bool {
+    *GIL_ENABLED.get_or_init(|| Python::attach(ask_gil_enabled))
 }
 
 /// The signals as fields to add to a status line: the CPU time, whether
