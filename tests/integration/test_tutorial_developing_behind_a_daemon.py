@@ -2,9 +2,10 @@
 
 docs/tutorials/developing-behind-a-daemon.md includes the release under
 docs/tutorials/code/detour/v1 and the two edits beside it, and this test
-takes the page's steps with them: a deploy, a detour of a copy previewed
-from the checkout, the edit and its reload, the traceback, the fix and
-Ctrl-C, so a change that breaks one fails here rather than for a reader.
+takes the page's steps with them: a deploy, a detour of a copy opened
+and previewed from the project directory, the edit and its reload, the
+traceback, the fix and Ctrl-C, so a change that breaks one fails here
+rather than for a reader.
 """
 
 from __future__ import annotations
@@ -57,10 +58,14 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
         daemon.deploy("welcome", site / "v1")
         assert "Served by welcome@r1" in page(daemon)
 
-        # Open a detour of a copy, from the copy, as the page does, with
-        # its files in the daemon's run directory, as a user's run beside
-        # a user daemon has them, so commands from the checkout find both.
+        # Open a detour of a copy from the project directory, with
+        # --chdir, as the page does, with its files in the daemon's run
+        # directory, as a user's run beside a user daemon has them, so
+        # commands from the project directory find both. The project's
+        # pyproject.toml is the one uv init --bare writes, naming the
+        # application.
 
+        (site / "pyproject.toml").write_text('[project]\nname = "welcome"\nversion = "0.1.0"\n')
         work = site / "work"
         shutil.copytree(site / "v1", work)
         here = {**os.environ, "MURU_RUN_DIR": str(daemon.run_dir)}
@@ -70,8 +75,8 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
 
         with log.open("wb") as output:
             detour = subprocess.Popen(
-                [str(muructl), "detour", "run", "welcome", "--toolbar"],
-                cwd=work,
+                [str(muructl), "detour", "run", "welcome", "--chdir", "work", "--toolbar"],
+                cwd=site,
                 env=here,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -84,7 +89,7 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
 
         header = subprocess.run(
             [str(muructl), "preview", "--header"],
-            cwd=work,
+            cwd=site,
             env=here,
             capture_output=True,
             text=True,

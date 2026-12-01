@@ -96,39 +96,39 @@ curl http://127.0.0.1:8080/
 ## Open a detour
 
 Your working copy is a checkout of the application. Here it is a copy of
-the release:
+the release, beside it in the project directory:
 
 ```
 cp -R v1 work
-cd work
 ```
 
-From the checkout, open a detour of `welcome`, with the toolbar on, and
-have it open a browser in preview of the detour. The checkout's
+Open a detour of `welcome` from the checkout, with the toolbar on, and
+have it open a browser in preview of the detour. `--chdir` names the
+checkout, so you stay in the project directory. The checkout's
 `pyproject.toml` has no `[project]` name, so the command names the
 application:
 
 ```
-muructl detour run welcome --toolbar --open-preview
+muructl detour run welcome --chdir work --toolbar --open-preview
 ```
 
 ```
-muru: using [tool.muru] from ./pyproject.toml
+muru: using [tool.muru] from work/pyproject.toml
 ...
-muru: serving app:application on detour welcome@dev-03ba of the daemon at /tmp/muru-501/admin.sock with 1 worker of 4 threads
+muru: serving app:application on detour welcome@dev-8224 of the daemon at /tmp/muru-501/admin.sock with 1 worker of 4 threads
 ...
 muru: traffic: previews only; muructl preview gives an entry link
 muru: development mode: error pages show tracebacks, no releases are kept, the run reloads on change, and the daemon's edge serves the clients and compresses; Ctrl-C ends the detour
 muru: toolbar on: the edge inserts it into HTML pages, with each request's record under /_muru/toolbar/
 muru: dashboard on http://127.0.0.1:56653/
 ...
-muru: muructl commands run from /Users/you/welcome/work reach this run
-muru: opened http://localhost:8080/ in preview of welcome@dev-03ba
+muru: muructl commands run from /Users/you/welcome/work or /Users/you/welcome reach this run
+muru: opened http://localhost:8080/ in preview of welcome@dev-8224
 muru: watching /Users/you/welcome/work for changes to **/*.py
 ```
 
 The daemon opened the detour as a release of `welcome` with the ID
-`dev-03ba`, and the run serves it on a socket of its own, with no port.
+`dev-8224`, and the run serves it on a socket of its own, with no port.
 It takes previews only: the browser it opened followed a one-time entry
 link, which gave it a preview cookie and sent it on to
 `http://localhost:8080/`. That browser shows:
@@ -136,12 +136,12 @@ link, which gave it a preview cookie and sent it on to
 ```
 Welcome
 
-Served by welcome@dev-03ba
+Served by welcome@dev-8224
 ```
 
 with the toolbar's badge in the bottom right corner, which says
 `detour: preview`. Every other client still gets the release you
-deployed. In another terminal, in `welcome/work`:
+deployed. In another terminal, in `welcome`:
 
 ```
 curl http://127.0.0.1:8080/
@@ -158,15 +158,17 @@ curl http://127.0.0.1:8080/
 </html>
 ```
 
-`muructl preview --header`, from the checkout, gives the header that
-previews the detour without a cookie, for curl or a test client:
+`muructl preview --header` gives the header that previews the detour
+without a cookie, for curl or a test client. In `welcome` it previews
+the application the project's `pyproject.toml` names, which means its
+open detour:
 
 ```
 muructl preview --header
 ```
 
 ```
-Muru-Preview: dev-03ba.f566dd881c7449838e6aa2529d5c49db
+Muru-Preview: dev-8224.fbb069e474d91c6193fb99cb96a28d61
 ```
 
 ```
@@ -179,8 +181,8 @@ curl -H "$(muructl preview --header)" http://127.0.0.1:8080/
 <head><title>Welcome</title></head>
 <body>
 <h1>Welcome</h1>
-<p>Served by welcome@dev-03ba</p>
-<script src="/_muru/toolbar/toolbar.js" data-request="01M8R9H2TX0CG7KGH7MKMTYQJZ" data-dashboard="http://127.0.0.1:56653/request/01M8R9H2TX0CG7KGH7MKMTYQJZ" data-detour="preview" async></script></body>
+<p>Served by welcome@dev-8224</p>
+<script src="/_muru/toolbar/toolbar.js" data-request="01M8RG5HQGV30TM3SY50809Y0R" data-dashboard="http://127.0.0.1:56653/request/01M8RG5HQGV30TM3SY50809Y0R" data-detour="preview" async></script></body>
 </html>
 ```
 
@@ -194,7 +196,7 @@ muructl detour list
 
 ```
 APP      RELEASE   LABEL  PID    TRAFFIC  SINCE  DIRECTORY
-welcome  dev-03ba  -      94418  preview  7s     /Users/you/welcome/work
+welcome  dev-8224  -      78951  preview  13s    /Users/you/welcome/work
 ```
 
 ## Change the code
@@ -210,22 +212,22 @@ When you save the file the run reloads, and its terminal says so:
 
 ```
 muru: reloading, /Users/you/welcome/work/app.py changed
-muru.host[94570]: preloaded app:application in 2 ms
-muru.host[94570]: app:application is served as WSGI
-muru.host[94570]: worker 0 started as pid 94571
-muru.host[94570]: worker 0 (pid 94571) is ready
+muru.host[79571]: preloaded app:application in 2 ms
+muru.host[79571]: app:application is served as WSGI
+muru.host[79571]: worker 0 started as pid 79572
+muru.host[79571]: worker 0 (pid 79572) is ready
 muru: switched to release r2
-muru.host[94421]: received SIGTERM, stopping
+muru.host[78955]: received SIGTERM, stopping
 ```
 
 The run counts its own releases, `r2` here; to the daemon and to the
-application it is still the detour `dev-03ba`. Open
+application it is still the detour `dev-8224`. Open
 http://localhost:8080/?name=Ada in the browser that is in preview:
 
 ```
 Welcome, Ada
 
-Served by welcome@dev-03ba
+Served by welcome@dev-8224
 ```
 
 The change went through the daemon's edge, on the address the deployed
@@ -244,7 +246,7 @@ on it:
 The application raised an exception.
 
 Reason      app_error
-Request id  01M8R9H6T20CG7KGH7MKMTYQK0
+Request id  01M8RG698CV30TM3SY50809Y0S
 
 Traceback (most recent call last):
   File "/Users/you/welcome/work/app.py", line 20, in application
@@ -264,7 +266,7 @@ muru.worker[0]:   File "/Users/you/welcome/work/app.py", line 20, in application
 muru.worker[0]:     greeting = f"Welcome, {escape(query['name'][0])}"
 muru.worker[0]:                                   ~~~~~^^^^^^^^
 muru.worker[0]: KeyError: 'name'
-18:53:57.314 500 GET / 1503B 3.0ms queue=0.0ms app=3.0ms reason=app_error worker=0 id=01M8R9H6T20CG7KGH7MKMTYQK0
+20:50:19.404 500 GET / 1506B 11ms queue=0.0ms app=11ms reason=app_error worker=0 id=01M8RG698CV30TM3SY50809Y0S
 ```
 
 Fix it with a name to fall back on:
@@ -276,14 +278,14 @@ Fix it with a name to fall back on:
 ```
 
 The run reloads, as `r3`, and the page says `Welcome, visitor`, served
-by `welcome@dev-03ba`.
+by `welcome@dev-8224`.
 
 ## Close the detour
 
 Press Ctrl-C in the run's terminal:
 
 ```
-muru.host[94645]: received SIGTERM, stopping
+muru.host[79793]: received SIGTERM, stopping
 ```
 
 The run ended, and the daemon closed the detour and removed its release
@@ -297,15 +299,14 @@ muructl events
 ```
 
 ```
-     8 18:53:46 info     detour.opened        welcome@dev-03ba         detour welcome@dev-03ba opened by the development run with pid 94418 in /Users/you/welcome/work, taking preview
-     9 18:54:02 info     detour.closed        welcome@dev-03ba         detour welcome@dev-03ba of the development run with pid 94418 in /Users/you/welcome/work closed: its run went away
+     8 20:49:41 info     detour.opened        welcome@dev-8224         detour welcome@dev-8224 opened by the development run with pid 78951 in /Users/you/welcome/work, taking preview
+     9 20:50:31 info     detour.closed        welcome@dev-8224         detour welcome@dev-8224 of the development run with pid 78951 in /Users/you/welcome/work closed: its run went away
 ```
 
 The change is still only in `work`. Deploying it is a release like any
-other, from the project directory:
+other:
 
 ```
-cd ..
 muructl deploy welcome work
 ```
 
