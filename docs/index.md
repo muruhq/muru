@@ -15,7 +15,9 @@ rollback are policy changes, not restarts.
 :class: warning
 
 Muru is in alpha: the 0.1.0 pre-releases are on PyPI, and commands and
-configuration may change between them.
+configuration may change between them. 0.1.0 is the release for learning
+Muru and developing with it, and 1.0.0 the first for production. The
+[roadmap](project/roadmap.md) says what each version means.
 ```
 
 ## Why Muru

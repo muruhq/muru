@@ -46,13 +46,13 @@ and are repeated here so that an agent needs nothing else to start work.
 - Examples in documentation that show a version of Muru (a command that
   pins one, output that prints one) use 1.0.0, or 1.0.0 and 1.1.0 where
   two are needed, not the current release, so they do not go stale with
-  every release. Text about a particular release, such as the roadmap's
-  release column, names it.
+  every release. Text about a particular release, such as the changelog's,
+  names it.
 
 - The user documentation (the home page, tutorials, how-to guides,
   reference and explanation) describes what Muru does and how to use it,
   as a user guide would. It carries no status notes and no promises of
-  what is still to come: that lives in the roadmap and in GitHub issues.
+  what is still to come: that lives in GitHub issues.
   A limit a user would hit is stated as it is ("response trailers are not
   sent"), where it applies. User pages do not send readers to the design
   specification for what they need to use Muru. `scripts/check-user-docs.py`
@@ -246,7 +246,7 @@ with `--fix`; the formatters keep what it inserts.
   subsections so section numbers stay stable.
 
 - Track pending work as GitHub issues, never in files. Every bug, planned
-  piece of work, step of a roadmap goal still to come and future idea has
+  piece of work, step of a goal still to come and future idea has
   an issue in this repository; a change a workshop needs is an issue in
   muruhq/muru-workshops, marked as blocked by the Muru issue it
   waits on. When work is found or deferred, open an issue in the same
@@ -272,48 +272,31 @@ with `--fix`; the formatters keep what it inserts.
   where it goes, `status:next` once it is picked to be worked on next,
   `status:in-progress` while it is worked on, `status:backlog` for work
   accepted but not for now, and `status:icebox` for work kept with no
-  commitment to do it. The label is the source of truth, and the
-  [project board](https://github.com/users/GrahamDumpleton/projects/1)
-  follows it: triage, backlog and icebox are Backlog there, `Closes #N`
-  in a pull request moves the issue to In Review, and closing it moves
-  it to Done, when its status label comes off. Label a speculative idea
-  `idea` as well, whatever its status.
+  commitment to do it. The label is the only record of where an issue
+  stands. When an issue is closed, its status label comes off. Label a
+  speculative idea `idea` as well, whatever its status.
 
 - A new issue gets `status:triage`, a security problem included, and the
   maintainer moves it from there. There are two exceptions. The first is
   a problem in the tests or their harness rather than in Muru, a flaky
   test above all: label it `testing` (with `bug` as well while the cause
-  is unknown) and, when it is small, give it `status:next` with Goal
-  Housekeeping, Priority P1 and an Order ahead of the rest, so it is
+  is unknown) and, when it is small, give it `status:next`, so it is
   fixed in the next piece of work; a branch for other work may carry it.
   The second is a problem found while working on an issue already in
   Next or In Progress that can be fixed on the same branch, above all
   one in the same or related code, whether it is in Muru or in the
-  tests: give it `status:next` with an Order beside the issue that
-  turned it up, and fix it on that branch, so related problems are
-  fixed together while the code is fresh.
+  tests: give it `status:next` and fix it on that branch, so related
+  problems are fixed together while the code is fresh.
 
-- Keep the board true to the work, since it is how the maintainer
-  decides what comes next. Every open issue of this repository,
-  muruhq/muru-workshops and muruhq/muru-hosting is on it (issues in this
-  repository are added automatically; add the others with
-  `gh project item-add`), with Priority, Goal and Size set and Order
-  where it ranks against its neighbours. Goal places the issue in the
-  [roadmap](docs/project/roadmap.md): one of its major goals
-  (Containers, Production readiness, Beyond one node), Smaller feature,
-  Housekeeping (bugs, flaky tests, workshop follow-ups) or Idea, and
-  Hosting for muru-hosting. Each step of a major goal is a parent issue
+- Keep the issues true to the work, since they are how the maintainer
+  decides what comes next. Each step of a major goal is a parent issue
   labelled `tracking`, with the step's issues as its sub-issues; add an
   issue that belongs to a step as a sub-issue of it. When work changes
-  an issue's size, priority or what blocks it, update the issue and its
-  fields in the same step. `gh project field-list 1 --owner
-  GrahamDumpleton` gives the field and option ids that
-  `gh project item-edit` needs.
+  an issue's scope or what blocks it, update the issue in the same step.
 
-- Take the `status:next` issue with the lowest Order, never a `tracking`
+- Take the `status:next` issue the maintainer names, never a `tracking`
   issue. When its branch is made, change its label to
-  `status:in-progress`, move it to In Progress on the board and add it
-  to the open release milestone.
+  `status:in-progress` and add it to the open release milestone.
 
 - Keep the lists in sections 19 and 20 of the specification live. When a
   change resolves an open question (19.2), retires a risk (19.3) or brings a

@@ -2,7 +2,7 @@
 
 The tutorials, how-to guides, reference and explanation pages, and the home
 page, say how Muru works and how to use it. What is still to come belongs
-in the roadmap and the issue tracker, which stay current; a promise in a
+in the issue tracker, which stays current; a promise in a
 user page goes stale the day the work ships. This lists status notes and
 phrases that announce future work in those pages. A limit is stated as it
 is ("trailers are not sent"), which this leaves alone.
@@ -56,8 +56,8 @@ def main() -> int:
 
     if found:
         print(
-            "user pages describe what Muru does; work still to come belongs in the roadmap "
-            "and the issue tracker, and a limit is stated as it is",
+            "user pages describe what Muru does; work still to come belongs in the issue "
+            "tracker, and a limit is stated as it is",
             file=sys.stderr,
         )
         return 1

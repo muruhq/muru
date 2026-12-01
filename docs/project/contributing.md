@@ -40,3 +40,38 @@ Read the relevant pages of the [design specification](design/index.md)
 before working on a subsystem. When the implementation needs to differ from
 the specification, add a decision record and update the specification in the
 same change.
+
+## How work is tracked
+
+Every piece of planned work is a
+[GitHub issue](https://github.com/muruhq/muru/issues) in the
+repository: bugs, the steps of each larger goal, smaller features and
+ideas.
+
+- Each open issue carries one status label, which says where it stands:
+  `status:triage` while it waits for the maintainer to decide where it
+  goes, `status:next` once it is picked to be worked on next,
+  `status:in-progress` while it is worked on, `status:backlog` for work
+  accepted but not for now, and `status:icebox` for work kept with no
+  commitment to do it. A closed issue carries none.
+
+- Each step of a larger goal is a tracking issue whose sub-issues are
+  the work of that step, so its progress shows on the issue. Other work
+  that is done in pieces has a tracking issue too.
+
+- Other labels say what kind of work an issue is: `bug`, `enhancement`,
+  `documentation` and `ci`, `testing` for a problem in the tests rather
+  than in Muru, `security` for a vulnerability or hardening, `workshops`
+  for an issue a tutorial or workshop runs into, `decision` for an issue
+  where a choice has to be made before work starts, `idea` for a
+  speculative idea, whatever its status, and `tracking` for a parent
+  issue whose sub-issues are the work.
+
+- A [milestone](https://github.com/muruhq/muru/milestones) for each
+  upcoming release collects the issues planned for it.
+
+- The specification remains the intended design. An issue says what is
+  to be built and names the section that describes it, and a change that
+  departs from the specification updates it and adds a decision record.
+
+The [roadmap](roadmap.md) says what each version number means.
