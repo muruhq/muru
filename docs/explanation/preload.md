@@ -151,9 +151,12 @@ stop and join a thread of its own.
 On macOS a worker forked from the host has only the thread that forked
 it, and a copy of the state Apple's system frameworks had in the host:
 their locks, their one-time setup and their connections to system
-services. The host can have other threads when it forks, such as ones
-the application's import started, and macOS does not support using those
-frameworks in a child forked from such a process. Some of them check,
+services. Muru starts no thread in the host, but the host may have had
+other threads before it forks: a module can start a thread while it
+imports and end it again, as `grpc` does, and the import check does not
+report a thread that is no longer running. macOS does not support using
+those frameworks in a child forked from a process that has had another
+thread at any time, even one that has since ended. Some of them check,
 and end the worker when it uses them. This happens on macOS alone.
 
 Which call ends a worker depends on what the application imports in the
