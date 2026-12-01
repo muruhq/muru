@@ -677,7 +677,7 @@ release table of an applied file or the deploy's flags, the
 application's settings, the source's `[tool.muru]` table, the source's
 `.venv` for the interpreter, or the default:
 
-```console
+```text
 $ muructl deployment show --app shop --effective
 # Muru effective state: muructl 1.0.0 on web1, 2026-11-02T02:10:00Z, state version 812.
 # No active overlay changes this configuration.

@@ -150,7 +150,7 @@ where from, `muructl app show` the application's, and `muructl release
 show` a release's. `muructl deployment show --effective` lists every
 serving release's:
 
-```console
+```text
 $ muructl deployment show --app shop --effective
 # Muru effective state: muructl 1.0.0 on web1, 2026-11-02T02:10:00Z, state version 812.
 # No active overlay changes this configuration.
