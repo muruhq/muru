@@ -1116,9 +1116,11 @@ fn may_not_enter(path: &Path) -> bool {
 /// gives the option that reaches a run, `--instance` with what
 /// `muructl instance list` shows for it; the notes name few runs and
 /// point at that list for the rest (issue 885). A command only a daemon
-/// answers passes over every run, which could not answer it, so from a
-/// run's project or a detour's checkout it reaches the daemon, quietly
-/// (issue 1106).
+/// answers passes over every run while the daemon listens, since no run
+/// could answer it, so from a run's project or a detour's checkout it
+/// reaches the daemon, quietly (issue 1106); with no daemon listening it
+/// reaches the run as any command does, whose answer says that it is a
+/// development run and the command needs the daemon.
 fn discovered(
     runs: &[crate::run_admin::RunInfo],
     here: Option<&Path>,
@@ -1128,7 +1130,11 @@ fn discovered(
     reach: &dyn Fn(&crate::run_admin::RunInfo) -> String,
     daemon_only: bool,
 ) -> anyhow::Result<Discovery> {
-    let runs = if daemon_only { &[][..] } else { runs };
+    let runs = if daemon_only && daemon_listening {
+        &[][..]
+    } else {
+        runs
+    };
 
     // The runs whose project is this directory, else those started from
     // it; of several, the newest (issue 714), with a note naming the
@@ -14951,13 +14957,14 @@ tls = { ca = "ca.pem" }
 
         assert_eq!(found(true, false).socket, detour.socket);
 
-        // One only a daemon answers reaches the daemon, saying nothing of
-        // the run it passed over, and the daemon's socket is still the
-        // answer when no daemon listens, so the error says so.
+        // One only a daemon answers reaches the daemon while it listens,
+        // saying nothing of the run it passed over; with no daemon it
+        // reaches the run, whose answer says it is a development run and
+        // the command needs the daemon.
 
         let chosen = found(true, true);
         assert_eq!((chosen.socket, chosen.note), (daemon.clone(), None));
-        assert_eq!(found(false, true).socket, daemon);
+        assert_eq!(found(false, true).socket, detour.socket);
     }
 
     #[test]
