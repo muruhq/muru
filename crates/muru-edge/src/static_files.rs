@@ -514,6 +514,11 @@ fn resolve(route: &StaticRoute, components: &[String], trailing_slash: bool) -> 
     let opened = match route.root.open(&rest) {
         Ok(opened) => opened,
         Err(Failure::Missing) => return Resolved::Nothing,
+
+        // A directory that is not there serves nothing, as an empty one
+        // does, without a line for every request: an image's collected
+        // files may simply be absent (issue 1104).
+        Err(Failure::Root(_)) if !route.root.path().exists() => return Resolved::Nothing,
         Err(Failure::Escapes) => {
             tracing::warn!(
                 path = %route.root.path().join(&rest).display(),
@@ -1152,6 +1157,57 @@ fn cache_control(route: &StaticRoute, relative: &str) -> Option<HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_directory_that_is_not_there_serves_nothing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let route = StaticRoute::new(&Settings {
+            directory: scratch.path().join("collected").to_str().unwrap(),
+            index: &[],
+            fallback_file: "",
+            cache_max_age_s: 0,
+            cache_immutable: false,
+            cache_except: &[],
+            no_redirect_slash: false,
+            case_insensitive: false,
+            owner: None,
+        })
+        .unwrap();
+
+        // The lines the request would log are caught, to see that there
+        // are none.
+
+        let written = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = Arc::clone(&written);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Caught(Arc::clone(&sink)))
+            .finish();
+
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve(&route, &["app.css".to_owned()], false)
+        });
+
+        assert!(matches!(resolved, Resolved::Nothing));
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "{}",
+            String::from_utf8_lossy(&written.lock().unwrap())
+        );
+    }
+
+    /// A writer that keeps what a subscriber writes.
+    struct Caught(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Caught {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn paths_are_normalised_and_hidden_or_climbing_ones_refused() {
