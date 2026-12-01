@@ -2231,12 +2231,38 @@ impl Store {
 
     /// Events after a sequence number, oldest first, up to `limit`.
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
+        self.events_where(
+            "WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
+            after,
+            limit,
+        )
+    }
+
+    /// The newest `count` events after a sequence number, oldest first,
+    /// as the tail of a log reads.
+    pub fn events_latest(&self, after: u64, count: usize) -> Result<Vec<Event>, StoreError> {
+        let mut events = self.events_where(
+            "WHERE sequence > ?1 ORDER BY sequence DESC LIMIT ?2",
+            after,
+            count,
+        )?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// The events a clause over the sequence (`?1`) and a count (`?2`)
+    /// picks, in the order it gives.
+    fn events_where(
+        &self,
+        clause: &str,
+        after: u64,
+        count: usize,
+    ) -> Result<Vec<Event>, StoreError> {
         self.with(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT sequence, time_unix_ms, type, subject, level, message FROM events \
-                 WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
-            )?;
-            let rows = statement.query_map(params![after as i64, limit as i64], |row| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT sequence, time_unix_ms, type, subject, level, message FROM events {clause}"
+            ))?;
+            let rows = statement.query_map(params![after as i64, count as i64], |row| {
                 Ok(Event {
                     sequence: row.get::<_, i64>(0)? as u64,
                     time_unix_ms: row.get::<_, i64>(1)? as u64,
@@ -3495,6 +3521,29 @@ pub(crate) mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "release.failed");
         assert_eq!(after[0].level, "error");
+    }
+
+    #[test]
+    fn the_newest_events_are_listed_oldest_first() {
+        let store = Store::in_memory().unwrap();
+
+        for number in 1..=250 {
+            store
+                .append_event("release.ready", "shop@r1", "info", &number.to_string())
+                .unwrap();
+        }
+
+        let sequences = |events: Vec<Event>| -> Vec<u64> {
+            events.iter().map(|event| event.sequence).collect()
+        };
+        let latest = sequences(store.events_latest(0, 200).unwrap());
+        assert_eq!(latest, (51..=250).collect::<Vec<u64>>());
+
+        // After a sequence near the end, there are fewer than asked for.
+
+        let latest = sequences(store.events_latest(245, 200).unwrap());
+        assert_eq!(latest, (246..=250).collect::<Vec<u64>>());
+        assert!(store.events_latest(250, 200).unwrap().is_empty());
     }
 
     #[test]

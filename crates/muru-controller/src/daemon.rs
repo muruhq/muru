@@ -6177,6 +6177,7 @@ impl Daemon {
             &message,
         );
         self.reconcile_traffic().await;
+        self.services_follow_current().await;
         Ok(OverlayOutcome {
             message,
             files: crate::overlays::promotion_files(&promotion),
@@ -7346,8 +7347,9 @@ impl Daemon {
     /// whose application has no serving release any more, is stopped.
     /// A release that is held, retained or a rollout's candidate is not
     /// current and runs none; one whose host is being started again is
-    /// still current, so its services run on. This is called on every
-    /// check, so the services follow a switch within a second.
+    /// still current, so its services run on. This is called where a
+    /// release becomes current (issue 1111) and on every check, so the
+    /// services follow any other switch within a second.
     async fn sync_app_services(&mut self) {
         let mut wanted: BTreeMap<String, (Release, String, muru_config::Service)> = BTreeMap::new();
 
@@ -7525,6 +7527,20 @@ impl Daemon {
                 ),
             }
         }
+    }
+
+    /// Issue 1111: a release has become its application's current one,
+    /// by a deploy, a promotion, a rollback, a restore, an apply or an
+    /// overlay's promotion (issue 1124). Its services
+    /// are made, their first instances started and the list published
+    /// now, as the next check would, so whatever asks as soon as the
+    /// operation has answered (`muructl service list`, the status, the
+    /// dashboard, `muructl logs --service`) finds them, starting. A
+    /// service whose settings cannot be resolved yet is tried again by
+    /// the next check, as before.
+    async fn services_follow_current(&mut self) {
+        self.sync_app_services().await;
+        self.check_services().await;
     }
 
     /// Section 9.17: the services of an application that follow its host
@@ -9099,6 +9115,7 @@ impl Daemon {
             self.drain(app, &previous, retain).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, &release.id)
             .map_err(|error| error.to_string())
@@ -10521,7 +10538,10 @@ impl Daemon {
     async fn after_start(&mut self, then: AfterStart, started: Result<(), String>) {
         match then {
             AfterStart::Restore { app, id, attempt } => match started {
-                Ok(()) => self.switch_to(&app, &id).await,
+                Ok(()) => {
+                    self.switch_to(&app, &id).await;
+                    self.services_follow_current().await;
+                }
                 Err(error) => self.restore_failed(&app, &id, attempt, &error),
             },
             AfterStart::Deploy {
@@ -12717,6 +12737,7 @@ impl Daemon {
             self.drain(app, &previous, retain).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, id)
             .map_err(|error| error.to_string())
@@ -12985,7 +13006,7 @@ impl Daemon {
 
         self.load_conditions();
         self.reconcile_services().await;
-        self.check_services().await;
+        self.services_follow_current().await;
 
         self.start_referenced().await;
         self.refresh_certificates(true);
@@ -15340,6 +15361,7 @@ impl Daemon {
             self.drain(app, &current, Retention::default()).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, &previous)
             .map_err(|error| error.to_string())

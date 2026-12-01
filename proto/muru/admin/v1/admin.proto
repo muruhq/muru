@@ -1324,9 +1324,9 @@ message GroupScale {
   uint32 ready = 6;                 // workers the edge routes to
   bool pinned = 7;
   bool advisory = 8;
-  double slots_busy = 9;
-  double slots_total = 10;
-  double idle_workers = 11;         // idle worker equivalents; negative when short
+  optional double slots_busy = 9;   // unset until the group's first sample
+  optional double slots_total = 10; // likewise
+  optional double idle_workers = 11; // idle worker equivalents, negative when short; likewise
   optional double queue_wait_p95_ms = 12;
   string last_decision = 13;        // what the autoscaler did last and why
   uint64 last_decision_age_ms = 14;
@@ -1484,7 +1484,8 @@ message Worker {
 
 message ListEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
-  uint32 limit = 2;
+  uint32 limit = 2;                 // the first this many after it, 100 when 0
+  uint32 last = 3;                  // when set, the newest this many after it instead
 }
 
 message ListEventsResponse {
@@ -1492,7 +1493,8 @@ message ListEventsResponse {
 }
 
 message WatchEventsRequest {
-  uint64 after = 1;
+  uint64 after = 1;                 // sequence number; 0 for the oldest kept
+  uint32 last = 2;                  // when set, the newest this many after it first, not all
 }
 
 // One stream of state changes.

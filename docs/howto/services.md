@@ -802,7 +802,9 @@ when another release takes over, until `muructl service start`.
 
 A deploy does not fail because a service does: the release is serving
 once its workers are, and a service that will not start is in `backoff`
-on a serving release. `muructl deploy --wait-services` waits for every
+on a serving release. When a deploy, a promotion or a rollback answers,
+`muructl service list` already lists the release's services, `starting`
+until they are up. `muructl deploy --wait-services` waits for every
 service that starts automatically to be `running`, and exits with an
 error when one is not within its readiness timeout. The release is
 serving all the same.

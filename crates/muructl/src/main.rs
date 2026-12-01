@@ -326,13 +326,27 @@ enum Command {
 
     /// Show or follow the daemon's events.
     Events {
-        /// Keep printing events as they happen.
+        /// Keep printing events as they happen, after the newest or
+        /// every one after --after.
         #[arg(long, short)]
         follow: bool,
 
-        /// Start after this sequence number.
-        #[arg(long, default_value = "0")]
-        after: u64,
+        /// List forward from after this sequence number, the oldest kept
+        /// with 0, instead of the newest events.
+        #[arg(long)]
+        after: Option<u64>,
+
+        /// How many events to show: the newest, or with --after the
+        /// first after it. Followed with --after, every event after it
+        /// is shown.
+        #[arg(
+            long,
+            short = 'n',
+            default_value = "200",
+            value_name = "COUNT",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        lines: u32,
 
         #[command(flatten)]
         socket: admin::SocketArgs,
@@ -1735,9 +1749,10 @@ fn main() -> anyhow::Result<()> {
         Command::Events {
             follow,
             after,
+            lines,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, socket, output.json)),
+        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {

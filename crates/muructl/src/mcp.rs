@@ -1044,12 +1044,20 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "events",
-            description: "The daemon's events in order (deploys, state changes, rollouts, worker faults), up to 200 after a sequence number.",
+            description: "The daemon's events in order (deploys, state changes, rollouts, worker faults): the newest 200, or with after the first 200 after a sequence number.",
             changes: false,
-            properties: json!({"after": {"type": "integer", "description": "Only events after this sequence number; 0 for the oldest kept"}}),
+            properties: json!({
+                "after": {"type": "integer", "description": "The first events after this sequence number instead of the newest; 0 for the oldest kept"},
+                "last": {"type": "integer", "description": "How many events (default 200): the newest, or the first after after"},
+            }),
             required: &[],
             command: |arguments| {
-                Ok([words(&["events"]), option(arguments, "after", "--after")].concat())
+                Ok([
+                    words(&["events"]),
+                    option(arguments, "after", "--after"),
+                    option(arguments, "last", "--lines"),
+                ]
+                .concat())
             },
         },
         Spec {

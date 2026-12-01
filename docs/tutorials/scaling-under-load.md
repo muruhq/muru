@@ -57,12 +57,15 @@ muructl scale status busy
 ```
 busy@r1
 GROUP        WORKERS      SLOTS      IDLE    QUEUE-P95     REAPS      POLICY
-default      1            0/2        1.00    -             0/6        spare 1-8 workers, 1-3 idle
+default      1            -          -       -             0/6        spare 1-8 workers, 1-3 idle
   workers: cpu -, gc -, gil wait p95 -, loop lag p95 -
   diagnosis: idle
 ```
 
-One worker, none of its two slots busy, one idle worker in hand.
+SLOTS and IDLE show `-` for about a second after a deploy, until the
+daemon has measured the group. Run the command again and they read
+`0/2` and `1.00`: one worker, none of its two slots busy, one idle worker
+in hand.
 
 ## Put load on it
 
