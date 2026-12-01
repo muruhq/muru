@@ -119,8 +119,10 @@ how each request is counted.
 
 The edge sends a request to the worker in its group with the most free
 slots. A request that finds every slot of its group taken waits at the
-edge for a slot on one worker, chosen as it arrives, up to the `queue`
-timeout, 5 seconds by default, and is then answered 503 `queue_full`.
+edge for the first slot to free on any of the group's workers, up to the
+`queue` timeout, 5 seconds by default, and is then answered 503
+`queue_full`. Requests waiting on a worker are given its slots in the
+order they arrived.
 
 Everything on the link is a frame: a 6 byte header giving its length,
 kind and flags, then its content. A request uses these:
