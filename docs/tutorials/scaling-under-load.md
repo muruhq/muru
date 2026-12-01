@@ -106,10 +106,10 @@ forty, and none fails.
 
 The diagnosis line describes the latest second. With eight of its ten
 slots busy, the group reads I/O bound with exhausted slots in most
-seconds, as here, and within capacity in others. The `last:` line is the latest
-decision, which may be the spare rule's instead, `0.00 idle workers, under
-min_spare 1`, when the group ran out of idle workers on its way up. Why it
-grew is in the decisions, each an event with its reasons:
+seconds, as here, and within capacity in others. The `last:` line is the
+latest decision, which may be the spare rule's instead, `0.00 idle
+workers, under min_spare 1`, when the group ran out of idle workers on its
+way up. Why it grew is in the decisions, each an event with its reasons:
 
 ```
 muructl events
