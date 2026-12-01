@@ -6878,6 +6878,47 @@ fn split_target(text: &str) -> anyhow::Result<(&str, &str)> {
     }
 }
 
+/// A group's row of `muructl scale status`. SLOTS and IDLE show `-`
+/// until the group's first sample, as QUEUE-P95 does.
+fn scale_row(group: &pb::GroupScale) -> String {
+    let workers = if group.pinned {
+        format!("{} pinned", group.desired)
+    } else if group.desired != group.ready {
+        format!("{} -> {}", group.ready, group.desired)
+    } else {
+        group.ready.to_string()
+    };
+
+    let slots = match (group.slots_busy, group.slots_total) {
+        (Some(busy), Some(total)) => format!("{busy:.0}/{total:.0}"),
+        _ => "-".to_owned(),
+    };
+
+    let idle = group
+        .idle_workers
+        .map_or("-".to_owned(), |idle| format!("{idle:.2}"));
+
+    let reaps = if group.mode == "static" {
+        "-".to_owned()
+    } else if group.suspended {
+        format!("{}/{} halt", group.reaps_last_hour, group.churn_budget)
+    } else {
+        format!("{}/{}", group.reaps_last_hour, group.churn_budget)
+    };
+
+    let p95 = match group.queue_wait_p95_ms {
+        Some(ms) => {
+            muru_controller::scaling::describe_p95(ms, muru_controller::scaling::QUEUE_LARGEST_MS)
+        }
+        None => "-".to_owned(),
+    };
+
+    format!(
+        "{:<12} {:<12} {:<10} {:<7} {:<13} {:<10} {}",
+        group.group, workers, slots, idle, p95, reaps, group.policy
+    )
+}
+
 /// The autoscaler's state, a row per group with its last decision below.
 fn print_scale_status(status: &pb::ScaleStatus) {
     println!("{}@{}", status.app, status.release);
@@ -6892,40 +6933,7 @@ fn print_scale_status(status: &pb::ScaleStatus) {
     );
 
     for group in &status.groups {
-        let workers = if group.pinned {
-            format!("{} pinned", group.desired)
-        } else if group.desired != group.ready {
-            format!("{} -> {}", group.ready, group.desired)
-        } else {
-            group.ready.to_string()
-        };
-
-        let reaps = if group.mode == "static" {
-            "-".to_owned()
-        } else if group.suspended {
-            format!("{}/{} halt", group.reaps_last_hour, group.churn_budget)
-        } else {
-            format!("{}/{}", group.reaps_last_hour, group.churn_budget)
-        };
-
-        let p95 = match group.queue_wait_p95_ms {
-            Some(ms) => muru_controller::scaling::describe_p95(
-                ms,
-                muru_controller::scaling::QUEUE_LARGEST_MS,
-            ),
-            None => "-".to_owned(),
-        };
-
-        println!(
-            "{:<12} {:<12} {:<10} {:<7} {:<13} {:<10} {}",
-            group.group,
-            workers,
-            format!("{:.0}/{:.0}", group.slots_busy, group.slots_total),
-            format!("{:.2}", group.idle_workers),
-            p95,
-            reaps,
-            group.policy
-        );
+        println!("{}", scale_row(group));
 
         if !group.capacity_from.is_empty() {
             println!(
@@ -15213,6 +15221,34 @@ tls = { ca = "ca.pem" }
             assert_eq!(row.find("/Users/you/site"), Some(source), "{lines:#?}");
             assert!(row[..disk].ends_with(" 4.0KB"), "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn a_group_not_sampled_yet_shows_no_slots_or_idle_figures() {
+        let mut group = pb::GroupScale {
+            group: "default".to_owned(),
+            mode: "spare".to_owned(),
+            desired: 1,
+            ready: 1,
+            churn_budget: 6,
+            policy: "1-4 workers".to_owned(),
+            ..Default::default()
+        };
+        let columns =
+            |row: String| -> Vec<String> { row.split_whitespace().map(str::to_owned).collect() };
+
+        assert_eq!(
+            columns(super::scale_row(&group))[..6],
+            ["default", "1", "-", "-", "-", "0/6"]
+        );
+
+        group.slots_busy = Some(0.0);
+        group.slots_total = Some(2.0);
+        group.idle_workers = Some(1.0);
+        assert_eq!(
+            columns(super::scale_row(&group))[..6],
+            ["default", "1", "0/2", "1.00", "-", "0/6"]
+        );
     }
 
     #[test]

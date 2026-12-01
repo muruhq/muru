@@ -69,6 +69,13 @@ def test_the_scaling_tutorial(tmp_path: Path) -> None:
         assert "spare 1-8 workers, 1-3 idle" in status
         assert workers(daemon) == "1"
 
+        # Straight after the deploy the group may not have been sampled
+        # yet: SLOTS and IDLE show `-` until it has, never 0/0 (issue
+        # 1120).
+
+        row = next(line for line in status.splitlines() if line.startswith("default"))
+        assert tuple(row.split()[2:4]) in {("-", "-"), ("0/2", "1.00")}, status
+
         # A reader saves load.py before running it, by when the worker
         # has reported its CPU; the decision the page shows says I/O
         # bound from that figure, so the load waits for it too.
