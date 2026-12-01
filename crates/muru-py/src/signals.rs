@@ -5,8 +5,7 @@
 //! thread. The host relays them to the daemon, which turns the
 //! growth between two reports into rates and percentiles.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_proto::worker::v1::SIGNAL_BOUNDS_US;
@@ -91,8 +90,47 @@ fn cpu_ms() -> u64 {
     ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
-/// Whether the interpreter runs with a GIL, once it has been asked.
-static GIL_ENABLED: OnceLock<bool> = OnceLock::new();
+/// Whether the interpreter runs with a GIL, once it has been asked: not
+/// yet, no or yes.
+///
+/// Issue 1122: this is an atomic, not a `OnceLock`, because asking takes
+/// the interpreter. A thread that found a `OnceLock` being set would wait
+/// for it holding whatever it held, and an application thread holds the
+/// GIL when it asks, so it waited for the thread setting it, which waited
+/// for the GIL: the worker hung with no thread running Python. Here a
+/// thread that finds no answer asks itself, holding no lock but the GIL,
+/// and two that ask at once give the same answer.
+struct GilEnabled(AtomicU8);
+
+const NOT_ASKED: u8 = 0;
+const WITHOUT_GIL: u8 = 1;
+const WITH_GIL: u8 = 2;
+
+impl GilEnabled {
+    const fn new() -> Self {
+        Self(AtomicU8::new(NOT_ASKED))
+    }
+
+    /// Ask the interpreter, which the caller holds, and keep the answer.
+    fn settle(&self, py: Python<'_>) -> bool {
+        let enabled = ask_gil_enabled(py);
+        let value = if enabled { WITH_GIL } else { WITHOUT_GIL };
+        self.0.store(value, Ordering::Relaxed);
+        enabled
+    }
+
+    /// The answer, asked for with the interpreter attached if no thread
+    /// has asked yet.
+    fn get(&self) -> bool {
+        match self.0.load(Ordering::Relaxed) {
+            WITH_GIL => true,
+            WITHOUT_GIL => false,
+            _ => Python::attach(|py| self.settle(py)),
+        }
+    }
+}
+
+static GIL_ENABLED: GilEnabled = GilEnabled::new();
 
 /// Ask the interpreter whether it runs with a GIL: always, unless it is
 /// a free-threaded build with the GIL off.
@@ -110,14 +148,15 @@ fn ask_gil_enabled(py: Python<'_>) -> bool {
 /// Python is stuck from the start still says it serves, and the host can
 /// tell it apart from one that never got that far.
 pub(crate) fn settle_gil_enabled(py: Python<'_>) {
-    GIL_ENABLED.get_or_init(|| ask_gil_enabled(py));
+    GIL_ENABLED.settle(py);
 }
 
 /// Whether the interpreter runs with a GIL: always, unless it is a
-/// free-threaded build with the GIL off. Asked once, with the interpreter
-/// taken only if `settle_gil_enabled` has not run.
+/// free-threaded build with the GIL off. Asked when first needed, with
+/// the interpreter taken only if `settle_gil_enabled` has not run; two
+/// threads that need it at once may both ask.
 pub(crate) fn gil_enabled() -> bool {
-    *GIL_ENABLED.get_or_init(|| Python::attach(ask_gil_enabled))
+    GIL_ENABLED.get()
 }
 
 /// The signals as fields to add to a status line: the CPU time, whether
@@ -149,5 +188,36 @@ mod tests {
         assert_eq!(histogram.cumulative(), "[1,1,1,2,2,2,2,2,2,2,3]");
         assert_eq!(histogram.sum_us(), 50 + 3_000 + 60_000_000);
         assert!(cpu_ms() < u64::MAX);
+    }
+
+    /// Issue 1122: an application thread holding the GIL asks whether the
+    /// interpreter has one while another thread, which asked first, waits
+    /// for the GIL to find out. Neither may wait for the other.
+    #[test]
+    fn asking_for_the_gil_holding_it_does_not_wait_for_another_asking() {
+        static ENABLED: GilEnabled = GilEnabled::new();
+
+        Python::initialize();
+        let (answered, answer) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            Python::attach(|_py| {
+                let first = std::thread::spawn(|| ENABLED.get());
+
+                // The first asker is waiting for the GIL this thread holds
+                // by the time it asks itself.
+
+                std::thread::sleep(Duration::from_millis(200));
+                let held = ENABLED.get();
+                let _ = answered.send(held);
+                first
+            })
+            .join()
+        });
+
+        let held = answer
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the thread holding the GIL waited for the one asking without it");
+        assert_eq!(held, ENABLED.get());
     }
 }
