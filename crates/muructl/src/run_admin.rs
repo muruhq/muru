@@ -7,7 +7,7 @@
 //! the instance registry names it, which is how a command finds it
 //! without a flag.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -2429,30 +2429,48 @@ impl Admin for Service {
         &self,
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
+        let request = request.into_inner();
+        let state = Arc::clone(&self.state);
+
         // Subscribe first, then read what is kept, so nothing between the
         // two is missed; an event in both is sent once, by its sequence.
+        // With a count, what is kept starts at the newest that many.
 
-        let live = self.state.events.subscribe();
-        let kept = self
-            .state
-            .events
-            .after(request.into_inner().after, RunEvents::KEPT);
-        let last = kept.last().map_or(0, |event| event.sequence);
+        let live = state.events.subscribe();
 
-        let first = tokio_stream::iter(kept.into_iter().map(Ok));
-        let rest = futures::stream::unfold((live, last), |(mut live, last)| async move {
-            loop {
-                match live.recv().await {
-                    Ok(event) if event.sequence > last => {
-                        let next = event.sequence;
-                        return Some((Ok(event), (live, next)));
+        let kept = match request.last {
+            0 => state.events.after(request.after, RunEvents::KEPT),
+            last => state.events.latest(request.after, last as usize),
+        };
+
+        // A watcher that falls behind the live events reads the ring again
+        // from the last it was sent.
+
+        let feed = (state, live, request.after, VecDeque::from(kept));
+        let stream = futures::stream::unfold(
+            feed,
+            |(state, mut live, mut after, mut pending)| async move {
+                loop {
+                    if let Some(event) = pending.pop_front() {
+                        after = event.sequence;
+                        return Some((Ok(event), (state, live, after, pending)));
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+
+                    match live.recv().await {
+                        Ok(event) if event.sequence > after => {
+                            after = event.sequence;
+                            return Some((Ok(event), (state, live, after, pending)));
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            pending.extend(state.events.after(after, RunEvents::KEPT));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
-            }
-        });
-        let stream: EventStream = Box::pin(tokio_stream::StreamExt::chain(first, rest));
+            },
+        );
+        let stream: EventStream = Box::pin(stream);
         Ok(Response::new(stream))
     }
 

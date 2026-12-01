@@ -2406,33 +2406,15 @@ impl Admin for Service {
         &self,
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
-        // Subscribe first, then read the backlog, so nothing between the
-        // two is missed; duplicates are filtered by sequence.
-
-        let live = self.handle.events.subscribe();
-        let backlog = self
+        let request = request.into_inner();
+        let watch = self
             .handle
-            .store
-            .events_after(request.into_inner().after, 1000)
-            .map_err(internal)?;
-        let last = backlog.last().map_or(0, |event| event.sequence);
+            .events
+            .watch(request.after, request.last as usize);
+        let stream =
+            tokio_stream::StreamExt::map(watch, |event| event.map(event_message).map_err(internal));
 
-        let first = tokio_stream::iter(backlog.into_iter().map(|event| Ok(event_message(event))));
-        let rest = futures::stream::unfold((live, last), |(mut live, last)| async move {
-            loop {
-                match live.recv().await {
-                    Ok(event) if event.sequence > last => {
-                        let next = event.sequence;
-                        return Some((Ok(event_message(event)), (live, next)));
-                    }
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
-                }
-            }
-        });
-        let stream: EventStream = Box::pin(tokio_stream::StreamExt::chain(first, rest));
-        Ok(Response::new(stream))
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn debug(

@@ -326,7 +326,8 @@ enum Command {
 
     /// Show or follow the daemon's events.
     Events {
-        /// Keep printing events as they happen.
+        /// Keep printing events as they happen, after the newest or
+        /// every one after --after.
         #[arg(long, short)]
         follow: bool,
 
@@ -336,7 +337,8 @@ enum Command {
         after: Option<u64>,
 
         /// How many events to show: the newest, or with --after the
-        /// first after it.
+        /// first after it. Followed with --after, every event after it
+        /// is shown.
         #[arg(
             long,
             short = 'n',

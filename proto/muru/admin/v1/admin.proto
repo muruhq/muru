@@ -1493,7 +1493,8 @@ message ListEventsResponse {
 }
 
 message WatchEventsRequest {
-  uint64 after = 1;
+  uint64 after = 1;                 // sequence number; 0 for the oldest kept
+  uint32 last = 2;                  // when set, the newest this many after it first, not all
 }
 
 // One stream of state changes.

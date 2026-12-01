@@ -11292,21 +11292,51 @@ pub async fn events(
 
     // Followed, each event is a line of its own: JSON lines with --json.
     // The events stored already are read first, so their rows are sized
-    // as a table, and the live ones keep those widths.
+    // as a table, and the live ones keep those widths: the newest `tail`
+    // of them, or every one after `after`, a page at a time.
 
-    let after = after.unwrap_or(0);
-    let backlog = client
-        .list_events(pb::ListEventsRequest {
-            after,
-            limit: 1000,
-            last: 0,
-        })
-        .await
-        .map_err(explain)?
-        .into_inner()
-        .events;
+    let mut backlog = Vec::new();
+
+    match after {
+        None => {
+            backlog = client
+                .list_events(pb::ListEventsRequest {
+                    after: 0,
+                    limit: 0,
+                    last: tail,
+                })
+                .await
+                .map_err(explain)?
+                .into_inner()
+                .events;
+        }
+        Some(after) => loop {
+            let cursor = backlog
+                .last()
+                .map_or(after, |event: &pb::Event| event.sequence);
+            let page = client
+                .list_events(pb::ListEventsRequest {
+                    after: cursor,
+                    limit: 1000,
+                    last: 0,
+                })
+                .await
+                .map_err(explain)?
+                .into_inner()
+                .events;
+
+            if page.is_empty() {
+                break;
+            }
+
+            backlog.extend(page);
+        },
+    }
+
     let widths = EventWidths::of(&backlog);
-    let after = backlog.last().map_or(after, |event| event.sequence);
+    let after = backlog
+        .last()
+        .map_or(after.unwrap_or(0), |event| event.sequence);
 
     if json {
         for event in &backlog {
@@ -11319,7 +11349,7 @@ pub async fn events(
     }
 
     let mut stream = client
-        .watch_events(pb::WatchEventsRequest { after })
+        .watch_events(pb::WatchEventsRequest { after, last: 0 })
         .await
         .map_err(explain)?
         .into_inner();

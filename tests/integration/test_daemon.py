@@ -17,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from contextlib import closing
@@ -58,7 +59,7 @@ def test_events_shows_the_newest_and_after_0_the_oldest_kept(daemon: Daemon) -> 
     # written into the store, which the daemon reads them from.
 
     now = int(time.time() * 1000)
-    fillers = [(now, f"filler {number}") for number in range(250)]
+    fillers = [(now, f"filler {number}") for number in range(1250)]
 
     with closing(sqlite3.connect(daemon.base / "state" / "muru.sqlite")) as connection:
         with connection:
@@ -75,11 +76,44 @@ def test_events_shows_the_newest_and_after_0_the_oldest_kept(daemon: Daemon) -> 
     newest = sequences()
     assert len(newest) == 200 and newest == sorted(newest)
     assert newest[0] > 1
-    assert "filler 249" in daemon.muructl("events", "-n", "3").stdout
+    assert "filler 1249" in daemon.muructl("events", "-n", "3").stdout
 
     oldest = sequences("--after", "0")
     assert len(oldest) == 200 and oldest[0] == 1
     assert sequences("--after", "0", "--tail", "5") == [1, 2, 3, 4, 5]
+
+    # Issue 1123: followed, the events stored go past a page of a
+    # thousand with none skipped, and with no --after the newest come
+    # first.
+
+    every = sequences("--after", "0", "--tail", "5000")
+
+    def followed(count: int, *arguments: str) -> list[int]:
+        muructl = support.muructl_path()
+        assert muructl is not None
+        socket = str(daemon.run_dir / "admin.sock")
+        command = [str(muructl), "events", "--follow", "--json", "--socket", socket]
+
+        # A follow that stops short is killed, so the test fails rather
+        # than waits for a line that never comes.
+
+        with subprocess.Popen([*command, *arguments], stdout=subprocess.PIPE, text=True) as follow:
+            stop = threading.Timer(60, follow.kill)
+            stop.start()
+
+            try:
+                assert follow.stdout is not None
+                lines = [follow.stdout.readline() for _ in range(count)]
+            finally:
+                stop.cancel()
+                follow.kill()
+
+        assert all(lines), f"the follow stopped after {lines.index('')} of {count} events"
+        return [json.loads(line)["sequence"] for line in lines]
+
+    assert len(every) > 1250
+    assert followed(len(every), "--after", "0") == every
+    assert followed(3, "-n", "3") == every[-3:]
 
 
 def test_deploy_serves_and_records_the_release(daemon: Daemon) -> None:
