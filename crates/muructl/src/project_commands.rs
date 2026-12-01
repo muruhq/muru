@@ -402,10 +402,10 @@ pub fn way(
 /// run` find them, and the places and clean environment settings of the
 /// way it takes (issue 1105): `way`, the `--as` given, else as `way`
 /// chooses it. The runtime library is the environment's own; else the
-/// directory a setting names or the image's default holds; else where
-/// a development run takes it. The request is checked first, so a
-/// mistake in it is reported as itself rather than as a runtime library
-/// that cannot be fetched.
+/// directory a setting names, the build record names, or the image's
+/// default holds; else where a development run takes it. The request is
+/// checked first, so a mistake in it is reported as itself rather than
+/// as a runtime library that cannot be fetched.
 pub async fn own(
     args: &ProjectArgs,
     way: Option<crate::places::Way>,
@@ -464,10 +464,18 @@ pub async fn own(
         );
     }
 
-    let image = settings.runtime_dir.clone().or_else(|| {
-        let default = PathBuf::from(crate::serve::DEFAULT_RUNTIME_DIR);
-        default.join("muru").is_dir().then_some(default)
-    });
+    let image = settings
+        .runtime_dir
+        .clone()
+        .or_else(|| {
+            record
+                .as_ref()
+                .and_then(|record| record.runtime_dir.clone())
+        })
+        .or_else(|| {
+            let default = PathBuf::from(crate::serve::DEFAULT_RUNTIME_DIR);
+            default.join("muru").is_dir().then_some(default)
+        });
 
     // The environment's own library needs neither the image's directory
     // nor a cache, which an arbitrary user in a container may not have.
