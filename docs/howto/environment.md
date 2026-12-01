@@ -121,8 +121,8 @@ clean environment: 4 variables passed by pass_env
 
 `muructl command run` and `muructl exec` with no run up read
 `clean_env` and `pass_env` from the run table and `muru.local.toml`,
-and `MURU_SERVE_CLEAN_ENV` and `MURU_SERVE_PASS_ENV` in their place
-when those are set.
+or, when they take [`muructl serve`'s settings](commands.md#the-places-of-a-command-muructl-runs-itself), as `muructl
+serve` reads them.
 
 ### Under the daemon
 
@@ -372,8 +372,8 @@ muructl run --var queue=shop-experiment
 ```
 
 `muructl command run` and `muructl exec` with no run up use the values
-from `[tool.muru.run.vars]` and `muru.local.toml`, and a
-`MURU_SERVE_VAR_NAME` variable over them.
+from `[tool.muru.run.vars]` and `muru.local.toml`, or, when they take
+[`muructl serve`'s settings](commands.md#the-places-of-a-command-muructl-runs-itself), those `muructl serve` would use.
 
 Under the daemon a change to `[app.NAME.vars]` or to `[vars]` applies
 to the processes started after it. A value in the daemon's own `[vars]`

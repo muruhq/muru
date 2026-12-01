@@ -101,7 +101,7 @@ application runs:
 | The daemon | `STATE/static/APP/RELEASE` in the daemon's state directory, made empty when the release is created and removed with it; `muructl release list` counts it in what each release takes |
 | `muructl run` | `runs/NAME-HASH/static` in the user state directory, beside the run's [data directory](data-directory.md), never in the project |
 | `muructl serve` | `staticfiles` in the project, which the image's build fills; `--static-dir`, `MURU_SERVE_STATIC_DIR` or `static_dir` in the serve table names another, a relative one taken from the project |
-| `muructl command run` and `muructl exec` with no application | the run's, unless `MURU_SERVE_STATIC_DIR` names another |
+| `muructl command run` and `muructl exec` with no application | the run's, or serve's when they take [`muructl serve`'s places](commands.md#the-places-of-a-command-muructl-runs-itself) |
 
 Under the daemon a declared command run as a `before_fork` gate fills
 the directory once for each release, after its import and before its

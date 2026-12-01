@@ -89,8 +89,9 @@ muru: Bytecode compiled 0 files in 67ms
 muru: built /app/.venv on Python 3.13.18 (cp313)
 ```
 
-followed by a line saying it fetched the runtime library from PyPI.
-Nothing is installed when the container starts: everything it runs is in
+followed by a line saying it fetched the runtime library from PyPI and
+one saying it recorded the build in `/app/.venv/muru.build.toml`, where
+`muructl serve` finds the runtime library. Nothing is installed when the container starts: everything it runs is in
 the image.
 
 ## Run it
@@ -115,7 +116,7 @@ docker logs hello
 ```
 muru: container limits: no CPU quota, 10 CPUs from cpuset.cpus.effective, no memory.max
 muru: using [tool.muru] from ./pyproject.toml
-muru: runtime library 1.0.0 from /opt/muru
+muru: runtime library 1.0.0 from /opt/muru (from the build record /app/.venv/muru.build.toml)
 muru: admin port on http://0.0.0.0:9090/
 muru.host[20]: preloaded app:application in 1 ms
 muru.host[20]: app:application is served as WSGI
