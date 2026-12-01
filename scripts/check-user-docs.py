@@ -43,17 +43,49 @@ def pages(arguments: list[str]) -> list[str]:
     return [path for path in arguments if USER_PAGES.match(path)]
 
 
+def paragraphs(text: str) -> list[tuple[int, str]]:
+    """Split a page into paragraphs, each with the number of its first line.
+
+    A paragraph's lines are joined with single spaces, so that a phrase
+    wrapped across two lines is matched as it reads.
+    """
+
+    found: list[tuple[int, str]] = []
+    start = 0
+    lines: list[str] = []
+
+    for number, line in enumerate(text.splitlines(), start=1):
+        if line.strip():
+            if not lines:
+                start = number
+
+            lines.append(line.strip())
+        elif lines:
+            found.append((start, " ".join(lines)))
+            lines = []
+
+    if lines:
+        found.append((start, " ".join(lines)))
+
+    return found
+
+
 def main() -> int:
-    """Report each line that announces future work, and fail if there is one."""
+    """Report each paragraph that announces future work, and fail if there is one."""
 
     found = False
 
     for path in pages(sys.argv[1:]):
         with open(path, encoding="utf-8") as handle:
-            for number, line in enumerate(handle, start=1):
-                if FUTURE.search(line):
-                    print(f"{path}:{number}: {line.strip()}")
-                    found = True
+            text = handle.read()
+
+        for number, paragraph in paragraphs(text):
+            match = FUTURE.search(paragraph)
+
+            if match:
+                around = paragraph[max(0, match.start() - 40) : match.end() + 40]
+                print(f"{path}:{number}: ...{around}...")
+                found = True
 
     if found:
         print(
