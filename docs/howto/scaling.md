@@ -567,7 +567,7 @@ GROUP        WORKERS      SLOTS      IDLE    QUEUE-P95     REAPS      POLICY
 default      3 -> 5       12/12      -1.00   under 250 ms  0/6        spare 2-12 workers, 1-4 idle
   workers: cpu 12%, gc 0%, gil wait p95 under 1 ms, loop lag p95 -, handoff wait p95 under 50 ms
   diagnosis: I/O bound with exhausted slots; for the next release, more threads per worker, or more concurrency for an ASGI application
-  last: scale out from 3 to 5 workers: short by 1.00 workers for 5s (2s ago)
+  last: scaled out to 5: short by 1.00 workers for 5s (2s ago)
 reports      1            0/1        1.00    -             0/6        target 1-6 workers, 80% of slots busy
   workers: cpu 2%, gc 0%, gil wait p95 under 1 ms, loop lag p95 -
   diagnosis: idle
