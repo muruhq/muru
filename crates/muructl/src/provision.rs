@@ -359,7 +359,8 @@ pub struct BuildArgs {
     #[arg(long, requires = "deployment")]
     deps_only: bool,
 
-    /// Where the environment goes (default: the project's .venv).
+    /// Where the environment goes, a relative path taken from the working
+    /// directory (default: the project's .venv).
     #[arg(long, value_name = "DIR")]
     target: Option<PathBuf>,
 
