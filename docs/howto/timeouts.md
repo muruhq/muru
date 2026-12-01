@@ -205,9 +205,10 @@ muructl deploy shop /srv/shop --timeout soft=30s --timeout hard=60s
 Streaming responses and WebSockets are exempt: once a response head goes
 out with `Content-Type: text/event-stream` or `X-Accel-Buffering: no`,
 or a WebSocket is accepted, the request runs as long as it needs to and
-counts toward neither the soft nor the hard timeout. The
-[connections guide](connections.md) covers the idle timeouts that bound
-those instead.
+counts toward neither the soft nor the hard timeout. A streamed
+response is bounded instead by `response_idle`, in the table above, and a
+WebSocket by its pings and idle close, which the
+[ASGI guide](asgi.md#websockets) describes.
 
 ## The hard timeout
 
