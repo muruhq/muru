@@ -84,7 +84,7 @@ muru/
 
 ### macOS support and limitations
 
-macOS is supported for development and for trying the operational model, not for production. Almost everything works: muructl run, the daemon, releases, blue/green and canaries, mounts, worker groups, variants, scaling, logging, events, overlays and the dashboard. What differs is kernel-level isolation, resource control and some low-level mechanisms. Production is not supported because those controls are missing and because macOS is not part of the soak, fault-injection and performance testing, so benchmark results there are not representative either.
+macOS is supported for development and for trying the operational model, not for production. Almost everything works: muructl run, the daemon, releases, blue/green and canaries, mounts, worker groups, scaling, logging, events, overlays and the dashboard. What differs is kernel-level isolation, resource control and some low-level mechanisms. Production is not supported because those controls are missing and because macOS is not part of the soak, fault-injection and performance testing, so benchmark results there are not representative either.
 
 | Area | Linux | macOS |
 | --- | --- | --- |

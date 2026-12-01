@@ -37,48 +37,8 @@ scaling = { mode = 'target', min_workers = 0, max_workers = 8 }
 - Paths are prefixes with * globs, with match lists adding host, method and client class conditions (ADR 0033). The most specific match wins. Duplicates are rejected.
 - Groups can ship in [tool.muru.groups] and be resized by operators. MURU_GROUP and the hook context identify the group after fork.
 - A release is ready when every required group has its minimum ready workers. Groups can be optional.
-- Groups share the interpreter and import-time configuration. Differences must be applied after fork.
+- Groups share the interpreter and import-time configuration. Differences must be applied after fork. A release has one interpreter and one environment, so paths that need another build, Python version or environment are served by a second application from the same source, reached by a route (section 6.11).
 - **Details fixed by the implementation.** A group's `timeouts` table may set `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `loop_stall_timeout` and `gil_stall_timeout`, each the release's when absent, and may not set `shutdown_timeout`, `websocket_drain_grace` or `exit_grace`, which bound the stop budget of every worker and so belong to the release; the hard timeout must exceed the soft by 5 s within the group as within the release. Its `memory` table sets any of the keys of section 7.7 over the release's policy. The host receives every group's resolved values and applies them per worker by its group, and `deployment export` writes a group's timeouts as set and its memory policy whole. `max_requests` and `max_lifetime` stay per release. A group with `optional = true` is one the release is ready without (ADR 0033): `release.ready` needs the default group and every required group listening, an optional group's workers join the routing as each listens, as a scale-out's do, and while the group has none its requests wait as for a group at zero workers (section 7.4) and fail with 503 at the queue timeout rather than going to the default group. A worker of an optional group that fails `MAX_START_FAILURES` times at start is given up, with an event naming the group, and its index is left for a scale-out to try again; a required group's stops the release as before. `release show`, the run-mode start-up lines and the dashboard mark the group optional. A group's `match` table takes `client_class`, `host` and `method` lists (ADR 0033): a request matches the group when its path is under one of the group's paths, or any path for a group with none, and every list given names the request's class, host or method; `host` is a virtual host's configured name or a name it answers to, written exactly, or under `muructl run` the name the request carries, and `method` is compared upper case. Header conditions are not offered: a header rule is a client class the group names. Groups rank by the number of lists they give, then by prefix length, and two groups asking the same of the same path, every list of one sharing a value with the other's or both giving none, are refused. A group's `mounts` lists the named mounts its workers serve, the default mount always among them (ADR 0033): the host imports every mount before the fork as before, and a worker of the group realises, starts the lifespan of and declares in HELLO only its own; with per-worker imports it imports only its own. The release is refused when a mount the group leaves out has its path under one of the group's paths or a group's path under the mount's, or when a listed mount does not exist. A worker asked for a mount it does not serve ends the request with the reason `mount_not_loaded`, which the edge answers as a 503.
-
-### Release variants
-
-Some differences cannot be applied after fork, because they need a differently initialised interpreter: a free-threaded build, another Python version, or a different environment. A release can therefore declare variants. Each variant is its own host, with its own interpreter, environment and preload, and has its own worker groups. The release's top-level settings describe the implicit default variant, so releases without variants are unchanged.
-
-```
-release shop@r42
-  variant default   Python 3.14, one host, one preload
-    group default   paths not claimed elsewhere
-    group hot       /api/status
-  variant ft        Python 3.14t, its own host and preload
-    group heavy     /api/heavy/
-    group batch     /api/batch/
-```
-
-```toml
-[app.shop.release.r42]
-python = '3.14'                      # default variant
-processes = 2
-threads = 8
-
-[app.shop.release.r42.groups.hot]
-paths = ['/api/status']
-threads = 50
-
-[app.shop.release.r42.variants.ft]
-python = '3.14t'
-require_free_threading = true
-
-[app.shop.release.r42.variants.ft.groups.heavy]
-paths = ['/api/heavy/']
-processes = 1
-threads = 32
-```
-
-- **What a variant may change:** interpreter, environment build and environment variables, plus everything a group can set. The source is always the same; a different source is a different release.
-- **Path selection:** paths are matched across all groups of all variants in the release, with the most specific match winning. Each path belongs to exactly one group, so the path selects both the variant and the group. Variants need no route entries of their own.
-- **Mounts** are defined once at release level and can be loaded by groups in any variant.
-- **Traffic, readiness and rollback** apply to the release as a whole. Bucketing picks the release, then the path picks variant and group, so a page and its API calls always come from the same code version. A release is ready only when the required groups of every variant are ready, canaries move all variants together, and rollback reverts them together.
-- **Cost:** each variant has its own preload and environment, so memory grows by roughly one preloaded application per variant.
 
 ## 7.2 Scaling modes
 

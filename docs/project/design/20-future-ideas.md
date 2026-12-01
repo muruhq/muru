@@ -21,7 +21,7 @@ Beyond the gRPC mounts of section 6.13: servicers written for grpclib or betterp
 
 ## 20.3 Sub-interpreters
 
-Sub-interpreters run inside a worker process and use that process's interpreter build, so they sit below variants and never replace them. Two uses are possible:
+Sub-interpreters run inside a worker process and use that process's interpreter build, the release's, so they never stand in for another build or Python version. Two uses are possible:
 
 - **Isolation**, like mod_wsgi's application groups: interpreter = 'isolated' on a mount gives it its own sub-interpreter in each worker, with its own sys.modules and globals, so independent applications or settings modules can share processes.
 - **Parallelism:** a group could run several sub-interpreters per worker, each with its own GIL (Python 3.12 and later), for example processes = 2, interpreters = 4, threads = 4, with the edge counting slots as interpreters times threads.
@@ -87,3 +87,51 @@ A format for the access log written as a template of named fields, for an analys
 ## 20.15 Values from outside in applied files
 
 Applied files are applied as written (section 10.3, ADR 0079). Ideas for a value that comes from outside them, kept in issue 939: a `dotenv` secret store or an `--env-file` on muructl app set and muructl deploy, `pass_env` for one application where it is node-wide, and `${VAR}` interpolation with an export `--param`, which the specification once named and which was never built. A value a platform injects is reached today through an `env` secret store (section 10.8).
+
+## 20.16 Release variants
+
+Some differences cannot be applied after the fork, because they need a differently initialised interpreter: a free-threaded build, another Python version or another environment. A release has one interpreter and one environment (section 7.1), so today such a difference is another release or another application (section 6.11). Release variants would put several in one release: each variant its own host, with its own interpreter, environment build, environment variables and preload, and its own worker groups, with the release's top-level settings describing an implicit default variant so that a release without variants is unchanged. Their purpose is to serve a release's CPU-heavy paths on a free-threaded build and the rest on a regular one while traffic, readiness, canaries and rollback still treat the release as one unit, so a page and the API calls it makes always come from the same code version. Issue 1071 keeps the idea.
+
+```
+release shop@r42
+  variant default   Python 3.14, one host, one preload
+    group default   paths not claimed elsewhere
+    group hot       /api/status
+  variant ft        Python 3.14t, its own host and preload
+    group heavy     /api/heavy/
+    group batch     /api/batch/
+```
+
+```toml
+[app.shop.release.r42]
+python = '3.14'                      # default variant
+processes = 2
+threads = 8
+
+[app.shop.release.r42.groups.hot]
+paths = ['/api/status']
+threads = 50
+
+[app.shop.release.r42.variants.ft]
+python = '3.14t'
+require_free_threading = true
+
+[app.shop.release.r42.variants.ft.groups.heavy]
+paths = ['/api/heavy/']
+processes = 1
+threads = 32
+```
+
+- **What a variant may change:** interpreter, environment build and environment variables, plus everything a group can set. The source is always the same; a different source is a different release.
+
+- **Path selection:** paths are matched across all groups of all variants in the release, with the most specific match winning. Each path belongs to exactly one group, so the path selects both the variant and the group. Variants need no route entries of their own.
+
+- **Mounts** are defined once at release level and can be loaded by groups in any variant.
+
+- **Traffic, readiness and rollback** apply to the release as a whole. Bucketing picks the release, then the path picks variant and group. A release is ready only when the required groups of every variant are ready and its release checks, sent through the edge's routing, exercise variant selection as a client would; canaries move all variants together, and rollback reverts them together.
+
+- **Builds and bytecode:** each variant builds its own environment from the release's lock, under STATE/envs/APP/RELEASE/VARIANT, since 3.14 and 3.14t cannot share one. The release's redirected bytecode directory serves every variant, since bytecode files are named by cache tag and a regular and a free-threaded build of the same version can share them (section 8.2); precompilation runs with each variant's interpreter, and `python`, `build` and `bytecode` may be set per variant.
+
+- **Cost:** each variant has its own preload and environment, so memory grows by roughly one preloaded application per variant, and a plan's memory fit (section 10.4) must count them. The daemon needs a host per variant, path matching across variants and readiness across them.
+
+Nothing builds variants and nobody has asked for them. Two applications from the same source with a route give mixed interpreters by path without them; what they lose is atomic deploys, canaries and rollbacks across the two. Adding variants later changes nothing for a release without them (ADR 0102).
