@@ -794,12 +794,22 @@ pub struct CommandSettings {
     /// The project settings file named in place of the one beside the
     /// code.
     pub file: Option<PathBuf>,
-    /// `MURU_SERVE_CLEAN_ENV`, when it is set (issue 1052): serve's
-    /// variable alone, as the command's places and vars are taken, and
-    /// not the serve table's key.
-    pub clean_env: Option<bool>,
-    /// `MURU_SERVE_PASS_ENV`, when it is set.
-    pub pass_env: Option<Vec<String>>,
+    /// What `muructl serve` would take for the places and the clean
+    /// environment, for a command that takes serve's way (issue 1105).
+    pub serve: ServeWay,
+}
+
+/// What `muructl serve` takes for an application's places and clean
+/// environment from its settings, the serve table and the `MURU_SERVE_`
+/// variables, for a command run on its own that takes its way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeWay {
+    /// The data and static directories named.
+    pub places: crate::places::ServeDirs,
+    /// Whether the command starts from a clean environment (issue 1052).
+    pub clean_env: bool,
+    /// What a clean environment lets through.
+    pub pass_env: Vec<String>,
 }
 
 /// The settings a command takes: each flag, else what `serve` would use,
@@ -830,25 +840,20 @@ pub fn command_settings(
 
     layered.over(flags, "command line");
 
-    // Issue 1052: serve's two variables for a clean environment, which a
-    // command on its own takes over the run's settings.
+    // Issue 1105: serve's places and clean environment, as serve lays
+    // them beneath its flags, for a command that takes its way.
 
-    let variable = |key: &str| {
-        layered
-            .values
-            .get(key)
-            .filter(|(_, source)| source.starts_with(ENV_PREFIX))
-            .map(|(value, _)| value.clone())
-    };
+    let text = |key: &str| layered.text(key).map(str::to_owned);
 
-    let clean_env = match variable("clean_env") {
-        Some(Value::Flag(on)) => Some(on),
-        _ => None,
-    };
-
-    let pass_env = match variable("pass_env") {
-        Some(Value::List(names)) => Some(names),
-        _ => None,
+    let serve = ServeWay {
+        places: crate::places::ServeDirs {
+            data: text("data_dir"),
+            media: text("media_dir"),
+            uploads: text("uploads_dir"),
+            static_dir: text("static_dir"),
+        },
+        clean_env: layered.flag("clean_env"),
+        pass_env: layered.list("pass_env").to_vec(),
     };
 
     Ok(CommandSettings {
@@ -856,8 +861,7 @@ pub fn command_settings(
         runtime_dir: layered.text("runtime_dir").map(PathBuf::from),
         project,
         file,
-        clean_env,
-        pass_env,
+        serve,
     })
 }
 
@@ -1534,13 +1538,16 @@ mod tests {
         std::fs::write(
             dir.path().join("muru.toml"),
             "entrypoint = 'app:application'\n[serve]\npython = '/table/python'\n\
-             runtime_dir = '/table/runtime'\n",
+             runtime_dir = '/table/runtime'\ndata_dir = '/table/data'\nclean_env = true\n\
+             pass_env = ['TZ']\n",
         )
         .expect("the project file");
         let project = dir.path().display().to_string();
         let environment = |name: &str| match name {
             "MURU_SERVE_CHDIR" => Some(project.clone()),
             "MURU_SERVE_PYTHON" => Some("/env/python".to_owned()),
+            "MURU_SERVE_STATIC_DIR" => Some("/env/static".to_owned()),
+            "MURU_SERVE_PASS_ENV" => Some("TZ,LANG".to_owned()),
             "VIRTUAL_ENV" => Some("/venv".to_owned()),
             _ => None,
         };
@@ -1554,6 +1561,22 @@ mod tests {
         assert_eq!(
             settings.runtime_dir.as_deref(),
             Some(Path::new("/table/runtime"))
+        );
+
+        // Issue 1105: serve's places and clean environment, from its
+        // table and its variables, for a command that takes its way.
+
+        assert_eq!(
+            settings.serve,
+            ServeWay {
+                places: crate::places::ServeDirs {
+                    data: Some("/table/data".to_owned()),
+                    static_dir: Some("/env/static".to_owned()),
+                    ..Default::default()
+                },
+                clean_env: true,
+                pass_env: vec!["TZ".to_owned(), "LANG".to_owned()],
+            }
         );
 
         let flagged = command_settings(
@@ -1579,6 +1602,7 @@ mod tests {
         .expect("settings");
         assert_eq!(unset.python, None);
         assert_eq!(unset.runtime_dir, None);
+        assert_eq!(unset.serve, ServeWay::default());
     }
 
     #[test]

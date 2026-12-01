@@ -11441,6 +11441,13 @@ pub struct RunExecArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
     stop_timeout: Option<std::time::Duration>,
 
+    /// For a command muructl runs itself, the way it takes: run, with
+    /// muructl run's places and settings, or serve, with muructl
+    /// serve's (also MURU_COMMAND_AS; default: serve in an environment
+    /// muructl build --deployment made, else run).
+    #[arg(long = "as", value_name = "WAY")]
+    way: Option<crate::places::Way>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -11451,6 +11458,7 @@ pub struct RunExecArgs {
 /// Run a one-off command with a release, or for the project here, and
 /// exit with its status.
 pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
+    refuse_way(args.target.as_deref(), args.way)?;
     let place = Place::find(args.target.as_deref(), &args.socket, &args.project)?;
     let (app, release) = place.target()?;
     let request = pb::RunCommandRequest {
@@ -11462,7 +11470,21 @@ pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
         ..Default::default()
     };
 
-    run_command(request, &place, args.json).await
+    run_command(request, &place, args.way, args.json).await
+}
+
+/// `--as` chooses the way of a command muructl runs itself, and so is
+/// refused with an application named.
+fn refuse_way(target: Option<&str>, way: Option<crate::places::Way>) -> anyhow::Result<()> {
+    if let (Some(target), Some(way)) = (target, way) {
+        anyhow::bail!(
+            "--as {} chooses the places of a command of the project here; {target} runs with \
+             its release's own, under the daemon",
+            way.name()
+        );
+    }
+
+    Ok(())
 }
 
 /// Where a command runs (section 9.12): through an admin socket, the
@@ -11906,6 +11928,13 @@ pub struct CommandRunArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
     stop_timeout: Option<std::time::Duration>,
 
+    /// For a command muructl runs itself, the way it takes: run, with
+    /// muructl run's places and settings, or serve, with muructl
+    /// serve's (also MURU_COMMAND_AS; default: serve in an environment
+    /// muructl build --deployment made, else run).
+    #[arg(long = "as", value_name = "WAY")]
+    way: Option<crate::places::Way>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -12070,6 +12099,7 @@ pub async fn command_list(args: CommandListArgs) -> anyhow::Result<()> {
 pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
     use std::io::{IsTerminal as _, Read as _};
 
+    refuse_way(args.target.as_deref(), args.way)?;
     let place = Place::find(args.target.as_deref(), &args.socket, &args.project)?;
     let (app, release) = place.target()?;
     let mut inputs: std::collections::BTreeMap<String, String> = args.inputs.into_iter().collect();
@@ -12117,7 +12147,7 @@ pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
         ..Default::default()
     };
 
-    run_command(request, &place, args.json).await
+    run_command(request, &place, args.way, args.json).await
 }
 
 /// Ask for an input's value on the terminal, without echo for a secret
@@ -12175,11 +12205,12 @@ fn target_release(target: &str) -> anyhow::Result<(String, String)> {
 async fn run_command(
     request: pb::RunCommandRequest,
     place: &Place<'_>,
+    way: Option<crate::places::Way>,
     json: bool,
 ) -> anyhow::Result<i32> {
     let socket = match place {
         Place::Socket { socket, .. } => socket,
-        Place::Own(project) => return run_own(request, project, json).await,
+        Place::Own(project) => return run_own(request, project, way, json).await,
     };
 
     let mut client = client::connect(socket).await?;
@@ -12256,6 +12287,7 @@ fn exit_status(output: &pb::CommandOutput) -> i32 {
 async fn run_own(
     request: pb::RunCommandRequest,
     project: &crate::project_commands::ProjectArgs,
+    way: Option<crate::places::Way>,
     json: bool,
 ) -> anyhow::Result<i32> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -12263,7 +12295,7 @@ async fn run_own(
     let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
     let request = muru_controller::commands::CommandRequest::from_message(request)
         .map_err(anyhow::Error::msg)?;
-    let context = crate::project_commands::own(project, &request).await?;
+    let context = crate::project_commands::own(project, way, &request).await?;
     let mut prepared =
         crate::project_commands::prepare(&context, request).map_err(anyhow::Error::msg)?;
 
