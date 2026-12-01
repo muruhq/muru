@@ -29,8 +29,11 @@ and where the runtime library comes from.
    may be in another source's `.venv`.
 
 A request is in uv's syntax: `3.13`, `3.14t` for a free-threaded build,
-`>=3.12`, or `cpython@3.13`. uv looks at every Python on the machine,
-including the ones it manages, and `muructl run` says what it chose:
+`>=3.12`, or `cpython@3.13`. A version or specifier without `t` means a
+build with the GIL, even where a free-threaded build of the same version
+is newer; `3.14t` or `3.14+freethreaded` asks for the free-threaded
+build. uv looks at every Python on the machine, including the ones it
+manages, and `muructl run` says what it chose:
 
 ```
 muru: Python 3.13.9 (cp313) at /Users/me/.local/share/uv/python/cpython-3.13.9-macos-aarch64-none/bin/python3.13 (3.13 from .python-version)
@@ -75,10 +78,11 @@ request fails with a message saying uv is needed. Install uv, or set
 
 `muructl run` is a build, then a serve. A project with a `uv.lock` and no
 `.venv` is built on the first run, with `uv sync --frozen` into its own
-`.venv`, exactly what you would type, and uv's lines show on the terminal:
+`.venv`, given the interpreter request the project makes, and uv's lines
+show on the terminal:
 
 ```
-muru: no environment for this project, building .venv with uv sync --frozen
+muru: no environment for this project, building .venv with uv sync --frozen --python 3.13+gil
 muru: Resolved 14 packages in 2ms
 muru: Installed 14 packages in 120ms
 ```

@@ -120,7 +120,8 @@ On a free-threaded interpreter, 3.14t or 3.15t, threads run Python in
 parallel, and one worker with many threads can use every core. Ask for
 one as for any interpreter, with `--python 3.14t` or `python = "3.14t"`
 in `[tool.muru]`, as [Interpreters and
-environments](../howto/interpreters.md) describes. The same application
+environments](../howto/interpreters.md) describes; a version without
+`t`, such as `3.14`, means the build with the GIL. The same application
 code runs on both kinds of build. Importing an extension module that
 does not declare itself safe without the GIL turns the GIL back on, and
 `muructl debug inspect` says for each worker whether it runs

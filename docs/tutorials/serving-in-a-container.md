@@ -84,7 +84,7 @@ Among Docker's lines are `muructl build`'s own. The last step's say what
 it ran and what it built:
 
 ```
-muru: building /app/.venv with uv sync --frozen --no-dev --no-build --compile-bytecode
+muru: building /app/.venv with uv sync --frozen --python >=3.11+gil --no-dev --no-build --compile-bytecode
 muru: Bytecode compiled 0 files in 67ms
 muru: built /app/.venv on Python 3.13.18 (cp313)
 ```

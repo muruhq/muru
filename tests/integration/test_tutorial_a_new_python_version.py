@@ -34,11 +34,12 @@ NO_DOWNLOADS = {"UV_PYTHON_DOWNLOADS": "never", "UV_NO_GROUP": "", "UV_NO_PROGRE
 
 
 def request(abi: str) -> str:
-    """The uv request for an ABI tag: 3.15t for cp315t, and 3.15+gil for
-    cp315, since a bare 3.15 may find a free-threaded build."""
+    """The request for an ABI tag as the tutorial writes one: 3.15t for
+    cp315t, and 3.15 for cp315, which Muru takes as the build with the
+    GIL."""
 
     version = f"{abi[2]}.{abi[3:].rstrip('t')}"
-    return f"{version}t" if abi.endswith("t") else f"{version}+gil"
+    return f"{version}t" if abi.endswith("t") else version
 
 
 def current(abi: str) -> bool:
@@ -48,8 +49,14 @@ def current(abi: str) -> bool:
 
     from muru import _native
 
+    # uv itself may find a free-threaded build for a bare version, so the
+    # build with the GIL is named to it.
+
+    asked = request(abi)
+    asked = asked if asked.endswith("t") else f"{asked}+gil"
+
     found = subprocess.run(
-        ["uv", "python", "find", request(abi), "--no-project"],
+        ["uv", "python", "find", asked, "--no-project"],
         capture_output=True,
         text=True,
         env={**os.environ, **NO_DOWNLOADS},

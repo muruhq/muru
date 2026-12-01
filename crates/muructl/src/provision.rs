@@ -135,14 +135,27 @@ pub fn effective_when(
         }))
 }
 
-/// The `--python` or `python` value as uv's `--python` takes it: a request
-/// as it is, a path made the project's.
+/// The interpreter `uv sync` builds the environment for, as its `--python`
+/// takes it: the `--python` or `python` value, a path made the project's,
+/// else the project's first request, `.python-version` or
+/// `requires-python`, which uv would otherwise read for itself. A request
+/// that names no build asks for the build with the GIL (issue 1113), as
+/// it does when the interpreter is resolved.
 fn python_for_uv(flag: Option<&str>, table: Option<&str>, project: &Path) -> Option<String> {
-    flag.or(table)
-        .map(|text| match muru_provision::Python::parse(text, project) {
+    if let Some(text) = flag.or(table) {
+        return Some(match muru_provision::Python::parse(text, project) {
             muru_provision::Python::Path(path) => path.display().to_string(),
-            muru_provision::Python::Request(request) => request,
-        })
+            muru_provision::Python::Request(request) => {
+                muru_provision::interpreter::for_uv(&request)
+            }
+        });
+    }
+
+    let (requests, _) = muru_provision::interpreter::requests(None, None, project);
+
+    requests
+        .first()
+        .map(|request| muru_provision::interpreter::for_uv(&request.text))
 }
 
 /// Section 8.2: the build `muructl run` does before it serves, under the
@@ -520,4 +533,56 @@ fn build_line(line: &str) {
         "muru",
         format_args!("{line}"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::python_for_uv;
+
+    #[test]
+    fn uv_sync_is_given_the_projects_request_with_its_build_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+
+        // Issue 1113: with nothing given, the project's own request goes
+        // to uv sync with the build with the GIL asked for, as it does
+        // when the interpreter is resolved.
+
+        assert_eq!(python_for_uv(None, None, project), None);
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = \"shop\"\nrequires-python = \">=3.12\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            python_for_uv(None, None, project).as_deref(),
+            Some(">=3.12+gil")
+        );
+
+        std::fs::write(project.join(".python-version"), "3.15\n").unwrap();
+        assert_eq!(
+            python_for_uv(None, None, project).as_deref(),
+            Some("3.15+gil")
+        );
+
+        std::fs::write(project.join(".python-version"), "3.15t\n").unwrap();
+        assert_eq!(python_for_uv(None, None, project).as_deref(), Some("3.15t"));
+
+        // What is given wins, a path made the project's.
+
+        assert_eq!(
+            python_for_uv(None, Some("3.14"), project).as_deref(),
+            Some("3.14+gil")
+        );
+        assert_eq!(
+            python_for_uv(Some("3.13t"), Some("3.14"), project).as_deref(),
+            Some("3.13t")
+        );
+        let path = project.join("env/bin/python");
+        assert_eq!(
+            python_for_uv(Some("env/bin/python"), None, project),
+            Some(path.display().to_string())
+        );
+    }
 }

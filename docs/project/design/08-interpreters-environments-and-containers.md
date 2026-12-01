@@ -27,7 +27,7 @@ Provisioning follows a few rules, whichever command asks for it (ADR 0036):
 
 ## 8.1 Interpreter resolution
 
-A release names its interpreter as a **path** (a virtualenv, a uv-managed Python or a system Python) or as a **request**: a version (`3.13`, `3.14t`), a specifier (`>=3.12`) or an implementation and version (`cpython@3.13`), in uv's request syntax, so there is one grammar to learn and `uv python find` does the parsing.
+A release names its interpreter as a **path** (a virtualenv, a uv-managed Python or a system Python) or as a **request**: a version (`3.13`, `3.14t`), a specifier (`>=3.12`) or an implementation and version (`cpython@3.13`), in uv's request syntax, so there is one grammar to learn and `uv python find` does the parsing. A version or specifier that names no build, alone or after `cpython` or `cpython@`, means the build with the GIL (issue 1113): it is given to uv with `+gil` (`3.15+gil`, `>=3.12+gil`) for `uv python find`, `uv python install` and the build's `uv sync`, since uv alone chooses between the two builds by patch release, and is shown as written. `3.14t` and `3.14+freethreaded` name the free-threaded build, and a request with a wildcard, an executable name or another implementation is given as it is. With no `--python` or `python`, `muructl run`'s and `muructl build`'s `uv sync` is given the project's first request, `.python-version` or `requires-python`, the same way, so the environment is built for the build the request resolves to.
 
 Sources of a request, highest first:
 
