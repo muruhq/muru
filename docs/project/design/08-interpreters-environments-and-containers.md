@@ -31,7 +31,7 @@ A release names its interpreter as a **path** (a virtualenv, a uv-managed Python
 
 Sources of a request, highest first:
 
-1. `--python` on the command line, when it is not a path.
+1. `--python` on the command line, or `python` in a release's table of the deployment configuration (appendix C), which reaches the daemon as a deploy's `--python` does, when it is not a path.
 
 2. `python` in `[tool.muru]`, where `3.14t` is how a free-threaded build is asked for.
 
