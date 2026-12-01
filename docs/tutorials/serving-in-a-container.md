@@ -17,10 +17,11 @@ describes `muructl serve` beside `muructl run` and the daemon.
 
 ## A small project
 
-Make a directory for the project:
+Make a directory for the project, in a directory of its own so it does
+not meet the `hello` of [Run your first WSGI app](first-wsgi-app.md):
 
 ```
-mkdir hello && cd hello
+mkdir -p container/hello && cd container/hello
 ```
 
 Save this as `app.py`:
