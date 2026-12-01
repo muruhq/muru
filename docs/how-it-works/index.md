@@ -70,7 +70,8 @@ PID    ROLE           WHAT                          UP    CPU      RSS   REQ/S  
 3. For an application, the edge chooses a release by the traffic
    policy, a worker group by the request's path, and the worker in that
    group with the most free slots. When every slot is taken, the request
-   waits in the edge for a slot on one worker, up to its queue timeout.
+   waits in the edge for the first slot to free on any of the group's
+   workers, up to its queue timeout.
 
 4. The request crosses a private link to the worker: the method, path
    and headers already parsed, then the body as it arrives, at the pace
