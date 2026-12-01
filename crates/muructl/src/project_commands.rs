@@ -464,7 +464,15 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         &project,
         crate::places::Way::Run,
     )?;
-    crate::places::make(&places, muru_controller::places::DATA_MODE)?;
+
+    // Issue 1102: a static directory serve's variable names is the
+    // image's, as serve's own is, and is not made.
+
+    crate::places::make(
+        &places,
+        muru_controller::places::DATA_MODE,
+        std::env::var("MURU_SERVE_STATIC_DIR").is_err(),
+    )?;
 
     // Issue 1052: whether the command starts from a clean environment is
     // the run's to say, its table with muru.local.toml's over it, and

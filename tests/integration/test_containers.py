@@ -431,6 +431,8 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
         "plain_wsgi:application",
         "--processes",
         "1",
+        "--static-dir",
+        "collected",
         options=(
             "--user",
             "1000770000:0",
@@ -446,6 +448,11 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
         ),
     )
     wait_until_serving(instance)
+
+    # Issue 1102: a static directory that is not there, and cannot be
+    # made on the read-only root, is said and is not an error.
+
+    wait_for(lambda: "static   /apps/collected (not there)" in instance.logs())
 
     # The probes answer inside the container, and a command reaches the
     # serve through the run directory.

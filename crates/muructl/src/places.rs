@@ -762,14 +762,21 @@ pub fn check_volume(places: &Places) -> anyhow::Result<()> {
 }
 
 /// Make what is missing of the places: the data directory and its parts
-/// with `mode`, the static directory, and the directory of each named
-/// place that asks for it, a missing one that does not being refused.
-pub fn make(places: &Places, mode: u32) -> anyhow::Result<()> {
+/// with `mode`, the static directory when `make_static`, and the
+/// directory of each named place that asks for it, a missing one that
+/// does not being refused.
+///
+/// Issue 1102: `muructl serve`'s static directory is the image's, filled
+/// when it is built, so it is not made: an image that runs as a user who
+/// cannot write the project, or on a read-only root filesystem, starts
+/// without one, and its `static:` entries fall through to the
+/// application.
+pub fn make(places: &Places, mode: u32, make_static: bool) -> anyhow::Result<()> {
     if let Some(dirs) = &places.data {
         muru_controller::places::make_data(dirs, None, mode).map_err(anyhow::Error::msg)?;
     }
 
-    if let Some(dir) = &places.static_dir {
+    if let Some(dir) = places.static_dir.as_ref().filter(|_| make_static) {
         std::fs::create_dir_all(dir).map_err(|error| {
             anyhow::anyhow!(
                 "making the static directory {} failed: {error}",
@@ -802,8 +809,12 @@ pub fn lines(places: &Places) -> Vec<String> {
         ),
     }
 
+    // Issue 1102: serve's static directory, which it does not make, may
+    // not be there.
+
     if let Some(dir) = &places.static_dir {
-        lines.push(format!("static   {}", shown(dir)));
+        let missing = if dir.exists() { "" } else { " (not there)" };
+        lines.push(format!("static   {}{missing}", shown(dir)));
     }
 
     // Issue 1030: each named place, lined up by the longest name.
@@ -1160,6 +1171,42 @@ mod tests {
         )
         .unwrap();
         assert!(check_volume(&places).is_ok());
+    }
+
+    #[test]
+    fn serves_static_directory_is_not_made_and_is_said_when_it_is_not_there() {
+        // Issue 1102: a static directory that cannot be made, here one
+        // under a file, as under a project the image's user cannot write.
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("app"), b"").unwrap();
+
+        let places = for_serve(&root.path().join("app"), &ServeDirs::default()).unwrap();
+        make(&places, 0o770, false).unwrap();
+        assert!(make(&places, 0o770, true).is_err());
+
+        let static_dir = places.static_dir.as_deref().unwrap();
+        assert!(!static_dir.exists());
+        assert!(
+            lines(&places).contains(&format!("static   {} (not there)", static_dir.display())),
+            "{:?}",
+            lines(&places)
+        );
+
+        // One that is there is shown as it is, and a run's is made.
+
+        let made = root.path().join("static");
+        let run = Places {
+            static_dir: Some(made.clone()),
+            ..for_run(root.path(), "shop", Some(&root.path().join("data")))
+        };
+        make(&run, muru_controller::places::DATA_MODE, true).unwrap();
+        assert!(made.is_dir());
+        assert!(
+            lines(&run).contains(&format!("static   {}", made.display())),
+            "{:?}",
+            lines(&run)
+        );
     }
 
     #[test]

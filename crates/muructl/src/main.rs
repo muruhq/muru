@@ -4838,7 +4838,8 @@ async fn run_with(
     // Issues 849 and 850: serve's data directory is a volume it is given;
     // what is missing of the places is made, as the daemon makes them,
     // serve's group-writable since it runs under an arbitrary user with
-    // group 0 (section 13.9).
+    // group 0 (section 13.9), all but serve's static directory, which is
+    // the image's (issue 1102).
 
     if serve.is_some() {
         places::check_volume(&resolved.places)?;
@@ -4855,6 +4856,7 @@ async fn run_with(
             } else {
                 muru_controller::places::DATA_MODE
             },
+            serve.is_none(),
         )?;
     }
 
@@ -5080,7 +5082,7 @@ async fn run_with(
                     media: PathBuf::from(&opened.media_dir),
                     uploads: PathBuf::from(&opened.uploads_dir),
                 });
-                places::make(&resolved.places, muru_controller::places::DATA_MODE)?;
+                places::make(&resolved.places, muru_controller::places::DATA_MODE, true)?;
             }
 
             Some((listener, stream, opened, request))

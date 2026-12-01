@@ -882,6 +882,10 @@ RUN DJANGO_SECRET_KEY=build /app/.venv/bin/python manage.py collectstatic --noin
 
 `--static-dir`, `MURU_SERVE_STATIC_DIR` or `static_dir` in the serve
 table names another directory, a relative one taken from the project.
+`muructl serve` does not make the directory, so an image without static
+files needs none, whatever its user and with a read-only root
+filesystem. Its `static` line at start-up says `(not there)`, and a
+`static:` entry in it passes every request to the application.
 
 A directory the project declares as a [named place](places.md), such as
 a volume of data sets, is bound for the container by a
