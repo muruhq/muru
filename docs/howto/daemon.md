@@ -679,10 +679,10 @@ application's settings, the source's `[tool.muru]` table, the source's
 
 ```console
 $ muructl deployment show --app shop --effective
-# Muru effective state: muructl 0.1.0 on web1, 2026-11-02T02:10:00Z, state version 812.
+# Muru effective state: muructl 1.0.0 on web1, 2026-11-02T02:10:00Z, state version 812.
 # No active overlay changes this configuration.
 
-# The releases' settings, and the layer each came from:
+# The releases' settings, places and vars and the routes' limits, and the layer each came from:
 #   shop@r3: entrypoint = shop.wsgi:application ([tool.muru])
 #   shop@r3: python = /srv/shop/.venv/bin/python (the source's .venv)
 #   shop@r3: processes = 4 (deploy flags)
