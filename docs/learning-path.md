@@ -168,6 +168,10 @@ credentials.
 - [Commands and migrations](tutorials/commands-and-migrations.md): a
   command, a migration as a gate, and a run on a schedule.
 
+- [A background service beside your app](tutorials/a-background-service.md):
+  a worker sharing a place and a secret with the application, under
+  `muructl run` and the daemon, and across a deploy.
+
 - [Running commands](howto/commands.md): commands with a release's
   interpreter, environment and settings.
 

@@ -14,6 +14,7 @@ deploy-and-roll-back
 first-canary
 developing-behind-a-daemon
 commands-and-migrations
+a-background-service
 from-gunicorn
 first-django-site
 scaling-under-load
