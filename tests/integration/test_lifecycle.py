@@ -432,6 +432,28 @@ def test_failing_on_load_hook_stops_the_host(tmp_path: os.PathLike[str]) -> None
     assert "load-boom" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    ("hook", "variable"),
+    [("on_ready", "MURU_TEST_FAIL_ON_READY"), ("post_fork", "MURU_TEST_FAIL_POST_FORK")],
+)
+def test_a_worker_whose_hook_fails_names_the_hook(hook: str, variable: str) -> None:
+    # Issue 1091: the worker's line names the hook, as the host's do, and
+    # the traceback is the hook's own, with no second one for the wrapper.
+
+    with pytest.raises(RuntimeError) as excinfo:
+        support.start(
+            "plain_wsgi:application", workers=1, args=["--hooks", "stop_hooks"], env={variable: "1"}
+        )
+
+    output = support.untimed(str(excinfo.value))
+    assert (
+        f"worker 0 failed to start: the {hook} hook failed: "
+        "RuntimeError: this worker will not start"
+    ) in output, output
+    assert f"in {hook}" in output, output
+    assert "direct cause" not in output and "HookFailed" not in output, output
+
+
 def test_single_serves_in_the_host_process_without_forking() -> None:
     server = support.start(
         "preload_wsgi:application", workers=3, threads=4, args=["--single", "--hooks", "hooks_log"]

@@ -150,7 +150,16 @@ in each worker before its `post_fork`, so the same hooks module works
 with every `preload`.
 An exception in `on_load`, `pre_fork`, `post_fork` or `on_ready` stops
 that process, with its traceback in the log; one in the other three is
-logged and the worker carries on.
+logged and the worker carries on. The line names the hook, from the host
+and from a worker alike:
+
+```
+muru.host[41210]: the on_load hook failed
+muru.worker[0]: worker 0 failed to start: the post_fork hook failed: RuntimeError: no database
+```
+
+A factory called in each worker that raises is named the same way, as
+`the factory shop.app:create failed`.
 
 Callbacks registered with `atexit` during the import run in every
 worker as it stops. A temporary directory made at import time and

@@ -80,7 +80,7 @@ from muru._context import Context
 from muru._context import _set as set_context
 from muru._context import context as muru_context
 from muru._instrumentation import Entry, InstrumentationError, Instruments, Target
-from muru.hooks import Hooks
+from muru.hooks import HookFailed, Hooks
 
 WSGIApplication = Callable[..., Any]
 
@@ -877,14 +877,52 @@ class Release:
         )
 
     def realise(self) -> Any:
-        """Return the application to serve, calling a per-worker factory now."""
+        """Return the application to serve, calling a per-worker factory now.
+
+        An exception the factory raises is raised again as `FactoryFailed`,
+        naming it, with the exception as its cause (issue 1091).
+        """
 
         if self.app is None:
             if self.target is None:
                 raise RuntimeError(f"{self.spec} was not loaded")
-            self.accept(self.target())
+
+            try:
+                app = self.target()
+            except Exception as error:
+                raise FactoryFailed(self.spec) from error
+
+            self.accept(app)
 
         return self.app
+
+
+class FactoryFailed(Exception):
+    """A factory called in a worker raised an exception, which is the ``__cause__``.
+
+    Issue 1091: the worker's line says which factory failed, as it says
+    which hook did, and shows the cause's traceback.
+    """
+
+    def __init__(self, spec: str) -> None:
+        super().__init__(f"the factory {spec} failed")
+        self.spec = spec
+
+
+def start_failure(error: Exception) -> tuple[str, BaseException]:
+    """Say why a worker failed to start, and give the exception whose traceback shows where.
+
+    Issue 1091: a hook or factory that raised is named, as ``the post_fork
+    hook failed: RuntimeError: boom``, and the traceback is its cause's,
+    so the output has no second, chained traceback for the wrapper.
+    """
+
+    cause = error.__cause__
+
+    if isinstance(error, HookFailed | FactoryFailed) and cause is not None:
+        return f"{error}: {cause.__class__.__name__}: {cause}", cause
+
+    return f"{error.__class__.__name__}: {error}", error
 
 
 @dataclass
@@ -2394,11 +2432,9 @@ class Host:
                 loop.stop()
             return 0
         except Exception as error:
-            log(
-                f"worker {self.worker_name(index)} "
-                f"failed to start: {error.__class__.__name__}: {error}"
-            )
-            traceback.print_exc()
+            why, failure = start_failure(error)
+            log(f"worker {self.worker_name(index)} failed to start: {why}")
+            traceback.print_exception(failure)
             run_exit_callbacks()
             if loop is not None:
                 loop.stop()

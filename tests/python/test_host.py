@@ -1923,3 +1923,37 @@ def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
     assert sent[-1]["kind"] == "worker.exited" and sent[-1]["reason"] == "start_failed"
     assert "did not report within the start timeout" in str(sent[-1]["message"])
     assert 0 in instance.restart_after
+
+
+# Issue 1091: a worker that fails to start names the hook or factory that
+# raised, with the cause's traceback.
+
+
+def test_a_factory_that_raises_in_a_worker_is_named() -> None:
+    def create() -> Any:
+        raise RuntimeError("no database")
+
+    release = host.Release("shop.app:create", None, host.Context(app="shop"), factory=True)
+    release.target = create
+
+    with pytest.raises(host.FactoryFailed) as excinfo:
+        release.realise()
+
+    assert host.start_failure(excinfo.value) == (
+        "the factory shop.app:create failed: RuntimeError: no database",
+        excinfo.value.__cause__,
+    )
+
+
+def test_a_start_failure_names_the_hook_and_a_plain_error_as_it_is() -> None:
+    def post_fork(context: host.Context) -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(host.HookFailed) as excinfo:
+        host.Hooks({"post_fork": post_fork}).call("post_fork", host.Context())
+
+    why, failure = host.start_failure(excinfo.value)
+    assert why == "the post_fork hook failed: RuntimeError: boom"
+    assert failure is excinfo.value.__cause__
+    plain = ValueError("bad mount")
+    assert host.start_failure(plain) == ("ValueError: bad mount", plain)

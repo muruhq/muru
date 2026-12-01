@@ -24,7 +24,7 @@ from typing import Any
 from muru import __version__, _instrumentation, host, preload
 from muru._context import Context
 from muru._instrumentation import Entry, Instruments, Target
-from muru.hooks import Hooks
+from muru.hooks import HookFailed, Hooks
 
 __all__ = ["main"]
 
@@ -110,13 +110,20 @@ def main(argv: list[str] | None = None) -> int:
     context = Context(app=host.app_name(args.app))
 
     def failed(error: BaseException) -> None:
+        # Issue 1091: a hook that raised is named, with its cause's
+        # traceback rather than the wrapper's.
+
+        cause = error.__cause__
+
+        if isinstance(error, HookFailed) and cause is not None:
+            message = f"{error}: {cause.__class__.__name__}: {cause}"
+            shown = "".join(traceback.format_exception(cause))
+        else:
+            message = f"{error.__class__.__name__}: {error}"
+            shown = traceback.format_exc()
+
         report["ok"] = False
-        report["errors"].append(
-            {
-                "error": f"{error.__class__.__name__}: {error}",
-                "traceback": traceback.format_exc(),
-            }
-        )
+        report["errors"].append({"error": message, "traceback": shown})
 
     # Section 6.15: the instrumentation modules come first, before the
     # import check's baseline, as in the host.
