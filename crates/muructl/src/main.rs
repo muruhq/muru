@@ -4935,7 +4935,18 @@ async fn run_with(
         muru_common::muru_println!("{note}");
     }
 
-    muru_common::muru_println!("{}", library.describe());
+    // Issue 1105: serve's line says what named the runtime directory it
+    // took the library from, a setting or the build record.
+
+    match serve
+        .as_ref()
+        .and_then(|mode| mode.runtime_dir_from.as_ref())
+    {
+        Some(from) if library.pythonpath.is_some() => {
+            muru_common::muru_println!("{} (from {from})", library.describe());
+        }
+        _ => muru_common::muru_println!("{}", library.describe()),
+    }
 
     // Section 13.1: the local file is said once, and so is a .gitignore
     // that would let it be committed.

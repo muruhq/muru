@@ -307,6 +307,26 @@ async fn build_environment(
         .await?
         .map_err(|error| anyhow::anyhow!("the environment build failed: {error}"))?;
 
+    // Issue 1105: the run's build is a development one, and says so in
+    // place of any record a deployment build left in the environment.
+
+    let environment = project.join(".venv");
+    let record = muru_provision::Record::new(
+        muru_provision::record::Kind::Development,
+        &version(),
+        project,
+        None,
+    );
+
+    if environment.is_dir()
+        && let Err(error) = record.write(&environment)
+    {
+        build_line(&format!(
+            "could not record the build in {}: {error}",
+            muru_provision::record::path(&environment).display()
+        ));
+    }
+
     Ok(true)
 }
 
@@ -421,11 +441,10 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
         probe.describe()
     );
 
-    if args.no_runtime {
-        return Ok(());
-    }
+    let runtime_dir = args.runtime_dir.as_deref().filter(|_| !args.no_runtime);
 
-    match &args.runtime_dir {
+    match runtime_dir {
+        _ if args.no_runtime => {}
         Some(dir) => {
             let version = version();
             let wheel_dir = wheel_dir();
@@ -450,6 +469,44 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
         }
     }
 
+    // Issue 1105: the record of the build, written last, so only an
+    // environment built to the end has one; a build of the dependencies
+    // alone writes none.
+
+    if !args.deps_only {
+        let kind = if args.deployment {
+            muru_provision::record::Kind::Deployment
+        } else {
+            muru_provision::record::Kind::Development
+        };
+
+        record(&environment, kind, &project, runtime_dir)?;
+    }
+
+    Ok(())
+}
+
+/// Write the record of a build of `project` into `environment`, saying
+/// where it went.
+fn record(
+    environment: &Path,
+    kind: muru_provision::record::Kind,
+    project: &Path,
+    runtime_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let record = muru_provision::Record::new(kind, &version(), project, runtime_dir);
+
+    record.write(environment).with_context(|| {
+        format!(
+            "writing {}",
+            muru_provision::record::path(environment).display()
+        )
+    })?;
+
+    println!(
+        "muru: recorded the build in {}",
+        muru_provision::record::path(environment).display()
+    );
     Ok(())
 }
 

@@ -248,14 +248,23 @@ def test_a_run_starts_the_application_from_a_clean_environment(tmp_path: Path) -
     assert "clean_env = false" in printed and "# command line" in printed, printed
     assert "# pass_env is not applied: clean_env is off" in printed, printed
 
-    # A command run on its own has the run's settings, and serve's two
-    # variables in their place when they are set.
+    # A command run on its own has the run's settings, whatever serve's
+    # variables say, and serve's alone when it takes serve's way (issue
+    # 1105).
 
     files = {name: PASSED[name] for name in ("DATABASE_URL", "AWS_REGION", "SSH_AUTH_SOCK")}
     only_what_is_let_through(shown(project), files)
-    assert shown(project, MURU_SERVE_CLEAN_ENV="false")["NOT_PASSED"] == "leak"
+    only_what_is_let_through(shown(project, MURU_SERVE_CLEAN_ENV="false"), files)
 
-    narrowed = shown(project, MURU_SERVE_PASS_ENV="DATABASE_URL,NOT_PASSED")
+    as_serve = shown(project, MURU_COMMAND_AS="serve")
+    assert as_serve["NOT_PASSED"] == "leak", as_serve
+
+    narrowed = shown(
+        project,
+        MURU_COMMAND_AS="serve",
+        MURU_SERVE_CLEAN_ENV="true",
+        MURU_SERVE_PASS_ENV="DATABASE_URL,NOT_PASSED",
+    )
     assert narrowed["NOT_PASSED"] == "leak" and "AWS_REGION" not in narrowed, narrowed
 
 

@@ -128,8 +128,11 @@ built unasked.
 `muructl build` is the same procedure on its own, for a laptop, a
 devcontainer or a workshop image prepared ahead of a session: it builds
 the environment (an existing one too, since asking is the point),
-resolves and probes the interpreter, provides the runtime library and
-exits.
+resolves and probes the interpreter, provides the runtime library,
+records the build in `muru.build.toml` at the top of the environment
+(not with `--deps-only`) and exits. The record says whether the build
+was a deployment one and where the runtime library is, which
+[containers](containers.md#what-muructl-build-runs) describes.
 
 ```
 muructl build                                  # the project in the current directory

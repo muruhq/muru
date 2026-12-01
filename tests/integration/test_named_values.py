@@ -218,12 +218,19 @@ def test_a_run_sets_the_projects_vars_and_its_templates_take_them(tmp_path: Path
     finally:
         server.stop()
 
-    # A command run on its own has the run's values without its
-    # options, and a MURU_SERVE_VAR_NAME variable over them.
+    # A command run on its own has the run's values without its options,
+    # whatever serve's variables say, and serve's alone when it takes
+    # serve's way (issue 1105).
 
-    assert shown(project) == "shop-run from shop-run|shop-run-errors|--broker=redis://local"
+    run = "shop-run from shop-run|shop-run-errors|--broker=redis://local"
+    serve = {"MURU_SERVE_VAR_BROKER": "redis://serve", "MURU_SERVE_VAR_QUEUE": "q"}
+    assert shown(project) == run
+    assert shown(project, **serve) == run
+
+    volume = tmp_path / "volume"
+    volume.mkdir()
     assert (
-        shown(project, MURU_SERVE_VAR_BROKER="redis://serve", MURU_SERVE_VAR_QUEUE="q")
+        shown(project, MURU_COMMAND_AS="serve", MURU_SERVE_DATA_DIR=str(volume), **serve)
         == "q from q|q-errors|--broker=redis://serve"
     )
 

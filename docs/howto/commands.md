@@ -567,13 +567,12 @@ Where the command runs depends on what is running:
   starts the command and waits for it. Nothing else needs to be running,
   which is what a Kubernetes Job, an init container, a Helm hook or a
   step of a CI job needs. Its output goes to standard output and
-  standard error alone, and `MURU_RELEASE` is not set. Its data and
-  static directories are those a `muructl run` of the project uses, so
-  a migration run beside `muructl run` migrates the database it serves,
-  unless `MURU_SERVE_DATA_DIR`, `MURU_SERVE_MEDIA_DIR`,
-  `MURU_SERVE_UPLOADS_DIR` or `MURU_SERVE_STATIC_DIR` names another, as
-  in a container where they name its volumes. When a serve or
-  development run of the project is running but does not answer,
+  standard error alone, and `MURU_RELEASE` is not set. Its data,
+  static and named places, and its clean environment settings, are
+  `muructl run`'s or `muructl serve`'s, as [the places of a command
+  muructl runs itself](#the-places-of-a-command-muructl-runs-itself)
+  says. When a serve or development run of the project is running but
+  does not answer,
   `muructl` says so on standard error, with the `--instance` value that
   reaches it, and runs the command itself.
 
@@ -586,7 +585,7 @@ Where the command runs depends on what is running:
 | The project | `--chdir`, `MURU_SERVE_CHDIR`, the current directory |
 | The project's settings | The file `--config` or `MURU_SERVE_CONFIG` names, as [`muructl serve` takes it](containers.md#a-settings-file-from-outside-the-image); else the `muru.toml` or `pyproject.toml` in the project |
 | The interpreter | `--python`, `MURU_SERVE_PYTHON`, `python` in the settings' serve table, `python` in the settings, the active virtual environment, the project's `.venv`, `/app/.venv`, `python3` on `PATH` |
-| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir`, `MURU_SERVE_RUNTIME_DIR` or the serve table's `runtime_dir` names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
+| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir`, `MURU_SERVE_RUNTIME_DIR` or the serve table's `runtime_dir` names; else the directory the environment's [build record](#the-places-of-a-command-muructl-runs-itself) names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
 
 A Job and a Deployment made from one image, with the same environment
 variables, so find the same settings, interpreter and library. No environment is
@@ -613,8 +612,71 @@ and a command sees them as the application does.
 
 With an application named the command always goes to the daemon, which
 runs it with that release's own code and not with what is in the current
-directory. `--chdir`, `--config`, `--python` and `--runtime-dir` are
-refused there.
+directory. `--chdir`, `--config`, `--python`, `--runtime-dir` and `--as`
+are refused there.
+
+### The places of a command muructl runs itself
+
+A command `muructl` runs itself takes the places and the clean
+environment settings of one of two ways of running the project:
+
+- **`muructl run`'s.** The data and static directories a `muructl run`
+  of the project uses, with the `data_dir` of the run table or
+  `muru.local.toml`, the [named places](places.md) and vars the run
+  table and `muru.local.toml` give, and their `clean_env` and
+  `pass_env`. A migration run beside `muructl run` migrates the
+  database it serves, whether or not the run is up.
+
+- **`muructl serve`'s.** What `muructl serve` would have with the same
+  settings: a data directory only when `MURU_SERVE_DATA_DIR` or the
+  serve table's `data_dir` names one, which must be there and
+  writable, with its `media` and `uploads` parts made in it; the static
+  directory `staticfiles` in the project, or the one
+  `MURU_SERVE_STATIC_DIR` or `static_dir` names, which is never made;
+  the named places and vars of the serve table and the
+  `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables; and the
+  serve table's `clean_env` and `pass_env`, with `MURU_SERVE_CLEAN_ENV`
+  and `MURU_SERVE_PASS_ENV` over them. A migration Job given the same
+  variables or settings file as the serving containers writes where
+  they read.
+
+The command takes `muructl serve`'s when the environment of its
+interpreter was built by `muructl build --deployment`, which records the
+build in `muru.build.toml` at the top of the environment, and says so on
+standard error:
+
+```console
+$ muructl exec -- python manage.py migrate
+muru: /app/.venv/muru.build.toml records a deployment build, so the command takes muructl serve's places and settings; MURU_COMMAND_AS=run, or --as run, gives it muructl run's
+```
+
+Otherwise it takes `muructl run`'s. `--as run` or `--as serve` on
+`muructl command run` and `muructl exec` chooses for one command, and
+`MURU_COMMAND_AS`, set to `run` or `serve`, for every command run with it
+set, as in an image built some other way than with `muructl build`:
+
+```console
+$ muructl exec --as serve -- alembic upgrade head
+```
+
+A command run through `muructl run` or `muructl serve` has that
+process's places, whatever `--as` and `MURU_COMMAND_AS` say.
+
+With `muructl run`'s places, when the data directory or the static
+directory cannot be made, as under a home the container's user cannot
+write or on a read-only root filesystem, the command runs with neither,
+`MURU_DATA_DIR`, `MURU_MEDIA_DIR`, `MURU_UPLOADS_DIR` and
+`MURU_STATIC_DIR` unset, and says on standard error which could not be
+made:
+
+```console
+$ muructl exec -- python -c "print('hello')"
+muru: making the data directory /.local/state/muru/runs/shop-3f9a2c41d0b7/data failed: Read-only file system (os error 30), so the command runs without the run's data and static directories, MURU_DATA_DIR, MURU_MEDIA_DIR, MURU_UPLOADS_DIR and MURU_STATIC_DIR unset; MURU_COMMAND_AS=serve, or --as serve, gives it muructl serve's places
+hello
+```
+
+A command that does not use them runs as it would; one that does fails
+as it would without them.
 
 ## Migrations
 

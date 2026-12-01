@@ -43,7 +43,12 @@ COPY --from=build /src/target/debug/muructl /usr/local/bin/muructl
 # The wheel stays in /wheels, where the tutorial test's image unpacks it
 # as the runtime library.
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir /wheels/*.whl
+RUN pip install --no-cache-dir /wheels/*.whl uv
 COPY tests/fixtures/apps /apps
 COPY tests/fixtures/projects /projects
+# An environment built as an image's is, with its build record and the
+# runtime library in a directory the record names, for the scenarios of a
+# command run on its own in a deployment build (issue 1105).
+RUN UV_PYTHON_DOWNLOADS=never MURU_OFFLINE=1 MURU_WHEEL_DIR=/wheels \
+    muructl build --deployment --target /built/.venv --runtime-dir /opt/built /projects/built
 WORKDIR /apps

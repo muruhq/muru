@@ -114,9 +114,11 @@ ENV MURU_SERVE_PLACE_DATASETS=/datasets
 docker run -v research:/datasets registry.example.com/shop
 ```
 
-A command run in the image with `muructl command run` reads the
-`MURU_SERVE_PLACE_NAME` variables and not the serve table, as it reads
-`MURU_SERVE_DATA_DIR`.
+A command run in the image with `muructl command run` binds its places
+the same way when it takes [`muructl serve`'s
+places](commands.md#the-places-of-a-command-muructl-runs-itself), as it
+does in an image `muructl build --deployment` made; otherwise it binds
+them as `muructl run` does, from the run table and `muru.local.toml`.
 
 ### Under the daemon
 

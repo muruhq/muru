@@ -29,5 +29,9 @@ sections 6.8 and 13.1):
   raises on `/boom`, with a WebSocket echo as an ASGI mount, for the
   detour test (section 9.13); the test adds a gRPC mount where grpcio is
   installed.
+- `built/`: a locked project with no dependencies, which the container
+  scenarios' image builds with `muructl build --deployment`, so a command
+  there runs with an environment that has a build record (section 8.2,
+  issue 1105).
 
 Run one directly with `muructl run tests/fixtures/projects/shop`.

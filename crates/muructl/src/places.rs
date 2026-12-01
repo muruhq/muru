@@ -8,17 +8,18 @@
 //! checkout. `muructl serve` has a data directory only when one is named,
 //! normally a mounted volume, and its static directory is `staticfiles`
 //! in the project, filled when the image is built. A command run on its
-//! own uses the run's, unless serve's variables name others, so a
-//! migration run beside `muructl run` migrates the database it serves.
+//! own takes one of the two ways (issue 1105): the run's, so a migration
+//! run beside `muructl run` migrates the database it serves, or serve's
+//! in an environment a deployment build made, so a migration Job writes
+//! where the serving containers read.
 //!
-//! The project's named places (issue 1030) are bound here for each of
-//! the three: a run by its project's run table, `muru.local.toml` and
-//! `--place`, serve by its table, `MURU_SERVE_PLACE_NAME` and `--place`,
-//! and a command on its own by the run's with serve's variables over
-//! them. Its named values (issue 1042) are set by the same three, in the
-//! same order, from the tables beside those (`run_layers` and
-//! `serve_layers` say the order once for both), and the two are resolved
-//! together by the code the daemon uses (`with_named`).
+//! The project's named places (issue 1030) are bound here for each way:
+//! a run by its project's run table, `muru.local.toml` and `--place`,
+//! and serve by its table, `MURU_SERVE_PLACE_NAME` and `--place`. Its
+//! named values (issue 1042) are set by the same layers, in the same
+//! order, from the tables beside those (`run_layers` and `serve_layers`
+//! say the order once for both), and the two are resolved together by
+//! the code the daemon uses (`with_named`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -128,18 +129,6 @@ pub struct Layer<T> {
     base: PathBuf,
     origin: String,
     paths: Paths,
-}
-
-impl<T> Layer<T> {
-    /// The layer with another table in its place.
-    fn of<U>(self, table: U) -> Layer<U> {
-        Layer {
-            table,
-            base: self.base,
-            origin: self.origin,
-            paths: self.paths,
-        }
-    }
 }
 
 /// The tables a development run lays over a project's declarations
@@ -358,36 +347,35 @@ pub fn serve_given(
     Ok(given)
 }
 
-/// What a command run on its own gives the project's names: what a run
-/// gives without its options, with serve's variables over that for the
-/// names they name, as its data directory is chosen.
-pub fn command_given(
-    project: &Path,
-    table: &Tables,
-    local: Option<(&Path, &Tables)>,
-    variables: &Tables,
-) -> anyhow::Result<Given> {
-    let mut given = run_given(project, table, local, &Tables::default())?;
-
-    // Serve's layer of variables, as `serve_layers` has it.
-
-    let over = |noun: Noun| serve_layers(noun, project, (), (), ()).swap_remove(1);
-
-    given.lay(
-        vec![over(Noun::Places).of(&variables.places)],
-        vec![over(Noun::Vars).of(&variables.vars)],
-    )?;
-
-    Ok(given)
+/// A way of running a project: where its places come from, how a place
+/// with no directory is said to be bound, and what its clean
+/// environment settings are. A command run on its own takes one or the
+/// other (issue 1105).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Way {
+    /// `muructl run`'s.
+    Run,
+    /// `muructl serve`'s.
+    Serve,
 }
 
-/// How each way of running says a place with no directory is bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Way {
-    /// `muructl run`, and a command run on its own.
-    Run,
-    /// `muructl serve`.
-    Serve,
+impl Way {
+    /// The way a value of `MURU_COMMAND_AS` names, `run` or `serve`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "run" => Some(Self::Run),
+            "serve" => Some(Self::Serve),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `--as` and `MURU_COMMAND_AS` take it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Serve => "serve",
+        }
+    }
 }
 
 /// The places a project's settings refer to by name (issue 1030), each
@@ -864,39 +852,47 @@ pub fn is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
 }
 
-/// A command's places when it runs on its own, through no run or serve
-/// (section 9.12): serve's variables, `MURU_SERVE_DATA_DIR` and the
-/// rest, when they name a data directory or a static directory, else
-/// where a development run of the project keeps them, with the data
-/// directory its run table names, `data_dir` (issue 859).
-pub fn for_command(
-    project: &Path,
-    name: &str,
-    data_dir: Option<&Path>,
-    read: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<Places> {
-    let serve = ServeDirs {
-        data: read("MURU_SERVE_DATA_DIR"),
-        media: read("MURU_SERVE_MEDIA_DIR"),
-        uploads: read("MURU_SERVE_UPLOADS_DIR"),
-        static_dir: read("MURU_SERVE_STATIC_DIR"),
-    };
-    let run = for_run(project, name, data_dir);
-    let named = for_serve(project, &serve)?;
+/// Make what is missing of the run's places for a command run on its own
+/// (issue 1105), as `make` does. When the data directory or the static
+/// directory cannot be made, as under a home a container's user cannot
+/// write, the command gets neither, and what could not be made is given
+/// back for the line that says so, rather than the command failing
+/// before it starts. A named place that cannot be made is an error, as
+/// under `muructl run`.
+pub fn make_for_command(places: &mut Places) -> anyhow::Result<Option<String>> {
+    let mut failed = Vec::new();
 
-    Ok(Places {
-        data: if serve.data.is_some() {
-            named.data
-        } else {
-            run.data
-        },
-        static_dir: if serve.static_dir.is_some() {
-            named.static_dir
-        } else {
-            run.static_dir
-        },
-        ..Places::default()
-    })
+    if let Some(dirs) = &places.data
+        && let Err(error) =
+            muru_controller::places::make_data(dirs, None, muru_controller::places::DATA_MODE)
+    {
+        failed.push(error);
+    }
+
+    if let Some(dir) = &places.static_dir
+        && let Err(error) = std::fs::create_dir_all(dir)
+    {
+        failed.push(format!(
+            "making the static directory {} failed: {error}",
+            dir.display()
+        ));
+    }
+
+    muru_controller::places::make_named(&places.named, None).map_err(anyhow::Error::msg)?;
+
+    if failed.is_empty() {
+        return Ok(None);
+    }
+
+    places.data = None;
+    places.static_dir = None;
+
+    Ok(Some(format!(
+        "{}, so the command runs without the run's data and static directories, MURU_DATA_DIR, \
+         MURU_MEDIA_DIR, MURU_UPLOADS_DIR and MURU_STATIC_DIR unset; MURU_COMMAND_AS=serve, or \
+         --as serve, gives it muructl serve's places",
+        failed.join("; ")
+    )))
 }
 
 /// The variables a process of the project is given for its places, and
@@ -1060,17 +1056,6 @@ mod tests {
         );
         assert_eq!(serve(&variables, &flags).vars["queue"].value, "flag");
 
-        // A command on its own: the run's without its options, then
-        // serve's variables.
-
-        let alone = |variables: &Tables| {
-            let local = Some((Path::new("/app/muru.local.toml"), &local));
-            command_given(project, &tables("sample", "run"), local, variables).unwrap()
-        };
-        assert_eq!(alone(&none).vars["queue"].value, "local");
-        assert_eq!(alone(&variables).vars["queue"].value, "variable");
-        assert_eq!(alone(&variables).places["datasets"].value, "/datasets");
-
         // What a table sets is checked with where it was written.
 
         let bad = Tables::of_flags(&[], &[("queue".to_owned(), "$x".to_owned())]);
@@ -1210,28 +1195,63 @@ mod tests {
     }
 
     #[test]
-    fn a_command_on_its_own_uses_the_runs_places_unless_serves_variables_name_others() {
-        let project = tempfile::tempdir().unwrap();
-        let run = for_run(project.path(), "shop", None);
+    fn a_command_gets_none_of_the_runs_places_when_they_cannot_be_made() {
+        // Issue 1105: places under a file, as under a home the user
+        // cannot write, are left out with a line naming what could not be
+        // made and the way that has none to make.
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("home"), b"").unwrap();
+
+        let mut places = Places {
+            static_dir: Some(root.path().join("home/static")),
+            ..for_run(root.path(), "shop", Some(&root.path().join("home/data")))
+        };
+        let line = make_for_command(&mut places).unwrap().unwrap();
+
+        assert_eq!(places.data, None);
+        assert_eq!(places.static_dir, None);
+        assert!(line.contains("making the data directory"), "{line}");
+        assert!(line.contains("making the static directory"), "{line}");
+        assert!(line.contains("MURU_COMMAND_AS=serve"), "{line}");
         assert_eq!(
-            for_command(project.path(), "shop", None, |_| None).unwrap(),
-            run
+            variables(&places).1[..4],
+            [
+                "MURU_DATA_DIR",
+                "MURU_MEDIA_DIR",
+                "MURU_UPLOADS_DIR",
+                "MURU_STATIC_DIR"
+            ]
         );
 
-        // Issue 859: the run table's data directory, as the run takes it.
+        // One that cannot be made takes the other with it.
 
-        let moved = for_command(project.path(), "shop", Some(Path::new("data")), |_| None).unwrap();
-        assert_eq!(
-            moved,
-            for_run(project.path(), "shop", Some(Path::new("data")))
-        );
-        assert_eq!(moved.data.unwrap().data, project.path().join("data"));
+        let mut places = Places {
+            static_dir: Some(root.path().join("home/static")),
+            ..for_run(root.path(), "shop", Some(&root.path().join("data")))
+        };
+        let line = make_for_command(&mut places).unwrap().unwrap();
+        assert!(!line.contains("making the data directory"), "{line}");
+        assert_eq!(places.data, None);
 
-        let named = for_command(project.path(), "shop", Some(Path::new("data")), |name| {
-            (name == "MURU_SERVE_DATA_DIR").then(|| "/data".to_owned())
-        })
-        .unwrap();
-        assert_eq!(named.data.unwrap().data, Path::new("/data"));
-        assert_eq!(named.static_dir, run.static_dir);
+        // Places that can be made are made and kept, with nothing said.
+
+        let made = Places {
+            static_dir: Some(root.path().join("static")),
+            ..for_run(root.path(), "shop", Some(&root.path().join("data")))
+        };
+        let mut kept = made.clone();
+        assert_eq!(make_for_command(&mut kept).unwrap(), None);
+        assert_eq!(kept, made);
+        assert!(root.path().join("data/uploads").is_dir());
+        assert!(root.path().join("static").is_dir());
+    }
+
+    #[test]
+    fn a_way_is_named_run_or_serve() {
+        assert_eq!(Way::parse("serve"), Some(Way::Serve));
+        assert_eq!(Way::parse(" Run "), Some(Way::Run));
+        assert_eq!(Way::parse("daemon"), None);
+        assert_eq!(Way::Serve.name(), "serve");
     }
 }
