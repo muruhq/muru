@@ -294,7 +294,15 @@ later one's import.
   traces while the application is being imported, is reported by the
   check against the module, by the thread's name, when the thread runs
   code of the module or of its package: start such a thread from
-  `worker_started` instead.
+  `worker_started` instead. A thread the module started in the host, in
+  `load_started` or as the application loads, is stopped in its
+  `load_finished`, which runs before the first fork. One still running
+  when the host forks a worker does not exist in the worker, and the
+  warning the host logs at that fork names it with the module:
+
+  ```
+  muru.host[98353]: forking worker 0 while 1 other thread is running; it does not exist in the worker: instrumentation module wrapture.muru's thread wrapture-sampler should be stopped in its load_finished, before the fork
+  ```
 
 - **Per-worker imports.** With `preload = false`, each worker imports
   the modules before the application. After the fallback to per-worker

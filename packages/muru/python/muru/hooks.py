@@ -17,7 +17,7 @@ from muru import _signals
 from muru import logging as muru_logging
 from muru._context import Context
 
-__all__ = ["HOOKS", "Hooks"]
+__all__ = ["HOOKS", "HookFailed", "Hooks"]
 
 HOOKS = (
     "on_load",
@@ -30,6 +30,19 @@ HOOKS = (
 )
 
 Hook = Callable[[Context], Any]
+
+
+class HookFailed(Exception):
+    """A hook raised an exception, which is the ``__cause__`` (issue 1091).
+
+    `Hooks.call` raises it, so whatever reports the failure can say which
+    hook it was, as ``the post_fork hook failed``, and show the cause's
+    traceback rather than this wrapper's.
+    """
+
+    def __init__(self, hook: str) -> None:
+        super().__init__(f"the {hook} hook failed")
+        self.hook = hook
 
 
 class Hooks:
@@ -68,11 +81,23 @@ class Hooks:
         return hook in self.functions
 
     def call(self, hook: str, context: Context) -> None:
-        """Run a hook if it is defined. Whatever it raises propagates."""
+        """Run a hook if it is defined.
+
+        An exception it raises is raised again as `HookFailed`, naming the
+        hook, with the exception as its cause. One that is not an
+        ``Exception``, such as a stop while the process starts
+        (``_signals.Stopped``) or ``KeyboardInterrupt``, propagates as it is.
+        """
 
         function = self.functions.get(hook)
-        if function is not None:
+
+        if function is None:
+            return
+
+        try:
             function(context)
+        except Exception as error:
+            raise HookFailed(hook) from error
 
     def call_logged(self, hook: str, context: Context) -> bool:
         """Run a hook, reporting an exception to stderr instead of raising it.
@@ -86,6 +111,13 @@ class Hooks:
             # A stop while the process starts is not the hook's failure.
 
             raise
+        except HookFailed as failed:
+            # The cause is reported, with its own traceback, under the
+            # message the wrapper carries.
+
+            cause = failed.__cause__ or failed
+            muru_logging._report(cause, str(failed))
+            return False
         except BaseException as error:
             muru_logging._report(error, f"the {hook} hook failed")
             return False

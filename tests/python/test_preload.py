@@ -226,6 +226,55 @@ def test_a_thread_an_instrumentation_module_starts_lazily_is_put_down_to_it(
     assert application.describe() == "the import of app_mod left a thread running (app-poller)"
     assert "post_fork" in application.advice
 
+    # Issue 1065: at a fork, the tool's thread is still put down to it,
+    # and the application's is one of the others.
+
+    tools, others = preload.threads_at_fork(["tracer.setup"])
+    assert tools == {"tracer.setup": ["tracer-writer"]}
+    assert others >= 1
+
+
+# Issue 1065: the warning before a fork names an instrumentation module's
+# thread, which the module should stop, and tells the application to start
+# its own from post_fork.
+
+
+def test_the_warning_before_a_fork_tells_the_application_to_use_post_fork() -> None:
+    assert preload.fork_warning("0", {}, 0) is None
+    assert preload.fork_warning("0", {}, 1) == (
+        "forking worker 0 while 1 other thread is running; it does not exist in the worker, "
+        "so start it from a post_fork hook instead"
+    )
+    assert preload.fork_warning("web/1", {}, 3) == (
+        "forking worker web/1 while 3 other threads are running; they do not exist in the "
+        "worker, so start them from a post_fork hook instead"
+    )
+
+
+def test_the_warning_before_a_fork_names_an_instrumentation_modules_thread() -> None:
+    assert preload.fork_warning("0", {"wrapture.muru": ["wrapture-sampler"]}, 0) == (
+        "forking worker 0 while 1 other thread is running; it does not exist in the worker: "
+        "instrumentation module wrapture.muru's thread wrapture-sampler should be stopped in "
+        "its load_finished, before the fork"
+    )
+
+
+def test_the_warning_before_a_fork_counts_both_kinds_of_thread() -> None:
+    assert preload.fork_warning("0", {"wrapture.muru": ["wrapture-sampler"]}, 1) == (
+        "forking worker 0 while 2 other threads are running; they do not exist in the worker: "
+        "instrumentation module wrapture.muru's thread wrapture-sampler should be stopped in "
+        "its load_finished, before the fork; start the other from a post_fork hook instead"
+    )
+    assert preload.fork_warning(
+        "0", {"wrapture.muru": ["wrapture-sampler", "wrapture-writer"], "apm.muru": ["apm"]}, 2
+    ) == (
+        "forking worker 0 while 5 other threads are running; they do not exist in the worker: "
+        "instrumentation module wrapture.muru's threads wrapture-sampler, wrapture-writer "
+        "should be stopped in its load_finished, before the fork; instrumentation module "
+        "apm.muru's thread apm should be stopped in its load_finished, before the fork; "
+        "start the others from a post_fork hook instead"
+    )
+
 
 def test_child_process_and_its_pipes_are_reported(modules: Path) -> None:
     write_module(

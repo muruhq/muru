@@ -56,7 +56,6 @@ import selectors
 import signal
 import socket
 import sys
-import threading
 import time
 import traceback
 from collections import deque
@@ -80,7 +79,7 @@ from muru._context import Context
 from muru._context import _set as set_context
 from muru._context import context as muru_context
 from muru._instrumentation import Entry, InstrumentationError, Instruments, Target
-from muru.hooks import Hooks
+from muru.hooks import HookFailed, Hooks
 
 WSGIApplication = Callable[..., Any]
 
@@ -177,6 +176,14 @@ WORKER_OOM_SCORE_ADJ = 500
 # A worker exiting with an error this soon after its fork failed to start.
 
 STARTUP_WINDOW_SECONDS = 5.0
+
+# Section 7.6 (issue 1128): how long a worker has from its fork to its
+# first status report, the time the daemon gives a release's host to be
+# ready; one that has not reported by then has its stacks written to the
+# log and is killed this much later, as a start that failed.
+
+WORKER_START_TIMEOUT_SECONDS = 120.0
+START_KILL_SECONDS = 1.0
 
 # Consecutive start failures of one worker before the host gives up.
 
@@ -869,14 +876,52 @@ class Release:
         )
 
     def realise(self) -> Any:
-        """Return the application to serve, calling a per-worker factory now."""
+        """Return the application to serve, calling a per-worker factory now.
+
+        An exception the factory raises is raised again as `FactoryFailed`,
+        naming it, with the exception as its cause (issue 1091).
+        """
 
         if self.app is None:
             if self.target is None:
                 raise RuntimeError(f"{self.spec} was not loaded")
-            self.accept(self.target())
+
+            try:
+                app = self.target()
+            except Exception as error:
+                raise FactoryFailed(self.spec) from error
+
+            self.accept(app)
 
         return self.app
+
+
+class FactoryFailed(Exception):
+    """A factory called in a worker raised an exception, which is the ``__cause__``.
+
+    Issue 1091: the worker's line says which factory failed, as it says
+    which hook did, and shows the cause's traceback.
+    """
+
+    def __init__(self, spec: str) -> None:
+        super().__init__(f"the factory {spec} failed")
+        self.spec = spec
+
+
+def start_failure(error: Exception) -> tuple[str, BaseException]:
+    """Say why a worker failed to start, and give the exception whose traceback shows where.
+
+    Issue 1091: a hook or factory that raised is named, as ``the post_fork
+    hook failed: RuntimeError: boom``, and the traceback is its cause's,
+    so the output has no second, chained traceback for the wrapper.
+    """
+
+    cause = error.__cause__
+
+    if isinstance(error, HookFailed | FactoryFailed) and cause is not None:
+        return f"{error}: {cause.__class__.__name__}: {cause}", cause
+
+    return f"{error.__class__.__name__}: {error}", error
 
 
 @dataclass
@@ -1307,6 +1352,13 @@ class WorkerState:
 
     queued: bool = False
 
+    # Section 7.6 (issue 1128): when a worker that did not report within
+    # the start timeout is killed, once its stacks have been asked for,
+    # and whether it has been.
+
+    start_kill_at: float | None = None
+    start_killed: bool = False
+
 
 @dataclass
 class PastDeadline:
@@ -1386,6 +1438,19 @@ class Replacement:
     # this worker has gone.
 
     stop_first: bool = False
+
+
+@dataclass
+class OutsideProfile:
+    """A profile sampled from outside, with the request it answers (issue 1066)."""
+
+    profile: _outside.Profile
+    pending: Pending
+
+    # Whether every worker of the release was asked for, so a worker that
+    # enters routing while the profile runs joins it.
+
+    whole: bool
 
 
 @dataclass
@@ -1608,6 +1673,7 @@ class Host:
 
         self.outside = _outside.Reader()
         self.outside_errors: dict[int, str] = {}
+        self.profiles: dict[int, OutsideProfile] = {}
         self.wake_write: int | None = None
         self.generation: dict[int, int] = {}
         self.routed: dict[int, str | None] = {}
@@ -1631,8 +1697,11 @@ class Host:
 
         self.restart: RestartAll | None = None
 
-        # Section 7.4: indices forked by a scale-out and not yet ready, and
-        # indices a scale-in emptied, to be used again by the next one.
+        # Section 7.4: indices forked and not yet ready, which enter routing
+        # at their first report (a scale-out, an optional group's worker, a
+        # worker started again after a crash, a replacement forked after
+        # its predecessor stopped), and indices a scale-in emptied, to be
+        # used again by the next one.
 
         self.starting: set[int] = set()
         self.retired: set[int] = set()
@@ -1825,18 +1894,27 @@ class Host:
     def spawn(self, index: int, replacing: bool = False) -> int:
         """Fork one worker and return its pid. The child never returns.
 
-        A worker that is not a replacement is routed to at once; a
-        replacement enters routing when its first report arrives.
+        A worker of the first fork is routed to at once; any other, a
+        replacement or a worker started again, enters routing when its
+        first status report arrives.
         """
 
-        threads = preload.thread_count()
+        # Issue 1066: a profile sampled from outside runs on a thread of
+        # the host's, which is stopped and joined before the fork and
+        # started again after it with the same state, so the host forks
+        # with its main thread alone.
 
-        if threads > 1:
-            log(
-                f"forking worker {self.worker_name(index)} "
-                f"while {threads - 1} other threads are running; "
-                "they do not exist in the worker, so start them from a post_fork hook instead"
-            )
+        paused = self.pause_profiles()
+
+        # Issue 1065: a thread still running here does not exist in the
+        # worker. An instrumentation module's is named, as the module's to
+        # stop in its load_finished; the others are the application's.
+
+        modules = [entry.module for entry in self.release.instruments.entries]
+        warning = preload.fork_warning(self.worker_name(index), *preload.threads_at_fork(modules))
+
+        if warning is not None:
+            log(warning)
 
         # Section 11.2: the worker's stdout and stderr are pipes, whose
         # read ends go to the relay, so its lines can be told apart.
@@ -1875,10 +1953,12 @@ class Host:
             pid = os.fork()
         except BaseException:
             _signals.release()
+            self.resume_profiles(paused)
             raise
 
         if pid != 0:
             _signals.release()
+            self.resume_profiles(paused)
 
         if pid == 0:
             status = 1
@@ -2375,11 +2455,9 @@ class Host:
                 loop.stop()
             return 0
         except Exception as error:
-            log(
-                f"worker {self.worker_name(index)} "
-                f"failed to start: {error.__class__.__name__}: {error}"
-            )
-            traceback.print_exc()
+            why, failure = start_failure(error)
+            log(f"worker {self.worker_name(index)} failed to start: {why}")
+            traceback.print_exception(failure)
             run_exit_callbacks()
             if loop is not None:
                 loop.stop()
@@ -3377,7 +3455,7 @@ class Host:
             op == "profile"
             and not chosen
             and _outside.WHOLE
-            and self.profile_from_outside(request_id, targets, args)
+            and self.profile_from_outside(request_id, targets, args, whole=wanted is None)
         ):
             return
 
@@ -4136,6 +4214,7 @@ class Host:
             return
 
         measured = False
+        status = False
 
         for line in data.splitlines():
             try:
@@ -4204,6 +4283,7 @@ class Host:
 
                 continue
 
+            status = True
             state.last_report_at = time.monotonic()
             state.requests = int(report.get("requests", state.requests))
             state.modules = int(report.get("modules", state.modules))
@@ -4237,7 +4317,11 @@ class Host:
                     if key in report
                 }
 
-        if not state.ready:
+        # Issue 1128: a worker is ready at its first status line, which its
+        # native report thread writes once it serves; an event or the
+        # interfaces it settled come before that and say nothing of it.
+
+        if status and not state.ready:
             state.ready = True
             self.worker_ready(state)
 
@@ -4391,6 +4475,7 @@ class Host:
             f"worker {self.worker_name(state.index)} (pid {state.pid}) is ready",
         )
         self.start_failures[state.index] = 0
+        self.join_profiles(state)
         replacement = self.replacing.get(state.index)
 
         if replacement is not None and replacement.new_pid == state.pid:
@@ -4549,6 +4634,9 @@ class Host:
         for state in list(self.states.values()):
             self.raise_past_deadline(state, now)
 
+            if not state.ready and not state.replaced:
+                self.check_start(state, now)
+
             if state.replaced or state.index in self.replacing or not state.ready:
                 continue
 
@@ -4610,6 +4698,32 @@ class Host:
 
         for pending in list(self.pending.values()):
             self.finish_if_answered(pending, expired=now >= pending.deadline)
+
+    def check_start(self, state: WorkerState, now: float) -> None:
+        """Kill a worker that has not reported within the start timeout (issue 1128).
+
+        Its threads' stacks go to the log first, on SIGQUIT, which
+        faulthandler answers with no GIL, and it is killed a moment
+        later. reap() counts the exit as a start that failed and starts
+        the worker again, until it has failed too many times in a row.
+        """
+
+        if state.start_kill_at is None:
+            if now - state.started_at <= WORKER_START_TIMEOUT_SECONDS:
+                return
+
+            log(
+                f"worker {self.worker_name(state.index)} (pid {state.pid}) did not report "
+                f"within the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s; "
+                "writing its stacks to the log and killing it"
+            )
+            self.signal(state.pid, signal.SIGQUIT)
+            state.start_kill_at = now + START_KILL_SECONDS
+            return
+
+        if not state.start_killed and now >= state.start_kill_at:
+            state.start_killed = True
+            self.signal(state.pid, signal.SIGKILL)
 
     def replace(
         self,
@@ -5264,13 +5378,15 @@ class Host:
         return True
 
     def profile_from_outside(
-        self, request_id: int, targets: dict[int, int], args: dict[str, Any]
+        self, request_id: int, targets: dict[int, int], args: dict[str, Any], whole: bool = False
     ) -> bool:
         """Sample the workers from outside, or return False.
 
         The sampling runs on a thread of the host's, which costs the
-        workers nothing. False means reading from outside is not possible
-        here.
+        workers nothing, and which is paused around every fork the host
+        makes (issue 1066). `whole` says every worker of the release was
+        asked for, so a worker entering routing meanwhile joins the
+        profile. False means reading from outside is not possible here.
         """
 
         if self.read_outside(next(iter(targets))) is None and self.outside.unreadable is not None:
@@ -5282,11 +5398,14 @@ class Host:
         pending.deadline = time.monotonic() + duration + 10
         self.pending[request_id] = pending
 
-        def sample(names: dict[int, dict[str, str]]) -> None:
-            results = self.outside.profile(list(targets), duration, interval, names)
+        def done(results: dict[int, dict[str, Any]]) -> None:
+            # On the sampling thread at the deadline, or on this one when
+            # the fail-safe ends the profile at a resume.
 
             for pid, answer in results.items():
-                pending.answers[pid] = {"index": targets[pid], "pid": pid, **answer}
+                pending.answers[pid] = {"index": pending.expected[pid], "pid": pid, **answer}
+
+            self.profiles.pop(request_id, None)
 
             if self.wake_write is not None:
                 try:
@@ -5300,10 +5419,59 @@ class Host:
                 for pid, answer in bookkeeping.answers.items()
                 if answer.get("ok")
             }
-            threading.Thread(target=sample, args=(names,), name="muru-profile", daemon=True).start()
+            profile = _outside.Profile(
+                list(targets), duration, interval, names, self.outside.proc, done
+            )
+            self.profiles[request_id] = OutsideProfile(profile, pending, whole)
+            profile.start()
 
         self.ask_workers(targets, "bookkeeping", {}, 1.0, named)
         return True
+
+    def pause_profiles(self) -> list[_outside.Profile]:
+        """Stop the threads of the profiles sampled from outside, before a fork.
+
+        Issue 1066: each thread is joined, so the host forks with its
+        main thread alone; the profile's state stays for `resume_profiles`.
+        """
+
+        paused = [entry.profile for entry in list(self.profiles.values())]
+
+        for profile in paused:
+            profile.pause()
+
+        return paused
+
+    def resume_profiles(self, paused: list[_outside.Profile]) -> None:
+        """Start the profiles paused for a fork again, as the fail-safe allows."""
+
+        for profile in paused:
+            profile.resume()
+
+    def join_profiles(self, state: WorkerState) -> None:
+        """Add a worker entering routing to every profile of all the release's workers.
+
+        Issue 1066: a replacement, a worker started again and a scale-out
+        are sampled from their first report, and asked for the names of
+        their threads then. A profile of named workers takes none.
+        """
+
+        for entry in list(self.profiles.values()):
+            if not entry.whole or state.pid in entry.pending.expected:
+                continue
+
+            entry.pending.expected[state.pid] = state.index
+
+            if not entry.profile.add(state.pid):
+                del entry.pending.expected[state.pid]
+                continue
+
+            def named(bookkeeping: Pending, profile: _outside.Profile = entry.profile) -> None:
+                for pid, answer in bookkeeping.answers.items():
+                    if answer.get("ok"):
+                        profile.names[pid] = answer.get("result", {}).get("names", {})
+
+            self.ask_workers({state.pid: state.index}, "bookkeeping", {}, 1.0, named)
 
     def capture_stacks(
         self,
@@ -5652,9 +5820,14 @@ class Host:
 
             # A worker that dies at once, again and again, is a release that
             # cannot start (a failing factory or hook): give up rather than
-            # fork it forever.
+            # fork it forever. One killed for not reporting within the start
+            # timeout failed to start however long it took (issue 1128).
 
-            if status != 0 and time.monotonic() - spawned_at < STARTUP_WINDOW_SECONDS:
+            timed_out = gone is not None and gone.start_kill_at is not None
+
+            if status != 0 and (
+                timed_out or time.monotonic() - spawned_at < STARTUP_WINDOW_SECONDS
+            ):
                 self.start_failures[index] = self.start_failures.get(index, 0) + 1
 
                 if self.start_failures[index] >= MAX_START_FAILURES:
@@ -5700,11 +5873,27 @@ class Host:
             else:
                 self.start_failures[index] = 0
 
+            # Issue 1128: the worker leaves routing until the one started in
+            # its place has reported, on a socket of its own.
+
+            if self.routed.get(index) is not None:
+                self.routed[index] = None
+                self.announce()
+
             if oom_killed:
                 self.report_oom_kill(
                     index,
                     f"worker {self.worker_name(index)} (pid {pid}) "
                     "was killed by the kernel for memory, restarting",
+                )
+            elif timed_out:
+                self.emit(
+                    "worker.exited",
+                    "error",
+                    f"worker {self.worker_name(index)} (pid {pid}) did not report within "
+                    f"the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s, restarting",
+                    group=self.group_of(index).name,
+                    reason="start_failed",
                 )
             else:
                 self.emit(
@@ -5772,14 +5961,22 @@ class Host:
         )
 
     def restart_due(self) -> None:
-        """Start replacements whose delay has passed."""
+        """Start again, once their delay has passed, the workers that exited.
+
+        Issue 1128: a worker started again after a crash listens on a
+        socket of the next generation and enters routing at its first
+        status report, as a replacement does, so the edge never sends a
+        request to a worker that has not said it serves.
+        """
 
         now = time.monotonic()
 
         for index, when in list(self.restart_after.items()):
             if when <= now:
                 del self.restart_after[index]
-                self.spawn(index, replacing=index in self.starting)
+                self.generation[index] = self.generation.get(index, 0) + 1
+                self.starting.add(index)
+                self.spawn(index, replacing=True)
 
     def adopt_orphans(self, index: int, pid: int) -> None:
         """Take charge of what a worker that has just gone left running.

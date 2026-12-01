@@ -1817,3 +1817,187 @@ def test_a_replacement_nobody_acknowledges_takes_the_path_the_edge_has(
             held.close()
 
         instance.drop_supervisor()
+
+
+# Issue 1128: a worker started again after a crash is routed to only once
+# it has reported, and one that never reports is killed as a failed start.
+
+
+def report_lines(instance: host.Host, pid: int, *lines: dict[str, Any]) -> None:
+    """Have the worker with this pid write these lines on its report pipe."""
+
+    read_end, write_end = os.pipe()
+    instance.reports[read_end] = pid
+
+    try:
+        os.write(write_end, b"".join(json.dumps(line).encode() + b"\n" for line in lines))
+        instance.read_report(read_end)
+    finally:
+        del instance.reports[read_end]
+        os.close(read_end)
+        os.close(write_end)
+
+
+def test_a_worker_started_again_after_a_crash_is_routed_to_once_it_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch)
+
+    # The crash takes the worker out of routing at once.
+
+    exits(monkeypatch, (states[0].pid, signal.SIGKILL))
+    instance.reap()
+    assert instance.routed[0] is None and instance.routed[1] == "w1.sock"
+    assert [message["sockets"] for message in sent if message.get("type") == "workers"] == [
+        ["w1.sock"]
+    ]
+
+    # Started again on a socket of the next generation, and out of
+    # routing until it reports.
+
+    instance.restart_after[0] = 0.0
+    instance.restart_due()
+    ((index, pid),) = forks
+    assert index == 0 and instance.generation[0] == 1 and 0 in instance.starting
+    assert instance.states[pid].path == "w0-g1.sock" and instance.routed[0] is None
+
+    # An event or the interfaces it settled say nothing of its serving.
+
+    report_lines(
+        instance,
+        pid,
+        {"interfaces": {"": "wsgi"}},
+        {"event": "worker.note", "level": "info", "message": "hello"},
+    )
+    assert not instance.states[pid].ready and instance.routed[0] is None
+
+    # Its first status line does.
+
+    report_lines(instance, pid, {"requests": 0, "in_flight": 0})
+    assert instance.states[pid].ready and instance.routed[0] == "w0-g1.sock"
+    assert 0 not in instance.starting
+    assert sent[-1]["type"] == "workers" and sorted(sent[-1]["sockets"]) == [
+        "w0-g1.sock",
+        "w1.sock",
+    ]
+
+
+def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch)
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, signum: signals.append((pid, signum)))
+    exits(monkeypatch, (states[0].pid, signal.SIGKILL))
+    instance.reap()
+    instance.restart_after[0] = 0.0
+    instance.restart_due()
+    ((_index, pid),) = forks
+    state = instance.states[pid]
+
+    # Within the timeout it is left alone, however quiet.
+
+    now = time.monotonic()
+    instance.check_start(state, now)
+    assert signals == []
+
+    # Past it, its stacks are asked for, and a moment later it is killed.
+
+    started = state.started_at
+    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.1)
+    assert signals == [(pid, signal.SIGQUIT)]
+    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.5)
+    assert signals == [(pid, signal.SIGQUIT)]
+    instance.check_start(
+        state, started + host.WORKER_START_TIMEOUT_SECONDS + host.START_KILL_SECONDS + 0.2
+    )
+    assert signals == [(pid, signal.SIGQUIT), (pid, signal.SIGKILL)]
+
+    # Its exit is a start that failed, however long it took, and it is
+    # started again.
+
+    instance.spawned_at[pid] = 0.0
+    exits(monkeypatch, (pid, signal.SIGKILL))
+    instance.reap()
+    assert instance.start_failures[0] == 1
+    assert sent[-1]["kind"] == "worker.exited" and sent[-1]["reason"] == "start_failed"
+    assert "did not report within the start timeout" in str(sent[-1]["message"])
+    assert 0 in instance.restart_after
+
+
+# Issue 1091: a worker that fails to start names the hook or factory that
+# raised, with the cause's traceback.
+
+
+def test_a_factory_that_raises_in_a_worker_is_named() -> None:
+    def create() -> Any:
+        raise RuntimeError("no database")
+
+    release = host.Release("shop.app:create", None, host.Context(app="shop"), factory=True)
+    release.target = create
+
+    with pytest.raises(host.FactoryFailed) as excinfo:
+        release.realise()
+
+    assert host.start_failure(excinfo.value) == (
+        "the factory shop.app:create failed: RuntimeError: no database",
+        excinfo.value.__cause__,
+    )
+
+
+def test_a_start_failure_names_the_hook_and_a_plain_error_as_it_is() -> None:
+    def post_fork(context: host.Context) -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(host.HookFailed) as excinfo:
+        host.Hooks({"post_fork": post_fork}).call("post_fork", host.Context())
+
+    why, failure = host.start_failure(excinfo.value)
+    assert why == "the post_fork hook failed: RuntimeError: boom"
+    assert failure is excinfo.value.__cause__
+    plain = ValueError("bad mount")
+    assert host.start_failure(plain) == ("ValueError: bad mount", plain)
+
+
+# Issue 1066: a profile of every worker of a release takes in a worker
+# that enters routing while it runs; a profile of named workers does not.
+
+
+class StubProfile:
+    def __init__(self, done: bool = False) -> None:
+        self.added: list[int] = []
+        self.names: dict[int, dict[str, str]] = {}
+        self.done = done
+
+    def add(self, pid: int) -> bool:
+        if self.done:
+            return False
+
+        self.added.append(pid)
+        return True
+
+
+def test_a_worker_entering_routing_joins_a_profile_of_the_whole_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, _sent, forks = swapping_host(tmp_path, monkeypatch)
+    asked: list[tuple[dict[int, int], str]] = []
+    instance.ask_workers = lambda targets, op, *_args: asked.append((targets, op))  # type: ignore[assignment,method-assign]
+    whole, named, ended = StubProfile(), StubProfile(), StubProfile(done=True)
+    expected = {state.pid: state.index for state in states}
+
+    for request_id, profile, is_whole in ((1, whole, True), (2, named, False), (3, ended, True)):
+        instance.profiles[request_id] = host.OutsideProfile(
+            profile,  # type: ignore[arg-type]
+            host.Pending(request_id, "profile", dict(expected)),
+            is_whole,
+        )
+
+    instance.swap(states[0], "served 10 requests", "worker.recycled", "max_requests")
+    ((_index, pid),) = forks
+    ready(instance, pid)
+    assert whole.added == [pid] and named.added == [] and ended.added == []
+    assert instance.profiles[1].pending.expected[pid] == 0
+    assert pid not in instance.profiles[2].pending.expected
+    assert pid not in instance.profiles[3].pending.expected
+    assert asked == [({pid: 0}, "bookkeeping")]

@@ -27,6 +27,9 @@ def at_exit() -> None:
 def post_fork(context: Context) -> None:
     atexit.register(at_exit)
 
+    if os.environ.get("MURU_TEST_FAIL_POST_FORK"):
+        raise RuntimeError("this worker will not start")
+
 
 def on_ready(context: Context) -> None:
     if os.environ.get("MURU_TEST_FAIL_ON_READY"):

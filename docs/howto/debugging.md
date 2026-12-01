@@ -274,6 +274,25 @@ and on a free-threaded build it pauses the other threads for the moment
 each sample takes. Sampling much more often costs more in proportion;
 at a 1 ms interval, expect a busy worker to lose a few percent.
 
+Read from outside, a profile of every worker of the release takes in a
+worker that starts while it runs, in the place of one that crashed or
+was recycled, or added by scaling, from when that worker is ready. The
+host pauses the sampling for each worker it starts, for as long as
+starting it takes, and the summary on standard error says how often and
+for how long:
+
+```
+the profile was paused 2 times for 0.1 s in all while workers were started
+```
+
+A profile paused more than 10 times, or for more than a quarter of its
+period in all, stops there and gives the samples it has, and the
+summary says so:
+
+```
+the profile is incomplete, interrupted by worker replacements: it sampled for 21.4 s
+```
+
 On a busy worker, `--path` samples only the threads serving requests
 whose path starts with a prefix, and `--requests` ends the profile once
 that many of them have finished, within `--for`:
