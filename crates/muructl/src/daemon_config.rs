@@ -392,9 +392,18 @@ fn set(text: &str, key: &str, value: Option<&str>) -> anyhow::Result<String> {
             anyhow::bail!("{key} is not set in the file");
         }
 
-        let entry = table
-            .entry(part)
-            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        // A table made here is implicit, so one that holds no keys of its
+        // own prints no header of its own, and under a dotted parent it
+        // is dotted too, so its keys are written in the same form.
+
+        let dotted = table.is_dotted();
+
+        let entry = table.entry(part).or_insert_with(|| {
+            let mut made = toml_edit::Table::new();
+            made.set_implicit(true);
+            made.set_dotted(dotted);
+            toml_edit::Item::Table(made)
+        });
 
         table = entry.as_table_mut().ok_or_else(|| {
             anyhow::anyhow!(
@@ -934,6 +943,68 @@ mod tests {
             let error = set(text, key, value).unwrap_err().to_string();
             assert!(error.contains(why), "{key}: {error}");
         }
+    }
+
+    #[test]
+    fn a_nested_key_writes_only_the_table_that_holds_it() {
+        let set_kind = |text: &str| set(text, "secrets.store.local.kind", Some("file")).unwrap();
+
+        assert_eq!(set_kind(""), "[secrets.store.local]\nkind = \"file\"\n");
+
+        // The other tables stay as they were, and the new key's parents
+        // print no header of their own.
+
+        let limits = "[limits]\nmax_body_size = \"10MB\"\n";
+        let added = set_kind(limits);
+        assert!(added.starts_with(limits), "{added}");
+        assert!(
+            added.contains("[secrets.store.local]\nkind = \"file\""),
+            "{added}"
+        );
+
+        for header in ["[secrets]", "[secrets.store]"] {
+            assert!(
+                !added.lines().any(|line| line == header),
+                "{header}: {added}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_table_the_file_has_is_kept() {
+        let changed = set("[secrets]\n", "secrets.store.local.kind", Some("file")).unwrap();
+        assert!(changed.lines().any(|line| line == "[secrets]"), "{changed}");
+        assert!(
+            changed.contains("[secrets.store.local]\nkind = \"file\""),
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn a_key_under_a_dotted_parent_is_written_dotted() {
+        let changed = set(
+            "secrets.store.kind = \"x\"\n",
+            "secrets.store.local.kind",
+            Some("file"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            changed,
+            "secrets.store.kind = \"x\"\nsecrets.store.local.kind = \"file\"\n"
+        );
+
+        let changed = set(
+            "[secrets]\nstore.kind = \"x\"\n",
+            "secrets.store.local.kind",
+            Some("file"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            changed,
+            "[secrets]\nstore.kind = \"x\"\nstore.local.kind = \"file\"\n"
+        );
     }
 
     #[test]
