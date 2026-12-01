@@ -62,8 +62,8 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
         # --chdir, as the page does, with its files in the daemon's run
         # directory, as a user's run beside a user daemon has them, so
         # commands from the project directory find both. The project's
-        # pyproject.toml is the one uv init --bare writes, naming the
-        # application.
+        # pyproject.toml is the one uv init --bare writes; the checkout's
+        # app names the application, so the command names none.
 
         (site / "pyproject.toml").write_text('[project]\nname = "welcome"\nversion = "0.1.0"\n')
         work = site / "work"
@@ -75,7 +75,7 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
 
         with log.open("wb") as output:
             detour = subprocess.Popen(
-                [str(muructl), "detour", "run", "welcome", "--chdir", "work", "--toolbar"],
+                [str(muructl), "detour", "run", "--chdir", "work", "--toolbar"],
                 cwd=site,
                 env=here,
                 stdout=output,

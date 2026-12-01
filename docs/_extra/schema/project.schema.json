@@ -2055,6 +2055,11 @@
       "description": "Treat an `X-Accel-Redirect` response header as an internal redirect, for the default mount and any mount that does not say otherwise.",
       "type": "boolean"
     },
+    "app": {
+      "description": "The application the project is, for the commands that take the project's application when none is named.",
+      "type": "string",
+      "x-default": "`[project] name`, else the entrypoint's module"
+    },
     "build": {
       "$ref": "#/$defs/Build",
       "description": "When and how the environment is built."

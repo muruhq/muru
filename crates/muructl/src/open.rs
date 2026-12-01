@@ -286,19 +286,15 @@ fn joined(base: &str, under: Option<&str>) -> String {
     }
 }
 
-/// The application a project's directory deploys as: its `[project]`
-/// name, else the top-level module of its `[tool.muru]` entrypoint.
+/// The application a project's directory deploys as: the `app` its
+/// settings name, else its `[project]` name, else the top-level module of
+/// its `[tool.muru]` entrypoint.
 pub(crate) fn project_app(directory: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(directory.join("pyproject.toml")).ok();
-    let name = text.as_deref().and_then(|text| {
-        let file: toml::Table = text.parse().ok()?;
-        let name = file.get("project")?.get("name")?.as_str()?;
-        Some(name.to_ascii_lowercase().replace(['_', '.'], "-"))
-    });
-
-    if let Some(name) = name.filter(|name| muru_config::valid_name(name)) {
+    if let Some(name) = crate::project_name(directory) {
         return Some(name);
     }
+
+    let text = std::fs::read_to_string(directory.join("pyproject.toml")).ok();
 
     let table = match text {
         Some(text) => muru_config::parse_pyproject(&text).ok().flatten(),
@@ -309,6 +305,50 @@ pub(crate) fn project_app(directory: &Path) -> Option<String> {
     let entrypoint = table.entrypoint?;
     let top = entrypoint.split([':', '.']).next()?.replace('_', "-");
     muru_config::valid_name(&top).then_some(top)
+}
+
+/// The application a command run from a project means on a daemon whose
+/// applications are `apps` (issue 1121): the project's when the daemon
+/// has it, else the daemon's one application, with the line saying so,
+/// else the project's, for the daemon to refuse.
+pub(crate) fn meant(project: Option<String>, apps: &[String]) -> (Option<String>, Option<String>) {
+    if project
+        .as_ref()
+        .is_some_and(|name| apps.iter().any(|app| app == name))
+    {
+        return (project, None);
+    }
+
+    let [only] = apps else {
+        return (project, None);
+    };
+
+    let line = match &project {
+        Some(name) => format!(
+            "muru: this daemon has no application {name}, the project's; using its one \
+             application, {only}"
+        ),
+        None => format!(
+            "muru: the project names no application; using the daemon's one application, {only}"
+        ),
+    };
+
+    (Some(only.clone()), Some(line))
+}
+
+/// The names of the daemon's applications.
+pub(crate) async fn daemon_apps(
+    client: &mut muru_proto::admin::v1::admin_client::AdminClient<tonic::transport::Channel>,
+) -> anyhow::Result<Vec<String>> {
+    Ok(client
+        .list_apps(pb::ListAppsRequest {})
+        .await
+        .map_err(crate::admin::explain)?
+        .into_inner()
+        .apps
+        .into_iter()
+        .map(|app| app.name)
+        .collect())
 }
 
 /// The live registry record reached at `endpoint`, when one is.
@@ -401,17 +441,27 @@ pub async fn open(args: OpenArgs) -> anyhow::Result<()> {
             (record_choices(record), record.app.clone(), String::new())
         }
         None => {
+            let mut client = client::connect(&endpoint).await?;
+
             let app = match args.app() {
                 Some(app) => app.to_owned(),
-                None => project_app(&std::env::current_dir()?).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "this directory is not a project muructl can name; name the application: \
-                         muructl open APP"
-                    )
-                })?,
+                None => {
+                    let project = project_app(&std::env::current_dir()?);
+                    let (app, line) = meant(project, &daemon_apps(&mut client).await?);
+
+                    if let Some(line) = line {
+                        eprintln!("{line}");
+                    }
+
+                    app.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "this directory is not a project muructl can name; name the \
+                             application: muructl open APP"
+                        )
+                    })?
+                }
             };
 
-            let mut client = client::connect(&endpoint).await?;
             let answer = client
                 .application_urls(pb::ApplicationUrlsRequest {
                     app: app.clone(),
@@ -564,6 +614,54 @@ fn describe(record: &Record) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_the_daemon_does_not_have_means_its_one_application() {
+        let apps = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let named = |name: &str| Some(name.to_owned());
+
+        // The project's application, when the daemon has it.
+
+        assert_eq!(
+            meant(named("shop"), &apps(&["shop", "blog"])),
+            (named("shop"), None)
+        );
+        assert_eq!(
+            meant(named("shop"), &apps(&["shop"])),
+            (named("shop"), None)
+        );
+
+        // Issue 1121: else the daemon's one application, said.
+
+        let (app, line) = meant(named("app"), &apps(&["welcome"]));
+        assert_eq!(app, named("welcome"));
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "muru: this daemon has no application app, the project's; using its one \
+                 application, welcome"
+            )
+        );
+
+        let (app, line) = meant(None, &apps(&["welcome"]));
+        assert_eq!(app, named("welcome"));
+        assert!(line.unwrap().contains("the project names no application"));
+
+        // With more than one, or none, the project's, for the daemon to
+        // refuse.
+
+        assert_eq!(
+            meant(named("app"), &apps(&["shop", "blog"])),
+            (named("app"), None)
+        );
+        assert_eq!(meant(named("app"), &[]), (named("app"), None));
+        assert_eq!(meant(None, &apps(&["shop", "blog"])), (None, None));
+    }
 
     fn run(names: &[&str], listeners: &[(&str, bool)]) -> Record {
         let mut record = Record::new(

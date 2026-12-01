@@ -5808,6 +5808,19 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         eprintln!("muru: {note}");
     }
 
+    // Issue 1121: the source may be deployed as another application than
+    // the one it names, which is said and allowed.
+
+    if let Ok(Some((path, table))) = muru_config::load_project(&source)
+        && let Some(named) = table.app.filter(|named| *named != args.app)
+    {
+        eprintln!(
+            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {}",
+            path.display(),
+            args.app
+        );
+    }
+
     args.settings.check()?;
 
     // Section 9.14: the commit and ref the source is at, under what the

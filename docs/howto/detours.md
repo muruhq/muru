@@ -51,11 +51,13 @@ muru: admin socket /run/user/1000/muru/run-7f3a91c2/admin.sock
 muru: watching /home/me/shop for changes to **/*.py
 ```
 
-The application is the one the checkout's commands name: `[project]
-name` in `pyproject.toml`, or the module of the `[tool.muru]` entrypoint.
-Name another with `muructl detour run APP`. The daemon is the one the
-checkout's commands reach: `--instance`, `MURU_INSTANCE`, `instance` in
-`muru.local.toml`, or the user daemon.
+The application is the one the checkout's commands name: `app` in
+`[tool.muru]`, else `[project] name` in `pyproject.toml`, else the
+module of the `[tool.muru]` entrypoint. When the daemon has no
+application of that name and has only one, the detour is of that one,
+and a line says so. Name another with `muructl detour run APP`. The
+daemon is the one the checkout's commands reach: `--instance`,
+`MURU_INSTANCE`, `instance` in `muru.local.toml`, or the user daemon.
 
 The run serves on a Unix socket in its own run directory and has no
 port. It holds its detour open for as long as it runs. If the daemon

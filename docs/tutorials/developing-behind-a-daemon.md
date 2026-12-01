@@ -42,6 +42,9 @@ Save this as `v1/pyproject.toml`:
 :language: toml
 ```
 
+`app` names the application the directory is a release of, which a
+command run from it takes when you name none.
+
 ## Turn detours on
 
 Detours are off until the daemon's configuration turns them on, and the
@@ -105,11 +108,11 @@ cp -R v1 work
 Open a detour of `welcome` from the checkout, with the toolbar on, and
 have it open a browser in preview of the detour. `--chdir` names the
 checkout, so you stay in the project directory. The checkout's
-`pyproject.toml` has no `[project]` name, so the command names the
-application:
+`pyproject.toml` names the application with `app`, so the command needs
+no name:
 
 ```
-muructl detour run welcome --chdir work --toolbar --open-preview
+muructl detour run --chdir work --toolbar --open-preview
 ```
 
 ```
