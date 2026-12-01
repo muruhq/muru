@@ -84,16 +84,12 @@ builds of 3.14 and 3.15.
 - [Learning Muru](learning-path.md) suggests an order in which to read
   the documentation, in stages, for someone new to Muru.
 
+- [How Muru works](how-it-works/index.md) introduces the parts of Muru
+  and goes on to processes, preload, configuration, releases, scaling
+  and the worker protocol.
+
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
-
-- The [workshops](workshops.md) are guided JupyterLab sessions that run
-  Muru in the browser, on Binder or in GitHub Codespaces, with nothing to
-  install. They exist to exercise Muru, and are also a quick way to see
-  what it does.
-
-- The [blog posts](blog-posts.md) show Muru at work, with the commands
-  and what they print.
 
 - The [how-to guides](howto/index.md) cover each feature, from
   [Flask and Django](howto/flask-and-django.md) to
@@ -103,9 +99,13 @@ builds of 3.14 and 3.15.
 - The [reference](reference/index.md) lists the environ and scope keys,
   the error responses, the JSON output and the Python API.
 
-- [How Muru works](how-it-works/index.md) introduces the parts of Muru
-  and goes on to processes, preload, configuration, releases, scaling
-  and the worker protocol.
+- The [blog posts](blog-posts.md) show Muru at work, with the commands
+  and what they print.
+
+- The [workshops](workshops.md) are guided JupyterLab sessions that run
+  Muru in the browser, on Binder or in GitHub Codespaces, with nothing to
+  install. They exist to exercise Muru, and are also a quick way to see
+  what it does.
 
 Muru is developed with extensive use of AI coding agents;
 [About](project/about.md) says how, and who is behind it.
@@ -115,12 +115,12 @@ Muru is developed with extensive use of AI coding agents;
 :hidden:
 
 learning-path
-blog-posts
-workshops
+how-it-works/index
 tutorials/index
 howto/index
 reference/index
-how-it-works/index
+blog-posts
+workshops
 project/changelog
 ```
 
