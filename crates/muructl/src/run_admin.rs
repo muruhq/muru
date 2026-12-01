@@ -260,6 +260,10 @@ pub struct RunState {
     pub app: String,
     /// The release that serves, by number.
     pub release: Arc<AtomicU32>,
+    /// A detour's release, the ID the daemon gave it, which names the
+    /// run to the daemon and to the application through every reload
+    /// (issue 1107); none for a run or a serve.
+    pub detour_release: Option<String>,
     /// The project directory.
     pub project: PathBuf,
     /// The run directory the hosts live under.
@@ -625,6 +629,20 @@ impl Served {
     }
 }
 
+/// The release as a run names it to the application and in `muructl
+/// status`: a detour's ID, which the daemon gave it and which holds
+/// through every reload (issue 1107), else `r` and the number of the
+/// release that serves, as the run's log names it.
+pub fn release_name(detour: Option<&str>, number: u32) -> String {
+    detour.map_or_else(|| format!("r{number}"), str::to_owned)
+}
+
+/// Whether a target's release names the one that serves: none, the
+/// release as the log names it, or a detour's ID.
+fn names_serving(asked: &str, serving: &str, detour: Option<&str>) -> bool {
+    asked.is_empty() || asked == serving || detour == Some(asked)
+}
+
 impl RunState {
     /// What a command of the project runs with, as the release that
     /// serves does.
@@ -654,8 +672,17 @@ impl RunState {
         format!("r{}", self.release.load(Ordering::Relaxed))
     }
 
+    /// The release as the application and `muructl status` name it.
+    pub fn release_named(&self) -> String {
+        release_name(
+            self.detour_release.as_deref(),
+            self.release.load(Ordering::Relaxed),
+        )
+    }
+
     /// Check that a target names this run: its application, or none, and
-    /// the release that serves, or none.
+    /// the release that serves, or none; a detour's ID names the release
+    /// that serves too.
     pub fn target(&self, app: &str, release: &str) -> Result<String, String> {
         if !app.is_empty() && app != self.app {
             return Err(format!(
@@ -666,7 +693,7 @@ impl RunState {
 
         let serving = self.release_id();
 
-        if !release.is_empty() && release != serving {
+        if !names_serving(release, &serving, self.detour_release.as_deref()) {
             return Err(format!(
                 "{}@{release} is not serving: the development run is at release {serving}",
                 self.app
@@ -1707,7 +1734,7 @@ impl Admin for Service {
             budget: String::new(),
             kind: "run".to_owned(),
             app: state.app.clone(),
-            release: state.release_id(),
+            release: state.release_named(),
             project: state.project.display().to_string(),
             no_host: String::new(),
             config: String::new(),
@@ -2520,6 +2547,25 @@ impl Admin for Service {
 #[cfg(test)]
 mod tests {
     use super::RunEvents;
+
+    #[test]
+    fn a_detour_is_named_by_its_id_through_every_reload() {
+        // A run's releases are numbered; a detour keeps the ID the daemon
+        // gave it whichever release of the run serves.
+
+        assert_eq!(super::release_name(None, 2), "r2");
+        assert_eq!(super::release_name(Some("dev-a4de"), 1), "dev-a4de");
+        assert_eq!(super::release_name(Some("dev-a4de"), 3), "dev-a4de");
+
+        // A target names the serving release by its number or by the
+        // detour's ID, and nothing else.
+
+        assert!(super::names_serving("", "r3", Some("dev-a4de")));
+        assert!(super::names_serving("r3", "r3", Some("dev-a4de")));
+        assert!(super::names_serving("dev-a4de", "r3", Some("dev-a4de")));
+        assert!(!super::names_serving("r2", "r3", Some("dev-a4de")));
+        assert!(!super::names_serving("dev-a4de", "r3", None));
+    }
 
     #[test]
     fn the_ring_keeps_the_last_events_numbered_from_one() {

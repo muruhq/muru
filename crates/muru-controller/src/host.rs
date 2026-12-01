@@ -964,7 +964,8 @@ pub struct HostSpec {
     /// host names it after the entrypoint's module.
     pub name: Option<String>,
     /// The release's id, likewise; none in development, where each
-    /// release of the run is `r1`, `r2` and so on, as the log names it.
+    /// release of the run is `r1`, `r2` and so on, as the log names it,
+    /// except in a detour, whose every release is the detour's ID.
     pub release: Option<String>,
     /// The interface the entrypoint speaks.
     pub interface: muru_config::Interface,

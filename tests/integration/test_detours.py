@@ -249,6 +249,12 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
             "MURU_RELEASE_DIR": str(project),
         }, seen
         assert before["muru"]["MURU_RELEASE"] == "r1", before
+
+        # muru.context() names the release as MURU_RELEASE does (issue
+        # 1107).
+
+        assert seen["context"] == {"app": "detoured", "release": release}, seen
+        assert before["context"]["release"] == "r1", before
         assert seen["request_id"] == seen["headers"]["x-request-id"]
         assert seen["host"] == f"127.0.0.1:{daemon.port}"
         assert seen["server_port"] == str(daemon.port)
@@ -307,11 +313,21 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         )
         assert f"detour detoured@{release}" in status.stdout, status.stdout
 
-        # From the checkout, with nothing naming what to reach, a command
-        # only a daemon answers reaches the daemon past the detour's run
-        # (issue 1106).
+        # From the checkout, with nothing naming what to reach, status
+        # reaches the detour's run, which names the detour's release (issue
+        # 1107), and a command only a daemon answers reaches the daemon
+        # past it (issue 1106).
 
         here = {**os.environ, "MURU_RUN_DIR": str(daemon.run_dir)}
+        status = subprocess.run(
+            [str(muructl), "status"],
+            cwd=project,
+            env=here,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"app      detoured@{release}\n" in status.stdout, status.stdout
         reached = subprocess.run(
             [str(muructl), "preview", "--header"],
             cwd=project,
