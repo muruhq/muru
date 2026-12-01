@@ -346,7 +346,7 @@ enum Command {
             value_name = "COUNT",
             value_parser = clap::value_parser!(u32).range(1..)
         )]
-        tail: u32,
+        lines: u32,
 
         #[command(flatten)]
         socket: admin::SocketArgs,
@@ -1749,10 +1749,10 @@ fn main() -> anyhow::Result<()> {
         Command::Events {
             follow,
             after,
-            tail,
+            lines,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, tail, socket, output.json)),
+        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {

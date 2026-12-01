@@ -11256,12 +11256,12 @@ pub(crate) fn format_time(unix_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Show or follow the events: the newest `tail` of them, or with
-/// `after` the first `tail` after that sequence number.
+/// Show or follow the events: the newest `lines` of them, or with
+/// `after` the first `lines` after that sequence number.
 pub async fn events(
     follow: bool,
     after: Option<u64>,
-    tail: u32,
+    lines: u32,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -11271,13 +11271,13 @@ pub async fn events(
         let request = match after {
             Some(after) => pb::ListEventsRequest {
                 after,
-                limit: tail,
+                limit: lines,
                 last: 0,
             },
             None => pb::ListEventsRequest {
                 after: 0,
                 limit: 0,
-                last: tail,
+                last: lines,
             },
         };
 
@@ -11300,7 +11300,7 @@ pub async fn events(
 
     // Followed, each event is a line of its own: JSON lines with --json.
     // The events stored already are read first, so their rows are sized
-    // as a table, and the live ones keep those widths: the newest `tail`
+    // as a table, and the live ones keep those widths: the newest `lines`
     // of them, or every one after `after`, a page at a time.
 
     let mut backlog = Vec::new();
@@ -11311,7 +11311,7 @@ pub async fn events(
                 .list_events(pb::ListEventsRequest {
                     after: 0,
                     limit: 0,
-                    last: tail,
+                    last: lines,
                 })
                 .await
                 .map_err(explain)?

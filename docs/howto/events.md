@@ -24,7 +24,7 @@ $ muructl events --follow --after 43
 ```
 
 `muructl events` shows the newest 200 events, as the tail of a log does,
-and `-n COUNT` (`--tail`) shows another number of them. `--after N` lists
+and `-n COUNT` (`--lines`) shows another number of them. `--after N` lists
 forward from after a sequence number instead, the first 200 after it, and
 `--after 0` starts at the oldest kept. `--follow` prints the newest and
 then each event as it happens; with `--after N` it prints every event

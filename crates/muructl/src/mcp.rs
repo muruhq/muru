@@ -1055,7 +1055,7 @@ fn specs() -> Vec<Spec> {
                 Ok([
                     words(&["events"]),
                     option(arguments, "after", "--after"),
-                    option(arguments, "last", "--tail"),
+                    option(arguments, "last", "--lines"),
                 ]
                 .concat())
             },

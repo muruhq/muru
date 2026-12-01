@@ -80,13 +80,13 @@ def test_events_shows_the_newest_and_after_0_the_oldest_kept(daemon: Daemon) -> 
 
     oldest = sequences("--after", "0")
     assert len(oldest) == 200 and oldest[0] == 1
-    assert sequences("--after", "0", "--tail", "5") == [1, 2, 3, 4, 5]
+    assert sequences("--after", "0", "--lines", "5") == [1, 2, 3, 4, 5]
 
     # Issue 1123: followed, the events stored go past a page of a
     # thousand with none skipped, and with no --after the newest come
     # first.
 
-    every = sequences("--after", "0", "--tail", "5000")
+    every = sequences("--after", "0", "--lines", "5000")
 
     def followed(count: int, *arguments: str) -> list[int]:
         muructl = support.muructl_path()
