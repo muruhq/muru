@@ -4,7 +4,7 @@ This page is for someone new to Muru. It suggests an order in which to
 read the documentation, in eight stages that build on one another. The
 tutorials are lessons, each done from start to finish, and the how-to
 guides are recipes for a task, to read once the lesson has shown the
-way. The [blog posts and workshops](blog-posts-and-workshops.md) show
+way. The [blog posts](blog-posts.md) and [workshops](workshops.md) show
 the same ground another way, and each stage names the ones that go with
 it.
 
@@ -27,7 +27,7 @@ Blog posts:
 and
 [Muru: how it fits together](https://grahamdumpleton.me/posts/2026/11/muru-how-it-fits-together/).
 Workshop:
-[Where Muru fits among Python web servers](blog-posts-and-workshops.md#meet-muru).
+[Where Muru fits among Python web servers](workshops.md#meet-muru).
 
 ## 2. Serving your app with `muructl run`
 
@@ -72,15 +72,15 @@ Blog posts:
 and
 [Muru: WSGI and ASGI together](https://grahamdumpleton.me/posts/2026/11/muru-wsgi-and-asgi-together/).
 Workshops:
-[Serve an app and read what it tells you](blog-posts-and-workshops.md#meet-muru),
-[Reload, HTTPS and HTTP/2 on your laptop](blog-posts-and-workshops.md#meet-muru),
-[WSGI and ASGI from one server](blog-posts-and-workshops.md#meet-muru),
-[Keep the run settings with the project](blog-posts-and-workshops.md#developing-with-muructl-run),
-[A Flask project under muructl run](blog-posts-and-workshops.md#developing-with-muructl-run),
-[A Django project under muructl run](blog-posts-and-workshops.md#developing-with-muructl-run),
-[FastAPI and Starlette on the event loop](blog-posts-and-workshops.md#developing-with-muructl-run)
+[Serve an app and read what it tells you](workshops.md#meet-muru),
+[Reload, HTTPS and HTTP/2 on your laptop](workshops.md#meet-muru),
+[WSGI and ASGI from one server](workshops.md#meet-muru),
+[Keep the run settings with the project](workshops.md#developing-with-muructl-run),
+[A Flask project under muructl run](workshops.md#developing-with-muructl-run),
+[A Django project under muructl run](workshops.md#developing-with-muructl-run),
+[FastAPI and Starlette on the event loop](workshops.md#developing-with-muructl-run)
 and
-[Reload and HTTPS beyond the defaults](blog-posts-and-workshops.md#developing-with-muructl-run).
+[Reload and HTTPS beyond the defaults](workshops.md#developing-with-muructl-run).
 
 ## 3. Looking inside while developing
 
@@ -119,9 +119,9 @@ Blog posts:
 and
 [Muru: tracing in the toolbar](https://grahamdumpleton.me/posts/2026/11/muru-tracing-in-the-toolbar/).
 Workshops:
-[When a request hangs](blog-posts-and-workshops.md#developing-with-muructl-run)
+[When a request hangs](workshops.md#developing-with-muructl-run)
 and
-[Stop a request at a breakpoint](blog-posts-and-workshops.md#developing-with-muructl-run).
+[Stop a request at a breakpoint](workshops.md#developing-with-muructl-run).
 
 ## 4. The daemon on your own machine
 
@@ -152,9 +152,9 @@ kept from traffic, and roll back.
 Blog post:
 [Muru: releases, not restarts](https://grahamdumpleton.me/posts/2026/11/muru-releases-not-restarts/).
 Workshops:
-[Deploy without dropping a request](blog-posts-and-workshops.md#meet-muru)
+[Deploy without dropping a request](workshops.md#meet-muru)
 and
-[Try Muru without changing your deployment](blog-posts-and-workshops.md#meet-muru).
+[Try Muru without changing your deployment](workshops.md#meet-muru).
 
 ## 5. Commands and services
 
@@ -229,10 +229,10 @@ Blog posts:
 and
 [Muru: scaling to zero](https://grahamdumpleton.me/posts/2026/11/muru-scaling-to-zero/).
 Workshops:
-[Import once, fork safely](blog-posts-and-workshops.md#meet-muru),
-[Processes, threads and the GIL](blog-posts-and-workshops.md#meet-muru)
+[Import once, fork safely](workshops.md#meet-muru),
+[Processes, threads and the GIL](workshops.md#meet-muru)
 and
-[Hooks from load to exit](blog-posts-and-workshops.md#developing-with-muructl-run).
+[Hooks from load to exit](workshops.md#developing-with-muructl-run).
 
 ## 7. Moving traffic between releases
 
@@ -276,7 +276,7 @@ Blog posts:
 and
 [Muru: noticing and responding](https://grahamdumpleton.me/posts/2026/11/muru-noticing-and-responding/).
 Workshop:
-[Canary a release and let it roll back](blog-posts-and-workshops.md#meet-muru).
+[Canary a release and let it roll back](workshops.md#meet-muru).
 
 ## 8. Production
 
@@ -332,7 +332,7 @@ Blog posts:
 and
 [Muru: working with Kubernetes, not around it](https://grahamdumpleton.me/posts/2026/11/muru-working-with-kubernetes-not-around-it/).
 Workshop:
-[What you would have put nginx in front for](blog-posts-and-workshops.md#meet-muru).
+[What you would have put nginx in front for](workshops.md#meet-muru).
 
 ## As you need them
 

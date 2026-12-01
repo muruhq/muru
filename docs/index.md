@@ -99,11 +99,13 @@ builds of 3.14 and 3.15.
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
 
-- The [workshops](blog-posts-and-workshops.md#the-workshops) are guided
-  JupyterLab sessions that run Muru in the browser, on Binder or in
-  GitHub Codespaces, with nothing to install. They exist to exercise
-  Muru, and are also a quick way to see what it does. The same page
-  lists the blog posts that show Muru at work.
+- The [workshops](workshops.md) are guided JupyterLab sessions that run
+  Muru in the browser, on Binder or in GitHub Codespaces, with nothing to
+  install. They exist to exercise Muru, and are also a quick way to see
+  what it does.
+
+- The [blog posts](blog-posts.md) show Muru at work, with the commands
+  and what they print.
 
 - The [how-to guides](howto/index.md) cover each feature, from
   [Flask and Django](howto/flask-and-django.md) to
@@ -124,7 +126,8 @@ Muru is developed with extensive use of AI coding agents;
 :hidden:
 
 learning-path
-blog-posts-and-workshops
+blog-posts
+workshops
 tutorials/index
 howto/index
 reference/index
