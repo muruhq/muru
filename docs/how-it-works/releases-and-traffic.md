@@ -1,44 +1,45 @@
 # Releases and traffic policies
 
-Under the daemon an application is never changed in place. Each deploy
-creates a release, the new release runs beside the old, and the edge
-decides for every request which of them answers it. This page explains
-how those pieces fit together: what a release is, what keeps one
-running, how the edge chooses a release for a request, and how rollouts
-and overlays build on that choice. The how-to guides on
-[the daemon](../howto/daemon.md), [traffic between
-releases](../howto/traffic.md), [rollouts](../howto/rollouts.md) and
-[overlays](../howto/overlays.md) cover the commands and settings.
+Under the daemon, a deploy never changes the application that is
+serving. It makes a new release, which starts beside the serving one,
+and the edge decides for each request which release answers it.
 
-## A release is fixed
+## A deploy makes a release
 
-A release is a source directory and the settings fixed when it was
-created: the entrypoint, the interpreter, processes and threads,
-timeouts, memory policy, environment, worker groups and the rest.
-Nothing about a release changes after that. New code, a new setting or a
-new interpreter is a new release, with the next id, `r1`, `r2` and so on.
-A development run's reload on change works the same way: it starts a new
-release from the same source, and never reloads a module inside a
-running worker.
+```console
+$ muructl deploy shop /srv/shop
+muru: release shop@r2 is ready and serving
+$ muructl release list shop
+RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
+shop@r2                  ready      yes      2 (2x8)            212.4MB /srv/shop
+shop@r1                  retained            1 (2x8)            212.4MB /srv/shop
+                         warm until 10:24 UTC; a rollback to it is instant
+```
 
-Each release has a host process of its own that imported the
-application, and workers forked from that host. Two releases of one
-application are two sets of processes, so they can run side by side
-with different code, different settings or a different Python, and the
-edge can send each request to either.
+A release is the application's source with the settings fixed when it
+was made: the entrypoint, the interpreter, the workers, the environment
+and the rest. A release never changes, so new code or a new setting
+makes a new release, with the next id: `r1`, `r2` and so on. Each
+release has a host of its own, which imports the application, and
+workers forked from it, so two releases can run side by side with
+different code, settings or Python. [Three kinds of
+configuration](configuration.md#where-a-releases-settings-come-from) says
+where a release's settings come from.
 
 ## The life of a release
 
 ```mermaid
 stateDiagram-v2
   [*] --> pending
-  pending --> building : the environment is built from the lock
+  pending --> building : environment built from the lock
   pending --> starting
   building --> starting
   starting --> warming : imported, workers forking
   warming --> ready : workers ready, the edge has it
   starting --> failed
   warming --> failed
+  ready --> failed : the host exited
+  failed --> starting : restarted, if serving
   ready --> draining : out of traffic
   draining --> retained : drained, kept warm
   draining --> stopping
@@ -48,178 +49,149 @@ stateDiagram-v2
   stopped --> starting : rollback
 ```
 
-A release is ready only when every worker group has its workers ready
-and the edge has been given the release, so a release that `muructl
-release wait` reports as ready can already take a request. A release
-that fails to start leaves the release before it serving; nothing moves
-until the new one is ready.
+`muructl release list` shows each release's state. A release is
+`ready` once every worker group has its workers ready and the edge has
+been given the release, so a release that `muructl release wait`
+reports as ready can take a request at once. Traffic moves to it only
+then. A release that fails to start is
+`failed`, with the reason below it in the list, and the release before
+it goes on serving. A serving release whose host exits is `failed` too,
+and the daemon starts it again.
 
-When a deploy replaces the serving release, the old one drains: the edge
-gives it no new requests, the requests it has finish, and it is then
-retained, kept warm with its host and one worker per group for a
-retention window of 30 minutes; a group that may scale to zero keeps no
-worker, and a release whose host had stopped while idle stays idle. A rollback within the window moves
-traffic back to it at once, and its groups grow back by forking from the
-host. One release per application is retained; a release superseded a
-second time, or one whose window ends, stops. A stopped release can
-still be rolled back to, by starting it again first.
+The release that served is `draining` while its requests finish, then
+`retained`: kept warm for 30 minutes with its host and one worker in
+each group (none in a group whose `min_workers` is 0). `muructl
+rollback` within that window moves traffic back to it at once, and its
+groups grow back by forking from the host. An application keeps one
+retained release, so the next deploy stops the one before. A stopped
+release can still be rolled back to: the rollback starts it again and
+moves traffic when it is ready. [The daemon](../howto/daemon.md#releases)
+gives the commands and the flags that change the window.
 
 ## What keeps a release running
 
-A release runs while something needs it, and drains when nothing does.
-What needs a release:
+A release runs while it is:
 
-- being the application's serving release, which takes every request
-  that nothing else claims;
+- the application's serving release;
 
-- being held, started with `--hold`, or declared beside the serving
-  release with a route's traffic naming it, and waiting for a rollout or
-  a promotion;
+- held, deployed with `--hold`, until a promotion;
 
-- being named in a route's traffic policy, even with a share of 0;
+- named in a route's traffic policy, for a share (even 0) or a client
+  class, by an active overlay, or by an overlay's warm-up;
 
-- being a rollout's candidate, or the baseline it is judged against;
+- a rollout's candidate;
 
-- being the release a sticky client was given, for `sticky_grace` after
-  it leaves the route;
+- in its sticky grace, after it leaves a sticky route;
 
-- being retained, within its window.
+- retained, within its window.
 
-So a deploy that would drain a release that a policy still names leaves
-it running, and a policy that stops naming a release that is not the
-serving one lets it drain and be retained, as a deploy would.
+When none of these holds, it drains and is retained, as after a deploy.
 
-## How a request finds its release
+## Moving traffic
 
-The edge matches a request to a route by host and path, and the route
-names an application. A route with no traffic policy sends the request
-to the application's serving release. A route with one decides in this
-order, and the first that applies wins:
+Moving traffic between running releases, a rollback to a retained one
+included, changes only where the edge sends requests, and restarts no
+process.
+
+- **A deploy** moves all traffic to the new release once it is ready.
+
+- **Hold and promote**: `muructl deploy --hold` starts a release with
+  no traffic, previews check it, and `muructl rollout bluegreen` moves
+  all traffic to it.
+
+- **A canary**: `muructl rollout canary` gives the release a growing
+  share, judged at each step.
+
+- **A split or a cohort**: a route's `traffic` table gives releases a
+  share of clients, or a [client class](../howto/client-classes.md) a
+  release of its own. A share of 0 is a dark launch, reached by preview.
+
+- **Routes on different releases**: a route whose policy gives one
+  release 100% stays on it while deploys move the others.
+
+### Which release a request reaches
+
+The edge matches the request to a route, which names an application,
+and takes the first of these that applies:
 
 1. **A preview.** A `Muru-Preview` header or `muru_preview` cookie
-   carrying a release's ID and its preview secret sends the request to
-   that release, when the edge has it for the application. This is how a
-   held release, or one with a share of 0, is checked before clients
-   reach it. The secret is what `muructl preview` gives out, so a
-   release's ID alone previews nothing.
+   carrying a release's id and its preview secret, from `muructl
+   preview`, reaches that release: the serving one, one the policy
+   names, or a held one. This works on any route.
 
-2. **A client class.** When the request's [client
-   class](../howto/client-classes.md) is given a release in the policy's
-   `classes`, it goes there. A cohort of testers or a customer tier is a
-   class.
+2. **A client class** that the policy's `classes` gives a release.
 
-3. **A sticky cookie.** With `sticky = true`, a `muru_release` cookie
-   naming the serving release, a release the policy names or one in its
-   sticky grace sends the client back to it.
+3. **A sticky cookie.** With `sticky = true`, the `muru_release` cookie
+   brings a client back to its release while that release still serves
+   the route or is in its sticky grace (10 minutes by default).
 
-4. **The split.** The client's key, the anonymous id cookie the edge
-   issues unless the policy names a header, a cookie or the client's
-   address, is hashed with the policy's salt to one of 10,000 buckets.
-   Each release in `split` owns a contiguous range of buckets, the newest
-   at the top, and the serving release takes the buckets left over.
+4. **The split.** The client's key, by default the `muru_id` cookie the
+   edge issues, is hashed with the route's salt to one of 10,000
+   buckets. Each release in the split owns a range of them, the newest
+   at the top.
 
-5. **The serving release**, when nothing above applies.
+5. **The serving release**, for everything else.
 
-The buckets are what make a split stable. A client's bucket depends only
-on its key and the salt, so it is the same on every request, in every
-edge process and after an edge is replaced. A release's range grows
-downward from the top, so a client in a canary at 10% is still in it at
-25% and at 50%, and a client outside it stays outside it until the share
-reaches its bucket. Routes with different salts spread the same clients
-differently, so two experiments do not pick the same people.
+A client's bucket depends only on its key and the salt, so it is the
+same on every request and in every edge process, and a client in a
+canary at 10% is still in it at 50%. A route's salt is its host and
+path unless it names one, so two routes split the same clients
+differently. [Traffic between releases](../howto/traffic.md) covers the
+policy's keys and previews.
 
-An overlay works before any of this, by changing the route itself while
-it is active: its target, its traffic policy (a pin to one release, or
-different shares), its mode or its methods.
+## Rollouts and their gates
 
-## Strategies are policies over time
+```console
+$ muructl rollout canary shop@r2 --steps 10,50 --hold 5m --wait
+muru: rollout 1 of shop@r2 started against r1: step 1 of 2: 10% for 5m
+muru: rollout 1 running step 2 of 2: 50% for 5m
+muru: rollout 1 promoted: every step passed its gates
+```
 
-The ways of moving traffic between releases are all made of the same
-parts: releases kept running, and route policies that change.
+Each step gives the candidate its share on the application's routes,
+and is judged on the requests served since then against the baseline,
+the release serving the rest. A gate fails only when the candidate is
+over its limit and worse than the baseline, so a fault both share, such
+as a database outage, does not roll it back. The request gates wait
+for `--min-requests` in the step; a worker crash or timeout kill, or a
+failed probe, counts at once.
 
-- **A deploy** moves all of the application's traffic to the new release
-  as soon as it is ready and drains the old one. This is blue/green, done
-  at once.
+A failing gate rolls back at once. The candidate leaves traffic and is
+kept for 10 minutes for its logs and workers to be looked at, beside
+the retained release, which stays warm. `muructl rollout status` shows
+where a rollout stands, and the events run from `rollout.started` to
+`rollout.completed` or `rollout.rolled_back`.
+[Rollouts](../howto/rollouts.md) lists the gates and commands.
 
-- **Hold and promote** starts the release with no traffic, leaves it for
-  checking through previews, and moves everything with `muructl rollout
-  bluegreen` when it is right.
-
-- **A canary** is a rollout: the daemon gives the candidate a share on
-  the application's routes, step by step, judges each step, and either
-  promotes the candidate or takes it out of traffic.
-
-- **An A/B test** is a client class given a release, for a cohort chosen
-  by header or cookie, or a split with a salt of its own, for a share of
-  all clients.
-
-- **A dark launch** is a release with a share of 0, reached only by
-  preview.
-
-- **Routes on different releases** are routes whose policies give
-  different releases 100%, such as a legacy path held on an older release
-  while deploys move the rest of the site.
-
-## How a rollout judges
-
-A rollout's step is judged on the requests served while its share was in
-force, and the candidate is compared with the baseline, the release that
-serves the rest, over the same window. A gate fails only when the
-candidate is both over its limit and worse than the baseline, so a fault
-the two releases share, a database outage say, does not roll the
-candidate back. Until the candidate has served `--min-requests` requests
-in the step, the request-based gates do not judge; a step whose hold has
-passed holds on until there are enough.
-
-Two kinds of evidence decide at once, whatever the request count: a
-worker of the candidate that crashes or is killed by a timeout, and a
-probe URL that fails on the candidate more often than on the baseline.
-A gate that fails rolls back immediately, without waiting for the hold
-to end, and the candidate is kept for 10 minutes with its logs and
-workers for looking at. It is kept beside the retained release a rollback
-goes to, so a failed canary does not cost the instant rollback.
-
-While a rollout runs, its share is live state the daemon changes. It is
-not part of the configuration `muructl deployment export` writes, and while
-an overlay pins or splits the route's traffic, the rollout waits.
-
-## How overlays layer
+## Overlays
 
 An overlay is a named piece of configuration laid over routes and
-applications while it is active, by hand, by schedule or by a monitoring
-system's webhook. The configuration underneath is never edited, so when
-the overlay ends the routes are as they would have been without it,
-including any change made to them in the meantime. Two overlays may not
-set the same field unless they have different priorities, and then the
-higher one's value stands while both are active; capacity is the
-exception, where the highest floor and ceiling apply. `muructl deployment
-show --effective` shows the configuration with the active overlays
-applied and says which overlay set what.
+applications while it is active: a read-only site during a backup, a
+maintenance page, a switch to a release at a set time, more workers for
+a busy hour. It is turned on by hand, by a schedule, by a
+[condition](../howto/conditions.md) or by a webhook. The configuration
+underneath is not edited, so when the overlay ends the routes are as
+they would have been without it. While one pins or splits a route's
+traffic, a rollout of the application waits.
 
-A deploy freeze is an overlay too: while one is active for an
-application, its deploys and rollouts are refused unless overridden, and
-a rollout under way holds its step. Rolling back is never frozen.
+Two overlays may set the same field only with different priorities,
+and the higher one's value stands. One with `freeze_deploys` refuses
+the application's deploys and rollouts unless overridden; rolling back
+is never frozen. `muructl deployment show --effective` shows the
+configuration with the active overlays applied, and which set what.
+[Overlays](../howto/overlays.md) says what an overlay can change.
 
-## Declared and live state
-
-What `muructl apply` reads and `muructl deployment export` writes is the
-declared state: applications, their releases, routes with their traffic
-policies, client classes and overlays. A rollout's current share, a pin
-set with `muructl scale`, and a temporary floor or cap from `scale --min`
-or `scale --cap` are
-live state, kept by the daemon and left out of the export, so applying
-a file does not undo a rollout in progress. `deployment export
---resolve-rollouts` writes a rollout as it stands, as a candidate
-declared beside the serving release with the routes splitting between
-them, for a file in version control.
+A rollout's current share, a `muructl scale` pin, and a floor or cap
+from `scale --min` or `--cap` are left out of `muructl deployment
+export`, so applying a file does not undo them. [Three kinds of
+configuration](configuration.md#deployments) describes the files.
 
 ## Two releases, one database
 
-While two releases overlap, during a canary, a split, a sticky grace or
-the moments of a blue/green switch, both serve requests against the same
-databases, caches and queues. Muru cannot make that safe. A change to
-shared state has to work with both releases: a database migration that
-adds before it removes (expand, deploy, then contract in a later
-release), and cache entries and message formats that both releases can
-read. The guide to [database migrations](../howto/migrations.md) shows
-the steps, run with the release they belong to.
+During a canary, a split, a sticky grace or a preview, and for the
+moments of a switch, two releases serve requests against the same
+databases, caches and queues. Muru does not make that safe. A change to
+shared state has to work with both: a migration that adds before it
+removes (expand, deploy, then contract once no release uses the old
+form), and cache entries and message formats both releases can read.
+[Database migrations](../howto/migrations.md) shows the steps.
