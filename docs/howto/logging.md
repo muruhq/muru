@@ -227,11 +227,12 @@ The `muru_` prefix keeps them apart from what an application passes in
 `extra`, so a middleware that logs with `extra={"request_id": ...}` keeps
 working.
 
-An exception the application does not catch, and one a hook raises, is
-logged on the `muru` logger at `ERROR` with its traceback, during a
-request with the request's id. It reaches the application's own
-handlers when it has configured some, and is written in the platform
-format when it has not:
+An exception the application does not catch, and one raised by an
+`on_drain`, `on_exit` or `on_reopen_logs` hook, or by `on_load` or
+`pre_fork` in a preloading host, is logged on the `muru` logger at
+`ERROR` with its traceback, during a request with the request's id. It reaches the application's own handlers when it has
+configured some, and is written in the platform format when it has
+not:
 
 ```
 muru.worker[0]: ERROR muru: the application raised an exception
@@ -246,6 +247,17 @@ it or on the root logger, or gave it only handlers that take no
 `ERROR`, the traceback is written to standard error instead, after a
 `muru:` line saying what raised it. A filter that drops the record is
 honoured.
+
+A hook that fails a worker's start, `post_fork` or `on_ready` (and
+`on_load`, `pre_fork` or a factory when each worker imports the
+application itself), stops that worker before the application's
+logging serves it, so the failure is written to the worker's standard
+error rather than through the `muru` logger: a line naming the hook,
+then its traceback.
+
+```
+muru.worker[0]: worker 0 failed to start: the post_fork hook failed: RuntimeError: no database
+```
 
 ## The access log
 
