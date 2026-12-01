@@ -1,23 +1,146 @@
 # The worker protocol
 
-The edge and each worker talk over a private link: a Unix socket that the
-worker listens on and the edge connects to. Nothing an application does
-needs to know about it, but understanding it explains how threads,
-connection limits and streaming behave.
+The edge and each worker talk over a private link, a Unix socket the
+worker listens on. Your application never sees it: it gets an ordinary
+WSGI environ or ASGI scope, and its response goes back the same way.
+This page says what the link means for an application, then how it
+works.
 
-## One connection per request in flight
+## What the application receives
 
-The edge keeps a pool of connections to each worker. A connection carries
-one request at a time, from the request head to the end of the response,
-and is then idle and ready for the next. Connections are opened when they
-are needed and kept open afterwards, so a steady load reuses the same ones.
+The edge parses and checks the request, then sends it on in parts: the
+method, path, query and headers, the client's and server's addresses,
+the scheme, HTTP version and TLS details, the request id, the mount it
+matched and its deadline. The worker builds the environ or scope from
+them, without hop-by-hop headers such as `Transfer-Encoding`. The
+[WSGI environ](../reference/wsgi-environ.md) and
+[ASGI scope](../reference/asgi-scope.md) references list every key.
 
-The size of each pool is the number of requests the worker can run at once,
-which the worker states when a connection is opened: the thread count for a
-WSGI worker, the configured concurrency for an ASGI worker. The edge never
-has more requests in flight at a worker than that. Requests beyond it wait
-in the edge's queue for that worker group, with a timeout, rather than
-piling up inside the worker.
+## Request bodies
+
+A body with a `Content-Length` streams to the worker as it arrives, and
+the application reads it when it chooses, from `wsgi.input` or
+`receive()`. Little is held in between, so a slow reader slows the
+upload. A body sent without a length (chunked) is read in full by the
+edge first, so the application sees a length for it too.
+
+A client that sends `Expect: 100-continue` over HTTP/1.1 is told to go
+ahead when the application first reads the body. On a route with
+[uploads](../howto/uploads.md) set, the edge stores the files first,
+and the application gets them already on disk.
+
+## Bodies the application does not read
+
+An application may answer without reading the body: a 401 on an upload
+endpoint, a redirect, a 404. When the response ends first, the edge
+stops sending the body, the worker drops what it had not read, and the
+link is ready for the next request at once.
+
+Over HTTP/1.1 the edge then reads and discards the rest of the body
+from the client, up to 1 MiB within 2 seconds, so the connection stays
+open. A larger or slower remainder, or a client still waiting for its
+`100 Continue`, gets `Connection: close` on the response. An HTTP/2
+connection is kept either way.
+
+## Streaming and flushing
+
+The worker gathers small pieces of a response before sending them, so
+an application that yields a thousand short strings does not cost a
+thousand writes. The first piece goes out at once with the response
+head; after that, pieces are held until 16 KiB has gathered or 10 ms
+has passed, whichever comes first, even while the application is busy.
+
+A response with `Content-Type: text/event-stream`, or any response with
+`X-Accel-Buffering: no`, is sent piece by piece instead, and
+[compression](../howto/compression.md) flushes after each piece. Such a
+response is exempt from the soft and hard
+[timeouts](../howto/timeouts.md), though `response_idle`, 60 seconds
+between pieces by default, still applies.
+
+A slow client holds back the application. When the edge cannot write to
+the client it stops reading from the link, the worker's sends wait with
+the GIL released, and the application's next yield or `send()` waits.
+Nothing is buffered without bound.
+
+When the client goes away, an ASGI application's `receive()` returns
+`http.disconnect`. A WSGI application finds out only through its
+output: the iteration of its response stops after the next piece it
+yields.
+
+## WebSockets
+
+A WebSocket upgrade reaches an ASGI application as a `websocket` scope.
+When the application accepts, the edge completes the handshake, and
+from then on handles the masking, fragments, pings and pongs: the
+application sends and receives whole messages. A WSGI application takes
+WebSockets by [handing them to ASGI](../howto/handoff.md); without
+that, an upgrade is an ordinary request.
+
+An open WebSocket keeps a place among its worker's event loop
+`concurrency` for its life, so size that for the sockets you hold open
+as well as the requests. A
+[mount with `max_connections`](../howto/mounts.md#limits-of-an-asgi-mounts-own)
+counts its open sockets apart instead.
+[ASGI applications](../howto/asgi.md#websockets) has the close codes,
+message size and idle timeouts.
+
+## Files
+
+When an application responds with a file, through `wsgi.file_wrapper`,
+the ASGI `http.response.pathsend` and `http.response.zerocopysend`
+extensions, or an `X-Muru-Sendfile` header, the worker hands the open
+file to the edge, which sends the bytes to the client itself. The
+application's thread or task is free once the file is handed over, and
+no copy of it passes through Python. [File hints](../howto/file-hints.md)
+describes each form.
+
+## What the hop costs
+
+Every request crosses from the edge process to a worker process, which
+costs one more copy of each byte and a small, fixed amount of work per
+request. Files sent by the edge and stored uploads skip the copy. The
+edge, a process of its own, keeps serving clients while workers are
+started, recycled and replaced, and a slow request in Python never
+stalls another client's connection.
+
+## How the link works
+
+The edge keeps a pool of connections to each worker. A connection
+carries one request at a time, from its head to the end of its
+response, and is then ready for the next. Connections are opened as
+they are needed and kept open, and an idle one costs next to nothing.
+
+In the `HELLO` frame that opens a connection, the worker states its
+slots, the requests it runs at once: its `threads`, its event loop's
+`concurrency`, and the slots of its mounts. The edge never has more
+requests at a worker than that, so there is nothing to tune on the
+edge's side. [Mounts](../howto/mounts.md#how-requests-are-counted) says
+how each request is counted.
+
+The edge sends a request to the worker in its group with the most free
+slots. A request that finds every slot of its group taken waits at the
+edge for a slot on one worker, chosen as it arrives, up to the `queue`
+timeout, 5 seconds by default, and is then answered 503 `queue_full`.
+
+Everything on the link is a frame: a 6 byte header giving its length,
+kind and flags, then its content. A request uses these:
+
+| Frame | From | Carries |
+| --- | --- | --- |
+| `REQUEST` | edge | The request's head |
+| `BODY` | either | A piece of the request or response body |
+| `CONTINUE` | worker | The application has started reading the body |
+| `RESPONSE` | worker | The response's status and headers |
+| `FILE` | worker | A file for the edge to send, by its descriptor |
+| `END` | either | The end of the body that way, with any trailers |
+| `ABORT` | edge | The client has gone, or the response ended first |
+| `MESSAGE`, `CLOSE` | either | A whole WebSocket or gRPC message; a WebSocket's close |
+| `STOPPING` | worker | The worker takes no more requests |
+
+The two directions are independent: an application can start its
+response before it has read the body. A request that a stopping worker
+has not started goes to another worker, as
+[worker recycling](../howto/recycling.md#what-happens) describes.
 
 ```mermaid
 sequenceDiagram
@@ -25,168 +148,13 @@ sequenceDiagram
   participant E as Edge
   participant W as Worker
   C->>E: request
-  E->>E: choose worker, take a pooled connection
-  E->>W: request head
+  E->>E: choose a worker, take a connection
+  E->>W: REQUEST
   C->>E: body
-  E->>W: body pieces, then end
+  E->>W: BODY pieces, then END
   W->>W: application runs
-  W->>E: response head
-  W->>E: body pieces, then end
+  W->>E: RESPONSE
+  W->>E: BODY pieces, then END
   E->>C: response
   E->>E: connection back in the pool
 ```
-
-## What crosses the link
-
-Everything on the link is a frame: a few bytes of header giving its length
-and kind, then its content. The kinds an application's traffic uses are:
-
-- **Request head.** Method, path, query, headers, client and server
-  addresses, scheme, HTTP version, request id and the mount the request
-  matched. The edge has already parsed and validated the HTTP, so the
-  worker never sees raw request text.
-
-- **Body pieces** in both directions, each a run of bytes. A request body
-  streams to the worker as it arrives from the client, and the application
-  reads it on demand. A response body streams back as the application
-  produces it.
-
-- **Ends.** The last body piece of a request or response is marked, or an
-  explicit end follows it. A response end can carry trailers, which is how
-  gRPC status reaches a client of a gRPC mount.
-
-- **Abort**, from the edge, when the client has gone away. An ASGI
-  application receives its disconnect event. A WSGI application finds out
-  when it next writes, and its iteration is stopped. The connection stays in
-  the pool either way.
-
-The two directions are independent. An application can start sending its
-response before it has finished reading the request body, and a client can
-still be uploading while the first bytes of the response go out. The edge
-is always reading for the response while it sends the body, so an early
-response needs no special handling to be noticed.
-
-## Request bodies the application does not read
-
-An application is free to answer without reading its request body, and
-frameworks do this all the time: an authentication failure on an upload
-endpoint, a 404, a redirect. Two things then have to be cleaned up.
-
-On the link, the edge stops sending body pieces the moment the response has
-ended and sends the abort instead. The worker discards whatever it had
-queued, and the connection is back in the pool. A large upload answered at
-once therefore never crosses the link.
-
-On the client side, HTTP/2 simply resets the stream and the connection
-carries on. For HTTP/1.1 the edge has to choose, before the response head
-goes out, between reading and discarding the rest of the body so the
-connection can be kept alive, and closing the connection after the
-response. It discards when the remainder is small and arrives promptly, and
-closes otherwise, telling the client so in the response. A client that sent
-Expect: 100-continue and was never told to continue has sent nothing, so
-there is nothing to discard, but it may still send the body later, so that
-connection is closed after the response. Bodies without a declared length
-are read in full before dispatch, so for them the question never arises.
-
-The request head and the response head are protocol buffer messages, so
-fields can be added without breaking older workers. Everything else is
-plain bytes.
-
-## Streaming and flushing
-
-The worker coalesces small response pieces before sending them. An
-application that yields a thousand short strings does not cause a thousand
-writes. The first piece goes out immediately with the response head, and
-after that pieces are held until a modest amount has accumulated or a few
-milliseconds have passed, whichever comes first. A timer in the Rust layer
-does the flushing, so buffering never waits for the application to produce
-its next piece.
-
-Responses that must not be buffered, such as server-sent events, are
-recognised by their content type and flushed piece by piece. An
-`X-Accel-Buffering: no` header does the same for any response.
-
-A slow client applies back-pressure all the way to the application. The
-edge stops reading from the link when it cannot write to the client, the
-worker's send blocks with the interpreter released, and the application's
-next yield or send() waits. Nothing is buffered without bound.
-
-## WebSockets on the same link
-
-A WebSocket uses one pooled connection for its whole life. The upgrade
-request crosses as an ordinary request head marked as a WebSocket. The
-application accepts by answering with a switching-protocols head, naming a
-subprotocol if it chooses one, or declines with any other response, which
-the edge sends to the client as the answer to the upgrade.
-
-After an accept, text and binary messages cross the link as frames in both
-directions, one frame per message, and either side ends the socket with a
-close carrying a code and reason. The edge owns the wire protocol: the
-handshake, masking, fragment reassembly, ping and pong. The worker only ever
-sees whole messages.
-
-Because a WebSocket holds its connection, WebSockets count against a
-separate budget per worker, the capacity of its event loop rather than its
-threads, so a room full of chat clients cannot stop ordinary requests from
-being served. A request that a WSGI view hands to an ASGI application, or
-that an ASGI application hands to a WSGI callable, tells the edge it has
-moved so that it is counted against the right budget from then on.
-
-## Capabilities, not worker kinds
-
-When a connection is opened, the worker states what it is and what it can
-do: how many requests it runs on threads at once, how many it holds on its
-event loop, whether it accepts WebSockets, whether it takes files, what
-message sizes it allows. The edge acts on those
-statements and nothing else. It does not treat a WSGI worker differently
-from an ASGI worker, and a worker that does not accept WebSockets simply
-receives upgrade requests as ordinary requests for the application to
-answer as it likes.
-
-## Files
-
-When an application responds with a file, through WSGI's file_wrapper or the
-ASGI file extensions, the worker does not read the file. It passes the open
-file descriptor to the edge over the link, with the offset and length to
-send, and the edge sends the bytes to the client itself. The worker thread
-is free as soon as the descriptor has been handed over, and no copy of the
-file passes through Python.
-
-## Versions
-
-The protocol carries a version. A worker and an edge built from different
-Muru releases can work together within a compatibility window, and a
-mismatch outside it is reported when the worker starts, never discovered in
-the middle of a request.
-
-## What the hop between edge and worker costs
-
-Every request crosses from the edge process to a worker process over the
-link. That costs one more copy of each byte and some tens of
-microseconds of work per request, measured with both processes on the
-same machine. The link moves several gigabytes per second on a single
-core, and responses that are files are sent by the edge from the file
-rather than through the worker, as [Files](#files) describes.
-
-The process boundary is what makes the rest of Muru possible: an edge that
-keeps serving while the application is replaced, several versions of an
-application running at once, workers that are recycled, limited and
-restarted without touching the edge, a different Python version per
-release, and a client-facing process that a slow request in Python cannot
-stall.
-
-## What this means in practice
-
-- Threads and concurrency settings on a worker are also the limits the edge
-  enforces for it. There is nothing separate to tune on the edge side.
-
-- Idle connections on the link cost nothing worth measuring. A worker
-  serving little traffic has few open connections.
-
-- Streaming responses, long polls and WebSockets each occupy one slot or
-  socket for their duration, so size those budgets for how many you expect
-  to hold open at once.
-
-For the exact frame layout and the full list of fields, see the
-[worker protocol](../project/design/05-worker-protocol.md) page of the
-design specification.

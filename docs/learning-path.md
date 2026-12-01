@@ -353,10 +353,10 @@ At the edge:
 - [gRPC services](howto/grpc.md)
 - [Mounts](howto/mounts.md)
 - [Handing requests between WSGI and ASGI](howto/handoff.md)
+- [The worker protocol](how-it-works/worker-protocol.md)
 
 Extending Muru:
 
 - [Adding panels to the toolbar](howto/panels.md)
 - [Instrumentation modules](howto/instrumentation.md)
 - [Writing a client of the admin API](howto/admin-api-client.md)
-- [The worker protocol](how-it-works/worker-protocol.md)
