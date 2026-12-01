@@ -93,19 +93,26 @@ interpreter itself, so it is not a dependency of your project. Muru runs
 on Linux and macOS with CPython 3.11 to 3.15, including the free-threaded
 builds of 3.14 and 3.15.
 
+- [Learning Muru](learning-path.md) suggests an order in which to read
+  the documentation, in stages, for someone new to Muru.
+
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
+
 - The [workshops](blog-posts-and-workshops.md#the-workshops) are guided
   JupyterLab sessions that run Muru in the browser, on Binder or in
   GitHub Codespaces, with nothing to install. They exist to exercise
   Muru, and are also a quick way to see what it does. The same page
   lists the blog posts that show Muru at work.
+
 - The [how-to guides](howto/index.md) cover each feature, from
   [Flask and Django](howto/flask-and-django.md) to
   [containers](howto/containers.md) and
   [coding agents](howto/coding-agents.md).
+
 - The [reference](reference/index.md) lists the environ and scope keys,
   the error responses, the JSON output and the Python API.
+
 - The [explanation](explanation/index.md) pages say why Muru works the way
   it does.
 
@@ -116,6 +123,7 @@ Muru is developed with extensive use of AI coding agents;
 :caption: Using Muru
 :hidden:
 
+learning-path
 blog-posts-and-workshops
 tutorials/index
 howto/index
