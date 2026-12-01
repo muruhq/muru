@@ -1,9 +1,10 @@
 """Check that the user documentation describes what Muru does, not what is to come.
 
-The tutorials, how-to guides, reference and explanation pages, and the home
-page, say how Muru works and how to use it. What is still to come belongs
-in the issue tracker, which stays current; a promise in a
-user page goes stale the day the work ships. This lists status notes and
+The tutorials, how-to guides, reference and explanation pages, and the
+pages at the top of docs/ (the home page, the learning path, the blog posts
+and the workshops), say how Muru works and how to use it. What is still to
+come belongs in the issue tracker, which stays current; a promise in a user
+page goes stale the day the work ships. This lists status notes and
 phrases that announce future work in those pages. A limit is stated as it
 is ("trailers are not sent"), which this leaves alone.
 
@@ -19,7 +20,7 @@ import re
 import subprocess
 import sys
 
-USER_PAGES = re.compile(r"^docs/(?:index\.md|(?:tutorials|howto|reference|explanation)/.*\.md)$")
+USER_PAGES = re.compile(r"^docs/(?:[^/]+\.md|(?:tutorials|howto|reference|explanation)/.*\.md)$")
 
 FUTURE = re.compile(
     r"\{admonition\} Status"
