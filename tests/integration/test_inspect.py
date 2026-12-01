@@ -211,9 +211,10 @@ def test_inspect_describes_the_interpreter_modules_and_environment(daemon: Daemo
     # A build with the GIL off is named free-threaded once, in the process
     # model (issue 371). The worker says whether its GIL is off: the test's
     # own interpreter may differ, since an extension it loads can turn the
-    # GIL back on in a free-threaded build.
+    # GIL back on in a free-threaded build. The worker's line follows the
+    # release's places and vars (issue 1054).
 
-    first = text.splitlines()[0]
+    first = next(line for line in text.splitlines() if line.startswith("worker "))
     assert first.count("free-threaded") == (0 if result["settings"]["gil_enabled"] else 1), first
     assert result["descriptors"]["count"] is None or result["descriptors"]["count"] > 3
     assert any(name == "MainThread" for name in (t["name"] for t in result["threads"]))
