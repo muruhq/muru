@@ -481,12 +481,38 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     .checked()?
     .base();
 
-    let env = crate::places::env_values(&table.env, &project, &places, base.as_deref(), |name| {
-        format!(
-            "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for the \
-             project cannot deliver them"
-        )
-    })
+    // Issue 1055: the templates see what Muru sets for the command, as a
+    // daemon's do.
+
+    let (place_variables, _) = crate::places::variables(&places);
+    let set = muru_controller::commands::environment(
+        Vec::new(),
+        &Interpreter {
+            python: &python.python,
+            runtime: None,
+            pycache: None,
+            bytecode: None,
+            base: base.as_deref(),
+            places: &place_variables,
+        },
+        &app,
+        "",
+        &project,
+    );
+
+    let env = crate::places::env_values(
+        &table.env,
+        &project,
+        &places,
+        base.as_deref(),
+        &set,
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for \
+                 the project cannot deliver them"
+            )
+        },
+    )
     .map_err(anyhow::Error::msg)?;
 
     Ok(Context {

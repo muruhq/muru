@@ -174,7 +174,11 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
             "GREETING_LINE": "hello, shop.example.com",
             "LITERAL": "${env:SITE_HOST} $HOME",
         }
-        assert path.startswith(f"{tools}/bin:"), path
+
+        # The interpreter's directory is put first, over what the
+        # template gives, as under the daemon (issue 1055).
+
+        assert path.startswith(f"{os.path.dirname(sys.executable)}:{tools}/bin:"), path
         assert path.endswith(os.environ["PATH"]), path
         assert cache.endswith(f"/data/models/cache/{tools}"), cache
 
@@ -341,6 +345,18 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
         ) in planned, planned
         assert "env PATH = the template /opt/shop/bin:${env:PATH} (the application)" in planned
         assert f"      now /opt/shop/bin:{project / 'tools'}/bin:/" in planned, planned
+
+        # Issue 1053: and each command line it would run, as written and
+        # as a dry run resolves it, an input left for the run.
+
+        assert (
+            "  service note, 1 instance ([tool.muru.services])\n"
+            "      command python note.py\n"
+            "      now python note.py\n"
+        ) in planned, planned
+        assert "  command report ([tool.muru.commands])\n" in planned, planned
+        assert f"{data / 'reports'}/daily/${{input:name}}-app.example.com" in planned, planned
+        assert "          (${input:name} is given when the command runs)" in planned, planned
 
         # The export writes each template as written, and applies back
         # with nothing to change: PATH is added to once.

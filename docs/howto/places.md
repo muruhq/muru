@@ -369,6 +369,34 @@ place reports   /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b4
 `muructl run --print-config` and `muructl serve --print-config` show
 the bindings in force and where each came from.
 
+Under the daemon, `muructl release show` lists a release's places with
+the directory a start of it resolves for each now and where each came
+from: Muru for `data`, `media`, `uploads` and `static`, the project's
+default, `[app.NAME.places]` or the daemon's `[places]`. A place given
+through another says so:
+
+```console
+$ muructl release show shop@r3
+...
+places
+  data      /var/lib/muru/data/shop (Muru)
+  media     /var/lib/muru/data/shop/media (Muru)
+  uploads   /var/lib/muru/data/shop/uploads (Muru)
+  static    /var/lib/muru/static/shop/r3 (Muru)
+  datasets  /srv/research/datasets ([app.shop.places]; as research:datasets)
+  reports   /var/lib/muru/data/shop/media/reports (the project; as media:reports)
+places and vars are what a start resolves now; a change reaches the processes started after it
+```
+
+A process that is running keeps the directories it started with, so a
+binding changed since then reaches the processes started after the
+change. The same list is shown by `muructl release show --json`,
+`muructl deploy --dry-run` for the release it would create, `muructl
+debug inspect` (under `muructl run` and `muructl serve` too) and
+`muructl deployment show --effective`. `muructl apply --dry-run` and
+`muructl deployment diff` name the running releases that take a change
+to `[app.NAME.places]` when their processes next start.
+
 ## A value built from a place
 
 A directory in a place that several settings name is declared once as

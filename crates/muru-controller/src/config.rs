@@ -763,6 +763,28 @@ struct Applying<'a> {
     vars: &'a BTreeSet<String>,
 }
 
+/// Issue 1054: the releases of `app` that run and take a change to its
+/// places or vars when their processes next start, as a plan's change
+/// says it; nothing when none runs.
+fn taken_by(store: &Store, app: &str) -> String {
+    let running: Vec<String> = store
+        .releases(Some(app))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| release.state.is_running())
+        .map(|release| format!("{app}@{}", release.id))
+        .collect();
+
+    match running.as_slice() {
+        [] => String::new(),
+        [one] => format!("; {one} takes it when its processes next start"),
+        [rest @ .., last] => format!(
+            "; {} and {last} take it when their processes next start",
+            rest.join(", ")
+        ),
+    }
+}
+
 /// The changes one application's table implies, and the promotion its
 /// `serving` asks for, which the plan carries out after the routes.
 /// `named` holds the releases the document's routes' traffic and its
@@ -964,7 +986,7 @@ fn plan_app(
                     .map(|(place, binding)| format!("{place} at {}", binding.path()))
                     .collect::<Vec<_>>()
                     .join(", ")
-            },
+            } + &taken_by(store, name),
         });
     }
 
@@ -995,7 +1017,7 @@ fn plan_app(
                     .map(|(var, value)| format!("{var} = {value:?}"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            },
+            } + &taken_by(store, name),
         });
     }
 
@@ -4949,6 +4971,21 @@ fn resolve_settings(
     let commands = resolve_commands(tables.commands.unwrap_or(&table.commands))?;
     let services = resolve_services(tables.services.unwrap_or(&table.services))?;
 
+    // Issue 1053: where the command lines were written, which a dry run
+    // shows beside them.
+
+    for (key, declared) in [
+        ("commands", tables.commands.is_some()),
+        ("services", tables.services.is_some()),
+    ] {
+        let layer = match declared {
+            true => "the release table".to_owned(),
+            false => format!("[tool.muru.{key}]"),
+        };
+
+        layers.0.insert(key.to_owned(), layer);
+    }
+
     // Section 6.15: the instrumentation list is a table, so it comes from
     // the declaration, else the source, never the release before.
 
@@ -6866,7 +6903,20 @@ fn resolve_http_spec(
                 )
             }),
         }),
-        layers: crate::model::Layers(env_layers),
+        layers: crate::model::Layers({
+            // Issue 1053: where the command was written.
+
+            let mut layers = env_layers;
+            layers.insert(
+                "command".to_owned(),
+                match tables.declared {
+                    true => "the release table",
+                    false => "deploy flags",
+                }
+                .to_owned(),
+            );
+            layers
+        }),
         interpreter: None,
         build: crate::model::BuildSpec::default(),
         bytecode: crate::model::BytecodeSpec::default(),

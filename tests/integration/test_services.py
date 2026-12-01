@@ -626,6 +626,16 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
     stopped = next(n for n, line in enumerate(after) if "stopped (" in line)
     assert ready < stopped, after
 
+    # The release they changed over from leaves no directories behind,
+    # its secret files among them, once its instances have gone (issue
+    # 1047).
+
+    def releases_with_dirs() -> set[str]:
+        roots = (daemon.files_dir / "s", daemon.run_dir / "s")
+        return {path.name for root in roots for path in root.glob("*/*")}
+
+    wait_for(lambda: releases_with_dirs() == {"r3"})
+
     # A service stopped by hand stays stopped when another release takes
     # over, and a rollback takes the services back with the traffic.
 

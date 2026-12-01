@@ -1180,6 +1180,7 @@ mod tests {
                 .collect(),
             release: "r1".to_owned(),
             host_json: host().to_string(),
+            ..pb::DebugResponse::default()
         }
     }
 

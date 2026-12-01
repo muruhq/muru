@@ -2656,6 +2656,10 @@ struct Resolved {
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
+    /// The places and vars the project declares, for a listing of where
+    /// each value came from (issue 1054).
+    declared_places: std::collections::BTreeMap<String, muru_config::places::Declaration>,
+    declared_vars: std::collections::BTreeMap<String, muru_config::vars::Declaration>,
     /// The tables as they were read, for --print-config.
     layers: print_config::Layers,
 }
@@ -2664,9 +2668,27 @@ impl Resolved {
     /// These settings, read again for a reload, with what only a restart
     /// applies kept as `running` has it: the run table, the interpreter
     /// and the limits on a request (issue 783).
+    /// The places and vars as `debug inspect` lists them for the run
+    /// (issue 1054), each with the layer of the run that gave it.
+    fn listing(&self) -> muru_controller::places::Listing {
+        self.places.listing(&muru_controller::places::Given {
+            declared_places: &self.declared_places,
+            declared_vars: &self.declared_vars,
+            bound: &self.given.places,
+            set: &self.given.vars,
+            shared: None,
+        })
+    }
+
     fn keeping_restart_only(mut self, mut running: Resolved) -> Resolved {
         std::mem::swap(&mut self.serving, &mut running.serving);
         std::mem::swap(&mut self.places, &mut running.places);
+
+        // What the kept places were given from goes with them.
+
+        std::mem::swap(&mut self.given, &mut running.given);
+        std::mem::swap(&mut self.declared_places, &mut running.declared_places);
+        std::mem::swap(&mut self.declared_vars, &mut running.declared_vars);
         std::mem::swap(&mut self.python, &mut running.python);
         std::mem::swap(&mut self.layers.run, &mut running.layers.run);
         std::mem::swap(&mut self.layers.local, &mut running.layers.local);
@@ -3169,6 +3191,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         serving,
         given,
         places,
+        declared_places: table.places.clone(),
+        declared_vars: table.vars.clone(),
         layers,
     })
 }
@@ -4076,6 +4100,7 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
                 .unwrap_or_default()
                 .to_owned(),
             host_json: imports.to_string(),
+            ..muru_proto::admin::v1::DebugResponse::default()
         };
         let found = imports::document(&response, None, &imports::Filters::default())?;
         print!("{}", imports::render(&found));
@@ -4158,6 +4183,7 @@ fn host_spec(
     resolved: &Resolved,
     serve: Option<&serve::Mode>,
     label: &str,
+    release: &str,
     python: PathBuf,
     pythonpath: Option<PathBuf>,
 ) -> anyhow::Result<HostSpec> {
@@ -4210,51 +4236,9 @@ fn host_spec(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // Issue 1052: what the application's processes start from when the
-    // environment is clean, which a template's ${env:NAME} sees.
-
     let base = resolved.serving.start.base();
-
-    let env = places::env_values(
-        &resolved.env,
-        &resolved.project,
-        &resolved.places,
-        base.as_deref(),
-        |name| {
-            format!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
-                 cannot deliver them"
-            )
-        },
-    )
-    .map_err(anyhow::Error::msg)?;
-
-    // Issues 849 and 850: the places, which Muru alone names, over what
-    // the project's variables say.
-
-    let mut env: Vec<(String, String)> = env
-        .into_iter()
-        .filter(|(name, _)| {
-            !muru_config::places::is_variable(name)
-                && name != muru_controller::host::DEVELOPMENT_VARIABLE
-                && name != muru_controller::host::WORKER_ID_VARIABLE
-        })
-        .collect();
-    env.extend(resolved.places.variables());
-
-    // Section 8.7.4: a clean environment is the base under these, and is
-    // then all the host has. Its values are shown by debug inspect, as a
-    // daemon's base is.
-
-    let mut shown_env: Vec<String> = resolved.env.keys().cloned().collect();
-
-    let env = match &base {
-        Some(base) => {
-            shown_env.extend(base.iter().map(|(name, _)| name.clone()));
-            muru_controller::commands::over_base(base, env)
-        }
-        None => env,
-    };
+    let (env, shown_env) =
+        host_env(resolved, &python, label, release).map_err(anyhow::Error::msg)?;
 
     let mut spec = HostSpec {
         python,
@@ -4351,6 +4335,87 @@ fn host_spec(
     }
 
     Ok(spec)
+}
+
+/// A host's environment and the names of it whose values are shown.
+type HostEnv = (Vec<(String, String)>, Vec<String>);
+
+/// The environment of a run's host and workers for one of its releases,
+/// `release` as the log names it, and the names of it whose values
+/// `muructl debug inspect` shows. It is built as a daemon builds a
+/// release's (issue 1055): the project's variables, their templates
+/// resolved against what the processes start from with what Muru sets
+/// over it, then by `commands::environment`, which puts the interpreter's
+/// directory first on PATH, sets VIRTUAL_ENV for a virtual environment
+/// and MURU_APP, MURU_RELEASE and MURU_RELEASE_DIR, gives the places
+/// (issues 849 and 850) over what the project's variables say, and, when
+/// the environment is clean (section 8.7.4), lays it all over the base,
+/// which is then all the host has.
+fn host_env(
+    resolved: &Resolved,
+    python: &Path,
+    app: &str,
+    release: &str,
+) -> Result<HostEnv, String> {
+    // Issue 1052: what the application's processes start from when the
+    // environment is clean, which a template's ${env:NAME} sees.
+
+    let base = resolved.serving.start.base();
+    let places = resolved.places.variables();
+
+    // MURU_RELEASE_DIR is a whole path whatever the run was given, as
+    // the run names its project elsewhere.
+
+    let source = resolved
+        .project
+        .canonicalize()
+        .unwrap_or_else(|_| resolved.project.clone());
+
+    let interpreter = muru_controller::commands::Interpreter {
+        python,
+        runtime: None,
+        pycache: None,
+        bytecode: None,
+        base: base.as_deref(),
+        places: &places,
+    };
+    let set =
+        muru_controller::commands::environment(Vec::new(), &interpreter, app, release, &source);
+
+    let env = places::env_values(
+        &resolved.env,
+        &resolved.project,
+        &resolved.places,
+        base.as_deref(),
+        &set,
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
+                 cannot deliver them"
+            )
+        },
+    )?;
+
+    let env: Vec<(String, String)> = env
+        .into_iter()
+        .filter(|(name, _)| {
+            name != muru_controller::host::DEVELOPMENT_VARIABLE
+                && name != muru_controller::host::WORKER_ID_VARIABLE
+        })
+        .collect();
+
+    // A clean environment's values are shown by debug inspect, as a
+    // daemon's base is.
+
+    let mut shown_env: Vec<String> = resolved.env.keys().cloned().collect();
+
+    if let Some(base) = &base {
+        shown_env.extend(base.iter().map(|(name, _)| name.clone()));
+    }
+
+    let env = muru_controller::commands::environment(env, &interpreter, app, release, &source);
+
+    Ok((env, shown_env))
 }
 
 /// The project's error pages and its override of Muru's own, checked and
@@ -4456,6 +4521,7 @@ async fn reread(
     args: &RunArgs,
     serve: Option<&serve::Mode>,
     label: &str,
+    release: &str,
     spec: &HostSpec,
     mounts: Option<&std::collections::BTreeMap<String, muru_config::Mount>>,
 ) -> anyhow::Result<Reread> {
@@ -4477,6 +4543,7 @@ async fn reread(
         &resolved,
         serve,
         label,
+        release,
         spec.python.clone(),
         spec.pythonpath.clone(),
     )?;
@@ -4720,6 +4787,7 @@ async fn run_with(
         &resolved,
         serve.as_ref(),
         &label,
+        "r1",
         PathBuf::new(),
         None,
     )?;
@@ -5020,11 +5088,31 @@ async fn run_with(
         None => None,
     };
 
+    // Issue 1055: the release as MURU_RELEASE names it. A detour's is the
+    // ID the daemon gave it when it opened, before anything started,
+    // which the daemon's logs and listings name it by; a run's is rN, as
+    // its log names each.
+
+    let detour_release = match &detour_opened {
+        Some((_, _, opened, _)) => match opened.detour.as_ref() {
+            Some(detour) if !detour.release.is_empty() => Some(detour.release.clone()),
+            _ => anyhow::bail!("the daemon opened the detour without naming its release"),
+        },
+        None => None,
+    };
+
+    let release_name = |number: u32| {
+        detour_release
+            .clone()
+            .unwrap_or_else(|| format!("r{number}"))
+    };
+
     let mut spec = host_spec(
         &args,
         &resolved,
         serve.as_ref(),
         &label,
+        &release_name(1),
         python.python.clone(),
         library.pythonpath.clone(),
     )?;
@@ -5774,6 +5862,7 @@ async fn run_with(
             imports: Arc::clone(&import_reports),
             services: Arc::clone(&services),
             places: resolved.places.clone(),
+            named: resolved.listing(),
             spool: serve.as_ref().map(|mode| mode.run_dir.join("spool")),
         });
 
@@ -6274,7 +6363,7 @@ async fn run_with(
                 // be used leave the current release serving.
 
                 if is_settings_file(&paths, &settings_files(&args, &resolved.project)) {
-                    let next = match reread(&args, serve.as_ref(), &label, &spec, release_mounts.as_ref()).await {
+                    let next = match reread(&args, serve.as_ref(), &label, &release_name(release + 1), &spec, release_mounts.as_ref()).await {
                         Ok(next) => next,
                         Err(error) => {
                             muru_common::muru_println!("{error:#}; release r{} keeps serving", current.release);
@@ -6361,6 +6450,20 @@ async fn run_with(
 
                 loop {
                     release += 1;
+
+                    // Issue 1055: the host's environment names this
+                    // release, with the interpreter a rebuild settled.
+
+                    match host_env(&resolved, &spec.python, &label, &release_name(release)) {
+                        Ok((env, shown_env)) => {
+                            spec.env = env;
+                            spec.shown_env = shown_env;
+                        }
+                        Err(error) => {
+                            muru_common::muru_println!("release r{release} failed to start: {error}; release r{} keeps serving", current.release);
+                            break;
+                        }
+                    }
 
                     let watcher = relay_watcher(&label, &format!("r{release}"), &run_events);
 

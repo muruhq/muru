@@ -304,6 +304,9 @@ pub struct RunState {
     pub services: crate::run_services::Shared,
     /// The application's places (issues 849 and 850).
     pub places: muru_controller::places::Places,
+    /// The places and vars as `debug inspect` lists them (issue 1054),
+    /// with the layer of the run each came from.
+    pub named: muru_controller::places::Listing,
     /// The upload spool, under `muructl serve`.
     pub spool: Option<PathBuf>,
 }
@@ -2151,6 +2154,7 @@ impl Admin for Service {
                 workers: Vec::new(),
                 release: request.release,
                 host_json,
+                ..pb::DebugResponse::default()
             }));
         }
 
@@ -2193,7 +2197,17 @@ impl Admin for Service {
             String::new()
         };
 
+        // Issue 1054: inspect leads with the run's places and vars.
+
+        let named = match request.op.as_str() {
+            "inspect" => self.state.named.clone(),
+            _ => muru_controller::places::Listing::default(),
+        };
+
         Ok(Response::new(pb::DebugResponse {
+            places: named.places,
+            vars: named.vars,
+            named_error: named.error,
             workers: answered
                 .into_iter()
                 .map(|reply| pb::WorkerDebug {

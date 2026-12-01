@@ -416,6 +416,37 @@ var workers_dir  /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b
 `muructl run --print-config` and `muructl serve --print-config` show
 each value and where it came from.
 
+Under the daemon, `muructl release show` lists a release's values as a
+start of it resolves them now, each with where it came from: the
+project, `[app.NAME.vars]` or the daemon's `[vars]`. A value built from
+others shows its template:
+
+```console
+$ muructl release show shop@r3
+...
+vars
+  broker       "redis://node" (the daemon's [vars])
+  error_queue  "shop-production-errors" (the project; the template ${var:queue}-errors)
+  queue        "shop-production" ([app.shop.vars])
+places and vars are what a start resolves now; a change reaches the processes started after it
+```
+
+A process that is running keeps the values it started with, so a value
+changed since then reaches the processes started after the change. The
+same list is shown by `muructl release show --json`, `muructl deploy
+--dry-run` for the release it would create, `muructl debug inspect`
+(under `muructl run` and `muructl serve` too, with the layer of the run
+that set each) and `muructl deployment show --effective`. `muructl
+apply --dry-run` and `muructl deployment diff` name the running
+releases that take a change to `[app.NAME.vars]` when their processes
+next start:
+
+```console
+$ muructl apply -f shop.toml --dry-run
+muru: plan (nothing changed)
+  set-vars        shop                     queue = "shop-staging"; shop@r3 takes it when its processes next start
+```
+
 ## Command lines
 
 Every argument of a command line Muru starts from configuration is a
@@ -466,6 +497,39 @@ file is applied and when `muructl run`, `muructl serve` or `muructl
 command run` reads the project. A variable that is not set and a place
 with no directory are refused when the process is prepared, and it does
 not start.
+
+`muructl deploy --dry-run` lists every command line the release would
+run, each as written with where it came from, and under it the line as
+it resolves now. A reference only a start or a run gives a value is
+left as written, with when it gets one, and a service whose instances'
+lines differ has one line for each:
+
+```console
+$ muructl deploy shop /srv/shop/src --dry-run
+...
+  service worker, 2 instances ([tool.muru.services])
+      command celery -A shop worker -Q ${var:queue} -n worker${service:index}@%h
+      instance 0: celery -A shop worker -Q shop-production -n worker0@%h
+      instance 1: celery -A shop worker -Q shop-production -n worker1@%h
+  command export ([tool.muru.commands])
+      run python export.py --day ${input:day} --out ${place:data}/exports/${input:day}.csv
+      now python export.py --day ${input:day} --out /var/lib/muru/data/shop/exports/${input:day}.csv
+          (${input:day} is given when the command runs)
+```
+
+A line that would be refused when its process is prepared says why: a
+service's or a command's under it, as `would fail at start`, the deploy
+going ahead, and a managed server's as a refusal of the deploy, since
+its instances could not start:
+
+```console
+$ muructl deploy legacy /srv/legacy --server gunicorn --dry-run -- \
+    gunicorn --workers '${env:WEB_CONCURRENCY}' --bind '${server:bind}' legacy.wsgi:application
+...
+  server command gunicorn --workers ${env:WEB_CONCURRENCY} --bind ${server:bind} legacy.wsgi:application (deploy flags)
+      now gunicorn --workers 4 --bind ${server:bind} legacy.wsgi:application
+          (${server:bind} is each instance's socket, given at start)
+```
 
 `muructl command list`, `muructl service status` and `muructl release
 show` print a command line as it is written. The process is started

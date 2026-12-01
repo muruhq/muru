@@ -2409,11 +2409,12 @@ pub enum DebugCommand {
     /// awaits, and the loop's lag.
     Tasks(DebugArgs),
 
-    /// Each worker's interpreter, sys.path, loaded modules, threads,
-    /// descriptors and environment: every variable's name, with values
-    /// only for Muru's own, the interpreter's and the release's unless
-    /// --env asks for every one; values that look like secrets are
-    /// masked either way.
+    /// The release's places and vars, with the value a start resolves
+    /// for each now and where each came from, then each worker's
+    /// interpreter, sys.path, loaded modules, threads, descriptors and
+    /// environment: every variable's name, with values only for Muru's
+    /// own, the interpreter's and the release's unless --env asks for
+    /// every one; values that look like secrets are masked either way.
     Inspect(InspectArgs),
 
     /// The logging and warnings setup each worker has in force: its
@@ -3714,10 +3715,22 @@ pub(crate) fn debug_json(response: &pb::DebugResponse) -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({
+    let mut answer = serde_json::json!({
         "release": response.release,
         "workers": workers,
-    })
+    });
+
+    // Issue 1054: inspect's answer leads with the release's places and
+    // vars.
+
+    if !response.places.is_empty() || !response.vars.is_empty() || !response.named_error.is_empty()
+    {
+        answer["places"] = serde_json::to_value(&response.places).unwrap_or_default();
+        answer["vars"] = serde_json::to_value(&response.vars).unwrap_or_default();
+        answer["named_error"] = serde_json::json!(response.named_error);
+    }
+
+    answer
 }
 
 /// The status table (section 11.7): a row per worker, with the columns
@@ -4078,6 +4091,14 @@ fn print_one_logging_setup(setup: &serde_json::Value, all: bool) {
 }
 
 fn print_inspect(response: &pb::DebugResponse) {
+    // Issue 1054: the release's places and vars come first, as a start
+    // resolves them now; the workers' MURU_PLACE_* and template values
+    // below are what their processes have.
+
+    for line in named_lines(&response.places, &response.vars, &response.named_error) {
+        println!("{line}");
+    }
+
     for answer in &response.workers {
         let Some(result) = parse_result(answer) else {
             println!(
@@ -5246,7 +5267,8 @@ pub struct DeployArgs {
     initial_processes: Vec<(Option<String>, u32)>,
 
     /// Report what the deploy would do, with where each of the release's
-    /// settings would come from, and change nothing.
+    /// settings would come from and the value each of its places and
+    /// vars would have, and change nothing.
     #[arg(long)]
     dry_run: bool,
 
@@ -5971,6 +5993,21 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
                 entry.name, entry.layer
             ),
         }
+    }
+
+    // Issue 1053: each command line it would run, as written and as a
+    // dry run resolves it.
+
+    for command in &plan.commands {
+        for line in muru_controller::command_plan::lines(command) {
+            println!("  {line}");
+        }
+    }
+
+    // Issue 1054: the release's places and vars beside its variables.
+
+    for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {
+        println!("  {line}");
     }
 
     if plan.builds {
@@ -9150,8 +9187,9 @@ pub enum ReleaseCommand {
         output: JsonArgs,
     },
 
-    /// Show a release: its source and settings, and the mounts and
-    /// worker groups it serves.
+    /// Show a release: its source and settings, the mounts and worker
+    /// groups it serves, and its places and vars with the value a start
+    /// resolves for each now and where each value came from.
     Show {
         /// The release, as app@release.
         release: String,
@@ -9661,7 +9699,64 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         println!("{key:<12} {value}");
     }
 
+    for line in named_lines(&release.places, &release.vars, &release.named_error) {
+        println!("{line}");
+    }
+
     Ok(())
+}
+
+/// A release's places and vars as `release show`, a deploy's plan and
+/// `debug inspect` list them (issue 1054): each with its value as a
+/// start resolves it now and where it came from, then the line that says
+/// when a change is taken. Nothing when there are none.
+pub(crate) fn named_lines(
+    places: &[pb::NamedValue],
+    vars: &[pb::NamedValue],
+    error: &str,
+) -> Vec<String> {
+    if places.is_empty() && vars.is_empty() && error.is_empty() {
+        return Vec::new();
+    }
+
+    let width = places
+        .iter()
+        .chain(vars)
+        .map(|entry| entry.name.len())
+        .max()
+        .unwrap_or(0);
+    let line = |entry: &pb::NamedValue, place: bool| {
+        format!(
+            "  {:width$}  {} ({})",
+            entry.name,
+            match place {
+                true => entry.value.clone(),
+                false => format!("{:?}", entry.value),
+            },
+            muru_controller::places::described(entry, place)
+        )
+    };
+
+    let mut lines = Vec::new();
+
+    if !places.is_empty() {
+        lines.push("places".to_owned());
+        lines.extend(places.iter().map(|entry| line(entry, true)));
+    }
+
+    if !vars.is_empty() {
+        lines.push("vars".to_owned());
+        lines.extend(vars.iter().map(|entry| line(entry, false)));
+    }
+
+    if !error.is_empty() {
+        lines.push(format!(
+            "the named places and vars cannot be resolved now: {error}"
+        ));
+    }
+
+    lines.push(muru_controller::places::LISTING_NOTE.to_owned());
+    lines
 }
 
 /// The commit a release's metadata names, as `release list` shows it
@@ -10560,7 +10655,9 @@ pub async fn config_show(
     }
 
     if !export.layers.is_empty() {
-        println!("# The releases' settings and the routes' limits, and the layer each came from:");
+        println!(
+            "# The releases' settings, places and vars and the routes' limits, and the layer each came from:"
+        );
 
         for line in &export.layers {
             println!("#   {line}");

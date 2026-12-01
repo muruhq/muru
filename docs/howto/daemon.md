@@ -57,8 +57,11 @@ request.
 `deploy --dry-run` asks the daemon what the deploy would do and changes
 nothing. It prints the id the release would take, each setting with the
 layer it would come from, each environment variable and secret by name
-with where it comes from (their values are not shown), whether an
-environment would be built, and what becomes of the release that serves:
+with where it comes from (their values are not shown, but for a
+template's), each command line it would run as written and as it
+resolves now (see [command lines](environment.md#command-lines)), its
+places and vars with their values, whether an environment would be
+built, and what becomes of the release that serves:
 
 ```console
 $ muructl deploy shop /srv/shop --processes 4 --dry-run
@@ -81,8 +84,9 @@ muru: plan (nothing changed): release shop@r4, shop.wsgi:application 4x8 from /s
 
 When the deploy would be refused, the plan lists why instead: a release
 id already taken, an overlay that freezes the application's deploys, a
-setting that fails its check, or a release the node's memory budget has
-no room for. An interpreter the node does not have is reported and not
+setting that fails its check, a managed server's command that would be
+refused when its instances start, or a release the node's memory budget
+has no room for. An interpreter the node does not have is reported and not
 installed. The exit code is 0 when the deploy would go ahead and 1 when
 it would be refused, and `--json` prints the plan as JSON.
 

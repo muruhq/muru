@@ -328,9 +328,19 @@ pub fn environment(
             })
             .filter(|value| !value.is_empty())
     };
-    let first = |directory: &Path, rest: Option<String>| match rest {
-        Some(rest) => format!("{}:{rest}", directory.display()),
-        None => directory.display().to_string(),
+
+    // A directory already first is not put there again, so that an
+    // environment this built, as a development run's host has, can be
+    // built over once more for a command or a service (issue 1055).
+
+    let first = |directory: &Path, rest: Option<String>| {
+        let directory = directory.display().to_string();
+
+        match rest {
+            Some(rest) if rest.split(':').next() == Some(directory.as_str()) => rest,
+            Some(rest) => format!("{directory}:{rest}"),
+            None => directory,
+        }
     };
 
     let mut set = Vec::new();
@@ -2069,6 +2079,36 @@ mod tests {
         assert_eq!(get("MURU_RELEASE"), ["r2"]);
         assert_eq!(get("MURU_RELEASE_DIR"), ["/srv/shop"]);
         assert_eq!(get("DATABASE_URL"), ["sqlite://"]);
+
+        // Built over once more, as a development run's command is over
+        // its host's environment (issue 1055), the directories are not
+        // put first a second time, and the release is the new one.
+
+        let again = environment(
+            env.clone(),
+            &Interpreter {
+                python: &python,
+                runtime: Some(&runtime),
+                pycache: None,
+                bytecode: Some(Bytecode::Off),
+                base: None,
+                places: &[],
+            },
+            "shop",
+            "r3",
+            Path::new("/srv/shop"),
+        );
+        let get_again = |name: &str| {
+            again
+                .iter()
+                .filter(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(get_again("PATH"), get("PATH"));
+        assert_eq!(get_again("PYTHONPATH"), get("PYTHONPATH"));
+        assert_eq!(get_again("MURU_RELEASE"), ["r3"]);
     }
 
     #[test]

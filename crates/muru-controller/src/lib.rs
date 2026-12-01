@@ -13,6 +13,7 @@ pub mod catalogue;
 pub mod cgroup;
 pub mod client;
 pub mod clients;
+pub mod command_plan;
 pub mod commands;
 pub mod conditions;
 pub mod config;
