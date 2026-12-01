@@ -1022,6 +1022,7 @@ impl SocketArgs {
 
         let records = running_instances();
         let reach = |run: &crate::run_admin::RunInfo| reach_run(&run.socket, &records);
+        let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
         let discovery = discovered(
             &runs,
             here.as_deref(),
@@ -1029,6 +1030,7 @@ impl SocketArgs {
             daemon_listening,
             denied,
             &reach,
+            daemon_only,
         )?;
 
         // A command may look for its socket more than once; the note that
@@ -1039,7 +1041,7 @@ impl SocketArgs {
         let note = discovery
             .note
             .clone()
-            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path));
+            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path, daemon_only));
 
         if let Some(note) = note {
             NOTED.call_once(|| muru_common::muru_eprintln!("{note}"));
@@ -1052,12 +1054,14 @@ impl SocketArgs {
 /// What to say when discovery chose `socket` while other instances it
 /// could have reached run (issue 868): which one it is, and how to choose
 /// another. The candidates are the running instances under the caller's
-/// run directory, as discovery itself sees them. None when there was no
-/// other, or nothing running has the socket.
-fn chosen_among_several(socket: &Path, run_dir: &Path) -> Option<String> {
+/// run directory, as discovery itself sees them, and only the daemons
+/// for a command only a daemon answers. None when there was no other, or
+/// nothing running has the socket.
+fn chosen_among_several(socket: &Path, run_dir: &Path, daemon_only: bool) -> Option<String> {
     let records: Vec<muru_controller::registry::Record> = running_instances()
         .into_iter()
         .filter(|record| record.run_dir.starts_with(run_dir))
+        .filter(|record| !daemon_only || record.kind == muru_controller::registry::Kind::Daemon)
         .collect();
 
     if records.len() < 2 {
@@ -1111,7 +1115,10 @@ fn may_not_enter(path: &Path) -> bool {
 /// chosen while runs listen, the note says how to reach them. `reach`
 /// gives the option that reaches a run, `--instance` with what
 /// `muructl instance list` shows for it; the notes name few runs and
-/// point at that list for the rest (issue 885).
+/// point at that list for the rest (issue 885). A command only a daemon
+/// answers passes over every run, which could not answer it, so from a
+/// run's project or a detour's checkout it reaches the daemon, quietly
+/// (issue 1106).
 fn discovered(
     runs: &[crate::run_admin::RunInfo],
     here: Option<&Path>,
@@ -1119,7 +1126,10 @@ fn discovered(
     daemon_listening: bool,
     denied: Option<PathBuf>,
     reach: &dyn Fn(&crate::run_admin::RunInfo) -> String,
+    daemon_only: bool,
 ) -> anyhow::Result<Discovery> {
+    let runs = if daemon_only { &[][..] } else { runs };
+
     // The runs whose project is this directory, else those started from
     // it; of several, the newest (issue 714), with a note naming the
     // others and how to reach them.
@@ -14663,6 +14673,7 @@ tls = { ca = "ca.pem" }
                 listening,
                 denied.map(Path::to_path_buf),
                 &reach,
+                false,
             )
             .expect("found")
             .socket
@@ -14713,6 +14724,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!(found.socket, runs[1].socket);
@@ -14745,6 +14757,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         let note = found.note.expect("a note");
@@ -14762,6 +14775,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!((one.socket, one.note), (runs[0].socket.clone(), None));
@@ -14805,6 +14819,7 @@ tls = { ca = "ca.pem" }
                 true,
                 None,
                 &reach,
+                false,
             )
             .expect("found")
         };
@@ -14850,6 +14865,7 @@ tls = { ca = "ca.pem" }
             false,
             None,
             &reach,
+            false,
         )
         .expect_err("two runs and no daemon")
         .to_string();
@@ -14859,6 +14875,52 @@ tls = { ca = "ca.pem" }
              from its project directory:\n  --instance run:18380  shop on http://127.0.0.1:18380 \
              from /work/shop\n  --instance run:18381  api on http://127.0.0.1:18381 from /work"
         );
+    }
+
+    #[test]
+    fn a_command_only_a_daemon_answers_passes_over_the_runs_of_the_directory() {
+        use std::path::{Path, PathBuf};
+
+        use crate::run_admin::RunInfo;
+
+        let detour = RunInfo {
+            pid: 1,
+            app: "welcome".to_owned(),
+            project: PathBuf::from("/work/welcome"),
+            started_from: None,
+            listen: "unix:/user/runs/detour-a4de/app.sock".to_owned(),
+            detour: true,
+            serve: false,
+            socket: PathBuf::from("/user/runs/detour-a4de/admin.sock"),
+            runtime: Vec::new(),
+            started_unix_ms: 0,
+        };
+        let daemon = PathBuf::from("/user/admin.sock");
+        let reach = |run: &RunInfo| format!("--socket {}", run.socket.display());
+        let found = |listening, daemon_only| {
+            super::discovered(
+                std::slice::from_ref(&detour),
+                Some(Path::new("/work/welcome")),
+                daemon.clone(),
+                listening,
+                None,
+                &reach,
+                daemon_only,
+            )
+            .expect("found")
+        };
+
+        // From the detour's checkout, any other command reaches its run.
+
+        assert_eq!(found(true, false).socket, detour.socket);
+
+        // One only a daemon answers reaches the daemon, saying nothing of
+        // the run it passed over, and the daemon's socket is still the
+        // answer when no daemon listens, so the error says so.
+
+        let chosen = found(true, true);
+        assert_eq!((chosen.socket, chosen.note), (daemon.clone(), None));
+        assert_eq!(found(false, true).socket, daemon);
     }
 
     #[test]

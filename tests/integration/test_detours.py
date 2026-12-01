@@ -180,14 +180,20 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         assert not before["instance"].startswith("detour:")
 
         # --open-preview gives the browser an entry link as the detour
-        # opens, which $BROWSER names here.
+        # opens, which $BROWSER names here. The run keeps its files in the
+        # daemon's run directory, as a user's run beside a user daemon
+        # does, so commands from the checkout find both.
 
         opened = tmp_path / "opened"
         launcher = tmp_path / "browser"
         launcher.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{opened}'\n")
         launcher.chmod(0o755)
         detour = Detour(
-            project, daemon, "--open-preview", "--toolbar", env={"BROWSER": str(launcher)}
+            project,
+            daemon,
+            "--open-preview",
+            "--toolbar",
+            env={"BROWSER": str(launcher), "MURU_RUN_DIR": str(daemon.run_dir)},
         )
         detour.wait_for_log("in preview of")
         deadline = time.monotonic() + 20
@@ -300,6 +306,22 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
             check=True,
         )
         assert f"detour detoured@{release}" in status.stdout, status.stdout
+
+        # From the checkout, with nothing naming what to reach, a command
+        # only a daemon answers reaches the daemon past the detour's run
+        # (issue 1106).
+
+        here = {**os.environ, "MURU_RUN_DIR": str(daemon.run_dir)}
+        reached = subprocess.run(
+            [str(muructl), "preview", "--header"],
+            cwd=project,
+            env=here,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert reached.stdout.strip() == header, reached.stderr
+        assert reached.stderr == "", reached.stderr
 
         # The daemon counts the detour's requests under its own release
         # and the group detour, which conditions, gates and the
