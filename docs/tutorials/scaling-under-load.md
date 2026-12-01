@@ -58,7 +58,7 @@ muructl scale status busy
 busy@r1
 GROUP        WORKERS      SLOTS      IDLE    QUEUE-P95     REAPS      POLICY
 default      1            0/2        1.00    -             0/6        spare 1-8 workers, 1-3 idle
-  workers: cpu -, gil wait p95 -, loop lag p95 -
+  workers: cpu -, gc -, gil wait p95 -, loop lag p95 -
   diagnosis: idle
 ```
 
@@ -80,7 +80,7 @@ them for a minute:
 uv run load.py 8 60
 ```
 
-and in another terminal, look at the group after ten seconds:
+and in another terminal, look at the group after fifteen seconds:
 
 ```
 muructl scale status busy
@@ -89,10 +89,10 @@ muructl scale status busy
 ```
 busy@r1
 GROUP        WORKERS      SLOTS      IDLE    QUEUE-P95     REAPS      POLICY
-default      5            7/10       1.00    under 1 s     0/6        spare 1-8 workers, 1-3 idle
-  workers: cpu 1%, gil wait p95 under 0.5 ms, loop lag p95 -
-  diagnosis: within capacity
-  last: scaled out to 5: short by 3.00 workers for 5996ms (3s ago)
+default      5            8/10       1.00    under 1 ms    0/6        spare 1-8 workers, 1-3 idle
+  workers: cpu 0%, gc 0%, gil wait p95 under 0.1 ms, loop lag p95 -
+  diagnosis: I/O bound with exhausted slots; for the next release, more threads per worker, or more concurrency for an ASGI application
+  last: scaled out to 5: short by 3.00 workers for 5s (9s ago)
 ```
 
 When the load arrived, requests waited at the edge for a free thread,
@@ -100,13 +100,13 @@ the group was short of workers for the 5 seconds of the scale-out window,
 and the daemon forked four more: four to carry the load and one to keep
 in hand. Seven or eight of the ten slots are busy, depending on the
 moment, one worker is idle, and the queue wait has fallen from the
-second the first requests spent waiting to a millisecond. The load
-script's lines climb from about ten requests a second to about forty,
-and none fails.
+second the first requests spent waiting to under a millisecond. The
+load script's lines climb from about ten requests a second to about
+forty, and none fails.
 
-The diagnosis line describes the latest second. With five workers the
-group is just within capacity, so it may also read I/O bound when all
-eight clients are waiting at once. The `last:` line is the latest
+The diagnosis line describes the latest second. With eight of its ten
+slots busy, the group reads I/O bound with exhausted slots in most
+seconds, as here, and within capacity in others. The `last:` line is the latest
 decision, which may be the spare rule's instead, `0.00 idle workers, under
 min_spare 1`, when the group ran out of idle workers on its way up. Why it
 grew is in the decisions, each an event with its reasons:
@@ -116,7 +116,7 @@ muructl events
 ```
 
 ```
-    5 10:14:07 info     scaling.decision     busy@r1                  default: scale out from 1 to 5 workers: short by 3.00 workers for 5996ms; diagnosis: I/O bound with exhausted slots; ...
+   268 19:44:31 info     scaling.decision     busy@r1                  default: scale out from 1 to 5 workers: short by 3.00 workers for 5s; diagnosis: I/O bound with exhausted slots; for the next release, more threads per worker, or more concurrency for an ASGI application
 ```
 
 The diagnosis when it decided says what held the group back: its
@@ -137,8 +137,8 @@ them away again, but slowly and one at a time. Watch
 `muructl scale status busy` for a minute, or `muructl events --follow`:
 
 ```
-default: scale in from 5 to 4 workers: at least 5.0 idle workers over the last 20s, over max_spare 3; diagnosis: idle
-default: scale in from 4 to 3 workers: at least 4.0 idle workers over the last 20s, over max_spare 3; diagnosis: idle
+default: scale in from 5 to 4 workers: at least 5.00 idle workers over the last 20s, over max_spare 3; diagnosis: idle
+default: scale in from 4 to 3 workers: at least 4.00 idle workers over the last 20s, over max_spare 3; diagnosis: idle
 default: scale in from 3 to 2 workers: no request for 30s; diagnosis: idle
 default: scale in from 2 to 1 workers: no request for 30s; diagnosis: idle
 ```
@@ -182,7 +182,7 @@ curl -w '%{time_total}s\n' http://127.0.0.1:8080/
 
 ```
 done
-0.212236s
+0.220172s
 ```
 
 The request waited at the edge while the daemon forked a worker from the
