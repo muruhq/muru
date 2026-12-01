@@ -1057,7 +1057,7 @@ services:
     environment:
       MURU_SERVE_PROCESSES: "4"
     read_only: true
-    tmpfs: [/run/muru, /tmp]
+    tmpfs: ["/run/muru:uid=10001,gid=0,mode=0770", /tmp]
     healthcheck:
       test: ["CMD", "muructl", "probe", "ready"]
       interval: 5s
@@ -1065,7 +1065,9 @@ services:
 ```
 
 The root filesystem is read-only, with the run directory and `/tmp` as
-memory-backed mounts. Files in them count against the container's memory
+memory-backed mounts. Docker makes a tmpfs owned by root, so the run
+directory's gives it to the image's user and group 0, as the image
+makes its own `/run/muru`. Files in them count against the container's memory
 limit when it has one, as [request bodies and /tmp in
 memory](#request-bodies-and-tmp-in-memory) describes. The health check asks `muructl probe ready` inside
 the container, so `docker compose ps` shows the service healthy once its
