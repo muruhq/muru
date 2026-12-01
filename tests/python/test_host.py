@@ -1957,3 +1957,47 @@ def test_a_start_failure_names_the_hook_and_a_plain_error_as_it_is() -> None:
     assert failure is excinfo.value.__cause__
     plain = ValueError("bad mount")
     assert host.start_failure(plain) == ("ValueError: bad mount", plain)
+
+
+# Issue 1066: a profile of every worker of a release takes in a worker
+# that enters routing while it runs; a profile of named workers does not.
+
+
+class StubProfile:
+    def __init__(self, done: bool = False) -> None:
+        self.added: list[int] = []
+        self.names: dict[int, dict[str, str]] = {}
+        self.done = done
+
+    def add(self, pid: int) -> bool:
+        if self.done:
+            return False
+
+        self.added.append(pid)
+        return True
+
+
+def test_a_worker_entering_routing_joins_a_profile_of_the_whole_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance, states, _sent, forks = swapping_host(tmp_path, monkeypatch)
+    asked: list[tuple[dict[int, int], str]] = []
+    instance.ask_workers = lambda targets, op, *_args: asked.append((targets, op))  # type: ignore[assignment,method-assign]
+    whole, named, ended = StubProfile(), StubProfile(), StubProfile(done=True)
+    expected = {state.pid: state.index for state in states}
+
+    for request_id, profile, is_whole in ((1, whole, True), (2, named, False), (3, ended, True)):
+        instance.profiles[request_id] = host.OutsideProfile(
+            profile,  # type: ignore[arg-type]
+            host.Pending(request_id, "profile", dict(expected)),
+            is_whole,
+        )
+
+    instance.swap(states[0], "served 10 requests", "worker.recycled", "max_requests")
+    ((_index, pid),) = forks
+    ready(instance, pid)
+    assert whole.added == [pid] and named.added == [] and ended.added == []
+    assert instance.profiles[1].pending.expected[pid] == 0
+    assert pid not in instance.profiles[2].pending.expected
+    assert pid not in instance.profiles[3].pending.expected
+    assert asked == [({pid: 0}, "bookkeeping")]

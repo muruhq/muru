@@ -56,7 +56,6 @@ import selectors
 import signal
 import socket
 import sys
-import threading
 import time
 import traceback
 from collections import deque
@@ -1442,6 +1441,19 @@ class Replacement:
 
 
 @dataclass
+class OutsideProfile:
+    """A profile sampled from outside, with the request it answers (issue 1066)."""
+
+    profile: _outside.Profile
+    pending: Pending
+
+    # Whether every worker of the release was asked for, so a worker that
+    # enters routing while the profile runs joins it.
+
+    whole: bool
+
+
+@dataclass
 class Swap:
     """A voluntary swap of a worker, waiting its turn in its group's queue (section 7.8)."""
 
@@ -1661,6 +1673,7 @@ class Host:
 
         self.outside = _outside.Reader()
         self.outside_errors: dict[int, str] = {}
+        self.profiles: dict[int, OutsideProfile] = {}
         self.wake_write: int | None = None
         self.generation: dict[int, int] = {}
         self.routed: dict[int, str | None] = {}
@@ -1886,6 +1899,13 @@ class Host:
         first status report arrives.
         """
 
+        # Issue 1066: a profile sampled from outside runs on a thread of
+        # the host's, which is stopped and joined before the fork and
+        # started again after it with the same state, so the host forks
+        # with its main thread alone.
+
+        paused = self.pause_profiles()
+
         # Issue 1065: a thread still running here does not exist in the
         # worker. An instrumentation module's is named, as the module's to
         # stop in its load_finished; the others are the application's.
@@ -1933,10 +1953,12 @@ class Host:
             pid = os.fork()
         except BaseException:
             _signals.release()
+            self.resume_profiles(paused)
             raise
 
         if pid != 0:
             _signals.release()
+            self.resume_profiles(paused)
 
         if pid == 0:
             status = 1
@@ -3433,7 +3455,7 @@ class Host:
             op == "profile"
             and not chosen
             and _outside.WHOLE
-            and self.profile_from_outside(request_id, targets, args)
+            and self.profile_from_outside(request_id, targets, args, whole=wanted is None)
         ):
             return
 
@@ -4453,6 +4475,7 @@ class Host:
             f"worker {self.worker_name(state.index)} (pid {state.pid}) is ready",
         )
         self.start_failures[state.index] = 0
+        self.join_profiles(state)
         replacement = self.replacing.get(state.index)
 
         if replacement is not None and replacement.new_pid == state.pid:
@@ -5355,13 +5378,15 @@ class Host:
         return True
 
     def profile_from_outside(
-        self, request_id: int, targets: dict[int, int], args: dict[str, Any]
+        self, request_id: int, targets: dict[int, int], args: dict[str, Any], whole: bool = False
     ) -> bool:
         """Sample the workers from outside, or return False.
 
         The sampling runs on a thread of the host's, which costs the
-        workers nothing. False means reading from outside is not possible
-        here.
+        workers nothing, and which is paused around every fork the host
+        makes (issue 1066). `whole` says every worker of the release was
+        asked for, so a worker entering routing meanwhile joins the
+        profile. False means reading from outside is not possible here.
         """
 
         if self.read_outside(next(iter(targets))) is None and self.outside.unreadable is not None:
@@ -5373,11 +5398,14 @@ class Host:
         pending.deadline = time.monotonic() + duration + 10
         self.pending[request_id] = pending
 
-        def sample(names: dict[int, dict[str, str]]) -> None:
-            results = self.outside.profile(list(targets), duration, interval, names)
+        def done(results: dict[int, dict[str, Any]]) -> None:
+            # On the sampling thread at the deadline, or on this one when
+            # the fail-safe ends the profile at a resume.
 
             for pid, answer in results.items():
-                pending.answers[pid] = {"index": targets[pid], "pid": pid, **answer}
+                pending.answers[pid] = {"index": pending.expected[pid], "pid": pid, **answer}
+
+            self.profiles.pop(request_id, None)
 
             if self.wake_write is not None:
                 try:
@@ -5391,10 +5419,59 @@ class Host:
                 for pid, answer in bookkeeping.answers.items()
                 if answer.get("ok")
             }
-            threading.Thread(target=sample, args=(names,), name="muru-profile", daemon=True).start()
+            profile = _outside.Profile(
+                list(targets), duration, interval, names, self.outside.proc, done
+            )
+            self.profiles[request_id] = OutsideProfile(profile, pending, whole)
+            profile.start()
 
         self.ask_workers(targets, "bookkeeping", {}, 1.0, named)
         return True
+
+    def pause_profiles(self) -> list[_outside.Profile]:
+        """Stop the threads of the profiles sampled from outside, before a fork.
+
+        Issue 1066: each thread is joined, so the host forks with its
+        main thread alone; the profile's state stays for `resume_profiles`.
+        """
+
+        paused = [entry.profile for entry in list(self.profiles.values())]
+
+        for profile in paused:
+            profile.pause()
+
+        return paused
+
+    def resume_profiles(self, paused: list[_outside.Profile]) -> None:
+        """Start the profiles paused for a fork again, as the fail-safe allows."""
+
+        for profile in paused:
+            profile.resume()
+
+    def join_profiles(self, state: WorkerState) -> None:
+        """Add a worker entering routing to every profile of all the release's workers.
+
+        Issue 1066: a replacement, a worker started again and a scale-out
+        are sampled from their first report, and asked for the names of
+        their threads then. A profile of named workers takes none.
+        """
+
+        for entry in list(self.profiles.values()):
+            if not entry.whole or state.pid in entry.pending.expected:
+                continue
+
+            entry.pending.expected[state.pid] = state.index
+
+            if not entry.profile.add(state.pid):
+                del entry.pending.expected[state.pid]
+                continue
+
+            def named(bookkeeping: Pending, profile: _outside.Profile = entry.profile) -> None:
+                for pid, answer in bookkeeping.answers.items():
+                    if answer.get("ok"):
+                        profile.names[pid] = answer.get("result", {}).get("names", {})
+
+            self.ask_workers({state.pid: state.index}, "bookkeeping", {}, 1.0, named)
 
     def capture_stacks(
         self,

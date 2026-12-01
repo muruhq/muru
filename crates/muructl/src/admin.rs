@@ -3116,6 +3116,14 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
     let mut rounds = 0;
     let mut requests = 0;
 
+    // Issue 1066: a profile read from outside is one for every worker, so
+    // its pauses for the host's forks, and an early end, are any worker's.
+
+    let mut pauses = 0;
+    let mut paused_ms = 0;
+    let mut sampled_ms = 0;
+    let mut incomplete: Option<String> = None;
+
     for answer in &response.workers {
         let Some(result) = parse_result(answer) else {
             eprintln!(
@@ -3129,6 +3137,18 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
 
         rounds += result["rounds"].as_u64().unwrap_or(0);
         requests += result["requests"].as_u64().unwrap_or(0);
+        pauses = pauses.max(result["pauses"].as_u64().unwrap_or(0));
+        paused_ms = paused_ms.max(result["paused_ms"].as_u64().unwrap_or(0));
+        sampled_ms = sampled_ms.max(result["sampled_ms"].as_u64().unwrap_or(0));
+
+        if result["incomplete"].as_bool().unwrap_or(false) {
+            incomplete = Some(
+                result["reason"]
+                    .as_str()
+                    .unwrap_or("ended early")
+                    .to_owned(),
+            );
+        }
 
         for (stack, count) in result["stacks"].as_object().into_iter().flatten() {
             let count = count.as_u64().unwrap_or(0);
@@ -3178,6 +3198,21 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
         eprintln!(
             "  {:>5.1}%  {function}",
             *count as f64 * 100.0 / total.max(1) as f64
+        );
+    }
+
+    if pauses > 0 {
+        eprintln!(
+            "the profile was paused {pauses} time{} for {:.1} s in all while workers were started",
+            if pauses == 1 { "" } else { "s" },
+            paused_ms as f64 / 1000.0
+        );
+    }
+
+    if let Some(reason) = incomplete {
+        eprintln!(
+            "the profile is incomplete, {reason}: it sampled for {:.1} s",
+            sampled_ms as f64 / 1000.0
         );
     }
 
