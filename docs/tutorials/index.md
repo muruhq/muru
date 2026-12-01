@@ -12,6 +12,7 @@ first-wsgi-app
 asgi-websockets
 deploy-and-roll-back
 first-canary
+developing-behind-a-daemon
 commands-and-migrations
 from-gunicorn
 first-django-site

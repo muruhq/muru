@@ -130,6 +130,10 @@ releases to it, roll back, and serve a working copy through it.
 - [Deploy with the daemon and roll back](tutorials/deploy-and-roll-back.md):
   a first deploy, a release that fails and a rollback.
 
+- [Develop behind your local daemon](tutorials/developing-behind-a-daemon.md):
+  a working copy served through the daemon as a detour, changed, broken
+  and fixed, then closed.
+
 - [The daemon](howto/daemon.md): starting it and deploying
   applications.
 

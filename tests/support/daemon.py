@@ -30,16 +30,19 @@ FACTORY = support.ROOT / "tests" / "fixtures" / "projects" / "factory"
 TUTORIAL_RELEASES = support.ROOT / "docs" / "tutorials" / "code" / "releases"
 
 
-def tutorial_site(directory: Path) -> Path:
-    """The deploy tutorials' `site` directory: a copy of each release the
-    pages include, beside a `.venv` that is this interpreter's, which each
-    release's `[tool.muru]` names as `../.venv/bin/python`."""
+def tutorial_site(directory: Path, code: Path = TUTORIAL_RELEASES) -> Path:
+    """A deploy tutorial's `site` directory: a copy of each release the
+    page includes, a directory under `code`, beside a `.venv` that is this
+    interpreter's, which each release's `[tool.muru]` names as
+    `../.venv/bin/python`."""
 
     site = directory / "site"
     site.mkdir()
     (site / ".venv").symlink_to(Path(sys.prefix), target_is_directory=True)
 
-    for release in sorted(TUTORIAL_RELEASES.iterdir()):
+    releases = [path for path in sorted(code.iterdir()) if path.is_dir()]
+
+    for release in releases:
         target = site / release.name
         target.mkdir()
 
