@@ -6177,6 +6177,7 @@ impl Daemon {
             &message,
         );
         self.reconcile_traffic().await;
+        self.services_follow_current().await;
         Ok(OverlayOutcome {
             message,
             files: crate::overlays::promotion_files(&promotion),
@@ -7529,7 +7530,8 @@ impl Daemon {
     }
 
     /// Issue 1111: a release has become its application's current one,
-    /// by a deploy, a promotion, a rollback or a restore. Its services
+    /// by a deploy, a promotion, a rollback, a restore, an apply or an
+    /// overlay's promotion (issue 1124). Its services
     /// are made, their first instances started and the list published
     /// now, as the next check would, so whatever asks as soon as the
     /// operation has answered (`muructl service list`, the status, the
@@ -13004,7 +13006,7 @@ impl Daemon {
 
         self.load_conditions();
         self.reconcile_services().await;
-        self.check_services().await;
+        self.services_follow_current().await;
 
         self.start_referenced().await;
         self.refresh_certificates(true);
