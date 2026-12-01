@@ -146,6 +146,56 @@ first worker stops. Create such things in `post_fork` instead. A worker
 does not wait for its non-daemon threads when it stops; a callback can
 stop and join a thread of its own.
 
+## Apple's system frameworks after the fork
+
+On macOS a worker forked from the host has only the thread that forked
+it, and a copy of the state Apple's system frameworks had in the host:
+their locks, their one-time setup and their connections to system
+services. The host can have other threads when it forks, such as ones
+the application's import started, and macOS does not support using those
+frameworks in a child forked from such a process. Some of them check,
+and end the worker when it uses them. This happens on macOS alone.
+
+Which call ends a worker depends on what the application imports in the
+host. Muru sets up libnotify, which an account lookup uses, before the
+host forks its first worker, so a worker is not ended for that. The
+proxy lookup that `requests` and `urllib` make before they connect is
+not covered: after the host has imported `grpc`, or another module whose
+native library uses Apple's frameworks from a thread of its own, a
+worker that makes an outgoing request is ended by the Objective-C
+runtime. Making the same call in the host before the fork, in a
+`pre_fork` hook for instance, does not prevent this: the workers crash
+in another place instead.
+
+The worker exits with SIGABRT, the host's log says it `exited with
+signal SIGABRT, restarting`, and the worker started in its place is
+ended the same way at its first such request. The worker's output has
+Apple's message about `fork()`, naming the class whose setup it
+stopped:
+
+```
+objc[83413]: +[Swift.__SharedStringStorage initialize] may have been in progress in another thread when fork() was called. We cannot safely call it or ignore it in the fork() child process. Crashing instead. Set a breakpoint on objc_initializeAfterForkError to debug.
+```
+
+Set `preload` to `false` for such an application on macOS:
+
+```toml
+[tool.muru]
+entrypoint = "shop.wsgi:application"
+preload = "false"
+```
+
+or give `--preload false` to `muructl run` or `muructl deploy`. Each
+worker then imports the application itself after the fork, so the
+frameworks are set up in the worker that uses them, and this works
+whatever the application imports and calls. What it costs is the memory the workers would share and the
+time each worker takes to import the application when it starts.
+
+For the proxy lookup alone there is a narrower way out: `NO_PROXY`, set
+in the application's environment to cover the hosts it calls, makes
+`requests` and `urllib` connect to those hosts without looking up the
+system's proxy settings.
+
 ## Knowing where you are
 
 `muru.context()` returns a small object saying where the current code runs:
