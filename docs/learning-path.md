@@ -201,8 +201,8 @@ with demand.
 
 - [Scaling](howto/scaling.md): workers added and drained with demand.
 
-- [How scaling decides](how-it-works/scaling.md): what the daemon reads
-  each second.
+- [How scaling decides](how-it-works/scaling.md): what the autoscaler
+  reads each second, and how it grows and shrinks a group.
 
 - [Memory limits](howto/memory.md): workers that grow too large.
 
