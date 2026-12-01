@@ -9335,33 +9335,70 @@ pub async fn release_list(
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} SOURCE",
-        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
-    );
-
-    for release in releases {
-        println!(
-            "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} {}",
-            format!("{}@{}", release.app, release.id),
-            release.state,
-            if release.serving { "yes" } else { "" },
-            workers_column(&release),
-            commit_column(&release.metadata),
-            human_size(release.disk_bytes),
-            release.source
-        );
-
-        if !release.message.is_empty() {
-            println!("{:<24} {}", "", release.message);
-        }
-
-        if !release.traffic.is_empty() {
-            println!("{:<24} traffic: {}", "", release.traffic);
-        }
+    for line in release_table(&releases) {
+        println!("{line}");
     }
 
     Ok(())
+}
+
+/// The lines of `muructl release list`: each column as wide as its
+/// widest value, a detour's WORKERS cell included, and no narrower than
+/// it always was.
+fn release_table(releases: &[pb::Release]) -> Vec<String> {
+    let rows: Vec<[String; 7]> = releases
+        .iter()
+        .map(|release| {
+            [
+                format!("{}@{}", release.app, release.id),
+                release.state.clone(),
+                if release.serving { "yes" } else { "" }.to_owned(),
+                workers_column(release),
+                commit_column(&release.metadata),
+                human_size(release.disk_bytes),
+                release.source.clone(),
+            ]
+        })
+        .collect();
+    let width = |column: usize, least: usize| {
+        rows.iter()
+            .map(|row| row[column].len())
+            .max()
+            .unwrap_or(0)
+            .max(least)
+    };
+    let (name, state, serving, workers, commit, disk) = (
+        width(0, 24),
+        width(1, 10),
+        width(2, 8),
+        width(3, 16),
+        width(4, 13),
+        width(5, 9),
+    );
+    let mut lines = vec![format!(
+        "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} SOURCE",
+        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
+    )];
+
+    // A release's message and traffic go on lines of their own below
+    // it, under the STATE column.
+
+    for (row, release) in rows.iter().zip(releases) {
+        lines.push(format!(
+            "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} {}",
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+        ));
+
+        if !release.message.is_empty() {
+            lines.push(format!("{:<name$} {}", "", release.message));
+        }
+
+        if !release.traffic.is_empty() {
+            lines.push(format!("{:<name$} traffic: {}", "", release.traffic));
+        }
+    }
+
+    lines
 }
 
 /// Remove old releases.
@@ -15006,6 +15043,56 @@ tls = { ca = "ca.pem" }
             ..server
         };
         assert_eq!(super::workers_column(&running), "1 (2 gunicorn)");
+    }
+
+    #[test]
+    fn the_release_list_lines_up_with_a_detour_in_it() {
+        // Issue 1109: a detour's WORKERS cell is wider than the column
+        // once was, and the columns after it moved on its row alone.
+
+        let deployed = pb::Release {
+            app: "welcome".to_owned(),
+            id: "r1".to_owned(),
+            state: "active".to_owned(),
+            serving: true,
+            kind: "workers".to_owned(),
+            processes: 1,
+            threads: 4,
+            host_running: true,
+            workers: vec![pb::Worker::default()],
+            disk_bytes: 4096,
+            source: "/Users/you/site".to_owned(),
+            traffic: "previews only".to_owned(),
+            ..Default::default()
+        };
+        let detour = pb::Release {
+            id: "dev-03ba".to_owned(),
+            serving: false,
+            detour: Some(pb::Detour {
+                pid: 92078,
+                ..Default::default()
+            }),
+            source: "/Users/you/site/work".to_owned(),
+            traffic: String::new(),
+            ..deployed.clone()
+        };
+        let lines = super::release_table(&[deployed, detour]);
+        let header = &lines[0];
+        let disk = header.find("DISK").unwrap() + "DISK".len();
+        let source = header.find("SOURCE").unwrap();
+        let rows = [&lines[1], &lines[3]];
+
+        assert!(lines[3].contains("- (detour, pid 92078) "), "{lines:#?}");
+        assert_eq!(
+            lines[2].find("traffic:"),
+            header.find("STATE"),
+            "{lines:#?}"
+        );
+
+        for row in rows {
+            assert_eq!(row.find("/Users/you/site"), Some(source), "{lines:#?}");
+            assert!(row[..disk].ends_with(" 4.0KB"), "{lines:#?}");
+        }
     }
 
     #[test]
