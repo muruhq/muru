@@ -1886,14 +1886,15 @@ class Host:
         first status report arrives.
         """
 
-        threads = preload.thread_count()
+        # Issue 1065: a thread still running here does not exist in the
+        # worker. An instrumentation module's is named, as the module's to
+        # stop in its load_finished; the others are the application's.
 
-        if threads > 1:
-            log(
-                f"forking worker {self.worker_name(index)} "
-                f"while {threads - 1} other threads are running; "
-                "they do not exist in the worker, so start them from a post_fork hook instead"
-            )
+        modules = [entry.module for entry in self.release.instruments.entries]
+        warning = preload.fork_warning(self.worker_name(index), *preload.threads_at_fork(modules))
+
+        if warning is not None:
+            log(warning)
 
         # Section 11.2: the worker's stdout and stderr are pipes, whose
         # read ends go to the relay, so its lines can be told apart.

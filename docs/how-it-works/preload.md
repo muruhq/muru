@@ -77,7 +77,16 @@ worker, such as one a library started after the check, the log says so
 at that fork:
 
 ```
-muru.host[98353]: forking worker 0 while 1 other threads are running; they do not exist in the worker, so start them from a post_fork hook instead
+muru.host[98353]: forking worker 0 while 1 other thread is running; it does not exist in the worker, so start it from a post_fork hook instead
+```
+
+A thread an [instrumentation module](../howto/instrumentation.md)
+started, which the module should have stopped in its `load_finished`,
+is named with the module, and the others are counted as the
+application's:
+
+```
+muru.host[98353]: forking worker 0 while 2 other threads are running; they do not exist in the worker: instrumentation module wrapture.muru's thread wrapture-sampler should be stopped in its load_finished, before the fork; start the other from a post_fork hook instead
 ```
 
 ## The `preload` setting

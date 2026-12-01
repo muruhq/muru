@@ -432,6 +432,47 @@ def test_failing_on_load_hook_stops_the_host(tmp_path: os.PathLike[str]) -> None
     assert "load-boom" in str(excinfo.value)
 
 
+LINGERING_TOOL = """
+import threading
+
+STOP = threading.Event()
+
+
+def sample():
+    STOP.wait()
+
+
+def load_started(context):
+    threading.Thread(target=sample, name="lingering-sampler", daemon=True).start()
+"""
+
+
+def test_the_warning_before_a_fork_names_an_instrumentation_modules_thread(
+    tmp_path: Path,
+) -> None:
+    # Issue 1065: a tool that does not stop the thread it started in
+    # load_started forks every worker with it running, and the warning
+    # says it is the tool's to stop, not the application's to move.
+
+    (tmp_path / "lingering_tool.py").write_text(LINGERING_TOOL)
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.muru]\nentrypoint = 'plain_wsgi:application'\n\n"
+        "[[tool.muru.instrumentation]]\nmodule = 'lingering_tool'\n"
+    )
+    server = support.start(None, chdir=tmp_path, workers=1)
+
+    try:
+        assert (
+            "forking worker 0 while 1 other thread is running; it does not exist in the worker: "
+            "instrumentation module lingering_tool's thread lingering-sampler should be stopped "
+            "in its load_finished, before the fork"
+        ) in server.log(), server.log()
+        assert "post_fork" not in server.log()
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize(
     ("hook", "variable"),
     [("on_ready", "MURU_TEST_FAIL_ON_READY"), ("post_fork", "MURU_TEST_FAIL_POST_FORK")],
