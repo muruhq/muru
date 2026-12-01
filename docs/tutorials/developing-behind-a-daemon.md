@@ -125,7 +125,6 @@ muru: dashboard on http://127.0.0.1:56653/
 muru: muructl commands run from /Users/you/site/work reach this run
 muru: opened http://localhost:8080/ in preview of welcome@dev-03ba
 muru: watching /Users/you/site/work for changes to **/*.py
-muru: opened http://localhost:8080/_muru/preview/ecffb8dfe685b4df08b45dc68d540bd5
 ```
 
 The daemon opened the detour as a release of `welcome` with the ID

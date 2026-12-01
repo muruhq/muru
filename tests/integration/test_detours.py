@@ -204,6 +204,11 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         first = urllib.parse.urlsplit(opened.read_text().split()[0])
         assert first.path.startswith("/_muru/preview/")
         assert daemon.request(first.path).status == 303
+
+        # The run says once what it opened, and not the entry link.
+
+        assert detour.log().count("muru: opened ") == 1, detour.log()
+        assert "_muru/preview/" not in detour.log(), detour.log()
         found = detour_release(daemon)
         assert found is not None, daemon.muructl("release", "list").stdout
         release = found["id"]
