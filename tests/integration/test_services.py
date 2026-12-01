@@ -568,9 +568,16 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
         )
 
     # The first deploy brings the release's services with it: those that
-    # start automatically run, named with the application.
+    # start automatically run, named with the application. They are
+    # listed as soon as the deploy has answered, before they are up
+    # (issue 1111).
 
-    daemon.deploy("shop", project, "--wait-services")
+    daemon.deploy("shop", project)
+    listed = of_app()
+    assert list(listed) == ["shop/beat", "shop/reindex", "shop/worker"]
+    assert all(service["release"] == "r1" for service in listed.values()), listed
+    assert listed["shop/worker"]["state"] in {"starting", "running"}, listed
+    wait_for(lambda: running_for("r1"))
     listed = of_app()
     assert list(listed) == ["shop/beat", "shop/reindex", "shop/worker"]
     assert all(
@@ -645,7 +652,7 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
     assert (listed["shop/beat"]["state"], listed["shop/beat"]["held"]) == ("stopped", True)
     assert (listed["shop/worker"]["release"], listed["shop/worker"]["state"]) == ("r4", "running")
     daemon.muructl("rollback", "shop")
-    wait_for(lambda: of_app()["shop/worker"]["release"] == "r3")
+    assert of_app()["shop/worker"]["release"] == "r3"
     wait_for(lambda: of_app()["shop/worker"]["state"] == "running")
     daemon.muructl("service", "start", "shop/beat", "--wait")
     assert of_app()["shop/beat"]["release"] == "r3"
