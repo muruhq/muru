@@ -10,9 +10,9 @@ and the edge decides for each request which release answers it.
 $ muructl deploy shop /srv/shop
 muru: release shop@r2 is ready and serving
 $ muructl release list shop
-RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
-shop@r2                  ready      yes      2 (2x8)            212.4MB /srv/shop
-shop@r1                  retained            1 (2x8)            212.4MB /srv/shop
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r2                  ready      yes      2 (2x8)          -                14.0MB /srv/shop
+shop@r1                  retained            1 (2x8)          -                14.0MB /srv/shop
                          warm until 10:24 UTC; a rollback to it is instant
 ```
 

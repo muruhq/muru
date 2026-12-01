@@ -405,10 +405,10 @@ release, and `muructl scale status` the same for the release it shows:
 
 ```console
 $ muructl release list shop
-RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
-shop@r43                 ready               2 (2x4)             48.0MB /srv/shop/r43
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r43                 ready               2 (2x4)          -                 4.9MB /srv/shop/r43
                          traffic: shop-root 100% (overlay cutover-r43)
-shop@r42                 ready      yes      2 (2x4)             48.0MB /srv/shop/r42
+shop@r42                 ready      yes      2 (2x4)          -                 4.9MB /srv/shop/r42
                          traffic: none, shop-root sends 100% to r43 (overlay cutover-r43)
 ```
 

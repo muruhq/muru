@@ -216,11 +216,11 @@ muructl release list catalog
 ```
 
 ```
-RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
-catalog@r3               failed              - (1x4)              5.0MB /home/you/catalog
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+catalog@r3               failed              - (1x4)          -                 4.9MB /Users/you/catalog
                          the before_fork gate migrate exited with status 1 after 19ms
-catalog@r2               ready      yes      1 (1x4)              5.0MB /home/you/catalog
-catalog@r1               retained            1 (1x4)              5.0MB /home/you/catalog
+catalog@r2               ready      yes      1 (1x4)          -                 4.9MB /Users/you/catalog
+catalog@r1               retained            1 (1x4)          -                 4.9MB /Users/you/catalog
                          warm until 10:32 UTC; a rollback to it is instant
 ```
 
