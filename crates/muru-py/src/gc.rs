@@ -6,11 +6,12 @@
 //! whether requests were in flight while they did, kept apart by
 //! generation.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList};
 
 use crate::signals::Histogram;
@@ -63,11 +64,13 @@ static STARTED: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
 
 /// Whether the collector has generations: it does unless the build is
 /// free-threaded, whose collector takes the whole heap each time. Asked
-/// once.
+/// once, with `PyOnceLock`, which lets go of the GIL while another
+/// caller is asking (issue 1132, as issue 1122 found for the GIL's own
+/// answer).
 fn generational(py: Python<'_>) -> bool {
-    static GENERATIONAL: OnceLock<bool> = OnceLock::new();
+    static GENERATIONAL: PyOnceLock<bool> = PyOnceLock::new();
 
-    *GENERATIONAL.get_or_init(|| {
+    *GENERATIONAL.get_or_init(py, || {
         py.import("sysconfig")
             .and_then(|sysconfig| sysconfig.call_method1("get_config_var", ("Py_GIL_DISABLED",)))
             .and_then(|value| value.extract::<Option<i64>>())
