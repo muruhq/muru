@@ -236,7 +236,7 @@ muructl daemon stop --shutdown
 - [Worker groups](../howto/worker-groups.md) gives slow paths workers of
   their own, so they do not take the threads of fast ones.
 
-- [Process models](../explanation/process-models.md) explains processes,
+- [Process models](../how-it-works/process-models.md) explains processes,
   threads and the GIL, behind the diagnosis lines.
 
 - [Responding to traffic](responding-to-traffic.md) lets a condition on

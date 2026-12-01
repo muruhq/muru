@@ -50,7 +50,7 @@ and are repeated here so that an agent needs nothing else to start work.
   names it.
 
 - The user documentation (the home page, tutorials, how-to guides,
-  reference and explanation) describes what Muru does and how to use it,
+  reference and How Muru works) describes what Muru does and how to use it,
   as a user guide would. It carries no status notes and no promises of
   what is still to come: that lives in GitHub issues.
   A limit a user would hit is stated as it is ("response trailers are not

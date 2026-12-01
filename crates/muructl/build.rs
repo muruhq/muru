@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// The parts of the user guide an agent reads; the project's own pages
 /// (the specification and decision records) are left out.
-const SECTIONS: &[&str] = &["tutorials", "howto", "explanation", "reference"];
+const SECTIONS: &[&str] = &["tutorials", "howto", "how-it-works", "reference"];
 
 fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));

@@ -160,7 +160,7 @@ members, and `curl` reports one or the other.
 A real chat service would pass messages between workers through
 something they share, such as Redis publish and subscribe. One worker of
 concurrency 1000 is plenty for a laptop, and the
-[process models](../explanation/process-models.md) page explains when more
+[process models](../how-it-works/process-models.md) page explains when more
 workers help.
 
 ## From here

@@ -62,24 +62,12 @@ Muru and developing with it, and 1.0.0 the first for production. The
 
 ## How it works
 
-```mermaid
-flowchart LR
-  C[Clients] -->|HTTP and TLS| E[Edge]
-  E -->|worker link| W1[Worker]
-  E -->|worker link| W2[Worker]
-  H[Host] -. fork .-> W1
-  H -. fork .-> W2
-  D[Controller] -->|routing| E
-  D -->|start, stop, scale| H
-```
-
-The edge, written in Rust, accepts connections and decides where each
-request goes. Workers run your application, forked from a host process
-that imported it once. The controller, in the daemon or inside
-`muructl run` and `muructl serve`, decides which releases run, how many
-workers each has and where traffic goes, and is never on the path a
-request takes. [Architecture](explanation/architecture.md) explains the
-parts.
+A Rust edge accepts client connections and forwards each request to a
+worker, a Python process forked from a host that imported the
+application once. A controller, in the daemon or inside `muructl run` and
+`muructl serve`, decides which releases run and where traffic goes, and
+is never on the path a request takes. [How Muru works](how-it-works/index.md)
+introduces the parts and how they fit together.
 
 ## Getting started
 
@@ -115,8 +103,9 @@ builds of 3.14 and 3.15.
 - The [reference](reference/index.md) lists the environ and scope keys,
   the error responses, the JSON output and the Python API.
 
-- The [explanation](explanation/index.md) pages say why Muru works the way
-  it does.
+- [How Muru works](how-it-works/index.md) introduces the parts of Muru
+  and goes on to processes, preload, configuration, releases, scaling
+  and the worker protocol.
 
 Muru is developed with extensive use of AI coding agents;
 [About](project/about.md) says how, and who is behind it.
@@ -131,7 +120,7 @@ workshops
 tutorials/index
 howto/index
 reference/index
-explanation/index
+how-it-works/index
 project/changelog
 ```
 

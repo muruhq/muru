@@ -10,17 +10,16 @@ it.
 
 ## 1. What Muru is
 
-After this stage you can say what the parts of Muru are and what each
-does with a request.
+After this stage you can say what the parts of Muru are, what each
+does with a request, and how `muructl run`, the daemon and
+`muructl serve` arrange them.
 
-- [How it works](index.md#how-it-works), on the home page: the edge, the
-  host, the workers and the controller.
-
-- [Architecture](explanation/architecture.md): the three kinds of
-  process and the job of each.
+- [How Muru works](how-it-works/index.md): the edge, the host and its
+  workers, the controller, releases and the three kinds of
+  configuration.
 
 You are ready to move on when you can say which process accepts a
-request and which one runs your code.
+request, which one runs your code, and which one decides what runs.
 
 Blog posts:
 [Twenty years of mod_wsgi, and what comes next](https://grahamdumpleton.me/posts/2026/11/twenty-years-of-mod-wsgi/)
@@ -143,7 +142,7 @@ releases to it, roll back, and serve a working copy through it.
 - [Commands and files](howto/commands-and-files.md): a node run by
   command, from files, or both.
 
-- [Three kinds of configuration](explanation/configuration.md): project
+- [Three kinds of configuration](how-it-works/configuration.md): project
   settings, the daemon's configuration and deployments.
 
 You are ready to move on when you can deploy a release, see a broken one
@@ -191,10 +190,10 @@ with demand.
 - [Scaling under load](tutorials/scaling-under-load.md): a scaling
   policy under load, and down to zero.
 
-- [Process models, threads and the GIL](explanation/process-models.md):
+- [Process models, threads and the GIL](how-it-works/process-models.md):
   what runs your code in the workers.
 
-- [Preload and fork safety](explanation/preload.md): the import in the
+- [Preload and fork safety](how-it-works/preload.md): the import in the
   host and what a fork leaves behind.
 
 - [Worker groups](howto/worker-groups.md): processes and threads for
@@ -202,7 +201,7 @@ with demand.
 
 - [Scaling](howto/scaling.md): workers added and drained with demand.
 
-- [How scaling decides](explanation/scaling.md): what the daemon reads
+- [How scaling decides](how-it-works/scaling.md): what the daemon reads
   each second.
 
 - [Memory limits](howto/memory.md): workers that grow too large.
@@ -246,7 +245,7 @@ holds.
 - [Responding to traffic](tutorials/responding-to-traffic.md):
   conditions, and overlays they turn on.
 
-- [Releases and traffic policies](explanation/releases-and-traffic.md):
+- [Releases and traffic policies](how-it-works/releases-and-traffic.md):
   releases side by side and the traffic between them.
 
 - [Traffic between releases](howto/traffic.md): switching, splitting,
@@ -360,4 +359,4 @@ Extending Muru:
 - [Adding panels to the toolbar](howto/panels.md)
 - [Instrumentation modules](howto/instrumentation.md)
 - [Writing a client of the admin API](howto/admin-api-client.md)
-- [The worker protocol](explanation/worker-protocol.md)
+- [The worker protocol](how-it-works/worker-protocol.md)

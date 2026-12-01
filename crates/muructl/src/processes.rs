@@ -1302,7 +1302,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let pages = [
             ("docs/howto/daemon.md", daemon_example()),
-            ("docs/explanation/architecture.md", run_example()),
+            ("docs/how-it-works/index.md", run_example()),
         ];
         let write = std::env::var_os("MURU_WRITE_EXAMPLES").is_some();
 

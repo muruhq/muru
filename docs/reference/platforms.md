@@ -39,4 +39,4 @@ Everything works on both, except where this table says otherwise:
 | Subprocesses left by a killed worker | Collected by the host, given the release's shutdown timeout, then stopped | Not collected |
 | [Stacks of a stuck worker](../howto/debugging.md) | Read from outside the worker with Python 3.14 or later (PEP 768) | Asked of the worker, with `faulthandler` when it cannot answer |
 | [Running under systemd](../howto/systemd.md) | A shipped unit with readiness notification | Not applicable |
-| [Apple's system frameworks in a preloaded worker](../explanation/preload.md#apples-system-frameworks-after-the-fork) | Not applicable | A worker can be ended with SIGABRT when it uses some of them after the fork, as the proxy lookup of `requests` and `urllib` does once the host has imported `grpc`; `preload = "false"` avoids it |
+| [Apple's system frameworks in a preloaded worker](../how-it-works/preload.md#apples-system-frameworks-after-the-fork) | Not applicable | A worker can be ended with SIGABRT when it uses some of them after the fork, as the proxy lookup of `requests` and `urllib` does once the host has imported `grpc`; `preload = "false"` avoids it |

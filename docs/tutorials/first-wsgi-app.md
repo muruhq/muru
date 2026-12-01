@@ -163,7 +163,7 @@ muructl run app:application --processes 2 --threads 8
 ```
 
 By default one worker with four threads serves requests, which is plenty
-for a laptop. The [process models](../explanation/process-models.md) page
+for a laptop. The [process models](../how-it-works/process-models.md) page
 explains what processes and threads buy you and how the free-threaded
 builds of Python change the picture.
 
@@ -198,7 +198,7 @@ on loopback only and is read-only.
   pyproject.toml, so that `muructl run` with no arguments does the right
   thing; [settings for muructl run](../howto/run-settings.md) lists the
   keys.
-- [Preload and fork safety](../explanation/preload.md) explains the import
+- [Preload and fork safety](../how-it-works/preload.md) explains the import
   check that runs before workers are forked, and the message you will see
   when an import opens a connection too early.
 - Development mode serves loopback only and is not for production, which

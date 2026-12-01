@@ -1390,7 +1390,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "docs",
-            description: "The Muru user guide: without a page, the list of pages (tutorials, howto, explanation, reference); with one, its Markdown.",
+            description: "The Muru user guide: without a page, the list of pages (tutorials, howto, how-it-works, reference); with one, its Markdown.",
             changes: false,
             properties: json!({"page": {"type": "string", "description": "A page name from the list, such as howto/deploy"}}),
             required: &[],

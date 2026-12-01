@@ -159,6 +159,22 @@ Muru releases can work together within a compatibility window, and a
 mismatch outside it is reported when the worker starts, never discovered in
 the middle of a request.
 
+## What the hop between edge and worker costs
+
+Every request crosses from the edge process to a worker process over the
+link. That costs one more copy of each byte and some tens of
+microseconds of work per request, measured with both processes on the
+same machine. The link moves several gigabytes per second on a single
+core, and responses that are files are sent by the edge from the file
+rather than through the worker, as [Files](#files) describes.
+
+The process boundary is what makes the rest of Muru possible: an edge that
+keeps serving while the application is replaced, several versions of an
+application running at once, workers that are recycled, limited and
+restarted without touching the edge, a different Python version per
+release, and a client-facing process that a slow request in Python cannot
+stall.
+
 ## What this means in practice
 
 - Threads and concurrency settings on a worker are also the limits the edge
