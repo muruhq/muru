@@ -280,8 +280,9 @@ one that crashed, a replacement and a worker a scale-out adds each
 listen on a socket of their own, and the edge is given that socket only
 then, so no request waits on a worker that is still starting.
 
-A worker that has not said it is ready within the start timeout of its
-start has its threads' stacks written to the log and is killed, with a
+A worker that has not said it is ready within the start timeout,
+counted from its fork, has its threads' stacks written to the log and is
+killed, with a
 `worker.exited` event whose reason is `start_failed`. It is started
 again, and counts as a failed start, as a worker that exits as it starts
 does: three in a row stop the release, or give up a worker of an
@@ -291,9 +292,9 @@ The start timeout also bounds a release's start. `muructl run`,
 `muructl serve` and the daemon wait for a release's workers to be ready
 for the longest start timeout of the release and of its groups that are
 not optional, from its host's start, and the release fails to start if
-they are not. A release with `before_fork` commands has its own start
+they are not. A release with `before_fork` commands is given its start
 timeout to load the application before the commands run, and the same
-wait for its workers once they have passed.
+again for its workers once the commands have passed.
 
 | Name | Default | Measured | When it fires |
 | --- | --- | --- | --- |
