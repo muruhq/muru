@@ -177,12 +177,11 @@ WORKER_OOM_SCORE_ADJ = 500
 
 STARTUP_WINDOW_SECONDS = 5.0
 
-# Section 7.6 (issue 1128): how long a worker has from its fork to its
-# first status report, the time the daemon gives a release's host to be
-# ready; one that has not reported by then has its stacks written to the
-# log and is killed this much later, as a start that failed.
+# Section 7.6 (issues 1128 and 1130): a worker that has not sent its
+# first status report within its group's start timeout of its fork has
+# its stacks written to the log and is killed this much later, as a start
+# that failed.
 
-WORKER_START_TIMEOUT_SECONDS = 120.0
 START_KILL_SECONDS = 1.0
 
 # Consecutive start failures of one worker before the host gives up.
@@ -1032,6 +1031,7 @@ class Group:
     hard_drain_grace: float | None = None
     loop_stall_timeout: float | None = None
     gil_stall_timeout: float | None = None
+    start_timeout: float | None = None
     memory: MemoryPolicy | None = None
     max_requests: int | None = None
     max_lifetime: float | None = None
@@ -1169,9 +1169,9 @@ def parse_group_mounts(text: str) -> tuple[str, tuple[str, ...]]:
 
 
 def parse_group_timeouts(text: str) -> tuple[str, dict[str, float | None]]:
-    """Parse NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL, seconds or off."""
+    """Parse NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL,START, seconds or off."""
 
-    form = "NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL"
+    form = "NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL,START"
     name, _, values = text.partition("=")
     names = (
         "soft_timeout",
@@ -1179,6 +1179,7 @@ def parse_group_timeouts(text: str) -> tuple[str, dict[str, float | None]]:
         "hard_drain_grace",
         "loop_stall_timeout",
         "gil_stall_timeout",
+        "start_timeout",
     )
     parts = values.split(",")
 
@@ -1526,6 +1527,7 @@ class Host:
         exit_grace: float = 2.0,
         loop_stall_timeout: float = 10.0,
         gil_stall_timeout: float = 30.0,
+        start_timeout: float = 120.0,
         memory: MemoryPolicy | None = None,
         reflection: bool = False,
         handoff: str | None = None,
@@ -1567,6 +1569,7 @@ class Host:
         self.exit_grace = exit_grace
         self.loop_stall_timeout = loop_stall_timeout
         self.gil_stall_timeout = gil_stall_timeout
+        self.start_timeout = start_timeout
         self.memory = memory or MemoryPolicy()
         self.memory_recycles: dict[int, list[float]] = {}
         self.leak_warned: dict[int, float] = {}
@@ -1793,6 +1796,9 @@ class Host:
                 if group.gil_stall_timeout is None
                 else group.gil_stall_timeout
             ),
+            start_timeout=(
+                self.start_timeout if group.start_timeout is None else group.start_timeout
+            ),
             memory=self.memory if group.memory is None else group.memory,
             max_requests=self.max_requests if group.max_requests is None else group.max_requests,
             max_lifetime=self.max_lifetime if group.max_lifetime is None else group.max_lifetime,
@@ -1806,6 +1812,12 @@ class Host:
         """Return the group a worker index belongs to."""
 
         return self.placement[index][0]
+
+    def start_timeout_of(self, index: int) -> float:
+        """Return how long a worker may take from its fork to its first report."""
+
+        timeout = self.group_of(index).start_timeout
+        return self.start_timeout if timeout is None else timeout
 
     # A worker is numbered across the host here, which keys its socket's
     # generation, its routing and its replacements. People name it by its
@@ -4709,12 +4721,14 @@ class Host:
         """
 
         if state.start_kill_at is None:
-            if now - state.started_at <= WORKER_START_TIMEOUT_SECONDS:
+            timeout = self.start_timeout_of(state.index)
+
+            if now - state.started_at <= timeout:
                 return
 
             log(
                 f"worker {self.worker_name(state.index)} (pid {state.pid}) did not report "
-                f"within the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s; "
+                f"within the start timeout of {timeout:g} s; "
                 "writing its stacks to the log and killing it"
             )
             self.signal(state.pid, signal.SIGQUIT)
@@ -5891,7 +5905,7 @@ class Host:
                     "worker.exited",
                     "error",
                     f"worker {self.worker_name(index)} (pid {pid}) did not report within "
-                    f"the start timeout of {WORKER_START_TIMEOUT_SECONDS:g} s, restarting",
+                    f"the start timeout of {self.start_timeout_of(index):g} s, restarting",
                     group=self.group_of(index).name,
                     reason="start_failed",
                 )
@@ -6591,7 +6605,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         action="append",
         default=[],
         type=parse_group_timeouts,
-        metavar="NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL",
+        metavar="NAME=SOFT,HARD,HARD_DRAIN_GRACE,LOOP_STALL,GIL_STALL,START",
         help="a named group's timeouts in seconds, or off; the release's without",
     )
     parser.add_argument(
@@ -6728,6 +6742,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         metavar="SECONDS",
         help="replace a worker in which no thread has run Python for this long, or that "
         "has not reported for this long",
+    )
+    parser.add_argument(
+        "--start-timeout",
+        type=float,
+        default=120.0,
+        metavar="SECONDS",
+        help="kill a worker that has not reported within this long of its fork",
     )
     parser.add_argument(
         "--shutdown-timeout",
@@ -7210,6 +7231,7 @@ def _main(argv: list[str] | None) -> int:
         exit_grace=args.exit_grace,
         loop_stall_timeout=args.loop_stall_timeout,
         gil_stall_timeout=args.gil_stall_timeout,
+        start_timeout=args.start_timeout,
         memory=MemoryPolicy(
             measure=args.memory_measure,
             soft_limit=args.memory_soft_limit,

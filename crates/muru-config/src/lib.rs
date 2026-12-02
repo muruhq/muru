@@ -2115,6 +2115,13 @@ pub struct Timeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "30s"))]
     pub gil_stall_timeout: Option<String>,
+    /// How long a start may take, at least 1s: the host loading the
+    /// application, and each worker from its fork to its first report to
+    /// its host, after which the worker's stacks are logged and it is
+    /// killed as a failed start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "120s"))]
+    pub start_timeout: Option<String>,
     /// Time a request served here may wait for a worker, which the edge
     /// enforces (section 4.6); the virtual host's when absent, or else
     /// the daemon's `[limits]` value.
@@ -6265,6 +6272,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
                     || timeouts.exit_grace.is_some()
                     || timeouts.loop_stall_timeout.is_some()
                     || timeouts.gil_stall_timeout.is_some()
+                    || timeouts.start_timeout.is_some()
             }),
         ),
     ];
@@ -7143,6 +7151,10 @@ pub struct HostTimeouts {
     /// is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gil_stall_timeout: Option<String>,
+    /// How long a start may take: the host loading the application, and
+    /// each worker from its fork to its first report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout: Option<String>,
 }
 
 /// The `[metrics]` table (section 11.1): where the daemon serves the
@@ -9236,6 +9248,21 @@ mod tests {
             check_group_timeouts(Some(&timeouts)).unwrap_err(),
             "timeouts.exit_grace applies to the whole release"
         );
+    }
+
+    #[test]
+    fn a_group_may_set_its_own_start_timeout() {
+        let group: Group = toml::from_str(
+            "paths = ['/reports']\ntimeouts = { start_timeout = '10m', gil_stall_timeout = '1m' }\n",
+        )
+        .expect("parsed");
+        let timeouts = group.timeouts.as_ref();
+
+        assert_eq!(
+            timeouts.and_then(|timeouts| timeouts.start_timeout.as_deref()),
+            Some("10m")
+        );
+        assert!(check_group_timeouts(timeouts).is_ok());
     }
 
     #[test]

@@ -63,8 +63,6 @@ use muru_controller::logs::Logs;
 
 use crate::run_admin::{HostLink, RunState, SharedHostLink};
 
-/// How long a host may take to get its workers listening.
-const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the watcher looks for changes.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// What --reload watches by default; --reload-include adds to it.
@@ -722,11 +720,12 @@ struct RunArgs {
     /// header_read (30s), body_idle (60s), response_idle (60s),
     /// keep_alive (20s) or keep_alive_proxy (75s) at the edge; soft
     /// (off), hard (off), hard_drain_grace (10s), shutdown (5s),
-    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s) or
-    /// gil_stall (30s) in the host, which interrupts a request that runs past the soft
-    /// timeout and replaces a worker whose request runs past the hard
-    /// timeout, whose event loop stalls past loop_stall, or in which no
-    /// thread has run Python for gil_stall. Repeatable.
+    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s),
+    /// gil_stall (30s) or start (120s) in the host, which interrupts a
+    /// request that runs past the soft timeout, replaces a worker whose
+    /// request runs past the hard timeout, whose event loop stalls past
+    /// loop_stall, or in which no thread has run Python for gil_stall,
+    /// and kills a worker that has not started within start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -1870,13 +1869,14 @@ pub(crate) fn parse_timeout(text: &str) -> Result<(String, Duration), String> {
         "exit_grace",
         "loop_stall",
         "gil_stall",
+        "start",
     ]
     .contains(&name)
     {
         return Err(format!(
             "{name:?} is not a timeout name: queue, deadline, header_read, body_idle, \
              response_idle, keep_alive, keep_alive_proxy, soft, hard, hard_drain_grace, \
-             shutdown, websocket_drain_grace, exit_grace, loop_stall or gil_stall"
+             shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall or start"
         ));
     }
     Ok((name.to_owned(), muru_config::parse_duration(duration)?))
@@ -2142,6 +2142,8 @@ pub(crate) struct HostTimeouts {
     pub loop_stall: Duration,
     /// How long a worker may run no Python, or send no report.
     pub gil_stall: Duration,
+    /// How long a worker may take from its fork to its first report.
+    pub start: Duration,
 }
 
 /// The limits a table sets on the requests it serves (section 4.6), as
@@ -2199,6 +2201,11 @@ pub(crate) fn worker_timeouts(
             parse(&table.gil_stall_timeout, "gil_stall_timeout")
         })?
         .unwrap_or(Duration::from_secs(30));
+    let mut start = table
+        .map_or(Ok(None), |table| {
+            parse(&table.start_timeout, "start_timeout")
+        })?
+        .unwrap_or(Duration::from_secs(120));
 
     for (name, duration) in timeouts {
         match name.as_str() {
@@ -2210,6 +2217,7 @@ pub(crate) fn worker_timeouts(
             "exit_grace" => exit_grace = *duration,
             "loop_stall" => loop_stall = *duration,
             "gil_stall" => gil_stall = *duration,
+            "start" => start = *duration,
             _ => {}
         }
     }
@@ -2229,6 +2237,10 @@ pub(crate) fn worker_timeouts(
         gil_stall > Duration::ZERO,
         "gil_stall_timeout must be longer than nothing"
     );
+    anyhow::ensure!(
+        start >= Duration::from_secs(1),
+        "start_timeout must be at least 1s"
+    );
 
     if let (Some(soft), Some(hard)) = (soft, hard) {
         anyhow::ensure!(
@@ -2246,6 +2258,7 @@ pub(crate) fn worker_timeouts(
         exit_grace,
         loop_stall,
         gil_stall,
+        start,
     })
 }
 
@@ -2276,6 +2289,7 @@ fn group_timeouts(
         hard_drain_grace_ms: parse(&own.hard_drain_grace, "hard_drain_grace")?,
         loop_stall_timeout_ms: parse(&own.loop_stall_timeout, "loop_stall_timeout")?,
         gil_stall_timeout_ms: parse(&own.gil_stall_timeout, "gil_stall_timeout")?,
+        start_timeout_ms: parse(&own.start_timeout, "start_timeout")?,
     };
     let ms = |duration: Duration| duration.as_millis() as u64;
     let resolved = own.resolve(&muru_controller::model::WorkerTimeouts {
@@ -2287,6 +2301,7 @@ fn group_timeouts(
         exit_grace_ms: ms(release.exit_grace),
         loop_stall_timeout_ms: ms(release.loop_stall),
         gil_stall_timeout_ms: ms(release.gil_stall),
+        start_timeout_ms: ms(release.start),
     });
     muru_controller::config::check_timeouts(&resolved)
         .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
@@ -4336,6 +4351,7 @@ fn host_spec(
         exit_grace: timeouts.exit_grace,
         loop_stall_timeout: timeouts.loop_stall,
         gil_stall_timeout: timeouts.gil_stall,
+        start_timeout: timeouts.start,
         memory,
         cgroup: serve.and_then(serve::Mode::cgroup),
         env,
@@ -5284,7 +5300,7 @@ async fn run_with(
     // loading, stops the run then rather than once they are ready.
 
     let started = tokio::select! {
-        ready = current.wait_ready(START_TIMEOUT) => Some(ready),
+        ready = current.wait_ready(spec.ready_timeout()) => Some(ready),
         _ = interrupt.recv() => None,
         _ = terminate.recv() => None,
     };
@@ -6519,7 +6535,7 @@ async fn run_with(
                     };
 
                     tokio::select! {
-                        ready = next.wait_ready(START_TIMEOUT) => match ready {
+                        ready = next.wait_ready(spec.ready_timeout()) => match ready {
                             Ok(()) => {
                                 let connected = muru_edge::routing::AppPools::connect(
                                     &label,
@@ -6830,6 +6846,37 @@ mod tests {
     use clap::Parser as _;
 
     use super::Cli;
+
+    // Issue 1130: the start timeout from the project's table, under
+    // --timeout start=, and a group's own over the release's.
+
+    #[test]
+    fn the_start_timeout_comes_from_the_table_the_flag_and_a_group() {
+        let seconds = |count: u64| std::time::Duration::from_secs(count);
+        let table = toml::from_str::<muru_config::Timeouts>("start_timeout = '5m'\n").unwrap();
+
+        let defaults = super::worker_timeouts(&[], None).unwrap();
+        assert_eq!(defaults.start, seconds(120));
+        assert_eq!(
+            super::worker_timeouts(&[], Some(&table)).unwrap().start,
+            seconds(300)
+        );
+
+        let flag = super::parse_timeout("start=10m").unwrap();
+        assert_eq!(flag, ("start".to_owned(), seconds(600)));
+
+        let release = super::worker_timeouts(&[flag], Some(&table)).unwrap();
+        assert_eq!(release.start, seconds(600));
+
+        let refused = super::worker_timeouts(&[("start".to_owned(), seconds(0))], None);
+        assert!(refused.is_err());
+
+        let own = toml::from_str::<muru_config::Timeouts>("start_timeout = '1h'\n").unwrap();
+        let group = super::group_timeouts("reports", Some(&own), &release).unwrap();
+        assert_eq!(group.start_timeout_ms, 3_600_000);
+        let group = super::group_timeouts("plain", None, &release).unwrap();
+        assert_eq!(group.start_timeout_ms, 600_000);
+    }
 
     #[test]
     fn a_restart_only_change_is_named_once_and_not_when_changed_back() {

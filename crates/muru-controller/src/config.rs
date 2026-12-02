@@ -4588,6 +4588,7 @@ fn resolve_settings(
             hard_drain_grace_ms: parse(own.hard_drain_grace.as_ref(), "hard_drain_grace")?,
             loop_stall_timeout_ms: parse(own.loop_stall_timeout.as_ref(), "loop_stall_timeout")?,
             gil_stall_timeout_ms: parse(own.gil_stall_timeout.as_ref(), "gil_stall_timeout")?,
+            start_timeout_ms: parse(own.start_timeout.as_ref(), "start_timeout")?,
         };
 
         // Section 7.7: the group's own recycling, the release's when it
@@ -4815,6 +4816,12 @@ fn resolve_settings(
             "gil_stall_timeout",
         )?
         .unwrap_or_else(|| crate::model::WorkerTimeouts::default().gil_stall_timeout_ms),
+        start_timeout_ms: duration_ms(
+            request.start_timeout_ms,
+            table_timeouts.start_timeout.as_ref(),
+            "start_timeout",
+        )?
+        .unwrap_or_else(|| crate::model::WorkerTimeouts::default().start_timeout_ms),
     };
 
     if max_lifetime_ms == Some(0) {
@@ -5877,6 +5884,14 @@ fn resolve_layers(
             ),
         ),
         (
+            "timeouts.start_timeout",
+            layer(
+                request.start_timeout_ms.is_some(),
+                timeouts.start_timeout.is_some(),
+                declared,
+            ),
+        ),
+        (
             "memory.measure",
             layer(
                 !request.memory_measure.is_empty(),
@@ -6005,6 +6020,10 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         (
             "timeouts.gil_stall_timeout",
             format_ms(spec.timeouts.gil_stall_timeout_ms),
+        ),
+        (
+            "timeouts.start_timeout",
+            format_ms(spec.timeouts.start_timeout_ms),
         ),
         ("memory.measure", spec.memory.measure.to_string()),
         (
@@ -6653,7 +6672,8 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         || request.websocket_drain_grace_ms.is_some()
         || request.exit_grace_ms.is_some()
         || request.loop_stall_timeout_ms.is_some()
-        || request.gil_stall_timeout_ms.is_some();
+        || request.gil_stall_timeout_ms.is_some()
+        || request.start_timeout_ms.is_some();
     let memory_given = !request.memory_measure.is_empty()
         || request.memory_soft_limit.is_some()
         || request.memory_soft_for_ms.is_some()
@@ -6720,6 +6740,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             exit_grace: request.exit_grace_ms.map(format_ms),
             loop_stall_timeout: request.loop_stall_timeout_ms.map(format_ms),
             gil_stall_timeout: request.gil_stall_timeout_ms.map(format_ms),
+            start_timeout: request.start_timeout_ms.map(format_ms),
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
@@ -7443,6 +7464,12 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                 .as_ref()
                 .and_then(|t| t.gil_stall_timeout.as_ref()),
         ),
+        start_timeout_ms: duration_field(
+            table
+                .timeouts
+                .as_ref()
+                .and_then(|t| t.start_timeout.as_ref()),
+        ),
         memory_measure: table
             .memory
             .as_ref()
@@ -7690,6 +7717,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                     gil_stall_timeout: Some(muru_config::format_duration(Duration::from_millis(
                         spec.timeouts.gil_stall_timeout_ms,
                     ))),
+                    start_timeout: Some(muru_config::format_duration(Duration::from_millis(
+                        spec.timeouts.start_timeout_ms,
+                    ))),
                     ..muru_config::Timeouts::default()
                 }
             }),
@@ -7775,7 +7805,7 @@ pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::E
 
 /// Section 7.6: a soft timeout is a duration, and the hard timeout, the
 /// backstop for a request the soft timeout could not interrupt, must
-/// exceed it by at least 5 s.
+/// exceed it by at least 5 s. A start may take no less than 1 s.
 pub fn check_timeouts(timeouts: &crate::model::WorkerTimeouts) -> Result<(), String> {
     if timeouts.soft_timeout_ms == Some(0) {
         return Err("soft_timeout must be longer than nothing".to_owned());
@@ -7787,6 +7817,10 @@ pub fn check_timeouts(timeouts: &crate::model::WorkerTimeouts) -> Result<(), Str
 
     if timeouts.gil_stall_timeout_ms == 0 {
         return Err("gil_stall_timeout must be longer than nothing".to_owned());
+    }
+
+    if timeouts.start_timeout_ms < 1_000 {
+        return Err("start_timeout must be at least 1s".to_owned());
     }
 
     if let (Some(soft), Some(hard)) = (timeouts.soft_timeout_ms, timeouts.hard_timeout_ms)
@@ -8115,6 +8149,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         describe_ms(Some(recorded.timeouts.gil_stall_timeout_ms)),
     );
     compare(
+        "start_timeout",
+        describe_ms(Some(declared.timeouts.start_timeout_ms)),
+        describe_ms(Some(recorded.timeouts.start_timeout_ms)),
+    );
+    compare(
         "memory",
         describe_memory(&declared.memory),
         describe_memory(&recorded.memory),
@@ -8339,6 +8378,7 @@ fn describe_groups(groups: &[GroupSpec]) -> String {
                 ("hard_drain_grace", group.timeouts.hard_drain_grace_ms),
                 ("loop_stall_timeout", group.timeouts.loop_stall_timeout_ms),
                 ("gil_stall_timeout", group.timeouts.gil_stall_timeout_ms),
+                ("start_timeout", group.timeouts.start_timeout_ms),
             ]
             .into_iter()
             .filter_map(|(name, ms)| ms.map(|ms| format!("{name} {}", describe_ms(Some(ms)))))
@@ -8620,6 +8660,85 @@ mod tests {
             let refused = resolve(initial, &own).unwrap_err();
             assert!(refused.contains(expected), "{refused}");
         }
+    }
+
+    // Issue 1130: the start timeout is the release's, else 120 s, and a
+    // group's own over it; the release's workers are waited for as long
+    // as the longest of its required groups'.
+
+    #[test]
+    fn a_release_and_each_group_take_a_start_timeout() {
+        let source = source_dir();
+        let group = |text: &str| toml::from_str::<GroupTable>(text).unwrap();
+        let groups: BTreeMap<String, GroupTable> = [
+            (
+                "reports".to_owned(),
+                group("paths = ['/reports']\ntimeouts = { start_timeout = '10m' }\n"),
+            ),
+            (
+                "batch".to_owned(),
+                group(
+                    "paths = ['/batch']\noptional = true\n\
+                     timeouts = { start_timeout = '1h' }\n",
+                ),
+            ),
+            ("plain".to_owned(), group("paths = ['/plain']\n")),
+        ]
+        .into();
+        let resolve = |start: Option<u64>, groups: Option<&BTreeMap<String, GroupTable>>| {
+            let request = pb::DeployRequest {
+                app: "shop".to_owned(),
+                source: source.display().to_string(),
+                entrypoint: "shop.wsgi:application".to_owned(),
+                python: "/usr/bin/python3".to_owned(),
+                start_timeout_ms: start,
+                ..Default::default()
+            };
+            let tables = Tables {
+                groups,
+                ..Tables::default()
+            };
+            resolve_spec(&request, &tables, &crate::provision::Provisioning::off())
+        };
+
+        let spec = resolve(None, None).unwrap();
+        assert_eq!(spec.timeouts.start_timeout_ms, 120_000);
+        assert_eq!(spec.load_timeout(), Duration::from_secs(120));
+        assert_eq!(spec.ready_timeout(), Duration::from_secs(120));
+
+        // Each group's own stands over the release's, and an optional
+        // group's is not waited for.
+
+        let spec = resolve(Some(30_000), Some(&groups)).unwrap();
+        let resolved = |name: &str| {
+            let group = spec.groups.iter().find(|group| group.name == name).unwrap();
+            group.timeouts.resolve(&spec.timeouts).start_timeout_ms
+        };
+        assert_eq!(
+            (resolved("reports"), resolved("batch"), resolved("plain")),
+            (600_000, 3_600_000, 30_000)
+        );
+        assert_eq!(spec.load_timeout(), Duration::from_secs(30));
+        assert_eq!(spec.ready_timeout(), Duration::from_secs(600));
+
+        // Under a second is refused, for the release or a group.
+
+        let refused = resolve(Some(500), None).unwrap_err();
+        assert!(
+            refused.contains("start_timeout must be at least 1s"),
+            "{refused}"
+        );
+
+        let short: BTreeMap<String, GroupTable> = [(
+            "reports".to_owned(),
+            group("paths = ['/reports']\ntimeouts = { start_timeout = '0s' }\n"),
+        )]
+        .into();
+        let refused = resolve(None, Some(&short)).unwrap_err();
+        assert!(
+            refused.contains("worker group reports: start_timeout must be at least 1s"),
+            "{refused}"
+        );
     }
 
     #[test]

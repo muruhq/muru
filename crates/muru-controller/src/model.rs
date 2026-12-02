@@ -509,6 +509,9 @@ pub struct GroupTimeouts {
     /// How long no thread may run Python, or no report arrive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gil_stall_timeout_ms: Option<u64>,
+    /// How long a worker may take from its fork to its first report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout_ms: Option<u64>,
 }
 
 impl GroupTimeouts {
@@ -534,6 +537,7 @@ impl GroupTimeouts {
             gil_stall_timeout_ms: self
                 .gil_stall_timeout_ms
                 .unwrap_or(release.gil_stall_timeout_ms),
+            start_timeout_ms: self.start_timeout_ms.unwrap_or(release.start_timeout_ms),
         }
     }
 
@@ -553,6 +557,7 @@ impl GroupTimeouts {
             hard_drain_grace: format(self.hard_drain_grace_ms),
             loop_stall_timeout: format(self.loop_stall_timeout_ms),
             gil_stall_timeout: format(self.gil_stall_timeout_ms),
+            start_timeout: format(self.start_timeout_ms),
             ..muru_config::Timeouts::default()
         })
     }
@@ -762,6 +767,26 @@ impl ReleaseSpec {
             ),
             None => (max_surge, max_unavailable),
         }
+    }
+
+    /// How long the release's host may take to load the application
+    /// (section 9.1): the release's `start_timeout`.
+    pub fn load_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeouts.start_timeout_ms)
+    }
+
+    /// How long the release's workers may take to be ready once the host
+    /// forks them (section 9.1): the largest `start_timeout` of the
+    /// default group and the groups the release cannot be ready without.
+    pub fn ready_timeout(&self) -> std::time::Duration {
+        let largest = self
+            .groups
+            .iter()
+            .filter(|group| !group.optional)
+            .map(|group| group.timeouts.resolve(&self.timeouts).start_timeout_ms)
+            .fold(self.timeouts.start_timeout_ms, u64::max);
+
+        std::time::Duration::from_millis(largest)
     }
 
     /// The workers the default group's host forks at start: the
@@ -1877,6 +1902,10 @@ pub struct WorkerTimeouts {
     /// no report to its host, before it is replaced.
     #[serde(default = "default_gil_stall_timeout_ms")]
     pub gil_stall_timeout_ms: u64,
+    /// How long a start may take: the host loading the application, and
+    /// each worker from its fork to its first report to its host.
+    #[serde(default = "default_start_timeout_ms")]
+    pub start_timeout_ms: u64,
 }
 
 impl Default for WorkerTimeouts {
@@ -1890,6 +1919,7 @@ impl Default for WorkerTimeouts {
             exit_grace_ms: default_exit_grace_ms(),
             loop_stall_timeout_ms: default_loop_stall_timeout_ms(),
             gil_stall_timeout_ms: default_gil_stall_timeout_ms(),
+            start_timeout_ms: default_start_timeout_ms(),
         }
     }
 }
@@ -2008,6 +2038,10 @@ fn default_loop_stall_timeout_ms() -> u64 {
 
 fn default_gil_stall_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_start_timeout_ms() -> u64 {
+    120_000
 }
 
 /// Section 9.3: where a rollout is.

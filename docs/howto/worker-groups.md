@@ -124,6 +124,17 @@ enforces, `queue_timeout`, `request_deadline`, `body_idle_timeout` and
 requests its workers serve, as [timeouts](timeouts.md#with-the-application)
 describes.
 
+A group's `start_timeout` is how long each of its workers may take from
+its fork to being ready, and a release's start waits for the longest of
+its own and those of its groups that are not optional, as
+[starting a worker](timeouts.md#starting-a-worker) describes:
+
+```toml
+[groups.reports]
+paths = ["/reports/*"]
+timeouts = { start_timeout = "10m" }
+```
+
 Each key a group leaves out is the release's: its `timeouts` and
 `memory` tables and its `max_requests`, `max_lifetime`, `max_surge` and
 `max_unavailable`, or the `--timeout`, `--memory`, `--max-requests`,
