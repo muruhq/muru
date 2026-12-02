@@ -82,9 +82,16 @@ def test_allow_public_turns_development_behaviours_off() -> None:
         else:
             raise AssertionError(log.read_text())
 
+        # The --allow-public line comes after the serving line and the
+        # run's places (issue 1142), so the log is read once it is there.
+
+        while "muru: --allow-public: development behaviours are off" not in log.read_text():
+            assert time.monotonic() < deadline, log.read_text()
+            assert process.poll() is None, log.read_text()
+            time.sleep(0.05)
+
         server = support.Server(int(match.group(1)), process, log, 1, 4)
         text = server.log()
-        assert "muru: --allow-public: development behaviours are off" in text
         assert "development mode" not in text
         assert "dashboard on" not in text
         response = server.get("/info")
