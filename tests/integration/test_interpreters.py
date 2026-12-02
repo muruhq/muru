@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,13 @@ from support.daemon import daemon as daemon_fixture
 
 daemon = daemon_fixture
 
-VERSION = f"{sys.version_info[0]}.{sys.version_info[1]}"
+NUMBER = f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+# The request for this interpreter's build: a version alone means the
+# build with the GIL (issue 1113), so a free-threaded one is asked for
+# with its t.
+
+VERSION = NUMBER + ("t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "")
 
 
 def muructl() -> Path:
@@ -100,7 +107,7 @@ def test_a_version_request_on_the_command_line_is_resolved_with_uv(tmp_path: Pat
         text=True,
         check=True,
     )
-    assert probed.stdout.strip() == VERSION
+    assert probed.stdout.strip() == NUMBER
 
 
 def test_the_project_version_file_names_the_interpreter(tmp_path: Path) -> None:

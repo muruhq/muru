@@ -2,7 +2,7 @@
 //! change is stored and broadcast to watchers.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::Stream;
 use tokio::sync::broadcast;
@@ -15,6 +15,11 @@ use crate::store::{Store, StoreError};
 pub struct Events {
     store: Arc<Store>,
     sender: broadcast::Sender<Event>,
+    /// Held from an event's insert, which gives it its sequence, to its
+    /// send, so watchers receive events in sequence order (issue 1126):
+    /// one inserted later never overtakes another to a watcher, which
+    /// would drop the earlier as sent.
+    order: Arc<Mutex<()>>,
 }
 
 impl Events {
@@ -24,7 +29,12 @@ impl Events {
     /// Create the stream over a store.
     pub fn new(store: Arc<Store>) -> Self {
         let (sender, _) = broadcast::channel(Self::BACKLOG);
-        Self { store, sender }
+
+        Self {
+            store,
+            sender,
+            order: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Record an event and tell the watchers. A store failure is logged,
@@ -45,11 +55,15 @@ impl Events {
         message: &str,
         time_unix_ms: Option<u64>,
     ) {
-        match self
-            .store
-            .append_event_at(kind, subject, level, message, time_unix_ms)
-        {
-            Ok(event) => self.tell(event),
+        let appended = self.in_order(|| {
+            self.store
+                .append_event_at(kind, subject, level, message, time_unix_ms)
+                .map(Some)
+        });
+
+        match appended {
+            Ok(Some(event)) => log(&event),
+            Ok(None) => {}
             Err(error) => tracing::error!(%error, "recording an event failed"),
         }
     }
@@ -59,11 +73,11 @@ impl Events {
     /// 982). Returns whether it was new, or none when the store failed,
     /// in which case the host is not told the event is recorded.
     pub fn emit_from_host(&self, raised: &crate::store::HostEvent<'_>) -> Option<bool> {
-        let appended = self.store.append_host_event(raised);
+        let appended = self.in_order(|| self.store.append_host_event(raised));
 
         match appended {
             Ok(Some(event)) => {
-                self.tell(event);
+                log(&event);
                 Some(true)
             }
             Ok(None) => Some(false),
@@ -74,18 +88,20 @@ impl Events {
         }
     }
 
-    /// Log an event that has been recorded and hand it to the watchers.
-    fn tell(&self, event: Event) {
-        let subject = &event.subject;
-        let message = &event.message;
+    /// Record an event with `append` and hand what it recorded to the
+    /// watchers, both under the order lock.
+    fn in_order(
+        &self,
+        append: impl FnOnce() -> Result<Option<Event>, StoreError>,
+    ) -> Result<Option<Event>, StoreError> {
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        let appended = append()?;
 
-        match event.level {
-            "error" => tracing::error!(%subject, "{message}"),
-            "warning" => tracing::warn!(%subject, "{message}"),
-            _ => tracing::info!(%subject, "{message}"),
+        if let Some(event) = &appended {
+            let _ = self.sender.send(event.clone());
         }
 
-        let _ = self.sender.send(event);
+        Ok(appended)
     }
 
     /// Watch for new events from now on.
@@ -118,6 +134,18 @@ impl Events {
         };
 
         futures::stream::unfold(feed, Feed::next)
+    }
+}
+
+/// Log an event that has been recorded.
+fn log(event: &Event) {
+    let subject = &event.subject;
+    let message = &event.message;
+
+    match event.level {
+        "error" => tracing::error!(%subject, "{message}"),
+        "warning" => tracing::warn!(%subject, "{message}"),
+        _ => tracing::info!(%subject, "{message}"),
     }
 }
 
@@ -237,5 +265,55 @@ mod tests {
 
         let mut watch = Box::pin(events.watch(2500, 0));
         assert_eq!(sequences(&mut watch, 2).await, [2501, 2502]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn watchers_receive_events_from_many_threads_in_sequence_order() {
+        // Issue 1126: events emitted at once from many threads reach a
+        // watch and a raw subscriber in sequence order, so the watch,
+        // which drops what it has already passed, misses none. Each round
+        // stays within the broadcast backlog, so no receiver lags into
+        // the store, which would hide a reordering.
+
+        const THREADS: usize = 16;
+        const EACH: usize = 15;
+        let expected: Vec<u64> = (1..=(THREADS * EACH) as u64).collect();
+
+        for _ in 0..50 {
+            let events = Events::new(Arc::new(Store::in_memory().unwrap()));
+            let mut raw = events.subscribe();
+            let mut watch = Box::pin(events.watch(0, 0));
+            let count = expected.len();
+            let watched = tokio::spawn(async move { sequences(&mut watch, count).await });
+            let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+
+            let emitters: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let events = events.clone();
+                    let barrier = Arc::clone(&barrier);
+
+                    std::thread::spawn(move || {
+                        barrier.wait();
+
+                        for _ in 0..EACH {
+                            events.emit("worker.started", "shop@r1", "info", "started");
+                        }
+                    })
+                })
+                .collect();
+
+            for emitter in emitters {
+                emitter.join().unwrap();
+            }
+
+            let mut received = Vec::new();
+
+            while let Ok(event) = raw.try_recv() {
+                received.push(event.sequence);
+            }
+
+            assert_eq!(received, expected);
+            assert_eq!(watched.await.unwrap(), expected);
+        }
     }
 }

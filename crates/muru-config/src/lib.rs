@@ -8219,6 +8219,11 @@ pub struct ToolMuru {
     /// The application as module:callable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<String>,
+    /// The application the project is, for the commands that take the
+    /// project's application when none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "`[project] name`, else the entrypoint's module"))]
+    pub app: Option<String>,
     /// The interface the entrypoint speaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "auto"))]
@@ -8637,10 +8642,13 @@ fn with_daemon_hint(message: String, text: &str) -> String {
     let mut daemon = schema::top_level_keys(schema::File::Daemon);
     daemon.extend(schema::top_level_keys(schema::File::Deployment));
 
-    match table
-        .keys()
-        .find(|key| daemon.contains(*key) && !project.contains(*key))
-    {
+    // `app` is a project's key as a name and a file for apply's as a
+    // table of applications (issue 1121).
+
+    match table.iter().map(|(key, _)| key).find(|key| {
+        (daemon.contains(*key) && !project.contains(*key))
+            || (key.as_str() == "app" && table[key.as_str()].is_table())
+    }) {
         Some(key) => format!(
             "{message}\n`{key}` is a key of a file for muructl apply, and this file is read as \
              the project's settings; a file for muructl apply beside the code is named \
@@ -8887,7 +8895,21 @@ pub fn parse_muru_toml(text: &str) -> Result<ToolMuru, String> {
         return Err(INSTANCE_IS_LOCAL.to_owned());
     }
 
-    toml::from_str(text).map_err(|error| error.to_string())
+    toml::from_str(text)
+        .map_err(|error| error.to_string())
+        .and_then(checked_app)
+}
+
+/// A project's table with its `app` checked as an application name is
+/// (issue 1121).
+fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
+    match &table.app {
+        Some(app) if !valid_name(app) => Err(format!(
+            "app {app:?} is not a valid application name: lowercase letters, digits and \
+             hyphens, up to 63 characters"
+        )),
+        _ => Ok(table),
+    }
 }
 
 /// The `[tool.muru]` table of a pyproject.toml, if it has one.
@@ -8914,12 +8936,37 @@ pub fn parse_pyproject(text: &str) -> Result<Option<ToolMuru>, String> {
     }
 
     let project: Pyproject = toml::from_str(text).map_err(|error| error.to_string())?;
-    Ok(project.tool.muru)
+    project.tool.muru.map(checked_app).transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projects_app_is_checked_as_an_application_name() {
+        // Issue 1121.
+
+        let table = parse_pyproject("[tool.muru]\napp = 'welcome'\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.app.as_deref(), Some("welcome"));
+        assert_eq!(
+            parse_muru_toml("app = 'welcome'\n").unwrap().app.as_deref(),
+            Some("welcome")
+        );
+
+        for refused in [
+            parse_pyproject("[tool.muru]\napp = 'Welcome'\n").map(|_| ()),
+            parse_muru_toml("app = 'my_app'\n").map(|_| ()),
+        ] {
+            assert!(
+                refused
+                    .unwrap_err()
+                    .contains("is not a valid application name")
+            );
+        }
+    }
 
     #[test]
     fn an_error_page_template_is_compiled_when_its_table_is_checked() {
@@ -10667,7 +10714,12 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         )
         .unwrap();
         let error = load_project(&dir).unwrap_err().to_string();
-        assert!(error.contains("unknown field `app`"), "{error}");
+
+        // A project's app is a name (issue 1121), so a table of
+        // applications is the wrong type rather than an unknown key, and
+        // is still taken for a file for apply.
+
+        assert!(error.contains("expected a string"), "{error}");
         assert!(
             error.contains(
                 "`app` is a key of a file for muructl apply, and this file is read as the \

@@ -42,6 +42,34 @@ impl Python {
     }
 }
 
+/// A request as it is given to uv (issue 1113): a version, or a
+/// specifier set, alone or after `cpython` or `cpython@`, that names no
+/// build asks for the build with the GIL, which uv would otherwise choose
+/// between by patch release alone. `3.15` is given as `3.15+gil` and
+/// `>=3.12` as `>=3.12+gil`, while `3.14t`, `3.14+freethreaded`, a name
+/// alone such as `cpython`, `pypy@3.10`, an executable name, and a
+/// specifier with a wildcard, which uv reads as an executable name once a
+/// variant follows it, are given as they are.
+pub fn for_uv(request: &str) -> String {
+    let text = request.trim();
+
+    let version = text
+        .strip_prefix("cpython@")
+        .or_else(|| text.strip_prefix("cpython"))
+        .unwrap_or(text);
+
+    let plain = version.chars().any(|c| c.is_ascii_digit())
+        && version.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '<' | '>' | '=' | '~' | '!')
+        });
+
+    if plain {
+        format!("{text}+gil")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// Where a request came from, highest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
@@ -170,6 +198,31 @@ pub fn requires_python(project: &Path) -> Option<SpecifierSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_naming_no_build_asks_uv_for_the_build_with_the_gil() {
+        for (given, sent) in [
+            ("3.15", "3.15+gil"),
+            ("3", "3+gil"),
+            (">=3.12", ">=3.12+gil"),
+            (">=3.12, <3.16", ">=3.12, <3.16+gil"),
+            ("~=3.14", "~=3.14+gil"),
+            ("cpython@3.13", "cpython@3.13+gil"),
+            ("cpython3.13", "cpython3.13+gil"),
+            (" 3.13 ", "3.13+gil"),
+            ("3.14t", "3.14t"),
+            ("cpython@3.14t", "cpython@3.14t"),
+            ("3.14+freethreaded", "3.14+freethreaded"),
+            ("3.15+gil", "3.15+gil"),
+            ("cpython", "cpython"),
+            ("pypy@3.10", "pypy@3.10"),
+            ("python3", "python3"),
+            ("==3.15.*", "==3.15.*"),
+            ("any", "any"),
+        ] {
+            assert_eq!(for_uv(given), sent, "{given}");
+        }
+    }
 
     #[test]
     fn paths_and_requests_are_told_apart() {

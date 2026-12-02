@@ -137,12 +137,15 @@ impl Uv {
     }
 
     /// `uv python find REQUEST`: the interpreter matching a request, or
-    /// None when the machine has none. Never downloads.
+    /// None when the machine has none. Never downloads. A request that
+    /// names no build asks for the build with the GIL
+    /// (`interpreter::for_uv`).
     pub fn python_find(
         &self,
         request: &str,
         isolation: &Isolation,
     ) -> Result<Option<PathBuf>, UvError> {
+        let request = &crate::interpreter::for_uv(request);
         let mut command = self.command(isolation);
         command.args(["python", "find", request, "--no-project"]);
         command.env("UV_PYTHON_DOWNLOADS", "never");
@@ -168,7 +171,9 @@ impl Uv {
     }
 
     /// `uv python install REQUEST`, into the isolation's install directory.
-    /// Its output is returned for the log.
+    /// Its output is returned for the log. The request is given as
+    /// written: uv's downloads take no `+gil`, and a version that names no
+    /// build downloads the build with the GIL.
     pub fn python_install(&self, request: &str, isolation: &Isolation) -> Result<String, UvError> {
         self.run(&["python", "install", request], isolation)
     }
@@ -323,7 +328,7 @@ pub(crate) mod tests {
         assert!(
             std::fs::read_to_string(dir.path().join("calls"))
                 .unwrap()
-                .contains("python find 3.99 --no-project")
+                .contains("python find 3.99+gil --no-project")
         );
     }
 

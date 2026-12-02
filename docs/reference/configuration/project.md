@@ -12,6 +12,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `accel_redirect` | boolean | `false` | Treat an `X-Accel-Redirect` response header as an internal redirect, for the default mount and any mount that does not say otherwise. |
+| `app` | string | `[project] name`, else the entrypoint's module | The application the project is, for the commands that take the project's application when none is named. |
 | `build` | table, {ref}`[tool.muru.build] <config-project-tool-muru-build>` |  | When and how the environment is built. |
 | `bytecode` | string | `"redirect"` | Where compiled bytecode goes under the daemon. `redirect`: A writable directory of the release's own under the state directory, so nothing lands in the source tree (the default). `source`: `__pycache__` beside the source, as Python does by default; what a release with precompiled bytecode uses. `off`: No bytecode is written. |
 | `cgi_local_redirect` | boolean | `false` | Treat a 200 response with a `Location` starting with `/` and no body as an internal redirect, the CGI convention. |

@@ -3588,9 +3588,18 @@ fn app_name(project: &Path, entrypoint: &str) -> String {
     }
 }
 
-/// `[project] name` from the project's pyproject.toml, normalised as
-/// Python package names are, when it makes a valid application name.
-fn project_name(project: &Path) -> Option<String> {
+/// The application the project names (issue 1121): `app` in its
+/// settings, muru.toml's or pyproject.toml's `[tool.muru]`, else
+/// `[project] name` from its pyproject.toml, normalised as Python package
+/// names are, when it makes a valid application name. Every command that
+/// takes the project's application when none is named starts here.
+pub(crate) fn project_name(project: &Path) -> Option<String> {
+    if let Ok(Some((_, table))) = muru_config::load_project(project)
+        && let Some(app) = table.app
+    {
+        return Some(app);
+    }
+
     let text = std::fs::read_to_string(project.join("pyproject.toml")).ok()?;
     let file: toml::Table = text.parse().ok()?;
     let name = file.get("project")?.get("name")?.as_str()?;
@@ -6952,6 +6961,20 @@ mod tests {
         assert_eq!(super::app_name(project, "app:application"), "app");
         std::fs::write(project.join("pyproject.toml"), "[project]\nname = '-x-'\n").expect("write");
         assert_eq!(super::app_name(project, "app:application"), "app");
+
+        // Issue 1121: the app key names it over both, in pyproject.toml
+        // and in a muru.toml, which is read in its place.
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = 'site'\n\n[tool.muru]\napp = 'welcome'\n",
+        )
+        .expect("write");
+        assert_eq!(super::app_name(project, "app:application"), "welcome");
+        assert_eq!(super::project_name(project).as_deref(), Some("welcome"));
+
+        std::fs::write(project.join("muru.toml"), "app = 'hello'\n").expect("write");
+        assert_eq!(super::app_name(project, "app:application"), "hello");
     }
 
     /// Whether a line names a part of the design documents: a section, a

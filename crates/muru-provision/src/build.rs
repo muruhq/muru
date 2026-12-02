@@ -64,6 +64,16 @@ pub enum BuildError {
 }
 
 impl Build {
+    /// Where the environment goes, a relative target made absolute from
+    /// the working directory (issue 1134): uv would take it from its own,
+    /// the project, while muructl probes the environment and records the
+    /// build where the user named it.
+    pub fn target(&self) -> Option<PathBuf> {
+        self.target
+            .as_ref()
+            .map(|target| std::path::absolute(target).unwrap_or_else(|_| target.clone()))
+    }
+
     /// The arguments after `uv`.
     pub fn args(&self) -> Vec<String> {
         let mut args = vec!["sync".to_owned(), "--frozen".to_owned()];
@@ -91,8 +101,7 @@ impl Build {
             }
 
             if self
-                .target
-                .as_ref()
+                .target()
                 .is_some_and(|target| !target.starts_with(&self.project))
             {
                 args.push("--no-editable".to_owned());
@@ -149,7 +158,7 @@ impl Build {
 
         command.current_dir(&self.project);
 
-        if let Some(target) = &self.target {
+        if let Some(target) = self.target() {
             command.env("UV_PROJECT_ENVIRONMENT", target);
         }
 
@@ -467,6 +476,45 @@ mod tests {
             "uv sync --frozen --no-dev --compile-bytecode --extra postgres",
             "an environment inside the source keeps the project editable"
         );
+    }
+
+    #[test]
+    fn a_relative_target_is_given_to_uv_from_the_working_directory() {
+        // Issue 1134: uv runs in the project, so a relative target would
+        // land there, apart from where muructl looks for it.
+
+        let dir = tempfile::tempdir().unwrap();
+        let uv = Uv::find(Some(&crate::uv::tests::fake_uv(dir.path(), None))).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+
+        let build = Build {
+            project: PathBuf::from("/srv/shop"),
+            python: None,
+            deployment: true,
+            deps_only: false,
+            target: Some(PathBuf::from("env")),
+            extras: Vec::new(),
+            groups: Vec::new(),
+            source_builds: false,
+            compile_bytecode: true,
+        };
+
+        let command = build.command(&uv, &crate::uv::Isolation::default());
+        let given = command
+            .get_envs()
+            .find(|(name, _)| *name == "UV_PROJECT_ENVIRONMENT")
+            .and_then(|(_, value)| value);
+        assert_eq!(given, Some(cwd.join("env").as_os_str()));
+        assert_eq!(build.target(), Some(cwd.join("env")));
+
+        // Inside the project, the project stays editable.
+
+        let inside = Build {
+            project: cwd.clone(),
+            target: Some(PathBuf::from("env")),
+            ..build
+        };
+        assert!(!inside.args().contains(&"--no-editable".to_owned()));
     }
 
     #[test]
