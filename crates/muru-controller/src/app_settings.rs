@@ -81,7 +81,7 @@ pub struct AppSettings {
 
 /// The host timeouts an application sets, by their key in a `timeouts`
 /// table, in the order they are shown.
-pub const TIMEOUTS: [&str; 8] = [
+pub const TIMEOUTS: [&str; 9] = [
     "soft_timeout",
     "hard_timeout",
     "hard_drain_grace",
@@ -90,6 +90,7 @@ pub const TIMEOUTS: [&str; 8] = [
     "exit_grace",
     "loop_stall_timeout",
     "gil_stall_timeout",
+    "start_timeout",
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
@@ -152,6 +153,7 @@ impl AppSettings {
                 message.exit_grace_ms,
                 message.loop_stall_timeout_ms,
                 message.gil_stall_timeout_ms,
+                message.start_timeout_ms,
             ])
             .filter_map(|(key, ms)| Some(((*key).to_owned(), ms?)))
             .collect();
@@ -218,6 +220,7 @@ impl AppSettings {
             exit_grace_ms: timeout("exit_grace"),
             loop_stall_timeout_ms: timeout("loop_stall_timeout"),
             gil_stall_timeout_ms: timeout("gil_stall_timeout"),
+            start_timeout_ms: timeout("start_timeout"),
             memory_measure: self
                 .memory_measure
                 .map(|measure| measure.as_str().to_owned())
@@ -273,6 +276,7 @@ impl AppSettings {
             &timeouts.exit_grace,
             &timeouts.loop_stall_timeout,
             &timeouts.gil_stall_timeout,
+            &timeouts.start_timeout,
         ]) {
             if let Some(text) = text {
                 timeouts_ms.insert(
@@ -338,6 +342,7 @@ impl AppSettings {
             exit_grace: timeout("exit_grace"),
             loop_stall_timeout: timeout("loop_stall_timeout"),
             gil_stall_timeout: timeout("gil_stall_timeout"),
+            start_timeout: timeout("start_timeout"),
         });
 
         let memory = muru_config::Memory {
@@ -787,6 +792,11 @@ impl AppSettings {
             &mut request.gil_stall_timeout_ms,
             timeout("gil_stall_timeout"),
             "timeouts.gil_stall_timeout",
+        );
+        fill(
+            &mut request.start_timeout_ms,
+            timeout("start_timeout"),
+            "timeouts.start_timeout",
         );
         fill(
             &mut request.memory_soft_limit,

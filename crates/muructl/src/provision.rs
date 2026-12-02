@@ -577,18 +577,32 @@ mod tests {
         let project = dir.path().join("project");
         std::fs::create_dir(&project).unwrap();
 
-        // A uv that has a build with the GIL of 3.15 alone.
+        // A uv that has a build with the GIL of 3.15 alone, written by a
+        // shell rather than by this process (issue 1139): a test on
+        // another thread that forks while this process holds the file
+        // open for writing keeps it open in its child until that child
+        // execs, and running the script then fails with ETXTBSY.
 
         let fake = dir.path().join("uv");
-        std::fs::write(
-            &fake,
-            "#!/bin/sh\ncase \"$*\" in\n*'python find 3.15+gil'*) echo /opt/python3.15;;\n\
-             *'python find'*) echo 'error: No interpreter found' >&2; exit 2;;\nesac\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&fake, permissions).unwrap();
+        let script = "#!/bin/sh\ncase \"$*\" in\n*'python find 3.15+gil'*) echo /opt/python3.15;;\n\
+             *'python find'*) echo 'error: No interpreter found' >&2; exit 2;;\nesac\n";
+
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && /bin/chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&fake)
+            .arg(script)
+            .status()
+            .unwrap();
+
+        assert!(
+            written.success(),
+            "writing the fake uv at {}",
+            fake.display()
+        );
         let uv = muru_provision::Uv::find(Some(&fake)).unwrap();
         let uv = Some(&uv);
 

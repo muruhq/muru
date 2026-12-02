@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import sysconfig
@@ -516,5 +517,60 @@ def test_single_serves_in_the_host_process_without_forking() -> None:
         for name in ("on_load", "post_fork", "on_ready"):
             assert [line["pid"] for line in hook_lines(server, name)] == [str(host)], name
         assert hook_lines(server, "pre_fork") == []
+    finally:
+        server.stop()
+
+
+def ready_workers(log: str) -> dict[str, int]:
+    """The pid of each worker the log says is ready, by its name, the last one each."""
+
+    return {name: int(pid) for name, pid in re.findall(r"worker (\S+) \(pid (\d+)\) is ready", log)}
+
+
+def test_a_worker_is_killed_past_its_groups_start_timeout_and_started_within_it(
+    tmp_path: Path,
+) -> None:
+    # Issue 1130: the start timeout is the release's, here 1s, and a
+    # group's own, here 10s. Workers started again with post_fork taking
+    # three seconds: the default group's is killed as a failed start,
+    # the slow group's starts.
+
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", tmp_path)
+    shutil.copy(support.FIXTURES / "hooks_slow_start.py", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.muru]\nentrypoint = 'plain_wsgi:application'\nhooks = 'hooks_slow_start'\n\n"
+        "[tool.muru.timeouts]\nstart_timeout = '1s'\n\n"
+        "[tool.muru.groups.slow]\npaths = ['/info']\nprocesses = 1\n"
+        "timeouts = { start_timeout = '10s' }\n"
+    )
+    slow = tmp_path / "slow-start"
+    server = support.start(None, chdir=tmp_path, workers=1, env={"MURU_TEST_SLOW_START": str(slow)})
+
+    try:
+        ready = ready_workers(server.log())
+        assert set(ready) == {"0", "slow/0"}, server.log()
+
+        slow.touch()
+        server.mark_log()
+
+        for pid in ready.values():
+            os.kill(pid, signal.SIGKILL)
+
+        # Once the default group's worker has been given up, the file
+        # goes, so the one started in its place starts at once.
+
+        assert server.wait_for_log("did not report within the start timeout of 1 s, restarting")
+        slow.unlink()
+
+        deadline = time.monotonic() + 10
+
+        while len(ready_workers(server.log_since_mark())) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        log = server.log_since_mark()
+        again = ready_workers(log)
+        assert set(again) == {"0", "slow/0"}, log
+        assert re.findall(r"worker (\S+) \(pid \d+\) did not report", log) == ["0", "0"], log
+        assert json.loads(server.get("/info").body)["pid"] == again["slow/0"]
     finally:
         server.stop()

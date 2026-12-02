@@ -359,6 +359,12 @@ fn workers(
             given.gil_stall_timeout,
             Some(format_ms(defaults.gil_stall_timeout_ms)),
         ),
+        start_timeout: writer.one(
+            "timeouts.start_timeout",
+            request.start_timeout_ms.map(format_ms),
+            given.start_timeout,
+            Some(format_ms(defaults.start_timeout_ms)),
+        ),
         queue_timeout: writer.given("timeouts.queue_timeout", None, given.queue_timeout),
         request_deadline: writer.given("timeouts.request_deadline", None, given.request_deadline),
         body_idle_timeout: writer.given(

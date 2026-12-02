@@ -212,6 +212,7 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
         "exit_grace": "2s",
         "loop_stall_timeout": "10s",
         "gil_stall_timeout": "30s",
+        "start_timeout": "120s",
     }
     assert release["memory"] == {
         "measure": "uss",

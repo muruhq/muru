@@ -395,7 +395,7 @@ The same keys apply at `[tool.muru.groups.NAME.scaling]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `advisory` | boolean | `false` | Decide and report without acting. |
-| `churn_budget` | integer | `6` | Reaps allowed per hour per release before scale-in is suspended. |
+| `churn_budget` | integer | `6` | Reaps allowed per hour per worker group before its scale-in is suspended. |
 | `hold_after_growth` | string | `"5m"` | No scale-in this long after a scale-out. |
 | `host_idle_timeout` | string |  | How long the release's host stays once every group has scaled to zero, after which it stops too and the next request starts it again; it stays while the release runs when omitted. In the release's own scaling table. |
 | `idle_reap_after` | string | `"10m"` | A group wholly idle this long scales in without waiting for the scale-in window. |
@@ -596,6 +596,7 @@ The same keys apply at `[tool.muru.groups.NAME.timeouts]`.
 | `response_idle_timeout` | string | the host's, else `response_idle_timeout` in `[limits]` | Time a worker here may pause mid-response. |
 | `shutdown_timeout` | string | `"5s"` | How long a worker told to stop is given before it is killed, counted from when its WebSockets are closed. |
 | `soft_timeout` | string |  | How long a request may run in a worker before it is interrupted by raising `muru.RequestTimeout` in its thread, for example 30s; off when absent. |
+| `start_timeout` | string | `"120s"` | How long a start may take, at least 1s: the host loading the application, and each worker from its fork to its first report to its host, after which the worker's stacks are logged and it is killed as a failed start. |
 | `websocket_drain_grace` | string | `"0s"` | How long a worker told to stop keeps its open WebSockets before it closes them with 1001. |
 
 (config-project-tool-muru-tracing)=

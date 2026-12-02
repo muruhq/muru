@@ -35,6 +35,10 @@ pub struct Watch {
     interval: Duration,
     measures: HashMap<String, muru_config::Measure>,
     default_measure: muru_config::Measure,
+    /// Each group's start timeout, which the guard waits for a
+    /// replacement (issue 1137), and the release's for the default group.
+    starts: HashMap<String, Duration>,
+    default_start: Duration,
     owner: String,
     host_rss: Option<u64>,
     spool: Option<Spool>,
@@ -63,6 +67,17 @@ impl Watch {
                 .map(|group| (group.name.clone(), group.memory.measure))
                 .collect(),
             default_measure: spec.memory.measure,
+            starts: spec
+                .groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.name.clone(),
+                        Duration::from_millis(group.timeouts.start_timeout_ms),
+                    )
+                })
+                .collect(),
+            default_start: spec.start_timeout,
             owner,
             host_rss: None,
             spool,
@@ -179,6 +194,7 @@ impl Watch {
                 size: 0,
                 measure: "",
                 replacing: true,
+                start_timeout: self.start_timeout(&replacement.group),
             }
         }));
 
@@ -230,9 +246,18 @@ impl Watch {
                     size: size.unwrap_or(0),
                     measure,
                     replacing: false,
+                    start_timeout: self.start_timeout(&worker.group),
                 }
             })
             .collect()
+    }
+
+    /// A group's start timeout, the release's for the default group.
+    fn start_timeout(&self, group: &str) -> Duration {
+        self.starts
+            .get(group)
+            .copied()
+            .unwrap_or(self.default_start)
     }
 }
 

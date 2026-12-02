@@ -24,7 +24,9 @@ use crate::cgroup::{GUIDE, Limits, Memory};
 
 /// How long a replacement may take before the guard stops waiting for
 /// it: one that never becomes ready, as after repeated start failures,
-/// must not hold the guard for good.
+/// must not hold the guard for good. A worker's is its group's start
+/// timeout when that is longer (issue 1137), since its successor may
+/// take that long to report.
 const REPLACEMENT_WAIT: Duration = Duration::from_secs(120);
 
 /// One worker as the guard sees it.
@@ -49,6 +51,9 @@ pub struct Worker {
     /// Such a replacement is the guard's one at a time (issue 662), and
     /// the worker is otherwise left out of the guard's reckoning.
     pub replacing: bool,
+    /// How long its successor may take to report: its group's start
+    /// timeout (section 7.6).
+    pub start_timeout: Duration,
 }
 
 /// What a [`Holder`] is.
@@ -153,6 +158,8 @@ enum State {
         pid: u32,
         left_before: u64,
         since: Instant,
+        /// How long the guard waits for it before judging again.
+        wait: Duration,
         /// Whether a successor takes its place: not when its group is
         /// scaled in by it instead (issue 623), nor for an instance, which
         /// is done with once its process has gone.
@@ -244,6 +251,7 @@ impl Guard {
             pid,
             left_before,
             since,
+            wait,
             successor,
             holder,
         } = &self.state
@@ -271,7 +279,7 @@ impl Guard {
                 return Action::Nothing;
             }
 
-            if !(gone && succeeded) && now.duration_since(*since) < REPLACEMENT_WAIT {
+            if !(gone && succeeded) && now.duration_since(*since) < *wait {
                 return Action::Nothing;
             }
 
@@ -420,6 +428,7 @@ impl Guard {
                 pid: held.pid,
                 left_before: left,
                 since: now,
+                wait: REPLACEMENT_WAIT,
                 successor: false,
                 holder: Some(held.kind),
             };
@@ -456,6 +465,7 @@ impl Guard {
             pid: largest.pid,
             left_before: left,
             since: now,
+            wait: REPLACEMENT_WAIT.max(largest.start_timeout),
             successor: true,
             holder: None,
         };
@@ -706,6 +716,7 @@ mod tests {
             size,
             measure: "uss",
             replacing: false,
+            start_timeout: Duration::from_secs(120),
         }
     }
 
@@ -924,6 +935,37 @@ mod tests {
             start + REPLACEMENT_WAIT,
         );
         assert_eq!(action, Action::Nothing);
+        assert_eq!(guard.state().0, "watching");
+    }
+
+    #[test]
+    fn a_replacement_is_waited_for_as_long_as_its_group_may_take_to_start() {
+        // Issue 1137: a group whose start timeout is longer than the
+        // guard's own wait has its successor waited for that long.
+
+        let mut guard = Guard::default();
+        let start = Instant::now();
+        let slow = |index, pid, size| Worker {
+            start_timeout: Duration::from_secs(300),
+            ..worker(index, pid, size)
+        };
+        let workers = [slow(0, 10, 330 * MB), slow(1, 11, 280 * MB)];
+
+        assert!(matches!(
+            guard.check_at(reading(900 * MB), &workers, &[], 250 * MB, start),
+            Action::Replace { index: 0, .. }
+        ));
+
+        // Past the guard's own wait, the successor is still starting.
+
+        let gone = [slow(1, 11, 280 * MB)];
+        let at = |seconds| start + Duration::from_secs(seconds);
+        guard.check_at(reading(600 * MB), &gone, &[], 250 * MB, at(200));
+        assert_eq!(guard.state().0, "replacing");
+
+        // Past its group's start timeout, the guard judges again.
+
+        guard.check_at(reading(600 * MB), &gone, &[], 250 * MB, at(300));
         assert_eq!(guard.state().0, "watching");
     }
 

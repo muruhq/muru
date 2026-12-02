@@ -1885,7 +1885,7 @@ def test_a_worker_started_again_after_a_crash_is_routed_to_once_it_reports(
 def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch)
+    instance, states, sent, forks = swapping_host(tmp_path, monkeypatch, start_timeout=5)
     signals: list[tuple[int, int]] = []
     monkeypatch.setattr(os, "kill", lambda pid, signum: signals.append((pid, signum)))
     exits(monkeypatch, (states[0].pid, signal.SIGKILL))
@@ -1904,13 +1904,13 @@ def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
     # Past it, its stacks are asked for, and a moment later it is killed.
 
     started = state.started_at
-    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.1)
+    instance.check_start(state, started + 4.9)
+    assert signals == []
+    instance.check_start(state, started + 5.1)
     assert signals == [(pid, signal.SIGQUIT)]
-    instance.check_start(state, started + host.WORKER_START_TIMEOUT_SECONDS + 0.5)
+    instance.check_start(state, started + 5.5)
     assert signals == [(pid, signal.SIGQUIT)]
-    instance.check_start(
-        state, started + host.WORKER_START_TIMEOUT_SECONDS + host.START_KILL_SECONDS + 0.2
-    )
+    instance.check_start(state, started + 5 + host.START_KILL_SECONDS + 0.2)
     assert signals == [(pid, signal.SIGQUIT), (pid, signal.SIGKILL)]
 
     # Its exit is a start that failed, however long it took, and it is
@@ -1921,8 +1921,34 @@ def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(
     instance.reap()
     assert instance.start_failures[0] == 1
     assert sent[-1]["kind"] == "worker.exited" and sent[-1]["reason"] == "start_failed"
-    assert "did not report within the start timeout" in str(sent[-1]["message"])
+    assert "did not report within the start timeout of 5 s" in str(sent[-1]["message"])
     assert 0 in instance.restart_after
+
+
+def test_a_group_takes_its_own_start_timeout_else_the_releases(tmp_path: Path) -> None:
+    """Issue 1130: the start timeout is a group's own, from --group-timeouts."""
+
+    release = host.Release("plain_wsgi:application", None, host.Context(app="plain_wsgi"))
+    name, timeouts = host.parse_group_timeouts("reports=off,off,10,10,30,600")
+    assert timeouts["start_timeout"] == 600.0
+    reports = host.Group(name, 1, 1, 1, 1, **timeouts)
+    batch = host.Group("batch", 1, 1, 1, 1)
+    instance = host.Host(
+        release,
+        str(tmp_path),
+        workers=1,
+        threads=1,
+        groups=[reports, batch],
+        start_timeout=45.0,
+    )
+
+    # The default group's worker is first, then each group's in order.
+
+    assert [instance.start_timeout_of(index) for index in range(3)] == [45.0, 600.0, 45.0]
+    assert host.parse_args(["--app", "a:b", "--socket-dir", "/tmp"]).start_timeout == 120.0
+
+    with pytest.raises(argparse.ArgumentTypeError):
+        host.parse_group_timeouts("reports=off,off,10,10,30")
 
 
 # Issue 1091: a worker that fails to start names the hook or factory that

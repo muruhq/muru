@@ -5150,8 +5150,10 @@ pub struct ReleaseArgs {
     /// websocket_drain_grace (how long a stopping worker keeps its open
     /// WebSockets; 0s), exit_grace (how long a stopping worker has for its
     /// shutdown work; 2s), loop_stall (replace an ASGI worker whose event
-    /// loop stalls this long; 10s) or gil_stall (replace a worker in
-    /// which no thread has run Python for this long; 30s). Repeatable.
+    /// loop stalls this long; 10s), gil_stall (replace a worker in which
+    /// no thread has run Python for this long; 30s) or start (how long
+    /// the application may take to load, and a worker to start; 120s).
+    /// Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_host_timeout)]
     pub(crate) timeouts: Vec<(String, Duration)>,
 
@@ -5631,12 +5633,13 @@ fn parse_host_timeout(text: &str) -> Result<(String, Duration), String> {
         "exit_grace",
         "loop_stall",
         "gil_stall",
+        "start",
     ]
     .contains(&name)
     {
         return Err(format!(
             "{name:?} is not a host timeout name: soft, hard, hard_drain_grace, shutdown, \
-             websocket_drain_grace, exit_grace, loop_stall or gil_stall"
+             websocket_drain_grace, exit_grace, loop_stall, gil_stall or start"
         ));
     }
 
@@ -5758,6 +5761,7 @@ impl ReleaseArgs {
             exit_grace_ms: timeout_ms(&self.timeouts, "exit_grace"),
             loop_stall_timeout_ms: timeout_ms(&self.timeouts, "loop_stall"),
             gil_stall_timeout_ms: timeout_ms(&self.timeouts, "gil_stall"),
+            start_timeout_ms: timeout_ms(&self.timeouts, "start"),
             memory_measure: memory_setting(&self.memory, "measure").unwrap_or_default(),
             memory_soft_limit: memory_setting(&self.memory, "soft_limit")
                 .and_then(|text| muru_config::parse_size(&text).ok()),
@@ -7457,7 +7461,7 @@ pub struct AppSetArgs {
 
     /// A host timeout as NAME=DURATION, as deploy --timeout takes it:
     /// soft, hard, hard_drain_grace, shutdown, websocket_drain_grace,
-    /// exit_grace, loop_stall or gil_stall. Repeatable.
+    /// exit_grace, loop_stall, gil_stall or start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_host_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -7561,6 +7565,7 @@ impl AppSetArgs {
             exit_grace_ms: timeout("exit_grace"),
             loop_stall_timeout_ms: timeout("loop_stall"),
             gil_stall_timeout_ms: timeout("gil_stall"),
+            start_timeout_ms: timeout("start"),
             memory_measure: memory_setting(&self.memory, "measure").unwrap_or_default(),
             memory_soft_limit: memory_setting(&self.memory, "soft_limit")
                 .and_then(|text| muru_config::parse_size(&text).ok()),

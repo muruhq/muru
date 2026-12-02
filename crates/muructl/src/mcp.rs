@@ -1450,7 +1450,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "set_app_settings",
-            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
+            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},

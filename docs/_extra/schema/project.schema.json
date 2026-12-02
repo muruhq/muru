@@ -1246,7 +1246,7 @@
         },
         "churn_budget": {
           "default": 6,
-          "description": "Reaps allowed per hour per release before scale-in is suspended.",
+          "description": "Reaps allowed per hour per worker group before its scale-in is suspended.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -2009,6 +2009,11 @@
         },
         "soft_timeout": {
           "description": "How long a request may run in a worker before it is interrupted by raising `muru.RequestTimeout` in its thread, for example 30s; off when absent.",
+          "type": "string"
+        },
+        "start_timeout": {
+          "default": "120s",
+          "description": "How long a start may take, at least 1s: the host loading the application, and each worker from its fork to its first report to its host, after which the worker's stacks are logged and it is killed as a failed start.",
           "type": "string"
         },
         "websocket_drain_grace": {

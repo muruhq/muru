@@ -38,10 +38,6 @@ use crate::store::Store;
 mod detouring;
 mod previewing;
 
-/// How long a release may take from its host starting to every worker
-/// listening (section 9.1 startup timeout, provisional).
-const START_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// How long requests in flight on a drained release may take to finish
 /// before its workers are stopped anyway (section 9.5 drain_timeout).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2104,7 +2100,7 @@ async fn wait_for_host(
     let waited: Result<(), String> = async {
         if !gates.is_empty() {
             tokio::select! {
-                held = host.wait_held(START_TIMEOUT) => held.map_err(|error| format!("{error:#}"))?,
+                held = host.wait_held(release.spec.load_timeout()) => held.map_err(|error| format!("{error:#}"))?,
                 () = cancel(cancelled) => return Err("its start was cancelled".to_owned()),
             }
 
@@ -2126,7 +2122,7 @@ async fn wait_for_host(
         context.set_state(release, ReleaseState::Warming, "waiting for the workers");
 
         tokio::select! {
-            ready = host.wait_ready(START_TIMEOUT) => ready.map_err(|error| format!("{error:#}")),
+            ready = host.wait_ready(release.spec.ready_timeout()) => ready.map_err(|error| format!("{error:#}")),
             () = cancel(cancelled) => Err("its start was cancelled".to_owned()),
         }
     }
@@ -9863,6 +9859,7 @@ impl Daemon {
             exit_grace: Duration::from_millis(spec.timeouts.exit_grace_ms),
             loop_stall_timeout: Duration::from_millis(spec.timeouts.loop_stall_timeout_ms),
             gil_stall_timeout: Duration::from_millis(spec.timeouts.gil_stall_timeout_ms),
+            start_timeout: Duration::from_millis(spec.timeouts.start_timeout_ms),
             memory: spec.memory.clone(),
             cgroup: self
                 .cgroup
@@ -14610,6 +14607,23 @@ impl Daemon {
                 interval = interval.min(spec.memory.check_interval_ms);
             }
 
+            // Issue 1137: a worker's successor may take its group's start
+            // timeout to report, which the guard waits for.
+
+            let start_timeout = |group: &str| {
+                spec.as_ref().map_or(Duration::from_secs(120), |spec| {
+                    let timeouts = spec
+                        .groups
+                        .iter()
+                        .find(|candidate| candidate.name == group)
+                        .map_or(spec.timeouts.clone(), |candidate| {
+                            candidate.timeouts.resolve(&spec.timeouts)
+                        });
+
+                    Duration::from_millis(timeouts.start_timeout_ms)
+                })
+            };
+
             for worker in &running.status {
                 let policy = spec
                     .as_ref()
@@ -14639,6 +14653,7 @@ impl Daemon {
                     size: size.unwrap_or(0),
                     measure,
                     replacing: false,
+                    start_timeout: start_timeout(&worker.group),
                 });
             }
 
@@ -14658,6 +14673,7 @@ impl Daemon {
                     size: 0,
                     measure: "",
                     replacing: true,
+                    start_timeout: start_timeout(&replacement.group),
                 });
             }
         }

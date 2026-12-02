@@ -254,12 +254,13 @@ shutdown_timeout = "5s"
 exit_grace = "2s"
 loop_stall_timeout = "10s"
 gil_stall_timeout = "30s"
+start_timeout = "120s"
 ```
 
 A [worker group](worker-groups.md#timeouts-memory-and-recycling-per-group) can
-set the soft, hard, hard drain grace, loop stall and GIL stall timeouts
-for itself, so that a group of slow paths has long ones while the rest
-of the application keeps short ones.
+set the soft, hard, hard drain grace, loop stall, GIL stall and start
+timeouts for itself, so that a group of slow paths has long ones while
+the rest of the application keeps short ones.
 
 Set the hard timeout above the edge's `deadline`, so that a slow request
 is answered 504 by the edge first and only a request that never returns
@@ -279,12 +280,46 @@ one that crashed, a replacement and a worker a scale-out adds each
 listen on a socket of their own, and the edge is given that socket only
 then, so no request waits on a worker that is still starting.
 
-A worker that has not said it is ready within 120 seconds of its start,
-the time a release is given to start, has its threads' stacks written to
-the log and is killed, with a `worker.exited` event whose reason is
-`start_failed`. It is started again, and counts as a failed start, as a
-worker that exits as it starts does: three in a row stop the release,
-or give up a worker of an [optional group](worker-groups.md).
+A worker that has not said it is ready within the start timeout,
+counted from its fork, has its threads' stacks written to the log and is
+killed, with a
+`worker.exited` event whose reason is `start_failed`. It is started
+again, and counts as a failed start, as a worker that exits as it starts
+does: three in a row stop the release, or give up a worker of an
+[optional group](worker-groups.md).
+
+The start timeout also bounds a release's start. `muructl run`,
+`muructl serve` and the daemon wait for a release's workers to be ready
+for the longest start timeout of the release and of its groups that are
+not optional, from its host's start, and the release fails to start if
+they are not. A release with `before_fork` commands is given its start
+timeout to load the application before the commands run, and the same
+again for its workers once the commands have passed.
+
+| Name | Default | Measured | When it fires |
+| --- | --- | --- | --- |
+| `start` | 120s | from the worker's fork to its first report | the worker is killed as a failed start |
+
+```
+muructl run app:application --timeout start=5m
+muructl serve --timeout start=5m
+muructl deploy shop /srv/shop --timeout start=5m
+```
+
+It is `start_timeout` in a `timeouts` table, at least 1 second. A group
+whose application imports slowly can have a longer one than the rest:
+
+```toml
+[tool.muru.timeouts]
+start_timeout = "5m"
+
+[tool.muru.groups.reports]
+paths = ["/reports"]
+timeouts = { start_timeout = "10m" }
+```
+
+A `before_fork` command has its own timeout, and a managed server's
+instances have their readiness timeout.
 
 ## Stopping a worker
 
