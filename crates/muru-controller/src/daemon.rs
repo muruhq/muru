@@ -14607,6 +14607,23 @@ impl Daemon {
                 interval = interval.min(spec.memory.check_interval_ms);
             }
 
+            // Issue 1137: a worker's successor may take its group's start
+            // timeout to report, which the guard waits for.
+
+            let start_timeout = |group: &str| {
+                spec.as_ref().map_or(Duration::from_secs(120), |spec| {
+                    let timeouts = spec
+                        .groups
+                        .iter()
+                        .find(|candidate| candidate.name == group)
+                        .map_or(spec.timeouts.clone(), |candidate| {
+                            candidate.timeouts.resolve(&spec.timeouts)
+                        });
+
+                    Duration::from_millis(timeouts.start_timeout_ms)
+                })
+            };
+
             for worker in &running.status {
                 let policy = spec
                     .as_ref()
@@ -14636,6 +14653,7 @@ impl Daemon {
                     size: size.unwrap_or(0),
                     measure,
                     replacing: false,
+                    start_timeout: start_timeout(&worker.group),
                 });
             }
 
@@ -14655,6 +14673,7 @@ impl Daemon {
                     size: 0,
                     measure: "",
                     replacing: true,
+                    start_timeout: start_timeout(&replacement.group),
                 });
             }
         }
