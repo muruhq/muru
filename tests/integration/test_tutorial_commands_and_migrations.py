@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -108,7 +109,9 @@ def test_the_commands_and_migrations_tutorial(tmp_path: Path) -> None:
         assert "3      migrate     r2       gate:before_fork" in runs, runs
         assert "gate migrate before_fork passed" in text(daemon, "release", "show", "catalog@r2")
         shutil.copy(CATALOG / "broken" / "0003_restock.sql", project / "migrations")
-        failed = text(daemon, "deploy", "catalog", str(project), check=False)
+        failed = text(
+            daemon, "deploy", "catalog", str(project), "--python", sys.executable, check=False
+        )
         assert "muru: error: the before_fork gate migrate exited with status 1 after" in failed, (
             failed
         )

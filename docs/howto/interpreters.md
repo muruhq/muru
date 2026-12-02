@@ -78,8 +78,9 @@ request fails with a message saying uv is needed. Install uv, or set
 
 `muructl run` is a build, then a serve. A project with a `uv.lock` and no
 `.venv` is built on the first run, with `uv sync --frozen` into its own
-`.venv`, given the interpreter request the project makes, and uv's lines
-show on the terminal:
+`.venv`, asking for the build with the GIL when the project's
+`.python-version` names a version alone, and uv's lines show on the
+terminal:
 
 ```
 muru: no environment for this project, building .venv with uv sync --frozen --python 3.13+gil

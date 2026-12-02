@@ -170,12 +170,12 @@ impl Uv {
         })
     }
 
-    /// `uv python install REQUEST`, into the isolation's install directory,
-    /// a request that names no build asking for the build with the GIL
-    /// (`interpreter::for_uv`). Its output is returned for the log.
+    /// `uv python install REQUEST`, into the isolation's install directory.
+    /// Its output is returned for the log. The request is given as
+    /// written: uv's downloads take no `+gil`, and a version that names no
+    /// build downloads the build with the GIL.
     pub fn python_install(&self, request: &str, isolation: &Isolation) -> Result<String, UvError> {
-        let request = crate::interpreter::for_uv(request);
-        self.run(&["python", "install", &request], isolation)
+        self.run(&["python", "install", request], isolation)
     }
 
     /// A command for uv with the isolation applied, quiet and uncoloured
