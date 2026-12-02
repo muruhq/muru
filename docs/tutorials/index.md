@@ -12,7 +12,10 @@ first-wsgi-app
 asgi-websockets
 deploy-and-roll-back
 first-canary
+developing-behind-a-daemon
+a-new-python-version
 commands-and-migrations
+a-background-service
 from-gunicorn
 first-django-site
 scaling-under-load
@@ -20,4 +23,5 @@ responding-to-traffic
 a-slow-request
 debugging-a-page
 two-sites-on-one-node
+serving-in-a-container
 ```

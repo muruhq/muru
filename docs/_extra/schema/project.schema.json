@@ -1,5 +1,42 @@
 {
   "$defs": {
+    "Binding": {
+      "anyOf": [
+        {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/BindingTable",
+          "description": "The table form."
+        }
+      ],
+      "description": "Where a place is in one way of running, an entry of a `[places]` table of bindings: the directory as a string, or a table."
+    },
+    "BindingTable": {
+      "additionalProperties": false,
+      "description": "The table form of a place's binding.",
+      "properties": {
+        "create": {
+          "$ref": "#/$defs/Create",
+          "description": "Whether the directory is made when it is missing, in place of what the declaration says."
+        },
+        "mode": {
+          "description": "The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
     "BorrowedThreads": {
       "additionalProperties": false,
       "description": "The table form of a mount's threads.",
@@ -210,9 +247,9 @@
         },
         "env": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables for this command alone, over the release's, with `{name}` where an input's value goes.",
+          "description": "Environment variables for this command alone, over the release's. A value is text, a secret reference, a place or a template, as in any `env` table, or `{ input = \"NAME\" }`, an input's value; a template takes `${input:NAME}` too.",
           "type": "object"
         },
         "every_start": {
@@ -233,7 +270,7 @@
           "type": "object"
         },
         "run": {
-          "description": "The program and its arguments, run without a shell, with `{name}` where an input's value goes; `python` is the release's interpreter.",
+          "description": "The program and its arguments, run without a shell; `python` is the release's interpreter. Each argument is a template: `${input:NAME}` is an input's value, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`.",
           "items": {
             "type": "string"
           },
@@ -270,6 +307,86 @@
       ],
       "description": "A count given as a number or as a word such as `auto`."
     },
+    "Create": {
+      "description": "Whether Muru makes a named place's directory when it is missing.",
+      "oneOf": [
+        {
+          "const": "no",
+          "description": "Nothing is made, and a missing directory stops the start.",
+          "type": "string"
+        },
+        {
+          "const": "dir",
+          "description": "The directory alone is made; its parent must exist.",
+          "type": "string"
+        },
+        {
+          "const": "parents",
+          "description": "The directory and every missing directory above it are made.",
+          "type": "string"
+        }
+      ]
+    },
+    "Declaration": {
+      "anyOf": [
+        {
+          "description": "The default: a place reference such as `media:reports`, or a relative path in the source.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DeclarationTable",
+          "description": "The table form."
+        }
+      ],
+      "description": "A place a project declares, an entry of `[tool.muru.places]`: its default as a string, or a table, where `{}` declares a place with no default, which every way of running must bind."
+    },
+    "Declaration2": {
+      "anyOf": [
+        {
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DeclarationTable2",
+          "description": "The table form."
+        }
+      ],
+      "description": "A var a project declares, an entry of `[tool.muru.vars]`: its value as a string, or a table, where `{}` declares a var with no value, which every way of running must set."
+    },
+    "DeclarationTable": {
+      "additionalProperties": false,
+      "description": "The table form of a place's declaration.",
+      "properties": {
+        "create": {
+          "$ref": "#/$defs/Create",
+          "default": "no",
+          "description": "Whether the directory is made when it is missing."
+        },
+        "default": {
+          "description": "The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound.",
+          "type": "string"
+        },
+        "mode": {
+          "description": "The permissions of each directory that is made, as an octal number such as 0o750.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "what the umask leaves"
+        }
+      },
+      "type": "object"
+    },
+    "DeclarationTable2": {
+      "additionalProperties": false,
+      "description": "The table form of a var's declaration.",
+      "properties": {
+        "default": {
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "EnvValue": {
       "anyOf": [
         {
@@ -279,9 +396,21 @@
         {
           "$ref": "#/$defs/SecretValue",
           "description": "A secret reference."
+        },
+        {
+          "$ref": "#/$defs/PlaceValue",
+          "description": "The absolute path of a place."
+        },
+        {
+          "$ref": "#/$defs/TemplateValue",
+          "description": "A value built from places and other variables."
+        },
+        {
+          "$ref": "#/$defs/InputValue",
+          "description": "The value of an input of the command whose table this is."
         }
       ],
-      "description": "A value in an `[env]` table: the text itself, or a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`."
+      "description": "A value in an `[env]` table: the text itself, a reference to a secret in a store, delivered as the variable or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the path of a place (issue 1030), a template built from places and other variables (issue 1031) or, in a command's table alone, the value of one of its inputs (issue 1039). Each table form is a struct of its own with its own key, so another form is added as another variant."
     },
     "ErrorOverride": {
       "additionalProperties": false,
@@ -323,7 +452,7 @@
           "type": "string"
         },
         "template": {
-          "description": "A template the edge renders, with `{status}`, `{title}`, `{reason}`, `{description}`, `{request_id}`, `{retry_after}`, `{host}` and `{path}` filled in.",
+          "description": "A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied.",
           "type": "string"
         }
       },
@@ -487,6 +616,20 @@
           "type": "string"
         }
       ]
+    },
+    "InputValue": {
+      "additionalProperties": false,
+      "description": "An input in the `env` table of a command: the variable is given the value the run has for the input, which may be a secret one.",
+      "properties": {
+        "input": {
+          "description": "The input's name, one the command declares.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input"
+      ],
+      "type": "object"
     },
     "InstanceMemory": {
       "additionalProperties": false,
@@ -782,6 +925,20 @@
       ],
       "description": "A mount's own threads: a fixed pool, `threads = 4`, or a reserved minimum that borrows threads of the shared pool up to a maximum, `threads = { reserved = 2, max = 6 }`."
     },
+    "PlaceValue": {
+      "additionalProperties": false,
+      "description": "A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.",
+      "properties": {
+        "place": {
+          "description": "The place, as `NAME` or `NAME:SUBDIR`: one the project declares or a binding defines, or `data`, `media`, `uploads`, `static` or `source`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "place"
+      ],
+      "type": "object"
+    },
     "Preload": {
       "description": "Whether the application is imported in the host before forking.",
       "oneOf": [
@@ -945,6 +1102,11 @@
           "description": "What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone).",
           "type": "string"
         },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with.",
+          "type": "boolean"
+        },
         "compression": {
           "default": true,
           "description": "Whether responses are compressed; `false` is `--no-compression`. Not used by a detour, whose responses the daemon's edge compresses.",
@@ -985,6 +1147,20 @@
           "$ref": "#/$defs/RunPort",
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
+        },
+        "pass_env": {
+          "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "places": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          },
+          "description": "Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`.",
+          "type": "object"
         },
         "port": {
           "$ref": "#/$defs/RunPort",
@@ -1048,6 +1224,13 @@
         "tracing": {
           "$ref": "#/$defs/Tracing",
           "description": "Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's."
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1063,7 +1246,7 @@
         },
         "churn_budget": {
           "default": 6,
-          "description": "Reaps allowed per hour per release before scale-in is suspended.",
+          "description": "Reaps allowed per hour per worker group before its scale-in is suspended.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -1243,6 +1426,11 @@
           "description": "Whether `/status` is served on the admin port.",
           "type": "boolean"
         },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything the container has.",
+          "type": "boolean"
+        },
         "compression": {
           "default": true,
           "description": "Whether responses are compressed.",
@@ -1357,6 +1545,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "pass_env": {
+          "description": "Variables of the container's environment that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "places": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Binding"
+          },
+          "description": "Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`.",
+          "type": "object"
+        },
         "preload": {
           "default": "auto",
           "description": "Whether the application is imported before the workers are forked: `auto`, `true` or `false`.",
@@ -1460,6 +1662,13 @@
           "default": "uploads",
           "description": "The uploads part, never served, a relative one taken from the data directory.",
           "type": "string"
+        },
+        "vars": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1474,7 +1683,7 @@
           "type": "boolean"
         },
         "command": {
-          "description": "The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. `{index}` is the instance's index and `{run_dir}` its own directory under the runtime directory.",
+          "description": "The program and its arguments, run without a shell. A bare name is found on `PATH`, and a relative path with a directory in it is taken from `cwd`. Each argument is a template: `${service:index}` is the instance's index and `${service:run_dir}` its own directory under the runtime directory, beside `${place:NAME}` and `${env:NAME}`; `$$` is a `$`.",
           "items": {
             "type": "string"
           },
@@ -1493,7 +1702,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/EnvValue"
           },
-          "description": "Environment variables: a value, or a secret reference resolved each time an instance starts. `{index}` and `{run_dir}` are filled in a value as in `command`.",
+          "description": "Environment variables: a value, a secret reference resolved each time an instance starts, a place or a template, which takes `${service:index}` and `${service:run_dir}` as `command` does.",
           "type": "object"
         },
         "group": {
@@ -1731,6 +1940,20 @@
       ],
       "type": "object"
     },
+    "TemplateValue": {
+      "additionalProperties": false,
+      "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
+      "properties": {
+        "template": {
+          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "template"
+      ],
+      "type": "object"
+    },
     "Timeouts": {
       "additionalProperties": false,
       "description": "The `[timeouts]` table of a release or a `[tool.muru]` table: the timeouts the host enforces on its workers, and the four the edge enforces on a request the release serves, which are otherwise the virtual host's or the daemon's `[limits]`.",
@@ -1788,6 +2011,11 @@
           "description": "How long a request may run in a worker before it is interrupted by raising `muru.RequestTimeout` in its thread, for example 30s; off when absent.",
           "type": "string"
         },
+        "start_timeout": {
+          "default": "120s",
+          "description": "How long a start may take, at least 1s: the host loading the application, and each worker from its fork to its first report to its host, after which the worker's stacks are logged and it is killed as a failed start.",
+          "type": "string"
+        },
         "websocket_drain_grace": {
           "default": "0s",
           "description": "How long a worker told to stop keeps its open WebSockets before it closes them with 1001.",
@@ -1832,6 +2060,11 @@
       "description": "Treat an `X-Accel-Redirect` response header as an internal redirect, for the default mount and any mount that does not say otherwise.",
       "type": "boolean"
     },
+    "app": {
+      "description": "The application the project is, for the commands that take the project's application when none is named.",
+      "type": "string",
+      "x-default": "`[project] name`, else the entrypoint's module"
+    },
     "build": {
       "$ref": "#/$defs/Build",
       "description": "When and how the environment is built."
@@ -1868,7 +2101,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/EnvValue"
       },
-      "description": "Environment variables for the workers: a value, or a secret reference resolved when the release starts.",
+      "description": "Environment variables for the workers: a value, a secret reference resolved when the release starts, a place, whose absolute path the variable is given, or a template built from places and other variables.",
       "type": "object"
     },
     "error_override": {
@@ -1984,6 +2217,13 @@
       "description": "Mounts by name.",
       "type": "object"
     },
+    "places": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Declaration"
+      },
+      "description": "The directories the application needs besides its source and its data directory, by name: a default as a place reference such as `media:reports` or a relative path in the source, a table with `default`, `create` and `mode`, or `{}` for a place every way of running must bind. `NAME:SUBDIR` names one in `sendfile_roots`, a static entry's `dir` and an `env` value, and the application is given `MURU_PLACE_NAME`.",
+      "type": "object"
+    },
     "preload": {
       "$ref": "#/$defs/Preload",
       "default": "auto",
@@ -2077,6 +2317,13 @@
       "default": false,
       "description": "Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for.",
       "type": "boolean"
+    },
+    "vars": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Declaration2"
+      },
+      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
+      "type": "object"
     }
   },
   "title": "The project's [tool.muru] table",

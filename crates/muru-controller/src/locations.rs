@@ -250,24 +250,14 @@ pub fn check_socket_room(sockets: &std::path::Path) -> Result<(), String> {
 }
 
 impl Locations {
-    /// Check the run directory before anything binds a socket under it.
-    /// It must be absolute, since the workers and the edge bind their
-    /// sockets by the paths they are given wherever they run, and short
-    /// enough that the longest socket path under it is within the
-    /// platform's limit. No path under it carries a name, so a directory
-    /// that passes here never fails later for what a release is called.
+    /// Check the run directory before anything binds a socket under it:
+    /// it must be short enough that the longest socket path under it is
+    /// within the platform's limit. No path under it carries a name, so a
+    /// directory that passes here never fails later for what a release is
+    /// called. A relative one was made absolute when it was resolved
+    /// (issue 1026), so it is its absolute length that is checked.
     pub fn check_run_dir(&self) -> Result<(), String> {
-        let run = &self.run.path;
-
-        if run.is_relative() {
-            return Err(format!(
-                "the run directory {} is a relative path; --run-dir or MURU_RUN_DIR must be \
-                 absolute",
-                run.display()
-            ));
-        }
-
-        check_socket_room(run)
+        check_socket_room(&self.run.path)
     }
 
     /// Resolve every location for the given options and environment.
@@ -319,13 +309,15 @@ impl Locations {
             || default_cache(mode, home.as_deref()),
         );
 
-        // A relative state, config, log or cache directory is taken from
-        // where the command runs, and made absolute here: a release's host
-        // starts in the release's source, where the relative path to the
-        // runtime library under the state directory would not resolve. The
-        // run directory is refused instead (check_run_dir).
+        // A relative location an option gives is taken from where the
+        // command runs, and made absolute here: a release's host starts in
+        // the release's source, where the relative path to the runtime
+        // library under the state directory would not resolve, and the
+        // workers and the edge bind their sockets by the paths they are
+        // given wherever they run. A variable's value is absolute already,
+        // since muructl makes it so as it starts (issue 1026).
 
-        let [state, config, logs, cache] = [state, config, logs, cache].map(absolute);
+        let [state, config, run, logs, cache] = [state, config, run, logs, cache].map(absolute);
 
         // A configuration directory holds the file; a file is used as is.
 
@@ -556,6 +548,40 @@ fn pick(
 }
 
 /// The location with its path made absolute against the working directory.
+/// The variables that name a location (section 13.8), which muructl makes
+/// absolute as it starts.
+pub const LOCATION_VARIABLES: [&str; 5] = [
+    "MURU_STATE_DIR",
+    "MURU_CACHE_DIR",
+    "MURU_LOG_DIR",
+    CONFIG_VARIABLE,
+    "MURU_RUN_DIR",
+];
+
+/// The location variables whose value is a relative path, each with the
+/// absolute path it names from the directory the process runs in, for
+/// muructl to set back in its environment as it starts, before any thread
+/// exists (issue 1026): every later reader, and every process started with
+/// that environment, a development run's host, workers and commands among
+/// them, then sees one path wherever it runs. `read` gives a variable's
+/// value. An empty value means the default and is left alone.
+pub fn relative_location_variables(
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, PathBuf)> {
+    LOCATION_VARIABLES
+        .into_iter()
+        .filter_map(|variable| {
+            let value = PathBuf::from(read(variable).filter(|value| !value.is_empty())?);
+
+            if value.is_absolute() {
+                return None;
+            }
+
+            Some((variable, std::path::absolute(&value).ok()?))
+        })
+        .collect()
+}
+
 fn absolute(location: Location) -> Location {
     Location {
         path: std::path::absolute(&location.path).unwrap_or(location.path),
@@ -655,7 +681,8 @@ fn default_state(mode: Mode, home: Option<&std::path::Path>) -> PathBuf {
 /// The user state location (section 13.8, issue 849): where a user's own
 /// daemon keeps its state, `MURU_STATE_DIR` when it is set, whoever runs,
 /// root included. `muructl run` keeps each project's data and static
-/// directories under it, never in the project.
+/// directories under it, never in the project. The variable is read as it
+/// is: muructl makes a relative value absolute as it starts (issue 1026).
 pub fn user_state() -> PathBuf {
     env::var_os("MURU_STATE_DIR")
         .filter(|value| !value.is_empty())
@@ -832,11 +859,11 @@ mod tests {
     }
 
     #[test]
-    fn relative_directories_are_made_absolute_but_the_run_directory_is_not() {
+    fn relative_directories_are_made_absolute_the_run_directory_too() {
         let options = Options {
             state_dir: Some(PathBuf::from("muru/state")),
             cache_dir: Some(PathBuf::from("muru/cache")),
-            run_dir: Some(PathBuf::from("muru/run")),
+            run_dir: Some(PathBuf::from("r")),
             ..Options::default()
         };
         let locations = Locations::resolve(&options);
@@ -845,7 +872,36 @@ mod tests {
         assert_eq!(locations.state.path, here.join("muru/state"));
         assert_eq!(locations.cache.path, here.join("muru/cache"));
         assert_eq!(locations.state.rule, "option");
-        assert!(locations.check_run_dir().is_err());
+        assert_eq!(locations.run.path, here.join("r"));
+        assert_eq!(locations.run.rule, "option");
+
+        // The check is of the absolute path's length.
+
+        assert_eq!(
+            locations.check_run_dir(),
+            check_socket_room(&here.join("r"))
+        );
+    }
+
+    #[test]
+    fn relative_location_variables_are_given_their_absolute_paths() {
+        let here = env::current_dir().unwrap();
+
+        let set = |variable: &str| match variable {
+            "MURU_STATE_DIR" => Some("muru/state".into()),
+            "MURU_RUN_DIR" => Some("r".into()),
+            "MURU_LOG_DIR" => Some("/var/log/muru".into()),
+            "MURU_CACHE_DIR" => Some("".into()),
+            _ => None,
+        };
+
+        assert_eq!(
+            relative_location_variables(set),
+            vec![
+                ("MURU_STATE_DIR", here.join("muru/state")),
+                ("MURU_RUN_DIR", here.join("r")),
+            ]
+        );
     }
 
     #[test]

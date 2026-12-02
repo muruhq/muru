@@ -158,3 +158,9 @@ Issues 484 (the design and its map), 485 (the decisions), 486 and 487
 `muructl run`) and 491 (liveness). ADR 0090 is the restart policy, ADR
 0014 managed HTTP server releases. Section 9.17 of the specification
 has the details fixed by the implementation, and section 1.3 the line.
+
+The `{index}` and `{run_dir}` placeholders are superseded by
+[ADR 0098](0098-every-placeholder-is-a-typed-reference-and-a-command-line-is-a-template.md):
+they are `${service:index}` and `${service:run_dir}`, and every argument
+of a service's command and every address it is probed at is a template.
+The rest stands.

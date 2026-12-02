@@ -15,7 +15,7 @@ before_fork = true
 
 [tool.muru.commands.add-product]
 description = "Add a product, or change its price"
-run = ["python", "manage.py", "add", "{name}", "{price}"]
+run = ["python", "manage.py", "add", "${input:name}", "${input:price}"]
 inputs.name = { required = true, description = "The product's name" }
 inputs.price = { default = "1.00", pattern = "[0-9]+[.][0-9][0-9]" }
 

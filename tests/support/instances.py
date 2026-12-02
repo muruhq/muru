@@ -24,12 +24,19 @@ def label() -> str:
     return os.environ.get(LABEL_VARIABLE, "")
 
 
-def labelled_ids(wanted: str) -> set[str]:
-    """The IDs of the registry entries with the label: a directory listing
+# The test each registry entry of the session was first seen after, by
+# the entry's ID, so that the session's end can name the test that left
+# an entry (issue 1036).
+
+MADE_BY: dict[str, str] = {}
+
+
+def labelled_records(wanted: str) -> dict[str, dict[str, Any]]:
+    """The registry records with the label, by ID: a directory listing
     and a small read for each entry, so the check after every test costs
     next to nothing when nothing was started."""
 
-    found = set()
+    found: dict[str, dict[str, Any]] = {}
 
     try:
         entries = list(server.user_registry().iterdir())
@@ -46,9 +53,15 @@ def labelled_ids(wanted: str) -> set[str]:
             continue
 
         if record.get("label") == wanted:
-            found.add(entry.name)
+            found[entry.name] = record
 
     return found
+
+
+def labelled_ids(wanted: str) -> set[str]:
+    """The IDs of the registry entries with the label."""
+
+    return set(labelled_records(wanted))
 
 
 def muructl(*arguments: str) -> dict[str, Any] | None:
@@ -78,10 +91,13 @@ def muructl(*arguments: str) -> dict[str, Any] | None:
 def leftovers(
     wanted: str, new: set[str], allow_detached: bool
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """The instances among `new` still running, or detached unless that is
-    allowed, and every orphan with the label. What an instance that has
-    just gone leaves is given a moment to go too, as a host does once it
-    sees its run has ended."""
+    """The instances among `new` that still have an entry, whether running,
+    detached unless that is allowed, or stale, and every orphan with the
+    label. A stale entry is one whose owner was killed before it could
+    remove it, which a test that kills an instance on purpose removes
+    itself (issue 1036). What an instance that has just gone leaves is
+    given a moment to go too, as a host does once it sees its run has
+    ended."""
 
     deadline = time.monotonic() + 3
 
@@ -91,7 +107,10 @@ def leftovers(
             row
             for row in answer.get("instances", [])
             if row.get("id") in new
-            and (row["state"] == "running" or (row["state"] == "detached" and not allow_detached))
+            and (
+                row["state"] in ("running", "stale")
+                or (row["state"] == "detached" and not allow_detached)
+            )
         ]
         orphans = answer.get("orphans", [])
 
@@ -145,14 +164,29 @@ def end(rows: list[dict[str, Any]], wanted: str) -> None:
     muructl("prune", "--label", wanted, "--yes", "--grace", "2s")
 
 
-def sweep(wanted: str) -> dict[str, Any] | None:
+def sweep(wanted: str) -> tuple[dict[str, Any] | None, list[str]]:
     """Prune everything with the label at the end of the session,
-    detached instances included, and say what was found."""
+    detached instances included, and say what was found: the prune's
+    answer, and a line for each entry it removed with the entry's ID,
+    kind, state, directory and the test it was first seen after."""
 
     if not wanted or server.muructl_path() is None:
-        return None
+        return None, []
 
-    return muructl("prune", "--label", wanted, "--detached", "--yes", "--grace", "2s")
+    records = labelled_records(wanted)
+    answer = muructl("prune", "--label", wanted, "--detached", "--yes", "--grace", "2s")
+    lines = []
+
+    for removed in (answer or {}).get("removed", []):
+        record = records.get(removed["id"], {})
+        directory = record.get("state_dir") or record.get("run_dir") or "no directory recorded"
+        test = MADE_BY.get(removed["id"], "no test: it was not there after any test")
+        lines.append(
+            f"{removed['kind']} {removed['id']} ({removed['state']}, pid {record.get('pid')}) "
+            f"at {directory}, left by {test}"
+        )
+
+    return answer, lines
 
 
 def pids_of(socket: Path) -> set[int]:

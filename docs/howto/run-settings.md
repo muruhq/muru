@@ -36,6 +36,8 @@ toolbar = true                  # the debug toolbar on HTML pages
 tracing = true                  # tracing with wrapture, for runs alone
 timestamps = true               # the full UTC time in front of every line
 env_file = ".env"               # variables the run starts with
+clean_env = true                # start the application from a clean environment
+pass_env = ["DATABASE_URL"]     # what a clean environment lets through
 data_dir = "/srv/shop-dev"      # the data directory, kept between runs
 ```
 
@@ -43,8 +45,10 @@ In a `muru.toml` the same keys go in a `[run]` table at the top level.
 Each key is a flag of `muructl run`, named in snake case and taking the
 same values; `compression = false` stands for `--no-compression`,
 `--no-toolbar` turns a table's `toolbar = true` off for one run,
-`--no-tracing` turns a table's `tracing` off for one run, and
-`--no-timestamps` turns a table's `timestamps = true` off for one run. With
+`--no-tracing` turns a table's `tracing` off for one run,
+`--no-timestamps` turns a table's `timestamps = true` off for one run,
+and `--no-clean-env` turns a table's `clean_env = true` off for one run.
+`pass_env` is `--pass-env NAME`, repeated for each name. With
 the table above, `muructl run` on its own is the whole command in place
 of:
 
@@ -110,8 +114,9 @@ dashboard = "off"
 
 Beside the `[run]` table it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
-which come before the project's, and [`tracing`](tracing.md#tracing-on-one-machine),
-which takes the place of the project's. Any other key is refused with a
+which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
+which takes the place of the project's, a [`[places]`](#named-places)
+table and a [`[vars]`](#named-values) table. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -213,8 +218,9 @@ GREETING="line one\nline two"
 
 A line that cannot be read stops the run, naming the file and the line
 number. The file's values override `[tool.muru.env]`, which overrides
-the environment `muructl run` was started with. The file is read when
-the run starts, so a change to it takes a restart.
+the environment `muructl run` was started with, or what a [clean
+environment](#a-clean-environment) lets through of it. The file is read
+when the run starts, so a change to it takes a restart.
 
 `muructl run --print-config` shows the file as the layer it came from
 and names the variables it sets, without their values:
@@ -229,6 +235,87 @@ env_file = ".env"    # [run] in ./muru.local.toml
 
 `muructl check --env-file FILE` reads the same format, for settings the
 import needs. `muructl deploy` and `muructl serve` do not read one.
+
+## A clean environment
+
+A run passes the environment of the shell that started it on to the
+application, for convenience: a project runs with nothing to list. With
+`clean_env = true` the application starts from a clean environment
+instead, and `pass_env` lists the variables of the shell it is given.
+This is the recommended way to set a project up:
+
+```toml
+[tool.muru.run]
+clean_env = true
+pass_env = ["DATABASE_URL", "SENTRY_DSN", "AWS_*"]
+```
+
+The application's host and workers, the project's commands and its
+services then start with:
+
+1. `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, every variable that
+   begins `LC_`, `TZ` and `TMPDIR`, each when the shell has it;
+
+2. the variables `pass_env` names, a name ending in `*` standing for
+   every variable that begins with it;
+
+3. what the project declares in `[tool.muru.env]`, and the run's `.env`
+   file over it;
+
+4. what [Muru sets](../reference/environment-variables.md).
+
+A later item takes precedence over an earlier one. Nothing else of the
+shell reaches them, so the project states what it takes from outside
+and runs as it does under a daemon, which starts every release this
+way (see [variables from outside the
+project](environment.md#variables-from-outside-the-project) for the
+daemon's side).
+
+`muru.local.toml` may set `clean_env` for this machine, and its
+`pass_env` is added to the project's, for what one developer's tools
+need:
+
+```toml
+# muru.local.toml
+[run]
+pass_env = ["SSH_AUTH_SOCK", "PYDEVD_*"]
+```
+
+`--clean-env` turns the setting on for one run, `--no-clean-env` turns
+a file's setting off, and `--pass-env NAME` adds a name and may be
+repeated.
+
+- A name that begins `MURU_`, and `*` alone, are refused when the run
+  starts. A name the shell does not hold passes nothing.
+
+- `pass_env` without `clean_env` changes nothing, and `--print-config`
+  says the list is not applied.
+
+- A [template](environment.md#templates) that refers to a variable of
+  the shell with `${env:NAME}` is refused at start unless `pass_env`
+  names the variable.
+
+- `muructl` itself keeps the environment it was started with:
+  `MURU_STATE_DIR`, uv's settings and a proxy for a download are read
+  as before, and a build, the reload, HTTPS and `muructl debug attach`
+  are not changed.
+
+The run says so when it starts, and `--print-config` shows both
+settings with the lists joined:
+
+```text
+clean environment: 4 variables passed by pass_env
+```
+
+```text
+[run]
+clean_env = true    # [tool.muru.run] in ./pyproject.toml
+pass_env = ["DATABASE_URL", "SENTRY_DSN", "AWS_*", "SSH_AUTH_SOCK", "PYDEVD_*"]    # [tool.muru.run] in ./pyproject.toml, then [run] in ./muru.local.toml
+```
+
+Under a clean environment [`muructl debug
+inspect`](debugging.md#inspect) shows the value of each variable that
+was passed.
 
 ## The data directory
 
@@ -245,6 +332,13 @@ which a database could otherwise be committed from by mistake. The run
 prints where they are when it starts, and `muructl status` shows them
 while it runs.
 
+A relative `MURU_STATE_DIR` is taken from the directory the command runs
+in, so `MURU_STATE_DIR=muru/state muructl run` in a project keeps the
+run's directories in `muru/state` there, and the application and every
+command the run starts see the same absolute path. The same variable in
+a shell names a different place after a `cd`, as `MURU_CACHE_DIR`,
+`MURU_LOG_DIR` and `MURU_RUN_DIR` do.
+
 `--data-dir DIR`, or `data_dir` in the run table or `muru.local.toml`,
 puts the data directory somewhere else, a relative one in the project;
 the static directory stays in the run's own. The run reads it at start,
@@ -252,14 +346,83 @@ so a change takes a restart. A project's command run with no run up,
 `muructl command run` or `muructl exec`, reads `data_dir` from the run
 table and `muru.local.toml` too, and uses the same directory.
 
+## Named places
+
+The directories a project declares in `[tool.muru.places]` are
+[named places](places.md), and a run says where each is on this
+machine. `[tool.muru.run.places]` in the project's file gives every
+checkout a directory in the project, `[places]` in `muru.local.toml`
+replaces it for this machine, and `--place NAME=DIR` replaces both for
+one run:
+
+```toml
+# pyproject.toml
+[tool.muru.places]
+datasets = {}
+
+[tool.muru.run.places]
+datasets = "tests/sample-datasets"
+```
+
+```toml
+# muru.local.toml
+[places]
+datasets = "/Volumes/research/datasets"
+```
+
+```
+muructl run --place datasets=/tmp/datasets
+```
+
+A relative path in the run table is taken from the project, one in
+`muru.local.toml` from that file's directory and one given to `--place`
+from the directory the command runs in. The run table is committed, so
+an absolute path there is refused. The run prints each place when it
+starts and gives the application `MURU_PLACE_DATASETS`. A run with a
+place that has no default and no binding does not start, and says which
+place to bind.
+
+## Named values
+
+The values a project declares in `[tool.muru.vars]` are [named
+values](environment.md#named-values), and a run may set each for this
+machine. `[tool.muru.run.vars]` in the project's file sets one for
+every checkout, `[vars]` in `muru.local.toml` replaces it for this
+machine, and `--var NAME=VALUE` replaces both for one run:
+
+```toml
+# pyproject.toml
+[tool.muru.vars]
+queue = "shop-default"
+broker = {}
+
+[tool.muru.run.vars]
+broker = "redis://localhost:6379/0"
+```
+
+```toml
+# muru.local.toml
+[vars]
+broker = "redis://localhost:6380/0"
+```
+
+```
+muructl run --var queue=shop-experiment
+```
+
+The run prints each value when it starts. A run with a value that is
+declared as `{}` and set nowhere does not start, and says which value
+to set.
+
 ## What wins
 
 Highest first: a flag, then `muru.local.toml`, then `[tool.muru.run]`,
 then the defaults. Lists add across the layers, so `hosts` in the table,
 `hosts` in the local file and `--host` on the command line are all
-served; the reload patterns and the access log excludes add the same way.
+served; the reload patterns, the access log excludes and `pass_env` add
+the same way.
 A boolean a file turns on has a flag to turn it off for one run:
-`--no-reload`, `--no-https` and `--no-https-only`.
+`--no-reload`, `--no-https`, `--no-https-only` and `--no-clean-env`.
 
 ## Services
 

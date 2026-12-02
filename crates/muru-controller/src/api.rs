@@ -1034,13 +1034,42 @@ impl Admin for Service {
             })
             .unwrap_or_default();
 
+        let listing = spec
+            .as_ref()
+            .map(|spec| release_listing(&request.app, &id, spec, &self.handle))
+            .unwrap_or_default();
+
+        // Issue 1053: its command lines, as written and as far as a dry
+        // run resolves them. A managed server whose command would be
+        // refused when it is prepared would not start, which refuses the
+        // deploy; a service or a command that would fail at start does
+        // not fail the release, and is said under its line.
+
+        let commands = spec
+            .as_ref()
+            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle))
+            .unwrap_or_default();
+
+        for command in &commands {
+            if command.kind == crate::command_plan::SERVER && !command.error.is_empty() {
+                refusals.push(format!(
+                    "the server's command would be refused when its instances start: {}",
+                    command.error
+                ));
+            }
+        }
+
         Ok(Response::new(pb::DeployPlan {
+            commands,
+            places: listing.places,
+            vars: listing.vars,
+            named_error: listing.error,
             metadata: spec
                 .as_ref()
                 .map(|spec| spec.metadata.clone())
                 .unwrap_or_default(),
             app: request.app.clone(),
-            release: id,
+            release: id.clone(),
             new_app: app.is_none(),
             description: spec.as_ref().map(config::describe).unwrap_or_default(),
             settings: spec
@@ -1059,7 +1088,7 @@ impl Admin for Service {
                 .unwrap_or_default(),
             env: spec
                 .as_ref()
-                .map(|spec| planned_env(&request.app, spec, &self.handle))
+                .map(|spec| planned_env(&request.app, &id, spec, &self.handle))
                 .unwrap_or_default(),
             builds: spec.as_ref().is_some_and(|spec| spec.build.builds),
             serving: app.and_then(|app| app.current).unwrap_or_default(),
@@ -1464,7 +1493,16 @@ impl Admin for Service {
             .store
             .release(&request.app, &request.release)
             .map_err(not_found)?;
-        Ok(Response::new(release_message(release, &self.handle)))
+
+        // Issue 1054: one release in full has its places and vars, as a
+        // start would resolve them now.
+
+        let listing = release_listing(&release.app, &release.id, &release.spec, &self.handle);
+        let mut message = release_message(release, &self.handle);
+        message.places = listing.places;
+        message.vars = listing.vars;
+        message.named_error = listing.error;
+        Ok(Response::new(message))
     }
 
     async fn wait_release(
@@ -2345,11 +2383,18 @@ impl Admin for Service {
         } else {
             request.limit as usize
         };
-        let events = self
-            .handle
-            .store
-            .events_after(request.after, limit)
-            .map_err(internal)?;
+        let store = &self.handle.store;
+
+        // The newest when a count of them is asked for, as a log's tail
+        // reads; otherwise the first after the sequence, to page forward.
+
+        let events = if request.last > 0 {
+            store.events_latest(request.after, request.last as usize)
+        } else {
+            store.events_after(request.after, limit)
+        }
+        .map_err(internal)?;
+
         Ok(Response::new(pb::ListEventsResponse {
             events: events.into_iter().map(event_message).collect(),
         }))
@@ -2361,33 +2406,15 @@ impl Admin for Service {
         &self,
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
-        // Subscribe first, then read the backlog, so nothing between the
-        // two is missed; duplicates are filtered by sequence.
-
-        let live = self.handle.events.subscribe();
-        let backlog = self
+        let request = request.into_inner();
+        let watch = self
             .handle
-            .store
-            .events_after(request.into_inner().after, 1000)
-            .map_err(internal)?;
-        let last = backlog.last().map_or(0, |event| event.sequence);
+            .events
+            .watch(request.after, request.last as usize);
+        let stream =
+            tokio_stream::StreamExt::map(watch, |event| event.map(event_message).map_err(internal));
 
-        let first = tokio_stream::iter(backlog.into_iter().map(|event| Ok(event_message(event))));
-        let rest = futures::stream::unfold((live, last), |(mut live, last)| async move {
-            loop {
-                match live.recv().await {
-                    Ok(event) if event.sequence > last => {
-                        let next = event.sequence;
-                        return Some((Ok(event_message(event)), (live, next)));
-                    }
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return None,
-                }
-            }
-        });
-        let stream: EventStream = Box::pin(tokio_stream::StreamExt::chain(first, rest));
-        Ok(Response::new(stream))
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn debug(
@@ -2458,7 +2485,23 @@ impl Admin for Service {
             answered => answered.map_err(Status::failed_precondition)?,
         };
 
+        // Issue 1054: inspect leads with the release's places and vars
+        // as a start would resolve them now.
+
+        let listing = if request.op == "inspect" {
+            self.handle
+                .store
+                .release(&request.app, &release)
+                .map(|found| release_listing(&found.app, &found.id, &found.spec, &self.handle))
+                .unwrap_or_default()
+        } else {
+            crate::places::Listing::default()
+        };
+
         Ok(Response::new(pb::DebugResponse {
+            places: listing.places,
+            vars: listing.vars,
+            named_error: listing.error,
             workers: answered
                 .into_iter()
                 .map(|reply| pb::WorkerDebug {
@@ -3774,6 +3817,7 @@ impl Admin for Service {
                     .map_err(internal)?,
             );
             layers.extend(config::route_layers(&self.handle.store, &document, &limits));
+            layers.extend(named_layers(&document, &self.handle));
             (attributions, layers)
         } else {
             (Vec::new(), Vec::new())
@@ -3956,7 +4000,9 @@ impl Service {
 
             if let Action::SetAppIdentity { app, .. }
             | Action::SetAppPriority { app, .. }
-            | Action::SetAppData { app, .. } = &change.action
+            | Action::SetAppData { app, .. }
+            | Action::SetAppPlaces { app, .. }
+            | Action::SetAppVars { app, .. } = &change.action
                 && !prepared.apps.contains(app)
                 && !prepared.settings.iter().any(|kept| &kept.name == app)
                 && let Ok(kept) = store.app(app)
@@ -3993,6 +4039,12 @@ impl Service {
                         uploads_dir.as_deref(),
                     )
                     .map(|()| "set".to_owned()),
+                Action::SetAppPlaces { app, places } => {
+                    store.set_app_places(app, places).map(|()| "set".to_owned())
+                }
+                Action::SetAppVars { app, vars } => {
+                    store.set_app_vars(app, vars).map(|()| "set".to_owned())
+                }
                 Action::Deploy {
                     app,
                     id,
@@ -4035,6 +4087,7 @@ impl Service {
         crate::places::prepare_release(
             &self.handle.info.locations.state.path,
             store,
+            &self.handle.info.shared.read().expect("shared poisoned"),
             app,
             id,
             spec,
@@ -4376,7 +4429,9 @@ impl Service {
                         kept.media_dir.as_deref(),
                         kept.uploads_dir.as_deref(),
                     )
-                });
+                })
+                .and_then(|()| store.set_app_places(&kept.name, &kept.places))
+                .and_then(|()| store.set_app_vars(&kept.name, &kept.vars));
 
             if let Err(why) = restored {
                 tracing::warn!(%why, "restoring {} after a failed apply failed", kept.name);
@@ -5162,18 +5217,37 @@ fn shared_counts(
 /// never by value, with where each comes from: what it declares, then
 /// what the daemon would pass on, through the code a start uses. Under
 /// another user, `HOME`, `USER` and `LOGNAME` are that user's and so are
-/// Muru's rather than the daemon's.
-fn planned_env(app: &str, spec: &crate::model::ReleaseSpec, handle: &Handle) -> Vec<pb::DeployEnv> {
+/// Muru's rather than the daemon's. A template (section 8.7.1) is the
+/// exception to never by value: it is given as written with the value
+/// it has now, which holds no secret, or why it has none.
+fn planned_env(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> Vec<pb::DeployEnv> {
+    let templates = planned_templates(app, id, spec, handle);
+
     let mut planned: Vec<pb::DeployEnv> = spec
         .env
         .iter()
         .map(|entry| pb::DeployEnv {
+            template: entry.template.clone().unwrap_or_default(),
+            value: match templates.get(&entry.name) {
+                Some(Ok(value)) => value.clone(),
+                _ => String::new(),
+            },
+            error: match templates.get(&entry.name) {
+                Some(Err(error)) => error.clone(),
+                _ => String::new(),
+            },
             name: entry.name.clone(),
             secret: match (&entry.secret_store, &entry.secret_key) {
                 (Some(store), Some(key)) => format!("{store}/{key}"),
                 _ => String::new(),
             },
             as_file: entry.as_file,
+            place: entry.place.clone().unwrap_or_default(),
             layer: spec
                 .layers
                 .0
@@ -5215,6 +5289,158 @@ fn planned_env(app: &str, spec: &crate::model::ReleaseSpec, handle: &Handle) -> 
         }
     }));
     planned
+}
+
+/// Section 8.7.1: the value each template of a planned release has now,
+/// or why it has none, resolved as a start resolves it but for the
+/// secrets, which no template may refer to, and the interpreter of an
+/// environment that is not built yet, for which the release's own
+/// stands.
+fn planned_templates(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> BTreeMap<String, Result<String, String>> {
+    if spec.env.iter().all(|entry| entry.template.is_none()) {
+        return BTreeMap::new();
+    }
+
+    let identity = planned_identity(app, handle);
+    let places = crate::places::release_places(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.shared.read().expect("shared poisoned"),
+        app,
+        id,
+        spec,
+        None,
+    );
+    let place = |variable: &str, place: &str| places.env_value(&spec.source, variable, place);
+
+    // The variables with a value as written, and those that are places.
+
+    let env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .filter_map(|entry| {
+            match (&entry.place, &entry.value) {
+                (Some(reference), _) => place(&entry.name, reference).ok(),
+                (None, Some(value)) if entry.template.is_none() => Some(value.clone()),
+                _ => None,
+            }
+            .map(|value| (entry.name.clone(), value))
+        })
+        .collect();
+
+    let pass_env = handle
+        .info
+        .pass_env
+        .read()
+        .expect("pass_env poisoned")
+        .clone();
+    let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
+    let base = crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity);
+
+    crate::commands::template_values(
+        &env,
+        &spec.env,
+        &crate::commands::Interpreter {
+            python: &spec.python,
+            runtime: None,
+            pycache: None,
+            bytecode,
+            base: Some(&base),
+            places: &places.variables(),
+        },
+        app,
+        id,
+        &spec.source,
+        &places.of(&spec.source),
+    )
+    .into_iter()
+    .collect()
+}
+
+/// Issue 1053: the command lines a planned release would run, resolved
+/// against what its processes would start with now: the daemon's base,
+/// the release's variables that are text, a place or a template with a
+/// value, and what Muru sets, its secrets left out (`command_plan`).
+fn planned_commands(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> Vec<pb::PlannedCommand> {
+    if spec.http.is_none() && spec.services.is_empty() && spec.commands.is_empty() {
+        return Vec::new();
+    }
+
+    let identity = planned_identity(app, handle);
+    let places = crate::places::release_places(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.shared.read().expect("shared poisoned"),
+        app,
+        id,
+        spec,
+        None,
+    );
+
+    // The variables with a value as written, those that are places and
+    // the templates that have a value now.
+
+    let mut env: Vec<(String, String)> = spec
+        .env
+        .iter()
+        .filter(|entry| entry.template.is_none())
+        .filter_map(|entry| {
+            match crate::commands::given(entry, &spec.source, &places) {
+                Ok(crate::commands::Given::Value(value)) => Some(value),
+                _ => None,
+            }
+            .map(|value| (entry.name.clone(), value))
+        })
+        .collect();
+
+    env.extend(
+        planned_templates(app, id, spec, handle)
+            .into_iter()
+            .filter_map(|(name, value)| value.ok().map(|value| (name, value))),
+    );
+
+    let pass_env = handle
+        .info
+        .pass_env
+        .read()
+        .expect("pass_env poisoned")
+        .clone();
+    let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
+    let base = crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity);
+    let env = crate::commands::environment(
+        env,
+        &crate::commands::Interpreter {
+            python: &spec.python,
+            runtime: None,
+            pycache: None,
+            bytecode,
+            base: Some(&base),
+            places: &places.variables(),
+        },
+        app,
+        id,
+        &spec.source,
+    );
+
+    crate::command_plan::planned(
+        spec,
+        &crate::command_plan::Context {
+            env: &env,
+            places: &places,
+            source: &spec.source,
+            layers: &spec.layers.0,
+        },
+    )
 }
 
 /// Section 10.9: whom a release of the application would run as, as a
@@ -5469,6 +5695,73 @@ fn surge_short(surge: Option<&crate::budget::Surge>) -> String {
         .and_then(|surge| surge.short)
         .map_or("", crate::budget::Short::as_str)
         .to_owned()
+}
+
+/// Issue 1054: a line for each place and var of each release the
+/// exported document holds, with its value as a start would resolve it
+/// now and its layer, as for its settings, and the note that says when
+/// a change is taken.
+fn named_layers(document: &muru_config::Document, handle: &Handle) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    for (app, table) in &document.app {
+        for id in table.release.keys() {
+            let Ok(release) = handle.store.release(app, id) else {
+                continue;
+            };
+
+            let listing = release_listing(app, id, &release.spec, handle);
+
+            if !listing.error.is_empty() {
+                lines.push(format!(
+                    "{app}@{id}: its places and vars cannot be resolved now: {}",
+                    listing.error
+                ));
+            }
+
+            for place in &listing.places {
+                lines.push(format!(
+                    "{app}@{id}: place {} = {} ({})",
+                    place.name,
+                    place.value,
+                    crate::places::described(place, true)
+                ));
+            }
+
+            for var in &listing.vars {
+                lines.push(format!(
+                    "{app}@{id}: var {} = {:?} ({})",
+                    var.name,
+                    var.value,
+                    crate::places::described(var, false)
+                ));
+            }
+        }
+    }
+
+    if !lines.is_empty() {
+        lines.push(crate::places::LISTING_NOTE.to_owned());
+    }
+
+    lines
+}
+
+/// A release's places and vars as a start would resolve them now, with
+/// the layer of each (issue 1054).
+fn release_listing(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+) -> crate::places::Listing {
+    crate::places::release_listing(
+        &handle.info.locations.state.path,
+        &handle.store,
+        &handle.info.shared.read().expect("shared poisoned"),
+        app,
+        id,
+        spec,
+    )
 }
 
 fn release_message(release: Release, handle: &Handle) -> pb::Release {
@@ -5735,6 +6028,9 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
             })
             .collect(),
         initial_processes: release.spec.initial_processes,
+        places: Vec::new(),
+        vars: Vec::new(),
+        named_error: String::new(),
         detected_interface,
         websockets,
     }

@@ -98,8 +98,11 @@ story so far:
 
 ```
      2 09:53:52 info     release.created      hello@r1                 from /Users/you/site/v1
-     3 09:53:52 info     release.ready        hello@r1                 1 workers ready in 0.1 s
+     3 09:53:52 info     release.ready        hello@r1                 1 worker ready in 0.1 s
      4 09:53:52 notice   traffic.switched     hello@r1                 traffic moved to the release
+     5 09:53:52 info     release.loaded       hello@r1                 the host loaded the application in 1 ms before the fork
+     6 09:53:52 info     worker.started       hello@r1                 worker 0 started as pid 77689
+     7 09:53:52 info     worker.ready         hello@r1                 worker 0 (pid 77689) is ready
 ```
 
 ## A release that fails
@@ -138,7 +141,7 @@ muructl logs hello@r2
 ```
 
 ```
-muru.host[77760]: cannot load app:application: KeyError: 'GREETING'
+2026-11-02T09:54:10.418Z muru.host[77760]: cannot load app:application: KeyError: 'GREETING'
 ```
 
 A deploy only moves traffic once every worker of the new release is
@@ -177,11 +180,11 @@ the old one finished the requests it had and stopped taking more.
 `muructl release list hello` now shows `r3` serving and `r1` retained:
 
 ```
-RELEASE                  STATE      SERVING  WORKERS          SOURCE
-hello@r3                 ready      yes      1 (1x4)          /Users/you/site/v3
-hello@r2                 failed              - (1x4)          /Users/you/site/v2
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+hello@r3                 ready      yes      1 (1x4)          -                 4.9MB /Users/you/site/v3
+hello@r2                 failed              - (1x4)          -                 4.9MB /Users/you/site/v2
                          the host exited with exit status: 1 before its workers were ready: cannot load app:application: KeyError: 'GREETING'
-hello@r1                 retained            1 (1x4)          /Users/you/site/v1
+hello@r1                 retained            1 (1x4)          -                 4.9MB /Users/you/site/v1
                          warm until 10:24 UTC; a rollback to it is instant
 ```
 
@@ -213,6 +216,12 @@ muructl deployment export
 ```
 
 ```toml
+# Muru desired state: muructl 1.0.0 on my-mac, 2026-11-02T09:57:41Z, state version 59.
+# Applying this file to the daemon it came from changes nothing.
+
+[app.hello]
+serving = "r1"
+
 [app.hello.release.r1]
 source = "/Users/you/site/v1"
 entrypoint = "app:application"
@@ -223,6 +232,8 @@ threads = 4
 sync_threads = 8
 concurrency = 1000
 preload = "auto"
+max_surge = 1
+max_unavailable = 0
 ```
 
 Kept in version control, a file like this can be applied to a daemon
@@ -253,14 +264,18 @@ running.
 
 ## Clean up
 
-Stop the loop with Ctrl-C, then stop the daemon and everything it runs:
+Stop the loop with Ctrl-C. Remove the application, with its releases
+and its data directory, then stop the daemon and everything it runs:
 
 ```
+muructl app remove hello --data --yes
 muructl daemon stop --shutdown
 ```
 
-The state store remembers `hello` and its releases, so the next
-`muructl daemon start` serves `r1` again.
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
+Keep the `site` directory: [your first canary](first-canary.md) deploys
+its releases again.
 
 ## From here
 

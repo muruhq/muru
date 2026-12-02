@@ -59,7 +59,7 @@ def test_a_release_starts_from_a_clean_environment(tmp_path: Path) -> None:
         # A managed server, the same.
 
         daemon.muructl("drain", "shop@r1")
-        command = [sys.executable, "server.py", "--bind", "{bind}"]
+        command = [sys.executable, "server.py", "--bind", "${server:bind}"]
         deployed = daemon.muructl(
             "deploy",
             "legacy",
@@ -75,5 +75,25 @@ def test_a_release_starts_from_a_clean_environment(tmp_path: Path) -> None:
         seen = json.loads(daemon.request("/").body)
         assert seen["env"]["INHERITED_ONLY"] is None
         assert seen["env"]["PASSED_ON"] == "by name"
+
+        # Issue 1053: a deploy's plan shows the server's command as
+        # written and as a dry run resolves it, its address left for the
+        # start, and refuses one that would be refused when it starts.
+
+        server = ["deploy", "legacy", str(LEGACY), "--server", "generic", "--stop-signal", "TERM"]
+        server += ["--dry-run", "--"]
+        planned = daemon.muructl(*server, *command, "--name", "${env:PASSED_ON}").stdout
+        assert (
+            f"  server command {sys.executable} server.py --bind ${{server:bind}} --name "
+            "${env:PASSED_ON} (deploy flags)\n"
+            f"      now {sys.executable} server.py --bind ${{server:bind}} --name 'by name'\n"
+            "          (${server:bind} is each instance's socket, given at start)\n"
+        ) in planned, planned
+        refused = daemon.muructl(*server, *command, "${env:INHERITED_ONLY}", check=False)
+        assert refused.returncode == 1, refused.stdout
+        assert (
+            "the server's command would be refused when its instances start: command: the "
+            'argument "${env:INHERITED_ONLY}" refers to ${env:INHERITED_ONLY}, which is not set'
+        ) in refused.stdout, refused.stdout
     finally:
         daemon.stop()

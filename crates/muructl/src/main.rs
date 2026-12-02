@@ -9,6 +9,7 @@
 
 mod admin;
 mod browser;
+mod clean_env;
 mod daemon_config;
 mod daemon_reset;
 mod dashboard;
@@ -62,8 +63,6 @@ use muru_controller::logs::Logs;
 
 use crate::run_admin::{HostLink, RunState, SharedHostLink};
 
-/// How long a host may take to get its workers listening.
-const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the watcher looks for changes.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// What --reload watches by default; --reload-include adds to it.
@@ -325,13 +324,27 @@ enum Command {
 
     /// Show or follow the daemon's events.
     Events {
-        /// Keep printing events as they happen.
+        /// Keep printing events as they happen, after the newest or
+        /// every one after --after.
         #[arg(long, short)]
         follow: bool,
 
-        /// Start after this sequence number.
-        #[arg(long, default_value = "0")]
-        after: u64,
+        /// List forward from after this sequence number, the oldest kept
+        /// with 0, instead of the newest events.
+        #[arg(long)]
+        after: Option<u64>,
+
+        /// How many events to show: the newest, or with --after the
+        /// first after it. Followed with --after, every event after it
+        /// is shown.
+        #[arg(
+            long,
+            short = 'n',
+            default_value = "200",
+            value_name = "COUNT",
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        lines: u32,
 
         #[command(flatten)]
         socket: admin::SocketArgs,
@@ -707,11 +720,12 @@ struct RunArgs {
     /// header_read (30s), body_idle (60s), response_idle (60s),
     /// keep_alive (20s) or keep_alive_proxy (75s) at the edge; soft
     /// (off), hard (off), hard_drain_grace (10s), shutdown (5s),
-    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s) or
-    /// gil_stall (30s) in the host, which interrupts a request that runs past the soft
-    /// timeout and replaces a worker whose request runs past the hard
-    /// timeout, whose event loop stalls past loop_stall, or in which no
-    /// thread has run Python for gil_stall. Repeatable.
+    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s),
+    /// gil_stall (30s) or start (120s) in the host, which interrupts a
+    /// request that runs past the soft timeout, replaces a worker whose
+    /// request runs past the hard timeout, whose event loop stalls past
+    /// loop_stall, or in which no thread has run Python for gil_stall,
+    /// and kills a worker that has not started within start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -856,6 +870,26 @@ struct RunArgs {
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
 
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
+    /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
+    /// what Muru sets, in place of everything this command was started
+    /// with.
+    #[arg(long, conflicts_with = "no_clean_env")]
+    clean_env: bool,
+
+    /// Pass everything this command was started with on to the
+    /// application for this run, over a run table or muru.local.toml that
+    /// sets clean_env.
+    #[arg(long)]
+    no_clean_env: bool,
+
+    /// A variable a clean environment lets through, by name, or a name
+    /// with a * suffix such as 'AWS_*', added to pass_env in the run
+    /// table and muru.local.toml. Repeatable.
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pass_env: Vec<String>,
+
     /// Print the settings the run would use, each with where it came
     /// from, in the shape of the project's file, and exit.
     #[arg(long)]
@@ -953,6 +987,20 @@ struct RunArgs {
     /// directory, kept between runs and never in the project).
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Where one of the project's named places is, as NAME=DIR, over
+    /// [tool.muru.run.places] and the [places] table of muru.local.toml;
+    /// a relative DIR is taken from the directory the command runs in,
+    /// and NAME:SUBDIR names a directory in another place. Repeatable.
+    #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
+    places: Vec<(String, String)>,
+
+    /// The value of one of the project's named values, as NAME=VALUE,
+    /// over [tool.muru.run.vars] and the [vars] table of
+    /// muru.local.toml; in VALUE, ${place:NAME} is a place's path,
+    /// ${var:NAME} another named value and $$ a dollar sign. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = parse_var_setting)]
+    vars: Vec<(String, String)>,
 
     /// Edge-to-worker link: unix (sockets in a run directory) or tcp
     /// (loopback ports from --tcp-base-port), the latter for experiments.
@@ -1257,6 +1305,23 @@ fn main() -> anyhow::Result<()> {
     // taken while nothing but this thread runs (issue 606).
 
     muru_common::title::reserve();
+
+    // Section 13.8 (issue 1026): a location variable with a relative value
+    // names a place from the directory this command runs in, and is set
+    // back as that absolute path, so everything that reads it later, here
+    // and in every process started with this environment, means one place
+    // wherever it runs.
+
+    for (variable, path) in
+        muru_controller::locations::relative_location_variables(|name| std::env::var_os(name))
+    {
+        // SAFETY: no other thread exists yet; the runtime is built after
+        // this, and nothing above starts a thread.
+
+        unsafe {
+            std::env::set_var(variable, path);
+        }
+    }
 
     // A panic is reported as one of Muru's lines, stamped in a log file
     // as every other line there is (section 11.8).
@@ -1683,9 +1748,10 @@ fn main() -> anyhow::Result<()> {
         Command::Events {
             follow,
             after,
+            lines,
             socket,
             output,
-        } => runtime.block_on(admin::events(follow, after, socket, output.json)),
+        } => runtime.block_on(admin::events(follow, after, lines, socket, output.json)),
         Command::Logs(args) => runtime.block_on(async move {
             match args.command.clone() {
                 Some(admin::LogsCommand::Reopen {
@@ -1738,6 +1804,8 @@ fn main() -> anyhow::Result<()> {
     // MESSAGE: CAUSE`, on a terminal as elsewhere (issue 777), with the
     // time in front only where Muru's lines carry it (section 11.8: a
     // file such as daemon.log, or --timestamps), or a JSON record.
+
+    let result = result.map_err(admin::told_of_own_instance);
 
     match result {
         Err(error) if json => {
@@ -1801,13 +1869,14 @@ pub(crate) fn parse_timeout(text: &str) -> Result<(String, Duration), String> {
         "exit_grace",
         "loop_stall",
         "gil_stall",
+        "start",
     ]
     .contains(&name)
     {
         return Err(format!(
             "{name:?} is not a timeout name: queue, deadline, header_read, body_idle, \
              response_idle, keep_alive, keep_alive_proxy, soft, hard, hard_drain_grace, \
-             shutdown, websocket_drain_grace, exit_grace, loop_stall or gil_stall"
+             shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall or start"
         ));
     }
     Ok((name.to_owned(), muru_config::parse_duration(duration)?))
@@ -1841,6 +1910,34 @@ pub(crate) fn parse_static_setting(text: &str) -> Result<(String, String), Strin
     };
     muru_config::check_static(std::slice::from_ref(&entry))?;
     Ok((entry.path, entry.dir))
+}
+
+/// Parse NAME=VALUE for --var: a var's name and its value, which may be
+/// empty.
+pub(crate) fn parse_var_setting(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not NAME=VALUE, for example queue=shop-default"))?;
+    let name = name.trim();
+    muru_config::vars::check_name(name)?;
+    muru_config::vars::read(name, value)?;
+
+    Ok((name.to_owned(), value.to_owned()))
+}
+
+/// Parse NAME=DIR for --place: a place's name and its directory.
+pub(crate) fn parse_place_setting(text: &str) -> Result<(String, String), String> {
+    let (name, directory) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not NAME=DIR, for example datasets=/srv/datasets"))?;
+    let (name, directory) = (name.trim(), directory.trim());
+    muru_config::places::check_place_name(name)?;
+
+    if directory.is_empty() {
+        return Err(format!("{text:?} names no directory for {name}"));
+    }
+
+    Ok((name.to_owned(), directory.to_owned()))
 }
 
 /// Parse KEY=VALUE for --memory, checking the key and the value's form.
@@ -2045,6 +2142,8 @@ pub(crate) struct HostTimeouts {
     pub loop_stall: Duration,
     /// How long a worker may run no Python, or send no report.
     pub gil_stall: Duration,
+    /// How long a worker may take from its fork to its first report.
+    pub start: Duration,
 }
 
 /// The limits a table sets on the requests it serves (section 4.6), as
@@ -2102,6 +2201,11 @@ pub(crate) fn worker_timeouts(
             parse(&table.gil_stall_timeout, "gil_stall_timeout")
         })?
         .unwrap_or(Duration::from_secs(30));
+    let mut start = table
+        .map_or(Ok(None), |table| {
+            parse(&table.start_timeout, "start_timeout")
+        })?
+        .unwrap_or(Duration::from_secs(120));
 
     for (name, duration) in timeouts {
         match name.as_str() {
@@ -2113,6 +2217,7 @@ pub(crate) fn worker_timeouts(
             "exit_grace" => exit_grace = *duration,
             "loop_stall" => loop_stall = *duration,
             "gil_stall" => gil_stall = *duration,
+            "start" => start = *duration,
             _ => {}
         }
     }
@@ -2132,6 +2237,10 @@ pub(crate) fn worker_timeouts(
         gil_stall > Duration::ZERO,
         "gil_stall_timeout must be longer than nothing"
     );
+    anyhow::ensure!(
+        start >= Duration::from_secs(1),
+        "start_timeout must be at least 1s"
+    );
 
     if let (Some(soft), Some(hard)) = (soft, hard) {
         anyhow::ensure!(
@@ -2149,6 +2258,7 @@ pub(crate) fn worker_timeouts(
         exit_grace,
         loop_stall,
         gil_stall,
+        start,
     })
 }
 
@@ -2179,6 +2289,7 @@ fn group_timeouts(
         hard_drain_grace_ms: parse(&own.hard_drain_grace, "hard_drain_grace")?,
         loop_stall_timeout_ms: parse(&own.loop_stall_timeout, "loop_stall_timeout")?,
         gil_stall_timeout_ms: parse(&own.gil_stall_timeout, "gil_stall_timeout")?,
+        start_timeout_ms: parse(&own.start_timeout, "start_timeout")?,
     };
     let ms = |duration: Duration| duration.as_millis() as u64;
     let resolved = own.resolve(&muru_controller::model::WorkerTimeouts {
@@ -2190,6 +2301,7 @@ fn group_timeouts(
         exit_grace_ms: ms(release.exit_grace),
         loop_stall_timeout_ms: ms(release.loop_stall),
         gil_stall_timeout_ms: ms(release.gil_stall),
+        start_timeout_ms: ms(release.start),
     });
     muru_controller::config::check_timeouts(&resolved)
         .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
@@ -2321,6 +2433,9 @@ struct Serving {
     local: Option<PathBuf>,
     /// The application's data directory, when one is named (issue 849).
     data_dir: Option<PathBuf>,
+    /// Whether the application's processes start from a clean
+    /// environment, and what is let through to one (issue 1052).
+    start: clean_env::Start,
 }
 
 impl Serving {
@@ -2450,6 +2565,12 @@ impl Serving {
                 .data_dir
                 .clone()
                 .or_else(|| settings.data_dir.as_deref().map(PathBuf::from)),
+            start: clean_env::Start {
+                clean: !args.no_clean_env && (args.clean_env || settings.clean_env == Some(true)),
+                pass: strings(&settings.pass_env, &args.pass_env),
+                serve: false,
+            }
+            .checked()?,
         })
     }
 
@@ -2558,9 +2679,17 @@ struct Resolved {
     env_file_names: Vec<String>,
     /// How the run serves (section 13.1).
     serving: Serving,
+    /// Where this way of running binds the project's named places and
+    /// what it sets its vars to (issues 1030 and 1042), with where each
+    /// was written.
+    given: places::Given,
     /// The places the application is given (issues 849 and 850): its
     /// data directory and its directory of built static files.
     places: muru_controller::places::Places,
+    /// The places and vars the project declares, for a listing of where
+    /// each value came from (issue 1054).
+    declared_places: std::collections::BTreeMap<String, muru_config::places::Declaration>,
+    declared_vars: std::collections::BTreeMap<String, muru_config::vars::Declaration>,
     /// The tables as they were read, for --print-config.
     layers: print_config::Layers,
 }
@@ -2569,9 +2698,27 @@ impl Resolved {
     /// These settings, read again for a reload, with what only a restart
     /// applies kept as `running` has it: the run table, the interpreter
     /// and the limits on a request (issue 783).
+    /// The places and vars as `debug inspect` lists them for the run
+    /// (issue 1054), each with the layer of the run that gave it.
+    fn listing(&self) -> muru_controller::places::Listing {
+        self.places.listing(&muru_controller::places::Given {
+            declared_places: &self.declared_places,
+            declared_vars: &self.declared_vars,
+            bound: &self.given.places,
+            set: &self.given.vars,
+            shared: None,
+        })
+    }
+
     fn keeping_restart_only(mut self, mut running: Resolved) -> Resolved {
         std::mem::swap(&mut self.serving, &mut running.serving);
         std::mem::swap(&mut self.places, &mut running.places);
+
+        // What the kept places were given from goes with them.
+
+        std::mem::swap(&mut self.given, &mut running.given);
+        std::mem::swap(&mut self.declared_places, &mut running.declared_places);
+        std::mem::swap(&mut self.declared_vars, &mut running.declared_vars);
         std::mem::swap(&mut self.python, &mut running.python);
         std::mem::swap(&mut self.layers.run, &mut running.layers.run);
         std::mem::swap(&mut self.layers.local, &mut running.layers.local);
@@ -2713,6 +2860,14 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         None => muru_config::load_local(&project, source.as_deref())?,
     };
 
+    let local_names = local_file
+        .as_ref()
+        .map(|(_, file)| places::Tables {
+            places: file.places.clone(),
+            vars: file.vars.clone(),
+        })
+        .unwrap_or_default();
+
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
             Some((path, file)) => (
@@ -2788,7 +2943,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     let layers = print_config::Layers::new(&table, &run_table, &local_run);
-    let serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    let mut serving = Serving::resolve(args, &run_table.layered(&local_run), local)?;
+    serving.start.serve = serve.is_some();
 
     // Section 13.1: the run's .env file, named explicitly, over what the
     // project's table declares. The file is read once, as the run starts.
@@ -2875,9 +3031,13 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the file hint keys, the release's and each mount's
     // over them.
 
-    muru_config::check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())
-        .and_then(|()| muru_config::check_sendfile_dirs(&table.sendfile_roots, &project))
-        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let release_source = std::path::absolute(&project).unwrap_or_else(|_| project.clone());
+    muru_config::check_release_sendfile(
+        &table.sendfile_roots,
+        table.sendfile_header.as_deref(),
+        &release_source,
+    )
+    .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     for (name, mount) in &table.mounts {
         let roots = mount
@@ -2888,8 +3048,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .sendfile_header
             .as_deref()
             .or(table.sendfile_header.as_deref());
-        muru_config::check_sendfile(roots, header)
-            .and_then(|()| muru_config::check_sendfile_dirs(roots, &project))
+        muru_config::check_release_sendfile(roots, header, &release_source)
             .map_err(|error| anyhow::anyhow!("[tool.muru] mount {name}: {error}"))?;
     }
 
@@ -2903,7 +3062,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the table's static directories, a flag replacing the
     // entry with its prefix or adding one.
 
-    muru_config::check_static(&table.static_dirs)
+    muru_config::check_release_static(&table.static_dirs, &release_source)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
     let mut static_dirs = table.static_dirs.clone();
 
@@ -2933,6 +3092,37 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             serving.data_dir.as_deref(),
         ),
     };
+
+    // Issues 1030 and 1042: the project's named places and its vars,
+    // given as this way of running gives them and resolved against the
+    // places above.
+
+    let given = match serve {
+        Some(mode) => mode.given.clone(),
+        None => places::run_given(
+            &absolute,
+            &places::Tables {
+                places: run_table.places.clone(),
+                vars: run_table.vars.clone(),
+            },
+            serving.local.as_deref().map(|file| (file, &local_names)),
+            &places::Tables::of_flags(&args.places, &args.vars),
+        )?,
+    };
+
+    let places = places::with_named(
+        places,
+        &table,
+        &given,
+        &places::uses(&table, &static_dirs, &env),
+        &places::var_uses(&table, &env),
+        &absolute,
+        if serve.is_some() {
+            places::Way::Serve
+        } else {
+            places::Way::Run
+        },
+    )?;
 
     check_places(&places, &absolute, &table, &static_dirs)?;
 
@@ -3029,7 +3219,10 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         env,
         env_file_names,
         serving,
+        given,
         places,
+        declared_places: table.places.clone(),
+        declared_vars: table.vars.clone(),
         layers,
     })
 }
@@ -3043,12 +3236,11 @@ fn check_places(
     table: &muru_config::ToolMuru,
     static_dirs: &[muru_config::StaticDir],
 ) -> anyhow::Result<()> {
-    let Some(dirs) = &places.data else {
-        return Ok(());
-    };
+    if let Some(dirs) = &places.data {
+        dirs.check().map_err(anyhow::Error::msg)?;
+    }
 
-    dirs.check().map_err(anyhow::Error::msg)?;
-
+    let provided = places.provided();
     let mounts = std::iter::once(("", &table.sendfile_roots)).chain(table.mounts.iter().map(
         |(name, mount)| {
             (
@@ -3069,12 +3261,28 @@ fn check_places(
         };
 
         for root in roots {
-            if let Some(path) = muru_config::sendfile_root(root, project, places.media()) {
+            // A root in a place the run does not have, media: with no
+            // data directory, is nowhere; one in a named place says why
+            // it cannot be a root.
+
+            let path = match muru_config::resolve_root(root, project, &provided) {
+                Ok((path, _)) => path,
+                Err(error) if muru_config::places::used_name(root).is_some() => {
+                    anyhow::bail!("{label}: {error}")
+                }
+                Err(_) => continue,
+            };
+
+            if let Some(dirs) = &places.data {
                 muru_config::places::check_served(&label, &path, dirs)
                     .map_err(anyhow::Error::msg)?;
             }
         }
     }
+
+    let Some(dirs) = &places.data else {
+        return Ok(());
+    };
 
     for entry in static_dirs {
         let (dir, _) = places::static_directory(&entry.dir, project, places)
@@ -3395,9 +3603,18 @@ fn app_name(project: &Path, entrypoint: &str) -> String {
     }
 }
 
-/// `[project] name` from the project's pyproject.toml, normalised as
-/// Python package names are, when it makes a valid application name.
-fn project_name(project: &Path) -> Option<String> {
+/// The application the project names (issue 1121): `app` in its
+/// settings, muru.toml's or pyproject.toml's `[tool.muru]`, else
+/// `[project] name` from its pyproject.toml, normalised as Python package
+/// names are, when it makes a valid application name. Every command that
+/// takes the project's application when none is named starts here.
+pub(crate) fn project_name(project: &Path) -> Option<String> {
+    if let Ok(Some((_, table))) = muru_config::load_project(project)
+        && let Some(app) = table.app
+    {
+        return Some(app);
+    }
+
     let text = std::fs::read_to_string(project.join("pyproject.toml")).ok()?;
     let file: toml::Table = text.parse().ok()?;
     let name = file.get("project")?.get("name")?.as_str()?;
@@ -3443,6 +3660,7 @@ async fn take_services(
         python,
         pythonpath,
         env: served.env.clone(),
+        base: served.base.clone(),
         file: served.file.clone(),
         places: places.clone(),
     };
@@ -3921,6 +4139,7 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
                 .unwrap_or_default()
                 .to_owned(),
             host_json: imports.to_string(),
+            ..muru_proto::admin::v1::DebugResponse::default()
         };
         let found = imports::document(&response, None, &imports::Filters::default())?;
         print!("{}", imports::render(&found));
@@ -4003,6 +4222,7 @@ fn host_spec(
     resolved: &Resolved,
     serve: Option<&serve::Mode>,
     label: &str,
+    release: &str,
     python: PathBuf,
     pythonpath: Option<PathBuf>,
 ) -> anyhow::Result<HostSpec> {
@@ -4055,37 +4275,16 @@ fn host_spec(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let env = resolved
-        .env
-        .iter()
-        .map(|(name, value)| match value {
-            muru_config::EnvValue::Plain(text) => Ok((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => Err(anyhow::anyhow!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development \
-                 run cannot deliver them"
-            )),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    // Issues 849 and 850: the places, which Muru alone names, over what
-    // the project's variables say.
-
-    let mut env: Vec<(String, String)> = env
-        .into_iter()
-        .filter(|(name, _)| {
-            !muru_config::places::VARIABLES.contains(&name.as_str())
-                && name != muru_controller::host::DEVELOPMENT_VARIABLE
-                && name != muru_controller::host::WORKER_ID_VARIABLE
-        })
-        .collect();
-    env.extend(resolved.places.variables());
+    let base = resolved.serving.start.base();
+    let (env, shown_env) =
+        host_env(resolved, &python, label, release).map_err(anyhow::Error::msg)?;
 
     let mut spec = HostSpec {
         python,
         pythonpath,
         pycache_prefix: None,
         bytecode: None,
-        clean_env: false,
+        clean_env: base.is_some(),
         development: !args.allow_public,
         app: resolved.entrypoint.clone(),
         name: Some(label.to_owned()),
@@ -4127,7 +4326,7 @@ fn host_spec(
                         .as_deref()
                         .unwrap_or(&resolved.sendfile_roots),
                     &resolved.project,
-                    resolved.places.media(),
+                    &resolved.places.provided(),
                 ),
                 sendfile_header: mount
                     .sendfile_header
@@ -4152,15 +4351,16 @@ fn host_spec(
         exit_grace: timeouts.exit_grace,
         loop_stall_timeout: timeouts.loop_stall,
         gil_stall_timeout: timeouts.gil_stall,
+        start_timeout: timeouts.start,
         memory,
         cgroup: serve.and_then(serve::Mode::cgroup),
         env,
-        shown_env: resolved.env.keys().cloned().collect(),
+        shown_env,
         identity: None,
         sendfile_roots: muru_config::worker_root_paths(
             &resolved.sendfile_roots,
             &resolved.project,
-            resolved.places.media(),
+            &resolved.places.provided(),
         ),
         sendfile_header: resolved.sendfile_header.clone(),
         owned_roots: Vec::new(),
@@ -4177,6 +4377,87 @@ fn host_spec(
     Ok(spec)
 }
 
+/// A host's environment and the names of it whose values are shown.
+type HostEnv = (Vec<(String, String)>, Vec<String>);
+
+/// The environment of a run's host and workers for one of its releases,
+/// `release` as the log names it, and the names of it whose values
+/// `muructl debug inspect` shows. It is built as a daemon builds a
+/// release's (issue 1055): the project's variables, their templates
+/// resolved against what the processes start from with what Muru sets
+/// over it, then by `commands::environment`, which puts the interpreter's
+/// directory first on PATH, sets VIRTUAL_ENV for a virtual environment
+/// and MURU_APP, MURU_RELEASE and MURU_RELEASE_DIR, gives the places
+/// (issues 849 and 850) over what the project's variables say, and, when
+/// the environment is clean (section 8.7.4), lays it all over the base,
+/// which is then all the host has.
+fn host_env(
+    resolved: &Resolved,
+    python: &Path,
+    app: &str,
+    release: &str,
+) -> Result<HostEnv, String> {
+    // Issue 1052: what the application's processes start from when the
+    // environment is clean, which a template's ${env:NAME} sees.
+
+    let base = resolved.serving.start.base();
+    let places = resolved.places.variables();
+
+    // MURU_RELEASE_DIR is a whole path whatever the run was given, as
+    // the run names its project elsewhere.
+
+    let source = resolved
+        .project
+        .canonicalize()
+        .unwrap_or_else(|_| resolved.project.clone());
+
+    let interpreter = muru_controller::commands::Interpreter {
+        python,
+        runtime: None,
+        pycache: None,
+        bytecode: None,
+        base: base.as_deref(),
+        places: &places,
+    };
+    let set =
+        muru_controller::commands::environment(Vec::new(), &interpreter, app, release, &source);
+
+    let env = places::env_values(
+        &resolved.env,
+        &resolved.project,
+        &resolved.places,
+        base.as_deref(),
+        &set,
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
+                 cannot deliver them"
+            )
+        },
+    )?;
+
+    let env: Vec<(String, String)> = env
+        .into_iter()
+        .filter(|(name, _)| {
+            name != muru_controller::host::DEVELOPMENT_VARIABLE
+                && name != muru_controller::host::WORKER_ID_VARIABLE
+        })
+        .collect();
+
+    // A clean environment's values are shown by debug inspect, as a
+    // daemon's base is.
+
+    let mut shown_env: Vec<String> = resolved.env.keys().cloned().collect();
+
+    if let Some(base) = &base {
+        shown_env.extend(base.iter().map(|(name, _)| name.clone()));
+    }
+
+    let env = muru_controller::commands::environment(env, &interpreter, app, release, &source);
+
+    Ok((env, shown_env))
+}
+
 /// The project's error pages and its override of Muru's own, checked and
 /// loaded for the edge (section 4.12).
 async fn error_policy(resolved: &Resolved) -> anyhow::Result<Arc<muru_edge::errors::ErrorPolicy>> {
@@ -4189,6 +4470,7 @@ async fn error_policy(resolved: &Resolved) -> anyhow::Result<Arc<muru_edge::erro
     }
 
     let policy = muru_edge::errors::ErrorPolicy::load(
+        "the project",
         &muru_controller::daemon::error_pages_message(
             &resolved.error_pages,
             Some(&resolved.project),
@@ -4274,11 +4556,13 @@ struct Reread {
 
 /// Read the project's settings again, as the run first read them, and
 /// check what a release takes from them; the interpreter stays the one
-/// `spec` runs, which only a build changes.
+/// `spec` runs, which only a build changes, and so does a detour's
+/// release ID.
 async fn reread(
     args: &RunArgs,
     serve: Option<&serve::Mode>,
     label: &str,
+    release: &str,
     spec: &HostSpec,
     mounts: Option<&std::collections::BTreeMap<String, muru_config::Mount>>,
 ) -> anyhow::Result<Reread> {
@@ -4295,14 +4579,18 @@ async fn reread(
         resolved.threads = 1;
     }
 
-    let spec = host_spec(
-        args,
-        &resolved,
-        serve,
-        label,
-        spec.python.clone(),
-        spec.pythonpath.clone(),
-    )?;
+    let spec = HostSpec {
+        release: spec.release.clone(),
+        ..host_spec(
+            args,
+            &resolved,
+            serve,
+            label,
+            release,
+            spec.python.clone(),
+            spec.pythonpath.clone(),
+        )?
+    };
     let static_paths = static_paths(&resolved)?;
     let errors = error_policy(&resolved).await?;
 
@@ -4543,6 +4831,7 @@ async fn run_with(
         &resolved,
         serve.as_ref(),
         &label,
+        "r1",
         PathBuf::new(),
         None,
     )?;
@@ -4593,7 +4882,8 @@ async fn run_with(
     // Issues 849 and 850: serve's data directory is a volume it is given;
     // what is missing of the places is made, as the daemon makes them,
     // serve's group-writable since it runs under an arbitrary user with
-    // group 0 (section 13.9).
+    // group 0 (section 13.9), all but serve's static directory, which is
+    // the image's (issue 1102).
 
     if serve.is_some() {
         places::check_volume(&resolved.places)?;
@@ -4610,6 +4900,7 @@ async fn run_with(
             } else {
                 muru_controller::places::DATA_MODE
             },
+            serve.is_none(),
         )?;
     }
 
@@ -4669,7 +4960,18 @@ async fn run_with(
         muru_common::muru_println!("{note}");
     }
 
-    muru_common::muru_println!("{}", library.describe());
+    // Issue 1105: serve's line says what named the runtime directory it
+    // took the library from, a setting or the build record.
+
+    match serve
+        .as_ref()
+        .and_then(|mode| mode.runtime_dir_from.as_ref())
+    {
+        Some(from) if library.pythonpath.is_some() => {
+            muru_common::muru_println!("{} (from {from})", library.describe());
+        }
+        _ => muru_common::muru_println!("{}", library.describe()),
+    }
 
     // Section 13.1: the local file is said once, and so is a .gitignore
     // that would let it be committed.
@@ -4835,7 +5137,7 @@ async fn run_with(
                     media: PathBuf::from(&opened.media_dir),
                     uploads: PathBuf::from(&opened.uploads_dir),
                 });
-                places::make(&resolved.places, muru_controller::places::DATA_MODE)?;
+                places::make(&resolved.places, muru_controller::places::DATA_MODE, true)?;
             }
 
             Some((listener, stream, opened, request))
@@ -4843,14 +5145,35 @@ async fn run_with(
         None => None,
     };
 
+    // Issue 1055: the release as MURU_RELEASE names it. A detour's is the
+    // ID the daemon gave it when it opened, before anything started,
+    // which the daemon's logs and listings name it by; a run's is rN, as
+    // its log names each.
+
+    let detour_release = match &detour_opened {
+        Some((_, _, opened, _)) => match opened.detour.as_ref() {
+            Some(detour) if !detour.release.is_empty() => Some(detour.release.clone()),
+            _ => anyhow::bail!("the daemon opened the detour without naming its release"),
+        },
+        None => None,
+    };
+
+    let release_name = |number: u32| run_admin::release_name(detour_release.as_deref(), number);
+
     let mut spec = host_spec(
         &args,
         &resolved,
         serve.as_ref(),
         &label,
+        &release_name(1),
         python.python.clone(),
         library.pythonpath.clone(),
     )?;
+
+    // Issue 1107: a detour's host gives muru.context() the detour's ID
+    // as MURU_RELEASE does, through every reload; a run's each rN.
+
+    spec.release.clone_from(&detour_release);
 
     // Section 9.12: what the application is served with, which a command
     // of the project run through the admin socket runs with too.
@@ -4867,6 +5190,7 @@ async fn run_with(
     let served = Arc::new(run_admin::Served {
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
+        base: resolved.serving.start.base(),
         file: args.settings_file.clone(),
     });
 
@@ -4976,7 +5300,7 @@ async fn run_with(
     // loading, stops the run then rather than once they are ready.
 
     let started = tokio::select! {
-        ready = current.wait_ready(START_TIMEOUT) => Some(ready),
+        ready = current.wait_ready(spec.ready_timeout()) => Some(ready),
         _ = interrupt.recv() => None,
         _ = terminate.recv() => None,
     };
@@ -5166,6 +5490,12 @@ async fn run_with(
     }
 
     for line in places::lines(&resolved.places) {
+        muru_common::muru_println!("{line}");
+    }
+
+    // Issue 1052: a clean environment is said, with how much was passed.
+
+    if let Some(line) = resolved.serving.start.line() {
         muru_common::muru_println!("{line}");
     }
 
@@ -5567,6 +5897,7 @@ async fn run_with(
         let state = Arc::new(RunState {
             app: label.clone(),
             release: Arc::clone(&release_number),
+            detour_release: detour_release.clone(),
             project: project.clone(),
             run_dir: run_dir.clone(),
             socket: registration.socket.clone(),
@@ -5590,6 +5921,7 @@ async fn run_with(
             imports: Arc::clone(&import_reports),
             services: Arc::clone(&services),
             places: resolved.places.clone(),
+            named: resolved.listing(),
             spool: serve.as_ref().map(|mode| mode.run_dir.join("spool")),
         });
 
@@ -6090,7 +6422,7 @@ async fn run_with(
                 // be used leave the current release serving.
 
                 if is_settings_file(&paths, &settings_files(&args, &resolved.project)) {
-                    let next = match reread(&args, serve.as_ref(), &label, &spec, release_mounts.as_ref()).await {
+                    let next = match reread(&args, serve.as_ref(), &label, &release_name(release + 1), &spec, release_mounts.as_ref()).await {
                         Ok(next) => next,
                         Err(error) => {
                             muru_common::muru_println!("{error:#}; release r{} keeps serving", current.release);
@@ -6178,6 +6510,20 @@ async fn run_with(
                 loop {
                     release += 1;
 
+                    // Issue 1055: the host's environment names this
+                    // release, with the interpreter a rebuild settled.
+
+                    match host_env(&resolved, &spec.python, &label, &release_name(release)) {
+                        Ok((env, shown_env)) => {
+                            spec.env = env;
+                            spec.shown_env = shown_env;
+                        }
+                        Err(error) => {
+                            muru_common::muru_println!("release r{release} failed to start: {error}; release r{} keeps serving", current.release);
+                            break;
+                        }
+                    }
+
                     let watcher = relay_watcher(&label, &format!("r{release}"), &run_events);
 
                     let mut next = match HostProcess::start(&spec, &host_dirs(release), release, &logs, watcher) {
@@ -6189,7 +6535,7 @@ async fn run_with(
                     };
 
                     tokio::select! {
-                        ready = next.wait_ready(START_TIMEOUT) => match ready {
+                        ready = next.wait_ready(spec.ready_timeout()) => match ready {
                             Ok(()) => {
                                 let connected = muru_edge::routing::AppPools::connect(
                                     &label,
@@ -6501,6 +6847,37 @@ mod tests {
 
     use super::Cli;
 
+    // Issue 1130: the start timeout from the project's table, under
+    // --timeout start=, and a group's own over the release's.
+
+    #[test]
+    fn the_start_timeout_comes_from_the_table_the_flag_and_a_group() {
+        let seconds = |count: u64| std::time::Duration::from_secs(count);
+        let table = toml::from_str::<muru_config::Timeouts>("start_timeout = '5m'\n").unwrap();
+
+        let defaults = super::worker_timeouts(&[], None).unwrap();
+        assert_eq!(defaults.start, seconds(120));
+        assert_eq!(
+            super::worker_timeouts(&[], Some(&table)).unwrap().start,
+            seconds(300)
+        );
+
+        let flag = super::parse_timeout("start=10m").unwrap();
+        assert_eq!(flag, ("start".to_owned(), seconds(600)));
+
+        let release = super::worker_timeouts(&[flag], Some(&table)).unwrap();
+        assert_eq!(release.start, seconds(600));
+
+        let refused = super::worker_timeouts(&[("start".to_owned(), seconds(0))], None);
+        assert!(refused.is_err());
+
+        let own = toml::from_str::<muru_config::Timeouts>("start_timeout = '1h'\n").unwrap();
+        let group = super::group_timeouts("reports", Some(&own), &release).unwrap();
+        assert_eq!(group.start_timeout_ms, 3_600_000);
+        let group = super::group_timeouts("plain", None, &release).unwrap();
+        assert_eq!(group.start_timeout_ms, 600_000);
+    }
+
     #[test]
     fn a_restart_only_change_is_named_once_and_not_when_changed_back() {
         let setting = |key: &str, value: &str| (key.to_owned(), value.to_owned());
@@ -6631,6 +7008,20 @@ mod tests {
         assert_eq!(super::app_name(project, "app:application"), "app");
         std::fs::write(project.join("pyproject.toml"), "[project]\nname = '-x-'\n").expect("write");
         assert_eq!(super::app_name(project, "app:application"), "app");
+
+        // Issue 1121: the app key names it over both, in pyproject.toml
+        // and in a muru.toml, which is read in its place.
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = 'site'\n\n[tool.muru]\napp = 'welcome'\n",
+        )
+        .expect("write");
+        assert_eq!(super::app_name(project, "app:application"), "welcome");
+        assert_eq!(super::project_name(project).as_deref(), Some("welcome"));
+
+        std::fs::write(project.join("muru.toml"), "app = 'hello'\n").expect("write");
+        assert_eq!(super::app_name(project, "app:application"), "hello");
     }
 
     /// Whether a line names a part of the design documents: a section, a

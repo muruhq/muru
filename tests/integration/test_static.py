@@ -340,7 +340,16 @@ def test_an_applications_own_directories_under_run_and_deploy(tmp_path: Path) ->
         "[[tool.muru.static]]\npath = '/assets/'\ndir = 'assets'\n"
         "cache = { max_age = '1h' }\n"
     )
-    server = support.start(None, workers=1, chdir=project, args=["--static", f"/fixture/={STATIC}"])
+
+    # Issue 1030: a directory outside the source is a place, bound here
+    # by a flag and under the daemon by its own file.
+
+    server = support.start(
+        None,
+        workers=1,
+        chdir=project,
+        args=["--place", f"fixture={STATIC}", "--static", "/fixture/=fixture:"],
+    )
 
     try:
         assert server.wait_for_log("muru: static /assets/ from")
@@ -372,10 +381,10 @@ def test_an_applications_own_directories_under_run_and_deploy(tmp_path: Path) ->
     # release before (issue 861).
 
     (tmp_path / "daemon").mkdir()
-    daemon = start_daemon(tmp_path / "daemon")
+    daemon = start_daemon(tmp_path / "daemon", config_extra=f"[places]\nfixture = '{STATIC}'\n")
 
     try:
-        assert daemon.deploy("files", project, "--static", f"/fixture/={STATIC}") == (
+        assert daemon.deploy("files", project, "--static", "/fixture/=fixture:") == (
             "muru: release files@r1 is ready and serving"
         )
         css = daemon.get("/assets/site.css")

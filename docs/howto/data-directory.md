@@ -44,7 +44,7 @@ DATA_DIR = Path(os.environ.get("MURU_DATA_DIR", "var"))
 | The daemon | `STATE/data/APP` in the daemon's state directory: `/var/lib/muru/data/APP` for the system daemon, `~/.local/state/muru/data/APP` for a user daemon on Linux, `~/Library/Application Support/muru/data/APP` on macOS, and under the state directory of a [named instance](named-instances.md) |
 | `muructl run` | `runs/NAME-HASH/data` in your user state directory (`~/.local/state/muru` on Linux, `~/Library/Application Support/muru` on macOS), where `NAME` is the application's name and `HASH` comes from the project's path, so two checkouts of one project do not share a database. It is kept between runs and is never inside the project |
 | `muructl serve` | none, unless `--data-dir`, `MURU_SERVE_DATA_DIR` or `data_dir` in the serve table names one, normally a mounted volume; with none the three variables are not set |
-| `muructl command run` and `muructl exec` with no application | where `muructl run` keeps it, the run table's or `muru.local.toml`'s `data_dir` included, so `muructl command run migrate` migrates the database `muructl run` serves whether or not the run is up; `MURU_SERVE_DATA_DIR` names another, as it does for `muructl serve` |
+| `muructl command run` and `muructl exec` with no application | where `muructl run` keeps it, the run table's or `muru.local.toml`'s `data_dir` included, so `muructl command run migrate` migrates the database `muructl run` serves whether or not the run is up; in an image `muructl build --deployment` made, or with `--as serve` or `MURU_COMMAND_AS=serve`, the one `muructl serve` would have ([the places of a command](commands.md#the-places-of-a-command-muructl-runs-itself)) |
 
 `muructl run` prints the locations when it starts:
 
@@ -135,6 +135,11 @@ either can never be a `sendfile_roots` entry or a static directory, and
 why. A media part that contains the data directory or the uploads part
 is refused too. A relative directory whose name really starts with
 `media:` is written `./media:x`.
+
+A [named place](places.md) may be inside the data directory, such as
+`models = "data:models"` in `[tool.muru.places]`. The application is
+given it as `MURU_PLACE_MODELS`, and it is refused as a
+`sendfile_roots` entry or a static directory as the data directory is.
 
 ## SQLite on it
 
@@ -332,3 +337,11 @@ docker run -v shop-data:/data -e MURU_SERVE_DATA_DIR=/data registry.example.com/
 
 [In a container](containers.md#keeping-data) and [a Kubernetes
 Deployment](kubernetes.md#keeping-data) show the volumes.
+
+## Other directories
+
+A directory the application needs that is neither its source nor in
+its data directory, such as a library of data sets on a disk of its
+own, is a [named place](places.md): the project declares it by name in
+`[tool.muru.places]`, each machine says where it is, and the
+application reads `MURU_PLACE_NAME`.

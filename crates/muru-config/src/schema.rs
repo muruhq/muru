@@ -150,6 +150,16 @@ struct LocalFile {
     /// another; a development run of the checkout still answers the
     /// commands it can. A key of this file alone, never of the project's.
     instance: Option<String>,
+    /// Where the project's named places are on this machine, by name,
+    /// over `[tool.muru.run.places]`: an absolute path, a path relative
+    /// to this file's directory or a place reference, or a table with
+    /// `path`, `create` and `mode`.
+    places: Option<std::collections::BTreeMap<String, crate::places::Binding>>,
+    /// The values of the project's named values on this machine, by
+    /// name, over `[tool.muru.run.vars]`: text in which `${place:NAME}`
+    /// is a place's absolute path, `${var:NAME}` another named value and
+    /// `$$` a `$`.
+    vars: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// The `[build]` table of muru.local.toml.
@@ -442,6 +452,7 @@ pub fn reference(file: File) -> String {
         file,
         definitions: &definitions,
         placed: BTreeMap::new(),
+        second: BTreeSet::new(),
         described: BTreeSet::new(),
         used: BTreeMap::new(),
         text: String::new(),
@@ -478,6 +489,10 @@ struct Page<'a> {
     definitions: &'a Map<String, Value>,
     /// The path each definition is described under.
     placed: BTreeMap<String, String>,
+    /// The definitions described under a path another definition was
+    /// placed at first, as the table forms of one value are: an `env`
+    /// value's secret and its place. Each has a label of its own.
+    second: BTreeSet<String>,
     /// The definitions described so far.
     described: BTreeSet<String>,
     /// The paths each definition is used at.
@@ -501,6 +516,10 @@ impl Page<'_> {
 
                 if self.placed.contains_key(&child.definition) {
                     continue;
+                }
+
+                if self.placed.values().any(|path| path == &child.path) {
+                    self.second.insert(child.definition.clone());
                 }
 
                 self.placed
@@ -538,7 +557,11 @@ impl Page<'_> {
         } else {
             heading(path)
         };
-        let _ = writeln!(self.text, "({})=\n## {title}\n", self.label(path));
+        let _ = writeln!(
+            self.text,
+            "({})=\n## {title}\n",
+            self.label_of(definition, path)
+        );
 
         if let Some(definition) = definition {
             if let Some(description) = schema.get("description").and_then(Value::as_str) {
@@ -741,8 +764,20 @@ impl Page<'_> {
         format!(
             "{{ref}}`{} <{}>`",
             heading(path).replace('`', ""),
-            self.label(path)
+            self.label_of(Some(definition), path)
         )
+    }
+
+    /// The label of the table at `path` that `definition` describes:
+    /// the path's, with the definition's name when another table is
+    /// described at the same path.
+    fn label_of(&self, definition: Option<&str>, path: &str) -> String {
+        match definition.filter(|definition| self.second.contains(*definition)) {
+            Some(definition) => {
+                format!("{}-{}", self.label(path), definition.to_ascii_lowercase())
+            }
+            None => self.label(path),
+        }
     }
 
     fn label(&self, path: &str) -> String {

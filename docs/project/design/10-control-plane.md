@@ -74,7 +74,7 @@ flowchart LR
 1. **Validation:** schema errors, unknown keys and type errors with file and line; broken references (routes to missing applications or upstreams, release paths or images that do not exist, undefined mounts, groups or accept_redirects_from targets); and conflicts (duplicate host names, overlapping group paths, overlays writing the same field without priorities, inconsistent timeouts such as a hard timeout below the soft timeout).
 2. **Diff:** objects added, changed and removed (removals only with --prune), with field-level differences, the layer each value comes from, and secrets redacted.
 3. **Plan:** the actions the reconciler would take, grouped by disruption.
-4. **Impact and warnings:** whether new releases or variants fit the node's memory budget (estimated from comparable running releases), deploy freezes that would block part of the apply, active overlays that would mask a change while they last, running rollouts the change would pause or conflict with, and anything the dry run cannot verify.
+4. **Impact and warnings:** whether new releases fit the node's memory budget (estimated from comparable running releases), deploy freezes that would block part of the apply, active overlays that would mask a change while they last, running rollouts the change would pause or conflict with, and anything the dry run cannot verify.
 
 | Plan class | Examples |
 | --- | --- |
@@ -122,7 +122,7 @@ Browsers cannot speak native gRPC, so the dashboard uses the JSON gateway: plain
 
 Applications need credentials, and the configuration model refers to them by name so that exports, events, logs and dry runs never contain their values.
 
-- **Stores.** Secret stores are declared in the daemon configuration, each with a name and a kind: file (a directory of files readable only by the daemon), env (variables in the daemon's own environment, for container and CI deployments), or exec (a configured command that prints the value for a given key, used as the adapter for Vault, cloud secret managers or the 1Password CLI).
+- **Stores.** Secret stores are declared in the daemon configuration, each with a name and a kind: file (a directory of files readable only by the daemon), env (variables in the daemon's own environment, for container and CI deployments), or exec (a configured command that prints the value for a given key, used as the adapter for Vault, cloud secret managers or the 1Password CLI). Each word of an exec store's `command` is a template that takes `${store:key}`, the key asked for, and `$$` for a `$`, and nothing else (section 8.7.2, issue 1039): the daemon runs it with no release, so it has no place and no release's variable to name. The form is checked when the daemon reads its file.
 
 ```toml
 [secrets.store.local]
@@ -133,7 +133,7 @@ kind = 'env'
 
 [secrets.store.vault]
 kind = 'exec'
-command = ['/usr/local/bin/vault-read', '{key}']
+command = ['/usr/local/bin/vault-read', '${store:key}']
 timeout = '5s'
 ```
 
@@ -148,7 +148,7 @@ DB_PASSWORD = { secret = { store = 'local', key = 'shop-db-password' } }
 API_KEY = { secret = { store = 'vault', key = 'shop/api-key' }, as = 'file' }
 ```
 
-- **Delivery.** By default the value is delivered as an environment variable. With as = 'file', it is written to a file in `secrets` among the host's runtime files (`STATE/run/h/N/secrets`, section 13.8) with mode 0400 owned by the application user, and VAR_FILE holds its path, following the NAME_FILE convention. The host's files are removed whenever it stops for good or goes idle, and written again at its next start; a detaching daemon leaves them for the host still serving. A command run with the release (section 9.12) writes its own under RUNTIME/apps/APP/RELEASE/commands/N, removed when it ends. Values are resolved when a release is created and are part of the release's identity: rotating a secret means a new release, which gets the usual drain and rollback.
+- **Delivery.** By default the value is delivered as an environment variable. With as = 'file', it is written to a file in `secrets` among the host's runtime files (`STATE/run/h/N/secrets`, section 13.8) with mode 0400 owned by the application user, and VAR_FILE holds its path, following the NAME_FILE convention. The host's files are removed whenever it stops for good or goes idle, and written again at its next start; a detaching daemon leaves them for the host still serving. A start that is given up leaves none (issue 1040): the directory is held from before the first file is written by the guard a command's run has (`secrets::SecretFiles`, below), which goes with what the start has resolved through each of its stages (`StartPrep`), so it is removed when a later secret is not found, the directories cannot be given to the application's user, a place cannot be made, the environment cannot be built or the runtime library provided, a template has no value, the host or a before_fork gate cannot be started, or the start is cancelled, and it is left to the host, or to a managed server's instances, when they are taken into what runs, whose stop removes it with their other directories. The directory is one a release, written over by each start, and nothing else can hold it then, since a release has one start at a time and none while its host runs. A daemon killed in the middle of a start leaves the files; the daemon that starts next removes them with the rest of the host's files, the release not being one it can take over (section 13.8). A service's files are in `secrets` among its own runtime files and are held the same way while its setting is worked out (section 9.17). A command run with the release (section 9.12) is given its own in the run's directory among the runtime files (`STATE/run/c/RUN`, section 13.8), removed when it ends. The directory is held from the moment it is named, before anything is written into it, by a guard that goes with the prepared run (`secrets::SecretFiles`), so a run that is refused before it starts leaves nothing either, whichever step of its preparation refuses it (the environment not built yet, the runtime library, a place, a template, giving the files to the application's user) and whatever gives it up afterwards (a gate not run because the one before it failed, an exclusive command already under way, a relay that does not start) (issue 1038). A detached run's directory outlives the daemon, so once its relay has started the guard leaves it to the run's record, by which its end removes it. Values are resolved when a release is created and are part of the release's identity: rotating a secret means a new release, which gets the usual drain and rollback.
 - **Handling.** Values are held only as long as needed, never written to the state store, exports, events, logs, dry-run output or diagnostic bundles, and never passed on a command line. Exports and diffs show the store and key. muructl secret set, list and remove manage file stores; list shows names only.
 
 ## 10.9 Per-application users and isolation

@@ -38,10 +38,6 @@ use crate::store::Store;
 mod detouring;
 mod previewing;
 
-/// How long a release may take from its host starting to every worker
-/// listening (section 9.1 startup timeout, provisional).
-const START_TIMEOUT: Duration = Duration::from_secs(120);
-
 /// How long requests in flight on a drained release may take to finish
 /// before its workers are stopped anyway (section 9.5 drain_timeout).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1237,6 +1233,10 @@ pub struct Info {
     pub no_host: std::sync::Mutex<String>,
     /// Section 8.7: `[daemon] pass_env`, as a reload may change it.
     pub pass_env: std::sync::RwLock<Vec<String>>,
+    /// The machine-wide named places and named values (issues 1030 and
+    /// 1042), the `[places]` and `[vars]` tables of the daemon's file,
+    /// as a reload may change them.
+    pub shared: std::sync::RwLock<crate::places::Shared>,
     /// The service user (ADR 0026), when this daemon is root, for what a
     /// deploy's plan says a release would run as.
     pub service: Option<crate::host::Identity>,
@@ -1731,6 +1731,11 @@ struct StartPrep {
     env: Vec<(String, String)>,
     identity: Option<crate::host::Identity>,
     dirs: HostDirs,
+    /// Issue 1040: the directory of the secrets delivered as files for
+    /// this start, which goes with a start that is given up at any stage
+    /// and is the host's or the instances' once they are taken into what
+    /// runs.
+    secrets: crate::secrets::SecretFiles,
     started: Instant,
     /// Once built: the runtime library the host was started with.
     library: Option<muru_provision::Provided>,
@@ -1997,6 +2002,26 @@ impl StartContext {
         .map_err(|error| error.to_string())?;
 
         outcome?;
+
+        // Issue 1105: the record of the build, a deployment one, owned
+        // by the release's user as the environment is.
+
+        let record = muru_provision::Record::new(
+            muru_provision::record::Kind::Deployment,
+            &muru_provision::runtime::pep440(env!("CARGO_PKG_VERSION")),
+            &spec.source,
+            None,
+        );
+        record.write(&environment).map_err(|error| {
+            format!("recording the build in {}: {error}", environment.display())
+        })?;
+
+        if let Some(identity) = identity {
+            let path = muru_provision::record::path(&environment);
+            std::os::unix::fs::chown(&path, Some(identity.uid), Some(identity.gid))
+                .map_err(|error| format!("owning {}: {error}", path.display()))?;
+        }
+
         self.events.emit(
             "release.built",
             &subject,
@@ -2075,7 +2100,7 @@ async fn wait_for_host(
     let waited: Result<(), String> = async {
         if !gates.is_empty() {
             tokio::select! {
-                held = host.wait_held(START_TIMEOUT) => held.map_err(|error| format!("{error:#}"))?,
+                held = host.wait_held(release.spec.load_timeout()) => held.map_err(|error| format!("{error:#}"))?,
                 () = cancel(cancelled) => return Err("its start was cancelled".to_owned()),
             }
 
@@ -2097,7 +2122,7 @@ async fn wait_for_host(
         context.set_state(release, ReleaseState::Warming, "waiting for the workers");
 
         tokio::select! {
-            ready = host.wait_ready(START_TIMEOUT) => ready.map_err(|error| format!("{error:#}")),
+            ready = host.wait_ready(release.spec.ready_timeout()) => ready.map_err(|error| format!("{error:#}")),
             () = cancel(cancelled) => Err("its start was cancelled".to_owned()),
         }
     }
@@ -2561,6 +2586,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         },
         conditions: settings.conditions.clone(),
         services: settings.services,
+        places: crate::places::shared_named(&settings.places),
+        vars: settings.vars.keys().cloned().collect(),
         ..client_rules.defined()
     };
 
@@ -2670,6 +2697,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         live: std::sync::Mutex::new(HashMap::new()),
         no_host: std::sync::Mutex::new(String::new()),
         pass_env: std::sync::RwLock::new(settings.pass_env.clone()),
+        shared: std::sync::RwLock::new(crate::places::Shared {
+            places: settings.places.clone(),
+            vars: settings.vars.clone(),
+        }),
         service,
         servers: std::sync::Mutex::new(HashMap::new()),
         services: std::sync::Mutex::new(Vec::new()),
@@ -3378,8 +3409,18 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         triggers.abort();
     }
 
-    // The pid file goes before the socket, which muructl daemon stop waits
-    // on; an upgrade keeps it for the same pid, unless the exec fails.
+    // A daemon that stopped everything takes its registry entry away
+    // before the socket goes, since the socket is what muructl daemon stop
+    // waits on: the command then never returns while the registry still
+    // lists the daemon as running (issue 1025). A daemon that detaches or
+    // upgrades keeps its entry, whose lock its exit frees.
+
+    if drain_on_exit {
+        drop(registered);
+    }
+
+    // The pid file goes before the socket too; an upgrade keeps it for the
+    // same pid, unless the exec fails.
 
     if upgrade_to.is_none() {
         remove_pid_file(&daemon.locations);
@@ -3477,6 +3518,7 @@ fn daemon_record(
     record.files_dir = Some(locations.files());
     record.config = Some(locations.config.path.clone());
     record.log_dir = Some(locations.logs.path.clone());
+    record.cache_dir = Some(locations.cache.path.clone());
     record.dashboard = dashboard.map(|address| format!("http://{address}/"));
     record.edge_pid = edge_pid.filter(|pid| *pid != 0);
 
@@ -3585,6 +3627,38 @@ const SECRETS_DIR: &str = "secrets";
 /// that hold one directory per detached command run.
 pub const COMMANDS_DIR: &str = "c";
 
+/// Whether the runtime files of a service in `files` have the record of
+/// instances a daemon left running there.
+fn recorded_instances(files: &Path) -> bool {
+    read_record::<crate::supervisor::Record>(&files.join(crate::services::RECORD))
+        .is_some_and(|record| !record.instances.is_empty())
+}
+
+/// Issue 1040: remove the secret files that a daemon which was killed
+/// while it started a service left among the services' runtime files
+/// `services`: those in the directory of a node's service, and of each
+/// release of a project's, that has no record of instances to take over.
+/// A service that is begun after this has its files written again.
+fn remove_stale_service_secrets(services: &Path) {
+    let within = |directory: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+
+    for service in within(services) {
+        let releases = within(&service)
+            .into_iter()
+            .filter(|path| path.is_dir() && !path.ends_with(SECRETS_DIR));
+
+        for files in std::iter::once(service.clone()).chain(releases) {
+            if !recorded_instances(&files) {
+                let _ = std::fs::remove_dir_all(files.join(SECRETS_DIR));
+            }
+        }
+    }
+}
+
 /// Remove what a stopped release's host kept: its sockets, its record,
 /// its secret files and whatever else is in its two directories.
 fn forget_release_dir(dirs: &HostDirs) {
@@ -3612,21 +3686,67 @@ fn remove_stale_hosts(locations: &Locations, kept: &BTreeSet<u64>) {
     }
 }
 
-/// Section 10.8: the environment a release's host starts with, its
-/// secrets resolved from the stores; a secret delivered as a file is
-/// written under `secrets_dir` and the variable NAME_FILE names it.
+/// The roots a release's workers must find owned by the application's
+/// user under a root daemon (section 4.9): the media part, a root Muru
+/// provides by default, and each root that lies in it through a named
+/// place (issue 1030). None without such a user.
+fn owned_roots(spec: &ReleaseSpec, places: &crate::places::Places) -> Vec<(String, u32)> {
+    let Some(owner) = places.owner else {
+        return Vec::new();
+    };
+
+    let provided = places.provided();
+    let mut roots: Vec<String> = places
+        .media()
+        .map(|media| media.display().to_string())
+        .into_iter()
+        .collect();
+
+    let named = std::iter::once(&spec.sendfile_roots)
+        .chain(spec.mounts.iter().map(|mount| &mount.sendfile_roots))
+        .flat_map(|listed| muru_config::media_root_paths(listed, &spec.source, &provided));
+
+    for root in named {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+
+    roots.into_iter().map(|root| (root, owner)).collect()
+}
+
+/// Sections 8.7 and 10.8: the environment a release's host starts with,
+/// its secrets resolved from the stores and its places from `places`
+/// (issue 1030); a secret delivered as a file is written under
+/// `secrets_dir` and the variable NAME_FILE names it. A template (issue
+/// 1031) is left out: it is resolved once what it may refer to is known,
+/// by `commands::resolved_environment` for a release's variables and by
+/// `templates::resolve_over` for a service's and a command's, each one
+/// more table over an environment already built. `commands::given` reads
+/// each entry's form, as it does where there is no daemon.
 async fn resolve_env(
     stores: &[crate::secrets::Store],
     env: &[crate::model::EnvSpec],
     secrets_dir: &Path,
+    source: &Path,
+    places: &crate::places::Places,
 ) -> Result<Vec<(String, String)>, String> {
     let mut resolved = Vec::with_capacity(env.len());
 
     for entry in env {
+        match crate::commands::given(entry, source, places)? {
+            crate::commands::Given::Value(value) => {
+                resolved.push((entry.name.clone(), value));
+                continue;
+            }
+            crate::commands::Given::Template => continue,
+            crate::commands::Given::Secret => {}
+        }
+
         let (Some(store_name), Some(key)) = (&entry.secret_store, &entry.secret_key) else {
-            resolved.push((entry.name.clone(), entry.value.clone().unwrap_or_default()));
             continue;
         };
+
         let store = stores
             .iter()
             .find(|store| &store.name == store_name)
@@ -4867,6 +4987,8 @@ impl Daemon {
         defined.budget = self.budget_view(self.budget_usage());
         defined.conditions = self.file_conditions.clone();
         defined.services = settings.services;
+        defined.places = crate::places::shared_named(&settings.places);
+        defined.vars = settings.vars.keys().cloned().collect();
         let services_was = std::mem::replace(
             &mut *self.info.defined.write().expect("defined names poisoned"),
             defined,
@@ -4891,6 +5013,26 @@ impl Daemon {
             report.changed("[daemon] pass_env", "for releases started from now on");
         } else {
             report.unchanged("[daemon] pass_env");
+        }
+
+        let shared_was = std::mem::replace(
+            &mut *self.info.shared.write().expect("shared poisoned"),
+            crate::places::Shared {
+                places: settings.places.clone(),
+                vars: settings.vars.clone(),
+            },
+        );
+
+        if shared_was.places != settings.places {
+            report.changed("[places]", "for releases started from now on");
+        } else {
+            report.unchanged("[places]");
+        }
+
+        if shared_was.vars != settings.vars {
+            report.changed("[vars]", "for processes started from now on");
+        } else {
+            report.unchanged("[vars]");
         }
 
         if self.keep_command_runs != settings.keep_command_runs {
@@ -6051,6 +6193,7 @@ impl Daemon {
             &message,
         );
         self.reconcile_traffic().await;
+        self.services_follow_current().await;
         Ok(OverlayOutcome {
             message,
             files: crate::overlays::promotion_files(&promotion),
@@ -6654,9 +6797,12 @@ impl Daemon {
     /// Re-adopt the hosts a previous daemon left running (section 10.2),
     /// and start again the release that served if its host is gone.
     async fn restore(&mut self) {
-        // Issue 688: the runs a previous daemon left under way.
+        // Issue 688: the runs a previous daemon left under way, and
+        // issue 1038: the directories of those it left that are over.
 
         self.runs.adopt();
+        self.runs
+            .remove_stale(&self.locations.files().join(COMMANDS_DIR));
         self.load_conditions();
 
         // Section 9.17: the services start before the applications that
@@ -6799,16 +6945,19 @@ impl Daemon {
     /// Section 9.17: what a service's instances start from: its
     /// directories made and given to its user, the directory its command
     /// runs in, the daemon's clean environment, its own variables with
-    /// their secrets resolved, and its log.
+    /// their secrets resolved, and its log. With it comes the hold on the
+    /// directory of its secret files (`service_secrets`), for the caller
+    /// to keep once the service has the setting.
     async fn service_setting(
         &self,
         stored: &crate::store::StoredService,
-    ) -> Result<crate::services::Setting, String> {
+    ) -> Result<(crate::services::Setting, crate::secrets::SecretFiles), String> {
         let name = &stored.name;
         let table = &stored.service;
         let identity = self.service_identity(name, table)?;
         let dirs = self.locations.service_dirs(stored.number);
-        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let secrets = self.service_secrets(name, &dirs);
+        let secrets_dir = secrets.path().to_path_buf();
         let log = self.locations.service_log(name);
 
         // A directory the table names is the operator's; the one a
@@ -6846,9 +6995,33 @@ impl Daemon {
         let specs = table
             .env
             .iter()
-            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .map(|(variable, value)| {
+                crate::config::env_spec_from_table(
+                    muru_config::templates::Scope::SERVICE,
+                    variable,
+                    value,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let env = resolve_env(&self.secrets, &specs, &secrets_dir).await?;
+
+        // Issues 1030 and 1042: a node's own service belongs to no
+        // application, so a place or a var in its environment and its
+        // command line is one of the machine-wide ones.
+
+        let places = self.info.shared.read().expect("shared poisoned").resolved();
+        let env = resolve_env(&self.secrets, &specs, &secrets_dir, &cwd, &places).await?;
+
+        // Issues 1031 and 1039: what the service's templates are
+        // resolved from, those of its variables and of its command line,
+        // for each instance over what it starts from.
+
+        let base = self.daemon_base(None, identity);
+        let templates = crate::services::Templates::of(
+            table,
+            &specs,
+            std::collections::BTreeSet::new(),
+            &places.of(&cwd),
+        )?;
 
         if let Some(identity) = identity {
             owned.push(log.clone());
@@ -6867,19 +7040,48 @@ impl Daemon {
             }
         }
 
-        Ok(crate::services::Setting {
+        let setting = crate::services::Setting {
             name: name.clone(),
             table: table.clone(),
             dirs,
             cwd,
-            base: self.daemon_base(None, identity),
+            base,
             env,
+            templates: Arc::new(templates),
             identity,
             log,
             relays: Some(self.server_relays(name)?),
             owner: None,
             sink: None,
-        })
+        };
+
+        setting.check()?;
+
+        Ok((setting, secrets))
+    }
+
+    /// Issue 1040: hold the directory of the secrets delivered as files
+    /// to the service at `address`, whose directories are `dirs`, before
+    /// anything is written into it, so that a setting that cannot be
+    /// worked out, or that no service is begun with, leaves no file. A
+    /// directory already in use is kept from the start, whatever follows,
+    /// since what runs reads its files and is started again from them: a
+    /// service under this daemon with these directories, running or not,
+    /// whose setting is worked out again, and the instances a daemon
+    /// before recorded there, which are taken over.
+    fn service_secrets(&self, address: &str, dirs: &HostDirs) -> crate::secrets::SecretFiles {
+        let secrets = crate::secrets::SecretFiles::new(dirs.files.join(SECRETS_DIR));
+
+        let under_daemon = self
+            .services
+            .get(address)
+            .is_some_and(|service| service.dirs() == dirs);
+
+        if under_daemon || recorded_instances(&dirs.files) {
+            secrets.keep();
+        }
+
+        secrets
     }
 
     /// Section 9.17: bring a recorded service under this daemon. With
@@ -6900,7 +7102,7 @@ impl Daemon {
         let record = read_record::<crate::supervisor::Record>(&record_path)
             .filter(|record| !record.instances.is_empty());
 
-        let setting = match self.service_setting(&stored).await {
+        let (setting, secrets) = match self.service_setting(&stored).await {
             Ok(setting) => setting,
             Err(error) => {
                 self.events.emit(
@@ -6945,6 +7147,10 @@ impl Daemon {
                     );
                 }
 
+                // Issue 1040: the service exists, and its secret files
+                // go with its directories when it is done with.
+
+                secrets.keep();
                 write_record(&record_path, &service.record());
                 self.services.insert(name, service);
             }
@@ -6966,14 +7172,16 @@ impl Daemon {
     /// release's service has that release's environment and no
     /// interpreter. Its directories are numbered for the service and,
     /// under that, for the release, since two releases' instances run
-    /// side by side in a changeover that starts first.
+    /// side by side in a changeover that starts first. The hold on the
+    /// directory of its secret files comes with it, as for a node's
+    /// service.
     async fn app_service_setting(
         &self,
         release: &Release,
         name: &str,
         table: &muru_config::Service,
         number: u64,
-    ) -> Result<crate::services::Setting, String> {
+    ) -> Result<(crate::services::Setting, crate::secrets::SecretFiles), String> {
         let (app, id) = (release.app.as_str(), release.id.as_str());
         let spec = &release.spec;
         let subject = format!("{app}@{id}");
@@ -6985,7 +7193,8 @@ impl Daemon {
             sockets: of_service.sockets.join(&own),
             files: of_service.files.join(&own),
         };
-        let secrets_dir = dirs.files.join(SECRETS_DIR);
+        let secrets = self.service_secrets(&address, &dirs);
+        let secrets_dir = secrets.path().to_path_buf();
         let log = self.locations.app_service_log(app, name);
         let owned = [
             dirs.sockets.clone(),
@@ -7011,13 +7220,27 @@ impl Daemon {
         // apart: the first are what everything of the release starts
         // from, and the second go over them.
 
-        let release_env = resolve_env(&self.secrets, &spec.env, &secrets_dir).await?;
+        let places = self.places(app, id, spec, identity);
+        let release_env = resolve_env(
+            &self.secrets,
+            &spec.env,
+            &secrets_dir,
+            &spec.source,
+            &places,
+        )
+        .await?;
         let specs = table
             .env
             .iter()
-            .map(|(variable, value)| crate::config::env_spec_from_table(variable, value))
+            .map(|(variable, value)| {
+                crate::config::env_spec_from_table(
+                    muru_config::templates::Scope::SERVICE,
+                    variable,
+                    value,
+                )
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let env = resolve_env(&self.secrets, &specs, &secrets_dir).await?;
+        let env = resolve_env(&self.secrets, &specs, &secrets_dir, &spec.source, &places).await?;
 
         if let Some(identity) = identity {
             for path in owned.iter().chain([&log]) {
@@ -7035,7 +7258,7 @@ impl Daemon {
         let mut table = table.clone();
 
         let base = if spec.http.is_some() {
-            self.server_environment(release_env, app, id, spec, identity)
+            self.server_environment(release_env, app, id, spec, identity)?
         } else {
             // A release that builds its environment has it once it has
             // started.
@@ -7060,15 +7283,26 @@ impl Daemon {
 
             let library = self.runtime_library(&python).await?;
             let pycache = self.pycache_prefix(app, id, spec, identity);
-            let places = self.places(app, id, identity);
+            let places = self.places(app, id, spec, identity);
             self.make_places(spec, &places, identity)
                 .map_err(|message| format!("{subject}: {message}"))?;
             let bytecode = Some(spec.bytecode.effective());
             let base = self.daemon_base(bytecode, identity);
-            table.command = crate::commands::with_interpreter(table.command, &python);
 
-            crate::commands::environment(
+            // Each word of the command is a template, so the
+            // interpreter's path is written as one that is taken as it
+            // is.
+
+            table.command = crate::commands::with_interpreter(
+                table.command,
+                Path::new(&muru_config::templates::literal(
+                    &python.display().to_string(),
+                )),
+            );
+
+            crate::commands::resolved_environment(
                 release_env,
+                &spec.env,
                 &crate::commands::Interpreter {
                     python: &python,
                     runtime: library.pythonpath.as_deref(),
@@ -7080,27 +7314,45 @@ impl Daemon {
                 app,
                 id,
                 &spec.source,
-            )
+                &places.of(&spec.source),
+            )?
         };
+
+        // Issues 1031 and 1039: what the service's own templates are
+        // resolved from, those of its variables and of its command line,
+        // for each instance over the release's whole environment, whose
+        // secrets none of them may refer to.
+
+        let templates = crate::services::Templates::of(
+            &table,
+            &specs,
+            crate::model::EnvSpec::secrets(&spec.env),
+            &places.of(&spec.source),
+        )?;
 
         let cwd = match &table.cwd {
             Some(inside) => spec.source.join(inside),
             None => spec.source.clone(),
         };
 
-        Ok(crate::services::Setting {
+        let setting = crate::services::Setting {
             name: address.clone(),
             table,
             dirs,
             cwd,
             base,
             env,
+            templates: Arc::new(templates),
             identity,
             log,
             relays: Some(self.server_relays(&address)?),
             owner: Some((app.to_owned(), id.to_owned())),
             sink: None,
-        })
+        };
+
+        setting.check()?;
+
+        Ok((setting, secrets))
     }
 
     /// Section 9.17: make each application's services those of its
@@ -7111,8 +7363,9 @@ impl Daemon {
     /// whose application has no serving release any more, is stopped.
     /// A release that is held, retained or a rollout's candidate is not
     /// current and runs none; one whose host is being started again is
-    /// still current, so its services run on. This is called on every
-    /// check, so the services follow a switch within a second.
+    /// still current, so its services run on. This is called where a
+    /// release becomes current (issue 1111) and on every check, so the
+    /// services follow any other switch within a second.
     async fn sync_app_services(&mut self) {
         let mut wanted: BTreeMap<String, (Release, String, muru_config::Service)> = BTreeMap::new();
 
@@ -7183,7 +7436,7 @@ impl Daemon {
                 }
             };
 
-            let setting = match self
+            let (setting, secrets) = match self
                 .app_service_setting(&release, &name, &table, number)
                 .await
             {
@@ -7213,9 +7466,12 @@ impl Daemon {
             let subject = format!("{}@{}", release.app, release.id);
 
             if let Some(service) = self.services.get_mut(&address) {
-                // Another release's instances run: they change over.
+                // Another release's instances run: they change over, and
+                // the secret files are those of this release's (issue
+                // 1040).
 
                 service.replace(setting, start_first);
+                secrets.keep();
                 write_record(&record_path, &service.record());
                 self.events.emit(
                     "service.changed",
@@ -7275,6 +7531,7 @@ impl Daemon {
                     };
 
                     self.events.emit(kind, &address, "info", &message);
+                    secrets.keep();
                     write_record(&record_path, &service.record());
                     self.services.insert(address, service);
                 }
@@ -7286,6 +7543,20 @@ impl Daemon {
                 ),
             }
         }
+    }
+
+    /// Issue 1111: a release has become its application's current one,
+    /// by a deploy, a promotion, a rollback, a restore, an apply or an
+    /// overlay's promotion (issue 1124). Its services
+    /// are made, their first instances started and the list published
+    /// now, as the next check would, so whatever asks as soon as the
+    /// operation has answered (`muructl service list`, the status, the
+    /// dashboard, `muructl logs --service`) finds them, starting. A
+    /// service whose settings cannot be resolved yet is tried again by
+    /// the next check, as before.
+    async fn services_follow_current(&mut self) {
+        self.sync_app_services().await;
+        self.check_services().await;
     }
 
     /// Section 9.17: the services of an application that follow its host
@@ -7317,6 +7588,10 @@ impl Daemon {
 
             let _ = std::fs::remove_dir_all(
                 self.locations.files().join(crate::locations::SERVICES_DIR),
+            );
+        } else {
+            remove_stale_service_secrets(
+                &self.locations.files().join(crate::locations::SERVICES_DIR),
             );
         }
 
@@ -7408,7 +7683,7 @@ impl Daemon {
             }
 
             match self.service_setting(&stored).await {
-                Ok(setting) => {
+                Ok((setting, _)) => {
                     if let Some(service) = self.services.get_mut(&name) {
                         let difference = service.update(setting);
                         self.events.emit(
@@ -7447,7 +7722,7 @@ impl Daemon {
         };
 
         match self.service_setting(&stored).await {
-            Ok(setting) => {
+            Ok((setting, _)) => {
                 if let Some(service) = self.services.get_mut(name) {
                     service.refresh(setting);
                 }
@@ -7871,6 +8146,8 @@ impl Daemon {
             &self.secrets,
             &release.spec.env,
             &dirs.files.join(SECRETS_DIR),
+            &release.spec.source,
+            &self.places(app, id, &release.spec, identity),
         )
         .await
         {
@@ -7880,10 +8157,34 @@ impl Daemon {
                 return false;
             }
         };
-        let env = self.server_environment(env, app, id, &release.spec, identity);
+
+        let env = match self.server_environment(env, app, id, &release.spec, identity) {
+            Ok(env) => env,
+            Err(error) => {
+                tracing::info!(%error, "release {subject} could not be re-adopted");
+                return false;
+            }
+        };
 
         let relays = match self.server_relays(&subject) {
             Ok(relays) => relays,
+            Err(error) => {
+                tracing::info!(%error, "release {subject} could not be re-adopted");
+                return false;
+            }
+        };
+
+        // The command line's places, which an instance started again is
+        // given as the first ones were.
+
+        let places = self.places(app, id, &release.spec, identity);
+
+        let line = match crate::servers::line(
+            &http,
+            crate::model::EnvSpec::secrets(&release.spec.env),
+            &places.of(&release.spec.source),
+        ) {
+            Ok(line) => line,
             Err(error) => {
                 tracing::info!(%error, "release {subject} could not be re-adopted");
                 return false;
@@ -7895,6 +8196,7 @@ impl Daemon {
             dirs,
             &release.spec.source,
             env,
+            &line,
             identity,
             &self.host_log(app, id),
             Some(relays),
@@ -8829,6 +9131,7 @@ impl Daemon {
             self.drain(app, &previous, retain).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, &release.id)
             .map_err(|error| error.to_string())
@@ -8866,7 +9169,14 @@ impl Daemon {
         // the application's data directory, and its static directory is
         // made empty.
 
-        crate::places::prepare_release(&self.locations.state.path, &self.store, app, &id, &spec)?;
+        crate::places::prepare_release(
+            &self.locations.state.path,
+            &self.store,
+            &self.info.shared.read().expect("shared poisoned"),
+            app,
+            &id,
+            &spec,
+        )?;
 
         self.store
             .create_release(app, &id, &spec)
@@ -8889,33 +9199,35 @@ impl Daemon {
         self.context().runtime_library(python).await
     }
 
-    /// Issues 849 and 850: the places a release of the application is
-    /// given: its data directory as the application's `[app.NAME]` table
-    /// says now, the release's own static directory and, under a root
-    /// daemon, the user its media part must belong to.
+    /// Issues 849, 850 and 1030: the places a release of the application
+    /// is given: its data directory as the application's `[app.NAME]`
+    /// table says now, the release's own static directory, its named
+    /// places as its application's bindings and the machine-wide ones
+    /// have them now and, under a root daemon, the user its media part
+    /// must belong to.
     fn places(
         &self,
         app: &str,
         id: &str,
+        spec: &ReleaseSpec,
         identity: Option<crate::host::Identity>,
     ) -> crate::places::Places {
-        let state = &self.locations.state.path;
-
-        crate::places::Places {
-            data: self
-                .store
-                .app(app)
-                .ok()
-                .map(|record| crate::places::app_data(state, &record)),
-            static_dir: Some(crate::places::static_dir(state, app, id)),
-            owner: self.service.and(identity).map(|identity| identity.uid),
-        }
+        crate::places::release_places(
+            &self.locations.state.path,
+            &self.store,
+            &self.info.shared.read().expect("shared poisoned"),
+            app,
+            id,
+            spec,
+            self.service.and(identity).map(|identity| identity.uid),
+        )
     }
 
     /// Make what is missing of a release's places, given to the user it
-    /// runs as, share its static directory with the edge, and check what
-    /// the release serves against its data directory, which may have
-    /// moved since the release was created.
+    /// runs as, share its static directory with the edge, make the named
+    /// places that ask for it, and check what the release serves against
+    /// its data directory, which may have moved since the release was
+    /// created.
     fn make_places(
         &self,
         spec: &ReleaseSpec,
@@ -8943,6 +9255,20 @@ impl Daemon {
                 })?;
             }
         }
+
+        if let Some(error) = &places.unresolved {
+            return Err(error.clone());
+        }
+
+        // Issue 1030: under a root daemon a place's directory is made as
+        // the application's user, never by root on its behalf.
+
+        crate::places::make_named(
+            &places.named,
+            self.service
+                .and(identity)
+                .map(|identity| (identity.uid, identity.gid)),
+        )?;
 
         crate::places::check_release(spec, places)
     }
@@ -9060,12 +9386,44 @@ impl Daemon {
             .join(COMMANDS_DIR)
             .join(crate::runs::directory_name(self.info.started_unix_ms, run));
 
-        let env = match resolve_env(&self.secrets, &spec.env, &secrets).await {
-            Ok(env) => env,
-            Err(message) => {
-                let _ = std::fs::remove_dir_all(&secrets);
-                return Err(message);
+        // Issue 1038: the directory is held from here, before anything is
+        // written into it, so every way out of this without the run
+        // starting, and every way the prepared run is given up after it,
+        // removes what was delivered.
+
+        let delivered = crate::secrets::SecretFiles::new(secrets.clone());
+
+        let env = resolve_env(
+            &self.secrets,
+            &spec.env,
+            &secrets,
+            &spec.source,
+            &self.places(app, id, spec, identity),
+        )
+        .await?;
+
+        // Issue 1034: a declared command's own variables are one more
+        // table over the release's, read by the same code: its text with
+        // the inputs in place, its secrets from the stores, delivered
+        // beside the release's, and its places. Its templates follow
+        // once the release's environment is built.
+
+        let own = match &declared {
+            Some((command, _, values)) => {
+                let own = crate::commands::with_inputs(command, values)
+                    .map_err(|message| format!("the command {}: {message}", command.name))?;
+
+                resolve_env(
+                    &self.secrets,
+                    &own,
+                    &secrets,
+                    &spec.source,
+                    &self.places(app, id, spec, identity),
+                )
+                .await
+                .map_err(|message| format!("the command {}: {message}", command.name))?
             }
+            None => Vec::new(),
         };
 
         if let Some(identity) = identity {
@@ -9098,13 +9456,14 @@ impl Daemon {
 
         let library = self.runtime_library(&python).await?;
         let pycache = self.pycache_prefix(app, id, spec, identity);
-        let places = self.places(app, id, identity);
+        let places = self.places(app, id, spec, identity);
         self.make_places(spec, &places, identity)
             .map_err(|message| format!("{subject}: {message}"))?;
         let bytecode = Some(spec.bytecode.effective());
         let base = self.daemon_base(bytecode, identity);
-        let env = crate::commands::environment(
+        let env = crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &python,
                 runtime: library.pythonpath.as_deref(),
@@ -9116,7 +9475,8 @@ impl Daemon {
             app,
             id,
             &spec.source,
-        );
+            &places.of(&spec.source),
+        )?;
 
         let prepared = crate::commands::Prepared {
             app: app.to_owned(),
@@ -9134,13 +9494,23 @@ impl Daemon {
             declared: None,
             exclusive: false,
             inputs: String::new(),
-            secrets: Some(secrets),
+            secrets: Some(delivered),
         };
 
         match (declared, request) {
-            (Some((command, given, values)), _) => {
-                crate::commands::declared(prepared, &command, &given, &values, &python)
-            }
+            (Some((command, given, values)), _) => crate::commands::declared(
+                prepared,
+                &command,
+                crate::commands::Own {
+                    values: own,
+                    names: &places.of(&spec.source),
+                    secrets: &crate::model::EnvSpec::secrets(&spec.env),
+                },
+                &given,
+                &values,
+                &python,
+            )
+            .map_err(|message| format!("the command {}: {message}", command.name)),
             (None, CommandRequest::OneOff(argv)) => Ok(crate::commands::Prepared {
                 argv: crate::commands::with_interpreter(argv, &python),
                 ..prepared
@@ -9227,8 +9597,21 @@ impl Daemon {
 
         // Section 10.8: secrets are resolved now, for this start, and
         // delivered as variables or as files only the host can read.
+        // Issue 1040: the files' directory is held from here, before
+        // anything is written into it, through every stage of the start,
+        // so a start given up at any of them leaves none of them.
 
-        let env = match resolve_env(&self.secrets, &spec.env, &dirs.files.join(SECRETS_DIR)).await {
+        let secrets = crate::secrets::SecretFiles::new(dirs.files.join(SECRETS_DIR));
+
+        let env = match resolve_env(
+            &self.secrets,
+            &spec.env,
+            secrets.path(),
+            &spec.source,
+            &self.places(app, id, spec, identity),
+        )
+        .await
+        {
             Ok(env) => env,
             Err(message) => {
                 self.set_state(&release, ReleaseState::Failed, &message);
@@ -9257,7 +9640,7 @@ impl Daemon {
         // are there, the release's user's, and what it serves is still
         // only media.
 
-        let places = self.places(app, id, identity);
+        let places = self.places(app, id, spec, identity);
 
         if let Err(message) = self.make_places(spec, &places, identity) {
             self.set_state(&release, ReleaseState::Failed, &message);
@@ -9270,10 +9653,20 @@ impl Daemon {
         // instances instead of a host.
 
         if let Some(http) = spec.http.clone() {
-            let env = self.server_environment(env, app, id, spec, identity);
+            let env = match self.server_environment(env, app, id, spec, identity) {
+                Ok(env) => env,
+                Err(message) => {
+                    self.set_state(&release, ReleaseState::Failed, &message);
+                    self.events
+                        .emit("release.failed", &subject, "error", &message);
+                    return Err(message);
+                }
+            };
 
             return self
-                .start_servers(app, id, &release, &http, env, identity, &dirs, started)
+                .start_servers(
+                    app, id, &release, &http, env, identity, &dirs, secrets, started,
+                )
                 .map(|()| false);
         }
 
@@ -9322,6 +9715,7 @@ impl Daemon {
                     env,
                     identity,
                     dirs,
+                    secrets,
                     started,
                     library: None,
                 }),
@@ -9358,6 +9752,7 @@ impl Daemon {
             env,
             identity,
             dirs,
+            secrets,
             started,
             ..
         } = prep;
@@ -9375,16 +9770,17 @@ impl Daemon {
         }
 
         let pycache_prefix = self.pycache_prefix(app, id, spec, identity);
-        let places = self.places(app, id, identity);
-        let media = places.media();
+        let places = self.places(app, id, spec, identity);
+        let provided = places.provided();
 
         // Section 8.7: the host starts from a clean environment, built
         // once for its host and workers.
 
         let bytecode = Some(spec.bytecode.effective());
         let base = self.daemon_base(bytecode, identity);
-        let env = crate::commands::environment(
+        let env = crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &python,
                 runtime: library.pythonpath.as_deref(),
@@ -9396,7 +9792,21 @@ impl Daemon {
             app,
             id,
             &spec.source,
+            &places.of(&spec.source),
         );
+
+        // Issue 1031: a template with no value, such as one that refers
+        // to a variable that is not set, fails the start.
+
+        let env = match env {
+            Ok(env) => env,
+            Err(message) => {
+                self.set_state(&release, ReleaseState::Failed, &message);
+                self.events
+                    .emit("release.failed", &subject, "error", &message);
+                return Err(message);
+            }
+        };
 
         // Section 9.12 (issue 266): the before_fork gates still to pass
         // hold the host once it has preloaded.
@@ -9449,6 +9859,7 @@ impl Daemon {
             exit_grace: Duration::from_millis(spec.timeouts.exit_grace_ms),
             loop_stall_timeout: Duration::from_millis(spec.timeouts.loop_stall_timeout_ms),
             gil_stall_timeout: Duration::from_millis(spec.timeouts.gil_stall_timeout_ms),
+            start_timeout: Duration::from_millis(spec.timeouts.start_timeout_ms),
             memory: spec.memory.clone(),
             cgroup: self
                 .cgroup
@@ -9500,7 +9911,7 @@ impl Daemon {
                     sendfile_roots: muru_config::worker_root_paths(
                         &mount.sendfile_roots,
                         &spec.source,
-                        media,
+                        &provided,
                     ),
                     sendfile_header: mount.sendfile_header.clone(),
                 })
@@ -9508,14 +9919,10 @@ impl Daemon {
             sendfile_roots: muru_config::worker_root_paths(
                 &spec.sendfile_roots,
                 &spec.source,
-                media,
+                &provided,
             ),
             sendfile_header: spec.sendfile_header.clone(),
-            owned_roots: media
-                .zip(places.owner)
-                .map(|(media, owner)| (media.display().to_string(), owner))
-                .into_iter()
-                .collect(),
+            owned_roots: owned_roots(spec, &places),
         };
 
         // What the host writes from here on is what says why, if it fails.
@@ -9580,6 +9987,7 @@ impl Daemon {
                     env: Vec::new(),
                     identity,
                     dirs,
+                    secrets,
                     started,
                     library: Some(library),
                 });
@@ -9627,10 +10035,18 @@ impl Daemon {
         let StartPrep {
             release,
             dirs,
+            secrets,
             started,
             library,
             ..
         } = prep;
+
+        // Issue 1040: the host is taken into what runs, and its secret
+        // files are its own from here: they go with its directories when
+        // it stops.
+
+        secrets.keep();
+
         let library = library.unwrap_or_else(|| muru_provision::Provided {
             pythonpath: None,
             version: String::new(),
@@ -9867,12 +10283,24 @@ impl Daemon {
         env: Vec<(String, String)>,
         identity: Option<crate::host::Identity>,
         dirs: &HostDirs,
+        secrets: crate::secrets::SecretFiles,
         started: Instant,
     ) -> Result<(), String> {
         let subject = format!("{app}@{id}");
         let log = self.host_log(app, id);
         let grace = Duration::from_millis(release.spec.timeouts.shutdown_timeout_ms);
         let relays = self.server_relays(&subject)?;
+
+        // Issue 1039: the places the command line names, and the
+        // release's secrets, which it may not, worked out here so that a
+        // place with no path is refused before anything starts.
+
+        let places = self.places(app, id, &release.spec, identity);
+        let line = crate::servers::line(
+            http,
+            crate::model::EnvSpec::secrets(&release.spec.env),
+            &places.of(&release.spec.source),
+        )?;
 
         // Issue 693: the instances are started and their probes waited
         // for on a task beside the loop, which `finish_servers` takes on.
@@ -9893,6 +10321,7 @@ impl Daemon {
                     &task_dir,
                     &release.spec.source,
                     env,
+                    &line,
                     identity,
                     &log,
                     Some(relays),
@@ -9955,6 +10384,7 @@ impl Daemon {
                     env: Vec::new(),
                     identity,
                     dirs: dirs.clone(),
+                    secrets,
                     started,
                     library: None,
                 }),
@@ -9982,9 +10412,16 @@ impl Daemon {
         let StartPrep {
             release,
             dirs,
+            secrets,
             started,
             ..
         } = prep;
+
+        // Issue 1040: the instances are taken into what runs, and their
+        // secret files are their own from here.
+
+        secrets.keep();
+
         let subject = format!("{app}@{id}");
         let describe = release
             .spec
@@ -10118,7 +10555,10 @@ impl Daemon {
     async fn after_start(&mut self, then: AfterStart, started: Result<(), String>) {
         match then {
             AfterStart::Restore { app, id, attempt } => match started {
-                Ok(()) => self.switch_to(&app, &id).await,
+                Ok(()) => {
+                    self.switch_to(&app, &id).await;
+                    self.services_follow_current().await;
+                }
                 Err(error) => self.restore_failed(&app, &id, attempt, &error),
             },
             AfterStart::Deploy {
@@ -10569,7 +11009,7 @@ impl Daemon {
                         .map(|release| {
                             let places = crate::places::Places {
                                 owner: self.media_owner(name),
-                                ..self.places(name, id, None)
+                                ..self.places(name, id, &release.spec, None)
                             };
 
                             release
@@ -10657,7 +11097,7 @@ impl Daemon {
                             server.sendfile_roots = muru_config::sendfile_root_paths(
                                 &release.spec.sendfile_roots,
                                 &release.spec.source,
-                                self.places(name, id, None).media(),
+                                &self.places(name, id, &release.spec, None).provided(),
                             );
                             server.sendfile_header =
                                 release.spec.sendfile_header.clone().unwrap_or_default();
@@ -10763,9 +11203,11 @@ impl Daemon {
         }
 
         let mut upstreams = Vec::new();
+        let shared_places =
+            crate::places::shared_named(&self.info.shared.read().expect("shared poisoned").places);
 
         for (name, upstream) in self.store.upstreams().unwrap_or_default() {
-            match upstream_message(&name, &upstream) {
+            match upstream_message(&name, &upstream, &shared_places) {
                 Ok(message) => upstreams.push(message),
                 Err(error) => self.events.emit(
                     "upstream.unusable",
@@ -12312,6 +12754,7 @@ impl Daemon {
             self.drain(app, &previous, retain).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, id)
             .map_err(|error| error.to_string())
@@ -12580,7 +13023,7 @@ impl Daemon {
 
         self.load_conditions();
         self.reconcile_services().await;
-        self.check_services().await;
+        self.services_follow_current().await;
 
         self.start_referenced().await;
         self.refresh_certificates(true);
@@ -14164,6 +14607,23 @@ impl Daemon {
                 interval = interval.min(spec.memory.check_interval_ms);
             }
 
+            // Issue 1137: a worker's successor may take its group's start
+            // timeout to report, which the guard waits for.
+
+            let start_timeout = |group: &str| {
+                spec.as_ref().map_or(Duration::from_secs(120), |spec| {
+                    let timeouts = spec
+                        .groups
+                        .iter()
+                        .find(|candidate| candidate.name == group)
+                        .map_or(spec.timeouts.clone(), |candidate| {
+                            candidate.timeouts.resolve(&spec.timeouts)
+                        });
+
+                    Duration::from_millis(timeouts.start_timeout_ms)
+                })
+            };
+
             for worker in &running.status {
                 let policy = spec
                     .as_ref()
@@ -14193,6 +14653,7 @@ impl Daemon {
                     size: size.unwrap_or(0),
                     measure,
                     replacing: false,
+                    start_timeout: start_timeout(&worker.group),
                 });
             }
 
@@ -14212,6 +14673,7 @@ impl Daemon {
                     size: 0,
                     measure: "",
                     replacing: true,
+                    start_timeout: start_timeout(&replacement.group),
                 });
             }
         }
@@ -14935,6 +15397,7 @@ impl Daemon {
             self.drain(app, &current, Retention::default()).await;
         }
 
+        self.services_follow_current().await;
         self.store
             .release(app, &previous)
             .map_err(|error| error.to_string())
@@ -15363,22 +15826,25 @@ impl Daemon {
         id: &str,
         spec: &crate::model::ReleaseSpec,
         identity: Option<crate::host::Identity>,
-    ) -> Vec<(String, String)> {
+    ) -> Result<Vec<(String, String)>, String> {
         let base = self.daemon_base(None, identity);
+        let places = self.places(app, id, spec, identity);
 
-        crate::commands::environment(
+        crate::commands::resolved_environment(
             env,
+            &spec.env,
             &crate::commands::Interpreter {
                 python: &spec.python,
                 runtime: None,
                 pycache: None,
                 bytecode: None,
                 base: Some(&base),
-                places: &self.places(app, id, identity).variables(),
+                places: &places.variables(),
             },
             app,
             id,
             &spec.source,
+            &places.of(&spec.source),
         )
     }
 
@@ -17120,7 +17586,11 @@ fn referenced_in(routes: &[muru_config::Route]) -> BTreeSet<(String, String)> {
 
 /// Section 4.13: an upstream as the edge takes it, with its CA file read
 /// now so a replaced file takes effect with the next snapshot.
-fn upstream_message(name: &str, table: &muru_config::Upstream) -> anyhow::Result<pb::Upstream> {
+fn upstream_message(
+    name: &str,
+    table: &muru_config::Upstream,
+    places: &BTreeMap<String, muru_config::places::Named>,
+) -> anyhow::Result<pb::Upstream> {
     let millis = |text: Option<&str>| {
         text.and_then(|text| muru_config::parse_duration(text).ok())
             .map_or(0, |duration| {
@@ -17151,7 +17621,15 @@ fn upstream_message(name: &str, table: &muru_config::Upstream) -> anyhow::Result
             .as_ref()
             .is_some_and(|tls| tls.verify == Some(false)),
         trust_muru_headers: table.trust_muru_headers,
-        sendfile_roots: table.sendfile_roots.clone(),
+        sendfile_roots: table
+            .sendfile_roots
+            .iter()
+            .map(|root| {
+                muru_config::upstream_root(root, places)
+                    .map(|path| path.display().to_string())
+                    .map_err(|error| anyhow::anyhow!("sendfile_roots: {error}"))
+            })
+            .collect::<anyhow::Result<_>>()?,
         sendfile_header: table.sendfile_header.clone().unwrap_or_default(),
         detour: false,
         starting: Vec::new(),
@@ -17260,6 +17738,44 @@ mod tests {
             "/usr/bin/muructl is version 1.3.0, and the daemon runs version 1.2.0, so a \
              restart would upgrade it: use muructl daemon upgrade"
         );
+    }
+
+    /// Issue 1040: a daemon that starts removes the secret files of a
+    /// service that a daemon which was killed left with nothing running
+    /// from them, and leaves those of instances it can take over.
+    #[test]
+    fn a_starting_daemon_removes_the_secret_files_no_service_runs_from() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = directory.path().join("s");
+
+        let delivered = |files: PathBuf, instances: Option<&str>| {
+            std::fs::create_dir_all(files.join(SECRETS_DIR)).unwrap();
+            std::fs::write(files.join(SECRETS_DIR).join("TOKEN"), "value").unwrap();
+
+            if let Some(instances) = instances {
+                std::fs::write(files.join(crate::services::RECORD), instances).unwrap();
+            }
+
+            files.join(SECRETS_DIR)
+        };
+
+        let running = "[[instances]]\nindex = 0\npid = 4242\n";
+        let begun = delivered(services.join("1"), None);
+        let stopped = delivered(services.join("2"), Some("instances = []\n"));
+        let taken_over = delivered(services.join("3"), Some(running));
+        let of_release = delivered(services.join("4").join("r7"), None);
+        let of_running_release = delivered(services.join("4").join("r8"), Some(running));
+
+        remove_stale_service_secrets(&services);
+        assert!(!begun.exists());
+        assert!(!stopped.exists());
+        assert!(taken_over.join("TOKEN").is_file());
+        assert!(!of_release.exists());
+        assert!(of_running_release.join("TOKEN").is_file());
+
+        // Where there are no services there is nothing to do.
+
+        remove_stale_service_secrets(&directory.path().join("none"));
     }
 
     #[test]

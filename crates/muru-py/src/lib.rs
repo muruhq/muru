@@ -266,6 +266,11 @@ fn serve(
         exit_grace: std::time::Duration::from_millis(exit_grace_ms),
     };
 
+    // Issue 1128: the report thread's first status line is what makes the
+    // worker ready to the host, so nothing it reports may wait on Python.
+
+    signals::settle_gil_enabled(py);
+
     py.detach(move || link::serve(&socket_path, shared, lifecycle))
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
 }
@@ -285,6 +290,36 @@ pub(crate) static SERVING: std::sync::Mutex<std::sync::Weak<pool::Shared>> =
 fn claim_signals() -> PyResult<()> {
     startup_signals::claim()
         .map_err(|error| pyo3::exceptions::PyOSError::new_err(error.to_string()))
+}
+
+/// Make this process safe to fork while its other threads run: called
+/// by the host before it forks its first worker (issue 1021).
+///
+/// On macOS a forked child runs libSystem's fork handlers, and
+/// libnotify's aborts the child with SIGKILL ("os_once_t is corrupt")
+/// when another thread of the parent was setting libnotify up at the
+/// moment of the fork, as the first account lookup does (issue 1005).
+/// Setting it up here first, once, waits out such a thread and leaves
+/// nothing for a later fork to catch half done, as `host::before_fork`
+/// of the controller does for the commands it starts. libnotify is part
+/// of libSystem, which every process links. Elsewhere this does nothing.
+#[pyfunction]
+fn before_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        static SET_UP: std::sync::Once = std::sync::Once::new();
+
+        unsafe extern "C" {
+            fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+
+        // SAFETY: notify_is_valid_token takes a token number and touches
+        // only libnotify's own state, which it sets up on first use.
+
+        SET_UP.call_once(|| unsafe {
+            notify_is_valid_token(0);
+        });
+    }
 }
 
 #[pyfunction]
@@ -396,6 +431,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add_function(wrap_pyfunction!(claim_signals, m)?)?;
+    m.add_function(wrap_pyfunction!(before_fork, m)?)?;
     m.add_function(wrap_pyfunction!(memory_usage, m)?)?;
     m.add_function(wrap_pyfunction!(set_title, m)?)?;
     m.add_function(wrap_pyfunction!(suspend_timeouts, m)?)?;

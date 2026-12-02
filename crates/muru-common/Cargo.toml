@@ -1,6 +1,6 @@
 [package]
 name = "muru-common"
-description = "Shared pieces of Muru: the writing of its own log lines and the times on them, process titles, and files opened beneath a root directory."
+description = "Shared pieces of Muru: the writing of its own log lines and the times on them, process titles, files opened beneath a root directory, and error page templates."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,13 @@ publish.workspace = true
 default = ["log"]
 # Muru's own log lines, which the extension does without.
 log = ["dep:jiff", "dep:serde_json"]
+# Error page templates, which the controller checks and the edge renders.
+pages = ["dep:minijinja"]
 
 [dependencies]
 jiff = { workspace = true, optional = true }
 libc = { workspace = true }
+minijinja = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]

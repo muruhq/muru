@@ -18,8 +18,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod condition;
 pub mod cron;
+pub mod named;
 pub mod places;
 pub mod schema;
+pub mod templates;
+pub mod vars;
 
 /// The interface an entrypoint speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -154,8 +157,8 @@ pub enum ServerProfile {
     /// `--master` and a hook that makes TERM a graceful stop, which in
     /// uWSGI 2.0 would otherwise reload.
     Uwsgi,
-    /// Any server: the command binds through `{bind}` and `stop_signal`
-    /// says how it is stopped.
+    /// Any server: the command binds through `${server:bind}` and
+    /// `stop_signal` says how it is stopped.
     Generic,
 }
 
@@ -1090,9 +1093,12 @@ pub struct Release {
     /// mod_wsgi-express, uwsgi or generic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ServerProfile>,
-    /// The command an `http` release runs, with `{bind}` where the
-    /// server takes its address; without `{bind}` the profile adds the
-    /// server's own flags.
+    /// The command an `http` release runs. Each argument is a template:
+    /// `${server:bind}` is the address an instance listens on in the
+    /// server's own form, `${server:socket}` its socket's path,
+    /// `${server:port}` its port and `${server:index}` its index, beside
+    /// `${place:NAME}` and `${env:NAME}`; `$$` is a `$`. A command that
+    /// names none of the first three has the profile's own flags added.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// The directory an `http` release's command runs in; `source` when
@@ -1269,8 +1275,10 @@ pub struct Release {
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
-    /// Environment variables for the workers (section 10.8): a value, or
-    /// a secret reference resolved when the release starts.
+    /// Environment variables for the workers (section 10.8): a value, a
+    /// secret reference resolved when the release starts, a place, whose
+    /// absolute path the variable is given, or a template built from
+    /// places and other variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect
@@ -1550,7 +1558,8 @@ pub struct Scaling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 4))]
     pub max_step_up: Option<usize>,
-    /// Reaps allowed per hour per release before scale-in is suspended.
+    /// Reaps allowed per hour per worker group before its scale-in is
+    /// suspended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 6))]
     pub churn_budget: Option<usize>,
@@ -1601,9 +1610,13 @@ pub struct Memory {
     pub check_interval: Option<String>,
 }
 
-/// A value in an `[env]` table (section 10.8): the text itself, or a
-/// reference to a secret in a store, delivered as the variable or, with
-/// `as = 'file'`, as a file whose path is in `NAME_FILE`.
+/// A value in an `[env]` table (sections 8.7 and 10.8): the text
+/// itself, a reference to a secret in a store, delivered as the variable
+/// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the
+/// path of a place (issue 1030), a template built from places and other
+/// variables (issue 1031) or, in a command's table alone, the value of
+/// one of its inputs (issue 1039). Each table form is a struct of its
+/// own with its own key, so another form is added as another variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum EnvValue {
@@ -1611,6 +1624,105 @@ pub enum EnvValue {
     Plain(String),
     /// A secret reference.
     Secret(SecretValue),
+    /// The absolute path of a place.
+    Place(PlaceValue),
+    /// A value built from places and other variables.
+    Template(TemplateValue),
+    /// The value of an input of the command whose table this is.
+    Input(InputValue),
+}
+
+impl EnvValue {
+    /// The places the value names, each as written, `NAME` or
+    /// `NAME:SUBDIR`: a place value's own, and those of a template.
+    pub fn places(&self) -> Vec<String> {
+        match self {
+            EnvValue::Place(value) => vec![value.place.clone()],
+            EnvValue::Template(value) => templates::places_in(&value.template),
+            EnvValue::Plain(_) | EnvValue::Secret(_) | EnvValue::Input(_) => Vec::new(),
+        }
+    }
+
+    /// The vars the value names (issue 1042): those of a template.
+    pub fn vars(&self) -> Vec<String> {
+        match self {
+            EnvValue::Template(value) => templates::vars_in(&value.template),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A template in an `[env]` table: the variable is given the text with
+/// its references replaced, each time a process starts. A value written
+/// as a string is never a template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateValue {
+    /// The text, in which `${place:NAME}` is a place's absolute path,
+    /// `${env:NAME}` is the value of another variable the process
+    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares
+    /// and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
+    /// it has without this entry; one to a variable that is not set, or
+    /// to a secret, is refused. A command's table takes `${input:NAME}`
+    /// too, and a service's `${service:index}` and `${service:run_dir}`.
+    pub template: String,
+}
+
+/// An input in the `env` table of a command: the variable is given the
+/// value the run has for the input, which may be a secret one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputValue {
+    /// The input's name, one the command declares.
+    pub input: String,
+}
+
+/// Why `input = ...` is refused as the value of the variable `name` of
+/// an `env` table that is no command's.
+pub fn input_elsewhere(name: &str) -> String {
+    format!(
+        "env {name}: input = ... is a value of a command's env, which gives the variable one \
+         of the command's inputs"
+    )
+}
+
+/// Check the `template` of an `env` value of a table in `scope`, and
+/// answer with it read into its parts.
+pub fn check_env_template(
+    scope: templates::Scope,
+    name: &str,
+    template: &str,
+) -> Result<templates::Template, String> {
+    templates::Template::read(scope, &templates::subject(name), template)
+}
+
+/// A place in an `[env]` table: the variable is given the absolute path
+/// of the place's directory, or of a directory in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceValue {
+    /// The place, as `NAME` or `NAME:SUBDIR`: one the project declares or
+    /// a binding defines, or `data`, `media`, `uploads`, `static` or
+    /// `source`.
+    pub place: String,
+}
+
+/// Check the `place` of an `env` value: a place's name, with or without
+/// a directory inside it after a colon.
+pub fn check_env_place(name: &str, place: &str) -> Result<(), String> {
+    let reference = places::env_place_reference(place);
+
+    match places::reference(&reference) {
+        Some((kind, _)) if kind != "header" && kind != "unix" => {
+            places::Place::parse_any(&reference, None)
+                .map(|_| ())
+                .map_err(|error| format!("env {name}: {error}"))
+        }
+        _ => Err(format!(
+            "env {name}: place = {place:?} names no place; write a place's name, or NAME:SUBDIR \
+             for a directory in it"
+        )),
+    }
 }
 
 /// A secret reference in an `[env]` table.
@@ -1945,8 +2057,8 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`secrets/NAME` in the state directory"))]
     pub path: Option<String>,
-    /// For an exec store, the command and arguments, with `{key}` where
-    /// the key goes.
+    /// For an exec store, the command and arguments, with `${store:key}`
+    /// where the key goes; `$$` is a `$`, and any other `$` is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// For an exec store, how long the command may take.
@@ -2003,6 +2115,13 @@ pub struct Timeouts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "30s"))]
     pub gil_stall_timeout: Option<String>,
+    /// How long a start may take, at least 1s: the host loading the
+    /// application, and each worker from its fork to its first report to
+    /// its host, after which the worker's stacks are logged and it is
+    /// killed as a failed start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "120s"))]
+    pub start_timeout: Option<String>,
     /// Time a request served here may wait for a worker, which the edge
     /// enforces (section 4.6); the virtual host's when absent, or else
     /// the daemon's `[limits]` value.
@@ -4920,6 +5039,19 @@ pub fn find_unwrapt_config(dir: &Path, variable: Option<&str>) -> Option<PathBuf
 /// is a prefix below `/`, no two share one, each names a directory, and
 /// the settings parse.
 pub fn check_static(entries: &[StaticDir]) -> Result<(), String> {
+    check_static_from(entries, None)
+}
+
+/// [`check_static`] for a release whose source is known: a relative
+/// directory that leaves the source is refused naming it (issue 1027).
+pub fn check_release_static(entries: &[StaticDir], source: &std::path::Path) -> Result<(), String> {
+    check_static_from(entries, Some(source))
+}
+
+fn check_static_from(
+    entries: &[StaticDir],
+    source: Option<&std::path::Path>,
+) -> Result<(), String> {
     for (index, entry) in entries.iter().enumerate() {
         let label = format!("static {:?}", entry.path);
 
@@ -4937,7 +5069,7 @@ pub fn check_static(entries: &[StaticDir]) -> Result<(), String> {
             return Err(format!("{label}: dir names the directory served"));
         }
 
-        places::Place::parse(&entry.dir).map_err(|error| format!("{label}: {error}"))?;
+        places::Place::parse_in(&entry.dir, source).map_err(|error| format!("{label}: {error}"))?;
 
         if let Some(other) = entries[..index]
             .iter()
@@ -5006,9 +5138,11 @@ pub struct ErrorPage {
     /// the path is absolute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// A template the edge renders, with `{status}`, `{title}`,
-    /// `{reason}`, `{description}`, `{request_id}`, `{retry_after}`,
-    /// `{host}` and `{path}` filled in.
+    /// A MiniJinja template the edge renders for each error, such as
+    /// `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`,
+    /// `title`, `reason`, `description`, `request_id`, `retry_after`,
+    /// `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and
+    /// `release`. It is checked when the configuration is applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// An application path the edge asks for the page, as an internal
@@ -5059,8 +5193,10 @@ pub struct Maintenance {
 
 /// Check an `error_pages` table: the keys name a status, with a reason
 /// after a colon or not, and each page is exactly one of a file, a
-/// template or a path. With `relative_files` a file may be a relative
-/// path, which a release resolves against its source.
+/// template or a path, a template being one that compiles (ADR 0100),
+/// by the function the edge compiles it with. With `relative_files` a
+/// file may be a relative path, which a release resolves against its
+/// source.
 pub fn check_error_pages(
     pages: &BTreeMap<String, ErrorPage>,
     relative_files: bool,
@@ -5124,6 +5260,19 @@ pub fn check_error_pages(
             return Err(format!(
                 "error_pages: {key}: content_type goes with a template"
             ));
+        }
+
+        if let Some(template) = &page.template {
+            let content_type = page
+                .content_type
+                .as_deref()
+                .unwrap_or(muru_common::pages::DEFAULT_CONTENT_TYPE);
+
+            muru_common::pages::Template::compile(
+                template,
+                muru_common::pages::is_html(content_type),
+            )
+            .map_err(|error| format!("error_pages: {key}: template: {error}"))?;
         }
     }
 
@@ -5284,8 +5433,11 @@ pub struct Service {
     pub description: Option<String>,
     /// The program and its arguments, run without a shell. A bare name
     /// is found on `PATH`, and a relative path with a directory in it is
-    /// taken from `cwd`. `{index}` is the instance's index and
-    /// `{run_dir}` its own directory under the runtime directory.
+    /// taken from `cwd`. Each argument is a template:
+    /// `${service:index}` is the instance's index and
+    /// `${service:run_dir}` its own directory under the runtime
+    /// directory, beside `${place:NAME}` and `${env:NAME}`; `$$` is a
+    /// `$`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// The directory the command runs in. A relative path is taken from
@@ -5293,9 +5445,9 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "a directory of the service's own under the state directory"))]
     pub cwd: Option<String>,
-    /// Environment variables: a value, or a secret reference resolved
-    /// each time an instance starts. `{index}` and `{run_dir}` are
-    /// filled in a value as in `command`.
+    /// Environment variables: a value, a secret reference resolved each
+    /// time an instance starts, a place or a template, which takes
+    /// `${service:index}` and `${service:run_dir}` as `command` does.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// The user the instances run as, when the daemon runs as root.
@@ -5371,6 +5523,54 @@ pub struct Service {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub required: Option<bool>,
+}
+
+impl Service {
+    /// Every text of the table that is resolved as an argument of a
+    /// command line is (section 8.7.2), with the key it is under and
+    /// what it is: the arguments of its command, and the addresses and
+    /// the commands its readiness and liveness probe with.
+    pub fn texts(&self) -> Vec<(&'static str, &'static str, &str)> {
+        let mut texts: Vec<(&'static str, &'static str, &str)> = self
+            .command
+            .iter()
+            .map(|argument| ("command", "the argument", argument.as_str()))
+            .collect();
+
+        let readiness = self.readiness.as_ref().map(|given| {
+            (
+                ["readiness.tcp", "readiness.unix", "readiness.http"],
+                [&given.tcp, &given.unix, &given.http],
+                ("readiness.command", &given.command),
+            )
+        });
+        let liveness = self.liveness.as_ref().map(|given| {
+            (
+                ["liveness.tcp", "liveness.unix", "liveness.http"],
+                [&given.tcp, &given.unix, &given.http],
+                ("liveness.command", &given.command),
+            )
+        });
+
+        for (keys, addresses, (key, command)) in readiness.into_iter().chain(liveness) {
+            for (key, address) in keys.into_iter().zip(addresses) {
+                texts.extend(
+                    address
+                        .iter()
+                        .map(|address| (key, "the address", address.as_str())),
+                );
+            }
+
+            texts.extend(
+                command
+                    .iter()
+                    .flatten()
+                    .map(|argument| (key, "the argument", argument.as_str())),
+            );
+        }
+
+        texts
+    }
 }
 
 /// Which services a node runs: the daemon's `services` setting.
@@ -5618,92 +5818,48 @@ pub const DEFAULT_SERVICE_READINESS_INTERVAL: Duration = Duration::from_millis(5
 /// names no readiness.
 pub const DEFAULT_SERVICE_READY_AFTER: Duration = Duration::from_secs(1);
 
-/// The placeholders a service's command, environment values and
-/// readiness addresses may use.
-pub const SERVICE_PLACEHOLDERS: [&str; 2] = ["index", "run_dir"];
+/// What a template of a service's table comes to when the instance's
+/// own values are all it names, with an index of 0 and a directory of
+/// `/run`, for what can be checked of an address before a service
+/// starts; none when it names a place or a variable.
+fn service_text_known(template: &templates::Template) -> Option<String> {
+    use templates::Part;
 
-/// Fill the placeholders of a text: `{NAME}` becomes the value given for
-/// NAME, and `{{` and `}}` are literal braces. A placeholder no value is
-/// given for, and a brace that opens or closes nothing, is an error.
-pub fn fill_placeholders(text: &str, values: &[(&str, &str)]) -> Result<String, String> {
-    let mut filled = String::with_capacity(text.len());
-    let mut rest = text;
-
-    while let Some(at) = rest.find(['{', '}']) {
-        filled.push_str(&rest[..at]);
-        let tail = &rest[at..];
-
-        if let Some(after) = tail.strip_prefix("{{") {
-            filled.push('{');
-            rest = after;
-        } else if let Some(after) = tail.strip_prefix("}}") {
-            filled.push('}');
-            rest = after;
-        } else if tail.starts_with('}') {
-            return Err(format!(
-                "{text:?} has a }} that closes nothing; write }}}} for a brace"
-            ));
-        } else {
-            let Some(end) = tail.find('}') else {
-                return Err(format!(
-                    "{text:?} has a {{ that is not closed; write {{{{ for a brace"
-                ));
-            };
-
-            let name = &tail[1..end];
-
-            let Some((_, value)) = values.iter().find(|(known, _)| *known == name) else {
-                return Err(format!(
-                    "{text:?} uses {{{name}}}, which is not one of {}",
-                    values
-                        .iter()
-                        .map(|(known, _)| format!("{{{known}}}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            };
-
-            filled.push_str(value);
-            rest = &tail[end + 1..];
-        }
-    }
-
-    filled.push_str(rest);
-    Ok(filled)
+    template
+        .value(|part| match part {
+            Part::Own(_, name) if name == "index" => Ok("0".to_owned()),
+            Part::Own(..) => Ok("/run".to_owned()),
+            _ => Err(String::new()),
+        })
+        .ok()
 }
 
-/// Check a `[service.NAME]` table: a command, placeholders that are
-/// known, a user's keys that go together, a count of at least one, the
-/// restart table, one form of readiness, signals that can be sent and
-/// waits that are longer than nothing.
+/// Check a `[service.NAME]` table: a command, templates that take what a
+/// service's do, a user's keys that go together, a count of at least
+/// one, the restart table, one form of readiness, signals that can be
+/// sent and waits that are longer than nothing.
 pub fn check_service(table: &Service) -> Result<(), String> {
-    let known: Vec<(&str, &str)> = SERVICE_PLACEHOLDERS
-        .iter()
-        .map(|name| (*name, ""))
-        .collect();
-    let filled = |key: &str, text: &str| {
-        fill_placeholders(text, &known)
-            .map(|_| ())
-            .map_err(|error| format!("{key}: {error}"))
-    };
+    use templates::Scope;
 
     if table.command.is_empty() || table.command[0].is_empty() {
         return Err("command: a service needs the command it runs".to_owned());
     }
 
-    for argument in &table.command {
-        filled("command", argument)?;
-    }
+    templates::check_arguments(Scope::SERVICE, "command", &table.command)?;
 
     for (name, value) in &table.env {
         if !valid_env_name(name) {
             return Err(format!("env: {name:?} is not a variable name"));
         }
 
-        if let EnvValue::Plain(value) = value {
-            filled(&format!("env.{name}"), value)?;
+        match value {
+            EnvValue::Place(value) => check_env_place(name, &value.place)?,
+            EnvValue::Input(_) => return Err(input_elsewhere(name)),
+            EnvValue::Plain(_) | EnvValue::Template(_) | EnvValue::Secret(_) => {}
         }
     }
+
+    templates::check(Scope::SERVICE, &templates::declared_of(&table.env))?;
 
     if table.user.is_none() && table.group.is_some() {
         return Err("group: a group needs the user it goes with".to_owned());
@@ -5768,41 +5924,52 @@ pub fn check_service(table: &Service) -> Result<(), String> {
                    http: &Option<String>,
                    command: &Option<Vec<String>>|
      -> Result<(), String> {
-        if let Some(address) = tcp {
-            filled(&format!("{key}.tcp"), address)?;
-            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
-                .unwrap_or_default();
+        // An address is a template as an argument is. What it comes to
+        // is checked here when the instance's own values are all it
+        // names, and when the probe is made otherwise.
 
-            match parse_upstream_address(&address) {
-                Ok(UpstreamAddress::Tcp(..)) => {}
-                _ => return Err(format!("{key}.tcp {address:?} is not host:port")),
-            }
+        let read = |form: &str, text: &str| {
+            templates::Template::read(Scope::SERVICE, &format!("{key}.{form}: the address"), text)
+        };
+
+        if let Some(address) = tcp
+            && let Some(known) = service_text_known(&read("tcp", address)?)
+            && !matches!(parse_upstream_address(&known), Ok(UpstreamAddress::Tcp(..)))
+        {
+            return Err(format!("{key}.tcp {address:?} is not host:port"));
         }
 
-        if let Some(path) = unix {
-            filled(&format!("{key}.unix"), path)?;
-
-            if !path.starts_with('/') && !path.starts_with("{run_dir}") {
-                return Err(format!(
-                    "{key}.unix {path:?} must be an absolute path, or start with {{run_dir}}"
-                ));
-            }
+        if let Some(path) = unix
+            && let Some(known) = service_text_known(&read("unix", path)?)
+            && !known.starts_with('/')
+        {
+            return Err(format!(
+                "{key}.unix {path:?} must be an absolute path, or start with \
+                 ${{service:run_dir}} or a place"
+            ));
         }
 
         if let Some(url) = http {
-            filled(&format!("{key}.http"), url)?;
-            let rest = url.strip_prefix("http://").unwrap_or_default();
-            let address = rest.split('/').next().unwrap_or_default();
-            let address = fill_placeholders(address, &[("index", "0"), ("run_dir", "/run")])
-                .unwrap_or_default();
+            let template = read("http", url)?;
 
-            if !matches!(
-                parse_upstream_address(&address),
-                Ok(UpstreamAddress::Tcp(..))
-            ) {
+            if !url.starts_with("http://") {
                 return Err(format!(
                     "{key}.http {url:?} is not a URL such as http://127.0.0.1:9187/metrics"
                 ));
+            }
+
+            if let Some(known) = service_text_known(&template) {
+                let rest = known.strip_prefix("http://").unwrap_or_default();
+                let address = rest.split('/').next().unwrap_or_default();
+
+                if !matches!(
+                    parse_upstream_address(address),
+                    Ok(UpstreamAddress::Tcp(..))
+                ) {
+                    return Err(format!(
+                        "{key}.http {url:?} is not a URL such as http://127.0.0.1:9187/metrics"
+                    ));
+                }
             }
         }
 
@@ -5811,9 +5978,7 @@ pub fn check_service(table: &Service) -> Result<(), String> {
                 return Err(format!("{key}.command: the command is empty"));
             }
 
-            for argument in command {
-                filled(&format!("{key}.command"), argument)?;
-            }
+            templates::check_arguments(Scope::SERVICE, &format!("{key}.command"), command)?;
         }
 
         Ok(())
@@ -6107,6 +6272,7 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
                     || timeouts.exit_grace.is_some()
                     || timeouts.loop_stall_timeout.is_some()
                     || timeouts.gil_stall_timeout.is_some()
+                    || timeouts.start_timeout.is_some()
             }),
         ),
     ];
@@ -6171,26 +6337,22 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
         return Err("bind: mod_wsgi-express binds a port only; set bind = 'port'".to_owned());
     }
 
-    if bind == ServerBind::Unix
-        && let Some(argument) = table
-            .command
-            .iter()
-            .find(|argument| argument.contains("{port}"))
-    {
-        return Err(format!(
-            "command: {argument:?} uses {{port}}, which needs bind = 'port'"
-        ));
-    }
+    // Each argument is a template, and names the address of the kind
+    // the instances bind.
 
-    if bind == ServerBind::Port
-        && let Some(argument) = table
-            .command
-            .iter()
-            .find(|argument| argument.contains("{socket}"))
+    let (other, needs) = match bind {
+        ServerBind::Unix => ("port", "port"),
+        ServerBind::Port => ("socket", "unix"),
+    };
+
+    for template in templates::check_arguments(templates::Scope::SERVER, "command", &table.command)?
     {
-        return Err(format!(
-            "command: {argument:?} uses {{socket}}, which needs bind = 'unix'"
-        ));
+        if template.own().any(|(_, name)| name == other) {
+            return Err(format!(
+                "command: {:?} uses ${{server:{other}}}, which needs bind = '{needs}'",
+                template.text()
+            ));
+        }
     }
 
     if let Some(readiness) = &table.readiness {
@@ -6264,6 +6426,26 @@ pub fn check_release_kind(table: &Release) -> Result<(), String> {
 /// relative roots are taken from its source, which
 /// [`check_sendfile_dirs`] checks; an upstream's must be absolute.
 pub fn check_sendfile(roots: &[String], header: Option<&str>) -> Result<(), String> {
+    check_sendfile_from(roots, header, None)
+}
+
+/// [`check_sendfile`] and [`check_sendfile_dirs`] for a release whose
+/// source is known: a relative root that leaves the source is refused
+/// naming it (issue 1027), and one in it must be a directory there.
+pub fn check_release_sendfile(
+    roots: &[String],
+    header: Option<&str>,
+    source: &std::path::Path,
+) -> Result<(), String> {
+    check_sendfile_from(roots, header, Some(source))?;
+    check_sendfile_dirs(roots, source)
+}
+
+fn check_sendfile_from(
+    roots: &[String],
+    header: Option<&str>,
+    source: Option<&std::path::Path>,
+) -> Result<(), String> {
     for root in roots {
         if root.trim().is_empty() || root.contains('\0') {
             return Err(format!("sendfile_roots: {root:?} names no directory"));
@@ -6272,14 +6454,14 @@ pub fn check_sendfile(roots: &[String], header: Option<&str>) -> Result<(), Stri
         // Issues 849 and 850: media: names the media part; static: is a
         // release's built files, which a static entry serves.
 
-        match places::Place::parse(root).map_err(|error| format!("sendfile_roots: {error}"))? {
-            places::Place::Static(_) => {
-                return Err(format!(
-                    "sendfile_roots: {root:?}: static: names the release's built static files, \
-                     which a [[tool.muru.static]] entry serves"
-                ));
-            }
-            places::Place::Media(_) | places::Place::Path(_) | places::Place::Source(_) => {}
+        let place = places::Place::parse_in(root, source)
+            .map_err(|error| format!("sendfile_roots: {error}"))?;
+
+        if let places::Place::Static(_) = place {
+            return Err(format!(
+                "sendfile_roots: {root:?}: static: names the release's built static files, \
+                 which a [[tool.muru.static]] entry serves"
+            ));
         }
     }
 
@@ -6304,52 +6486,53 @@ pub fn check_sendfile(roots: &[String], header: Option<&str>) -> Result<(), Stri
     Ok(())
 }
 
-/// Where a release's `sendfile_roots` entry is (section 4.9): an
-/// absolute one as it is written, a relative one or `source:` in the
-/// release's source directory (issue 900), and `media:` in the
-/// application's media part (issue 849), or nowhere when it has none.
+/// Where a release's `sendfile_roots` entry is (section 4.9), with the
+/// place Muru provides that it lies in: a relative one or `source:` in
+/// the release's source directory (issue 900), `media:` in the
+/// application's media part (issue 849) and a named place where it is
+/// bound (issue 1030), or why it is nowhere. A named place that leads
+/// into the release's built static files is refused as `static:` is.
+pub fn resolve_root(
+    root: &str,
+    source: &std::path::Path,
+    provided: &places::Provided<'_>,
+) -> Result<(std::path::PathBuf, places::Base), String> {
+    let place = places::Place::parse_in(root, Some(source))?;
+    let (path, base) = place.resolve_base(source, provided)?;
+
+    if base == places::Base::Static {
+        return Err(format!(
+            "{root:?} names the release's built static files, which a [[tool.muru.static]] \
+             entry serves"
+        ));
+    }
+
+    Ok((path, base))
+}
+
+/// [`resolve_root`], or nowhere for a root that names a place the
+/// release does not have.
 pub fn sendfile_root(
     root: &str,
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Option<std::path::PathBuf> {
-    match places::Place::parse(root) {
-        Ok(places::Place::Media(rest)) => media.map(|media| {
-            if rest.is_empty() {
-                media.to_path_buf()
-            } else {
-                media.join(rest)
-            }
-        }),
-        Ok(places::Place::Static(_)) | Err(_) => None,
-        Ok(places::Place::Source(rest)) => Some(if rest.is_empty() {
-            source.to_path_buf()
-        } else {
-            source.join(rest)
-        }),
-        Ok(places::Place::Path(_)) => {
-            let path = std::path::Path::new(root);
-
-            Some(if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                source.join(path)
-            })
-        }
-    }
+    resolve_root(root, source, provided)
+        .ok()
+        .map(|(path, _)| path)
 }
 
 /// The release's roots as the edge takes them for a managed server:
-/// each absolute, a relative one taken from the source and `media:` from
-/// the media part.
+/// each absolute, a relative one taken from the source, `media:` from
+/// the media part and a named place from where it is bound.
 pub fn sendfile_root_paths(
     roots: &[String],
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Vec<String> {
     roots
         .iter()
-        .filter_map(|root| sendfile_root(root, source, media))
+        .filter_map(|root| sendfile_root(root, source, provided))
         .map(|path| path.display().to_string())
         .collect()
 }
@@ -6360,12 +6543,12 @@ pub fn sendfile_root_paths(
 pub fn worker_root_paths(
     roots: &[String],
     source: &std::path::Path,
-    media: Option<&std::path::Path>,
+    provided: &places::Provided<'_>,
 ) -> Vec<String> {
-    let mut paths = sendfile_root_paths(roots, source, media);
+    let mut paths = sendfile_root_paths(roots, source, provided);
 
-    if let Some(media) = media {
-        let media = media.display().to_string();
+    if let Some(dirs) = provided.data {
+        let media = dirs.media.display().to_string();
 
         if !paths.contains(&media) {
             paths.push(media);
@@ -6373,6 +6556,47 @@ pub fn worker_root_paths(
     }
 
     paths
+}
+
+/// The roots among `roots` that lie in the media part through a named
+/// place (issue 1030), which are marked with the application's user as
+/// the media part itself is under a root daemon.
+pub fn media_root_paths(
+    roots: &[String],
+    source: &std::path::Path,
+    provided: &places::Provided<'_>,
+) -> Vec<String> {
+    roots
+        .iter()
+        .filter_map(|root| resolve_root(root, source, provided).ok())
+        .filter(|(_, base)| *base == places::Base::Media)
+        .map(|(path, _)| path.display().to_string())
+        .collect()
+}
+
+/// An upstream's `sendfile_roots` as the edge takes them (issue 1030):
+/// an absolute path as it is written, and a reference to one of the
+/// daemon's machine-wide places from where it is, or why not.
+pub fn upstream_root(
+    root: &str,
+    shared: &BTreeMap<String, places::Named>,
+) -> Result<std::path::PathBuf, String> {
+    if places::reference(root).is_none() {
+        return Ok(std::path::PathBuf::from(root));
+    }
+
+    let provided = places::Provided {
+        named: Some(shared),
+        ..Default::default()
+    };
+
+    match places::Place::parse_in(root, None)? {
+        place @ places::Place::Named(..) => place.resolve(std::path::Path::new("/"), &provided),
+        _ => Err(format!(
+            "{root:?}: an upstream's root is an absolute path or a place of the daemon's \
+             [places] table"
+        )),
+    }
 }
 
 /// Check that each relative or `source:` `sendfile_roots` entry is a
@@ -6406,15 +6630,37 @@ pub fn check_upstream(table: &Upstream) -> Result<(), String> {
         return Err("addresses names nowhere".to_owned());
     }
 
-    check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
+    // An upstream has no source for a relative root to be in, which is
+    // said before a relative one is read as a release's would be.
 
-    if let Some(root) = table
-        .sendfile_roots
-        .iter()
-        .find(|root| !root.starts_with('/'))
-    {
-        return Err(format!("sendfile_roots: {root:?} must be an absolute path"));
+    // Its roots are the operator's (issue 1030): absolute, or a place
+    // of the daemon's machine-wide table, which the daemon resolves.
+
+    for root in &table.sendfile_roots {
+        if root.trim().is_empty() || root.contains('\0') {
+            return Err(format!("sendfile_roots: {root:?} names no directory"));
+        }
+
+        match places::reference(root) {
+            Some(_) => {
+                let place = places::Place::parse_in(root, None)
+                    .map_err(|error| format!("sendfile_roots: {error}"))?;
+
+                if place.named().is_none() {
+                    return Err(format!(
+                        "sendfile_roots: {root:?}: an upstream belongs to no application, so its \
+                         root is an absolute path or a place of the daemon's [places] table"
+                    ));
+                }
+            }
+            None if root.starts_with('/') => {}
+            None => {
+                return Err(format!("sendfile_roots: {root:?} must be an absolute path"));
+            }
+        }
     }
+
+    check_sendfile(&[], table.sendfile_header.as_deref())?;
 
     for address in &table.addresses {
         parse_upstream_address(address).map_err(|error| format!("addresses: {error}"))?;
@@ -6541,6 +6787,19 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "uploads"))]
     pub uploads_dir: Option<String>,
+    /// Where the application's named places are on this node, by name,
+    /// for every release of it: an absolute path, a path relative to the
+    /// file's directory or a place reference, or a table with `path`,
+    /// `create` and `mode`. Over the daemon's own `[places]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
+    /// The values of the application's named values on this node, by
+    /// name, for every release of it, each in place of the one the
+    /// project's `[tool.muru.vars]` declares: text in which
+    /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
+    /// named value and `$$` a `$`. Over the daemon's own `[vars]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// Environment variables every release deployed after this is
     /// applied takes, over the source's `[tool.muru.env]` and under the
     /// release's own; a secret is given by reference, never by value.
@@ -6621,8 +6880,8 @@ pub struct ServiceOverride {
     /// stopped for idleness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_idle: Option<ServiceIdle>,
-    /// Variables over the service's own, by name: a value, or a secret
-    /// reference.
+    /// Variables over the service's own, by name: a value, a secret
+    /// reference, a place or a template.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
 }
@@ -6750,6 +7009,8 @@ impl App {
             data_dir,
             media_dir,
             uploads_dir,
+            places,
+            vars,
             env,
             processes,
             threads,
@@ -6775,6 +7036,8 @@ impl App {
             || data_dir.is_some()
             || media_dir.is_some()
             || uploads_dir.is_some()
+            || !places.is_empty()
+            || !vars.is_empty()
             || !env.is_empty()
             || processes.is_some()
             || threads.is_some()
@@ -6806,6 +7069,8 @@ impl App {
             data_dir,
             media_dir,
             uploads_dir,
+            places,
+            vars,
             env,
             processes,
             threads,
@@ -6831,6 +7096,8 @@ impl App {
         self.data_dir = data_dir;
         self.media_dir = media_dir;
         self.uploads_dir = uploads_dir;
+        self.places = places;
+        self.vars = vars;
         self.env = env;
         self.processes = processes;
         self.threads = threads;
@@ -6884,6 +7151,10 @@ pub struct HostTimeouts {
     /// is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gil_stall_timeout: Option<String>,
+    /// How long a start may take: the host loading the application, and
+    /// each worker from its fork to its first report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout: Option<String>,
 }
 
 /// The `[metrics]` table (section 11.1): where the daemon serves the
@@ -6939,6 +7210,21 @@ pub struct Document {
     /// Secret stores (section 10.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Secrets>,
+    /// Named places every application on the node may use, by name,
+    /// from the daemon's own file: an absolute path, a path
+    /// relative to the file's directory or a reference to another of the
+    /// table's places, or a table with `path`, `create` and `mode`. An
+    /// application's own `[app.NAME.places]` replaces one of the same
+    /// name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
+    /// Named values every application on the node may use, by name,
+    /// from the daemon's own file: text in which `${var:NAME}` is
+    /// another value of the table, `${place:NAME}` the absolute path of
+    /// a place of the `[places]` table and `$$` a `$`. An application's
+    /// own `[app.NAME.vars]` replaces one of the same name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Logs>,
@@ -7027,6 +7313,8 @@ impl Document {
             error_pages,
             error_override,
             secrets,
+            places,
+            vars,
             logs,
             logging,
             shutdown,
@@ -7055,6 +7343,8 @@ impl Document {
             ("[error_pages]", !error_pages.is_empty()),
             ("[error_override]", error_override.is_some()),
             ("[secrets]", secrets.is_some()),
+            ("[places]", !places.is_empty()),
+            ("[vars]", !vars.is_empty()),
             ("[logs]", logs.is_some()),
             ("[logging]", logging.is_some()),
             ("[shutdown]", shutdown.is_some()),
@@ -7410,6 +7700,12 @@ pub struct LocalFile {
     /// `instance` (section 13.8): the named instance the commands run in
     /// this checkout reach, a fact about this machine alone.
     pub instance: Option<String>,
+    /// The `[places]` table (issue 1030): where the project's named
+    /// places are on this machine, over the project's run table's.
+    pub places: BTreeMap<String, places::Binding>,
+    /// The `[vars]` table (issue 1042): the values of the project's
+    /// named values on this machine, over the project's run table's.
+    pub vars: BTreeMap<String, String>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -7568,6 +7864,19 @@ pub struct RunSettings {
     /// this names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+    /// `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's
+    /// `env` and what Muru sets, in place of everything `muructl run` was
+    /// started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub clean_env: Option<bool>,
+    /// Variables of the environment `muructl run` was started with that
+    /// a clean environment lets through. Each is a name, or a name with
+    /// a `*` suffix such as `AWS_*`. Applied only with `clean_env`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
     /// The application's data directory, shared by every run of the
     /// project, a relative one taken from the project; its media and
     /// uploads parts are made in it.
@@ -7576,6 +7885,21 @@ pub struct RunSettings {
         "x-default" = "runs/NAME-HASH/data in the user state directory, never in the project"
     ))]
     pub data_dir: Option<String>,
+    /// Where the project's named places are for every checkout's run, by
+    /// name: a relative path in the project or a place reference, never
+    /// an absolute path, or a table with `path`, `create` and `mode`. A
+    /// key of the project's own run table; in muru.local.toml the table
+    /// is `[places]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
+    /// The values of the project's named values for every checkout's
+    /// run, by name, each in place of the one `[tool.muru.vars]`
+    /// declares: text in which `${place:NAME}` is a place's absolute
+    /// path, `${var:NAME}` another named value and `$$` a `$`. A key of
+    /// the project's own run table; in muru.local.toml the table is
+    /// `[vars]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
 }
 
 impl RunSettings {
@@ -7616,7 +7940,21 @@ impl RunSettings {
             timestamps: over.timestamps.or(self.timestamps),
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
             env_file: over.env_file.clone().or_else(|| self.env_file.clone()),
+            clean_env: over.clean_env.or(self.clean_env),
+            pass_env: join(&self.pass_env, &over.pass_env),
             data_dir: over.data_dir.clone().or_else(|| self.data_dir.clone()),
+            places: self
+                .places
+                .iter()
+                .chain(&over.places)
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect(),
+            vars: self
+                .vars
+                .iter()
+                .chain(&over.vars)
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
         }
     }
 
@@ -7816,6 +8154,30 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "staticfiles"))]
     pub static_dir: Option<String>,
+    /// Where the project's named places are in the container, by name:
+    /// an absolute path, a path relative to the project or a place
+    /// reference, or a table with `path`, `create` and `mode`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Binding>,
+    /// The values of the project's named values in the container, by
+    /// name, each in place of the one `[tool.muru.vars]` declares: text
+    /// in which `${place:NAME}` is a place's absolute path,
+    /// `${var:NAME}` another named value and `$$` a `$`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+    /// `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's
+    /// `env` and what Muru sets, in place of everything the container
+    /// has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub clean_env: Option<bool>,
+    /// Variables of the container's environment that a clean environment
+    /// lets through. Each is a name, or a name with a `*` suffix such as
+    /// `AWS_*`. Applied only with `clean_env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_env: Option<Vec<String>>,
     /// How long the listener keeps accepting after SIGTERM, readiness
     /// failing, with every connection closing after its response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7870,6 +8232,11 @@ pub struct ToolMuru {
     /// The application as module:callable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<String>,
+    /// The application the project is, for the commands that take the
+    /// project's application when none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "`[project] name`, else the entrypoint's module"))]
+    pub app: Option<String>,
     /// The interface the entrypoint speaks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "auto"))]
@@ -8010,8 +8377,10 @@ pub struct ToolMuru {
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
-    /// Environment variables for the workers (section 10.8): a value, or
-    /// a secret reference resolved when the release starts.
+    /// Environment variables for the workers (section 10.8): a value, a
+    /// secret reference resolved when the release starts, a place, whose
+    /// absolute path the variable is given, or a template built from
+    /// places and other variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, EnvValue>,
     /// Treat an `X-Accel-Redirect` response header as an internal redirect
@@ -8037,6 +8406,25 @@ pub struct ToolMuru {
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
+    /// The directories the application needs besides its source and its
+    /// data directory, by name: a default as a place reference such as
+    /// `media:reports` or a relative path in the source, a table with
+    /// `default`, `create` and `mode`, or `{}` for a place every way of
+    /// running must bind. `NAME:SUBDIR` names one in `sendfile_roots`,
+    /// a static entry's `dir` and an `env` value, and the application is
+    /// given `MURU_PLACE_NAME`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, places::Declaration>,
+    /// Values declared once by name, which a template refers to as
+    /// `${var:NAME}`: in a `template` value of an `env` table and in
+    /// every argument of a command's `run`, a service's `command` and a
+    /// managed server's `command`. A value is text in which
+    /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
+    /// named value and `$$` a `$`, a table with `default`, or `{}` for a
+    /// value every way of running must set. A named value is given to no
+    /// process as a variable, and holds no secret.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, vars::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub error_pages: BTreeMap<String, ErrorPage>,
@@ -8081,19 +8469,22 @@ pub struct CommandTable {
     /// What the command does, for `muructl command list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// The program and its arguments, run without a shell, with `{name}`
-    /// where an input's value goes; `python` is the release's
-    /// interpreter.
+    /// The program and its arguments, run without a shell; `python` is
+    /// the release's interpreter. Each argument is a template:
+    /// `${input:NAME}` is an input's value, beside `${place:NAME}` and
+    /// `${env:NAME}`; `$$` is a `$`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
     /// A callable as module:function, called with the inputs as keyword
     /// arguments, instead of `run`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Environment variables for this command alone, over the release's,
-    /// with `{name}` where an input's value goes.
+    /// Environment variables for this command alone, over the release's.
+    /// A value is text, a secret reference, a place or a template, as in
+    /// any `env` table, or `{ input = "NAME" }`, an input's value; a
+    /// template takes `${input:NAME}` too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, EnvValue>,
     /// The values the command takes, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, CommandInput>,
@@ -8264,10 +8655,13 @@ fn with_daemon_hint(message: String, text: &str) -> String {
     let mut daemon = schema::top_level_keys(schema::File::Daemon);
     daemon.extend(schema::top_level_keys(schema::File::Deployment));
 
-    match table
-        .keys()
-        .find(|key| daemon.contains(*key) && !project.contains(*key))
-    {
+    // `app` is a project's key as a name and a file for apply's as a
+    // table of applications (issue 1121).
+
+    match table.iter().map(|(key, _)| key).find(|key| {
+        (daemon.contains(*key) && !project.contains(*key))
+            || (key.as_str() == "app" && table[key.as_str()].is_table())
+    }) {
         Some(key) => format!(
             "{message}\n`{key}` is a key of a file for muructl apply, and this file is read as \
              the project's settings; a file for muructl apply beside the code is named \
@@ -8384,10 +8778,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "lazy_imports"
                 | "import_report"
                 | "instance"
+                | "places"
+                | "vars"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report and instance; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places] and [vars]; the application's settings belong in {there}"
         ));
     }
 
@@ -8409,6 +8805,36 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
     };
 
     run.check().map_err(|error| format!("[run] {error}"))?;
+
+    if !run.places.is_empty() {
+        return Err(format!(
+            "[run.places] is a table of the project's own file; in {LOCAL_FILE} the places of \
+             this machine are bound in [places]"
+        ));
+    }
+
+    let places = match document.get("places") {
+        Some(places) => places
+            .clone()
+            .try_into::<BTreeMap<String, places::Binding>>()
+            .map_err(|error| format!("[places] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    if !run.vars.is_empty() {
+        return Err(format!(
+            "[run.vars] is a table of the project's own file; in {LOCAL_FILE} the named values \
+             of this machine are set in [vars]"
+        ));
+    }
+
+    let vars = match document.get("vars") {
+        Some(vars) => vars
+            .clone()
+            .try_into::<BTreeMap<String, String>>()
+            .map_err(|error| format!("[vars] {error}"))?,
+        None => BTreeMap::new(),
+    };
 
     // The build table here is for one machine: when alone, since extras
     // and groups describe the application and belong in the project.
@@ -8469,6 +8895,8 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         lazy_imports: flag("lazy_imports")?,
         import_report: flag("import_report")?,
         instance,
+        places,
+        vars,
     })
 }
 
@@ -8480,7 +8908,21 @@ pub fn parse_muru_toml(text: &str) -> Result<ToolMuru, String> {
         return Err(INSTANCE_IS_LOCAL.to_owned());
     }
 
-    toml::from_str(text).map_err(|error| error.to_string())
+    toml::from_str(text)
+        .map_err(|error| error.to_string())
+        .and_then(checked_app)
+}
+
+/// A project's table with its `app` checked as an application name is
+/// (issue 1121).
+fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
+    match &table.app {
+        Some(app) if !valid_name(app) => Err(format!(
+            "app {app:?} is not a valid application name: lowercase letters, digits and \
+             hyphens, up to 63 characters"
+        )),
+        _ => Ok(table),
+    }
 }
 
 /// The `[tool.muru]` table of a pyproject.toml, if it has one.
@@ -8507,12 +8949,61 @@ pub fn parse_pyproject(text: &str) -> Result<Option<ToolMuru>, String> {
     }
 
     let project: Pyproject = toml::from_str(text).map_err(|error| error.to_string())?;
-    Ok(project.tool.muru)
+    project.tool.muru.map(checked_app).transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_projects_app_is_checked_as_an_application_name() {
+        // Issue 1121.
+
+        let table = parse_pyproject("[tool.muru]\napp = 'welcome'\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(table.app.as_deref(), Some("welcome"));
+        assert_eq!(
+            parse_muru_toml("app = 'welcome'\n").unwrap().app.as_deref(),
+            Some("welcome")
+        );
+
+        for refused in [
+            parse_pyproject("[tool.muru]\napp = 'Welcome'\n").map(|_| ()),
+            parse_muru_toml("app = 'my_app'\n").map(|_| ()),
+        ] {
+            assert!(
+                refused
+                    .unwrap_err()
+                    .contains("is not a valid application name")
+            );
+        }
+    }
+
+    #[test]
+    fn an_error_page_template_is_compiled_when_its_table_is_checked() {
+        let pages = |template: &str| {
+            BTreeMap::from([(
+                "503:maintenance".to_owned(),
+                ErrorPage {
+                    template: Some(template.to_owned()),
+                    ..ErrorPage::default()
+                },
+            )])
+        };
+
+        assert!(check_error_pages(&pages("<h1>{{ status }}</h1> {status}"), false).is_ok());
+
+        let refused =
+            check_error_pages(&pages("ok\n{% if app %}{{ nmae }}{% endif %}"), false).unwrap_err();
+        assert!(
+            refused.starts_with(
+                "error_pages: 503:maintenance: template: line 2: nmae is not a value a page has"
+            ),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn release_metadata_is_kept_within_its_limits() {
@@ -8582,11 +9073,16 @@ mod tests {
     #[test]
     fn media_is_a_root_of_every_mount_and_static_data_and_uploads_are_refused() {
         let source = Path::new("/src/shop");
-        let media = Path::new("/srv/data/shop/media");
+        let dirs = places::DataDirs::new(PathBuf::from("/srv/data/shop"), None, None);
+        let with_data = places::Provided {
+            data: Some(&dirs),
+            ..Default::default()
+        };
+        let none = places::Provided::default();
         let roots = vec!["media:reports".to_owned(), "files".to_owned()];
 
         assert_eq!(
-            worker_root_paths(&roots, source, Some(media)),
+            worker_root_paths(&roots, source, &with_data),
             [
                 "/srv/data/shop/media/reports",
                 "/src/shop/files",
@@ -8594,10 +9090,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            worker_root_paths(&["media:".to_owned()], source, Some(media)),
+            worker_root_paths(&["media:".to_owned()], source, &with_data),
             ["/srv/data/shop/media"]
         );
-        assert_eq!(worker_root_paths(&roots, source, None), ["/src/shop/files"]);
+        assert_eq!(
+            worker_root_paths(&roots, source, &none),
+            ["/src/shop/files"]
+        );
         assert!(check_sendfile(&roots, None).is_ok());
 
         for (root, why) in [
@@ -8618,19 +9117,43 @@ mod tests {
     fn a_releases_relative_roots_are_taken_from_its_source_and_must_be_there() {
         let source = std::env::temp_dir().join(format!("muru-roots-{}", std::process::id()));
         std::fs::create_dir_all(source.join("media")).unwrap();
-        let roots = vec!["media".to_owned(), "/srv/elsewhere".to_owned()];
+        let elsewhere = BTreeMap::from([(
+            "elsewhere".to_owned(),
+            places::Named {
+                path: PathBuf::from("/srv/elsewhere"),
+                create: places::Create::No,
+                mode: None,
+                base: places::Base::Path,
+            },
+        )]);
+        let provided = places::Provided {
+            named: Some(&elsewhere),
+            ..Default::default()
+        };
+        let roots = vec!["media".to_owned(), "elsewhere:in".to_owned()];
 
         assert_eq!(
-            sendfile_root_paths(&roots, &source, None),
+            sendfile_root_paths(&roots, &source, &provided),
             [
                 source.join("media").display().to_string(),
-                "/srv/elsewhere".to_owned()
+                "/srv/elsewhere/in".to_owned()
             ]
         );
         assert!(check_sendfile(&roots, None).is_ok());
 
-        // An absolute root may be made later; a relative one is part of
-        // the release.
+        // Issue 1030: an absolute root is refused, naming what to
+        // declare, and a place that is not there resolves nowhere.
+
+        let refused = check_sendfile(&["/srv/elsewhere".to_owned()], None).unwrap_err();
+        assert_eq!(
+            refused,
+            "sendfile_roots: \"/srv/elsewhere\" is an absolute path; declare a place in \
+             [tool.muru.places] and bind it where the project runs"
+        );
+        assert!(sendfile_root("nowhere:", &source, &provided).is_none());
+
+        // A place may be bound or filled later; a relative root is part
+        // of the release.
 
         assert!(check_sendfile_dirs(&roots, &source).is_ok());
         let missing = check_sendfile_dirs(&["reports".to_owned()], &source).unwrap_err();
@@ -8639,6 +9162,35 @@ mod tests {
             "{missing}"
         );
         assert!(check_sendfile(&[" ".to_owned()], None).is_err());
+
+        // Issue 1027: one that leaves the source is refused, with the
+        // source named where it is known, in a root and a static entry.
+
+        let outside = ["../media".to_owned()];
+        let named = format!("leaves the release's source ({})", source.display());
+        let refused = check_release_sendfile(&outside, None, &source).unwrap_err();
+        assert!(
+            refused.starts_with("sendfile_roots: \"../media\" "),
+            "{refused}"
+        );
+        assert!(refused.contains(&named), "{refused}");
+        let refused = check_sendfile(&outside, None).unwrap_err();
+        assert!(
+            refused.contains("leaves the release's source; "),
+            "{refused}"
+        );
+
+        let entry = StaticDir {
+            path: "/assets/".to_owned(),
+            dir: "../media".to_owned(),
+            ..Default::default()
+        };
+        let refused = check_release_static(std::slice::from_ref(&entry), &source).unwrap_err();
+        assert!(
+            refused.starts_with("static \"/assets/\": \"../media\" "),
+            "{refused}"
+        );
+        assert!(refused.contains(&named), "{refused}");
 
         // An upstream's roots have no source to be taken from.
 
@@ -8696,6 +9248,21 @@ mod tests {
             check_group_timeouts(Some(&timeouts)).unwrap_err(),
             "timeouts.exit_grace applies to the whole release"
         );
+    }
+
+    #[test]
+    fn a_group_may_set_its_own_start_timeout() {
+        let group: Group = toml::from_str(
+            "paths = ['/reports']\ntimeouts = { start_timeout = '10m', gil_stall_timeout = '1m' }\n",
+        )
+        .expect("parsed");
+        let timeouts = group.timeouts.as_ref();
+
+        assert_eq!(
+            timeouts.and_then(|timeouts| timeouts.start_timeout.as_deref()),
+            Some("10m")
+        );
+        assert!(check_group_timeouts(timeouts).is_ok());
     }
 
     #[test]
@@ -9622,14 +10189,29 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             port: Some(RunPort::Number(9000)),
             hosts: vec!["a".to_owned()],
             reload: Some(false),
+            clean_env: Some(true),
+            pass_env: vec!["DATABASE_URL".to_owned()],
             ..RunSettings::default()
         };
         let over = RunSettings {
             port: Some(RunPort::Number(9001)),
             hosts: vec!["b".to_owned()],
+            pass_env: vec!["PYDEVD_*".to_owned()],
             ..RunSettings::default()
         };
         let layered = under.layered(&over);
+
+        // Issue 1052: the local file's list joins the project's, and its
+        // clean_env, when it has one, is over the project's.
+
+        assert_eq!(layered.clean_env, Some(true));
+        assert_eq!(layered.pass_env, ["DATABASE_URL", "PYDEVD_*"]);
+        let off = RunSettings {
+            clean_env: Some(false),
+            ..RunSettings::default()
+        };
+        assert_eq!(under.layered(&off).clean_env, Some(false));
+
         assert_eq!(layered.port, Some(RunPort::Number(9001)));
         assert_eq!(layered.hosts, vec!["a".to_owned(), "b".to_owned()]);
         assert_eq!(layered.reload, Some(false));
@@ -10160,7 +10742,12 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         )
         .unwrap();
         let error = load_project(&dir).unwrap_err().to_string();
-        assert!(error.contains("unknown field `app`"), "{error}");
+
+        // A project's app is a name (issue 1121), so a table of
+        // applications is the wrong type rather than an unknown key, and
+        // is still taken for a file for apply.
+
+        assert!(error.contains("expected a string"), "{error}");
         assert!(
             error.contains(
                 "`app` is a key of a file for muructl apply, and this file is read as the \
@@ -10410,48 +10997,23 @@ mod restart_tests {
 
 #[cfg(test)]
 mod service_tests {
-    use super::{Document, Service, check_service, fill_placeholders};
+    use super::{Document, Service, check_service};
 
     fn service(table: &str) -> Service {
         toml::from_str(table).unwrap()
     }
 
     #[test]
-    fn placeholders_are_filled_and_braces_doubled_are_literal() {
-        let values = [("index", "2"), ("run_dir", "/run/s/1/2")];
-        assert_eq!(
-            fill_placeholders("127.0.0.1:91{index}0", &values).unwrap(),
-            "127.0.0.1:9120"
-        );
-        assert_eq!(
-            fill_placeholders("{run_dir}/x.sock {{index}}", &values).unwrap(),
-            "/run/s/1/2/x.sock {index}"
-        );
-        assert!(
-            fill_placeholders("{port}", &values)
-                .unwrap_err()
-                .ends_with("uses {port}, which is not one of {index}, {run_dir}")
-        );
-        assert!(
-            fill_placeholders("{index", &values)
-                .unwrap_err()
-                .contains("not closed")
-        );
-        assert!(
-            fill_placeholders("a}", &values)
-                .unwrap_err()
-                .contains("closes nothing")
-        );
-    }
-
-    #[test]
     fn a_service_table_is_read_and_checked() {
         let document: Document = toml::from_str(
             "[service.redis]\ndescription = 'Cache'\n\
-             command = ['redis-server', '--port', '63{index}9']\nuser = 'redis'\n\
+             command = ['redis-server', '--port', '63${service:index}9', '--dir', \
+             '${place:data}/redis', '--save', '{60 1}', '--requirepass', '${env:REDIS_USER}$$']\n\
+             user = 'redis'\n\
              instances = 2\nstop_timeout = '30s'\nstop_group = true\nreload_signal = 'HUP'\n\
-             env = { SOCKET = '{run_dir}/redis.sock' }\n\
-             readiness = { tcp = '127.0.0.1:63{index}9', timeout = '15s' }\n\
+             env = { SOCKET = { template = '${service:run_dir}/redis.sock' }, BRACES = '{run_dir}' }\n\
+             readiness = { tcp = '127.0.0.1:63${service:index}9', timeout = '15s' }\n\
+             liveness = { unix = '${service:run_dir}/redis.sock' }\n\
              restart = { policy = 'on-failure', give_up_after = 5 }\n",
         )
         .unwrap();
@@ -10475,8 +11037,67 @@ mod service_tests {
         let base = "command = ['x']\n";
 
         assert_eq!(refused(""), "command: a service needs the command it runs");
-        assert!(refused("command = ['x', '{port}']").starts_with("command: "));
-        assert!(refused(&format!("{base}env = {{ A = '{{bind}}' }}")).starts_with("env.A: "));
+
+        // Every argument and every address is a template that takes a
+        // service's references, and a prefix that is another's is
+        // refused with where it belongs.
+
+        assert_eq!(
+            refused("command = ['x', '${service:port}']"),
+            "command: the argument \"${service:port}\" has ${service:port}, which is not \
+             ${service:index} or ${service:run_dir}, at character 1"
+        );
+        assert_eq!(
+            refused("command = ['x', '--to=${input:who}']"),
+            "command: the argument \"--to=${input:who}\" has ${input:who}, which belongs in the \
+             run and env of a command that declares the input, at character 6"
+        );
+        assert!(refused("command = ['x', 'cost $5']").contains("begins no reference"));
+        assert!(
+            refused("command = ['x', '${secret:vault:key}']")
+                .contains("which a template never takes")
+        );
+        assert!(
+            refused(&format!(
+                "{base}env = {{ A = {{ template = '${{server:bind}}' }} }}"
+            ))
+            .starts_with(
+                "env A: the template \"${server:bind}\" has ${server:bind}, which belongs"
+            )
+        );
+        assert!(
+            refused(&format!("{base}env = {{ A = {{ input = 'who' }} }}"))
+                .starts_with("env A: input = ... is a value of a command's env")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ tcp = '127.0.0.1:${{service:run_dir}}' }}"
+            ))
+            .contains("is not host:port")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ unix = '${{service:index}}.sock' }}"
+            ))
+            .contains("absolute path")
+        );
+        assert!(
+            refused(&format!(
+                "{base}readiness = {{ command = ['probe', '${{store:key}}'] }}"
+            ))
+            .starts_with("readiness.command: the argument ")
+        );
+
+        // An address a place or a variable gives is checked when the
+        // probe is made.
+
+        assert_eq!(
+            check_service(&service(&format!(
+                "{base}readiness = {{ unix = '${{place:data}}/control.sock' }}\n\
+                 liveness = {{ tcp = '${{env:REDIS_HOST}}:6379' }}"
+            ))),
+            Ok(())
+        );
         assert_eq!(
             refused(&format!("{base}group = 'staff'")),
             "group: a group needs the user it goes with"
@@ -10533,7 +11154,7 @@ mod service_tests {
             check_service(&table)
         };
         assert_eq!(
-            accepted("{ tcp = '127.0.0.1:63{index}9', interval = '5s', failures = 2 }"),
+            accepted("{ tcp = '127.0.0.1:63${service:index}9', interval = '5s', failures = 2 }"),
             Ok(())
         );
         assert_eq!(

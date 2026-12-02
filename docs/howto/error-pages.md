@@ -15,7 +15,7 @@ colon, to a page:
 [app.shop.release.r1.error_pages]
 "503:maintenance" = { file = 'pages/maintenance.html' }
 503 = { file = 'pages/busy.html' }
-404 = { template = '<h1>{status} {title}</h1><p>Nothing at {path}.</p>' }
+404 = { template = '<h1>{{ status }} {{ title }}</h1><p>Nothing at {{ path }}.</p>' }
 500 = { path = '/errors/500' }
 ```
 
@@ -24,18 +24,92 @@ A page is one of:
 | Key | Meaning |
 | --- | --- |
 | `file` | a file sent as the body, with the content type its name implies. A release's own page may be relative to its source directory, and a host's, route's or overlay's page in a file given to `muructl apply` relative to that file's directory; in the daemon's own file the path is absolute. The file is read when the configuration is applied, so a change needs a new release or another apply |
-| `template` | text the edge renders, with the placeholders below filled in; `content_type` sets its type (default `text/html; charset=utf-8`), and values are HTML-escaped when the type is HTML |
+| `template` | a [template](#templates) the edge renders for each error; `content_type` sets its type (default `text/html; charset=utf-8`) |
 | `path` | a path of the application, which the edge asks for the page as an internal sub-request |
-
-Templates know `{status}`, `{title}` (for example `Service Unavailable`),
-`{reason}`, `{description}`, `{request_id}`, `{retry_after}` (empty when
-the response has none), `{host}` and `{path}`. Anything else in braces is
-left as written.
 
 Every page is sent with the error's status, `Cache-Control: no-store`,
 the `X-Request-ID` header and the `Retry-After` the built-in page would
 carry. Tracebacks in development mode are a feature of the built-in page
 only.
+
+### Templates
+
+A template is written in Jinja's syntax, as MiniJinja reads it:
+`{{ name }}` writes a value, `{% ... %}` is a tag and `{# ... #}` is a
+comment. A single brace is text, so a stylesheet in a page is written
+as it is.
+
+```toml
+[app.shop.release.r1.error_pages]
+503 = { template = """
+<!doctype html>
+<title>{{ status }} {{ title }}</title>
+<style>body { font-family: sans-serif }</style>
+<h1>{{ status }} {{ title }}</h1>
+{% if reason == "maintenance" %}
+<p>We are doing planned maintenance.</p>
+{% else %}
+<p>{{ description }}</p>
+{% endif %}
+{% if retry_after %}
+<p>Please try again in {{ retry_after }} seconds.</p>
+{% endif %}
+<p>Reference: {{ request_id }}</p>
+""" }
+```
+
+The values are `status`, `title`, `reason`, `description`,
+`request_id`, `retry_after`, `host`, `path`, `method`, `scheme`,
+`query`, `url`, `app` and `release`; the [error
+reference](../reference/errors.md#values-of-a-template-page) says what
+each holds. `status` and `retry_after` are numbers, so
+`{% if status >= 500 %}` works. `retry_after` is none when the response
+has no `Retry-After`, and `app` and `release` are none when the error
+came before an application was chosen. A value that is none is false in
+`{% if %}` and is written as nothing.
+
+A page for a client that is not a browser sets its content type:
+
+```toml
+[host.api.error_pages]
+404 = { template = '{{ method }} {{ url }} matched nothing (request {{ request_id }})', content_type = 'text/plain; charset=utf-8' }
+```
+
+Values are escaped for HTML when the content type is `text/html`, and
+written as they are for any other type.
+
+A template is one text: it cannot include or extend another template or
+read a file, and it calls no functions. It may use:
+
+| | |
+| --- | --- |
+| Tags | `if` with `elif` and `else`, `for`, `set`, `with`, `filter`, `raw` |
+| Filters | `capitalize`, `escape` (or `e`), `int`, `length`, `lower`, `replace`, `string`, `title`, `trim`, `upper`, `urlencode` |
+| Tests | `none`, `startingwith`, `endingwith` |
+
+```jinja
+<p>{{ reason|replace("_", " ")|capitalize }}.</p>
+{% if path is startingwith("/api/") %}<p>See the API status page.</p>{% endif %}
+<a href="/search?q={{ path|urlencode }}">Search for this page</a>
+```
+
+A template is checked when the configuration that holds it is applied:
+a release's when the release is created, a project's when `muructl run`
+starts, a host's, a route's and an overlay's by `muructl apply`, and the
+daemon's own when the daemon starts and on `muructl daemon reload`. One
+that is not well formed, names a value that is not in the list, or uses
+a tag, filter or test a page does not have, is refused with the page and
+the line:
+
+```console
+$ muructl apply -f site.toml
+muru: nothing applied; the configuration has errors:
+  host shop: error_pages: 503: template: line 4: retry_afte is not a value a page has, which are status, title, reason, description, request_id, retry_after, host, path, method, scheme, query, url, app, release
+```
+
+A template is at most 64 KiB, and the work of rendering one is bounded.
+If rendering fails for a request, the client gets the built-in page for
+that error, and Muru logs why once for that page.
 
 ### Where pages are configured
 
@@ -226,7 +300,7 @@ application's requests on a host that is not in maintenance.
 
 `muructl apply` refuses a table it cannot use: a key that is not a
 status, a page with none or more than one of `file`, `template` and
-`path`, a file that does not exist, an unknown `when`, or a malformed
-exemption. The daemon refuses
+`path`, a file that does not exist, a [template](#templates) that
+cannot be used, an unknown `when`, or a malformed exemption. The daemon refuses
 to start on a bad `[error_pages]` table in its own file, as it does for
 `[proxy]`.

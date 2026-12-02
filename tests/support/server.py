@@ -470,16 +470,27 @@ class Server:
         raise AssertionError("the host has not logged anything")
 
     def stop(self) -> None:
-        """Stop the server and its workers."""
+        """Stop the server and its workers.
 
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGINT)
+        A run that has not stopped 20 seconds after SIGINT is killed and
+        the test fails for it (issue 1036): killed, it leaves its registry
+        entry behind and nothing says why.
+        """
 
-            try:
-                self.process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        if self.process.poll() is not None:
+            return
+
+        self.process.send_signal(signal.SIGINT)
+
+        try:
+            self.process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            raise RuntimeError(
+                f"muructl (pid {self.process.pid}) did not stop within 20 seconds of SIGINT "
+                "and was killed"
+            ) from None
 
 
 # The servers started and still to be reported on, for the conftest hook

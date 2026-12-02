@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_config::Service as Table;
+use muru_config::templates::{Declared, Known, References, Scope, Template};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::Instant;
 
@@ -228,7 +229,8 @@ fn policy_of(table: &Table) -> RestartPolicy {
     }
 }
 
-/// How an instance is known to be up, with its placeholders still in.
+/// How an instance is known to be up, each text as written, a template
+/// still to be resolved for the instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Form {
     After(Duration),
@@ -293,11 +295,11 @@ impl Readiness {
     }
 }
 
-/// What a probe that runs a command needs of the service.
+/// What a probe that runs a command needs of the service, beside the
+/// instance's environment, which its `Fill` has.
 #[derive(Clone)]
 struct ProbeContext {
     cwd: PathBuf,
-    env: Vec<(String, String)>,
     identity: Option<Identity>,
 }
 
@@ -467,7 +469,7 @@ async fn command_passes(command: Vec<String>, fill: &Fill, context: ProbeContext
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .env_clear()
-        .envs(context.env.iter().cloned())
+        .envs(fill.env.iter().cloned())
         .envs(fill.variables())
         .kill_on_drop(true);
     crate::host::own_session(&mut probe, context.identity);
@@ -478,24 +480,100 @@ async fn command_passes(command: Vec<String>, fill: &Fill, context: ProbeContext
     }
 }
 
-/// What the placeholders of one instance stand for.
+/// What the templates of a service's table are resolved from, the same
+/// for every instance (sections 8.7.1 and 8.7.2): the entries of its own
+/// `env` table, the path of each place its table names, and the
+/// variables that are secrets in the tables under its own.
+#[derive(Debug, Clone, Default)]
+pub struct Templates {
+    /// What each variable of the service's own table is given.
+    pub declared: BTreeMap<String, Vec<Declared>>,
+    /// Its places, and the secrets of the tables under its own: its
+    /// release's, for a project's service.
+    pub known: Known,
+}
+
+impl Templates {
+    /// What the templates of `table` are resolved from. `specs` are its
+    /// variables as recorded, `secrets` the variables that are secrets
+    /// in the tables under it, and `place` gives a place's path for what
+    /// names it, a variable or a key of the table, and its reference. A
+    /// place that has no path is refused here, before anything of the
+    /// service starts.
+    pub fn of(
+        table: &Table,
+        specs: &[crate::model::EnvSpec],
+        secrets: BTreeSet<String>,
+        names: &dyn muru_config::templates::Names,
+    ) -> Result<Self, String> {
+        let mut known = Known {
+            secrets,
+            ..Known::default()
+        };
+
+        for entry in specs {
+            if let Some(text) = &entry.template {
+                let template = muru_config::check_env_template(Scope::SERVICE, &entry.name, text)?;
+                known.name(&entry.name, false, &template, names)?;
+            }
+        }
+
+        for (key, what, text) in table.texts() {
+            let template = Template::read(Scope::SERVICE, &format!("{key}: {what}"), text)?;
+            known.name(key, true, &template, names)?;
+        }
+
+        Ok(Self {
+            declared: crate::model::EnvSpec::declared_env(specs),
+            known,
+        })
+    }
+}
+
+/// What the references of one instance's templates stand for: its index
+/// and its own directory, with the environment it starts with before
+/// what is set for the one process.
 #[derive(Debug, Clone)]
 struct Fill {
     name: String,
     index: u32,
     run_dir: PathBuf,
+    /// What the instance starts with: what every instance starts from
+    /// and then the service's own variables, the templates among them
+    /// resolved for this instance.
+    env: Vec<(String, String)>,
+    /// Where in `env` the service's own variables begin.
+    own: usize,
+    templates: Arc<Templates>,
 }
 
 impl Fill {
-    /// A text with `{index}` and `{run_dir}` filled in. A table is
-    /// checked before it is recorded, so a text that cannot be filled is
-    /// given as it is.
+    /// A text of the service's table resolved for the instance, as an
+    /// argument of a command line is. A table's templates are resolved
+    /// once before it has a service (`Setting::check`), which says why
+    /// one cannot be, so a text that cannot be resolved here is given as
+    /// it is.
     fn text(&self, text: &str) -> String {
-        let index = self.index.to_string();
-        let run_dir = self.run_dir.display().to_string();
-
-        muru_config::fill_placeholders(text, &[("index", &index), ("run_dir", &run_dir)])
+        self.resolved("service", "the text", text)
             .unwrap_or_else(|_| text.to_owned())
+    }
+
+    /// As `text`, for the text under `key` of the table, which is
+    /// `what`, with why it cannot be resolved.
+    fn resolved(&self, key: &str, what: &str, text: &str) -> Result<String, String> {
+        muru_config::templates::text(
+            key,
+            what,
+            text,
+            &self.env,
+            &self.templates.declared,
+            References {
+                scope: Scope::SERVICE,
+                names: &self.templates.known,
+                own: &|_, name| Ok(own_value(self.index, &self.run_dir, name)),
+                secret: &|name| self.templates.known.secret(name),
+            },
+        )
     }
 
     /// The variables every instance is given.
@@ -508,6 +586,15 @@ impl Fill {
                 self.run_dir.display().to_string(),
             ),
         ]
+    }
+}
+
+/// What `${service:NAME}` stands for in an instance with that index and
+/// that directory of its own.
+fn own_value(index: u32, run_dir: &Path, name: &str) -> String {
+    match name {
+        "index" => index.to_string(),
+        _ => run_dir.display().to_string(),
     }
 }
 
@@ -525,9 +612,13 @@ pub struct Setting {
     pub cwd: PathBuf,
     /// What every instance starts from: the daemon's clean base.
     pub base: Vec<(String, String)>,
-    /// The service's own variables, secrets resolved, placeholders not
-    /// yet filled.
+    /// The service's own variables that are no templates, secrets and
+    /// places resolved.
     pub env: Vec<(String, String)>,
+    /// What its templates are resolved from, for each instance: those of
+    /// its own variables, of its command line and of what its readiness
+    /// and liveness probe.
+    pub templates: Arc<Templates>,
     /// Whom the instances run as, when not as the daemon.
     pub identity: Option<Identity>,
     /// The service's log.
@@ -544,17 +635,68 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// What the references of the instance at `index` stand for, with
+    /// its environment: the templates of the service's own variables are
+    /// resolved here, in the pass that resolves its places and its
+    /// references to other variables (issue 1039).
+    fn filled(&self, index: u32) -> Result<Fill, String> {
+        let run_dir = self.dirs.sockets.join(index.to_string());
+
+        let own = muru_config::templates::resolve_over(
+            self.env.clone(),
+            &self.templates.declared,
+            &self.base,
+            References {
+                scope: Scope::SERVICE,
+                names: &self.templates.known,
+                own: &|_, name| Ok(own_value(index, &run_dir, name)),
+                secret: &|name| self.templates.known.secret(name),
+            },
+        )?;
+
+        Ok(Fill {
+            name: self.name.clone(),
+            index,
+            run_dir,
+            own: self.base.len(),
+            env: self.base.iter().cloned().chain(own).collect(),
+            templates: Arc::clone(&self.templates),
+        })
+    }
+
+    /// As `filled`. A setting is checked before a service has it
+    /// (`check`), so an instance whose templates cannot be resolved
+    /// starts with the variables that are none.
     fn fill(&self, index: u32) -> Fill {
-        Fill {
+        self.filled(index).unwrap_or_else(|_| Fill {
             name: self.name.clone(),
             index,
             run_dir: self.dirs.sockets.join(index.to_string()),
+            own: self.base.len(),
+            env: self.base.iter().chain(&self.env).cloned().collect(),
+            templates: Arc::clone(&self.templates),
+        })
+    }
+
+    /// Resolve every template of the service for its first instance, so
+    /// that what cannot be resolved is refused, saying why, before
+    /// anything is started: a variable that is not set, a secret on a
+    /// command line, a place with no path. Nothing an instance's index
+    /// changes can be refused, so what passes here resolves for each.
+    pub fn check(&self) -> Result<(), String> {
+        let fill = self.filled(0)?;
+
+        for (key, what, text) in self.table.texts() {
+            fill.resolved(key, what, text)?;
         }
+
+        Ok(())
     }
 
     /// One instance for the supervisor: the command and the service's
-    /// variables with the instance's own filled in. Its own directory
-    /// under the runtime directory is made, and given to its user.
+    /// variables resolved for it, with the instance's own. Its own
+    /// directory under the runtime directory is made, and given to its
+    /// user.
     fn instance(&self, index: u32) -> InstanceSpec {
         let fill = self.fill(index);
         let _ = std::fs::create_dir_all(&fill.run_dir);
@@ -563,11 +705,7 @@ impl Setting {
             let _ = identity.own(&fill.run_dir);
         }
 
-        let mut env: Vec<(String, String)> = self
-            .env
-            .iter()
-            .map(|(name, value)| (name.clone(), fill.text(value)))
-            .collect();
+        let mut env: Vec<(String, String)> = fill.env[fill.own..].to_vec();
         env.extend(fill.variables());
 
         InstanceSpec {
@@ -614,7 +752,6 @@ impl Setting {
     fn probe_context(&self) -> ProbeContext {
         ProbeContext {
             cwd: self.cwd.clone(),
-            env: self.base.iter().chain(&self.env).cloned().collect(),
             identity: self.identity,
         }
     }
@@ -779,6 +916,12 @@ pub struct Service {
     /// definition changed what they were started with; the one above
     /// starts once this one has nothing left.
     retiring: Option<Box<Supervisor>>,
+    /// The directories of the release the retiring instances were
+    /// started for, when a changeover to another release left them
+    /// behind: they hold that release's secret files, and are removed
+    /// once those instances have gone (issue 1047). Nothing keeps them
+    /// for a rollback, since every start resolves its secrets afresh.
+    retiring_dirs: Option<HostDirs>,
     /// Whether the instances are to be started once the retiring ones
     /// have gone.
     start_after_retiring: bool,
@@ -887,6 +1030,7 @@ impl Service {
             setting,
             supervisor: Box::new(supervisor),
             retiring: None,
+            retiring_dirs: None,
             start_after_retiring: false,
             overlap_until: None,
             probes,
@@ -1261,7 +1405,7 @@ impl Service {
     /// start automatically is not carried over.
     pub fn replace(&mut self, setting: Setting, start_first: bool) {
         let start = autostart_of(&setting.table) && !self.held;
-        self.setting = setting;
+        let left = std::mem::replace(&mut self.setting, setting).dirs;
         self.readiness = Readiness::of(&self.setting.table);
         self.liveness = Liveness::of(&self.setting.table);
         self.removing = false;
@@ -1279,6 +1423,15 @@ impl Service {
         if let Some(earlier) = self.retiring.take() {
             earlier.kill_all();
             earlier.release();
+        }
+
+        // Its directories go with it, unless they are those of the
+        // release now current or of the one now retiring.
+
+        if let Some(dirs) = self.retiring_dirs.take()
+            && dirs != left
+        {
+            self.remove_dirs(dirs);
         }
 
         self.probes.clear();
@@ -1304,6 +1457,15 @@ impl Service {
         }
 
         self.retiring = Some(old);
+        self.retiring_dirs = Some(left);
+    }
+
+    /// Remove the directories of a release the service has changed over
+    /// from, unless they are those of the current release.
+    fn remove_dirs(&self, dirs: HostDirs) {
+        if dirs != self.setting.dirs {
+            dirs.remove();
+        }
     }
 
     /// Stop the instances without holding the service, as its
@@ -1336,6 +1498,18 @@ impl Service {
 
         for position in 0..self.supervisor.instances().count() {
             self.supervisor.stop(position, kill_at);
+        }
+
+        // The instances a changeover that starts first was keeping until
+        // the new ones were ready are stopped now too: the new ones never
+        // will be (issue 1059).
+
+        if self.overlap_until.take().is_some()
+            && let Some(retiring) = &mut self.retiring
+        {
+            for position in 0..retiring.instances().count() {
+                retiring.stop(position, kill_at);
+            }
         }
 
         self.removing = true;
@@ -1391,6 +1565,10 @@ impl Service {
 
             if retiring.running() == 0 {
                 self.retiring = None;
+
+                if let Some(dirs) = self.retiring_dirs.take() {
+                    self.remove_dirs(dirs);
+                }
 
                 if std::mem::take(&mut self.start_after_retiring) {
                     for position in 0..self.supervisor.instances().count() {
@@ -1914,6 +2092,11 @@ impl Service {
         }
 
         self.supervisor.stop_until(kill_at).await;
+
+        if let Some(dirs) = self.retiring_dirs {
+            dirs.remove();
+        }
+
         self.setting.dirs.remove();
     }
 
@@ -1926,6 +2109,15 @@ impl Service {
         if let Some(retiring) = self.retiring {
             retiring.kill_all();
             retiring.release();
+        }
+
+        // Its directories are of no use to the next daemon, which could
+        // not take it over, and they hold its secret files.
+
+        if let Some(dirs) = self.retiring_dirs
+            && dirs != self.setting.dirs
+        {
+            dirs.remove();
         }
 
         self.supervisor.release();
@@ -2043,22 +2235,49 @@ mod tests {
     /// A service whose instances run in `dir`, started directly, with
     /// the lines of `table` after its command.
     fn setting(dir: &Path, name: &str, table: &str) -> Setting {
-        Setting {
+        setting_as(dir, name, table, "copy")
+    }
+
+    /// As `setting`, with `who` at the head of the variable `WHO`, a
+    /// template that names the instance's index and its own directory.
+    fn setting_as(dir: &Path, name: &str, table: &str, who: &str) -> Setting {
+        let table: Table = toml::from_str(table).unwrap();
+
+        let specs = [crate::model::EnvSpec::templated(
+            Scope::SERVICE,
+            "WHO",
+            &format!("{who} ${{service:index}} in ${{service:run_dir}}"),
+        )
+        .unwrap()];
+
+        let templates = Templates::of(
+            &table,
+            &specs,
+            BTreeSet::new(),
+            &muru_config::templates::NoNames,
+        )
+        .unwrap();
+
+        let setting = Setting {
             name: name.to_owned(),
-            table: toml::from_str(table).unwrap(),
+            table,
             dirs: HostDirs {
                 sockets: dir.join("run"),
                 files: dir.join("files"),
             },
             cwd: dir.to_path_buf(),
             base: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
-            env: vec![("WHO".to_owned(), "copy {index} in {run_dir}".to_owned())],
+            env: Vec::new(),
+            templates: Arc::new(templates),
             identity: None,
             log: dir.join("service.log"),
             relays: None,
             owner: None,
             sink: None,
-        }
+        };
+
+        setting.check().unwrap();
+        setting
     }
 
     /// Check, in real time, until the service is as `until` wants it,
@@ -2100,7 +2319,7 @@ mod tests {
     #[tokio::test]
     async fn a_service_starts_becomes_ready_and_is_stopped_and_started_by_hand() {
         let dir = tempfile::tempdir().unwrap();
-        let table = "command = ['/bin/sh', '-c', 'echo \"$WHO $MURU_SERVICE\"; exec sleep 600']\n\
+        let table = "command = ['/bin/sh', '-c', 'echo \"$$WHO $$MURU_SERVICE\"; exec sleep 600']\n\
                      instances = 2\nreadiness = { after = '200ms' }\n";
         let mut service =
             Service::begin(setting(dir.path(), "copies", table), false, Begin::Start).unwrap();
@@ -2163,9 +2382,7 @@ mod tests {
         // what the daemon worked out for it since, as a secret that has
         // changed would be.
 
-        let mut renewed = setting(dir.path(), "copies", table);
-        renewed.env = vec![("WHO".to_owned(), "renewed {index} in {run_dir}".to_owned())];
-        service.refresh(renewed);
+        service.refresh(setting_as(dir.path(), "copies", table, "renewed"));
         assert_eq!(service.start(None).unwrap(), [0, 1]);
         settle(&mut service, |status| status.state == "running").await;
         let log = std::fs::read_to_string(dir.path().join("service.log")).unwrap();
@@ -2200,7 +2417,7 @@ mod tests {
     async fn an_instance_that_is_not_ready_in_time_is_stopped_and_counted_as_a_failure() {
         let dir = tempfile::tempdir().unwrap();
         let table = "command = ['/bin/sleep', '600']\n\
-                     readiness = { unix = '{run_dir}/never.sock', timeout = '300ms', interval = '50ms' }\n\
+                     readiness = { unix = '${service:run_dir}/never.sock', timeout = '300ms', interval = '50ms' }\n\
                      restart = { give_up_after = 1 }\n";
         let mut service =
             Service::begin(setting(dir.path(), "late", table), false, Begin::Start).unwrap();
@@ -2241,9 +2458,9 @@ mod tests {
     #[tokio::test]
     async fn an_instance_that_stops_answering_its_liveness_check_is_started_again() {
         let dir = tempfile::tempdir().unwrap();
-        let table = "command = ['/bin/sh', '-c', 'touch \"$MURU_SERVICE_RUN_DIR/ok\"; exec sleep 600']\n\
+        let table = "command = ['/bin/sh', '-c', 'touch \"$$MURU_SERVICE_RUN_DIR/ok\"; exec sleep 600']\n\
                      readiness = { after = '50ms' }\n\
-                     liveness = { command = ['/bin/sh', '-c', 'test -e {run_dir}/ok'], \
+                     liveness = { command = ['/bin/sh', '-c', 'test -e ${service:run_dir}/ok'], \
                      interval = '50ms', failures = 2 }\n\
                      restart = { delay = '50ms' }\n";
         let mut service =
@@ -2251,8 +2468,8 @@ mod tests {
         settle(&mut service, |status| status.state == "running").await;
         assert_eq!(
             service.status().liveness,
-            "command /bin/sh -c test -e {run_dir}/ok every 50ms, restarted after 2 failures in \
-             a row"
+            "command /bin/sh -c test -e ${service:run_dir}/ok every 50ms, restarted after 2 failures \
+             in a row"
         );
 
         // While the check passes the instance is left alone.
@@ -2442,9 +2659,20 @@ mod tests {
                 files: dir.path().join(format!("files/r{release}")),
             };
             setting.owner = Some(("shop".to_owned(), format!("r{release}")));
+
+            // The daemon makes a release's directories when it works its
+            // setting out, its secret files among them.
+
+            setting.dirs.create().unwrap();
             setting
         };
         let pid = |service: &Service| service.status().instances[0].pid;
+        let kept = |release: u32| {
+            let sockets = dir.path().join(format!("run/r{release}")).exists();
+            let files = dir.path().join(format!("files/r{release}")).exists();
+            assert_eq!(sockets, files);
+            sockets
+        };
 
         // Whether a process is there, without reaping it, which would
         // keep its supervisor from seeing it end.
@@ -2465,6 +2693,12 @@ mod tests {
         settle(&mut service, |status| status.state == "running").await;
         let second = pid(&service);
         assert_ne!(second, first);
+
+        // The release it changed over from leaves nothing behind once
+        // its instance has gone (issue 1047).
+
+        assert!(!kept(1));
+        assert!(kept(2));
 
         // Starting first, there is no gap: the old one runs on until the
         // new is ready, and is stopped then.
@@ -2487,6 +2721,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        let _ = service.check().await;
+        assert!(!kept(2));
+        assert!(kept(3));
+
         // Nothing was counted as a restart or an exit of its own.
 
         assert_eq!(service.status().restarts, 0);
@@ -2501,7 +2739,61 @@ mod tests {
         settle(&mut service, |status| status.state == "stopped").await;
         assert!(service.held());
         assert!(!there(third));
+        assert!(!kept(3));
         service.stop_until(std::time::Instant::now()).await;
+        assert!(!kept(4));
+    }
+
+    #[tokio::test]
+    async fn a_changeover_ended_or_removed_midway_removes_what_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |release: u32| {
+            let table =
+                "command = ['/bin/sleep', '600']\nreadiness = { after = '30s', timeout = '60s' }\n";
+            let mut setting = setting(dir.path(), "shop/worker", table);
+            setting.dirs = HostDirs {
+                sockets: dir.path().join(format!("run/r{release}")),
+                files: dir.path().join(format!("files/r{release}")),
+            };
+            setting.owner = Some(("shop".to_owned(), format!("r{release}")));
+            setting.dirs.create().unwrap();
+            setting
+        };
+        let kept = |release: u32| dir.path().join(format!("files/r{release}")).exists();
+        let mut service = Service::begin(of(1), false, Begin::Start).unwrap();
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+
+        // A changeover that starts first keeps release 1's instance until
+        // release 2's is ready, which it never is here; going back to
+        // release 1 meanwhile ends it, and keeps release 1's directories,
+        // which are current again.
+
+        service.replace(of(2), true);
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+        assert!(kept(1));
+        service.replace(of(1), true);
+        settle(&mut service, |status| status.instances[0].pid != 0).await;
+        assert!(kept(1));
+        assert!(kept(2));
+
+        // Removed while release 2's instance retires, the service stops
+        // it at once rather than when the readiness timeout has passed
+        // (issue 1059), and leaves nothing of release 2 once it has
+        // gone; the current release's directories are the daemon's to
+        // remove.
+
+        service.remove();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+
+        while !service.gone() {
+            assert!(std::time::Instant::now() < deadline, "never gone");
+            let _ = service.check().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(!kept(2));
+        assert!(kept(1));
+        service.dirs().remove();
     }
 
     #[tokio::test]

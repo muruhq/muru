@@ -67,6 +67,11 @@ html_theme_options = {
 
 linkcheck_retries = 3
 
+# A Binder launch link starts a workshop environment when it is fetched,
+# so it is never checked.
+
+linkcheck_ignore = [r"https://mybinder\.org/v2/"]
+
 autodoc_typehints = "description"
 copybutton_prompt_text = r">>> |\.\.\. |\$ "
 copybutton_prompt_is_regexp = True

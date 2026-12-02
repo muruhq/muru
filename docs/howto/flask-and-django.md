@@ -55,13 +55,13 @@ with `os.environ.setdefault`, so often nothing is needed.
 Django imports its settings and builds the URL resolver when the
 application is first called, not at import time, so preloading is clean.
 If a settings module opens a database connection at import time, the
-[import check](../explanation/preload.md) says so and the workers import
+[import check](../how-it-works/preload.md) says so and the workers import
 the application themselves instead.
 
 The view modules are imported the first time a URL resolves to them, so
 each worker loads them on its first request to the page. The toolbar's
 Timing panel shows them as "importing modules", and listing them in
-[`preload_modules`](../explanation/preload.md#modules-loaded-on-first-use)
+[`preload_modules`](../how-it-works/preload.md#modules-loaded-on-first-use)
 has the host import them before the fork:
 
 ```toml

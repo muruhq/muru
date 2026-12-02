@@ -234,6 +234,19 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     static_dir: Option<String>,
 
+    /// Where one of the project's named places is in the container, as
+    /// NAME=DIR, over a MURU_SERVE_PLACE_NAME variable and the serve
+    /// table's places; a relative DIR is taken from the project.
+    /// Repeatable.
+    #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
+    places: Vec<(String, String)>,
+
+    /// The value of one of the project's named values in the container,
+    /// as NAME=VALUE, over a MURU_SERVE_VAR_NAME variable and the serve
+    /// table's vars. Repeatable.
+    #[arg(long = "var", value_name = "NAME=VALUE", value_parser = crate::parse_var_setting)]
+    vars: Vec<(String, String)>,
+
     /// The most request bodies spooled to disk at once (default 1GB, or the memory headroom when the run directory is in memory under a memory limit).
     #[arg(long, value_name = "SIZE")]
     spool_quota: Option<String>,
@@ -260,6 +273,19 @@ pub struct ServeArgs {
     /// not finished is killed (default 8s).
     #[arg(long, value_name = "DURATION")]
     shutdown_budget: Option<String>,
+
+    /// Start the application's host, workers, commands and services from
+    /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
+    /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
+    /// what Muru sets, in place of everything the container has.
+    #[arg(long)]
+    clean_env: bool,
+
+    /// A variable a clean environment lets through, by name, or a name
+    /// with a * suffix such as 'AWS_*', in place of MURU_SERVE_PASS_ENV
+    /// and the serve table's pass_env. Repeatable.
+    #[arg(long = "pass-env", value_name = "NAME")]
+    pass_env: Vec<String>,
 
     /// Print the settings that would be used, each with where it came
     /// from, and exit.
@@ -324,6 +350,8 @@ const KEYS: &[(&str, Kind)] = &[
     ("services", Kind::List),
     ("shutdown_delay", Kind::Text),
     ("shutdown_budget", Kind::Text),
+    ("clean_env", Kind::Flag),
+    ("pass_env", Kind::List),
 ];
 
 /// A setting's value.
@@ -434,6 +462,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("access_log_exclude", &args.access_log_exclude),
         ("trusted_proxy", &args.trusted_proxy),
         ("services", &args.services),
+        ("pass_env", &args.pass_env),
     ] {
         if !items.is_empty() {
             layer.insert(key, Value::List(items.clone()));
@@ -445,6 +474,7 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
         ("factory", args.factory),
         ("no_compression", args.no_compression),
         ("timestamps", args.timestamps),
+        ("clean_env", args.clean_env),
     ] {
         if on {
             layer.insert(key, Value::Flag(true));
@@ -551,6 +581,9 @@ pub struct Mode {
     pub run_dir: PathBuf,
     /// Where the image holds the runtime library.
     pub runtime_dir: PathBuf,
+    /// What named the runtime directory, when something did rather than
+    /// the default: a setting, or the environment's build record.
+    pub runtime_dir_from: Option<String>,
     /// Lines as JSON objects.
     pub json: bool,
     /// The spool's quota in bytes, under the limits read at start.
@@ -566,6 +599,11 @@ pub struct Mode {
     pub limits: Option<Limits>,
     /// The data and static directories named (issues 849 and 850).
     pub places: crate::places::ServeDirs,
+    /// Where the project's named places are and what its vars are set
+    /// to (issues 1030 and 1042): the serve table's, the
+    /// `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables over
+    /// them, and `--place` and `--var` over both.
+    pub given: crate::places::Given,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -744,6 +782,57 @@ fn python_setting(
     })
 }
 
+/// Issue 1105: the runtime directory the build record of the
+/// environment serve runs with names, laid beneath every setting, so an
+/// image built with `muructl build --runtime-dir` needs no setting to
+/// find its runtime library. The environment is the one the interpreter
+/// setting names, else the active one, else the project's `.venv`.
+fn with_build_record(
+    layered: &mut Layered,
+    project: &Path,
+    read: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    if layered.text("runtime_dir").is_some() {
+        return Ok(());
+    }
+
+    let environment = match python_setting(layered, project, read) {
+        Some(text) => match muru_provision::Python::parse(&text, project) {
+            muru_provision::Python::Path(python) => python
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            muru_provision::Python::Request(_) => None,
+        },
+        None => Some(
+            read("VIRTUAL_ENV")
+                .filter(|venv| !venv.is_empty())
+                .map_or_else(|| project.join(".venv"), PathBuf::from),
+        ),
+    };
+
+    let Some(environment) = environment else {
+        return Ok(());
+    };
+
+    let record = muru_provision::Record::read(&environment).map_err(anyhow::Error::msg)?;
+
+    if let Some(dir) = record.and_then(|record| record.runtime_dir) {
+        layered.values.insert(
+            "runtime_dir",
+            (
+                Value::Text(dir.display().to_string()),
+                format!(
+                    "the build record {}",
+                    muru_provision::record::path(&environment).display()
+                ),
+            ),
+        );
+    }
+
+    Ok(())
+}
+
 /// What a command run for the project takes from where `serve` takes
 /// its settings (section 9.12), so a Job and a Deployment made from one
 /// image and environment find the same project, interpreter and runtime
@@ -759,6 +848,22 @@ pub struct CommandSettings {
     /// The project settings file named in place of the one beside the
     /// code.
     pub file: Option<PathBuf>,
+    /// What `muructl serve` would take for the places and the clean
+    /// environment, for a command that takes serve's way (issue 1105).
+    pub serve: ServeWay,
+}
+
+/// What `muructl serve` takes for an application's places and clean
+/// environment from its settings, the serve table and the `MURU_SERVE_`
+/// variables, for a command run on its own that takes its way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeWay {
+    /// The data and static directories named.
+    pub places: crate::places::ServeDirs,
+    /// Whether the command starts from a clean environment (issue 1052).
+    pub clean_env: bool,
+    /// What a clean environment lets through.
+    pub pass_env: Vec<String>,
 }
 
 /// The settings a command takes: each flag, else what `serve` would use,
@@ -789,11 +894,28 @@ pub fn command_settings(
 
     layered.over(flags, "command line");
 
+    // Issue 1105: serve's places and clean environment, as serve lays
+    // them beneath its flags, for a command that takes its way.
+
+    let text = |key: &str| layered.text(key).map(str::to_owned);
+
+    let serve = ServeWay {
+        places: crate::places::ServeDirs {
+            data: text("data_dir"),
+            media: text("media_dir"),
+            uploads: text("uploads_dir"),
+            static_dir: text("static_dir"),
+        },
+        clean_env: layered.flag("clean_env"),
+        pass_env: layered.list("pass_env").to_vec(),
+    };
+
     Ok(CommandSettings {
         python: python_setting(&layered, &project, &read),
         runtime_dir: layered.text("runtime_dir").map(PathBuf::from),
         project,
         file,
+        serve,
     })
 }
 
@@ -822,6 +944,7 @@ fn prepare(
     let table = muru_config::load_settings(&project, file.as_deref())?;
     let mut layered = below_flags(table.as_ref(), &read)?;
     layered.over(from_flags(args), "command line");
+    with_build_record(&mut layered, &project, &read)?;
 
     // An entrypoint from a layer is the argument, unless the argument is
     // the project directory.
@@ -926,6 +1049,13 @@ fn prepare(
         min_ready,
         run_dir: run_dir.clone(),
         runtime_dir: PathBuf::from(layered.text("runtime_dir").unwrap_or(DEFAULT_RUNTIME_DIR)),
+        runtime_dir_from: layered.values.get("runtime_dir").map(|(_, source)| {
+            if source == "command line" {
+                "--runtime-dir".to_owned()
+            } else {
+                source.clone()
+            }
+        }),
         json,
         spool_quota,
         spool: SpoolRule {
@@ -943,6 +1073,19 @@ fn prepare(
             uploads: layered.text("uploads_dir").map(str::to_owned),
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
+        given: crate::places::serve_given(
+            &project,
+            &table
+                .as_ref()
+                .and_then(|(_, table)| table.serve.as_ref())
+                .map(|serve| crate::places::Tables {
+                    places: serve.places.clone(),
+                    vars: serve.vars.clone(),
+                })
+                .unwrap_or_default(),
+            &crate::places::Tables::of_serve_variables(std::env::vars()),
+            &crate::places::Tables::of_flags(&args.places, &args.vars),
+        )?,
         start_lines,
     };
 
@@ -1039,6 +1182,7 @@ fn prepare(
         ("memory", "--memory"),
         ("static", "--static"),
         ("access_log_exclude", "--access-log-exclude"),
+        ("pass_env", "--pass-env"),
     ] {
         for item in layered.list(key) {
             argv.extend([flag.to_owned(), item.clone()]);
@@ -1049,6 +1193,7 @@ fn prepare(
         ("factory", "--factory"),
         ("no_compression", "--no-compression"),
         ("timestamps", "--timestamps"),
+        ("clean_env", "--clean-env"),
     ] {
         if layered.flag(key) {
             argv.push(flag.to_owned());
@@ -1113,6 +1258,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         ("slow", "1s".into()),
         ("log_format", "text".into()),
         ("timestamps", false.into()),
+        ("clean_env", false.into()),
         ("run_dir", DEFAULT_RUN_DIR.into()),
         ("runtime_dir", DEFAULT_RUNTIME_DIR.into()),
         ("static_dir", muru_config::places::SERVE_STATIC_DIR.into()),
@@ -1165,6 +1311,17 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
 
     let mut trailer = vec![mode.shutdown.describe()];
     trailer.extend(mode.start_lines.iter().cloned());
+
+    // Issue 1052: a list that is given and not applied is said.
+
+    trailer.extend(
+        crate::clean_env::Start {
+            clean: layered.flag("clean_env"),
+            pass: layered.list("pass_env").to_vec(),
+            serve: true,
+        }
+        .not_applied(),
+    );
 
     crate::print_config::Serve {
         rows,
@@ -1443,13 +1600,16 @@ mod tests {
         std::fs::write(
             dir.path().join("muru.toml"),
             "entrypoint = 'app:application'\n[serve]\npython = '/table/python'\n\
-             runtime_dir = '/table/runtime'\n",
+             runtime_dir = '/table/runtime'\ndata_dir = '/table/data'\nclean_env = true\n\
+             pass_env = ['TZ']\n",
         )
         .expect("the project file");
         let project = dir.path().display().to_string();
         let environment = |name: &str| match name {
             "MURU_SERVE_CHDIR" => Some(project.clone()),
             "MURU_SERVE_PYTHON" => Some("/env/python".to_owned()),
+            "MURU_SERVE_STATIC_DIR" => Some("/env/static".to_owned()),
+            "MURU_SERVE_PASS_ENV" => Some("TZ,LANG".to_owned()),
             "VIRTUAL_ENV" => Some("/venv".to_owned()),
             _ => None,
         };
@@ -1463,6 +1623,22 @@ mod tests {
         assert_eq!(
             settings.runtime_dir.as_deref(),
             Some(Path::new("/table/runtime"))
+        );
+
+        // Issue 1105: serve's places and clean environment, from its
+        // table and its variables, for a command that takes its way.
+
+        assert_eq!(
+            settings.serve,
+            ServeWay {
+                places: crate::places::ServeDirs {
+                    data: Some("/table/data".to_owned()),
+                    static_dir: Some("/env/static".to_owned()),
+                    ..Default::default()
+                },
+                clean_env: true,
+                pass_env: vec!["TZ".to_owned(), "LANG".to_owned()],
+            }
         );
 
         let flagged = command_settings(
@@ -1488,6 +1664,7 @@ mod tests {
         .expect("settings");
         assert_eq!(unset.python, None);
         assert_eq!(unset.runtime_dir, None);
+        assert_eq!(unset.serve, ServeWay::default());
     }
 
     #[test]
@@ -1645,6 +1822,63 @@ mod tests {
         mode.spool_quota_set = false;
         mode.spool_quota = DEFAULT_SPOOL_QUOTA;
         assert_eq!(mode.spool_quota_under(None), (DEFAULT_SPOOL_QUOTA, None));
+    }
+
+    #[test]
+    fn the_build_records_runtime_directory_is_beneath_every_setting() {
+        // Issue 1105: the runtime directory of the project's environment's
+        // build record, said as such, and a setting over it.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let environment = dir.path().join(".venv");
+        std::fs::create_dir(&environment).expect("the environment");
+        muru_provision::Record::new(
+            muru_provision::record::Kind::Deployment,
+            "1.0.0",
+            dir.path(),
+            Some(Path::new("/opt/recorded")),
+        )
+        .write(&environment)
+        .expect("the record");
+
+        let chdir = dir.path().display().to_string();
+        let args = parse(&["app:application", "--chdir", &chdir]);
+        let (_, mode, layered) = prepare(&args, None, |_| None).expect("prepares");
+        let from = format!(
+            "the build record {}",
+            environment.join("muru.build.toml").display()
+        );
+
+        assert_eq!(mode.runtime_dir, Path::new("/opt/recorded"));
+        assert_eq!(mode.runtime_dir_from.as_deref(), Some(from.as_str()));
+        assert_eq!(layered.values["runtime_dir"].1, from);
+
+        let (_, mode, _) = prepare(&args, None, |name| {
+            (name == "MURU_SERVE_RUNTIME_DIR").then(|| "/opt/set".to_owned())
+        })
+        .expect("prepares");
+        assert_eq!(mode.runtime_dir, Path::new("/opt/set"));
+        assert_eq!(
+            mode.runtime_dir_from.as_deref(),
+            Some("MURU_SERVE_RUNTIME_DIR")
+        );
+
+        let flagged = parse(&[
+            "app:application",
+            "--chdir",
+            &chdir,
+            "--runtime-dir",
+            "/opt/flag",
+        ]);
+        let (_, mode, _) = prepare(&flagged, None, |_| None).expect("prepares");
+        assert_eq!(mode.runtime_dir_from.as_deref(), Some("--runtime-dir"));
+
+        // With no record, the default, named by nothing.
+
+        std::fs::remove_file(environment.join("muru.build.toml")).expect("removed");
+        let (_, mode, _) = prepare(&args, None, |_| None).expect("prepares");
+        assert_eq!(mode.runtime_dir, Path::new(DEFAULT_RUNTIME_DIR));
+        assert_eq!(mode.runtime_dir_from, None);
     }
 
     #[test]

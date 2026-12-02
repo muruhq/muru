@@ -29,8 +29,8 @@ GREETING = 'hello'
 
 [tool.muru.commands.greet]
 description = 'Say something'
-run = ['python', 'tasks.py', 'greet', '{name}', '{status}']
-env = { TOKEN = '{token}' }
+run = ['python', 'tasks.py', 'greet', '${input:name}', '${input:status}']
+env = { TOKEN = { input = 'token' } }
 inputs.name = { required = true }
 inputs.status = { default = '0' }
 inputs.token = { secret = true }

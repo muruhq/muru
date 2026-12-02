@@ -25,9 +25,12 @@ from support.daemon import daemon as daemon_fixture
 daemon = daemon_fixture
 
 # A program that says who it is, answers HUP, and runs until it is stopped.
+# It is an argument of a service's command, which is a template: a
+# variable of the shell's is written with two dollar signs, and the
+# instance's own directory is a reference Muru resolves.
 
 WORKER = (
-    'echo "$MURU_SERVICE $MURU_SERVICE_INDEX of $COPIES in $MURU_SERVICE_RUN_DIR"; '
+    'echo "$$MURU_SERVICE $$MURU_SERVICE_INDEX of $$COPIES in ${service:run_dir}"; '
     "trap 'echo reloaded' HUP; trap 'exit 0' TERM; while :; do sleep 0.2; done"
 )
 
@@ -85,7 +88,8 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     worker = table(
         "worker",
         WORKER,
-        "description = 'Two copies'\ninstances = 2\nenv = { COPIES = 'copy {index}' }\n"
+        "description = 'Two copies'\ninstances = 2\n"
+        "env = { COPIES = { template = 'copy ${service:index}' } }\n"
         "readiness = { after = '200ms' }\nreload_signal = 'HUP'\nstop_timeout = '5s'\n",
     )
     spare = table("spare", "exec sleep 600", "autostart = false\n")
@@ -273,7 +277,7 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
 
     # What an instance was started with restarts it.
 
-    changed = fewer.replace("copy {index}", "changed {index}")
+    changed = fewer.replace("copy ${service:index}", "changed ${service:index}")
     assert "env changed; its 1 instance is restarted" in (
         apply(daemon, node, changed + spare, "--dry-run").stdout
     )
@@ -284,10 +288,20 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
 
     # A table that cannot be run is refused, and changes nothing.
 
-    refused = apply(daemon, tmp_path / "bad.toml", "[service.bad]\ncommand = ['x', '{port}']\n")
-    assert refused.returncode != 0
-    assert "service bad: command: " in refused.stdout + refused.stderr
-    assert "bad" not in services(daemon)
+    def refused(command: str) -> str:
+        done = apply(daemon, tmp_path / "bad.toml", f"[service.bad]\ncommand = {command}\n")
+        assert done.returncode != 0
+        assert "bad" not in services(daemon)
+        return done.stdout + done.stderr
+
+    assert (
+        'service bad: command: the argument "${service:port}" has ${service:port}, which is '
+        "not ${service:index} or ${service:run_dir}, at character 1"
+    ) in refused("['x', '${service:port}']")
+    assert "has a $ that begins no reference" in refused("['sh', '-c', 'echo $HOME']")
+    assert "which belongs in the command of a managed HTTP server" in refused(
+        "['x', '${server:bind}']"
+    )
 
     # Pruned, a service is stopped and gone; its log is left.
 
@@ -517,7 +531,7 @@ def project_with_services(directory: Path, beat: bool = True) -> Path:
     services = (
         "[tool.muru.services.worker]\n"
         "command = ['python', 'worker.py']\n"
-        "env = { TASKS = 'queue-{index}' }\n"
+        "env = { TASKS = { template = 'queue-${service:index}' } }\n"
         "readiness = { after = '200ms' }\n"
         "switch = 'start-first'\n\n"
         "[tool.muru.services.reindex]\n"
@@ -528,7 +542,7 @@ def project_with_services(directory: Path, beat: bool = True) -> Path:
     if beat:
         services += (
             "\n[tool.muru.services.beat]\n"
-            "command = ['/bin/sh', '-c', 'echo beat of $MURU_RELEASE in $PWD; exec sleep 600']\n"
+            "command = ['/bin/sh', '-c', 'echo beat of $$MURU_RELEASE in $$PWD; exec sleep 600']\n"
             "readiness = { after = '200ms' }\n"
         )
 
@@ -554,9 +568,16 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
         )
 
     # The first deploy brings the release's services with it: those that
-    # start automatically run, named with the application.
+    # start automatically run, named with the application. They are
+    # listed as soon as the deploy has answered, before they are up
+    # (issue 1111).
 
-    daemon.deploy("shop", project, "--wait-services")
+    daemon.deploy("shop", project)
+    listed = of_app()
+    assert list(listed) == ["shop/beat", "shop/reindex", "shop/worker"]
+    assert all(service["release"] == "r1" for service in listed.values()), listed
+    assert listed["shop/worker"]["state"] in {"starting", "running"}, listed
+    wait_for(lambda: running_for("r1"))
     listed = of_app()
     assert list(listed) == ["shop/beat", "shop/reindex", "shop/worker"]
     assert all(
@@ -612,6 +633,16 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
     stopped = next(n for n, line in enumerate(after) if "stopped (" in line)
     assert ready < stopped, after
 
+    # The release they changed over from leaves no directories behind,
+    # its secret files among them, once its instances have gone (issue
+    # 1047).
+
+    def releases_with_dirs() -> set[str]:
+        roots = (daemon.files_dir / "s", daemon.run_dir / "s")
+        return {path.name for root in roots for path in root.glob("*/*")}
+
+    wait_for(lambda: releases_with_dirs() == {"r3"})
+
     # A service stopped by hand stays stopped when another release takes
     # over, and a rollback takes the services back with the traffic.
 
@@ -621,7 +652,7 @@ def test_a_projects_services_run_with_its_serving_release(daemon: Daemon, tmp_pa
     assert (listed["shop/beat"]["state"], listed["shop/beat"]["held"]) == ("stopped", True)
     assert (listed["shop/worker"]["release"], listed["shop/worker"]["state"]) == ("r4", "running")
     daemon.muructl("rollback", "shop")
-    wait_for(lambda: of_app()["shop/worker"]["release"] == "r3")
+    assert of_app()["shop/worker"]["release"] == "r3"
     wait_for(lambda: of_app()["shop/worker"]["state"] == "running")
     daemon.muructl("service", "start", "shop/beat", "--wait")
     assert of_app()["shop/beat"]["release"] == "r3"

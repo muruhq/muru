@@ -547,6 +547,7 @@ pub struct Scaler {
     time_to_ready: Option<Duration>,
     last: Option<(Instant, String)>,
     signals: Signals,
+    sampled: bool,
     queue_wait_p95_ms: Option<f64>,
     decisions: (u64, u64),
     workers: WorkerSignals,
@@ -570,12 +571,13 @@ pub struct ScaleStatus {
     pub ceiling: u32,
     /// Workers the edge routes to.
     pub ready: u32,
-    /// Slots busy and total across them.
-    pub busy: f64,
-    /// Slots across them.
-    pub total: f64,
-    /// Idle worker equivalents, counting workers still starting.
-    pub idle: f64,
+    /// Slots busy across them; none until the group's first sample.
+    pub busy: Option<f64>,
+    /// Slots across them; none until the group's first sample.
+    pub total: Option<f64>,
+    /// Idle worker equivalents, counting workers still starting; none
+    /// until the group's first sample.
+    pub idle: Option<f64>,
     /// The p95 queue wait over the scale-out window, in milliseconds.
     pub queue_wait_p95_ms: Option<f64>,
     /// The last decision and how long ago it was made.
@@ -617,6 +619,7 @@ impl Scaler {
                 ready: current,
                 ..Signals::default()
             },
+            sampled: false,
             queue_wait_p95_ms: None,
             decisions: (0, 0),
             workers: WorkerSignals::default(),
@@ -749,9 +752,9 @@ impl Scaler {
             floor: self.floor(),
             ceiling: self.ceiling(),
             ready: self.signals.ready,
-            busy: self.signals.busy,
-            total: self.signals.total,
-            idle: self.idle(&self.signals),
+            busy: self.sampled.then_some(self.signals.busy),
+            total: self.sampled.then_some(self.signals.total),
+            idle: self.sampled.then(|| self.idle(&self.signals)),
             queue_wait_p95_ms: self.queue_wait_p95_ms,
             last: self
                 .last
@@ -833,6 +836,7 @@ impl Scaler {
     pub fn observe(&mut self, now: Instant, signals: Signals) -> Option<Decision> {
         self.note_queue(now, &signals);
         self.signals = signals;
+        self.sampled = true;
 
         if self.pinned.is_some() {
             return None;
@@ -1768,6 +1772,30 @@ mod tests {
             max_spare: 3,
             ..ScalingSpec::default()
         }
+    }
+
+    #[test]
+    fn the_slots_are_reported_once_the_group_is_sampled() {
+        let mut scaler = Scaler::new(spare(), 1);
+        let now = Instant::now();
+        let status = scaler.status(now);
+        assert_eq!((status.busy, status.total, status.idle), (None, None, None));
+        assert_eq!(status.ready, 1);
+
+        scaler.observe(
+            now,
+            Signals {
+                busy: 0.0,
+                total: 2.0,
+                ready: 1,
+                slots_per_worker: 2.0,
+                ..Signals::default()
+            },
+        );
+
+        let status = scaler.status(now);
+        assert_eq!((status.busy, status.total), (Some(0.0), Some(2.0)));
+        assert_eq!(status.idle, Some(1.0));
     }
 
     #[test]

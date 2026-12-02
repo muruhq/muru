@@ -180,14 +180,20 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         assert not before["instance"].startswith("detour:")
 
         # --open-preview gives the browser an entry link as the detour
-        # opens, which $BROWSER names here.
+        # opens, which $BROWSER names here. The run keeps its files in the
+        # daemon's run directory, as a user's run beside a user daemon
+        # does, so commands from the checkout find both.
 
         opened = tmp_path / "opened"
         launcher = tmp_path / "browser"
         launcher.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{opened}'\n")
         launcher.chmod(0o755)
         detour = Detour(
-            project, daemon, "--open-preview", "--toolbar", env={"BROWSER": str(launcher)}
+            project,
+            daemon,
+            "--open-preview",
+            "--toolbar",
+            env={"BROWSER": str(launcher), "MURU_RUN_DIR": str(daemon.run_dir)},
         )
         detour.wait_for_log("in preview of")
         deadline = time.monotonic() + 20
@@ -198,6 +204,11 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
         first = urllib.parse.urlsplit(opened.read_text().split()[0])
         assert first.path.startswith("/_muru/preview/")
         assert daemon.request(first.path).status == 303
+
+        # The run says once what it opened, and not the entry link.
+
+        assert detour.log().count("muru: opened ") == 1, detour.log()
+        assert "_muru/preview/" not in detour.log(), detour.log()
         found = detour_release(daemon)
         assert found is not None, daemon.muructl("release", "list").stdout
         release = found["id"]
@@ -233,6 +244,22 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
 
         seen = served(daemon, **preview)
         assert seen["instance"].startswith("detour:"), seen
+
+        # Its workers are named as the daemon names the detour (issue
+        # 1055), as the serving release's are.
+
+        assert seen["muru"] == {
+            "MURU_APP": "detoured",
+            "MURU_RELEASE": release,
+            "MURU_RELEASE_DIR": str(project),
+        }, seen
+        assert before["muru"]["MURU_RELEASE"] == "r1", before
+
+        # muru.context() names the release as MURU_RELEASE does (issue
+        # 1107).
+
+        assert seen["context"] == {"app": "detoured", "release": release}, seen
+        assert before["context"]["release"] == "r1", before
         assert seen["request_id"] == seen["headers"]["x-request-id"]
         assert seen["host"] == f"127.0.0.1:{daemon.port}"
         assert seen["server_port"] == str(daemon.port)
@@ -290,6 +317,32 @@ def test_a_detour_is_previewed_served_through_and_closed(tmp_path: Path) -> None
             check=True,
         )
         assert f"detour detoured@{release}" in status.stdout, status.stdout
+
+        # From the checkout, with nothing naming what to reach, status
+        # reaches the detour's run, which names the detour's release (issue
+        # 1107), and a command only a daemon answers reaches the daemon
+        # past it (issue 1106).
+
+        here = {**os.environ, "MURU_RUN_DIR": str(daemon.run_dir)}
+        status = subprocess.run(
+            [str(muructl), "status"],
+            cwd=project,
+            env=here,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"app      detoured@{release}\n" in status.stdout, status.stdout
+        reached = subprocess.run(
+            [str(muructl), "preview", "--header"],
+            cwd=project,
+            env=here,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert reached.stdout.strip() == header, reached.stderr
+        assert reached.stderr == "", reached.stderr
 
         # The daemon counts the detour's requests under its own release
         # and the group detour, which conditions, gates and the

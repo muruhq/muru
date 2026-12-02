@@ -1689,9 +1689,13 @@ impl Routing {
             };
 
         for app in &snapshot.apps {
-            let errors = ErrorPolicy::load(&app.error_pages, app.error_override.as_ref())
-                .await
-                .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?;
+            let errors = ErrorPolicy::load(
+                &format!("{}@{}", app.app, app.release),
+                &app.error_pages,
+                app.error_override.as_ref(),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?;
             let maintenance = app
                 .maintenance
                 .as_ref()
@@ -1833,9 +1837,13 @@ impl Routing {
             None => crate::compression::Compression::default(),
         };
 
-        let errors = ErrorPolicy::load(&snapshot.error_pages, snapshot.error_override.as_ref())
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?;
+        let errors = ErrorPolicy::load(
+            "the node",
+            &snapshot.error_pages,
+            snapshot.error_override.as_ref(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
 
         // Sections 4.14 and 4.15: the classes and the rate limits hosts
         // and routes name. A name with no limit is left out, with a
@@ -1951,9 +1959,13 @@ impl Routing {
 
         for host in &snapshot.hosts {
             let index = routing.hosts.len();
-            let errors = ErrorPolicy::load(&host.error_pages, host.error_override.as_ref())
-                .await
-                .map_err(|error| anyhow::anyhow!("host {}: {error}", host.name))?;
+            let errors = ErrorPolicy::load(
+                &format!("host {}", host.name),
+                &host.error_pages,
+                host.error_override.as_ref(),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("host {}: {error}", host.name))?;
 
             for name in &host.names {
                 let name = normalise(name);
@@ -2040,11 +2052,13 @@ impl Routing {
                     .map_err(|error| {
                         anyhow::anyhow!("route {} {}: traffic: {error}", route.host, route.path)
                     })?;
-                let errors = ErrorPolicy::load(&route.error_pages, route.error_override.as_ref())
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!("route {} {}: {error}", route.host, route.path)
-                    })?;
+                let errors = ErrorPolicy::load(
+                    &format!("route {} {}", route.host, route.path),
+                    &route.error_pages,
+                    route.error_override.as_ref(),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("route {} {}: {error}", route.host, route.path))?;
                 let auth = route
                     .auth
                     .as_ref()

@@ -810,7 +810,7 @@ impl LinkPool {
     }
 
     /// Take a connection from the worker with the most free slots for the
-    /// mount, waiting for one if every worker is busy.
+    /// mount, waiting for the first to free one if every worker is busy.
     #[cfg(test)]
     pub(crate) async fn acquire(&self, mount: &str) -> io::Result<Lease> {
         self.acquire_avoiding(mount, None, false).await
@@ -874,12 +874,36 @@ impl LinkPool {
                 }
             }
 
-            let best = best.expect("a pool with workers has one to choose");
-            let worker = &self.workers[best];
+            let chosen = best.expect("a pool with workers has one to choose");
             self.waiting.fetch_add(1, Ordering::Relaxed);
             let waiting = Waiting(&self.waiting);
-            let (permit, borrowed) = worker.take(mount, upgrade).await?;
+
+            // Issue 1089: a request that has to wait waits for the first
+            // slot to free on any worker it may go to, not on the one it
+            // chose, which may be held by a slow request while the others
+            // free theirs. The chosen worker is asked first, so a request
+            // that finds a slot free takes it there and waits on no other.
+
+            let others: Vec<usize> = (0..self.workers.len())
+                .filter(|index| *index != chosen && !tried.contains(index))
+                .collect();
+
+            let (best, permit, borrowed) = if others.is_empty() {
+                let (permit, borrowed) = self.workers[chosen].take(mount, upgrade).await?;
+                (chosen, permit, borrowed)
+            } else {
+                tokio::select! {
+                    biased;
+                    taken = self.workers[chosen].take(mount, upgrade) => {
+                        let (permit, borrowed) = taken?;
+                        (chosen, permit, borrowed)
+                    }
+                    taken = self.first_slot(mount, upgrade, &others) => taken?,
+                }
+            };
+
             drop(waiting);
+            let worker = &self.workers[best];
 
             // A request sent again (issue 986) takes a new connection:
             // one kept idle may lead to the worker that would not take
@@ -921,6 +945,34 @@ impl LinkPool {
                 woken: None,
             });
         }
+    }
+
+    /// A slot from whichever of the workers frees one first (issue 1089),
+    /// with the worker it came from. The request waits in each worker's
+    /// queue, which hands a freed slot to its oldest request, and leaves
+    /// the others' queues once it has one, giving back anything they had
+    /// handed it meanwhile.
+    async fn first_slot(
+        &self,
+        mount: &str,
+        upgrade: bool,
+        workers: &[usize],
+    ) -> io::Result<(usize, Slot, bool)> {
+        let mut takes: futures::stream::FuturesUnordered<_> = workers
+            .iter()
+            .map(|&index| async move { (index, self.workers[index].take(mount, upgrade).await) })
+            .collect();
+
+        let mut failed = None;
+
+        while let Some((index, taken)) = futures::StreamExt::next(&mut takes).await {
+            match taken {
+                Ok((permit, borrowed)) => return Ok((index, permit, borrowed)),
+                Err(error) => failed = Some(error),
+            }
+        }
+
+        Err(failed.unwrap_or_else(|| io::Error::other("pool closed")))
     }
 
     /// Close the idle connections kept to a worker: one of them has
@@ -1744,8 +1796,7 @@ pub(crate) fn failing<'a>(
         recording: Mutex::new(recording),
         dispatched: OnceLock::new(),
         errors: &context.errors,
-        host: requested_host(parts),
-        path: parts.uri.path().to_owned(),
+        asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
     }
 }
 
@@ -1955,8 +2006,7 @@ async fn handle_inner(
         recording: Mutex::new(None),
         dispatched: OnceLock::new(),
         errors: &context.errors,
-        host: requested_host(parts),
-        path: parts.uri.path().to_owned(),
+        asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
     };
 
     head.max_body_size = limits.max_body_size;
@@ -3024,9 +3074,8 @@ pub(crate) struct Failing<'a> {
     pub(crate) dispatched: OnceLock<Instant>,
     /// The custom pages in force (section 4.12).
     errors: &'a errors::Chain,
-    /// The host and path the client asked for, for templates.
-    host: String,
-    path: String,
+    /// What a template has of the request.
+    asked: errors::Asked<'a>,
 }
 
 impl Failing<'_> {
@@ -3060,8 +3109,7 @@ impl Failing<'_> {
                 request_id: self.request_id,
                 negotiation: &self.negotiation,
                 errors: self.errors,
-                host: &self.host,
-                path: &self.path,
+                request: &self.asked,
                 occasions: self.occasions,
             },
         );
@@ -4274,6 +4322,86 @@ mod tests {
 
         drop(slot);
         assert_eq!(threads.available_permits(), 1);
+    }
+
+    /// A pool of two workers of one thread each, both of them busy, with
+    /// the requests holding them, worker 0's first.
+    async fn two_busy_workers(dir: &Path) -> (Arc<LinkPool>, Vec<super::Lease>) {
+        let hello = pb::Hello {
+            protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+            slots: 1,
+            ..Default::default()
+        };
+
+        let paths = [dir.join("worker-0.sock"), dir.join("worker-1.sock")];
+
+        for path in &paths {
+            fake_worker_saying(path, hello.clone());
+        }
+
+        let pool = Arc::new(LinkPool::connect(&paths, &Kept::default()).await.unwrap());
+        let mut held = vec![
+            pool.acquire("").await.unwrap(),
+            pool.acquire("").await.unwrap(),
+        ];
+        held.sort_by_key(|lease| lease.worker);
+        assert_eq!((held[0].worker, held[1].worker), (0, 1));
+
+        (pool, held)
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_takes_the_first_slot_freed_in_its_group() {
+        // Issue 1089: while both workers are busy, a request waits for
+        // whichever frees a slot first. Each worker in turn frees its
+        // slot, so one of the two requests waits for a worker other than
+        // the one the turn of the group would have given it.
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, mut held) = two_busy_workers(dir.path()).await;
+        let within = std::time::Duration::from_millis(200);
+
+        for freed in [1, 0] {
+            let waiter = Arc::clone(&pool);
+            let waiting = tokio::spawn(async move { waiter.acquire("").await.unwrap() });
+
+            while pool.waiting() < 1 {
+                tokio::task::yield_now().await;
+            }
+
+            let position = held.iter().position(|lease| lease.worker == freed);
+            drop(held.remove(position.unwrap()));
+            let lease = tokio::time::timeout(within, waiting).await;
+            let lease = lease.unwrap().unwrap();
+            assert_eq!(lease.worker, freed);
+            assert_eq!(pool.waiting(), 0);
+            held.push(lease);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_sent_again_does_not_take_the_worker_it_avoids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, mut held) = two_busy_workers(dir.path()).await;
+        let waiter = Arc::clone(&pool);
+        let mut retried =
+            tokio::spawn(async move { waiter.acquire_avoiding("", Some(0), false).await.unwrap() });
+
+        while pool.waiting() < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        // Worker 0 frees its slot, which the request does not take.
+
+        let busy = held.pop().unwrap();
+        drop(held.pop());
+        let short = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(short, &mut retried).await.is_err());
+        assert_eq!(pool.workers()[0].in_flight, 0);
+
+        drop(busy);
+        let lease = tokio::time::timeout(short * 2, retried).await;
+        assert_eq!(lease.unwrap().unwrap().worker, 1);
     }
 
     #[tokio::test]

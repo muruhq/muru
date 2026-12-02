@@ -22,7 +22,10 @@ VERSION = {version!r}
 
 
 def application(environ, start_response):
-    body = f"{{VERSION}} from {{os.getpid()}} in {{muru.context().release}}".encode()
+    body = (
+        f"{{VERSION}} from {{os.getpid()}} in {{muru.context().release}} "
+        f"env {{os.environ.get('MURU_RELEASE')}}"
+    ).encode()
     start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))])
     return [body]
 """
@@ -62,7 +65,13 @@ def pid_seen(server: support.Server) -> str:
 def release_seen(server: support.Server) -> str:
     """The release the application reports through muru.context()."""
 
-    return server.get("/").body.decode().split(" in ")[1]
+    return server.get("/").body.decode().split(" in ")[1].split(" env ")[0]
+
+
+def release_variable_seen(server: support.Server) -> str:
+    """The release MURU_RELEASE names in the worker (issue 1055)."""
+
+    return server.get("/").body.decode().split(" env ")[1]
 
 
 def release_switched_to(server: support.Server) -> str:
@@ -102,6 +111,7 @@ def test_source_changes_start_a_new_release(project: Path) -> None:
         assert server.wait_for_log("watching")
         assert version_seen(server) == "one"
         assert release_seen(server) == "r1"
+        assert release_variable_seen(server) == "r1"
         first_pid = pid_seen(server)
 
         server.mark_log()
@@ -112,9 +122,11 @@ def test_source_changes_start_a_new_release(project: Path) -> None:
         wait_for_version(server, "two")
         assert pid_seen(server) != first_pid
 
-        # muru.context().release names the release the log does.
+        # muru.context().release and MURU_RELEASE name the release the
+        # log does.
 
         assert release_seen(server) == release_switched_to(server)
+        assert release_variable_seen(server) == release_switched_to(server)
 
         # A broken edit leaves the previous release serving and is reported.
 

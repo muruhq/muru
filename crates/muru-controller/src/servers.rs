@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use muru_config::templates::{Known, References, Scope, check_arguments};
 use muru_config::{ServerBind, ServerProfile};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream};
@@ -337,12 +338,16 @@ impl Servers {
     /// relay of its own with `relays`, or appended by the instance itself
     /// without. When an instance cannot be started, those started before
     /// it are stopped, with `grace` to stop in before they are killed.
+    /// Each argument of the command is a template, resolved for each
+    /// instance with `line` and `env` (section 8.7.2); one that cannot be
+    /// is refused before anything is started.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         spec: &HttpServerSpec,
         dirs: &HostDirs,
         cwd: &Path,
         env: Vec<(String, String)>,
+        line: &Known,
         identity: Option<Identity>,
         log: &Path,
         relays: Option<Relays>,
@@ -358,8 +363,9 @@ impl Servers {
         let binds = allocate(spec.bind, &dirs.sockets, spec.instances.max(1))?;
         let instances = (0..)
             .zip(&binds)
-            .map(|(index, bind)| instance_spec(spec, index, bind))
-            .collect();
+            .map(|(index, bind)| instance_spec(spec, index, bind, &env, line))
+            .collect::<Result<_, _>>()
+            .map_err(anyhow::Error::msg)?;
         let dropped = Arc::new(AtomicU64::new(0));
         let started = Supervisor::start(
             process_spec(spec, cwd, env, identity, log, dirs, relays, &dropped),
@@ -422,6 +428,7 @@ impl Servers {
         dirs: &HostDirs,
         cwd: &Path,
         env: Vec<(String, String)>,
+        line: &Known,
         identity: Option<Identity>,
         log: &Path,
         relays: Option<Relays>,
@@ -444,8 +451,9 @@ impl Servers {
             .instances
             .iter()
             .zip(&binds)
-            .map(|(instance, bind)| instance_spec(spec, instance.index, bind))
-            .collect();
+            .map(|(instance, bind)| instance_spec(spec, instance.index, bind, &env, line))
+            .collect::<Result<_, _>>()
+            .map_err(anyhow::Error::msg)?;
         let mut processes = supervisor::Record {
             instances: record
                 .instances
@@ -1470,10 +1478,42 @@ fn process_spec(
     }
 }
 
-/// One instance for the supervisor: the command with the instance's
-/// address filled in, the variables that tell the server where to
-/// listen, and the socket file a crashed instance leaves behind.
-fn instance_spec(spec: &HttpServerSpec, index: u32, bind: &Bind) -> InstanceSpec {
+/// The places a managed server's command line names, each with its
+/// path from `place`, which is given the key and the reference, and the
+/// variables of the release that are secrets: what `Servers::start` and
+/// `Servers::adopt` resolve the command line from for each instance
+/// (section 8.7.2). A place with no path is refused here.
+pub fn line(
+    spec: &HttpServerSpec,
+    secrets: std::collections::BTreeSet<String>,
+    names: &dyn muru_config::templates::Names,
+) -> Result<Known, String> {
+    let mut known = Known {
+        secrets,
+        ..Known::default()
+    };
+
+    for template in check_arguments(Scope::SERVER, "command", &spec.command)? {
+        known.name("command", true, &template, names)?;
+    }
+
+    Ok(known)
+}
+
+/// One instance for the supervisor: the command resolved for the
+/// instance, the variables that tell the server where to listen, and the
+/// socket file a crashed instance leaves behind. `env` is what every
+/// instance starts with, which the command line's `${env:NAME}` refers
+/// to.
+fn instance_spec(
+    spec: &HttpServerSpec,
+    index: u32,
+    bind: &Bind,
+    env: &[(String, String)],
+    line: &Known,
+) -> Result<InstanceSpec, String> {
+    let command = arguments_for(spec.profile, &spec.command, index, bind, env, line)?;
+
     let mut env = vec![
         ("MURU_HTTP_BIND".to_owned(), bind.address()),
         ("MURU_SERVER_INDEX".to_owned(), index.to_string()),
@@ -1487,11 +1527,11 @@ fn instance_spec(spec: &HttpServerSpec, index: u32, bind: &Bind) -> InstanceSpec
         }
     };
 
-    InstanceSpec {
-        command: arguments_for(spec.profile, &spec.command, bind),
+    Ok(InstanceSpec {
+        command,
         env,
         stale,
-    }
+    })
 }
 
 /// The signal that stops an instance gracefully: the profile's, or the
@@ -1517,11 +1557,21 @@ fn stop_signal(spec: &HttpServerSpec) -> i32 {
     }
 }
 
-/// The command with its address filled in: `{bind}` becomes the
-/// address in the server's own form, `{socket}` the socket path and
-/// `{port}` the port, and a command that names none of them gets the
-/// profile's own flags appended.
-fn arguments_for(profile: ServerProfile, command: &[String], bind: &Bind) -> Vec<String> {
+/// The command resolved for one instance (section 8.7.2): each argument
+/// is a template, in which `${server:bind}` is the address in the
+/// server's own form, `${server:socket}` the socket path,
+/// `${server:port}` the port and `${server:index}` the instance's index,
+/// beside the release's places and the variables of `env`. A command
+/// that names none of the first three gets the profile's own flags
+/// appended.
+fn arguments_for(
+    profile: ServerProfile,
+    command: &[String],
+    index: u32,
+    bind: &Bind,
+    env: &[(String, String)],
+    line: &Known,
+) -> Result<Vec<String>, String> {
     let address = match (profile, bind) {
         (
             ServerProfile::Uvicorn | ServerProfile::Granian | ServerProfile::Uwsgi,
@@ -1540,18 +1590,29 @@ fn arguments_for(profile: ServerProfile, command: &[String], bind: &Bind) -> Vec
         Bind::Unix(_) => String::new(),
     };
 
-    let mentioned = command.iter().any(|argument| {
-        argument.contains("{bind}") || argument.contains("{socket}") || argument.contains("{port}")
-    });
-    let mut arguments: Vec<String> = command
+    let mentioned = check_arguments(Scope::SERVER, "command", command)?
         .iter()
-        .map(|argument| {
-            argument
-                .replace("{bind}", &address)
-                .replace("{socket}", &socket)
-                .replace("{port}", &port)
-        })
-        .collect();
+        .any(|template| template.own().any(|(_, name)| name != "index"));
+
+    let mut arguments = muru_config::templates::arguments(
+        "command",
+        command,
+        env,
+        &std::collections::BTreeMap::new(),
+        References {
+            scope: Scope::SERVER,
+            names: line,
+            own: &|_, name| {
+                Ok(match name {
+                    "bind" => address.clone(),
+                    "socket" => socket.clone(),
+                    "port" => port.clone(),
+                    _ => index.to_string(),
+                })
+            },
+            secret: &|name| line.secret(name),
+        },
+    )?;
 
     // uWSGI 2.0 takes TERM as a brutal reload and drops the requests in
     // flight, so its profile has a master whose hook makes TERM a
@@ -1567,7 +1628,7 @@ fn arguments_for(profile: ServerProfile, command: &[String], bind: &Bind) -> Vec
     }
 
     if mentioned {
-        return arguments;
+        return Ok(arguments);
     }
 
     match (profile, bind) {
@@ -1590,7 +1651,7 @@ fn arguments_for(profile: ServerProfile, command: &[String], bind: &Bind) -> Vec
         (ServerProfile::ModWsgiExpress, Bind::Unix(_)) | (ServerProfile::Generic, _) => {}
     }
 
-    arguments
+    Ok(arguments)
 }
 
 /// Whether an instance answers: with a path, a GET of it answered 2xx
@@ -1664,30 +1725,64 @@ mod tests {
         words.iter().map(|word| (*word).to_owned()).collect()
     }
 
+    /// What a release's command line is resolved from in these tests:
+    /// the place `data`, and `TOKEN`, a secret.
+    fn known() -> Known {
+        Known {
+            places: [("data:".to_owned(), "/var/data".to_owned())].into(),
+            vars: [("queue".to_owned(), "shop-default".to_owned())].into(),
+            secrets: ["TOKEN".to_owned()].into(),
+        }
+    }
+
+    /// The command of the instance with index 3, which starts with
+    /// `WORKERS` and `TOKEN` set.
+    fn resolved(
+        profile: ServerProfile,
+        command: &[String],
+        bind: &Bind,
+    ) -> Result<Vec<String>, String> {
+        let env = [
+            ("WORKERS".to_owned(), "4".to_owned()),
+            ("TOKEN".to_owned(), "s3cret".to_owned()),
+        ];
+
+        arguments_for(profile, command, 3, bind, &env, &known())
+    }
+
+    fn arguments(profile: ServerProfile, command: &[String], bind: &Bind) -> Vec<String> {
+        resolved(profile, command, bind).expect("a command line")
+    }
+
     #[test]
-    fn placeholders_take_the_address_in_the_servers_form() {
+    fn references_take_the_address_in_the_servers_form() {
         let unix = Bind::Unix(PathBuf::from("/run/s.sock"));
         let port = Bind::Port(8001);
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Gunicorn,
-                &command(&["gunicorn", "--bind", "{bind}", "app:app"]),
+                &command(&["gunicorn", "--bind", "${server:bind}", "app:app"]),
                 &unix
             ),
             command(&["gunicorn", "--bind", "unix:/run/s.sock", "app:app"])
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Uvicorn,
-                &command(&["uvicorn", "app:app", "--uds", "{bind}"]),
+                &command(&["uvicorn", "app:app", "--uds", "${server:bind}"]),
                 &unix
             ),
             command(&["uvicorn", "app:app", "--uds", "/run/s.sock"])
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Generic,
-                &command(&["server", "--listen={bind}", "--port", "{port}"]),
+                &command(&[
+                    "server",
+                    "--listen=${server:bind}",
+                    "--port",
+                    "${server:port}"
+                ]),
                 &port
             ),
             command(&["server", "--listen=127.0.0.1:8001", "--port", "8001"])
@@ -1695,11 +1790,68 @@ mod tests {
     }
 
     #[test]
-    fn a_command_without_placeholders_gets_the_profiles_flags() {
+    fn an_argument_is_a_template_with_the_releases_places_and_variables() {
+        let port = Bind::Port(8001);
+
+        // The index, a place and a variable are no address, so the
+        // profile's flags still follow; braces are text.
+
+        assert_eq!(
+            arguments(
+                ServerProfile::Gunicorn,
+                &command(&[
+                    "gunicorn",
+                    "--workers=${env:WORKERS}",
+                    "--pid=${place:data}/gunicorn-${server:index}.pid",
+                    "--access-logformat={bind} $$",
+                    "app:app",
+                ]),
+                &port
+            ),
+            command(&[
+                "gunicorn",
+                "--workers=4",
+                "--pid=/var/data/gunicorn-3.pid",
+                "--access-logformat={bind} $",
+                "app:app",
+                "--bind",
+                "127.0.0.1:8001",
+            ])
+        );
+
+        // No secret goes on a command line, and what is not set, has no
+        // path or belongs elsewhere is refused.
+
+        let refused = |argument: &str| {
+            resolved(
+                ServerProfile::Generic,
+                &command(&["server", argument]),
+                &port,
+            )
+            .unwrap_err()
+        };
+
+        let secret = refused("--token=${env:TOKEN}");
+        assert!(secret.contains("whose value is a secret"), "{secret}");
+        assert!(!secret.contains("s3cret"), "{secret}");
+        assert_eq!(
+            refused("${env:NOWHERE}"),
+            "command: the argument \"${env:NOWHERE}\" refers to ${env:NOWHERE}, which is not set"
+        );
+        assert_eq!(
+            refused("${place:models}"),
+            "command: the place models has no path here"
+        );
+        assert!(refused("${service:index}").contains("which belongs in a service's command"));
+        assert!(refused("$PORT").contains("begins no reference"));
+    }
+
+    #[test]
+    fn a_command_that_names_no_address_gets_the_profiles_flags() {
         let unix = Bind::Unix(PathBuf::from("/run/s.sock"));
         let port = Bind::Port(8001);
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Gunicorn,
                 &command(&["gunicorn", "app:app"]),
                 &port
@@ -1707,7 +1859,7 @@ mod tests {
             command(&["gunicorn", "app:app", "--bind", "127.0.0.1:8001"])
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Uvicorn,
                 &command(&["uvicorn", "app:app"]),
                 &unix
@@ -1715,7 +1867,7 @@ mod tests {
             command(&["uvicorn", "app:app", "--uds", "/run/s.sock"])
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Granian,
                 &command(&["granian", "app:app"]),
                 &port
@@ -1730,7 +1882,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::ModWsgiExpress,
                 &command(&["mod_wsgi-express", "start-server", "app.wsgi"]),
                 &port
@@ -1746,7 +1898,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            arguments_for(ServerProfile::Generic, &command(&["server"]), &port),
+            arguments(ServerProfile::Generic, &command(&["server"]), &port),
             command(&["server"])
         );
     }
@@ -1761,7 +1913,7 @@ mod tests {
             "unix_signal:15 gracefully_kill_them_all",
         ];
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Uwsgi,
                 &command(&["uwsgi", "--module", "app:application"]),
                 &unix
@@ -1776,9 +1928,9 @@ mod tests {
             )
         );
         assert_eq!(
-            arguments_for(
+            arguments(
                 ServerProfile::Uwsgi,
-                &command(&["uwsgi", "--http-socket", "{bind}", "app.ini"]),
+                &command(&["uwsgi", "--http-socket", "${server:bind}", "app.ini"]),
                 &port
             ),
             command(
@@ -1880,6 +2032,7 @@ mod tests {
                 &HostDirs::together(dir.path()),
                 dir.path(),
                 Vec::new(),
+                &Known::default(),
                 None,
                 &dir.path().join("output.log"),
                 None,

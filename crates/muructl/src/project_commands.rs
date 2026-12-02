@@ -32,6 +32,10 @@ pub struct Context {
     /// The project's environment variables (section 10.8), over those
     /// the process already has.
     pub env: Vec<(String, String)>,
+    /// What the process starts from in place of muructl's own
+    /// environment, when the project runs from a clean one (section
+    /// 8.7.4): the base and what `pass_env` names.
+    pub base: Option<Vec<(String, String)>>,
     /// The project settings file read in place of the one beside the
     /// code, when one is named (section 13.9).
     pub file: Option<PathBuf>,
@@ -167,7 +171,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
             runtime: context.pythonpath.as_deref(),
             pycache: None,
             bytecode: None,
-            base: None,
+            base: context.base.as_deref(),
             places: &places,
         },
         &context.app,
@@ -182,7 +186,7 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
         argv: Vec::new(),
         env,
         unset,
-        clean: false,
+        clean: context.base.is_some(),
         cwd: context.project.clone(),
         identity: None,
         log: None,
@@ -195,13 +199,38 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
     };
 
     match (declared_command, request) {
-        (Some((command, given, values)), _) => muru_controller::commands::declared(
-            prepared,
-            &command,
-            &given,
-            &values,
-            &context.python,
-        ),
+        (Some((command, given, values)), _) => {
+            // Issue 1034: the command's own variables are one more table
+            // over the project's, read by the code a daemon uses. A
+            // secret is resolved by a daemon from its stores, and there
+            // is none here.
+
+            let own = muru_controller::commands::values_without_stores(
+                &muru_controller::commands::with_inputs(&command, &values)?,
+                &context.project,
+                &context.places,
+                &|variable| {
+                    format!(
+                        "the command {}: env.{variable} is a secret reference, which a daemon                          resolves; here the variable is given in the environment muructl is                          started with",
+                        command.name
+                    )
+                },
+            )?;
+
+            muru_controller::commands::declared(
+                prepared,
+                &command,
+                muru_controller::commands::Own {
+                    values: own,
+                    names: &context.places.of(&context.project),
+                    secrets: &std::collections::BTreeSet::new(),
+                },
+                &given,
+                &values,
+                &context.python,
+            )
+            .map_err(|message| format!("the command {}: {message}", command.name))
+        }
         (None, CommandRequest::OneOff(argv)) => Ok(Prepared {
             argv: muru_controller::commands::with_interpreter(argv, &context.python),
             ..prepared
@@ -321,14 +350,67 @@ impl ProjectArgs {
     }
 }
 
+/// The variable that chooses the way a command run on its own takes.
+pub const COMMAND_AS_VARIABLE: &str = "MURU_COMMAND_AS";
+
+/// What chose the way a command run on its own takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WayFrom {
+    /// `--as`.
+    Flag,
+    /// `MURU_COMMAND_AS`.
+    Variable,
+    /// The build record at this path, of a deployment build.
+    Record(PathBuf),
+    /// Nothing: the run's way.
+    Default,
+}
+
+/// The way a command run on its own takes (issue 1105): `--as`, else
+/// `MURU_COMMAND_AS`, else serve's when the environment's build record
+/// is a deployment build's, else the run's. `environment` is where the
+/// record was looked for.
+pub fn way(
+    flag: Option<crate::places::Way>,
+    variable: Option<&str>,
+    record: Option<&muru_provision::Record>,
+    environment: &Path,
+) -> anyhow::Result<(crate::places::Way, WayFrom)> {
+    use crate::places::Way;
+
+    if let Some(way) = flag {
+        return Ok((way, WayFrom::Flag));
+    }
+
+    if let Some(text) = variable.filter(|text| !text.trim().is_empty()) {
+        let way = Way::parse(text)
+            .ok_or_else(|| anyhow::anyhow!("{COMMAND_AS_VARIABLE}={text:?} is not run or serve"))?;
+        return Ok((way, WayFrom::Variable));
+    }
+
+    match record {
+        Some(record) if record.deployment() => Ok((
+            Way::Serve,
+            WayFrom::Record(muru_provision::record::path(environment)),
+        )),
+        _ => Ok((Way::Run, WayFrom::Default)),
+    }
+}
+
 /// What a command run on its own runs with: the project, interpreter,
 /// environment and runtime library found as `muructl serve` and `muructl
-/// run` find them. The image's runtime directory is used when a setting
-/// names it or it holds a library; otherwise the library comes from
-/// where a development run takes it. The request is checked first, so a
-/// mistake in it is reported as itself rather than as a runtime library
-/// that cannot be fetched.
-pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result<Context> {
+/// run` find them, and the places and clean environment settings of the
+/// way it takes (issue 1105): `way`, the `--as` given, else as `way`
+/// chooses it. The runtime library is the environment's own; else the
+/// directory a setting names, the build record names, or the image's
+/// default holds; else where a development run takes it. The request is
+/// checked first, so a mistake in it is reported as itself rather than
+/// as a runtime library that cannot be fetched.
+pub async fn own(
+    args: &ProjectArgs,
+    way: Option<crate::places::Way>,
+    request: &CommandRequest,
+) -> anyhow::Result<Context> {
     let settings = crate::serve::command_settings(
         args.chdir.as_deref(),
         args.config.as_deref(),
@@ -352,18 +434,6 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
     let table = found.map(|(_, table)| table).unwrap_or_default();
     check(&project, settings.file.as_deref(), request).map_err(anyhow::Error::msg)?;
 
-    let env = table
-        .env
-        .iter()
-        .map(|(name, value)| match value {
-            muru_config::EnvValue::Plain(text) => Ok((name.clone(), text.clone())),
-            muru_config::EnvValue::Secret(_) => Err(anyhow::anyhow!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for \
-                 the project cannot deliver them"
-            )),
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
     let uv = muru_provision::Uv::find(None);
     let isolation = muru_provision::Isolation::default();
 
@@ -377,10 +447,35 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         isolation: &isolation,
     })?;
 
-    let image = settings.runtime_dir.clone().or_else(|| {
-        let default = PathBuf::from(crate::serve::DEFAULT_RUNTIME_DIR);
-        default.join("muru").is_dir().then_some(default)
-    });
+    // Issue 1105: the build record of the environment the command runs
+    // with, which chooses its way unless --as or the variable does, and
+    // which says it when it does.
+
+    let environment = &python.probe.prefix;
+    let record = muru_provision::Record::read(environment).map_err(anyhow::Error::msg)?;
+    let variable = std::env::var(COMMAND_AS_VARIABLE).ok();
+    let (way, from) = self::way(way, variable.as_deref(), record.as_ref(), environment)?;
+
+    if let WayFrom::Record(path) = &from {
+        muru_common::muru_eprintln!(
+            "{} records a deployment build, so the command takes muructl serve's places and \
+             settings; {COMMAND_AS_VARIABLE}=run, or --as run, gives it muructl run's",
+            path.display()
+        );
+    }
+
+    let image = settings
+        .runtime_dir
+        .clone()
+        .or_else(|| {
+            record
+                .as_ref()
+                .and_then(|record| record.runtime_dir.clone())
+        })
+        .or_else(|| {
+            let default = PathBuf::from(crate::serve::DEFAULT_RUNTIME_DIR);
+            default.join("muru").is_dir().then_some(default)
+        });
 
     // The environment's own library needs neither the image's directory
     // nor a cache, which an arbitrary user in a container may not have.
@@ -391,24 +486,46 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         (None, None) => crate::provision::runtime(&python.probe).await?,
     };
 
-    // Issue 849: the places of the run beside it, unless serve's
-    // variables name others, made as the run makes them. Issue 859: the
-    // data directory the run table names, muru.local.toml's over the
-    // project's, as `muructl run` takes it without --data-dir.
-
-    let local = muru_config::load_local(&project, source.as_deref())?
-        .map(|(_, file)| file.run)
-        .unwrap_or_default();
-    let run = table.run.clone().unwrap_or_default().layered(&local);
-
     let app = label(&project, table.entrypoint.as_deref());
-    let places = crate::places::for_command(
-        &project,
+
+    let (places, base) = match way {
+        crate::places::Way::Run => as_run(&project, &app, &table, source.as_deref())?,
+        crate::places::Way::Serve => as_serve(&project, &table, &settings.serve)?,
+    };
+
+    // Issue 1055: the templates see what Muru sets for the command, as a
+    // daemon's do.
+
+    let (place_variables, _) = crate::places::variables(&places);
+    let set = muru_controller::commands::environment(
+        Vec::new(),
+        &Interpreter {
+            python: &python.python,
+            runtime: None,
+            pycache: None,
+            bytecode: None,
+            base: base.as_deref(),
+            places: &place_variables,
+        },
         &app,
-        run.data_dir.as_deref().map(Path::new),
-        |name| std::env::var(name).ok(),
-    )?;
-    crate::places::make(&places, muru_controller::places::DATA_MODE)?;
+        "",
+        &project,
+    );
+
+    let env = crate::places::env_values(
+        &table.env,
+        &project,
+        &places,
+        base.as_deref(),
+        &set,
+        |name| {
+            format!(
+                "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for \
+                 the project cannot deliver them"
+            )
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
 
     Ok(Context {
         app,
@@ -417,9 +534,139 @@ pub async fn own(args: &ProjectArgs, request: &CommandRequest) -> anyhow::Result
         python: python.python.clone(),
         pythonpath: library.pythonpath.clone(),
         env,
+        base,
         file: settings.file,
         places,
     })
+}
+
+/// What a way gives a command run on its own: its places, and what it
+/// starts from when its environment is clean.
+type WayOf = (
+    muru_controller::places::Places,
+    Option<Vec<(String, String)>>,
+);
+
+/// The places and clean environment of a command that takes the run's
+/// way: the places of the run beside it (issue 849), with the data
+/// directory its run table names, muru.local.toml's over the project's,
+/// as `muructl run` takes it without --data-dir (issue 859), and its
+/// named places and vars as the run binds them without its options
+/// (issues 1030 and 1042), made as the run makes them; and whether it
+/// starts from a clean environment, the run's tables again (issue 1052).
+/// Places that cannot be made are left out, with a line saying so
+/// (issue 1105).
+fn as_run(
+    project: &Path,
+    app: &str,
+    table: &muru_config::ToolMuru,
+    source: Option<&Path>,
+) -> anyhow::Result<WayOf> {
+    let local_file = muru_config::load_local(project, source)?;
+    let local = local_file
+        .as_ref()
+        .map(|(_, file)| file.run.clone())
+        .unwrap_or_default();
+    let project_run = table.run.clone().unwrap_or_default();
+    let run = project_run.layered(&local);
+
+    let places = crate::places::for_run(project, app, run.data_dir.as_deref().map(Path::new));
+
+    let local_tables = local_file.as_ref().map(|(path, file)| {
+        (
+            path.as_path(),
+            crate::places::Tables {
+                places: file.places.clone(),
+                vars: file.vars.clone(),
+            },
+        )
+    });
+
+    let given = crate::places::run_given(
+        project,
+        &crate::places::Tables {
+            places: project_run.places.clone(),
+            vars: project_run.vars.clone(),
+        },
+        local_tables.as_ref().map(|(path, tables)| (*path, tables)),
+        &crate::places::Tables::default(),
+    )?;
+
+    let mut places = crate::places::with_named(
+        places,
+        table,
+        &given,
+        &crate::places::uses(table, &table.static_dirs, &table.env),
+        &crate::places::var_uses(table, &table.env),
+        project,
+        crate::places::Way::Run,
+    )?;
+
+    if let Some(line) = crate::places::make_for_command(&mut places)? {
+        muru_common::muru_eprintln!("{line}");
+    }
+
+    let base = crate::clean_env::Start {
+        clean: run.clean_env.unwrap_or(false),
+        pass: run.pass_env.clone(),
+        serve: false,
+    }
+    .checked()?
+    .base();
+
+    Ok((places, base))
+}
+
+/// The places and clean environment of a command that takes serve's way
+/// (issue 1105), as `muructl serve` resolves them from its settings: a
+/// data directory only when one is named, checked to be there and
+/// writable, with its parts made in it; the static directory named or
+/// `staticfiles` in the project, never made; the named places and vars
+/// of serve's table and variables; and serve's clean environment
+/// settings.
+fn as_serve(
+    project: &Path,
+    table: &muru_config::ToolMuru,
+    serve: &crate::serve::ServeWay,
+) -> anyhow::Result<WayOf> {
+    let places = crate::places::for_serve(project, &serve.places)?;
+
+    let given = crate::places::serve_given(
+        project,
+        &table
+            .serve
+            .as_ref()
+            .map(|serve| crate::places::Tables {
+                places: serve.places.clone(),
+                vars: serve.vars.clone(),
+            })
+            .unwrap_or_default(),
+        &crate::places::Tables::of_serve_variables(std::env::vars()),
+        &crate::places::Tables::default(),
+    )?;
+
+    let places = crate::places::with_named(
+        places,
+        table,
+        &given,
+        &crate::places::uses(table, &table.static_dirs, &table.env),
+        &crate::places::var_uses(table, &table.env),
+        project,
+        crate::places::Way::Serve,
+    )?;
+
+    crate::places::check_volume(&places)?;
+    crate::places::make(&places, 0o770, false)?;
+
+    let base = crate::clean_env::Start {
+        clean: serve.clean_env,
+        pass: serve.pass_env.clone(),
+        serve: false,
+    }
+    .checked()?
+    .base();
+
+    Ok((places, base))
 }
 
 #[cfg(test)]
@@ -434,6 +681,7 @@ mod tests {
             python: PathBuf::from("/venv/bin/python"),
             pythonpath: Some(PathBuf::from("/opt/muru")),
             env: vec![("SETTINGS".to_owned(), "shop.settings".to_owned())],
+            base: None,
             file: None,
             places: muru_controller::places::Places {
                 data: Some(muru_config::places::DataDirs::new(
@@ -442,7 +690,7 @@ mod tests {
                     None,
                 )),
                 static_dir: Some(PathBuf::from("/state/runs/shop-1/static")),
-                owner: None,
+                ..Default::default()
             },
         }
     }
@@ -468,7 +716,8 @@ mod tests {
     #[test]
     fn a_declared_command_runs_with_what_the_application_is_served_with() {
         let dir = project(
-            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '{target}']\n\
+            "[commands.migrate]\nrun = ['python', 'manage.py', 'migrate', '${input:target}', \
+             '--settings=${env:SETTINGS}']\n\
              inputs.target = { default = 'head' }\ntimeout = '30m'\nexclusive = true\n",
         );
         let prepared = prepare(
@@ -483,7 +732,13 @@ mod tests {
 
         assert_eq!(
             prepared.argv,
-            ["/venv/bin/python", "manage.py", "migrate", "head"]
+            [
+                "/venv/bin/python",
+                "manage.py",
+                "migrate",
+                "head",
+                "--settings=shop.settings"
+            ]
         );
         assert_eq!(prepared.cwd, dir.path());
         assert_eq!(prepared.log, None);
@@ -536,6 +791,31 @@ mod tests {
         .unwrap();
         assert_eq!(value(&prepared, "MURU_DEVELOPMENT"), Some("1"));
         assert_eq!(prepared.unset, ["MURU_WORKER_ID"]);
+    }
+
+    #[test]
+    fn a_command_of_a_clean_run_starts_from_the_base_alone() {
+        // Issue 1052: the base is under the project's variables, and is
+        // all the command has of the environment muructl was started
+        // with.
+
+        let dir = project("");
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let mut clean = context(dir.path());
+        clean.base = Some(vec![pair("TZ", "UTC"), pair("SETTINGS", "of the shell")]);
+
+        let prepared = prepare(&clean, CommandRequest::OneOff(vec!["true".to_owned()])).unwrap();
+        assert!(prepared.clean);
+        assert_eq!(value(&prepared, "TZ"), Some("UTC"));
+        assert_eq!(value(&prepared, "SETTINGS"), Some("shop.settings"));
+
+        let passed_on = prepare(
+            &context(dir.path()),
+            CommandRequest::OneOff(vec!["true".to_owned()]),
+        )
+        .unwrap();
+        assert!(!passed_on.clean);
+        assert_eq!(value(&passed_on, "TZ"), None);
     }
 
     #[test]
@@ -592,5 +872,125 @@ mod tests {
         .expect("the project file");
         let invalid = run("backup", None);
         assert!(invalid.contains("muru.toml: commands.Bad"), "{invalid}");
+    }
+
+    #[test]
+    fn the_way_is_the_flag_the_variable_or_the_build_record() {
+        use crate::places::Way;
+
+        let environment = Path::new("/app/.venv");
+        let record = |kind| muru_provision::Record {
+            kind,
+            muructl: "1.0.0".to_owned(),
+            lock: String::new(),
+            runtime_dir: None,
+        };
+        let deployment = record(muru_provision::record::Kind::Deployment);
+        let development = record(muru_provision::record::Kind::Development);
+
+        // Issue 1105: a deployment build's record chooses serve's way and
+        // says where it is; a development build's, or none, the run's.
+
+        assert_eq!(
+            way(None, None, Some(&deployment), environment).unwrap(),
+            (
+                Way::Serve,
+                WayFrom::Record(PathBuf::from("/app/.venv/muru.build.toml"))
+            )
+        );
+        assert_eq!(
+            way(None, None, Some(&development), environment).unwrap(),
+            (Way::Run, WayFrom::Default)
+        );
+        assert_eq!(
+            way(None, None, None, environment).unwrap(),
+            (Way::Run, WayFrom::Default)
+        );
+
+        // The variable over the record, either way, and the flag over
+        // both; an empty variable is not set.
+
+        assert_eq!(
+            way(None, Some("run"), Some(&deployment), environment).unwrap(),
+            (Way::Run, WayFrom::Variable)
+        );
+        assert_eq!(
+            way(None, Some("serve"), None, environment).unwrap(),
+            (Way::Serve, WayFrom::Variable)
+        );
+        assert_eq!(
+            way(Some(Way::Serve), Some("run"), None, environment).unwrap(),
+            (Way::Serve, WayFrom::Flag)
+        );
+        assert_eq!(
+            way(Some(Way::Run), None, Some(&deployment), environment).unwrap(),
+            (Way::Run, WayFrom::Flag)
+        );
+        assert_eq!(
+            way(None, Some(""), Some(&deployment), environment)
+                .unwrap()
+                .0,
+            Way::Serve
+        );
+
+        let refused = way(None, Some("daemon"), None, environment).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "MURU_COMMAND_AS=\"daemon\" is not run or serve"
+        );
+    }
+
+    #[test]
+    fn serves_way_has_a_data_directory_only_when_serve_names_one() {
+        // Issue 1105: serve's places, as serve resolves them, with its
+        // table's named places and its clean environment settings.
+
+        let volume = tempfile::tempdir().unwrap();
+        let datasets = tempfile::tempdir().unwrap();
+        let dir = project(&format!(
+            "[places]\ndatasets = {{}}\n[serve.places]\ndatasets = '{}'\n",
+            datasets.path().display()
+        ));
+        let table = muru_config::load_settings(dir.path(), None)
+            .unwrap()
+            .unwrap()
+            .1;
+
+        let (places, base) =
+            as_serve(dir.path(), &table, &crate::serve::ServeWay::default()).expect("serve's way");
+        assert_eq!(places.data, None);
+        assert_eq!(
+            places.static_dir.as_deref(),
+            Some(&*dir.path().join("staticfiles"))
+        );
+        assert!(!dir.path().join("staticfiles").exists());
+        assert_eq!(places.named["datasets"].path, datasets.path());
+        assert_eq!(base, None);
+
+        let named = crate::serve::ServeWay {
+            places: crate::places::ServeDirs {
+                data: Some(volume.path().display().to_string()),
+                ..Default::default()
+            },
+            clean_env: true,
+            pass_env: vec!["TZ".to_owned()],
+        };
+        let (places, base) = as_serve(dir.path(), &table, &named).expect("serve's way");
+        assert_eq!(places.data.unwrap().data, volume.path());
+        assert!(volume.path().join("uploads").is_dir());
+        assert!(base.is_some());
+
+        let missing = crate::serve::ServeWay {
+            places: crate::places::ServeDirs {
+                data: Some("/nowhere/muru-data".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let refused = as_serve(dir.path(), &table, &missing).unwrap_err();
+        assert!(
+            refused.to_string().contains("mount a volume there"),
+            "{refused}"
+        );
     }
 }

@@ -258,7 +258,11 @@ def test_the_hard_timeout_fires_with_a_second_request_on_a_stuck_worker() -> Non
 def test_the_hard_timeout_answers_the_stuck_request_at_once() -> None:
     """The request that condemned the worker cannot finish, so its client
     gets 504 hard_timeout when the worker is replaced, not after the drain
-    grace and the shutdown timeout that the worker's other requests get."""
+    grace and the shutdown timeout that the worker's other requests get.
+
+    The run waits the shutdown timeout for the replaced worker when it is
+    stopped, since the stuck request never ends, so the timeout is one
+    that the wait of `Server.stop` outlasts (issue 1036)."""
 
     server = support.start(
         "plain_wsgi:application",
@@ -268,9 +272,9 @@ def test_the_hard_timeout_answers_the_stuck_request_at_once() -> None:
             "--timeout",
             "hard=2s",
             "--timeout",
-            "hard_drain_grace=20s",
+            "hard_drain_grace=12s",
             "--timeout",
-            "shutdown=20s",
+            "shutdown=12s",
         ],
     )
 

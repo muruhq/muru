@@ -836,6 +836,7 @@ message AppSettings {
   optional uint32 max_surge = 23;            // workers a group may run over its count while workers are swapped
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
   map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
+  optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
 }
 
 // Set some of an application's settings and remove others. The settings
@@ -921,6 +922,7 @@ message DeployRequest {
   map<string, uint32> group_initial_processes = 64; // the same for one named worker group, over initial_processes
   RestartSettings restart = 65;             // what happens when an http release's instance exits; the defaults when absent
   LivenessSettings liveness = 67;           // the check made of each running instance of an http release; none when absent
+  optional uint64 start_timeout_ms = 68;    // how long a start may take: the host loading the application, and each worker to its first report
   bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
 }
 
@@ -961,6 +963,29 @@ message DeployPlan {
   string retained = 13;             // what the release it replaces would keep, such as "1 worker to a group"
   repeated DeployEnv env = 14;      // the variables and secrets it would get, by name, never by value
   map<string, string> metadata = 15; // the metadata it would record, as checked
+  repeated NamedValue places = 16;  // its places as a start would resolve them now (issue 1054)
+  repeated NamedValue vars = 17;    // its vars, likewise
+  string named_error = 18;          // why its named places and vars cannot be resolved now, when they cannot
+  repeated PlannedCommand commands = 19; // every command line it would run, as written and as a dry run resolves it (issue 1053)
+}
+
+// A command line a planned release would run (issue 1053): a managed
+// server's command, a service's or a declared command's run.
+message PlannedCommand {
+  string kind = 1;                  // server, service or command
+  string name = 2;                  // the service's or the command's; empty for a managed server's
+  string layer = 3;                 // where it was written
+  repeated string written = 4;      // the line as written, references in place
+  repeated PlannedLine lines = 5;   // as a dry run resolves it: one for each instance of a service whose instances' lines differ, else one; none when it would be refused
+  repeated string later = 6;        // each reference left as written, with when it is given its value, as "${input:day} is given when the command runs"
+  string error = 7;                 // why the line would be refused when it is prepared; empty otherwise
+  uint32 instances = 8;             // a service's instances
+}
+
+// One resolved line of a planned command.
+message PlannedLine {
+  optional uint32 instance = 1;     // the service's instance it is for, when the instances' lines differ
+  repeated string arguments = 2;
 }
 
 // A variable a planned release would get, and where it would come from.
@@ -969,6 +994,10 @@ message DeployEnv {
   string secret = 2;                // store/key for a secret, otherwise empty
   bool as_file = 3;                 // a secret delivered as the file NAME_FILE names
   string layer = 4;                 // --env, the application, [tool.muru.env], the release table or passed from the daemon
+  string place = 5;                 // the place whose path is the value, NAME: or NAME:SUBDIR, otherwise empty
+  string template = 6;              // the template the value is built from, as written, otherwise empty
+  string value = 7;                 // a template's value as it resolves now
+  string error = 8;                 // why a template has no value now, otherwise empty
 }
 
 // One of a planned release's settings and the layer it would come from.
@@ -984,13 +1013,19 @@ message StaticDir {
   string dir = 2;                   // the directory, relative to the source or absolute
 }
 
-// One environment variable: a value, or a secret reference.
+// One environment variable: a value, a secret reference, a place or a
+// template. A request may carry two entries of one name, the lower in the
+// precedence first, when the upper is a template that refers to its own
+// variable.
 message EnvEntry {
   string name = 1;
   string value = 2;                 // the value, when not a secret
   string secret_store = 3;          // the store, for a secret
   string secret_key = 4;            // the key, for a secret
   bool as_file = 5;                 // deliver the secret as a file named by NAME_FILE
+  string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
+  string template = 7;              // the template the value is built from, otherwise empty
+  string input = 8;                 // the input of a command whose value it is; a release's own variable takes none
 }
 
 message ListReleasesRequest {
@@ -1291,9 +1326,9 @@ message GroupScale {
   uint32 ready = 6;                 // workers the edge routes to
   bool pinned = 7;
   bool advisory = 8;
-  double slots_busy = 9;
-  double slots_total = 10;
-  double idle_workers = 11;         // idle worker equivalents; negative when short
+  optional double slots_busy = 9;   // unset until the group's first sample
+  optional double slots_total = 10; // likewise
+  optional double idle_workers = 11; // idle worker equivalents, negative when short; likewise
   optional double queue_wait_p95_ms = 12;
   string last_decision = 13;        // what the autoscaler did last and why
   uint64 last_decision_age_ms = 14;
@@ -1370,6 +1405,19 @@ message Release {
   string surge_short = 46;          // what left that allowance short of max_surge: traffic, workers, memory or cpu; empty when nothing did
   RestartStatus restart = 47;       // a restart of every worker under way, and how far it has got; absent when none is
   optional uint32 initial_processes = 48; // the workers the default group starts with and keeps while the release takes no traffic; absent when that is its processes
+  repeated NamedValue places = 49;  // its places, Muru's and its named ones, as a start resolves them now (issue 1054)
+  repeated NamedValue vars = 50;    // its vars, likewise
+  string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
+}
+
+// One of a release's places or vars as a start resolves it now (issue
+// 1054), which the processes started after a change take.
+message NamedValue {
+  string name = 1;
+  string value = 2;                 // a place's absolute path, a var's text
+  string layer = 3;                 // where it came from: the project, [app.NAME.places] or [app.NAME.vars], the daemon's [places] or [vars], Muru for data, media, uploads and static, or a development run's own layer
+  string written = 4;               // what it was written as, when the value is built from it: a place given through another (research:datasets), a var's template; otherwise empty
+  bool undeclared = 5;              // given a binding or a value that the project does not declare
 }
 
 // A gate a release passed: a run of a command at a point in its life.
@@ -1438,7 +1486,8 @@ message Worker {
 
 message ListEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
-  uint32 limit = 2;
+  uint32 limit = 2;                 // the first this many after it, 100 when 0
+  uint32 last = 3;                  // when set, the newest this many after it instead
 }
 
 message ListEventsResponse {
@@ -1446,7 +1495,8 @@ message ListEventsResponse {
 }
 
 message WatchEventsRequest {
-  uint64 after = 1;
+  uint64 after = 1;                 // sequence number; 0 for the oldest kept
+  uint32 last = 2;                  // when set, the newest this many after it first, not all
 }
 
 // One stream of state changes.
@@ -1511,6 +1561,9 @@ message DebugResponse {
   repeated WorkerDebug workers = 1;
   string release = 2;               // the release asked
   string host_json = 3;             // for imports: the import report of the host's load, as the host sent it, when it did (issue 741)
+  repeated NamedValue places = 4;   // for inspect: the release's places as a start resolves them now (issue 1054)
+  repeated NamedValue vars = 5;     // for inspect: its vars, likewise
+  string named_error = 6;           // for inspect: why its named places and vars cannot be resolved now, when they cannot
 }
 
 // One worker's answer.

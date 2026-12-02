@@ -27,7 +27,7 @@ pub struct Inputs<'a> {
     pub mode: Mode,
     /// `--python`, a path or a request.
     pub flag: Option<&'a str>,
-    /// `python` in `[tool.muru]`, or on the variant.
+    /// `python` in `[tool.muru]`.
     pub table: Option<&'a str>,
     /// The project or source directory.
     pub project: &'a Path,

@@ -32,7 +32,7 @@ class Context:
     """The interface of the default mount: wsgi or asgi."""
 
     process_model: str = "threaded"
-    """threaded, process-per-request, async, async-with-sync-pool or free-threaded."""
+    """threaded, process-per-request, async or free-threaded."""
 
     development: bool = False
     """True in a development run: ``muructl run`` without ``--allow-public``, or a detour."""

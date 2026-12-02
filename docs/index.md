@@ -15,7 +15,9 @@ rollback are policy changes, not restarts.
 :class: warning
 
 Muru is in alpha: the 0.1.0 pre-releases are on PyPI, and commands and
-configuration may change between them.
+configuration may change between them. 0.1.0 is the release for learning
+Muru and developing with it, and 1.0.0 the first for production. The
+[roadmap](project/roadmap.md) says what each version means.
 ```
 
 ## Why Muru
@@ -60,24 +62,12 @@ configuration may change between them.
 
 ## How it works
 
-```mermaid
-flowchart LR
-  C[Clients] -->|HTTP and TLS| E[Edge]
-  E -->|worker link| W1[Worker]
-  E -->|worker link| W2[Worker]
-  H[Host] -. fork .-> W1
-  H -. fork .-> W2
-  D[Controller] -->|routing| E
-  D -->|start, stop, scale| H
-```
-
-The edge, written in Rust, accepts connections and decides where each
-request goes. Workers run your application, forked from a host process
-that imported it once. The controller, in the daemon or inside
-`muructl run` and `muructl serve`, decides which releases run, how many
-workers each has and where traffic goes, and is never on the path a
-request takes. [Architecture](explanation/architecture.md) explains the
-parts.
+A Rust edge accepts client connections and forwards each request to a
+worker, a Python process forked from a host that imported the
+application once. A controller, in the daemon or inside `muructl run` and
+`muructl serve`, decides which releases run and where traffic goes, and
+is never on the path a request takes. [How Muru works](how-it-works/index.md)
+introduces the parts and how they fit together.
 
 ## Getting started
 
@@ -91,20 +81,31 @@ interpreter itself, so it is not a dependency of your project. Muru runs
 on Linux and macOS with CPython 3.11 to 3.15, including the free-threaded
 builds of 3.14 and 3.15.
 
+- [Learning Muru](learning-path.md) suggests an order in which to read
+  the documentation, in stages, for someone new to Muru.
+
+- [How Muru works](how-it-works/index.md) introduces the parts of Muru
+  and goes on to processes, preload, configuration, releases, scaling
+  and the worker protocol.
+
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
-- The [workshops](https://github.com/muruhq/muru-workshops) are guided
-  JupyterLab sessions that run Muru in the browser, on Binder or in
-  GitHub Codespaces, with nothing to install. They exist to exercise
-  Muru, and are also a quick way to see what it does.
+
 - The [how-to guides](howto/index.md) cover each feature, from
   [Flask and Django](howto/flask-and-django.md) to
   [containers](howto/containers.md) and
   [coding agents](howto/coding-agents.md).
+
 - The [reference](reference/index.md) lists the environ and scope keys,
   the error responses, the JSON output and the Python API.
-- The [explanation](explanation/index.md) pages say why Muru works the way
-  it does.
+
+- The [blog posts](blog-posts.md) show Muru at work, with the commands
+  and what they print.
+
+- The [workshops](workshops.md) are guided JupyterLab sessions that run
+  Muru in the browser, on Binder or in GitHub Codespaces, with nothing to
+  install. They exist to exercise Muru, and are also a quick way to see
+  what it does.
 
 Muru is developed with extensive use of AI coding agents;
 [About](project/about.md) says how, and who is behind it.
@@ -113,10 +114,13 @@ Muru is developed with extensive use of AI coding agents;
 :caption: Using Muru
 :hidden:
 
+learning-path
+how-it-works/index
 tutorials/index
 howto/index
 reference/index
-explanation/index
+blog-posts
+workshops
 project/changelog
 ```
 

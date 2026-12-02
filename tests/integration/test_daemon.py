@@ -14,10 +14,13 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+from contextlib import closing
 from pathlib import Path
 
 from support import instances
@@ -48,6 +51,69 @@ def test_status_before_any_release(daemon: Daemon) -> None:
     assert record["state_dir"] == str(daemon.base / "state")
     assert record["admin"]["path"] == str(daemon.run_dir / "admin.sock")
     assert record["listeners"][0]["bound"] == f"127.0.0.1:{daemon.port}"
+
+
+def test_events_shows_the_newest_and_after_0_the_oldest_kept(daemon: Daemon) -> None:
+    # Issue 1119: past 200 events, `muructl events` shows the newest 200
+    # and `--after 0` lists forward from the oldest kept. The events are
+    # written into the store, which the daemon reads them from.
+
+    now = int(time.time() * 1000)
+    fillers = [(now, f"filler {number}") for number in range(1250)]
+
+    with closing(sqlite3.connect(daemon.base / "state" / "muru.sqlite")) as connection:
+        with connection:
+            connection.executemany(
+                "INSERT INTO events (time_unix_ms, type, subject, level, message) "
+                "VALUES (?, 'test.filler', 'daemon', 'info', ?)",
+                fillers,
+            )
+
+    def sequences(*arguments: str) -> list[int]:
+        answer = json.loads(daemon.muructl("events", "--json", *arguments).stdout)
+        return [event["sequence"] for event in answer["events"]]
+
+    newest = sequences()
+    assert len(newest) == 200 and newest == sorted(newest)
+    assert newest[0] > 1
+    assert "filler 1249" in daemon.muructl("events", "-n", "3").stdout
+
+    oldest = sequences("--after", "0")
+    assert len(oldest) == 200 and oldest[0] == 1
+    assert sequences("--after", "0", "--lines", "5") == [1, 2, 3, 4, 5]
+
+    # Issue 1123: followed, the events stored go past a page of a
+    # thousand with none skipped, and with no --after the newest come
+    # first.
+
+    every = sequences("--after", "0", "--lines", "5000")
+
+    def followed(count: int, *arguments: str) -> list[int]:
+        muructl = support.muructl_path()
+        assert muructl is not None
+        socket = str(daemon.run_dir / "admin.sock")
+        command = [str(muructl), "events", "--follow", "--json", "--socket", socket]
+
+        # A follow that stops short is killed, so the test fails rather
+        # than waits for a line that never comes.
+
+        with subprocess.Popen([*command, *arguments], stdout=subprocess.PIPE, text=True) as follow:
+            stop = threading.Timer(60, follow.kill)
+            stop.start()
+
+            try:
+                assert follow.stdout is not None
+                lines = [follow.stdout.readline() for _ in range(count)]
+            finally:
+                stop.cancel()
+                follow.kill()
+
+        assert all(lines), f"the follow stopped after {lines.index('')} of {count} events"
+        return [json.loads(line)["sequence"] for line in lines]
+
+    assert len(every) > 1250
+    assert followed(len(every), "--after", "0") == every
+    assert followed(3, "-n", "3") == every[-3:]
 
 
 def test_deploy_serves_and_records_the_release(daemon: Daemon) -> None:
@@ -807,11 +873,12 @@ def test_only_one_release_is_retained_per_application(daemon: Daemon) -> None:
     assert "superseded again" in daemon.muructl("release", "list", "shop").stdout
 
 
-def test_a_relative_or_deep_run_directory_is_refused_at_start(tmp_path: Path) -> None:
-    """A worker's socket path must fit the platform's limit and be bound
-    where the daemon says, so a run directory that is relative or leaves
-    no room is refused by muructl daemon start before the daemon exists,
-    rather than after a 30 s wait for a daemon that never answers."""
+def test_a_deep_run_directory_is_refused_at_start(tmp_path: Path) -> None:
+    """A worker's socket path must fit the platform's limit, so a run
+    directory that leaves no room is refused by muructl daemon start
+    before the daemon exists, rather than after a 30 s wait for a daemon
+    that never answers. A relative one is taken from where the command
+    runs (issue 1026), and it is that path's length that counts."""
 
     muructl = support.muructl_path()
 
@@ -843,14 +910,16 @@ def test_a_relative_or_deep_run_directory_is_refused_at_start(tmp_path: Path) ->
             timeout=30,
         )
 
-    relative = start("muru/run")
-    assert relative.returncode != 0
-    assert "is a relative path" in relative.stderr, relative.stderr
-
     deep = start("/tmp/" + "x" * 90)
     assert deep.returncode != 0
     assert "a worker's socket path under it can be" in deep.stderr, deep.stderr
     assert "shorter path" in deep.stderr
+
+    relative = start("muru/" + "x" * 90)
+    assert relative.returncode != 0
+    named = f"the run directory {Path.cwd() / 'muru' / ('x' * 90)} is "
+    assert named in relative.stderr, relative.stderr
+    assert "shorter path" in relative.stderr
 
 
 def test_the_daemons_file_is_named_only_where_it_is_read(daemon: Daemon, tmp_path: Path) -> None:

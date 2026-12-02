@@ -75,11 +75,14 @@ rules as spare mode.
 
 ## The churn budget
 
-Each release has a `churn_budget` of reaps per hour (6 by default),
-counted across its groups' scale-ins. When it is spent, scale-in is
-suspended until the hour passes, a `churn_budget.exhausted` warning is
-raised, and the scale-in window is doubled until no reap remains in the
-last hour. Timeout kills and recycles do not count against it.
+Each worker group has a `churn_budget` of reaps per hour (6 by
+default), counted over its own scale-ins and set in its `scaling`
+table, the release's for the default group. When a group's is spent,
+its scale-in is suspended until the hour passes, a
+`churn_budget.exhausted` warning naming the group is raised, and its
+scale-in window is doubled until no reap remains in the last hour. The
+release's other groups go on scaling in. Timeout kills and recycles do
+not count against it.
 
 ## Scale to zero
 
@@ -567,7 +570,7 @@ GROUP        WORKERS      SLOTS      IDLE    QUEUE-P95     REAPS      POLICY
 default      3 -> 5       12/12      -1.00   under 250 ms  0/6        spare 2-12 workers, 1-4 idle
   workers: cpu 12%, gc 0%, gil wait p95 under 1 ms, loop lag p95 -, handoff wait p95 under 50 ms
   diagnosis: I/O bound with exhausted slots; for the next release, more threads per worker, or more concurrency for an ASGI application
-  last: scale out from 3 to 5 workers: short by 1.00 workers for 5s (2s ago)
+  last: scaled out to 5: short by 1.00 workers for 5s (2s ago)
 reports      1            0/1        1.00    -             0/6        target 1-6 workers, 80% of slots busy
   workers: cpu 2%, gc 0%, gil wait p95 under 1 ms, loop lag p95 -
   diagnosis: idle

@@ -34,7 +34,8 @@ edge upgrades.
 A release named in `split` is kept running. If it was retained after a
 deploy it comes back to ready; if it was stopped it is started. When a
 policy stops naming a release that is not the serving one, the release
-drains and is retained as it would be after a deploy. A deploy or rollback
+drains and is retained as it would be after a deploy, unless it is held
+(`muructl deploy --hold`), which keeps it running. A deploy or rollback
 that would drain a release some policy still names leaves it running.
 
 `muructl release list` shows each release's share of a route that splits

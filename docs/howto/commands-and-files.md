@@ -3,7 +3,7 @@
 What a daemon serves can be changed by command, from files, or by both
 on different applications. This guide shows each way of working, how to
 move from one to the other, and what to expect where they meet.
-[Three kinds of configuration](../explanation/configuration.md)
+[Three kinds of configuration](../how-it-works/configuration.md)
 describes what the files are, and [the daemon](daemon.md) each command.
 
 ## By command

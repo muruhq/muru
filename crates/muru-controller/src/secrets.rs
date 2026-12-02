@@ -6,6 +6,7 @@
 //! recorded, exported, logged or passed on a command line.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Where a store's values come from.
@@ -15,8 +16,9 @@ pub enum Kind {
     File(PathBuf),
     /// Variables of the daemon's own environment.
     Env,
-    /// A command that prints the value for a key, with `{key}` in its
-    /// arguments replaced by the key.
+    /// A command that prints the value for a key. Each of its words is
+    /// a template that takes `${store:key}`, the key, and nothing else
+    /// (section 8.7.2).
     Exec {
         /// The command and its arguments.
         command: Vec<String>,
@@ -66,6 +68,13 @@ impl Store {
                         !table.command.is_empty(),
                         "[secrets.store.{name}]: an exec store needs a command"
                     );
+
+                    muru_config::templates::check_arguments(
+                        muru_config::templates::Scope::STORE,
+                        "command",
+                        &table.command,
+                    )
+                    .map_err(|error| anyhow::anyhow!("[secrets.store.{name}] {error}"))?;
                     Kind::Exec {
                         command: table.command.clone(),
                         timeout: match &table.timeout {
@@ -116,15 +125,27 @@ impl Store {
                 )
             }),
             Kind::Exec { command, timeout } => {
-                let arguments: Vec<String> = command
-                    .iter()
-                    .skip(1)
-                    .map(|argument| argument.replace("{key}", key))
-                    .collect();
+                // The daemon runs it with no release, so the key is all a
+                // word of it may refer to.
+
+                let command = muru_config::templates::arguments(
+                    "command",
+                    command,
+                    &[],
+                    &std::collections::BTreeMap::new(),
+                    muru_config::templates::References {
+                        scope: muru_config::templates::Scope::STORE,
+                        names: &muru_config::templates::NoNames,
+                        own: &|_, _| Ok(key.to_owned()),
+                        secret: &muru_config::templates::no_secret,
+                    },
+                )
+                .map_err(|error| format!("secret {}/{key}: {error}", self.name))?;
+
                 let output = tokio::time::timeout(
                     *timeout,
                     tokio::process::Command::new(&command[0])
-                        .args(&arguments)
+                        .args(&command[1..])
                         .stdin(std::process::Stdio::null())
                         .output(),
                 )
@@ -179,6 +200,67 @@ pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A directory of secrets delivered as files (section 10.8) for something
+/// that is being started, which goes when the last holder of this lets go
+/// of it, unless it was kept by then. It is made when the directory is
+/// named, before anything is written into it, so whatever gives the start
+/// up, at whatever step, leaves no file behind (issues 1038 and 1040); the
+/// directory it is in goes with it when that leaves it empty.
+///
+/// A command's run has a directory of its own, which this holds to the
+/// run's end; a detached run's outlives the daemon that started it, so
+/// `keep` leaves it to the run's record, by which its end removes it. A
+/// release's host, a managed server's instances and a service have one
+/// that each start writes over, and `keep` leaves it to them once they
+/// exist: it is removed with their other directories when they stop.
+#[derive(Debug, Clone)]
+pub struct SecretFiles(Arc<OwnDirectory>);
+
+/// The directory `SecretFiles` holds, and whether it is left in place.
+#[derive(Debug)]
+struct OwnDirectory {
+    path: PathBuf,
+    kept: std::sync::atomic::AtomicBool,
+}
+
+impl SecretFiles {
+    /// Hold the directory `path`, which need not exist yet.
+    pub fn new(path: PathBuf) -> Self {
+        Self(Arc::new(OwnDirectory {
+            path,
+            kept: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    /// The directory.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Leave the directory in place from now on, for whatever else
+    /// removes it: the record of a detached run that has started, or the
+    /// host, the instances or the service that was started with it.
+    pub fn keep(&self) {
+        self.0
+            .kept
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for OwnDirectory {
+    fn drop(&mut self) {
+        if *self.kept.get_mut() {
+            return;
+        }
+
+        let _ = std::fs::remove_dir_all(&self.path);
+
+        if let Some(within) = self.path.parent() {
+            let _ = std::fs::remove_dir(within);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,12 +288,16 @@ mod tests {
                 command: vec![
                     "sh".to_owned(),
                     "-c".to_owned(),
-                    "echo value-{key}".to_owned(),
+                    "echo value-${store:key} $$0 {key}".to_owned(),
                 ],
                 timeout: Duration::from_secs(5),
             },
         };
-        assert_eq!(exec.resolve("api").await.unwrap(), "value-api");
+
+        // The key is the one reference the command takes: `$$` is a
+        // dollar sign for the shell, and braces are text.
+
+        assert_eq!(exec.resolve("api").await.unwrap(), "value-api sh {key}");
         let failing = Store {
             name: "cmd".to_owned(),
             kind: Kind::Exec {

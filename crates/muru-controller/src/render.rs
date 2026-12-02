@@ -359,6 +359,12 @@ fn workers(
             given.gil_stall_timeout,
             Some(format_ms(defaults.gil_stall_timeout_ms)),
         ),
+        start_timeout: writer.one(
+            "timeouts.start_timeout",
+            request.start_timeout_ms.map(format_ms),
+            given.start_timeout,
+            Some(format_ms(defaults.start_timeout_ms)),
+        ),
         queue_timeout: writer.given("timeouts.queue_timeout", None, given.queue_timeout),
         request_deadline: writer.given("timeouts.request_deadline", None, given.request_deadline),
         body_idle_timeout: writer.given(
@@ -726,7 +732,15 @@ fn env_from(request: &pb::DeployRequest) -> Vec<(String, muru_config::EnvValue)>
         .env
         .iter()
         .map(|entry| {
-            let value = if entry.secret_store.is_empty() {
+            let value = if !entry.template.is_empty() {
+                muru_config::EnvValue::Template(muru_config::TemplateValue {
+                    template: entry.template.clone(),
+                })
+            } else if !entry.place.is_empty() {
+                muru_config::EnvValue::Place(muru_config::PlaceValue {
+                    place: entry.place.clone(),
+                })
+            } else if entry.secret_store.is_empty() {
                 muru_config::EnvValue::Plain(entry.value.clone())
             } else {
                 muru_config::EnvValue::Secret(muru_config::SecretValue {
@@ -759,7 +773,7 @@ preload = 'true'
 python = '3.13'
 max_requests = 5000
 max_body_size = '8MB'
-sendfile_roots = ['/srv/media']
+sendfile_roots = ['media:files']
 
 [tool.muru.build]
 extras = ['postgres']

@@ -273,8 +273,10 @@ spec:
 
 `fsGroup` gives the volumes to the pod's group, so its user can write
 them. A Job that runs a migration mounts the same claims and sets the
-same variables, which `muructl command run` reads as `muructl serve`
-does. With a database server in place of SQLite, the data directory is
+same variables, or mounts the same [settings
+file](containers.md#a-settings-file-from-outside-the-image), and
+`muructl command run` in an image `muructl build --deployment` made
+takes the data directory they name as `muructl serve` does. With a database server in place of SQLite, the data directory is
 only for files, and the replicas can share it on a ReadWriteMany claim.
 
 ## Migrations
@@ -317,10 +319,14 @@ With no application named and nothing serving in the Job's pod,
 `muructl` runs the command itself, with the image's interpreter, the
 project's `[tool.muru.env]` variables and the command's timeout, and
 exits with its status, so a failed migration fails the Job. Give the Job
-the environment variables, secrets and volumes the Deployment's
-containers have, since the migration reads the same settings and, with
-`MURU_SERVE_DATA_DIR`, the same [data directory](#keeping-data). `parallelism` is 1 by
-default, which keeps the migration to one run. An init container or a
+the environment variables, secrets, settings file and volumes the
+Deployment's containers have: in an image `muructl build --deployment`
+made, the migration takes the places `muructl serve` would, so it reads
+the same settings and uses the same [data directory](#keeping-data).
+An image built some other way sets `MURU_COMMAND_AS=serve` for the
+same ([the places of a
+command](commands.md#the-places-of-a-command-muructl-runs-itself)).
+`parallelism` is 1 by default, which keeps the migration to one run. An init container or a
 Helm pre-upgrade hook runs the same command.
 
 `muructl exec -- alembic upgrade head` runs a command that is not
@@ -423,10 +429,9 @@ The pieces, in turn:
   it again.
 
 - **The same settings as the web side.** Give the worker the environment
-  variables, secrets and volumes the web Deployment's containers have:
-  it reads the same settings, reaches the same broker and database and,
-  with `MURU_SERVE_DATA_DIR`, uses the same [data
-  directory](#keeping-data). The shutdown delay and budget of `muructl
+  variables, secrets, settings file and volumes the web Deployment's
+  containers have: it reads the same settings, reaches the same broker
+  and database and uses the same [data directory](#keeping-data). The shutdown delay and budget of `muructl
   serve` do not apply to it; its stop is the command's own, below.
 
 - **Probes.** The worker takes no requests, so it has no readiness or

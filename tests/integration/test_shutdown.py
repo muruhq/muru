@@ -210,6 +210,83 @@ def test_daemon_stop_shutdown_runs_the_same_sequence(tmp_path: Path) -> None:
             daemon.stop()
 
 
+def test_daemon_stop_tells_the_daemon_it_stopped_from_the_next(tmp_path: Path) -> None:
+    """Issue 1032: a daemon started over the same locations before the
+    command's next look answers at the same socket and holds the same
+    registry entry, and the command still returns, saying the daemon it
+    stopped has gone and another runs there.
+
+    Nothing is raced: the command is suspended while the daemon it asked
+    to stop is still inside its shutdown delay, and resumed once the next
+    daemon answers, so every look it has left finds the next daemon.
+    """
+
+    muructl = support.muructl_path()
+    assert muructl is not None
+    delay = "[shutdown]\ndelay = '3s'\n"
+    first = start_daemon(tmp_path, config_extra=delay)
+    second = None
+
+    command = subprocess.Popen(
+        [
+            str(muructl),
+            "daemon",
+            "stop",
+            "--shutdown",
+            "--timeout",
+            "20s",
+            "--socket",
+            str(first.run_dir / "admin.sock"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def suspended() -> bool:
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(command.pid)], capture_output=True, text=True
+        ).stdout
+        return state.strip().startswith("T")
+
+    try:
+        # The edge says when the shutdown the command asked for begins,
+        # with the delay still to run.
+
+        edge_log = tmp_path / "logs" / "edge.log"
+        deadline = time.monotonic() + 10
+
+        while "closing connections after their response" not in edge_log.read_text():
+            assert time.monotonic() < deadline, first.log()
+            time.sleep(0.05)
+
+        command.send_signal(signal.SIGSTOP)
+
+        while not suspended():
+            assert time.monotonic() < deadline, "the command was not suspended"
+            time.sleep(0.05)
+
+        assert first.process.wait(timeout=30) == 0
+        second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port)
+
+        command.send_signal(signal.SIGCONT)
+        output, errors = command.communicate(timeout=30)
+        assert command.returncode == 0, output + errors
+        assert "muru: daemon stopped; releases drained and stopped" in output, output
+        assert f"another daemon (pid {second.process.pid}) has started in its place" in output
+
+        # The next daemon was not asked to stop, and still answers.
+
+        assert second.muructl("status").returncode == 0
+        assert second.process.poll() is None
+    finally:
+        if command.poll() is None:
+            command.kill()
+            command.communicate()
+
+        (second or first).stop()
+
+
 def test_reload_applies_the_shutdown_table(tmp_path: Path) -> None:
     daemon = start_daemon(tmp_path, config_extra="[shutdown]\nbudget = '8s'\n")
 

@@ -74,13 +74,13 @@ impl DevCertificate {
 }
 
 /// The user cache directory for Muru (section 13.8): MURU_CACHE_DIR, else
-/// the platform's cache location. A relative MURU_CACHE_DIR is made
-/// absolute against the working directory, since the runtime library
-/// unpacked under it goes on the PYTHONPATH of a host that may start
-/// elsewhere (`--chdir`).
+/// the platform's cache location. A relative MURU_CACHE_DIR was made
+/// absolute as muructl started (issue 1026), which the runtime library
+/// unpacked under it needs: it goes on the PYTHONPATH of a host that may
+/// start elsewhere (`--chdir`).
 pub fn cache_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = env_path("MURU_CACHE_DIR") {
-        return Ok(std::path::absolute(&dir).unwrap_or(dir));
+        return Ok(dir);
     }
 
     let home = env_path("HOME")

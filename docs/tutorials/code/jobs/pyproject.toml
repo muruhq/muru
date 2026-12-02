@@ -1,0 +1,17 @@
+[project]
+name = "jobs"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.muru]
+entrypoint = "app:application"
+
+[tool.muru.places]
+queue = { default = "data:queue", create = "dir" }
+
+[tool.muru.services.worker]
+description = "Runs the jobs the application queues"
+command = ["python", "-u", "worker.py"]
+
+[tool.muru.run]
+env_file = ".env"

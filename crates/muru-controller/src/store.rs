@@ -3,7 +3,7 @@
 //! 10.2). Every access goes through one connection behind a mutex; the
 //! store is small and the reconciler is the only writer.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 const EVENT_RETENTION: u64 = 10_000;
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop those past retention. A time ahead of the clock is
@@ -620,7 +620,7 @@ impl Store {
             let mut statement = connection.prepare(
                 "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                  user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                 serving_origin FROM apps ORDER BY name",
+                 serving_origin, places, vars FROM apps ORDER BY name",
             )?;
             let rows = statement.query_map([], app_from_row)?;
             rows.collect::<Result<Vec<_>, _>>()
@@ -635,12 +635,40 @@ impl Store {
                 .query_row(
                     "SELECT name, current_release, previous_release, created_unix_ms, resource_version, \
                      user, grp, umask, priority, access_log, data_dir, media_dir, uploads_dir, settings, \
-                     serving_origin FROM apps WHERE name = ?1",
+                     serving_origin, places, vars FROM apps WHERE name = ?1",
                     [name],
                     app_from_row,
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(format!("application {name}")))
+        })
+    }
+
+    /// Set the values of the application's named values (issue 1042),
+    /// each as written; none for no values.
+    pub fn set_app_vars(
+        &self,
+        name: &str,
+        vars: &BTreeMap<String, String>,
+    ) -> Result<(), StoreError> {
+        let encoded = if vars.is_empty() {
+            None
+        } else {
+            Some(toml::to_string(vars).map_err(|error| StoreError::Decode(error.to_string()))?)
+        };
+
+        self.with(|connection| {
+            let changed = connection.execute(
+                "UPDATE apps SET vars = ?2, resource_version = resource_version + 1 \
+                 WHERE name = ?1",
+                params![name, encoded],
+            )?;
+
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("application {name}")));
+            }
+
+            Ok(())
         })
     }
 
@@ -700,6 +728,34 @@ impl Store {
                 "UPDATE apps SET data_dir = ?2, media_dir = ?3, uploads_dir = ?4, \
                  resource_version = resource_version + 1 WHERE name = ?1",
                 params![name, data_dir, media_dir, uploads_dir],
+            )?;
+
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("application {name}")));
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Set where the application's named places are (issue 1030), each
+    /// an absolute path or a place reference; none for no bindings.
+    pub fn set_app_places(
+        &self,
+        name: &str,
+        places: &BTreeMap<String, muru_config::places::Binding>,
+    ) -> Result<(), StoreError> {
+        let encoded = if places.is_empty() {
+            None
+        } else {
+            Some(toml::to_string(places).map_err(|error| StoreError::Decode(error.to_string()))?)
+        };
+
+        self.with(|connection| {
+            let changed = connection.execute(
+                "UPDATE apps SET places = ?2, resource_version = resource_version + 1 \
+                 WHERE name = ?1",
+                params![name, encoded],
             )?;
 
             if changed == 0 {
@@ -2175,12 +2231,38 @@ impl Store {
 
     /// Events after a sequence number, oldest first, up to `limit`.
     pub fn events_after(&self, after: u64, limit: usize) -> Result<Vec<Event>, StoreError> {
+        self.events_where(
+            "WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
+            after,
+            limit,
+        )
+    }
+
+    /// The newest `count` events after a sequence number, oldest first,
+    /// as the tail of a log reads.
+    pub fn events_latest(&self, after: u64, count: usize) -> Result<Vec<Event>, StoreError> {
+        let mut events = self.events_where(
+            "WHERE sequence > ?1 ORDER BY sequence DESC LIMIT ?2",
+            after,
+            count,
+        )?;
+        events.reverse();
+        Ok(events)
+    }
+
+    /// The events a clause over the sequence (`?1`) and a count (`?2`)
+    /// picks, in the order it gives.
+    fn events_where(
+        &self,
+        clause: &str,
+        after: u64,
+        count: usize,
+    ) -> Result<Vec<Event>, StoreError> {
         self.with(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT sequence, time_unix_ms, type, subject, level, message FROM events \
-                 WHERE sequence > ?1 ORDER BY sequence LIMIT ?2",
-            )?;
-            let rows = statement.query_map(params![after as i64, limit as i64], |row| {
+            let mut statement = connection.prepare(&format!(
+                "SELECT sequence, time_unix_ms, type, subject, level, message FROM events {clause}"
+            ))?;
+            let rows = statement.query_map(params![after as i64, count as i64], |row| {
                 Ok(Event {
                     sequence: row.get::<_, i64>(0)? as u64,
                     time_unix_ms: row.get::<_, i64>(1)? as u64,
@@ -2226,6 +2308,18 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
         data_dir: row.get(10)?,
         media_dir: row.get(11)?,
         uploads_dir: row.get(12)?,
+        places: match row.get::<_, Option<String>>(15)? {
+            Some(encoded) => {
+                decode(&encoded).map_err(|error: StoreError| undecodable(15, error))?
+            }
+            None => BTreeMap::new(),
+        },
+        vars: match row.get::<_, Option<String>>(16)? {
+            Some(encoded) => {
+                decode(&encoded).map_err(|error: StoreError| undecodable(16, error))?
+            }
+            None => BTreeMap::new(),
+        },
         settings: match row.get::<_, Option<String>>(13)? {
             Some(encoded) => {
                 decode(&encoded).map_err(|error: StoreError| undecodable(13, error))?
@@ -2236,9 +2330,10 @@ fn app_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
 }
 
 /// Add the identity columns of version 4, the priority of version 9, the
-/// access log choice of version 11 and the data directory of version 21
-/// to an applications table that predates them, and a run's grace after
-/// SIGTERM of version 27 to a runs table that does.
+/// access log choice of version 11, the data directory of version 21 and
+/// the named places of version 28 and the named values of version 29 to
+/// an applications table that predates them, and a run's grace after SIGTERM of version 27 to a runs table
+/// that does.
 fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
     add_columns(
         connection,
@@ -2259,6 +2354,8 @@ fn add_identity_columns(connection: &Connection) -> Result<(), StoreError> {
             ("uploads_dir", "TEXT"),
             ("settings", "TEXT"),
             ("serving_origin", "TEXT"),
+            ("places", "TEXT"),
+            ("vars", "TEXT"),
         ],
     )?;
     add_columns(
@@ -2753,6 +2850,8 @@ pub(crate) mod tests {
     pub(crate) fn spec() -> ReleaseSpec {
         ReleaseSpec {
             metadata: std::collections::BTreeMap::new(),
+            places: std::collections::BTreeMap::new(),
+            vars: std::collections::BTreeMap::new(),
             limits: crate::model::ServedLimits::default(),
             source: PathBuf::from("/srv/shop"),
             entrypoint: "shop.wsgi:application".to_owned(),
@@ -3422,6 +3521,29 @@ pub(crate) mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "release.failed");
         assert_eq!(after[0].level, "error");
+    }
+
+    #[test]
+    fn the_newest_events_are_listed_oldest_first() {
+        let store = Store::in_memory().unwrap();
+
+        for number in 1..=250 {
+            store
+                .append_event("release.ready", "shop@r1", "info", &number.to_string())
+                .unwrap();
+        }
+
+        let sequences = |events: Vec<Event>| -> Vec<u64> {
+            events.iter().map(|event| event.sequence).collect()
+        };
+        let latest = sequences(store.events_latest(0, 200).unwrap());
+        assert_eq!(latest, (51..=250).collect::<Vec<u64>>());
+
+        // After a sequence near the end, there are fewer than asked for.
+
+        let latest = sequences(store.events_latest(245, 200).unwrap());
+        assert_eq!(latest, (246..=250).collect::<Vec<u64>>());
+        assert!(store.events_latest(250, 200).unwrap().is_empty());
     }
 
     #[test]

@@ -23,9 +23,14 @@ $ muructl events
 $ muructl events --follow --after 43
 ```
 
-`--follow` keeps printing as events happen and `--after N` starts after a
-sequence number, so a watcher that reconnects misses nothing. Events are
-kept in the state store, the last ten thousand of them.
+`muructl events` shows the newest 200 events, as the tail of a log does,
+and `-n COUNT` (`--lines`) shows another number of them. `--after N` lists
+forward from after a sequence number instead, the first 200 after it, and
+`--after 0` starts at the oldest kept. `--follow` prints the newest and
+then each event as it happens; with `--after N` it prints every event
+after that sequence number first, so a watcher that reconnects misses
+nothing.
+Events are kept in the state store, the last ten thousand of them.
 
 A release's host raises the events about its workers, and it goes on
 serving and replacing workers while the daemon is stopped, restarting or

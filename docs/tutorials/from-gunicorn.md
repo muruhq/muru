@@ -60,7 +60,7 @@ managed HTTP server, with the gunicorn command line after `--`:
 
 ```
 muructl daemon start
-muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bind '{bind}' legacy:app
+muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bind '${server:bind}' legacy:app
 ```
 
 ```
@@ -68,7 +68,7 @@ muru: release legacy@r1 is ready and serving
 ```
 
 `--server gunicorn` picks the profile that knows how gunicorn binds and
-how it is stopped. The daemon replaced `{bind}` with a Unix socket of the
+how it is stopped. The daemon replaced `${server:bind}` with a Unix socket of the
 release's own, started gunicorn in the source directory, waited until it
 answered, and routed the application's requests to it through the edge
 on port 8080:
@@ -164,7 +164,20 @@ muru: release legacy@r1 is stopped
 The daemon stopped taking requests for it, waited for those in flight,
 and sent gunicorn the signal its profile names, after which gunicorn
 shut its workers down as it always does; its log ends with
-`Shutting down: Master`. Stop the loop with Ctrl-C.
+`Shutting down: Master`.
+
+## Clean up
+
+Stop the loop with Ctrl-C. Remove the application, with its releases
+and its data directory, then stop the daemon and everything it runs:
+
+```
+muructl app remove legacy --data --yes
+muructl daemon stop --shutdown
+```
+
+With no hosts declared, the daemon serves one application and refuses
+to deploy a second, so the next tutorial starts from an empty daemon.
 
 ## From here
 

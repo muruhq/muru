@@ -27,7 +27,16 @@ from typing import Any
 
 from muru._imports import find_after
 
-__all__ = ["Finding", "ImportRecorder", "child_pids", "latest_findings", "thread_count"]
+__all__ = [
+    "Finding",
+    "ImportRecorder",
+    "child_pids",
+    "fork_warning",
+    "instrumentation_of",
+    "latest_findings",
+    "thread_count",
+    "threads_at_fork",
+]
 
 # Compared through a name rather than sys.platform itself, so that mypy on
 # one platform does not report the other platform's branch as unreachable.
@@ -367,34 +376,6 @@ class ImportRecorder:
         if grown > 0:
             self._thread_owners.append((module, grown))
 
-    def _instrumentation_of(self, code: str | None, module: str | None) -> str | None:
-        """Return the instrumentation module that the module ``code`` is part of, if any.
-
-        ``code`` is part of an instrumentation module when it is that
-        module or one of its submodules, or when it is in the same
-        top-level package as long as that is not the package of the
-        import it was charged to: wrapture's writer thread runs code in
-        wrapture.sinks, listed as wrapture.muru.
-        """
-
-        if code is None:
-            return None
-
-        for entry in self._instrumentation:
-            if code == entry or code.startswith(f"{entry}."):
-                return entry
-
-        package = code.partition(".")[0]
-
-        if module is not None and module.partition(".")[0] == package:
-            return None
-
-        for entry in self._instrumentation:
-            if entry.partition(".")[0] == package:
-                return entry
-
-        return None
-
     def findings(self) -> list[Finding]:
         """Return what is still left behind now, compared with before the imports."""
 
@@ -422,7 +403,7 @@ class ImportRecorder:
         for thread in started:
             module = self._thread_owner.get(thread)
             code = _thread_code(thread)
-            instrumentation = self._instrumentation_of(code, module)
+            instrumentation = instrumentation_of(self._instrumentation, code, module)
             detail = f"a thread running ({thread.name}" + (f", from {code})" if code else ")")
             findings.append(Finding("thread", detail, module, instrumentation))
 
@@ -445,13 +426,119 @@ class ImportRecorder:
             findings.append(Finding("child", f"a child process running (pid {pid})"))
 
         # Kept for the import report (section 6.17), which the release's
-        # load_finished builds from them.
+        # load_finished builds from them, and the imports the threads were
+        # charged to for the warning before a fork (issue 1065).
 
         _latest[:] = findings
+        _latest_thread_owners.clear()
+        _latest_thread_owners.update(self._thread_owner)
         return findings
 
 
 _latest: list[Finding] = []
+_latest_thread_owners: dict[threading.Thread, str] = {}
+
+
+def instrumentation_of(modules: Iterable[str], code: str | None, charged: str | None) -> str | None:
+    """Return the instrumentation module that the module ``code`` is part of, if any.
+
+    ``code`` is part of an instrumentation module when it is that module
+    or one of its submodules, or when it is in the same top-level package
+    as long as that is not the package of the import the thread was
+    ``charged`` to: wrapture's writer thread runs code in wrapture.sinks,
+    listed as wrapture.muru.
+    """
+
+    if code is None:
+        return None
+
+    listed = list(modules)
+
+    for entry in listed:
+        if code == entry or code.startswith(f"{entry}."):
+            return entry
+
+    package = code.partition(".")[0]
+
+    if charged is not None and charged.partition(".")[0] == package:
+        return None
+
+    for entry in listed:
+        if entry.partition(".")[0] == package:
+            return entry
+
+    return None
+
+
+def threads_at_fork(modules: Iterable[str]) -> tuple[dict[str, list[str]], int]:
+    """Return the threads besides this one that a fork now would leave behind.
+
+    Issue 1065: the Python threads put down to an instrumentation module,
+    as the import check puts them down (with the import each was charged
+    to, where the check saw it start), are given by module with their
+    names; every other thread, the application's or a native one, which
+    cannot be put down to anyone, is only counted.
+    """
+
+    listed = list(modules)
+    current = threading.current_thread()
+    tools: dict[str, list[str]] = {}
+
+    for thread in threading.enumerate():
+        if thread is current or not thread.is_alive():
+            continue
+
+        charged = _latest_thread_owners.get(thread)
+        module = instrumentation_of(listed, _thread_code(thread), charged)
+
+        if module is not None:
+            tools.setdefault(module, []).append(thread.name)
+
+    attributed = sum(len(names) for names in tools.values())
+    return tools, max(thread_count() - 1 - attributed, 0)
+
+
+def fork_warning(worker: str, tools: dict[str, list[str]], others: int) -> str | None:
+    """Return the line the host logs before forking a worker while other threads run.
+
+    Issue 1065: an instrumentation module's thread is named with its
+    module, which should stop it in its load_finished, before the fork;
+    the application's own threads, and native ones, are told to start
+    from a post_fork hook. None when no other thread runs.
+    """
+
+    total = others + sum(len(names) for names in tools.values())
+
+    if total == 0:
+        return None
+
+    running = "1 other thread is" if total == 1 else f"{total} other threads are"
+    line = f"forking worker {worker} while {running} running; "
+    line += "it does not exist in the worker" if total == 1 else "they do not exist in the worker"
+
+    if not tools:
+        return line + (
+            ", so start it from a post_fork hook instead"
+            if total == 1
+            else ", so start them from a post_fork hook instead"
+        )
+
+    named = "; ".join(
+        f"instrumentation module {module}'s "
+        + (f"thread {names[0]}" if len(names) == 1 else f"threads {', '.join(names)}")
+        + " should be stopped in its load_finished, before the fork"
+        for module, names in tools.items()
+    )
+    line += f": {named}"
+
+    if others:
+        line += (
+            "; start the other from a post_fork hook instead"
+            if others == 1
+            else "; start the others from a post_fork hook instead"
+        )
+
+    return line
 
 
 def latest_findings() -> list[Finding]:

@@ -964,7 +964,8 @@ pub struct HostSpec {
     /// host names it after the entrypoint's module.
     pub name: Option<String>,
     /// The release's id, likewise; none in development, where each
-    /// release of the run is `r1`, `r2` and so on, as the log names it.
+    /// release of the run is `r1`, `r2` and so on, as the log names it,
+    /// except in a detour, whose every release is the detour's ID.
     pub release: Option<String>,
     /// The interface the entrypoint speaks.
     pub interface: muru_config::Interface,
@@ -1048,6 +1049,9 @@ pub struct HostSpec {
     /// How long a worker may run no Python, or send no report, before it
     /// is replaced (section 7.6).
     pub gil_stall_timeout: Duration,
+    /// How long a worker may take from its fork to its first report
+    /// before it is killed as a failed start (section 7.6).
+    pub start_timeout: Duration,
     /// The memory policy for the workers (section 7.7).
     pub memory: crate::model::MemoryPolicy,
     /// Sections 7.7 and 13.9: the cgroup the workers run in, whose
@@ -1071,7 +1075,8 @@ pub struct HostSpec {
     /// is left to Python and the environment, as in a development run.
     pub bytecode: Option<muru_config::Bytecode>,
     /// Whether `env` is the whole environment rather than laid over this
-    /// process's own (section 8.7), as it is under the daemon.
+    /// process's own (section 8.7), as it is under the daemon, and under
+    /// a run or a serve told to start from a clean one (section 8.7.4).
     pub clean_env: bool,
     /// Whether the host and its workers are a development run's, which
     /// `MURU_DEVELOPMENT=1` tells them (issue 852): `muructl run` without
@@ -1125,6 +1130,17 @@ fn sendfile_argument(spec: &HostSpec) -> String {
 }
 
 impl HostSpec {
+    /// How long the workers may take to be ready once the host forks
+    /// them (section 9.1): the largest start timeout of the default
+    /// group and the groups the release cannot be ready without.
+    pub fn ready_timeout(&self) -> Duration {
+        self.groups
+            .iter()
+            .filter(|group| !group.optional)
+            .map(|group| Duration::from_millis(group.timeouts.start_timeout_ms))
+            .fold(self.start_timeout, Duration::max)
+    }
+
     /// The release as app@release, as the host names itself: the
     /// application's name, else the top-level module of its entrypoint,
     /// and the release's id, else `r` and the number of the host among
@@ -1656,13 +1672,14 @@ impl HostProcess {
             };
             let timeouts = &group.timeouts;
             command.arg("--group-timeouts").arg(format!(
-                "{}={},{},{},{},{}",
+                "{}={},{},{},{},{},{}",
                 group.name,
                 seconds(timeouts.soft_timeout_ms),
                 seconds(timeouts.hard_timeout_ms),
                 seconds(Some(timeouts.hard_drain_grace_ms)),
                 seconds(Some(timeouts.loop_stall_timeout_ms)),
                 seconds(Some(timeouts.gil_stall_timeout_ms)),
+                seconds(Some(timeouts.start_timeout_ms)),
             ));
             let memory = &group.memory;
             command.arg("--group-memory").arg(format!(
@@ -1749,7 +1766,9 @@ impl HostProcess {
             .arg("--loop-stall-timeout")
             .arg(spec.loop_stall_timeout.as_secs_f64().to_string())
             .arg("--gil-stall-timeout")
-            .arg(spec.gil_stall_timeout.as_secs_f64().to_string());
+            .arg(spec.gil_stall_timeout.as_secs_f64().to_string())
+            .arg("--start-timeout")
+            .arg(spec.start_timeout.as_secs_f64().to_string());
 
         command
             .arg("--max-surge")
@@ -1827,6 +1846,18 @@ impl HostProcess {
             command.env_remove(name);
         }
 
+        // Issue 1030: a named place's variable likewise, whatever places
+        // the shell that started muructl had.
+
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_str()
+                .is_some_and(|name| name.starts_with(muru_config::places::PLACE_VARIABLE_PREFIX))
+            {
+                command.env_remove(name);
+            }
+        }
+
         command.envs(spec.env.iter().map(|(name, value)| (name, value)));
 
         // Issue 852: whether the run is a development one is Muru's to
@@ -1881,7 +1912,10 @@ impl HostProcess {
                 .iter()
                 .find(|(name, _)| name == "PYTHONPATH")
                 .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var("PYTHONPATH").ok())
+                .or_else(|| match spec.clean_env {
+                    true => None,
+                    false => std::env::var("PYTHONPATH").ok(),
+                })
                 .filter(|value| !value.is_empty());
 
             let value = match existing {

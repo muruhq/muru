@@ -42,7 +42,6 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[overlay.NAME]` | application files | overlays and triggers |
 | `[[client_class]]` | daemon or application files | classification rules |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
-| `[app.NAME.release.ID.variants.NAME]` and .groups.NAME under it | application files | release variants and their worker groups |
 
 ## C.2 Key settings
 
@@ -51,8 +50,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | entrypoint, interface (auto, wsgi, asgi or grpc), factory, factory_phase | release, mount | interface detected, factory_phase worker | 6.8, 6.13 |
 | reflection | release | false (gRPC server reflection for the registered services) | 6.13 |
 | handoff | release, mount | none (`asgi` on a WSGI application, `wsgi` on an ASGI one: the interface its requests may be handed to) | 6.14 |
-| source or image, python (a path, or a request in uv's syntax), runtime_source | release, variant for python | none, none, image | 8.1 to 8.5 |
-| build.when, build.extras, build.groups, build.source_builds, build.compile_bytecode | release, variant, `[tool.muru.build]`, and `when` in muru.local.toml | auto, none, none, false, true | 8.2 |
+| source or image, python (a path, or a request in uv's syntax), runtime_source | release | none, none, image | 8.1 to 8.5 |
+| build.when, build.extras, build.groups, build.source_builds, build.compile_bytecode | release, `[tool.muru.build]`, and `when` in muru.local.toml | auto, none, none, false, true | 8.2 |
 | tools.uv, tools.uv_version, tools.uv_config, tools.python_downloads, tools.python_install_dir, tools.offline, tools.wheel_dir | daemon | the lookup order, the tested range, none, automatic, STATE/python, false, none | 8.4 |
 | preload | release | auto (preload with the import check, falling back to per-worker imports) | 6.1, 6.2 |
 | processes, threads, sync_threads | release, group, mount | 2, 8 for WSGI, 1 loop for ASGI | 6.4 |
@@ -79,7 +78,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | max_surge, max_unavailable (how many workers a group may run over and under its count while workers are swapped) | release, group | 1, 0 | 7.8 |
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |
 | memory.soft_limit, soft_for, hard_limit | managed server release, service | off, 2m, off | 7.7, 9.9, 9.17 |
-| timeouts (soft_timeout, hard_timeout, hard_drain_grace, shutdown_timeout, websocket_drain_grace, exit_grace, loop_stall_timeout, gil_stall_timeout, idle_timeout) | release, group, except shutdown_timeout, websocket_drain_grace and exit_grace, which are the release's | off, off, 10s, 5s, 0s, 2s, 10s, 30s, 60s | 7.6 |
+| timeouts (soft_timeout, hard_timeout, hard_drain_grace, shutdown_timeout, websocket_drain_grace, exit_grace, loop_stall_timeout, gil_stall_timeout, start_timeout, idle_timeout) | release, group, except shutdown_timeout, websocket_drain_grace and exit_grace, which are the release's | off, off, 10s, 5s, 0s, 2s, 10s, 30s, 120s, 60s | 7.6 |
 | timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | host, release, group, route | 5s, 300s, 60s, 60s, from `[limits]` | 4.6 |
 | response.flush, coalesce_min_bytes, coalesce_max_delay, first_block | release, route | coalesce, 16KiB, 10ms, immediate | 5.4 |
 | max_body_size | `[limits]`, host, release, group, mount, route | 10MB | 4.6 |
@@ -119,9 +118,16 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | data_dir, media_dir, uploads_dir | application | STATE/data/APP, media, uploads (relative ones in data_dir) | 13.8 |
 | data_dir | `[tool.muru.run]`, muru.local.toml `[run]` | runs/NAME-HASH/data in the user state location | 13.8 |
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
+| places.NAME: a default (a place reference or a relative path in the source), or { default, create, mode }, or {} for none | `[tool.muru.places]` | none; create no, mode as the umask leaves it | 4.9 |
+| places.NAME: a path or a place reference, or { path, create, mode } | `[tool.muru.run.places]`, muru.local.toml `[places]`, `--place`; `[tool.muru.serve.places]`, `MURU_SERVE_PLACE_NAME`, `--place`; `[app.NAME.places]`; the daemon's `[places]` | the declaration's default | 13.8 |
+| env values with place = 'NAME' or 'NAME:SUBDIR' | wherever an env table is | none | 8.7 |
+| env values with template = 'TEXT', where `${place:NAME}`, `${env:NAME}` and `${var:NAME}` are replaced and `$$` is a `$` | wherever an env table is | none | 8.7.1 |
+| vars.NAME: a value, a template of `${place:NAME}`, `${var:NAME}` and `$$`, or { default }, or {} for none | `[tool.muru.vars]` | none | 8.7.3 |
+| vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
+| clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
-| bytecode | release, variant | redirect | 8.2 |
-| commands.NAME: description, run (argv with `{input}` placeholders) or call (module:function), env, timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
+| bytecode | release | redirect | 8.2 |
+| commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 
 ## C.3 Error statuses and reasons
 

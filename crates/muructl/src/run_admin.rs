@@ -7,7 +7,7 @@
 //! the instance registry names it, which is how a command finds it
 //! without a flag.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -210,25 +210,26 @@ impl RunEvents {
             _ => "info",
         };
 
-        let event = {
-            let mut kept = self.kept.lock().expect("run events poisoned");
-            kept.0 += 1;
-            let event = pb::Event {
-                sequence: kept.0,
-                time_unix_ms: time_unix_ms.map_or(now, |happened| happened.min(now)),
-                r#type: kind.to_owned(),
-                subject: subject.to_owned(),
-                level: level.to_owned(),
-                message: message.to_owned(),
-            };
-
-            if kept.1.len() == Self::KEPT {
-                kept.1.pop_front();
-            }
-
-            kept.1.push_back(event.clone());
-            event
+        let mut kept = self.kept.lock().expect("run events poisoned");
+        kept.0 += 1;
+        let event = pb::Event {
+            sequence: kept.0,
+            time_unix_ms: time_unix_ms.map_or(now, |happened| happened.min(now)),
+            r#type: kind.to_owned(),
+            subject: subject.to_owned(),
+            level: level.to_owned(),
+            message: message.to_owned(),
         };
+
+        if kept.1.len() == Self::KEPT {
+            kept.1.pop_front();
+        }
+
+        kept.1.push_back(event.clone());
+
+        // Sent while the sequence is held, so watchers receive events
+        // in their order (issue 1126): one numbered later never
+        // overtakes this one, which a watcher would drop as sent.
 
         let _ = self.sender.send(event);
     }
@@ -247,6 +248,23 @@ impl RunEvents {
             .collect()
     }
 
+    /// The newest `count` events kept after a sequence number, oldest
+    /// first.
+    pub fn latest(&self, after: u64, count: usize) -> Vec<pb::Event> {
+        let kept = self.kept.lock().expect("run events poisoned");
+        let mut events: Vec<pb::Event> = kept
+            .1
+            .iter()
+            .rev()
+            .take_while(|event| event.sequence > after)
+            .take(count)
+            .cloned()
+            .collect();
+
+        events.reverse();
+        events
+    }
+
     /// Watch for events from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<pb::Event> {
         self.sender.subscribe()
@@ -260,6 +278,10 @@ pub struct RunState {
     pub app: String,
     /// The release that serves, by number.
     pub release: Arc<AtomicU32>,
+    /// A detour's release, the ID the daemon gave it, which names the
+    /// run to the daemon and to the application through every reload
+    /// (issue 1107); none for a run or a serve.
+    pub detour_release: Option<String>,
     /// The project directory.
     pub project: PathBuf,
     /// The run directory the hosts live under.
@@ -304,6 +326,9 @@ pub struct RunState {
     pub services: crate::run_services::Shared,
     /// The application's places (issues 849 and 850).
     pub places: muru_controller::places::Places,
+    /// The places and vars as `debug inspect` lists them (issue 1054),
+    /// with the layer of the run each came from.
+    pub named: muru_controller::places::Listing,
     /// The upload spool, under `muructl serve`.
     pub spool: Option<PathBuf>,
 }
@@ -607,6 +632,9 @@ pub struct Served {
     pub interpreter: Mutex<(PathBuf, Option<PathBuf>)>,
     /// The project's environment variables.
     pub env: Vec<(String, String)>,
+    /// What the application's processes start from when the environment
+    /// is clean (issue 1052); none when the run passes its own on.
+    pub base: Option<Vec<(String, String)>>,
     /// The project settings file muructl serve was given, read in place
     /// of the one beside the code.
     pub file: Option<PathBuf>,
@@ -617,6 +645,20 @@ impl Served {
     pub fn replace(&self, python: PathBuf, pythonpath: Option<PathBuf>) {
         *self.interpreter.lock().expect("interpreter poisoned") = (python, pythonpath);
     }
+}
+
+/// The release as a run names it to the application and in `muructl
+/// status`: a detour's ID, which the daemon gave it and which holds
+/// through every reload (issue 1107), else `r` and the number of the
+/// release that serves, as the run's log names it.
+pub fn release_name(detour: Option<&str>, number: u32) -> String {
+    detour.map_or_else(|| format!("r{number}"), str::to_owned)
+}
+
+/// Whether a target's release names the one that serves: none, the
+/// release as the log names it, or a detour's ID.
+fn names_serving(asked: &str, serving: &str, detour: Option<&str>) -> bool {
+    asked.is_empty() || asked == serving || detour == Some(asked)
 }
 
 impl RunState {
@@ -637,6 +679,7 @@ impl RunState {
             python,
             pythonpath,
             env: self.served.env.clone(),
+            base: self.served.base.clone(),
             file: self.served.file.clone(),
             places: self.places.clone(),
         }
@@ -647,8 +690,17 @@ impl RunState {
         format!("r{}", self.release.load(Ordering::Relaxed))
     }
 
+    /// The release as the application and `muructl status` name it.
+    pub fn release_named(&self) -> String {
+        release_name(
+            self.detour_release.as_deref(),
+            self.release.load(Ordering::Relaxed),
+        )
+    }
+
     /// Check that a target names this run: its application, or none, and
-    /// the release that serves, or none.
+    /// the release that serves, or none; a detour's ID names the release
+    /// that serves too.
     pub fn target(&self, app: &str, release: &str) -> Result<String, String> {
         if !app.is_empty() && app != self.app {
             return Err(format!(
@@ -659,7 +711,7 @@ impl RunState {
 
         let serving = self.release_id();
 
-        if !release.is_empty() && release != serving {
+        if !names_serving(release, &serving, self.detour_release.as_deref()) {
             return Err(format!(
                 "{}@{release} is not serving: the development run is at release {serving}",
                 self.app
@@ -1700,7 +1752,7 @@ impl Admin for Service {
             budget: String::new(),
             kind: "run".to_owned(),
             app: state.app.clone(),
-            release: state.release_id(),
+            release: state.release_named(),
             project: state.project.display().to_string(),
             no_host: String::new(),
             config: String::new(),
@@ -2147,6 +2199,7 @@ impl Admin for Service {
                 workers: Vec::new(),
                 release: request.release,
                 host_json,
+                ..pb::DebugResponse::default()
             }));
         }
 
@@ -2189,7 +2242,17 @@ impl Admin for Service {
             String::new()
         };
 
+        // Issue 1054: inspect leads with the run's places and vars.
+
+        let named = match request.op.as_str() {
+            "inspect" => self.state.named.clone(),
+            _ => muru_controller::places::Listing::default(),
+        };
+
         Ok(Response::new(pb::DebugResponse {
+            places: named.places,
+            vars: named.vars,
+            named_error: named.error,
             workers: answered
                 .into_iter()
                 .map(|reply| pb::WorkerDebug {
@@ -2352,39 +2415,63 @@ impl Admin for Service {
             request.limit as usize
         };
 
-        Ok(Response::new(pb::ListEventsResponse {
-            events: self.state.events.after(request.after, limit),
-        }))
+        let events = if request.last > 0 {
+            self.state
+                .events
+                .latest(request.after, request.last as usize)
+        } else {
+            self.state.events.after(request.after, limit)
+        };
+
+        Ok(Response::new(pb::ListEventsResponse { events }))
     }
 
     async fn watch_events(
         &self,
         request: Request<pb::WatchEventsRequest>,
     ) -> Result<Response<EventStream>, Status> {
+        let request = request.into_inner();
+        let state = Arc::clone(&self.state);
+
         // Subscribe first, then read what is kept, so nothing between the
         // two is missed; an event in both is sent once, by its sequence.
+        // With a count, what is kept starts at the newest that many.
 
-        let live = self.state.events.subscribe();
-        let kept = self
-            .state
-            .events
-            .after(request.into_inner().after, RunEvents::KEPT);
-        let last = kept.last().map_or(0, |event| event.sequence);
+        let live = state.events.subscribe();
 
-        let first = tokio_stream::iter(kept.into_iter().map(Ok));
-        let rest = futures::stream::unfold((live, last), |(mut live, last)| async move {
-            loop {
-                match live.recv().await {
-                    Ok(event) if event.sequence > last => {
-                        let next = event.sequence;
-                        return Some((Ok(event), (live, next)));
+        let kept = match request.last {
+            0 => state.events.after(request.after, RunEvents::KEPT),
+            last => state.events.latest(request.after, last as usize),
+        };
+
+        // A watcher that falls behind the live events reads the ring again
+        // from the last it was sent.
+
+        let feed = (state, live, request.after, VecDeque::from(kept));
+        let stream = futures::stream::unfold(
+            feed,
+            |(state, mut live, mut after, mut pending)| async move {
+                loop {
+                    if let Some(event) = pending.pop_front() {
+                        after = event.sequence;
+                        return Some((Ok(event), (state, live, after, pending)));
                     }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+
+                    match live.recv().await {
+                        Ok(event) if event.sequence > after => {
+                            after = event.sequence;
+                            return Some((Ok(event), (state, live, after, pending)));
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            pending.extend(state.events.after(after, RunEvents::KEPT));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
-            }
-        });
-        let stream: EventStream = Box::pin(tokio_stream::StreamExt::chain(first, rest));
+            },
+        );
+        let stream: EventStream = Box::pin(stream);
         Ok(Response::new(stream))
     }
 
@@ -2504,6 +2591,25 @@ mod tests {
     use super::RunEvents;
 
     #[test]
+    fn a_detour_is_named_by_its_id_through_every_reload() {
+        // A run's releases are numbered; a detour keeps the ID the daemon
+        // gave it whichever release of the run serves.
+
+        assert_eq!(super::release_name(None, 2), "r2");
+        assert_eq!(super::release_name(Some("dev-a4de"), 1), "dev-a4de");
+        assert_eq!(super::release_name(Some("dev-a4de"), 3), "dev-a4de");
+
+        // A target names the serving release by its number or by the
+        // detour's ID, and nothing else.
+
+        assert!(super::names_serving("", "r3", Some("dev-a4de")));
+        assert!(super::names_serving("r3", "r3", Some("dev-a4de")));
+        assert!(super::names_serving("dev-a4de", "r3", Some("dev-a4de")));
+        assert!(!super::names_serving("r2", "r3", Some("dev-a4de")));
+        assert!(!super::names_serving("dev-a4de", "r3", None));
+    }
+
+    #[test]
     fn the_ring_keeps_the_last_events_numbered_from_one() {
         let events = RunEvents::default();
 
@@ -2528,6 +2634,72 @@ mod tests {
             [259, 260]
         );
         assert_eq!(events.after(0, 3).len(), 3);
+    }
+
+    #[test]
+    fn events_recorded_from_many_threads_are_sent_in_sequence_order() {
+        // Issue 1126: a watcher drops an event numbered at or below the
+        // last it sent, so events must be sent in their order. Each round
+        // stays within the channel's capacity, so the receiver never lags.
+
+        const THREADS: usize = 16;
+        const EACH: usize = 15;
+        let expected: Vec<u64> = (1..=(THREADS * EACH) as u64).collect();
+
+        for _ in 0..50 {
+            let events = std::sync::Arc::new(RunEvents::default());
+            let mut receiver = events.subscribe();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+
+            let recorders: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let events = std::sync::Arc::clone(&events);
+                    let barrier = std::sync::Arc::clone(&barrier);
+
+                    std::thread::spawn(move || {
+                        barrier.wait();
+
+                        for _ in 0..EACH {
+                            events.record("worker.started", "shop@r1", "info", "started");
+                        }
+                    })
+                })
+                .collect();
+
+            for recorder in recorders {
+                recorder.join().unwrap();
+            }
+
+            let mut received = Vec::new();
+
+            while let Ok(event) = receiver.try_recv() {
+                received.push(event.sequence);
+            }
+
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[test]
+    fn the_newest_events_kept_are_listed_oldest_first() {
+        let events = RunEvents::default();
+
+        for index in 0..250 {
+            events.record("worker.started", "shop@r1", "info", &format!("{index}"));
+        }
+
+        let sequences = |kept: Vec<super::pb::Event>| -> Vec<u64> {
+            kept.iter().map(|event| event.sequence).collect()
+        };
+        assert_eq!(
+            sequences(events.latest(0, 200)),
+            (51..=250).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            sequences(events.latest(245, 200)),
+            (246..=250).collect::<Vec<u64>>()
+        );
+        assert!(events.latest(250, 200).is_empty());
     }
 
     #[test]

@@ -19,10 +19,16 @@ def run_until_serving(
     directory: Path, python: Path, env: dict[str, str], cwd: Path | None = None
 ) -> tuple[subprocess.Popen[bytes], str]:
     """Start muructl run on the project with that interpreter and return
-    the process once it serves, with its output so far."""
+    the process once it serves, with its output as far as the line that
+    says its process id."""
 
     process, log = prov.run_until_serving(directory, env, python=python, cwd=cwd)
-    return process, log.read_text(errors="replace")
+
+    # The run says its process id after the line that says it serves and
+    # the lines for its places, so the output is read once that line is
+    # there (issue 1056).
+
+    return process, prov.wait_for(log, "muru: pid ")
 
 
 def test_a_matching_environment_copy_is_used_and_nothing_fetched(tmp_path: Path) -> None:
@@ -71,18 +77,23 @@ def test_an_environment_without_muru_gets_the_library_from_the_wheel_directory(
 
     # The second run finds it unpacked and says so without fetching. Its
     # cache is named relative to where the run starts, which is not the
-    # project the host starts in, and is still found (issue 308).
+    # project the host starts in, and is still found (issue 308). So is
+    # its state directory, which the run's data directory and its media
+    # root are under: the host is given them as absolute paths and starts
+    # (issue 1026).
 
     process, text = run_until_serving(
         prov.project(tmp_path / "project"),
         python,
-        {"MURU_OFFLINE": "1", "MURU_CACHE_DIR": "cache"},
+        {"MURU_OFFLINE": "1", "MURU_CACHE_DIR": "cache", "MURU_STATE_DIR": "state"},
         cwd=tmp_path,
     )
 
     try:
         assert "the runtime library muru-" not in text
         assert f"muru: runtime library {wanted} from {unpacked}" in text
+        assert f"muru: data     {tmp_path / 'state' / 'runs'}/" in text, text
+        assert f", written to {tmp_path / 'state' / 'run'}/" in text, text
     finally:
         prov.stop(process)
 

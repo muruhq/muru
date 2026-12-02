@@ -31,8 +31,8 @@ exclusive = true
 [tool.muru.commands.add-user]
 description = "Create an administrator"
 run = ["python", "manage.py", "createsuperuser", "--noinput",
-       "--username", "{username}", "--email", "{email}"]
-env = { DJANGO_SUPERUSER_PASSWORD = "{password}" }
+       "--username", "${input:username}", "--email", "${input:email}"]
+env = { DJANGO_SUPERUSER_PASSWORD = { input = "password" } }
 inputs.username = { required = true, pattern = "[a-z][a-z0-9_]*" }
 inputs.email = { required = true, description = "Where account mail goes" }
 inputs.password = { required = true, secret = true }
@@ -45,10 +45,10 @@ inputs.target = { default = "s3://backups/shop" }
 
 | Key | Meaning |
 | --- | --- |
-| `run` | The program and its arguments, run without a shell. `python` is the release's interpreter, and its directory comes first on `PATH`, so a script the environment installed is found too |
+| `run` | The program and its arguments, run without a shell, each argument a [template](#inputs-in-the-command-line). `python` is the release's interpreter, and its directory comes first on `PATH`, so a script the environment installed is found too |
 | `call` | Instead of `run`, a function as `module:function`, called with the inputs as keyword arguments |
 | `description` | What the command does, shown by `muructl command list` |
-| `env` | Environment variables for this command, over the release's |
+| `env` | Environment variables for this command, over the release's: see [a command's variables](#a-commands-variables) |
 | `inputs.NAME` | An input the command takes (see below) |
 | `timeout` | How long it may run before it is stopped, such as `10m`; no limit when absent |
 | `stop_timeout` | How long it has after SIGTERM, when it is stopped, before it is killed, such as `30s`; `10s` when absent (see [stopping a command](#stopping-a-command)) |
@@ -58,15 +58,111 @@ inputs.target = { default = "s3://backups/shop" }
 | `before_promote` | `true` makes the command a gate run just before a rollout or blue/green promotion moves all traffic to the release |
 | `every_start` | `true` runs a `before_fork` gate at every start of the release's host, not only until it has passed once |
 
-`{name}` in an argument of `run`, or in a value of `env`, is replaced by
-the input's value; `{{` and `}}` are literal braces. A command's name is
-lowercase letters, digits and hyphens. A [declared
+A command's name is lowercase letters, digits and hyphens. A [declared
 release](daemon.md#declaring-applications-in-files) can carry a
 `commands` table of its own, which replaces the project's.
 
 Since commands are part of a release, a new or changed command takes
 effect with the next deploy, and each release runs the commands its own
 code declares.
+
+## Inputs in the command line
+
+Every argument of `run` is a template:
+
+| In an argument | Becomes |
+| --- | --- |
+| `${input:NAME}` | The value the run has for the input NAME |
+| `${place:NAME}` | The absolute path of a [place](places.md) |
+| `${var:NAME}` | A [named value](environment.md#named-values) of the project |
+| `${env:NAME}` | The value of a variable the command starts with, one of its own `env` among them |
+| `$$` | A `$` |
+
+```toml
+[tool.muru.commands.export]
+run = ["python", "export.py", "--day", "${input:day}",
+       "--out", "${place:data}/exports/${input:day}.csv"]
+inputs.day = { required = true }
+```
+
+An input's value goes in whole, as part of the one argument: it cannot
+become two arguments, and nothing in it is read as a reference. Any
+other `$` in an argument is refused, and braces are text. An input
+named in an argument has to be one the command declares, and a
+[secret input](#inputs) is not taken in an argument at all. See
+[command lines](environment.md#command-lines) for the rules every
+command line follows.
+
+A value that several commands and services share, such as a queue's
+name, is declared once in `[tool.muru.vars]` and named as
+`${var:NAME}`:
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+
+[tool.muru.commands.purge]
+run = ["celery", "-A", "shop", "purge", "-Q", "${var:queue}"]
+```
+
+A command run with `muructl command run` and no run up takes the
+values `[tool.muru.run.vars]` and `muru.local.toml` set, as it takes
+their places.
+
+## A command's variables
+
+A command's `env` is an [`env` table](environment.md) like the
+project's, for that command alone. A value is text, a secret, the path
+of a place, a template, or the value of one of the command's inputs:
+
+```toml
+[tool.muru.commands.export]
+run = ["python", "export.py"]
+inputs.day = { required = true }
+
+[tool.muru.commands.export.env]
+EXPORT_DAY = { input = "day" }
+EXPORT_LABEL = { template = "export-${input:day}" }
+EXPORT_DIR = { place = "data:exports" }
+EXPORT_FILE = { template = "${place:data}/exports/${input:day}.csv" }
+EXPORT_KEY = { secret = { store = "vault", key = "shop/export-key" } }
+PATH = { template = "${place:tools}/bin:${env:PATH}" }
+```
+
+The table is laid over the release's variables each time the command
+is run:
+
+| Value | The command is given |
+| --- | --- |
+| Text | The text as it is written |
+| `{ input = "NAME" }` | The value the run has for the input NAME, whole |
+| `{ place = "NAME" }` or `{ place = "NAME:SUBDIR" }` | The absolute path of the [place](places.md) |
+| `{ template = "..." }` | The [template](environment.md#templates) with its places and variables in it, and each `${input:NAME}` replaced by the input's value |
+| `{ secret = { store = "...", key = "..." } }` | The [secret](secrets.md)'s value, or with `as = "file"` the path of a file that holds it, in `NAME_FILE` |
+
+`${env:NAME}` in a command's template is a variable of the release's
+environment or another variable of the command's table, and a
+reference to the template's own variable is the value the release has
+for it.
+
+A secret input is given to a variable as `{ input = "NAME" }` and in no
+other way. A template that names one, or that refers to a variable
+whose value is one, is refused when the project is read.
+
+An input's value, a secret's value, a place's path and what
+`${env:NAME}` stands for are used as they are: nothing in them is read
+as a reference.
+
+A secret in a command's `env` is read from the daemon's stores when
+the command is run. Its value is not shown by `muructl command list`,
+in an event or in the run's record, and a file that holds one is
+removed when the run ends, or when the run is refused before it
+starts. A command run without the daemon, through
+`muructl run`, `muructl serve` or on its own, is refused when its `env`
+has a secret, and the message names the variable.
+
+A place a command's `env` names counts as used, so a place may be
+declared for a command alone.
 
 ## Inputs
 
@@ -75,7 +171,7 @@ code declares.
 | `required` | A run without a value is refused |
 | `default` | The value when none is given |
 | `pattern` | A regular expression the whole value must match |
-| `secret` | The value is never shown, logged or put in an event, and may only be used in `env`, never in `run`, where the process's command line would show it |
+| `secret` | The value is never shown, logged or put in an event. It is given to the command only as a whole value of `env`, written `{ input = "NAME" }`, never in `run`, where the process's command line would show it |
 | `description` | What the value is, shown by `muructl command list` and when asked for |
 
 An input that is neither given nor has a default is empty in `run` and
@@ -94,7 +190,7 @@ migrate: Apply database migrations
   last run: 2026-11-01T10:02:13Z with r7, exited with status 0 after 3s
 
 add-user: Create an administrator
-  run: python manage.py createsuperuser --noinput --username {username} --email {email}
+  run: python manage.py createsuperuser --noinput --username ${input:username} --email ${input:email}
   input email (required): Where account mail goes
   input password (required, secret)
   input username (required, matching [a-z][a-z0-9_]*)
@@ -162,7 +258,8 @@ orders
 
 Everything after `--` is the command and its arguments, run as `run` is,
 without a shell, so quote them as you would for any program rather than
-for a shell line. Name a release to run with that one instead, a held
+for a shell line. They are given to the program as they are: nothing in
+a one-off command is a reference. Name a release to run with that one instead, a held
 candidate before it takes traffic say:
 
 ```
@@ -470,13 +567,12 @@ Where the command runs depends on what is running:
   starts the command and waits for it. Nothing else needs to be running,
   which is what a Kubernetes Job, an init container, a Helm hook or a
   step of a CI job needs. Its output goes to standard output and
-  standard error alone, and `MURU_RELEASE` is not set. Its data and
-  static directories are those a `muructl run` of the project uses, so
-  a migration run beside `muructl run` migrates the database it serves,
-  unless `MURU_SERVE_DATA_DIR`, `MURU_SERVE_MEDIA_DIR`,
-  `MURU_SERVE_UPLOADS_DIR` or `MURU_SERVE_STATIC_DIR` names another, as
-  in a container where they name its volumes. When a serve or
-  development run of the project is running but does not answer,
+  standard error alone, and `MURU_RELEASE` is not set. Its data,
+  static and named places, and its clean environment settings, are
+  `muructl run`'s or `muructl serve`'s, as [the places of a command
+  muructl runs itself](#the-places-of-a-command-muructl-runs-itself)
+  says. When a serve or development run of the project is running but
+  does not answer,
   `muructl` says so on standard error, with the `--instance` value that
   reaches it, and runs the command itself.
 
@@ -489,7 +585,7 @@ Where the command runs depends on what is running:
 | The project | `--chdir`, `MURU_SERVE_CHDIR`, the current directory |
 | The project's settings | The file `--config` or `MURU_SERVE_CONFIG` names, as [`muructl serve` takes it](containers.md#a-settings-file-from-outside-the-image); else the `muru.toml` or `pyproject.toml` in the project |
 | The interpreter | `--python`, `MURU_SERVE_PYTHON`, `python` in the settings' serve table, `python` in the settings, the active virtual environment, the project's `.venv`, `/app/.venv`, `python3` on `PATH` |
-| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir`, `MURU_SERVE_RUNTIME_DIR` or the serve table's `runtime_dir` names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
+| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir`, `MURU_SERVE_RUNTIME_DIR` or the serve table's `runtime_dir` names; else the directory the environment's [build record](#the-places-of-a-command-muructl-runs-itself) names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
 
 A Job and a Deployment made from one image, with the same environment
 variables, so find the same settings, interpreter and library. No environment is
@@ -509,14 +605,78 @@ What differs by where a command runs:
 | `schedule` | Run by the daemon | Listed at start by `muructl run`, not run | Not run; a CronJob runs the command |
 
 A project whose `[tool.muru.env]` takes a value from a secret store is
-served by the daemon alone, and its commands are run there too. The
+served by the daemon alone, and its commands are run there too, as is a
+command whose own `env` takes one. The
 secrets a container is given are in its environment or mounted as files,
 and a command sees them as the application does.
 
 With an application named the command always goes to the daemon, which
 runs it with that release's own code and not with what is in the current
-directory. `--chdir`, `--config`, `--python` and `--runtime-dir` are
-refused there.
+directory. `--chdir`, `--config`, `--python`, `--runtime-dir` and `--as`
+are refused there.
+
+### The places of a command muructl runs itself
+
+A command `muructl` runs itself takes the places and the clean
+environment settings of one of two ways of running the project:
+
+- **`muructl run`'s.** The data and static directories a `muructl run`
+  of the project uses, with the `data_dir` of the run table or
+  `muru.local.toml`, the [named places](places.md) and vars the run
+  table and `muru.local.toml` give, and their `clean_env` and
+  `pass_env`. A migration run beside `muructl run` migrates the
+  database it serves, whether or not the run is up.
+
+- **`muructl serve`'s.** What `muructl serve` would have with the same
+  settings: a data directory only when `MURU_SERVE_DATA_DIR` or the
+  serve table's `data_dir` names one, which must be there and
+  writable, with its `media` and `uploads` parts made in it; the static
+  directory `staticfiles` in the project, or the one
+  `MURU_SERVE_STATIC_DIR` or `static_dir` names, which is never made;
+  the named places and vars of the serve table and the
+  `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables; and the
+  serve table's `clean_env` and `pass_env`, with `MURU_SERVE_CLEAN_ENV`
+  and `MURU_SERVE_PASS_ENV` over them. A migration Job given the same
+  variables or settings file as the serving containers writes where
+  they read.
+
+The command takes `muructl serve`'s when the environment of its
+interpreter was built by `muructl build --deployment`, which records the
+build in `muru.build.toml` at the top of the environment, and says so on
+standard error:
+
+```console
+$ muructl exec -- python manage.py migrate
+muru: /app/.venv/muru.build.toml records a deployment build, so the command takes muructl serve's places and settings; MURU_COMMAND_AS=run, or --as run, gives it muructl run's
+```
+
+Otherwise it takes `muructl run`'s. `--as run` or `--as serve` on
+`muructl command run` and `muructl exec` chooses for one command, and
+`MURU_COMMAND_AS`, set to `run` or `serve`, for every command run with it
+set, as in an image built some other way than with `muructl build`:
+
+```console
+$ muructl exec --as serve -- alembic upgrade head
+```
+
+A command run through `muructl run` or `muructl serve` has that
+process's places, whatever `--as` and `MURU_COMMAND_AS` say.
+
+With `muructl run`'s places, when the data directory or the static
+directory cannot be made, as under a home the container's user cannot
+write or on a read-only root filesystem, the command runs with neither,
+`MURU_DATA_DIR`, `MURU_MEDIA_DIR`, `MURU_UPLOADS_DIR` and
+`MURU_STATIC_DIR` unset, and says on standard error which could not be
+made:
+
+```console
+$ muructl exec -- python -c "print('hello')"
+muru: making the data directory /.local/state/muru/runs/shop-3f9a2c41d0b7/data failed: Read-only file system (os error 30), so the command runs without the run's data and static directories, MURU_DATA_DIR, MURU_MEDIA_DIR, MURU_UPLOADS_DIR and MURU_STATIC_DIR unset; MURU_COMMAND_AS=serve, or --as serve, gives it muructl serve's places
+hello
+```
+
+A command that does not use them runs as it would; one that does fails
+as it would without them.
 
 ## Migrations
 

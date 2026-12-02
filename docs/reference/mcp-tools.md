@@ -28,7 +28,7 @@ it out.
 | `conditions` | reads | `muructl condition list`, or with `name` `muructl condition show` | `name` |
 | `command_runs` | reads | `muructl command runs` | `app`, `name` |
 | `command_run` | reads | `muructl command status`, or with `output` `muructl command logs --lines`, as an array of lines | `run`, `output` (how many of the last lines) |
-| `events` | reads | `muructl events` | `after` (a sequence number) |
+| `events` | reads | `muructl events`: the newest 200, or the first after `after` | `after` (a sequence number, 0 for the oldest kept), `last` (how many, default 200) |
 | `logs` | reads | `muructl logs`, the lines returned as an array | `target`, `lines` (default 100, at most 1000), `access` |
 | `services` | reads | `muructl service list`, or with `name` `muructl service status` | `name` |
 | `service_logs` | reads | `muructl service logs`, the lines returned as an array | `name`, `lines` (default 100, at most 1000) |

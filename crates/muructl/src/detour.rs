@@ -412,15 +412,29 @@ pub async fn run(args: DetourRunArgs) -> anyhow::Result<()> {
     let project = project_dir(&args)?;
 
     let app = match &args.app {
-        Some(app) => app.clone(),
-        None => crate::open::project_app(&project).ok_or_else(|| {
-            anyhow::anyhow!(
-                "no application is named and {} names none ([project] name in pyproject.toml, \
-                 or a [tool.muru] entrypoint); give one: muructl detour run APP",
-                project.display()
-            )
-        })?,
+        Some(app) => Some(app.clone()),
+        None if args.print_config => crate::open::project_app(&project),
+        None => {
+            let endpoint = args.socket.endpoint()?;
+            let mut client = muru_controller::client::connect(&endpoint).await?;
+            let apps = crate::open::daemon_apps(&mut client).await?;
+            let (app, line) = crate::open::meant(crate::open::project_app(&project), &apps);
+
+            if let Some(line) = line {
+                eprintln!("{line}");
+            }
+
+            app
+        }
     };
+
+    let app = app.ok_or_else(|| {
+        anyhow::anyhow!(
+            "no application is named and {} names none (app in [tool.muru], [project] name in \
+             pyproject.toml, or a [tool.muru] entrypoint); give one: muructl detour run APP",
+            project.display()
+        )
+    })?;
 
     anyhow::ensure!(
         muru_config::valid_name(&app),

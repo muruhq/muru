@@ -16,6 +16,8 @@ import os
 from collections.abc import Callable, Iterable
 from typing import Any
 
+import muru
+
 
 def wsgi_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Iterable[bytes]:
     """Report the instance and the request, answer /page with HTML, or
@@ -45,6 +47,11 @@ def wsgi_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Ite
             "cookie": environ.get("HTTP_COOKIE", ""),
             "preview": environ.get("HTTP_MURU_PREVIEW", ""),
             "data_dir": os.environ.get("MURU_DATA_DIR", ""),
+            "muru": {
+                name: os.environ.get(name, "")
+                for name in ("MURU_APP", "MURU_RELEASE", "MURU_RELEASE_DIR")
+            },
+            "context": {"app": muru.context().app, "release": muru.context().release},
         }
     ).encode()
     start_response(

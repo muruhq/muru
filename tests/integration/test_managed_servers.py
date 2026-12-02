@@ -30,7 +30,7 @@ from support.load import Load
 daemon = daemon_fixture
 
 LEGACY = support.ROOT / "tests" / "fixtures" / "projects" / "legacy"
-SERVER = [sys.executable, "server.py", "--bind", "{bind}"]
+SERVER = [sys.executable, "server.py", "--bind", "${server:bind}"]
 
 
 def wait_for(condition: Callable[[], bool], timeout: float = 15) -> None:
@@ -531,7 +531,7 @@ def test_nothing_is_left_of_an_instance_whose_processes_ignore_the_stop_signal(
     # The instance is a shell that ignores TERM and runs the server as a
     # child, which ignores it as well, as a master with a worker would.
 
-    script = f"trap '' TERM; {shlex.quote(sys.executable)} server.py --bind {{bind}} & wait"
+    script = f"trap '' TERM; {shlex.quote(sys.executable)} server.py --bind ${{server:bind}} & wait"
     deploy_server(daemon, "legacy", "--timeout", "shutdown=1s", command=["/bin/sh", "-c", script])
     killed = instances(daemon, "legacy@r1")[0]["pid"]
     orphan = report(daemon)["pid"]

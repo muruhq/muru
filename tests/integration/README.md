@@ -47,10 +47,13 @@ design specification and are added as the features they cover land:
   a test which leaves Muru running.
 
 Every instance a session starts carries the session's label,
-`MURU_INSTANCE_LABEL=pytest-PID`, and a test that leaves one running, or a
-process of one, fails in its teardown, naming what it left, which is then
-stopped. A test that leaves a daemon detached on purpose carries
-`pytest.mark.leaves_detached`, and the session's end stops it.
+`MURU_INSTANCE_LABEL=pytest-PID`, and a test that leaves one running, a
+process of one, or the registry entry of one that was killed, fails in its
+teardown, naming what it left, which is then stopped and removed. A test
+that kills an instance on purpose removes its entry itself. A test that
+leaves a daemon detached on purpose carries `pytest.mark.leaves_detached`,
+and the session's end stops it, naming each entry it removes with the test
+that left it.
 
 - `test_containers.py` (marked requires_docker): muructl as a container's
   main process, in an image built from the working tree with

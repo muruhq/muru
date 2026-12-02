@@ -11,12 +11,16 @@ asked.
 
 ```console
 $ muructl release list shop
-RELEASE                  STATE      SERVING  WORKERS               DISK SOURCE
-shop@r5                  ready      yes      4 (4x8)            218.4MB /srv/shop
-shop@r4                  retained            1 (4x8)            218.4MB /srv/shop
-shop@r3                  stopped             - (4x8)            211.0MB /srv/shop
-shop@r2                  failed              - (4x8)             40.1KB /srv/shop
-shop@r1                  stopped             - (4x8)            196.2MB /srv/shop
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r5                  ready      yes      4 (4x8)          -                14.0MB /srv/shop
+shop@r4                  retained            1 (4x8)          -                14.0MB /srv/shop
+                         warm until 09:36 UTC; a rollback to it is instant
+shop@r3                  stopped             - (4x8)          -                14.0MB /srv/shop
+                         superseded again
+shop@r2                  failed              - (4x8)          -                14.0MB /srv/shop
+                         the host exited with exit status: 1 before its workers were ready: cannot load app:nope: AttributeError: module 'app' has no attribute 'nope'
+shop@r1                  stopped             - (4x8)          -                14.0MB /srv/shop
+                         superseded again
 ```
 
 `DISK` counts a release's environment, bytecode, static directory, log
@@ -33,8 +37,9 @@ every application when none is named. `--keep` says how many to keep:
 
 ```console
 $ muructl release prune shop --keep 1
-  shop@r1 (stopped, 196.2MB)
-Remove 1 release, freeing 196.2MB? [y/N]
+  shop@r1 (stopped, 14.0MB)
+  shop@r2 (failed, 14.0MB)
+Remove 2 releases, freeing 28.1MB? [y/N]
 ```
 
 It lists each release it would remove with its state and what it would
@@ -78,8 +83,8 @@ data directory.
 
 ```console
 $ muructl release remove shop@r2
-  shop@r2 (failed, 40.1KB)
-Remove 1 release, freeing 40.1KB? [y/N]
+  shop@r2 (failed, 14.0MB)
+Remove 1 release, freeing 14.0MB? [y/N]
 ```
 
 It asks in the same way, with `--yes`, `--dry-run` and `--keep-logs`. A
@@ -109,10 +114,11 @@ that too, with every database and file the releases shared:
 
 ```console
 $ muructl app remove shop
-  shop@r5 (ready, 218.4MB)
-  shop@r4 (stopped, 218.4MB)
-Remove application shop and its 2 releases, freeing 436.8MB? [y/N] y
-muru: removed, freeing 436.8MB
+  shop@r5 (ready, 14.0MB)
+  shop@r4 (retained, 14.0MB)
+  shop@r3 (stopped, 14.0MB)
+Remove application shop and its 3 releases, freeing 42.1MB? [y/N] y
+muru: removed, freeing 42.1MB
 muru: the data directory /var/lib/muru/data/shop is kept; muructl app remove shop --data removes it too
 ```
 

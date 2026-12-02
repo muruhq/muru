@@ -142,6 +142,14 @@ def test_the_two_sites_tutorial(tmp_path: Path) -> None:
         assert "upstream notes" in daemon.muructl("route", "list").stdout
         exported = daemon.muructl("deployment", "export").stdout
         assert "[upstream.notes]" in exported and "[host.blog]" in exported
+
+        # Clean up: the default deployment goes as a unit, so the next
+        # tutorial starts from an empty daemon.
+
+        daemon.muructl("deployment", "remove", "default", "--data", "--yes")
+        assert daemon.muructl("host", "list").stdout.strip() == "no virtual hosts"
+        assert daemon.muructl("upstream", "list").stdout.strip() == "no upstreams"
+        assert daemon.muructl("app", "list").stdout.strip() == "no applications"
     finally:
         if notes.poll() is None:
             notes.terminate()

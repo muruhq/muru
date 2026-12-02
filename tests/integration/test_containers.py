@@ -431,6 +431,8 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
         "plain_wsgi:application",
         "--processes",
         "1",
+        "--static-dir",
+        "collected",
         options=(
             "--user",
             "1000770000:0",
@@ -446,6 +448,11 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
         ),
     )
     wait_until_serving(instance)
+
+    # Issue 1102: a static directory that is not there, and cannot be
+    # made on the read-only root, is said and is not an error.
+
+    wait_for(lambda: "static   /apps/collected (not there)" in instance.logs())
 
     # The probes answer inside the container, and a command reaches the
     # serve through the run directory.
@@ -533,16 +540,65 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
     assert through.stdout.strip() == "release r1"
     assert "[command exec] release r1" in instance.logs()
 
-    alone = ["muructl", "exec", "--", "python", "-c", release]
-    completed = subprocess.run(
-        ["docker", "run", "--rm", "--user", "1000770000:0", "--read-only", IMAGE, *alone],
+    def alone(*options: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                "1000770000:0",
+                "--read-only",
+                IMAGE,
+                "muructl",
+                "exec",
+                *options,
+                "--",
+                "python",
+                "-c",
+                release + "; print('data', os.environ.get('MURU_DATA_DIR', 'none'))",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+    # Issue 1105: in an environment muructl build --deployment made, the
+    # build record gives the command serve's places, which need nothing
+    # made under a home, and the runtime library from the directory the
+    # record names.
+
+    recorded = alone("--python", "/built/.venv/bin/python")
+    assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+    assert recorded.stdout.split() == ["release", "none", "data", "none"], recorded.stdout
+    assert "/built/.venv/muru.build.toml records a deployment build" in recorded.stderr
+    assert "MURU_COMMAND_AS=run" in recorded.stderr, recorded.stderr
+
+    # With no record the command takes the run's places, which cannot be
+    # made on the read-only root, and runs without them, saying so.
+
+    plain = alone()
+    assert plain.returncode == 0, plain.stdout + plain.stderr
+    assert plain.stdout.split() == ["release", "none", "data", "none"], plain.stdout
+    assert "making the data directory" in plain.stderr, plain.stderr
+    assert "MURU_COMMAND_AS=serve" in plain.stderr, plain.stderr
+
+    # Serve takes the runtime directory from the record too, and says
+    # where it came from.
+
+    serve = ["muructl", "serve", "plain_wsgi:application", "--python", "/built/.venv/bin/python"]
+    printed = subprocess.run(
+        ["docker", "run", "--rm", "--read-only", IMAGE, *serve, "--print-config"],
         capture_output=True,
         text=True,
         check=False,
         timeout=120,
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert completed.stdout.strip() == "release none"
+    assert printed.returncode == 0, printed.stdout + printed.stderr
+    runtime_dir = [line for line in printed.stdout.splitlines() if line.startswith("runtime_dir")]
+    assert runtime_dir[0].startswith('runtime_dir = "/opt/built"'), printed.stdout
+    assert runtime_dir[0].endswith("# the build record /built/.venv/muru.build.toml"), runtime_dir
 
     # Section 13.9: over its hard limit with no room for a second worker
     # of that size, the worker stops first and its successor starts after.

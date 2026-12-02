@@ -620,7 +620,10 @@ entrypoint = 'app:application'
 env = { GREETING = 'hello' }
 
 [tool.muru.commands.greet]
-run = ['python', '-c', 'import os, sys; print(os.environ["GREETING"], sys.argv[1])', '{name}']
+run = [
+    'python', '-c', 'import os, sys; print(os.environ["GREETING"], sys.argv[1])',
+    '${input:name}',
+]
 inputs.name = { default = 'pod' }
 """
     )
@@ -1093,3 +1096,56 @@ command = ['/bin/sleep', '600']
         assert "service sidecar instance 0 is left failed" in serve.output()
     finally:
         serve.stop()
+
+
+def test_serve_binds_a_projects_named_places(tmp_path: Path) -> None:
+    """Issue 1030: a place the project declares is bound for the
+    container by the serve table, a `MURU_SERVE_PLACE_NAME` variable over
+    it and `--place` over both, and the application is given it."""
+
+    project = tmp_path / "shop"
+    project.mkdir()
+    (project / "app.py").write_text(
+        "import os\n\n\n"
+        "def application(environ, start_response):\n"
+        "    start_response('200 OK', [('Content-Type', 'text/plain')])\n"
+        "    return [os.environ['MURU_PLACE_DATASETS'].encode()]\n"
+    )
+    settings = "[tool.muru]\nentrypoint = 'app:application'\n\n[tool.muru.places]\ndatasets = {}\n"
+    (project / "pyproject.toml").write_text(settings)
+
+    for name in ("table", "variable", "flag"):
+        (project / name).mkdir()
+
+    # A place with no default stops the start until it is bound.
+
+    unbound = start(tmp_path, "--chdir", str(project), app=None, wait=False)
+
+    try:
+        assert unbound.process.wait(timeout=30) != 0
+        unbound.wait_for(
+            "place datasets has no directory: bind it with --place datasets=DIR, "
+            "MURU_SERVE_PLACE_DATASETS or [tool.muru.serve.places]"
+        )
+    finally:
+        unbound.stop()
+
+    # The table's binding is taken from the project; the variable
+    # replaces it, and the flag replaces both.
+
+    (project / "pyproject.toml").write_text(
+        settings + "\n[tool.muru.serve.places]\ndatasets = 'table'\n"
+    )
+
+    for env, args, served in (
+        ({}, (), "table"),
+        ({"MURU_SERVE_PLACE_DATASETS": "variable"}, (), "variable"),
+        ({"MURU_SERVE_PLACE_DATASETS": "variable"}, ("--place", "datasets=flag"), "flag"),
+    ):
+        serve = start(tmp_path, "--chdir", str(project), *args, env=env, app=None)
+
+        try:
+            assert serve.get("/") == (200, str(project.resolve() / served))
+            serve.wait_for(f"place datasets  {project.resolve() / served}")
+        finally:
+            serve.stop()

@@ -211,9 +211,10 @@ def test_inspect_describes_the_interpreter_modules_and_environment(daemon: Daemo
     # A build with the GIL off is named free-threaded once, in the process
     # model (issue 371). The worker says whether its GIL is off: the test's
     # own interpreter may differ, since an extension it loads can turn the
-    # GIL back on in a free-threaded build.
+    # GIL back on in a free-threaded build. The worker's line follows the
+    # release's places and vars (issue 1054).
 
-    first = text.splitlines()[0]
+    first = next(line for line in text.splitlines() if line.startswith("worker "))
     assert first.count("free-threaded") == (0 if result["settings"]["gil_enabled"] else 1), first
     assert result["descriptors"]["count"] is None or result["descriptors"]["count"] > 3
     assert any(name == "MainThread" for name in (t["name"] for t in result["threads"]))
@@ -591,6 +592,41 @@ def test_profile_samples_the_stacks_running_python(daemon: Daemon, tmp_path: Pat
     assert "application (plain_wsgi.py:" in stack
     assert "samples of running Python code" in completed.stderr
     assert "debug.profile" in daemon.events()
+
+
+def test_a_profile_from_outside_pauses_for_a_worker_started_meanwhile(daemon: Daemon) -> None:
+    # Issue 1066: the host forks the worker started in a killed one's
+    # place with its sampling thread stopped, and the profile of every
+    # worker takes the new one in once it is ready.
+
+    if not (sys.platform == "linux" and sys.version_info >= (3, 15) and readable_from_outside()):
+        pytest.skip("a profile is read from outside on Linux with Python 3.15 or later")
+
+    deploy_plain(daemon, processes=2)
+    pids = {int(json.loads(daemon.get("/info").body)["pid"]) for _ in range(20)}
+    assert len(pids) == 2, pids
+    answers: list[Any] = []
+    profiling = threading.Thread(
+        target=lambda: answers.append(
+            daemon.muructl("debug", "profile", "plain", "--for", "4s", "--json")
+        )
+    )
+    profiling.start()
+
+    try:
+        time.sleep(1.5)
+        os.kill(min(pids), signal.SIGKILL)
+    finally:
+        profiling.join()
+
+    (completed,) = answers
+    workers = json.loads(completed.stdout)["workers"]
+    results = [worker["result"] for worker in workers if worker["ok"]]
+    assert results and all(result["outside"] for result in results), workers
+    assert results[0]["pauses"] >= 1 and results[0]["incomplete"] is False, results[0]
+    assert len(workers) == 3, workers
+    log = daemon.muructl("logs", "plain").stdout
+    assert "other thread" not in log, log
 
 
 def test_profile_samples_the_requests_chosen_and_writes_pstats(

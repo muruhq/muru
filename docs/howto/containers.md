@@ -63,9 +63,10 @@ anything:
   runtime library to the second step.
 
 - The second installs the project itself into the same environment,
-  compiles its bytecode, and unpacks the runtime library matching
-  muructl's version and the environment's interpreter into `/opt/muru`,
-  which the second stage copies.
+  compiles its bytecode, unpacks the runtime library matching muructl's
+  version and the environment's interpreter into `/opt/muru`, which the
+  second stage copies, and records the build in
+  `/app/.venv/muru.build.toml`.
 
 A `.dockerignore` beside the Dockerfile keeps what the build makes, and
 what it does not need, out of the copy of the source:
@@ -92,7 +93,8 @@ working directory, or in `--chdir`. Its interpreter is the first of:
 
 The runtime library is the environment's own `muru` when it matches
 muructl's version, or else the directory `muructl build --runtime-dir`
-filled, `/opt/muru` by default.
+filled, which the environment's build record names, or `/opt/muru` when
+there is no record.
 
 ### What muructl build runs
 
@@ -115,13 +117,37 @@ uv sync --frozen --no-dev --no-build --compile-bytecode
 | `--extra`, `--group` | the `extras` and `groups` of `[tool.muru.build]`, and the `--extra` and `--group` flags |
 | `--python` | the `python` setting of `[tool.muru]`, or the `--python` flag |
 
-Around `uv sync` it adds three things:
+Around `uv sync` it adds four things:
 
 - it stops before running uv when the project has no `uv.lock`;
+
 - it probes the interpreter of the environment it built, and stops if
   Muru does not support it;
+
 - it fetches the runtime library for that interpreter, with its
-  published hash checked, and unpacks it into `--runtime-dir`.
+  published hash checked, and unpacks it into `--runtime-dir`;
+
+- it records the build in `muru.build.toml` at the top of the
+  environment, beside `pyvenv.cfg`, unless it was given `--deps-only`.
+
+The record holds what was built and nothing to configure:
+
+```toml
+# Written by muructl build; read by muructl. Not a settings file.
+kind = "deployment"
+muructl = "1.0.0"
+lock = "sha256:3f9a2c41d0b7e6a5f4c3b2a1908f7e6d5c4b3a291807f6e5d4c3b2a1908f7e6d"
+runtime_dir = "/opt/muru"
+```
+
+`kind` is `deployment` for a build with `--deployment` and
+`development` otherwise, `lock` is the SHA-256 of the `uv.lock` it was
+built from, and `runtime_dir` is where `--runtime-dir` put the runtime
+library. `muructl serve` and the project's
+[commands](commands.md#the-places-of-a-command-muructl-runs-itself) read
+it: serve takes the runtime library from `runtime_dir`, and a command
+run in the image with no serve up takes `muructl serve`'s places when
+`kind` is `deployment`.
 
 The daemon runs the same build for a release, so the environment in an
 image is the one a release on a server gets.
@@ -174,7 +200,13 @@ The second stage is the same as above. `muructl runtime install` probes
 the interpreter and fetches the library as `muructl build` does, from
 PyPI, or from a directory of wheels given with `--wheel-dir` (or
 `MURU_WHEEL_DIR`). It works the same for an environment pip or Poetry
-made.
+made. An environment built this way has no build record, so a command
+run in the image with no serve up takes `muructl run`'s places unless
+the image sets `MURU_COMMAND_AS`:
+
+```dockerfile
+ENV MURU_COMMAND_AS=serve
+```
 
 ## Nothing installed at start
 
@@ -240,6 +272,54 @@ The `[run]` table is `muructl run`'s and is not read here, so a setting
 both commands have, such as `access_log` or `slow`, is set again under
 `[serve]`.
 
+### A clean environment
+
+`muructl serve` gives the application the container's whole
+environment, with what the project declares in `[tool.muru.env]` and
+what Muru sets over it. An image that sets `clean_env` starts the
+application from a clean environment instead, and `pass_env` lists the
+variables of the container it is given:
+
+```toml
+[tool.muru.serve]
+clean_env = true
+pass_env = ["DATABASE_URL", "SENTRY_DSN", "AWS_*"]
+```
+
+The application's host and workers, the project's commands and its
+services then start with `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`,
+every variable that begins `LC_`, `TZ` and `TMPDIR`, the variables
+`pass_env` names, what the project declares and what Muru sets. A name
+ending in `*` stands for every variable that begins with it. A name
+that begins `MURU_`, and `*` alone, are refused at start, and a name
+the container does not hold passes nothing.
+
+| Setting | Flag | Variable |
+| --- | --- | --- |
+| `clean_env` | `--clean-env` | `MURU_SERVE_CLEAN_ENV`, `true` or `false` |
+| `pass_env` | `--pass-env NAME`, which may be repeated | `MURU_SERVE_PASS_ENV`, the names separated by commas |
+
+```
+docker run -e MURU_SERVE_CLEAN_ENV=true -e MURU_SERVE_PASS_ENV='DATABASE_URL,AWS_*' -e DATABASE_URL=postgres://db/shop registry.example.com/shop
+```
+
+Both are off unless set. `pass_env` without `clean_env` changes
+nothing, and `muructl serve --print-config` says the list is not
+applied. `muructl serve` reads its own `MURU_SERVE_*` settings from
+the container's environment either way, and says at start that the
+environment is clean and how many variables were passed.
+
+A deployment that fills the container's environment for the
+application, with `envFrom` on Kubernetes or `environment` in a Compose
+file, leaves `clean_env` off: every variable it sets then reaches the
+application with no list to keep in step.
+
+`muructl command run` and `muructl exec` in the container run through
+`muructl serve` and start with what it gives the application. Run in
+an image `muructl build --deployment` made, with no serve up, they take
+the same settings as `muructl serve`, from the serve table and the
+variables.
+
 ### A settings file from outside the image
 
 `--config FILE`, or `MURU_SERVE_CONFIG`, names a project settings file
@@ -289,7 +369,7 @@ setting over it.
 | `--log-format FORMAT` | `text` | `text`, or `json` for a log collector |
 | `--timestamps` | off | the full UTC time in front of every line |
 | `--run-dir DIR` | `/run/muru` | where everything written at run time goes (also `MURU_RUN_DIR`) |
-| `--runtime-dir DIR` | `/opt/muru` | where the image holds the runtime library |
+| `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library |
 | `--spool-quota SIZE` | 1GB | the most request bodies spooled to disk at once |
 | `--shutdown-delay DURATION` | `0s` | how long the listener keeps accepting after SIGTERM; see [stopping](#stopping) |
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
@@ -303,9 +383,10 @@ for [`muructl run`](run-settings.md).
 
 ## The application's name
 
-The application is named after `[project] name` in `pyproject.toml` when
-there is one, with underscores and dots as hyphens, else after the
-entrypoint's top-level module with underscores as hyphens. `--name`, or
+The application is named after `app` in `[tool.muru]` when it is set,
+else after `[project] name` in `pyproject.toml` when there is one, with
+underscores and dots as hyphens, else after the entrypoint's top-level
+module with underscores as hyphens. `--name`, or
 `MURU_SERVE_NAME`, sets it. `muructl status`, the `app` label on the
 [metrics](metrics.md) and the `app` field of the logs use it, and
 `muructl run` names an application the same way.
@@ -803,11 +884,10 @@ docker run -v shop-data:/data registry.example.com/shop
 ```
 
 `--data-dir`, `MURU_SERVE_DATA_DIR` or `data_dir` in the serve table
-names it. Set it in the image's environment rather than the serve
-table when a migration or another command is run in the image with
-`muructl command run`, which reads serve's variables and not its table.
-`muructl serve` checks at start that the directory is there and can be
-written, and stops saying which volume to mount when it is not; it
+names it, and a migration or another command run in the image with
+`muructl command run` is given the same one. `muructl serve` checks at
+start that the directory is there and can be written, and stops saying
+which volume to mount when it is not; it
 makes the media and uploads parts in it, group-writable, as it makes
 its run directory. `--media-dir` and `--uploads-dir` (with their
 `MURU_SERVE_` variables) put either part on a volume of its own, a
@@ -835,6 +915,51 @@ RUN DJANGO_SECRET_KEY=build /app/.venv/bin/python manage.py collectstatic --noin
 
 `--static-dir`, `MURU_SERVE_STATIC_DIR` or `static_dir` in the serve
 table names another directory, a relative one taken from the project.
+`muructl serve` does not make the directory, so an image without static
+files needs none, whatever its user and with a read-only root
+filesystem. Its `static` line at start-up says `(not there)`, and a
+`static:` entry in it passes every request to the application.
+
+A directory the project declares as a [named place](places.md), such as
+a volume of data sets, is bound for the container by a
+`MURU_SERVE_PLACE_NAME` variable, `--place NAME=DIR` or the
+`[tool.muru.serve.places]` table, with the variable over the table and
+the option over both:
+
+```toml
+[tool.muru.places]
+datasets = {}
+```
+
+```dockerfile
+ENV MURU_SERVE_PLACE_DATASETS=/datasets
+```
+
+```
+docker run -v research:/datasets -v shop-data:/data registry.example.com/shop
+```
+
+A [named value](environment.md#named-values) the project declares is
+set for the container the same way, by a `MURU_SERVE_VAR_NAME`
+variable, `--var NAME=VALUE` or the `[tool.muru.serve.vars]` table:
+
+```toml
+[tool.muru.vars]
+queue = "shop-default"
+broker = {}
+```
+
+```
+docker run -e MURU_SERVE_VAR_BROKER=redis://queue:6379/0 registry.example.com/shop
+```
+
+`muructl serve` does not start while a named value with no value is
+not set, and says which.
+
+`muructl serve` does not start while a place with no default is not
+bound, and says which. The directory must be there at start unless the
+place says [`create`](places.md#making-the-directory). The application
+reads `MURU_PLACE_DATASETS`, and so does a command run in the image.
 
 ## Services beside the application
 
@@ -878,8 +1003,9 @@ docker exec shop muructl exec -- python manage.py showmigrations
 
 A command also runs in a container of its own, where nothing is serving,
 which is how a migration is run before the new image serves. `muructl`
-runs it itself, with the image's interpreter and the project's
-environment variables, and exits with its status:
+runs it itself, with the image's interpreter, the project's environment
+variables and the places `muructl serve` would give the application in
+the same container, and exits with its status:
 
 ```
 docker run --rm --env-file shop.env registry.example.com/shop:1.0.0 \
@@ -963,7 +1089,7 @@ services:
     environment:
       MURU_SERVE_PROCESSES: "4"
     read_only: true
-    tmpfs: [/run/muru, /tmp]
+    tmpfs: ["/run/muru:uid=10001,gid=0,mode=0770", /tmp]
     healthcheck:
       test: ["CMD", "muructl", "probe", "ready"]
       interval: 5s
@@ -971,7 +1097,9 @@ services:
 ```
 
 The root filesystem is read-only, with the run directory and `/tmp` as
-memory-backed mounts. Files in them count against the container's memory
+memory-backed mounts. Docker makes a tmpfs owned by root, so the run
+directory's gives it to the image's user and group 0, as the image
+makes its own `/run/muru`. Files in them count against the container's memory
 limit when it has one, as [request bodies and /tmp in
 memory](#request-bodies-and-tmp-in-memory) describes. The health check asks `muructl probe ready` inside
 the container, so `docker compose ps` shows the service healthy once its

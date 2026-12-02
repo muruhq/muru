@@ -81,7 +81,7 @@ pub struct AppSettings {
 
 /// The host timeouts an application sets, by their key in a `timeouts`
 /// table, in the order they are shown.
-pub const TIMEOUTS: [&str; 8] = [
+pub const TIMEOUTS: [&str; 9] = [
     "soft_timeout",
     "hard_timeout",
     "hard_drain_grace",
@@ -90,6 +90,7 @@ pub const TIMEOUTS: [&str; 8] = [
     "exit_grace",
     "loop_stall_timeout",
     "gil_stall_timeout",
+    "start_timeout",
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
@@ -138,26 +139,7 @@ impl AppSettings {
         let mut env = BTreeMap::new();
 
         for entry in &message.env {
-            muru_config::check_env_name(&entry.name)?;
-
-            if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
-                return Err(format!(
-                    "env {}: a secret needs both a store and a key",
-                    entry.name
-                ));
-            }
-
-            env.insert(
-                entry.name.clone(),
-                EnvSpec {
-                    name: entry.name.clone(),
-                    value: entry.secret_store.is_empty().then(|| entry.value.clone()),
-                    secret_store: (!entry.secret_store.is_empty())
-                        .then(|| entry.secret_store.clone()),
-                    secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
-                    as_file: entry.as_file && !entry.secret_store.is_empty(),
-                },
-            );
+            env.insert(entry.name.clone(), EnvSpec::from_entry(entry)?);
         }
 
         let timeouts_ms = TIMEOUTS
@@ -171,6 +153,7 @@ impl AppSettings {
                 message.exit_grace_ms,
                 message.loop_stall_timeout_ms,
                 message.gil_stall_timeout_ms,
+                message.start_timeout_ms,
             ])
             .filter_map(|(key, ms)| Some(((*key).to_owned(), ms?)))
             .collect();
@@ -220,17 +203,7 @@ impl AppSettings {
         let timeout = |key: &str| self.timeouts_ms.get(key).copied();
 
         pb::AppSettings {
-            env: self
-                .env
-                .iter()
-                .map(|entry| pb::EnvEntry {
-                    name: entry.name.clone(),
-                    value: entry.value.clone().unwrap_or_default(),
-                    secret_store: entry.secret_store.clone().unwrap_or_default(),
-                    secret_key: entry.secret_key.clone().unwrap_or_default(),
-                    as_file: entry.as_file,
-                })
-                .collect(),
+            env: self.env.iter().map(EnvSpec::entry).collect(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -247,6 +220,7 @@ impl AppSettings {
             exit_grace_ms: timeout("exit_grace"),
             loop_stall_timeout_ms: timeout("loop_stall_timeout"),
             gil_stall_timeout_ms: timeout("gil_stall_timeout"),
+            start_timeout_ms: timeout("start_timeout"),
             memory_measure: self
                 .memory_measure
                 .map(|measure| measure.as_str().to_owned())
@@ -275,7 +249,11 @@ impl AppSettings {
         let mut env = Vec::new();
 
         for (name, value) in &table.env {
-            env.push(crate::config::env_spec_from_table(name, value)?);
+            env.push(crate::config::env_spec_from_table(
+                muru_config::templates::Scope::ENV,
+                name,
+                value,
+            )?);
         }
 
         let count = |value: Option<usize>, key: &str| -> Result<Option<u32>, String> {
@@ -298,6 +276,7 @@ impl AppSettings {
             &timeouts.exit_grace,
             &timeouts.loop_stall_timeout,
             &timeouts.gil_stall_timeout,
+            &timeouts.start_timeout,
         ]) {
             if let Some(text) = text {
                 timeouts_ms.insert(
@@ -363,6 +342,7 @@ impl AppSettings {
             exit_grace: timeout("exit_grace"),
             loop_stall_timeout: timeout("loop_stall_timeout"),
             gil_stall_timeout: timeout("gil_stall_timeout"),
+            start_timeout: timeout("start_timeout"),
         });
 
         let memory = muru_config::Memory {
@@ -388,6 +368,16 @@ impl AppSettings {
             ("max_lifetime", self.max_lifetime_ms),
             ("memory.check_interval", self.memory_check_interval_ms),
         ];
+
+        // Section 8.7.1: the templates among the variables, as far as
+        // this table alone says: none refers to a secret of the table,
+        // and none is in a cycle. Each is checked again with the release
+        // it joins.
+
+        muru_config::templates::check(
+            muru_config::templates::Scope::ENV,
+            &EnvSpec::declared_env(&self.env),
+        )?;
 
         // Section 7.8: with both set here, they must leave a way to swap
         // a worker; one set alone is checked with the release it joins.
@@ -678,6 +668,15 @@ impl AppSettings {
                         muru_config::EnvValue::Secret(secret) => {
                             format!("secret {}:{}", secret.secret.store, secret.secret.key)
                         }
+                        muru_config::EnvValue::Place(value) => {
+                            format!("place {}", value.place)
+                        }
+                        muru_config::EnvValue::Template(value) => {
+                            format!("template {}", value.template)
+                        }
+                        muru_config::EnvValue::Input(value) => {
+                            format!("input {}", value.input)
+                        }
                     },
                 ));
             }
@@ -694,17 +693,24 @@ impl AppSettings {
         let mut given = Vec::new();
 
         for entry in &self.env {
-            if request.env.iter().any(|own| own.name == entry.name) {
+            // A variable the request gives is the request's. Where that
+            // is a template that refers to its own variable (issue
+            // 1031), this entry goes in ahead of it, as the value it
+            // stands on, unless the two are the same entry.
+
+            if let Some(at) = request.env.iter().position(|own| own.name == entry.name) {
+                let own = &request.env[at];
+
+                if muru_config::templates::refers_to_itself(&own.name, &own.template)
+                    && *own != entry.entry()
+                {
+                    request.env.insert(at, entry.entry());
+                }
+
                 continue;
             }
 
-            request.env.push(pb::EnvEntry {
-                name: entry.name.clone(),
-                value: entry.value.clone().unwrap_or_default(),
-                secret_store: entry.secret_store.clone().unwrap_or_default(),
-                secret_key: entry.secret_key.clone().unwrap_or_default(),
-                as_file: entry.as_file,
-            });
+            request.env.push(entry.entry());
             given.push(crate::config::env_layer(&entry.name));
         }
 
@@ -786,6 +792,11 @@ impl AppSettings {
             &mut request.gil_stall_timeout_ms,
             timeout("gil_stall_timeout"),
             "timeouts.gil_stall_timeout",
+        );
+        fill(
+            &mut request.start_timeout_ms,
+            timeout("start_timeout"),
+            "timeouts.start_timeout",
         );
         fill(
             &mut request.memory_soft_limit,
@@ -1010,6 +1021,41 @@ mod tests {
             given,
             ["env.API_KEY", "timeouts.hard_timeout", "memory.soft_limit"]
         );
+
+        // Issue 1031: under a template of the request that refers to
+        // its own variable, the application's entry goes in ahead of it,
+        // unless it is the same entry.
+
+        let template = |text: &str| pb::EnvEntry {
+            name: "DATABASE_URL".to_owned(),
+            template: text.to_owned(),
+            ..Default::default()
+        };
+        let mut request = pb::DeployRequest {
+            env: vec![template("${env:DATABASE_URL}?sslmode=require")],
+            ..Default::default()
+        };
+        assert_eq!(settings().under(&mut request)[0], "env.API_KEY");
+        assert_eq!(request.env.len(), 3);
+        assert_eq!(request.env[0].value, "postgres://db/shop");
+        assert!(!request.env[1].template.is_empty());
+
+        let mut same = pb::DeployRequest {
+            env: vec![template("${env:DATABASE_URL}?x")],
+            ..Default::default()
+        };
+        let mut equal = settings();
+        equal.env.retain(|entry| entry.name != "DATABASE_URL");
+        equal.env.push(
+            crate::model::EnvSpec::templated(
+                muru_config::templates::Scope::ENV,
+                "DATABASE_URL",
+                "${env:DATABASE_URL}?x",
+            )
+            .unwrap(),
+        );
+        equal.under(&mut same);
+        assert_eq!(same.env.len(), 2);
 
         // A managed server takes the environment alone.
 

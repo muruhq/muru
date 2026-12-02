@@ -85,13 +85,14 @@ pub fn instance_from_environment() -> Option<String> {
     instance_variable().filter(|value| muru_controller::locations::check_name(value).is_ok())
 }
 
-/// The running instance this process belongs to, by the
-/// `MURU_INSTANCE_ID` every process of an instance carries (issue 868),
-/// for a `muructl` command a web application, a project's command or
-/// anything else of the instance's runs. A run or a serve is passed over
-/// for a command only a daemon answers, which goes on to find a daemon
-/// as it would anywhere else. None outside an instance, or when the
-/// instance has gone.
+/// The instance this process belongs to, by the `MURU_INSTANCE_ID` every
+/// process of an instance carries (issue 868), for a `muructl` command a
+/// web application, a project's command or anything else of the
+/// instance's runs: the running one, or a daemon that has detached, whose
+/// record the registry keeps while its edge and hosts serve (issue 1029).
+/// A run or a serve is passed over for a command only a daemon answers,
+/// which goes on to find a daemon as it would anywhere else. None outside
+/// an instance, or when the instance has gone.
 pub fn own_instance() -> Option<muru_controller::registry::Record> {
     let id: muru_controller::registry::InstanceId =
         std::env::var(muru_controller::instance::ID_VARIABLE)
@@ -101,10 +102,95 @@ pub fn own_instance() -> Option<muru_controller::registry::Record> {
             .ok()?;
     let record = running_instances()
         .into_iter()
-        .find(|record| record.id == id)?;
+        .find(|record| record.id == id)
+        .or_else(|| detached_daemon(id))?;
     let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
 
     (!daemon_only || record.kind == muru_controller::registry::Kind::Daemon).then_some(record)
+}
+
+/// The record a daemon of `id` left when it detached: one no process
+/// holds the lock of. Only a daemon leaves one that still means
+/// something, and the process asking carries its ID, so it is one of
+/// the processes the daemon left serving.
+fn detached_daemon(
+    id: muru_controller::registry::InstanceId,
+) -> Option<muru_controller::registry::Record> {
+    use muru_controller::registry;
+
+    registry::readable_registries()
+        .iter()
+        .flat_map(|directory| registry::read(directory))
+        .find(|found| {
+            !found.live && found.record.id == id && found.record.kind == registry::Kind::Daemon
+        })
+        .map(|found| found.record)
+}
+
+/// The daemon this process runs under, when the command names nothing
+/// else to reach: the one whose files a command on a daemon's files
+/// works on (issue 1029).
+fn own_daemon(socket: &SocketArgs) -> Option<muru_controller::registry::Record> {
+    if socket.names_what_to_reach() {
+        return None;
+    }
+
+    own_instance().filter(|record| record.kind == muru_controller::registry::Kind::Daemon)
+}
+
+/// How to start the daemon of `record` again, as a command: by its name
+/// when it has one, else by the locations it was started with, since a
+/// process it started is given none of them in its environment.
+fn start_command(record: &muru_controller::registry::Record) -> String {
+    let mut command = "muructl daemon start".to_owned();
+
+    match record.name.as_deref() {
+        Some("user") => return command,
+        Some("system") => return format!("{command} --system"),
+        Some(name) => return format!("{command} --instance {name}"),
+        None => {}
+    }
+
+    for (flag, path) in [
+        ("--run-dir", Some(&record.run_dir)),
+        ("--state-dir", record.state_dir.as_ref()),
+        ("--config", record.config.as_ref()),
+        ("--log-dir", record.log_dir.as_ref()),
+        ("--cache-dir", record.cache_dir.as_ref()),
+    ] {
+        if let Some(path) = path {
+            command.push_str(&format!(" {flag} {}", path.display()));
+        }
+    }
+
+    command
+}
+
+/// An error as the command reports it. When nothing listens at the socket
+/// of the instance this process runs under, because its daemon has
+/// detached, the error says so, with the instance's socket and how to
+/// start its daemon again, in place of the words for a machine with no
+/// daemon at all (issue 1029).
+pub fn told_of_own_instance(error: anyhow::Error) -> anyhow::Error {
+    let Some(nothing) = error.downcast_ref::<client::NothingListening>() else {
+        return error;
+    };
+
+    let Some(record) = own_instance() else {
+        return error;
+    };
+
+    if record.admin.socket() != Some(nothing.socket.as_path()) {
+        return error;
+    }
+
+    anyhow::anyhow!(
+        "the daemon of this instance ({}) is not running, and what it started keeps serving: \
+         nothing is listening at {}; start it again with {}",
+        record.tag(),
+        nothing.socket.display(),
+        start_command(&record)
+    )
 }
 
 impl InstanceArgs {
@@ -773,15 +859,7 @@ impl SocketArgs {
     /// The daemon's log, for a command of the daemon's own that names
     /// it: where the instance's options and the daemon's files put it.
     pub(crate) fn daemon_log(&self, files: &DaemonFileArgs) -> PathBuf {
-        Locations::resolve(&Options {
-            run_dir: self.locations.run_dir.clone(),
-            system: self.locations.system,
-            log_dir: files.log_dir.clone(),
-            state_dir: files.state_dir.clone(),
-            instance: self.locations.instance(),
-            ..Options::default()
-        })
-        .daemon_log()
+        daemon_locations(self, files).daemon_log()
     }
 
     /// The options that find the instance, for `muructl up`.
@@ -944,6 +1022,7 @@ impl SocketArgs {
 
         let records = running_instances();
         let reach = |run: &crate::run_admin::RunInfo| reach_run(&run.socket, &records);
+        let daemon_only = RUNNING.get().is_some_and(|running| running.daemon_only);
         let discovery = discovered(
             &runs,
             here.as_deref(),
@@ -951,6 +1030,7 @@ impl SocketArgs {
             daemon_listening,
             denied,
             &reach,
+            daemon_only,
         )?;
 
         // A command may look for its socket more than once; the note that
@@ -961,7 +1041,7 @@ impl SocketArgs {
         let note = discovery
             .note
             .clone()
-            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path));
+            .or_else(|| chosen_among_several(&discovery.socket, &locations.run.path, daemon_only));
 
         if let Some(note) = note {
             NOTED.call_once(|| muru_common::muru_eprintln!("{note}"));
@@ -974,12 +1054,14 @@ impl SocketArgs {
 /// What to say when discovery chose `socket` while other instances it
 /// could have reached run (issue 868): which one it is, and how to choose
 /// another. The candidates are the running instances under the caller's
-/// run directory, as discovery itself sees them. None when there was no
-/// other, or nothing running has the socket.
-fn chosen_among_several(socket: &Path, run_dir: &Path) -> Option<String> {
+/// run directory, as discovery itself sees them, and only the daemons
+/// for a command only a daemon answers. None when there was no other, or
+/// nothing running has the socket.
+fn chosen_among_several(socket: &Path, run_dir: &Path, daemon_only: bool) -> Option<String> {
     let records: Vec<muru_controller::registry::Record> = running_instances()
         .into_iter()
         .filter(|record| record.run_dir.starts_with(run_dir))
+        .filter(|record| !daemon_only || record.kind == muru_controller::registry::Kind::Daemon)
         .collect();
 
     if records.len() < 2 {
@@ -1033,7 +1115,12 @@ fn may_not_enter(path: &Path) -> bool {
 /// chosen while runs listen, the note says how to reach them. `reach`
 /// gives the option that reaches a run, `--instance` with what
 /// `muructl instance list` shows for it; the notes name few runs and
-/// point at that list for the rest (issue 885).
+/// point at that list for the rest (issue 885). A command only a daemon
+/// answers passes over every run while the daemon listens, since no run
+/// could answer it, so from a run's project or a detour's checkout it
+/// reaches the daemon, quietly (issue 1106); with no daemon listening it
+/// reaches the run as any command does, whose answer says that it is a
+/// development run and the command needs the daemon.
 fn discovered(
     runs: &[crate::run_admin::RunInfo],
     here: Option<&Path>,
@@ -1041,7 +1128,14 @@ fn discovered(
     daemon_listening: bool,
     denied: Option<PathBuf>,
     reach: &dyn Fn(&crate::run_admin::RunInfo) -> String,
+    daemon_only: bool,
 ) -> anyhow::Result<Discovery> {
+    let runs = if daemon_only && daemon_listening {
+        &[][..]
+    } else {
+        runs
+    };
+
     // The runs whose project is this directory, else those started from
     // it; of several, the newest (issue 714), with a note naming the
     // others and how to reach them.
@@ -1913,6 +2007,84 @@ pub(crate) async fn status_within(path: &Path, bound: Duration) -> Option<pb::St
     tokio::time::timeout(bound, exchange).await.ok().flatten()
 }
 
+/// The process a daemon runs in: its pid and when the operating system
+/// says that process started, since a pid alone can be reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DaemonProcess {
+    pid: u32,
+    started_unix_ms: Option<u64>,
+}
+
+impl DaemonProcess {
+    /// The process with `pid` as the operating system has it now.
+    fn running_as(pid: u32) -> Self {
+        Self {
+            pid,
+            started_unix_ms: muru_controller::processes::read(pid)
+                .and_then(|process| process.started_unix_ms),
+        }
+    }
+
+    /// Whether `other` is another process than this one: it has another
+    /// pid, or the same pid and another start time. A start time that
+    /// could not be read says nothing either way.
+    fn is_another(self, other: Self) -> bool {
+        let restarted = self
+            .started_unix_ms
+            .zip(other.started_unix_ms)
+            .is_some_and(|(ours, theirs)| ours != theirs);
+
+        self.pid != other.pid || restarted
+    }
+}
+
+/// What one look of `daemon stop` finds of the daemon it asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopping {
+    /// It still answers, or still holds its registry entry.
+    Waiting,
+    /// It has gone and nothing is in its place.
+    Gone,
+    /// It has gone and the daemon with this pid runs in its place.
+    Replaced(u32),
+}
+
+/// Decide what a look found (issue 1032). `answering` is the daemon that
+/// answers at the admin socket, `gone` whether the socket or the process
+/// of `stopped` is no longer there, `held` whether a process holds the
+/// lock of the registry entry and `holder` who its record says that is.
+///
+/// The daemon that was asked to stop is known twice over: as `stopped`,
+/// what the operating system said of its pid, which is what is known of
+/// a daemon that answers, and as `recorded`, what its registry record
+/// said, which is what is known of the entry's holder. Each is compared
+/// with its own kind, since a start time the daemon recorded when it
+/// started and one read now can differ where the system's clock has been
+/// set since.
+///
+/// A daemon started over the same locations answers at the same socket
+/// path and takes the same registry entry over, so either being another
+/// process means the one that was stopped has gone: the entry's lock is
+/// its until its process exits.
+fn stopping(
+    stopped: DaemonProcess,
+    recorded: DaemonProcess,
+    answering: Option<DaemonProcess>,
+    gone: bool,
+    held: bool,
+    holder: Option<DaemonProcess>,
+) -> Stopping {
+    let another = answering
+        .filter(|found| stopped.is_another(*found))
+        .or(holder.filter(|found| recorded.is_another(*found)));
+
+    match another {
+        Some(another) => Stopping::Replaced(another.pid),
+        None if answering.is_none() && gone && !held => Stopping::Gone,
+        None => Stopping::Waiting,
+    }
+}
+
 /// Stop the daemon through its API and wait for its process to go.
 ///
 /// Every exchange with the daemon is bounded, so a daemon that accepts a
@@ -1950,6 +2122,21 @@ pub async fn daemon_stop(
         })??
         .into_inner();
 
+    // The daemon that is asked to stop, as the operating system and its
+    // registry record have it, kept so that another daemon found in its
+    // place while waiting is not taken for it (issue 1032).
+
+    let entry = status.instance_id.parse().ok();
+    let stopped = DaemonProcess::running_as(status.pid);
+
+    let recorded = registry_entry_holder(entry)
+        .1
+        .filter(|holder| holder.pid == status.pid)
+        .unwrap_or(DaemonProcess {
+            pid: status.pid,
+            started_unix_ms: None,
+        });
+
     // The daemon may close the connection as it exits, or take its time
     // answering; whether it did exit is checked below either way.
 
@@ -1961,18 +2148,37 @@ pub async fn daemon_stop(
 
     // The daemon removes its socket as it exits; a process that has exited
     // but not been reaped would still answer kill(0), so the socket is the
-    // signal to wait for.
+    // signal to wait for. The socket goes a moment before the process
+    // does, and until then the daemon holds the lock of its registry
+    // entry, which reads as a running daemon holding its ports, so the
+    // lock is waited for too (issue 1025). A daemon started over the same
+    // locations straight away answers at the socket and holds the entry
+    // in its turn, and is told from the one that was stopped by its pid
+    // and start time.
 
     while started.elapsed() < timeout {
         let remaining = timeout.saturating_sub(started.elapsed());
-        let answering = status_within(&path, remaining.min(bound)).await.is_some();
+        let answering = status_within(&path, remaining.min(bound))
+            .await
+            .map(|status| DaemonProcess::running_as(status.pid));
+        let gone = !path.exists() || !process_alive(status.pid);
+        let (held, holder) = registry_entry_holder(entry);
+        let found = stopping(stopped, recorded, answering, gone, held, holder);
 
-        if !answering && (!path.exists() || !process_alive(status.pid)) {
+        if found != Stopping::Waiting {
             if shutdown {
                 println!("muru: daemon stopped; releases drained and stopped");
             } else {
                 println!("muru: daemon detached; hosts and the edge keep serving");
             }
+
+            if let Stopping::Replaced(pid) = found {
+                println!(
+                    "muru: another daemon (pid {pid}) has started in its place and now runs at {}",
+                    path.display()
+                );
+            }
+
             return Ok(());
         }
 
@@ -2219,11 +2425,12 @@ pub enum DebugCommand {
     /// awaits, and the loop's lag.
     Tasks(DebugArgs),
 
-    /// Each worker's interpreter, sys.path, loaded modules, threads,
-    /// descriptors and environment: every variable's name, with values
-    /// only for Muru's own, the interpreter's and the release's unless
-    /// --env asks for every one; values that look like secrets are
-    /// masked either way.
+    /// The release's places and vars, with the value a start resolves
+    /// for each now and where each came from, then each worker's
+    /// interpreter, sys.path, loaded modules, threads, descriptors and
+    /// environment: every variable's name, with values only for Muru's
+    /// own, the interpreter's and the release's unless --env asks for
+    /// every one; values that look like secrets are masked either way.
     Inspect(InspectArgs),
 
     /// The logging and warnings setup each worker has in force: its
@@ -2909,6 +3116,14 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
     let mut rounds = 0;
     let mut requests = 0;
 
+    // Issue 1066: a profile read from outside is one for every worker, so
+    // its pauses for the host's forks, and an early end, are any worker's.
+
+    let mut pauses = 0;
+    let mut paused_ms = 0;
+    let mut sampled_ms = 0;
+    let mut incomplete: Option<String> = None;
+
     for answer in &response.workers {
         let Some(result) = parse_result(answer) else {
             eprintln!(
@@ -2922,6 +3137,18 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
 
         rounds += result["rounds"].as_u64().unwrap_or(0);
         requests += result["requests"].as_u64().unwrap_or(0);
+        pauses = pauses.max(result["pauses"].as_u64().unwrap_or(0));
+        paused_ms = paused_ms.max(result["paused_ms"].as_u64().unwrap_or(0));
+        sampled_ms = sampled_ms.max(result["sampled_ms"].as_u64().unwrap_or(0));
+
+        if result["incomplete"].as_bool().unwrap_or(false) {
+            incomplete = Some(
+                result["reason"]
+                    .as_str()
+                    .unwrap_or("ended early")
+                    .to_owned(),
+            );
+        }
 
         for (stack, count) in result["stacks"].as_object().into_iter().flatten() {
             let count = count.as_u64().unwrap_or(0);
@@ -2971,6 +3198,21 @@ fn write_profile(response: &pb::DebugResponse, profile: &ProfileArgs) -> anyhow:
         eprintln!(
             "  {:>5.1}%  {function}",
             *count as f64 * 100.0 / total.max(1) as f64
+        );
+    }
+
+    if pauses > 0 {
+        eprintln!(
+            "the profile was paused {pauses} time{} for {:.1} s in all while workers were started",
+            if pauses == 1 { "" } else { "s" },
+            paused_ms as f64 / 1000.0
+        );
+    }
+
+    if let Some(reason) = incomplete {
+        eprintln!(
+            "the profile is incomplete, {reason}: it sampled for {:.1} s",
+            sampled_ms as f64 / 1000.0
         );
     }
 
@@ -3524,10 +3766,22 @@ pub(crate) fn debug_json(response: &pb::DebugResponse) -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({
+    let mut answer = serde_json::json!({
         "release": response.release,
         "workers": workers,
-    })
+    });
+
+    // Issue 1054: inspect's answer leads with the release's places and
+    // vars.
+
+    if !response.places.is_empty() || !response.vars.is_empty() || !response.named_error.is_empty()
+    {
+        answer["places"] = serde_json::to_value(&response.places).unwrap_or_default();
+        answer["vars"] = serde_json::to_value(&response.vars).unwrap_or_default();
+        answer["named_error"] = serde_json::json!(response.named_error);
+    }
+
+    answer
 }
 
 /// The status table (section 11.7): a row per worker, with the columns
@@ -3888,6 +4142,14 @@ fn print_one_logging_setup(setup: &serde_json::Value, all: bool) {
 }
 
 fn print_inspect(response: &pb::DebugResponse) {
+    // Issue 1054: the release's places and vars come first, as a start
+    // resolves them now; the workers' MURU_PLACE_* and template values
+    // below are what their processes have.
+
+    for line in named_lines(&response.places, &response.vars, &response.named_error) {
+        println!("{line}");
+    }
+
     for answer in &response.workers {
         let Some(result) = parse_result(answer) else {
             println!(
@@ -4888,8 +5150,10 @@ pub struct ReleaseArgs {
     /// websocket_drain_grace (how long a stopping worker keeps its open
     /// WebSockets; 0s), exit_grace (how long a stopping worker has for its
     /// shutdown work; 2s), loop_stall (replace an ASGI worker whose event
-    /// loop stalls this long; 10s) or gil_stall (replace a worker in
-    /// which no thread has run Python for this long; 30s). Repeatable.
+    /// loop stalls this long; 10s), gil_stall (replace a worker in which
+    /// no thread has run Python for this long; 30s) or start (how long
+    /// the application may take to load, and a worker to start; 120s).
+    /// Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_host_timeout)]
     pub(crate) timeouts: Vec<(String, Duration)>,
 
@@ -4972,8 +5236,8 @@ pub struct ReleaseArgs {
     #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = crate::parse_static_setting)]
     pub(crate) static_dirs: Vec<(String, String)>,
 
-    /// The command of a managed server, after `--`, with `{bind}` where
-    /// it takes its address; without `{bind}` the profile adds the
+    /// The command of a managed server, after `--`, with `${server:bind}`
+    /// where it takes its address; without it the profile adds the
     /// server's own flags.
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<String>,
@@ -5056,7 +5320,8 @@ pub struct DeployArgs {
     initial_processes: Vec<(Option<String>, u32)>,
 
     /// Report what the deploy would do, with where each of the release's
-    /// settings would come from, and change nothing.
+    /// settings would come from and the value each of its places and
+    /// vars would have, and change nothing.
     #[arg(long)]
     dry_run: bool,
 
@@ -5368,12 +5633,13 @@ fn parse_host_timeout(text: &str) -> Result<(String, Duration), String> {
         "exit_grace",
         "loop_stall",
         "gil_stall",
+        "start",
     ]
     .contains(&name)
     {
         return Err(format!(
             "{name:?} is not a host timeout name: soft, hard, hard_drain_grace, shutdown, \
-             websocket_drain_grace, exit_grace, loop_stall or gil_stall"
+             websocket_drain_grace, exit_grace, loop_stall, gil_stall or start"
         ));
     }
 
@@ -5495,6 +5761,7 @@ impl ReleaseArgs {
             exit_grace_ms: timeout_ms(&self.timeouts, "exit_grace"),
             loop_stall_timeout_ms: timeout_ms(&self.timeouts, "loop_stall"),
             gil_stall_timeout_ms: timeout_ms(&self.timeouts, "gil_stall"),
+            start_timeout_ms: timeout_ms(&self.timeouts, "start"),
             memory_measure: memory_setting(&self.memory, "measure").unwrap_or_default(),
             memory_soft_limit: memory_setting(&self.memory, "soft_limit")
                 .and_then(|text| muru_config::parse_size(&text).ok()),
@@ -5543,6 +5810,19 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
     if let Some(note) = crate::passed_over_note(&source) {
         eprintln!("muru: {note}");
+    }
+
+    // Issue 1121: the source may be deployed as another application than
+    // the one it names, which is said and allowed.
+
+    if let Ok(Some((path, table))) = muru_config::load_project(&source)
+        && let Some(named) = table.app.filter(|named| *named != args.app)
+    {
+        eprintln!(
+            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {}",
+            path.display(),
+            args.app
+        );
     }
 
     args.settings.check()?;
@@ -5741,6 +6021,36 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     }
 
     for entry in &plan.env {
+        // Issue 1030: a variable given a place's path says which place.
+
+        if !entry.place.is_empty() {
+            println!(
+                "  env {} = the place {} ({})",
+                entry.name,
+                entry.place.strip_suffix(':').unwrap_or(&entry.place),
+                entry.layer
+            );
+            continue;
+        }
+
+        // Issue 1031: a template is shown as written, with the value it
+        // has now or why it has none.
+
+        if !entry.template.is_empty() {
+            println!(
+                "  env {} = the template {} ({})",
+                entry.name, entry.template, entry.layer
+            );
+
+            if entry.error.is_empty() {
+                println!("      now {}", entry.value);
+            } else {
+                println!("      no value now: {}", entry.error);
+            }
+
+            continue;
+        }
+
         match (entry.secret.as_str(), entry.as_file) {
             ("", _) => println!("  env {} ({})", entry.name, entry.layer),
             (secret, false) => {
@@ -5751,6 +6061,21 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
                 entry.name, entry.layer
             ),
         }
+    }
+
+    // Issue 1053: each command line it would run, as written and as a
+    // dry run resolves it.
+
+    for command in &plan.commands {
+        for line in muru_controller::command_plan::lines(command) {
+            println!("  {line}");
+        }
+    }
+
+    // Issue 1054: the release's places and vars beside its variables.
+
+    for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {
+        println!("  {line}");
     }
 
     if plan.builds {
@@ -6605,6 +6930,47 @@ fn split_target(text: &str) -> anyhow::Result<(&str, &str)> {
     }
 }
 
+/// A group's row of `muructl scale status`. SLOTS and IDLE show `-`
+/// until the group's first sample, as QUEUE-P95 does.
+fn scale_row(group: &pb::GroupScale) -> String {
+    let workers = if group.pinned {
+        format!("{} pinned", group.desired)
+    } else if group.desired != group.ready {
+        format!("{} -> {}", group.ready, group.desired)
+    } else {
+        group.ready.to_string()
+    };
+
+    let slots = match (group.slots_busy, group.slots_total) {
+        (Some(busy), Some(total)) => format!("{busy:.0}/{total:.0}"),
+        _ => "-".to_owned(),
+    };
+
+    let idle = group
+        .idle_workers
+        .map_or("-".to_owned(), |idle| format!("{idle:.2}"));
+
+    let reaps = if group.mode == "static" {
+        "-".to_owned()
+    } else if group.suspended {
+        format!("{}/{} halt", group.reaps_last_hour, group.churn_budget)
+    } else {
+        format!("{}/{}", group.reaps_last_hour, group.churn_budget)
+    };
+
+    let p95 = match group.queue_wait_p95_ms {
+        Some(ms) => {
+            muru_controller::scaling::describe_p95(ms, muru_controller::scaling::QUEUE_LARGEST_MS)
+        }
+        None => "-".to_owned(),
+    };
+
+    format!(
+        "{:<12} {:<12} {:<10} {:<7} {:<13} {:<10} {}",
+        group.group, workers, slots, idle, p95, reaps, group.policy
+    )
+}
+
 /// The autoscaler's state, a row per group with its last decision below.
 fn print_scale_status(status: &pb::ScaleStatus) {
     println!("{}@{}", status.app, status.release);
@@ -6619,40 +6985,7 @@ fn print_scale_status(status: &pb::ScaleStatus) {
     );
 
     for group in &status.groups {
-        let workers = if group.pinned {
-            format!("{} pinned", group.desired)
-        } else if group.desired != group.ready {
-            format!("{} -> {}", group.ready, group.desired)
-        } else {
-            group.ready.to_string()
-        };
-
-        let reaps = if group.mode == "static" {
-            "-".to_owned()
-        } else if group.suspended {
-            format!("{}/{} halt", group.reaps_last_hour, group.churn_budget)
-        } else {
-            format!("{}/{}", group.reaps_last_hour, group.churn_budget)
-        };
-
-        let p95 = match group.queue_wait_p95_ms {
-            Some(ms) => muru_controller::scaling::describe_p95(
-                ms,
-                muru_controller::scaling::QUEUE_LARGEST_MS,
-            ),
-            None => "-".to_owned(),
-        };
-
-        println!(
-            "{:<12} {:<12} {:<10} {:<7} {:<13} {:<10} {}",
-            group.group,
-            workers,
-            format!("{:.0}/{:.0}", group.slots_busy, group.slots_total),
-            format!("{:.2}", group.idle_workers),
-            p95,
-            reaps,
-            group.policy
-        );
+        println!("{}", scale_row(group));
 
         if !group.capacity_from.is_empty() {
             println!(
@@ -7128,7 +7461,7 @@ pub struct AppSetArgs {
 
     /// A host timeout as NAME=DURATION, as deploy --timeout takes it:
     /// soft, hard, hard_drain_grace, shutdown, websocket_drain_grace,
-    /// exit_grace, loop_stall or gil_stall. Repeatable.
+    /// exit_grace, loop_stall, gil_stall or start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_host_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -7232,6 +7565,7 @@ impl AppSetArgs {
             exit_grace_ms: timeout("exit_grace"),
             loop_stall_timeout_ms: timeout("loop_stall"),
             gil_stall_timeout_ms: timeout("gil_stall"),
+            start_timeout_ms: timeout("start"),
             memory_measure: memory_setting(&self.memory, "measure").unwrap_or_default(),
             memory_soft_limit: memory_setting(&self.memory, "soft_limit")
                 .and_then(|text| muru_config::parse_size(&text).ok()),
@@ -8930,8 +9264,9 @@ pub enum ReleaseCommand {
         output: JsonArgs,
     },
 
-    /// Show a release: its source and settings, and the mounts and
-    /// worker groups it serves.
+    /// Show a release: its source and settings, the mounts and worker
+    /// groups it serves, and its places and vars with the value a start
+    /// resolves for each now and where each value came from.
     Show {
         /// The release, as app@release.
         release: String,
@@ -9067,33 +9402,70 @@ pub async fn release_list(
         return Ok(());
     }
 
-    println!(
-        "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} SOURCE",
-        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
-    );
-
-    for release in releases {
-        println!(
-            "{:<24} {:<10} {:<8} {:<16} {:<13} {:>9} {}",
-            format!("{}@{}", release.app, release.id),
-            release.state,
-            if release.serving { "yes" } else { "" },
-            workers_column(&release),
-            commit_column(&release.metadata),
-            human_size(release.disk_bytes),
-            release.source
-        );
-
-        if !release.message.is_empty() {
-            println!("{:<24} {}", "", release.message);
-        }
-
-        if !release.traffic.is_empty() {
-            println!("{:<24} traffic: {}", "", release.traffic);
-        }
+    for line in release_table(&releases) {
+        println!("{line}");
     }
 
     Ok(())
+}
+
+/// The lines of `muructl release list`: each column as wide as its
+/// widest value, a detour's WORKERS cell included, and no narrower than
+/// it always was.
+fn release_table(releases: &[pb::Release]) -> Vec<String> {
+    let rows: Vec<[String; 7]> = releases
+        .iter()
+        .map(|release| {
+            [
+                format!("{}@{}", release.app, release.id),
+                release.state.clone(),
+                if release.serving { "yes" } else { "" }.to_owned(),
+                workers_column(release),
+                commit_column(&release.metadata),
+                human_size(release.disk_bytes),
+                release.source.clone(),
+            ]
+        })
+        .collect();
+    let width = |column: usize, least: usize| {
+        rows.iter()
+            .map(|row| row[column].len())
+            .max()
+            .unwrap_or(0)
+            .max(least)
+    };
+    let (name, state, serving, workers, commit, disk) = (
+        width(0, 24),
+        width(1, 10),
+        width(2, 8),
+        width(3, 16),
+        width(4, 13),
+        width(5, 9),
+    );
+    let mut lines = vec![format!(
+        "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} SOURCE",
+        "RELEASE", "STATE", "SERVING", "WORKERS", "COMMIT", "DISK"
+    )];
+
+    // A release's message and traffic go on lines of their own below
+    // it, under the STATE column.
+
+    for (row, release) in rows.iter().zip(releases) {
+        lines.push(format!(
+            "{:<name$} {:<state$} {:<serving$} {:<workers$} {:<commit$} {:>disk$} {}",
+            row[0], row[1], row[2], row[3], row[4], row[5], row[6]
+        ));
+
+        if !release.message.is_empty() {
+            lines.push(format!("{:<name$} {}", "", release.message));
+        }
+
+        if !release.traffic.is_empty() {
+            lines.push(format!("{:<name$} traffic: {}", "", release.traffic));
+        }
+    }
+
+    lines
 }
 
 /// Remove old releases.
@@ -9441,7 +9813,64 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         println!("{key:<12} {value}");
     }
 
+    for line in named_lines(&release.places, &release.vars, &release.named_error) {
+        println!("{line}");
+    }
+
     Ok(())
+}
+
+/// A release's places and vars as `release show`, a deploy's plan and
+/// `debug inspect` list them (issue 1054): each with its value as a
+/// start resolves it now and where it came from, then the line that says
+/// when a change is taken. Nothing when there are none.
+pub(crate) fn named_lines(
+    places: &[pb::NamedValue],
+    vars: &[pb::NamedValue],
+    error: &str,
+) -> Vec<String> {
+    if places.is_empty() && vars.is_empty() && error.is_empty() {
+        return Vec::new();
+    }
+
+    let width = places
+        .iter()
+        .chain(vars)
+        .map(|entry| entry.name.len())
+        .max()
+        .unwrap_or(0);
+    let line = |entry: &pb::NamedValue, place: bool| {
+        format!(
+            "  {:width$}  {} ({})",
+            entry.name,
+            match place {
+                true => entry.value.clone(),
+                false => format!("{:?}", entry.value),
+            },
+            muru_controller::places::described(entry, place)
+        )
+    };
+
+    let mut lines = Vec::new();
+
+    if !places.is_empty() {
+        lines.push("places".to_owned());
+        lines.extend(places.iter().map(|entry| line(entry, true)));
+    }
+
+    if !vars.is_empty() {
+        lines.push("vars".to_owned());
+        lines.extend(vars.iter().map(|entry| line(entry, false)));
+    }
+
+    if !error.is_empty() {
+        lines.push(format!(
+            "the named places and vars cannot be resolved now: {error}"
+        ));
+    }
+
+    lines.push(muru_controller::places::LISTING_NOTE.to_owned());
+    lines
 }
 
 /// The commit a release's metadata names, as `release list` shows it
@@ -10340,7 +10769,9 @@ pub async fn config_show(
     }
 
     if !export.layers.is_empty() {
-        println!("# The releases' settings and the routes' limits, and the layer each came from:");
+        println!(
+            "# The releases' settings, places and vars and the routes' limits, and the layer each came from:"
+        );
 
         for line in &export.layers {
             println!("#   {line}");
@@ -10518,6 +10949,15 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
     };
 
     for app in document.app.values_mut() {
+        // Issue 1030: a place bound to a relative path is beside the
+        // file, as a release's source is; a place reference is kept.
+
+        for binding in app.places.values_mut() {
+            if muru_config::places::reference(binding.path()).is_none() {
+                *binding = binding.with_path(absolute(binding.path()));
+            }
+        }
+
         for release in app.release.values_mut() {
             resolve(&mut release.source);
             resolve(&mut release.cwd);
@@ -10557,8 +10997,13 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
             resolve(&mut tls.ca);
         }
 
+        // A root that names one of the daemon's machine-wide places is
+        // the daemon's to resolve (issue 1030).
+
         for root in &mut upstream.sendfile_roots {
-            *root = absolute(root);
+            if muru_config::places::reference(root).is_none() {
+                *root = absolute(root);
+            }
         }
     }
 
@@ -10864,18 +11309,33 @@ pub(crate) fn format_time(unix_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// Show or follow the events.
+/// Show or follow the events: the newest `lines` of them, or with
+/// `after` the first `lines` after that sequence number.
 pub async fn events(
     follow: bool,
-    after: u64,
+    after: Option<u64>,
+    lines: u32,
     socket: SocketArgs,
     json: bool,
 ) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
 
     if !follow {
+        let request = match after {
+            Some(after) => pb::ListEventsRequest {
+                after,
+                limit: lines,
+                last: 0,
+            },
+            None => pb::ListEventsRequest {
+                after: 0,
+                limit: 0,
+                last: lines,
+            },
+        };
+
         let answer = client
-            .list_events(pb::ListEventsRequest { after, limit: 200 })
+            .list_events(request)
             .await
             .map_err(explain)?
             .into_inner();
@@ -10884,17 +11344,73 @@ pub async fn events(
             return print_answer(&answer);
         }
 
-        for event in answer.events {
-            println!("{}", format_event(&event));
+        for line in events_table(&answer.events) {
+            println!("{line}");
         }
 
         return Ok(());
     }
 
     // Followed, each event is a line of its own: JSON lines with --json.
+    // The events stored already are read first, so their rows are sized
+    // as a table, and the live ones keep those widths: the newest `lines`
+    // of them, or every one after `after`, a page at a time.
+
+    let mut backlog = Vec::new();
+
+    match after {
+        None => {
+            backlog = client
+                .list_events(pb::ListEventsRequest {
+                    after: 0,
+                    limit: 0,
+                    last: lines,
+                })
+                .await
+                .map_err(explain)?
+                .into_inner()
+                .events;
+        }
+        Some(after) => loop {
+            let cursor = backlog
+                .last()
+                .map_or(after, |event: &pb::Event| event.sequence);
+            let page = client
+                .list_events(pb::ListEventsRequest {
+                    after: cursor,
+                    limit: 1000,
+                    last: 0,
+                })
+                .await
+                .map_err(explain)?
+                .into_inner()
+                .events;
+
+            if page.is_empty() {
+                break;
+            }
+
+            backlog.extend(page);
+        },
+    }
+
+    let widths = EventWidths::of(&backlog);
+    let after = backlog
+        .last()
+        .map_or(after.unwrap_or(0), |event| event.sequence);
+
+    if json {
+        for event in &backlog {
+            println!("{}", serde_json::to_string(event)?);
+        }
+    } else {
+        for line in events_table(&backlog) {
+            println!("{line}");
+        }
+    }
 
     let mut stream = client
-        .watch_events(pb::WatchEventsRequest { after })
+        .watch_events(pb::WatchEventsRequest { after, last: 0 })
         .await
         .map_err(explain)?
         .into_inner();
@@ -10905,7 +11421,7 @@ pub async fn events(
         if json {
             println!("{}", serde_json::to_string(&event)?);
         } else {
-            println!("{}", format_event(&event));
+            println!("{}", format_event(&event, &widths));
         }
     }
 
@@ -10943,6 +11459,13 @@ pub struct RunExecArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
     stop_timeout: Option<std::time::Duration>,
 
+    /// For a command muructl runs itself, the way it takes: run, with
+    /// muructl run's places and settings, or serve, with muructl
+    /// serve's (also MURU_COMMAND_AS; default: serve in an environment
+    /// muructl build --deployment made, else run).
+    #[arg(long = "as", value_name = "WAY")]
+    way: Option<crate::places::Way>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -10953,6 +11476,7 @@ pub struct RunExecArgs {
 /// Run a one-off command with a release, or for the project here, and
 /// exit with its status.
 pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
+    refuse_way(args.target.as_deref(), args.way)?;
     let place = Place::find(args.target.as_deref(), &args.socket, &args.project)?;
     let (app, release) = place.target()?;
     let request = pb::RunCommandRequest {
@@ -10964,7 +11488,21 @@ pub async fn exec(args: RunExecArgs) -> anyhow::Result<i32> {
         ..Default::default()
     };
 
-    run_command(request, &place, args.json).await
+    run_command(request, &place, args.way, args.json).await
+}
+
+/// `--as` chooses the way of a command muructl runs itself, and so is
+/// refused with an application named.
+fn refuse_way(target: Option<&str>, way: Option<crate::places::Way>) -> anyhow::Result<()> {
+    if let (Some(target), Some(way)) = (target, way) {
+        anyhow::bail!(
+            "--as {} chooses the places of a command of the project here; {target} runs with \
+             its release's own, under the daemon",
+            way.name()
+        );
+    }
+
+    Ok(())
 }
 
 /// Where a command runs (section 9.12): through an admin socket, the
@@ -11408,6 +11946,13 @@ pub struct CommandRunArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_stop_timeout)]
     stop_timeout: Option<std::time::Duration>,
 
+    /// For a command muructl runs itself, the way it takes: run, with
+    /// muructl run's places and settings, or serve, with muructl
+    /// serve's (also MURU_COMMAND_AS; default: serve in an environment
+    /// muructl build --deployment made, else run).
+    #[arg(long = "as", value_name = "WAY")]
+    way: Option<crate::places::Way>,
+
     #[command(flatten)]
     socket: SocketArgs,
 
@@ -11572,6 +12117,7 @@ pub async fn command_list(args: CommandListArgs) -> anyhow::Result<()> {
 pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
     use std::io::{IsTerminal as _, Read as _};
 
+    refuse_way(args.target.as_deref(), args.way)?;
     let place = Place::find(args.target.as_deref(), &args.socket, &args.project)?;
     let (app, release) = place.target()?;
     let mut inputs: std::collections::BTreeMap<String, String> = args.inputs.into_iter().collect();
@@ -11619,7 +12165,7 @@ pub async fn command_run(args: CommandRunArgs) -> anyhow::Result<i32> {
         ..Default::default()
     };
 
-    run_command(request, &place, args.json).await
+    run_command(request, &place, args.way, args.json).await
 }
 
 /// Ask for an input's value on the terminal, without echo for a secret
@@ -11677,11 +12223,12 @@ fn target_release(target: &str) -> anyhow::Result<(String, String)> {
 async fn run_command(
     request: pb::RunCommandRequest,
     place: &Place<'_>,
+    way: Option<crate::places::Way>,
     json: bool,
 ) -> anyhow::Result<i32> {
     let socket = match place {
         Place::Socket { socket, .. } => socket,
-        Place::Own(project) => return run_own(request, project, json).await,
+        Place::Own(project) => return run_own(request, project, way, json).await,
     };
 
     let mut client = client::connect(socket).await?;
@@ -11758,6 +12305,7 @@ fn exit_status(output: &pb::CommandOutput) -> i32 {
 async fn run_own(
     request: pb::RunCommandRequest,
     project: &crate::project_commands::ProjectArgs,
+    way: Option<crate::places::Way>,
     json: bool,
 ) -> anyhow::Result<i32> {
     use tokio::signal::unix::{SignalKind, signal};
@@ -11765,7 +12313,7 @@ async fn run_own(
     let stop_timeout = muru_controller::commands::requested_stop_timeout(&request);
     let request = muru_controller::commands::CommandRequest::from_message(request)
         .map_err(anyhow::Error::msg)?;
-    let context = crate::project_commands::own(project, &request).await?;
+    let context = crate::project_commands::own(project, way, &request).await?;
     let mut prepared =
         crate::project_commands::prepare(&context, request).map_err(anyhow::Error::msg)?;
 
@@ -12509,8 +13057,30 @@ struct LogDirectory {
     existing: Option<muru_controller::log_files::Existing>,
 }
 
-/// The locations the daemon's location options resolve to.
+/// The locations of the daemon whose files a command works on. For a
+/// command run inside a daemon's instance that names nothing else to
+/// reach, they are that daemon's, from its registry record, whether it
+/// runs or has detached (issue 1029): the process is given none of them
+/// in its environment, where the defaults would be another daemon's. An
+/// option still names one location. Otherwise they are what the daemon's
+/// location options and the environment resolve to.
 pub(crate) fn daemon_locations(socket: &SocketArgs, files: &DaemonFileArgs) -> Locations {
+    if let Some(record) = own_daemon(socket) {
+        let kept = |given: &Option<PathBuf>, recorded: &Option<PathBuf>| {
+            given.clone().or_else(|| recorded.clone())
+        };
+
+        return Locations::resolve(&Options {
+            config: kept(&files.config, &record.config),
+            state_dir: kept(&files.state_dir, &record.state_dir),
+            run_dir: Some(record.run_dir.clone()),
+            log_dir: kept(&files.log_dir, &record.log_dir),
+            cache_dir: kept(&files.cache_dir, &record.cache_dir),
+            system: record.scope == "system",
+            instance: record.name.clone(),
+        });
+    }
+
     Locations::resolve(&Options {
         config: files.config.clone(),
         state_dir: files.state_dir.clone(),
@@ -13761,15 +14331,57 @@ fn format_access_line(line: &str, timed: bool) -> String {
     out
 }
 
-fn format_event(event: &pb::Event) -> String {
+/// The widths of the columns of `muructl events`: each as wide as its
+/// widest cell, and no narrower than it always was.
+#[derive(Clone, Copy, Debug)]
+struct EventWidths {
+    sequence: usize,
+    level: usize,
+    kind: usize,
+    subject: usize,
+}
+
+impl EventWidths {
+    /// The widths that fit every one of these events.
+    fn of(events: &[pb::Event]) -> Self {
+        let widest = |cell: fn(&pb::Event) -> usize, least: usize| {
+            events.iter().map(cell).max().unwrap_or(0).max(least)
+        };
+
+        Self {
+            sequence: widest(|event| event.sequence.to_string().len(), 6),
+            level: widest(|event| event.level.chars().count(), 8),
+            kind: widest(|event| event.r#type.chars().count(), 20),
+            subject: widest(|event| event.subject.chars().count(), 24),
+        }
+    }
+}
+
+/// The lines of `muructl events`, each column as wide as its widest cell.
+fn events_table(events: &[pb::Event]) -> Vec<String> {
+    let widths = EventWidths::of(events);
+    events
+        .iter()
+        .map(|event| format_event(event, &widths))
+        .collect()
+}
+
+fn format_event(event: &pb::Event, widths: &EventWidths) -> String {
     // Section 11.8: a short clock is the reader's local time (issue 625);
     // `--json` keeps the full UTC time.
 
     let at = std::time::UNIX_EPOCH + Duration::from_millis(event.time_unix_ms);
     let clock = muru_common::log::clock(at);
     let time = clock.split('.').next().unwrap_or_default();
+    let EventWidths {
+        sequence,
+        level,
+        kind,
+        subject,
+    } = *widths;
+
     format!(
-        "{:>6} {time} {:<8} {:<20} {:<24} {}",
+        "{:>sequence$} {time} {:<level$} {:<kind$} {:<subject$} {}",
         event.sequence, event.level, event.r#type, event.subject, event.message
     )
 }
@@ -13826,6 +14438,36 @@ fn explain_debug(op: &str, status: tonic::Status) -> anyhow::Error {
     )
 }
 
+/// Whether a live process holds the lock of the registry entry of `id`,
+/// in the caller's registry or the system daemon's, and which process the
+/// entry's record says it is: the instance's daemon, until its process
+/// has gone, then whichever daemon took the entry over.
+fn registry_entry_holder(
+    id: Option<muru_controller::registry::InstanceId>,
+) -> (bool, Option<DaemonProcess>) {
+    use muru_controller::registry;
+
+    let Some(id) = id else {
+        return (false, None);
+    };
+
+    let registries = registry::readable_registries();
+
+    let held = registries
+        .iter()
+        .any(|directory| registry::entry_is_live(directory, id));
+
+    let holder = registries
+        .iter()
+        .find_map(|directory| registry::live_record(directory, id))
+        .map(|record| DaemonProcess {
+            pid: record.pid,
+            started_unix_ms: record.process_started_unix_ms,
+        });
+
+    (held, holder)
+}
+
 fn process_alive(pid: u32) -> bool {
     // SAFETY: kill with signal 0 checks for the process and sends nothing.
 
@@ -13845,6 +14487,108 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_stop_tells_the_daemon_it_stopped_from_one_in_its_place() {
+        use super::{DaemonProcess, Stopping, stopping};
+
+        let process = |pid: u32, started: u64| DaemonProcess {
+            pid,
+            started_unix_ms: Some(started),
+        };
+
+        let stopped = process(100, 5000);
+
+        // It still answers, or has left its socket and still holds its
+        // registry entry: not gone yet.
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(stopped), false, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, Some(stopped)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, stopped, None, false, false, None),
+            Stopping::Waiting
+        );
+
+        // An entry that is held and whose record cannot be read is still
+        // held.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, true, None),
+            Stopping::Waiting
+        );
+
+        // Nothing answers and the entry's lock is free.
+
+        assert_eq!(
+            stopping(stopped, stopped, None, true, false, None),
+            Stopping::Gone
+        );
+
+        // Another daemon answers at the socket, or holds the entry before
+        // it answers: by another pid, or by the same pid started later.
+
+        let next = process(200, 9000);
+        let reused = process(100, 9000);
+
+        for another in [next, reused] {
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, None, true, true, Some(another)),
+                Stopping::Replaced(another.pid)
+            );
+            assert_eq!(
+                stopping(stopped, stopped, Some(another), false, false, None),
+                Stopping::Replaced(another.pid)
+            );
+        }
+
+        // A start time that could not be read leaves the pid to decide.
+
+        let unread = DaemonProcess {
+            pid: 100,
+            started_unix_ms: None,
+        };
+
+        assert_eq!(
+            stopping(stopped, stopped, Some(unread), false, true, Some(unread)),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(unread, unread, Some(next), false, true, None),
+            Stopping::Replaced(200)
+        );
+
+        // The daemon's record and the operating system may give its start
+        // differently: the holder is compared with the record, and a
+        // daemon that answers with what the system says.
+
+        let recorded = process(100, 4000);
+
+        assert_eq!(
+            stopping(
+                stopped,
+                recorded,
+                Some(stopped),
+                false,
+                true,
+                Some(recorded)
+            ),
+            Stopping::Waiting
+        );
+        assert_eq!(
+            stopping(stopped, recorded, None, true, true, Some(next)),
+            Stopping::Replaced(200)
+        );
+    }
+
     #[test]
     fn an_initial_count_is_the_releases_or_one_groups() {
         use super::parse_initial_processes as parse;
@@ -14178,6 +14922,7 @@ tls = { ca = "ca.pem" }
                 listening,
                 denied.map(Path::to_path_buf),
                 &reach,
+                false,
             )
             .expect("found")
             .socket
@@ -14228,6 +14973,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!(found.socket, runs[1].socket);
@@ -14260,6 +15006,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         let note = found.note.expect("a note");
@@ -14277,6 +15024,7 @@ tls = { ca = "ca.pem" }
             true,
             None,
             &reach,
+            false,
         )
         .expect("found");
         assert_eq!((one.socket, one.note), (runs[0].socket.clone(), None));
@@ -14320,6 +15068,7 @@ tls = { ca = "ca.pem" }
                 true,
                 None,
                 &reach,
+                false,
             )
             .expect("found")
         };
@@ -14365,6 +15114,7 @@ tls = { ca = "ca.pem" }
             false,
             None,
             &reach,
+            false,
         )
         .expect_err("two runs and no daemon")
         .to_string();
@@ -14374,6 +15124,53 @@ tls = { ca = "ca.pem" }
              from its project directory:\n  --instance run:18380  shop on http://127.0.0.1:18380 \
              from /work/shop\n  --instance run:18381  api on http://127.0.0.1:18381 from /work"
         );
+    }
+
+    #[test]
+    fn a_command_only_a_daemon_answers_passes_over_the_runs_of_the_directory() {
+        use std::path::{Path, PathBuf};
+
+        use crate::run_admin::RunInfo;
+
+        let detour = RunInfo {
+            pid: 1,
+            app: "welcome".to_owned(),
+            project: PathBuf::from("/work/welcome"),
+            started_from: None,
+            listen: "unix:/user/runs/detour-a4de/app.sock".to_owned(),
+            detour: true,
+            serve: false,
+            socket: PathBuf::from("/user/runs/detour-a4de/admin.sock"),
+            runtime: Vec::new(),
+            started_unix_ms: 0,
+        };
+        let daemon = PathBuf::from("/user/admin.sock");
+        let reach = |run: &RunInfo| format!("--socket {}", run.socket.display());
+        let found = |listening, daemon_only| {
+            super::discovered(
+                std::slice::from_ref(&detour),
+                Some(Path::new("/work/welcome")),
+                daemon.clone(),
+                listening,
+                None,
+                &reach,
+                daemon_only,
+            )
+            .expect("found")
+        };
+
+        // From the detour's checkout, any other command reaches its run.
+
+        assert_eq!(found(true, false).socket, detour.socket);
+
+        // One only a daemon answers reaches the daemon while it listens,
+        // saying nothing of the run it passed over; with no daemon it
+        // reaches the run, whose answer says it is a development run and
+        // the command needs the daemon.
+
+        let chosen = found(true, true);
+        assert_eq!((chosen.socket, chosen.note), (daemon.clone(), None));
+        assert_eq!(found(false, true).socket, detour.socket);
     }
 
     #[test]
@@ -14459,6 +15256,110 @@ tls = { ca = "ca.pem" }
             ..server
         };
         assert_eq!(super::workers_column(&running), "1 (2 gunicorn)");
+    }
+
+    #[test]
+    fn the_release_list_lines_up_with_a_detour_in_it() {
+        // Issue 1109: a detour's WORKERS cell is wider than the column
+        // once was, and the columns after it moved on its row alone.
+
+        let deployed = pb::Release {
+            app: "welcome".to_owned(),
+            id: "r1".to_owned(),
+            state: "active".to_owned(),
+            serving: true,
+            kind: "workers".to_owned(),
+            processes: 1,
+            threads: 4,
+            host_running: true,
+            workers: vec![pb::Worker::default()],
+            disk_bytes: 4096,
+            source: "/Users/you/site".to_owned(),
+            traffic: "previews only".to_owned(),
+            ..Default::default()
+        };
+        let detour = pb::Release {
+            id: "dev-03ba".to_owned(),
+            serving: false,
+            detour: Some(pb::Detour {
+                pid: 92078,
+                ..Default::default()
+            }),
+            source: "/Users/you/site/work".to_owned(),
+            traffic: String::new(),
+            ..deployed.clone()
+        };
+        let lines = super::release_table(&[deployed, detour]);
+        let header = &lines[0];
+        let disk = header.find("DISK").unwrap() + "DISK".len();
+        let source = header.find("SOURCE").unwrap();
+        let rows = [&lines[1], &lines[3]];
+
+        assert!(lines[3].contains("- (detour, pid 92078) "), "{lines:#?}");
+        assert_eq!(
+            lines[2].find("traffic:"),
+            header.find("STATE"),
+            "{lines:#?}"
+        );
+
+        for row in rows {
+            assert_eq!(row.find("/Users/you/site"), Some(source), "{lines:#?}");
+            assert!(row[..disk].ends_with(" 4.0KB"), "{lines:#?}");
+        }
+    }
+
+    #[test]
+    fn a_group_not_sampled_yet_shows_no_slots_or_idle_figures() {
+        let mut group = pb::GroupScale {
+            group: "default".to_owned(),
+            mode: "spare".to_owned(),
+            desired: 1,
+            ready: 1,
+            churn_budget: 6,
+            policy: "1-4 workers".to_owned(),
+            ..Default::default()
+        };
+        let columns =
+            |row: String| -> Vec<String> { row.split_whitespace().map(str::to_owned).collect() };
+
+        assert_eq!(
+            columns(super::scale_row(&group))[..6],
+            ["default", "1", "-", "-", "-", "0/6"]
+        );
+
+        group.slots_busy = Some(0.0);
+        group.slots_total = Some(2.0);
+        group.idle_workers = Some(1.0);
+        assert_eq!(
+            columns(super::scale_row(&group))[..6],
+            ["default", "1", "0/2", "1.00", "-", "0/6"]
+        );
+    }
+
+    #[test]
+    fn the_events_columns_fit_the_longest_kind() {
+        let event = |sequence: u64, kind: &str| pb::Event {
+            sequence,
+            time_unix_ms: 1_700_000_000_000,
+            r#type: kind.to_owned(),
+            subject: "shop@r1".to_owned(),
+            level: "info".to_owned(),
+            message: "a message".to_owned(),
+        };
+        let lines = super::events_table(&[
+            event(9, "release.ready"),
+            event(10, "traffic_policy.release_unavailable"),
+            event(1234567, "release.ready"),
+        ]);
+        let column = lines[0].find("shop@r1").unwrap();
+
+        for line in &lines {
+            assert_eq!(line.find("shop@r1"), Some(column), "{lines:#?}");
+            assert_eq!(line.find("a message"), lines[0].find("a message"));
+        }
+
+        assert!(lines[0].starts_with("      9 "), "{lines:#?}");
+        assert!(lines[2].starts_with("1234567 "), "{lines:#?}");
     }
 
     #[test]

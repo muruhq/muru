@@ -135,14 +135,43 @@ pub fn effective_when(
         }))
 }
 
-/// The `--python` or `python` value as uv's `--python` takes it: a request
-/// as it is, a path made the project's.
-fn python_for_uv(flag: Option<&str>, table: Option<&str>, project: &Path) -> Option<String> {
-    flag.or(table)
-        .map(|text| match muru_provision::Python::parse(text, project) {
-            muru_provision::Python::Path(path) => path.display().to_string(),
-            muru_provision::Python::Request(request) => request,
-        })
+/// The interpreter `uv sync` builds the environment for, as its `--python`
+/// takes it: the `--python` or `python` value, a path made the project's,
+/// else the project's `.python-version`. A request that names no build is
+/// given with `+gil` when `uv` finds a build with the GIL here (issue
+/// 1113), as when the interpreter is resolved; otherwise as written,
+/// which uv may download, since its downloads take no `+gil` and a bare
+/// version downloads the build with the GIL. `.python-version` is given
+/// only then, since uv reads it itself, and `requires-python`, a range
+/// rather than a request, never is, so an environment that meets it is
+/// kept whatever it was built on.
+fn python_for_uv(
+    flag: Option<&str>,
+    table: Option<&str>,
+    project: &Path,
+    uv: Option<&muru_provision::Uv>,
+) -> Option<String> {
+    let given = flag.or(table);
+
+    let request = match given.map(|text| muru_provision::Python::parse(text, project)) {
+        Some(muru_provision::Python::Path(path)) => return Some(path.display().to_string()),
+        Some(muru_provision::Python::Request(request)) => request,
+        None => muru_provision::interpreter::version_file(project)?,
+    };
+
+    let gil = muru_provision::interpreter::for_uv(&request);
+
+    let found = gil != request
+        && uv.is_some_and(|uv| {
+            uv.python_find(&request, &muru_provision::Isolation::default())
+                .is_ok_and(|found| found.is_some())
+        });
+
+    if found {
+        Some(gil)
+    } else {
+        given.map(|_| request)
+    }
 }
 
 /// Section 8.2: the build `muructl run` does before it serves, under the
@@ -158,7 +187,12 @@ pub async fn prepare(
 
     let lock = muru_provision::build::lock_file(project);
     let environment = muru_provision::build::environment(project, development);
-    let python = python_for_uv(flag, table, project);
+    let python = python_for_uv(
+        flag,
+        table,
+        project,
+        muru_provision::Uv::find(None).as_ref(),
+    );
 
     if lock.is_some() && muru_provision::build::lock_behind_manifest(project) {
         println!(
@@ -255,7 +289,12 @@ pub async fn rebuild(
         } else {
             "requires-python changed"
         };
-        let python = python_for_uv(flag, table, project);
+        let python = python_for_uv(
+            flag,
+            table,
+            project,
+            muru_provision::Uv::find(None).as_ref(),
+        );
         return build_environment(project, python.as_deref(), development, reason).await;
     }
 
@@ -307,6 +346,26 @@ async fn build_environment(
         .await?
         .map_err(|error| anyhow::anyhow!("the environment build failed: {error}"))?;
 
+    // Issue 1105: the run's build is a development one, and says so in
+    // place of any record a deployment build left in the environment.
+
+    let environment = project.join(".venv");
+    let record = muru_provision::Record::new(
+        muru_provision::record::Kind::Development,
+        &version(),
+        project,
+        None,
+    );
+
+    if environment.is_dir()
+        && let Err(error) = record.write(&environment)
+    {
+        build_line(&format!(
+            "could not record the build in {}: {error}",
+            muru_provision::record::path(&environment).display()
+        ));
+    }
+
     Ok(true)
 }
 
@@ -326,7 +385,8 @@ pub struct BuildArgs {
     #[arg(long, requires = "deployment")]
     deps_only: bool,
 
-    /// Where the environment goes (default: the project's .venv).
+    /// Where the environment goes, a relative path taken from the working
+    /// directory (default: the project's .venv).
     #[arg(long, value_name = "DIR")]
     target: Option<PathBuf>,
 
@@ -377,7 +437,12 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
              install uv, or set MURU_UV to where it is"
         );
     };
-    let python = python_for_uv(args.python.as_deref(), table.python.as_deref(), &project);
+    let python = python_for_uv(
+        args.python.as_deref(),
+        table.python.as_deref(),
+        &project,
+        Some(&uv),
+    );
     let mut extras = settings.extras.clone();
     extras.extend(args.extra.iter().cloned());
     let mut groups = settings.groups.clone();
@@ -421,11 +486,10 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
         probe.describe()
     );
 
-    if args.no_runtime {
-        return Ok(());
-    }
+    let runtime_dir = args.runtime_dir.as_deref().filter(|_| !args.no_runtime);
 
-    match &args.runtime_dir {
+    match runtime_dir {
+        _ if args.no_runtime => {}
         Some(dir) => {
             let version = version();
             let wheel_dir = wheel_dir();
@@ -450,6 +514,44 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
         }
     }
 
+    // Issue 1105: the record of the build, written last, so only an
+    // environment built to the end has one; a build of the dependencies
+    // alone writes none.
+
+    if !args.deps_only {
+        let kind = if args.deployment {
+            muru_provision::record::Kind::Deployment
+        } else {
+            muru_provision::record::Kind::Development
+        };
+
+        record(&environment, kind, &project, runtime_dir)?;
+    }
+
+    Ok(())
+}
+
+/// Write the record of a build of `project` into `environment`, saying
+/// where it went.
+fn record(
+    environment: &Path,
+    kind: muru_provision::record::Kind,
+    project: &Path,
+    runtime_dir: Option<&Path>,
+) -> anyhow::Result<()> {
+    let record = muru_provision::Record::new(kind, &version(), project, runtime_dir);
+
+    record.write(environment).with_context(|| {
+        format!(
+            "writing {}",
+            muru_provision::record::path(environment).display()
+        )
+    })?;
+
+    println!(
+        "muru: recorded the build in {}",
+        muru_provision::record::path(environment).display()
+    );
     Ok(())
 }
 
@@ -463,4 +565,93 @@ fn build_line(line: &str) {
         "muru",
         format_args!("{line}"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::python_for_uv;
+
+    #[test]
+    fn uv_sync_is_given_the_build_with_the_gil_when_uv_finds_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+
+        // A uv that has a build with the GIL of 3.15 alone, written by a
+        // shell rather than by this process (issue 1139): a test on
+        // another thread that forks while this process holds the file
+        // open for writing keeps it open in its child until that child
+        // execs, and running the script then fails with ETXTBSY.
+
+        let fake = dir.path().join("uv");
+        let script = "#!/bin/sh\ncase \"$*\" in\n*'python find 3.15+gil'*) echo /opt/python3.15;;\n\
+             *'python find'*) echo 'error: No interpreter found' >&2; exit 2;;\nesac\n";
+
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && /bin/chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&fake)
+            .arg(script)
+            .status()
+            .unwrap();
+
+        assert!(
+            written.success(),
+            "writing the fake uv at {}",
+            fake.display()
+        );
+        let uv = muru_provision::Uv::find(Some(&fake)).unwrap();
+        let uv = Some(&uv);
+
+        // Issue 1113: nothing given and no pin, nothing; requires-python
+        // is never given, so an environment that meets it is kept.
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = \"shop\"\nrequires-python = \">=3.12\"\n",
+        )
+        .unwrap();
+        assert_eq!(python_for_uv(None, None, &project, uv), None);
+
+        // A pin that names no build, with the build with the GIL here.
+
+        std::fs::write(project.join(".python-version"), "3.15\n").unwrap();
+        assert_eq!(
+            python_for_uv(None, None, &project, uv).as_deref(),
+            Some("3.15+gil")
+        );
+
+        // Without one here, a pin is left to uv and a request given as
+        // it is, which uv may download.
+
+        std::fs::write(project.join(".python-version"), "3.14\n").unwrap();
+        assert_eq!(python_for_uv(None, None, &project, uv), None);
+        assert_eq!(
+            python_for_uv(None, Some("3.14"), &project, uv).as_deref(),
+            Some("3.14")
+        );
+        assert_eq!(
+            python_for_uv(Some("3.15"), None, &project, None).as_deref(),
+            Some("3.15")
+        );
+
+        // What is given wins, a build named as it is and a path made the
+        // project's.
+
+        assert_eq!(
+            python_for_uv(Some("3.15"), Some("3.14"), &project, uv).as_deref(),
+            Some("3.15+gil")
+        );
+        assert_eq!(
+            python_for_uv(Some("3.15t"), None, &project, uv).as_deref(),
+            Some("3.15t")
+        );
+        assert_eq!(
+            python_for_uv(Some("env/bin/python"), None, &project, uv),
+            Some(project.join("env/bin/python").display().to_string())
+        );
+    }
 }

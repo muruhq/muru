@@ -70,7 +70,7 @@ async fn connect_unix(socket: &Path) -> anyhow::Result<AdminClient<Channel>> {
     }
 
     if found.is_err() {
-        anyhow::bail!(nothing_listening(&socket));
+        anyhow::bail!(NothingListening { socket });
     }
 
     // The URI is required by the channel but never used: the connector
@@ -91,7 +91,9 @@ async fn connect_unix(socket: &Path) -> anyhow::Result<AdminClient<Channel>> {
             if caused_by(&error, std::io::ErrorKind::PermissionDenied) {
                 anyhow::anyhow!(permission_denied(&socket))
             } else if caused_by(&error, std::io::ErrorKind::ConnectionRefused) {
-                anyhow::anyhow!(nothing_listening(&socket))
+                anyhow::Error::new(NothingListening {
+                    socket: socket.clone(),
+                })
             } else {
                 anyhow::Error::from(error)
             }
@@ -118,13 +120,18 @@ fn caused_by(error: &(dyn std::error::Error + 'static), kind: std::io::ErrorKind
     })
 }
 
-/// What to say when no daemon or development run is at the admin socket.
-fn nothing_listening(socket: &Path) -> String {
-    format!(
-        "nothing is listening at {}: no daemon (muructl daemon start, or muructl up) and no \
-         development run (muructl run)",
-        socket.display()
-    )
+/// No daemon or development run is at the admin socket. An error of its
+/// own, so that a command run inside an instance whose daemon has
+/// detached can say that instead (issue 1029).
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "nothing is listening at {}: no daemon (muructl daemon start, or muructl up) and no \
+     development run (muructl run)",
+    .socket.display()
+)]
+pub struct NothingListening {
+    /// The admin socket nothing listens at.
+    pub socket: PathBuf,
 }
 
 /// What to say when the admin socket may not be used: the socket and who
@@ -164,7 +171,14 @@ mod tests {
         let error = connect(&Endpoint::unix(&path))
             .await
             .expect_err("nothing is listening");
-        assert_eq!(error.to_string(), nothing_listening(&path));
+        assert_eq!(
+            error.to_string(),
+            NothingListening {
+                socket: path.clone()
+            }
+            .to_string()
+        );
+        assert!(error.downcast_ref::<NothingListening>().is_some());
     }
 
     #[tokio::test]

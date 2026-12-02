@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import textwrap
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,12 @@ class Clock:
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
+    def rest(self, stop: threading.Event, seconds: float) -> bool:
+        """Stand in for the wait between a profile's rounds."""
+
+        self.sleep(seconds)
+        return stop.is_set()
+
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
@@ -92,6 +99,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
 
     clock = Clock()
     monkeypatch.setattr(_outside, "time", clock)
+    monkeypatch.setattr(_outside, "_rest", clock.rest)
     return clock
 
 
@@ -329,3 +337,142 @@ def test_the_loop_thread_tells_the_runtime_its_name(
     loop.stop()
 
     assert ("muru-loop", "muru-loop") in named
+
+
+# Issue 1066: a profile sampled on a thread of the host's is paused around
+# every fork and carries on after it, until a fail-safe ends it early.
+
+
+def eventually(condition: Any, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+
+        time.sleep(0.001)
+
+    return False
+
+
+def paused_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pids: list[int] | None = None
+) -> tuple[_outside.Profile, list[float], list[dict[int, dict[str, Any]]]]:
+    """A profile of ten seconds by a clock the test moves, sampling on a thread."""
+
+    trace = busy_in_summarise(tmp_path)
+    monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([], trace))
+    now = [0.0]
+    done: list[dict[int, dict[str, Any]]] = []
+    profile = _outside.Profile(
+        pids or [1], 10.0, 0.001, {}, str(tmp_path / "proc"), done.append, lambda: now[0]
+    )
+    return profile, now, done
+
+
+def test_a_paused_profile_carries_on_with_its_state_until_the_first_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile, now, done = paused_profile(monkeypatch, tmp_path)
+    profile.start()
+    assert eventually(lambda: profile.rounds[1] > 0)
+
+    # Paused, its thread has gone and nothing is sampled.
+
+    profile.pause()
+    assert profile.thread is None and not any(
+        thread.name == "muru-profile" for thread in threading.enumerate()
+    )
+    rounds = profile.rounds[1]
+    time.sleep(0.02)
+    assert profile.rounds[1] == rounds
+
+    # A second later it carries on, on a new thread, with what it had.
+
+    now[0] = 1.0
+    profile.resume()
+    assert profile.thread is not None and profile.thread.is_alive()
+    assert eventually(lambda: profile.rounds[1] > rounds)
+    assert not done
+
+    # It ends at the deadline it was given at the start.
+
+    now[0] = 10.0
+    assert eventually(lambda: bool(done))
+    result = done[0][1]["result"]
+    assert result["pauses"] == 1 and result["paused_ms"] == 1000
+    assert result["sampled_ms"] == 9000 and result["incomplete"] is False
+    assert "reason" not in result and result["rounds"] > rounds
+
+
+def test_a_profile_paused_more_than_ten_times_ends_early(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile, now, done = paused_profile(monkeypatch, tmp_path)
+    profile.start()
+    now[0] = 3.0
+
+    for _ in range(_outside.MAX_PAUSES):
+        profile.pause()
+        profile.resume()
+
+    assert not done and profile.thread is not None
+
+    profile.pause()
+    profile.resume()
+    assert profile.thread is None
+    result = done[0][1]["result"]
+    assert result["incomplete"] is True and result["reason"] == "interrupted by worker replacements"
+    assert result["pauses"] == 11 and result["sampled_ms"] == 3000
+
+
+def test_a_profile_paused_for_more_than_a_quarter_of_its_time_ends_early(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile, now, done = paused_profile(monkeypatch, tmp_path)
+    profile.start()
+    now[0] = 1.0
+    profile.pause()
+    now[0] = 3.5
+    profile.resume()
+
+    # Two and a half seconds of ten is not more than a quarter.
+
+    assert not done
+    now[0] = 4.0
+    profile.pause()
+    now[0] = 4.1
+    profile.resume()
+    result = done[0][1]["result"]
+    assert result["incomplete"] is True and result["pauses"] == 2
+    assert result["paused_ms"] == 2600 and result["sampled_ms"] == 1500
+
+
+def test_a_stop_waits_for_one_read_at_most(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    profile, _now, done = paused_profile(monkeypatch, tmp_path, [1, 2])
+    first = profile.unwinders[1]
+    reading = first.get_stack_trace
+
+    def read_then_stop() -> Any:
+        profile.stop.set()
+        return reading()
+
+    first.get_stack_trace = read_then_stop
+    profile.run()
+    assert profile.rounds == {1: 1} and not done
+
+
+def test_a_worker_added_to_a_profile_is_sampled_and_reported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profile, now, done = paused_profile(monkeypatch, tmp_path)
+    profile.start()
+    assert profile.add(2)
+    assert eventually(lambda: profile.rounds[2] > 0)
+    now[0] = 10.0
+    assert eventually(lambda: bool(done))
+    assert sorted(done[0]) == [1, 2] and done[0][2]["ok"]
+
+    # Once it has ended, no worker joins it.
+
+    assert not profile.add(3)

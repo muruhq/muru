@@ -64,6 +64,23 @@ pub enum Action {
         /// The uploads part, or none for `uploads` in the data directory.
         uploads_dir: Option<String>,
     },
+    /// Set where the application's named places are (issue 1030), for
+    /// the releases started after it.
+    SetAppPlaces {
+        /// The application.
+        app: String,
+        /// The bindings, each an absolute path or a place reference;
+        /// empty for none.
+        places: BTreeMap<String, muru_config::places::Binding>,
+    },
+    /// Set the values of the application's named values (issue 1042),
+    /// for the processes started after it.
+    SetAppVars {
+        /// The application.
+        app: String,
+        /// The values, each as written; empty for none.
+        vars: BTreeMap<String, String>,
+    },
     /// Set the application's own access log choice (section 11.2).
     SetAppAccessLog {
         /// The application.
@@ -263,6 +280,8 @@ impl Action {
             Action::SetAppIdentity { .. } => "set-identity",
             Action::SetAppPriority { .. } => "set-priority",
             Action::SetAppData { .. } => "set-data",
+            Action::SetAppPlaces { .. } => "set-places",
+            Action::SetAppVars { .. } => "set-vars",
             Action::SetAppAccessLog { .. } => "set-access-log",
             Action::SetAppSettings { .. } => "set-settings",
             Action::Deploy { .. } => "deploy",
@@ -304,6 +323,8 @@ impl Action {
             | Action::SetAppIdentity { .. }
             | Action::SetAppPriority { .. }
             | Action::SetAppData { .. }
+            | Action::SetAppPlaces { .. }
+            | Action::SetAppVars { .. }
             | Action::Deploy { .. } => Phase::Prepare,
             Action::RemoveRelease { .. } | Action::RemoveApp { .. } => Phase::Finish,
             _ => Phase::Commit,
@@ -361,6 +382,8 @@ impl Change {
             | Action::SetAppIdentity { app, .. }
             | Action::SetAppPriority { app, .. }
             | Action::SetAppData { app, .. }
+            | Action::SetAppPlaces { app, .. }
+            | Action::SetAppVars { app, .. }
             | Action::SetAppAccessLog { app, .. }
             | Action::SetAppSettings { app, .. } => app.clone(),
             Action::Deploy { app, id, .. }
@@ -669,6 +692,8 @@ pub fn plan_declared(
             prune: prune.any(),
             hold,
             services: defined.services,
+            places: &defined.places,
+            vars: &defined.vars,
         };
         promotions.extend(plan_app(
             store,
@@ -699,7 +724,7 @@ pub fn plan_declared(
     }
 
     plan_hosts(store, document, &defined.rate_limits, &mut plan);
-    plan_upstreams(store, document, &mut plan);
+    plan_upstreams(store, document, &defined.places, &mut plan);
     plan_services(store, document, defined.services, &mut plan);
     plan_routes(store, document, defined, &mut plan);
     plan_overlays(store, document, defined, prune.any(), &mut plan);
@@ -727,11 +752,37 @@ pub fn plan_declared(
 /// How an apply runs: whether it prunes, and whether it holds every
 /// release it adds.
 #[derive(Debug, Clone, Copy)]
-struct Applying {
+struct Applying<'a> {
     prune: bool,
     hold: bool,
     /// Which services the node runs.
     services: muru_config::ServicesAccepted,
+    /// The daemon's machine-wide named places (issue 1030).
+    places: &'a BTreeMap<String, muru_config::places::Named>,
+    /// The names of its machine-wide named values (issue 1042).
+    vars: &'a BTreeSet<String>,
+}
+
+/// Issue 1054: the releases of `app` that run and take a change to its
+/// places or vars when their processes next start, as a plan's change
+/// says it; nothing when none runs.
+fn taken_by(store: &Store, app: &str) -> String {
+    let running: Vec<String> = store
+        .releases(Some(app))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| release.state.is_running())
+        .map(|release| format!("{app}@{}", release.id))
+        .collect();
+
+    match running.as_slice() {
+        [] => String::new(),
+        [one] => format!("; {one} takes it when its processes next start"),
+        [rest @ .., last] => format!(
+            "; {} and {last} take it when their processes next start",
+            rest.join(", ")
+        ),
+    }
 }
 
 /// The changes one application's table implies, and the promotion its
@@ -742,7 +793,7 @@ fn plan_app(
     store: &Store,
     name: &str,
     app: &AppTable,
-    applying: Applying,
+    applying: Applying<'_>,
     named: &BTreeSet<(String, String)>,
     plan: &mut Plan,
     provisioning: &crate::provision::Provisioning,
@@ -889,6 +940,87 @@ fn plan_app(
         });
     }
 
+    // Issue 1030: where the application's named places are, which the
+    // releases started after the apply use. muructl apply has made a
+    // relative path absolute, from the applied file's directory.
+
+    let mut bound = muru_config::places::Bindings::new();
+
+    if let Err(error) = muru_config::places::bind(
+        &mut bound,
+        &app.places,
+        Path::new("/"),
+        &format!("[app.{name}.places]"),
+        muru_config::places::Paths::Any,
+    ) {
+        plan.errors.push(error);
+        return None;
+    }
+
+    if let Some((place, binding)) = app.places.iter().find(|(_, binding)| {
+        muru_config::places::reference(binding.path()).is_none()
+            && !Path::new(binding.path()).is_absolute()
+    }) {
+        plan.errors.push(format!(
+            "[app.{name}.places] place {place}: {:?} must be an absolute path or a place \
+             reference",
+            binding.path()
+        ));
+        return None;
+    }
+
+    if stored
+        .as_ref()
+        .map_or(!app.places.is_empty(), |stored| stored.places != app.places)
+    {
+        plan.changes.push(Change {
+            action: Action::SetAppPlaces {
+                app: name.to_owned(),
+                places: app.places.clone(),
+            },
+            detail: if app.places.is_empty() {
+                "no places bound".to_owned()
+            } else {
+                app.places
+                    .iter()
+                    .map(|(place, binding)| format!("{place} at {}", binding.path()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } + &taken_by(store, name),
+        });
+    }
+
+    // Issue 1042: the values of the application's named values, which
+    // the processes started after the apply use.
+
+    let mut set = muru_config::vars::Settings::new();
+
+    if let Err(error) = muru_config::vars::set(&mut set, &app.vars, &format!("[app.{name}.vars]")) {
+        plan.errors.push(error);
+        return None;
+    }
+
+    if stored
+        .as_ref()
+        .map_or(!app.vars.is_empty(), |stored| stored.vars != app.vars)
+    {
+        plan.changes.push(Change {
+            action: Action::SetAppVars {
+                app: name.to_owned(),
+                vars: app.vars.clone(),
+            },
+            detail: if app.vars.is_empty() {
+                "no vars set".to_owned()
+            } else {
+                app.vars
+                    .iter()
+                    .map(|(var, value)| format!("{var} = {value:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } + &taken_by(store, name),
+        });
+    }
+
     // Section 11.2: the application's own access log choice.
 
     let access_log = crate::model::AccessLogSpec::from_table(app);
@@ -1014,6 +1146,98 @@ fn plan_app(
     }
 
     deploys.sort_by_key(|(id, _)| release_order(id));
+
+    // Issue 1030: a bound place that no release of the application
+    // declares or uses is a misspelling. Every release counts, those the
+    // daemon has and those the files add, so that a binding an older
+    // release still needs does not block a newer one that has dropped
+    // the place; with no release at all there is nothing to compare.
+
+    let kept: Vec<(String, ReleaseSpec)> = store
+        .releases(Some(name))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|release| (release.id, release.spec))
+        .collect();
+    let releases: Vec<&(String, ReleaseSpec)> = kept.iter().chain(&deploys).collect();
+    let specs: Vec<&ReleaseSpec> = releases.iter().map(|(_, spec)| spec).collect();
+
+    // The same holds for a var the table sets (issue 1042), and the
+    // checks are one for both kinds of name (`muru_config::named`).
+
+    use muru_config::named::{Need, first_unused, needed};
+    use muru_config::places::PlaceKind;
+    use muru_config::vars::VarKind;
+
+    if !specs.is_empty() {
+        let places: Vec<_> = specs.iter().map(|spec| &spec.places).collect();
+        let used = specs.iter().flat_map(|spec| crate::places::uses(spec));
+
+        if let Some(refusal) =
+            first_unused::<PlaceKind<'_>>(&bound, &places, used.map(|(_, place)| place))
+        {
+            plan.errors.push(format!("[app.{name}.places]: {refusal}"));
+            return None;
+        }
+
+        let vars: Vec<_> = specs.iter().map(|spec| &spec.vars).collect();
+        let used = specs.iter().flat_map(|spec| crate::places::var_uses(spec));
+
+        if let Some(refusal) = first_unused::<VarKind<'_>>(&set, &vars, used.map(|(_, var)| var)) {
+            plan.errors.push(format!("[app.{name}.vars]: {refusal}"));
+            return None;
+        }
+    }
+
+    // The table states the bindings in full, so one a file leaves out
+    // goes. A place a release declares with no default must still be
+    // bound, here or machine-wide, or the release could not start again,
+    // and likewise a place the release's settings name and its source
+    // does not declare, which only a binding defines. A var is held to
+    // the same.
+
+    for (id, spec) in &releases {
+        let place_given =
+            |place: &str| bound.contains_key(place) || applying.places.contains_key(place);
+
+        let refusal =
+            match needed::<PlaceKind<'_>>(&spec.places, &crate::places::uses(spec), &place_given) {
+                Some(Need::Unset(place)) => Some(format!(
+                    "place {place} has no directory: bind it with {}",
+                    crate::places::how_to_bind(name, &place)
+                )),
+                Some(Need::Undeclared(setting, place)) => Some(format!(
+                    "{setting}: place {place:?} is not declared; bind it with {}",
+                    crate::places::how_to_bind(name, &place)
+                )),
+                None => None,
+            };
+
+        if let Some(refusal) = refusal {
+            plan.errors.push(format!("{name}@{id}: {refusal}"));
+            return None;
+        }
+
+        let var_given = |var: &str| set.contains_key(var) || applying.vars.contains(var);
+
+        let refusal =
+            match needed::<VarKind<'_>>(&spec.vars, &crate::places::var_uses(spec), &var_given) {
+                Some(Need::Unset(var)) => Some(format!(
+                    "var {var} has no value: set it with {}",
+                    crate::places::how_to_set(name, &var)
+                )),
+                Some(Need::Undeclared(setting, var)) => Some(format!(
+                    "{setting}: var {var:?} is not declared; set it with {}",
+                    crate::places::how_to_set(name, &var)
+                )),
+                None => None,
+            };
+
+        if let Some(refusal) = refusal {
+            plan.errors.push(format!("{name}@{id}: {refusal}"));
+            return None;
+        }
+    }
 
     // Section 10.4: the release that serves, which `serving` names, else
     // the one release the apply adds, unless `--hold` holds them all. An
@@ -1250,6 +1474,11 @@ pub struct Defined {
     pub budget: crate::budget::View,
     /// `[daemon] services`: which services the node runs (issue 1009).
     pub services: muru_config::ServicesAccepted,
+    /// The machine-wide named places an upstream's roots may name (issue
+    /// 1030), resolved.
+    pub places: BTreeMap<String, muru_config::places::Named>,
+    /// The names of the machine-wide named values (issue 1042).
+    pub vars: BTreeSet<String>,
 }
 
 /// The refusal of a release that declares services on a node that
@@ -2803,7 +3032,12 @@ fn plan_services(
     }
 }
 
-fn plan_upstreams(store: &Store, document: &Document, plan: &mut Plan) {
+fn plan_upstreams(
+    store: &Store,
+    document: &Document,
+    places: &BTreeMap<String, muru_config::places::Named>,
+    plan: &mut Plan,
+) {
     let stored: BTreeMap<String, UpstreamTable> =
         store.upstreams().unwrap_or_default().into_iter().collect();
 
@@ -2819,6 +3053,17 @@ fn plan_upstreams(store: &Store, document: &Document, plan: &mut Plan) {
         if let Err(error) = muru_config::check_upstream(upstream) {
             plan.errors.push(format!("upstream {name}: {error}"));
             valid = false;
+        }
+
+        // Issue 1030: a root that names a place names one of the
+        // daemon's machine-wide ones.
+
+        for root in &upstream.sendfile_roots {
+            if valid && let Err(error) = muru_config::upstream_root(root, places) {
+                plan.errors
+                    .push(format!("upstream {name}: sendfile_roots: {error}"));
+                valid = false;
+            }
         }
 
         if let Some(ca) = upstream.tls.as_ref().and_then(|tls| tls.ca.as_deref())
@@ -3389,6 +3634,8 @@ pub fn export(store: &Store, app: Option<&str>) -> Result<Document, StoreError> 
             data_dir: app.data_dir.clone(),
             media_dir: app.media_dir.clone(),
             uploads_dir: app.uploads_dir.clone(),
+            places: app.places.clone(),
+            vars: app.vars.clone(),
             ..AppTable::default()
         };
         app.settings.write_table(&mut table);
@@ -4341,6 +4588,7 @@ fn resolve_settings(
             hard_drain_grace_ms: parse(own.hard_drain_grace.as_ref(), "hard_drain_grace")?,
             loop_stall_timeout_ms: parse(own.loop_stall_timeout.as_ref(), "loop_stall_timeout")?,
             gil_stall_timeout_ms: parse(own.gil_stall_timeout.as_ref(), "gil_stall_timeout")?,
+            start_timeout_ms: parse(own.start_timeout.as_ref(), "start_timeout")?,
         };
 
         // Section 7.7: the group's own recycling, the release's when it
@@ -4440,8 +4688,7 @@ fn resolve_settings(
         .sendfile_header
         .clone()
         .or_else(|| table.sendfile_header.clone());
-    muru_config::check_sendfile(&sendfile_roots, sendfile_header.as_deref())?;
-    muru_config::check_sendfile_dirs(&sendfile_roots, &source)?;
+    muru_config::check_release_sendfile(&sendfile_roots, sendfile_header.as_deref(), &source)?;
 
     // Section 6.13: the origins gRPC-Web answers with CORS, likewise.
 
@@ -4463,8 +4710,7 @@ fn resolve_settings(
             .sendfile_header
             .clone()
             .or_else(|| sendfile_header.clone());
-        muru_config::check_sendfile(&mount_roots, mount_header.as_deref())
-            .and_then(|()| muru_config::check_sendfile_dirs(&mount_roots, &source))
+        muru_config::check_release_sendfile(&mount_roots, mount_header.as_deref(), &source)
             .map_err(|error| format!("mount {name}: {error}"))?;
 
         // Section 4.10: a mount's redirect settings, with the release's
@@ -4570,6 +4816,12 @@ fn resolve_settings(
             "gil_stall_timeout",
         )?
         .unwrap_or_else(|| crate::model::WorkerTimeouts::default().gil_stall_timeout_ms),
+        start_timeout_ms: duration_ms(
+            request.start_timeout_ms,
+            table_timeouts.start_timeout.as_ref(),
+            "start_timeout",
+        )?
+        .unwrap_or_else(|| crate::model::WorkerTimeouts::default().start_timeout_ms),
     };
 
     if max_lifetime_ms == Some(0) {
@@ -4658,12 +4910,9 @@ fn resolve_settings(
 
     let (env, env_layers) = resolve_env_specs(
         &table.env,
-        if tables.declared {
-            "the release table"
-        } else {
-            "[tool.muru.env]"
-        },
+        "[tool.muru.env]",
         &request.env,
+        request_env_layer(tables.declared),
     )?;
 
     if request.max_requests == Some(0)
@@ -4728,6 +4977,21 @@ fn resolve_settings(
 
     let commands = resolve_commands(tables.commands.unwrap_or(&table.commands))?;
     let services = resolve_services(tables.services.unwrap_or(&table.services))?;
+
+    // Issue 1053: where the command lines were written, which a dry run
+    // shows beside them.
+
+    for (key, declared) in [
+        ("commands", tables.commands.is_some()),
+        ("services", tables.services.is_some()),
+    ] {
+        let layer = match declared {
+            true => "the release table".to_owned(),
+            false => format!("[tool.muru.{key}]"),
+        };
+
+        layers.0.insert(key.to_owned(), layer);
+    }
 
     // Section 6.15: the instrumentation list is a table, so it comes from
     // the declaration, else the source, never the release before.
@@ -4822,8 +5086,16 @@ fn resolve_settings(
         "the release",
     )?;
 
+    // Issue 1030: the places the project declares travel with the
+    // release, each default resolved against its own source at a start.
+
+    muru_config::places::check_declarations(&table.places)?;
+    muru_config::vars::check_declarations(&table.vars)?;
+
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        places: table.places.clone(),
+        vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
         source,
         entrypoint,
@@ -4900,8 +5172,9 @@ pub fn resolve_services(
 /// Section 9.12: a release's commands from their tables, checked: a
 /// valid name, `run` or `call` but not both, a timeout that parses, and
 /// inputs with names Python accepts as keywords, patterns that compile,
-/// no default where one is required or secret, and every placeholder an
-/// input, a secret one only in `env`, where no command line shows it.
+/// no default where one is required or secret, and every
+/// `${input:NAME}` and `input = "NAME"` a declared input, a secret one
+/// only as a whole value of `env`, where no command line shows it.
 pub fn resolve_commands(
     tables: &BTreeMap<String, muru_config::CommandTable>,
 ) -> Result<Vec<crate::model::CommandSpec>, String> {
@@ -4985,26 +5258,46 @@ pub fn resolve_commands(
             });
         }
 
-        // Every placeholder names an input; a secret's value goes only
-        // into the environment.
+        // Every argument is a template (section 8.7.2, issue 1039), and
+        // each input it names is one the command declares. A secret's
+        // value goes only into the environment, as a whole value.
+
+        use muru_config::templates::Scope;
 
         let input = |name: &str| inputs.iter().find(|input| input.name == name);
 
-        for argument in &table.run {
-            for placeholder in crate::commands::placeholders(argument)
-                .map_err(|error| format!("{what}: run: {error}"))?
-            {
-                match input(&placeholder) {
-                    None => return Err(format!("{what}: run: {{{placeholder}}} names no input")),
+        let named = |key: &str, template: &muru_config::templates::Template| {
+            for (_, name) in template.own() {
+                match input(name) {
+                    None => {
+                        return Err(format!(
+                            "{what}: {key}: ${{input:{name}}} names no input of the command"
+                        ));
+                    }
                     Some(input) if input.secret => {
                         return Err(format!(
-                            "{what}: run: the secret input {placeholder} goes in env, where no command line shows it"
+                            "{what}: {key}: the secret input {name} is given whole, as an env \
+                             value written {{ input = \"{name}\" }}, where no command line and \
+                             no other value shows it"
                         ));
                     }
                     Some(_) => {}
                 }
             }
+
+            Ok(())
+        };
+
+        for template in muru_config::templates::check_arguments(Scope::COMMAND, "run", &table.run)
+            .map_err(|error| format!("{what}: {error}"))?
+        {
+            named("run", &template)?;
         }
+
+        // Its own variables take every form an `env` table does (issue
+        // 1034), and an input's value as a form of its own.
+
+        let mut env = Vec::with_capacity(table.env.len());
 
         for (variable, value) in &table.env {
             if !crate::model::valid_env_name(variable) || variable.starts_with("MURU_") {
@@ -5013,16 +5306,34 @@ pub fn resolve_commands(
                 ));
             }
 
-            for placeholder in crate::commands::placeholders(value)
-                .map_err(|error| format!("{what}: env.{variable}: {error}"))?
-            {
-                if input(&placeholder).is_none() {
+            let spec = env_spec_from_table(Scope::COMMAND, variable, value)
+                .map_err(|error| format!("{what}: {error}"))?;
+
+            match value {
+                muru_config::EnvValue::Template(value) => {
+                    let template =
+                        muru_config::check_env_template(Scope::COMMAND, variable, &value.template)
+                            .map_err(|error| format!("{what}: {error}"))?;
+
+                    named(&format!("env.{variable}"), &template)?;
+                }
+                muru_config::EnvValue::Input(value) if input(&value.input).is_none() => {
                     return Err(format!(
-                        "{what}: env.{variable}: {{{placeholder}}} names no input"
+                        "{what}: env.{variable}: input = {:?} names no input of the command",
+                        value.input
                     ));
                 }
+                _ => {}
             }
+
+            env.push(spec);
         }
+
+        muru_config::templates::check(
+            Scope::COMMAND,
+            &crate::commands::declared_env(&env, &inputs),
+        )
+        .map_err(|error| format!("{what}: {error}"))?;
 
         let timeout_ms = table
             .timeout
@@ -5088,7 +5399,7 @@ pub fn resolve_commands(
             description: table.description.clone().unwrap_or_default(),
             run: table.run.clone(),
             call,
-            env: table.env.clone().into_iter().collect(),
+            env,
             inputs,
             timeout_ms,
             stop_timeout_ms,
@@ -5210,7 +5521,7 @@ fn commands_table_from(
                 description: (!command.description.is_empty()).then(|| command.description.clone()),
                 run: command.run.clone(),
                 call: command.call.clone(),
-                env: command.env.iter().cloned().collect(),
+                env: env_table_from(&command.env),
                 inputs: command
                     .inputs
                     .iter()
@@ -5573,6 +5884,14 @@ fn resolve_layers(
             ),
         ),
         (
+            "timeouts.start_timeout",
+            layer(
+                request.start_timeout_ms.is_some(),
+                timeouts.start_timeout.is_some(),
+                declared,
+            ),
+        ),
+        (
             "memory.measure",
             layer(
                 !request.memory_measure.is_empty(),
@@ -5701,6 +6020,10 @@ pub fn release_settings(spec: &ReleaseSpec) -> Vec<(&'static str, String)> {
         (
             "timeouts.gil_stall_timeout",
             format_ms(spec.timeouts.gil_stall_timeout_ms),
+        ),
+        (
+            "timeouts.start_timeout",
+            format_ms(spec.timeouts.start_timeout_ms),
         ),
         ("memory.measure", spec.memory.measure.to_string()),
         (
@@ -5951,7 +6274,7 @@ fn resolve_static_dirs(
     request: &[pb::StaticDir],
     source: &Path,
 ) -> Result<Vec<StaticSpec>, String> {
-    muru_config::check_static(table)?;
+    muru_config::check_release_static(table, source)?;
     let mut by_path: BTreeMap<String, StaticSpec> = BTreeMap::new();
 
     for entry in table {
@@ -5964,7 +6287,7 @@ fn resolve_static_dirs(
             dir: entry.dir.clone(),
             ..Default::default()
         };
-        muru_config::check_static(std::slice::from_ref(&table_entry))?;
+        muru_config::check_release_static(std::slice::from_ref(&table_entry), source)?;
         by_path.insert(prefix_key(&entry.path), static_spec(&table_entry, source)?);
     }
 
@@ -5973,10 +6296,22 @@ fn resolve_static_dirs(
 
 /// A directory in the source as a release records it: relative, with
 /// `.` left out, so `./assets`, `assets/` and `source:assets` are one.
+/// What reaches here was read by `Place::parse`, which refuses a path
+/// that leaves the source or is absolute (issue 1027), so there is no
+/// other component to leave out.
 fn in_source(within: &str) -> PathBuf {
+    use std::path::Component;
+
+    debug_assert!(
+        Path::new(within)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir)),
+        "{within:?} is not a directory in the source"
+    );
+
     Path::new(within)
         .components()
-        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .filter(|component| matches!(component, Component::Normal(_)))
         .collect()
 }
 
@@ -6004,9 +6339,11 @@ fn prefix_key(path: &str) -> String {
 /// is not checked: the application fills it. One in the source, written
 /// `source:SUBDIR` or as a relative path (issue 900), is kept by its
 /// place too, so the release's own source is what it names, and is
-/// checked to be a directory there.
+/// checked to be a directory there. One in a named place (issue 1030) is
+/// kept by the place's name and resolved when the release runs, as its
+/// binding may change; an absolute path is refused by the parse.
 fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSpec, String> {
-    let place = muru_config::places::Place::parse(&entry.dir)
+    let place = muru_config::places::Place::parse_in(&entry.dir, Some(source))
         .map_err(|error| format!("static {}: {error}", entry.path))?;
 
     let (dir, within) = match (place, place.in_source()) {
@@ -6016,6 +6353,10 @@ fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSp
         (muru_config::places::Place::Static(rest), _) => {
             (PathBuf::from(rest), Some(crate::model::Within::Static))
         }
+        (muru_config::places::Place::Named(place, rest), _) => (
+            PathBuf::from(rest),
+            Some(crate::model::Within::Place(place.to_owned())),
+        ),
         (_, Some(within)) => {
             let dir = in_source(within);
 
@@ -6030,17 +6371,12 @@ fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSp
             (dir, Some(crate::model::Within::Source))
         }
         (_, None) => {
-            let dir = PathBuf::from(&entry.dir);
+            // What is left is data: or uploads:, which the parse refused.
 
-            if !dir.is_dir() {
-                return Err(format!(
-                    "static {}: {} is not a directory",
-                    entry.path,
-                    dir.display()
-                ));
-            }
-
-            (dir, None)
+            return Err(format!(
+                "static {}: {:?} names no directory to serve",
+                entry.path, entry.dir
+            ));
         }
     };
 
@@ -6069,44 +6405,50 @@ fn static_spec(entry: &muru_config::StaticDir, source: &Path) -> Result<StaticSp
 /// Section 10.8: the environment, the table's entries with the
 /// request's over them, references kept as references.
 /// The release's variables, by name: its table's, then the request's,
-/// each with the layer it came from under `env.NAME` (section 3.3).
+/// each with the layer it came from under `env.NAME` (section 3.3). A
+/// template that refers to its own variable keeps the entry it is laid
+/// over (section 8.7.1), and the templates are checked together: none
+/// refers to a secret, and none is in a cycle.
 fn resolve_env_specs(
     table: &BTreeMap<String, muru_config::EnvValue>,
     table_layer: &str,
     request: &[pb::EnvEntry],
+    request_layer: &str,
 ) -> Result<(Vec<EnvSpec>, BTreeMap<String, String>), String> {
     let mut env_table: BTreeMap<String, EnvSpec> = BTreeMap::new();
     let mut layers: BTreeMap<String, String> = BTreeMap::new();
 
     for (name, value) in table {
-        env_table.insert(name.clone(), env_spec_from_table(name, value)?);
+        env_table.insert(
+            name.clone(),
+            env_spec_from_table(muru_config::templates::Scope::ENV, name, value)?,
+        );
         layers.insert(env_layer(name), table_layer.to_owned());
     }
 
     for entry in request {
-        muru_config::check_env_name(&entry.name)?;
-
-        if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
-            return Err(format!(
-                "env {}: a secret needs both a store and a key",
-                entry.name
-            ));
-        }
-
-        env_table.insert(
-            entry.name.clone(),
-            EnvSpec {
-                name: entry.name.clone(),
-                value: entry.secret_store.is_empty().then(|| entry.value.clone()),
-                secret_store: (!entry.secret_store.is_empty()).then(|| entry.secret_store.clone()),
-                secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
-                as_file: entry.as_file && !entry.secret_store.is_empty(),
-            },
-        );
-        layers.insert(env_layer(&entry.name), "--env".to_owned());
+        let lower = env_table.remove(&entry.name);
+        env_table.insert(entry.name.clone(), EnvSpec::from_entry(entry)?.over(lower));
+        layers.insert(env_layer(&entry.name), request_layer.to_owned());
     }
 
-    Ok((env_table.into_values().collect(), layers))
+    let env: Vec<EnvSpec> = env_table.into_values().collect();
+    muru_config::templates::check(
+        muru_config::templates::Scope::ENV,
+        &EnvSpec::declared_env(&env),
+    )?;
+
+    Ok((env, layers))
+}
+
+/// The layer of a variable the request gives (issue 1035): a declared
+/// release's own table, else a deploy's `--env`.
+fn request_env_layer(declared: bool) -> &'static str {
+    if declared {
+        "the release table"
+    } else {
+        "--env"
+    }
 }
 
 /// The key a variable's layer is recorded under (section 3.3).
@@ -6330,7 +6672,8 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         || request.websocket_drain_grace_ms.is_some()
         || request.exit_grace_ms.is_some()
         || request.loop_stall_timeout_ms.is_some()
-        || request.gil_stall_timeout_ms.is_some();
+        || request.gil_stall_timeout_ms.is_some()
+        || request.start_timeout_ms.is_some();
     let memory_given = !request.memory_measure.is_empty()
         || request.memory_soft_limit.is_some()
         || request.memory_soft_for_ms.is_some()
@@ -6397,6 +6740,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             exit_grace: request.exit_grace_ms.map(format_ms),
             loop_stall_timeout: request.loop_stall_timeout_ms.map(format_ms),
             gil_stall_timeout: request.gil_stall_timeout_ms.map(format_ms),
+            start_timeout: request.start_timeout_ms.map(format_ms),
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
@@ -6491,14 +6835,28 @@ fn resolve_http_spec(
         ..crate::model::MemoryPolicy::default()
     };
 
-    let (env, env_layers) = resolve_env_specs(&BTreeMap::new(), "", &request.env)?;
+    let (env, env_layers) = resolve_env_specs(
+        &BTreeMap::new(),
+        "",
+        &request.env,
+        request_env_layer(tables.declared),
+    )?;
     let (error_pages, error_override, maintenance) =
         resolve_error_tables(tables, &BTreeMap::new(), None, None, &source)?;
-    muru_config::check_sendfile(&table.sendfile_roots, table.sendfile_header.as_deref())?;
-    muru_config::check_sendfile_dirs(&table.sendfile_roots, &source)?;
+    muru_config::check_release_sendfile(
+        &table.sendfile_roots,
+        table.sendfile_header.as_deref(),
+        &source,
+    )?;
+
+    // A managed server's release reads no project table, so it declares
+    // no places: those it names are bound by its application's table or
+    // are the daemon's machine-wide ones (issue 1030).
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        places: BTreeMap::new(),
+        vars: BTreeMap::new(),
         limits: tables
             .limits
             .map(|declared| crate::model::ServedLimits::from_settings(&declared))
@@ -6566,7 +6924,20 @@ fn resolve_http_spec(
                 )
             }),
         }),
-        layers: crate::model::Layers(env_layers),
+        layers: crate::model::Layers({
+            // Issue 1053: where the command was written.
+
+            let mut layers = env_layers;
+            layers.insert(
+                "command".to_owned(),
+                match tables.declared {
+                    true => "the release table",
+                    false => "deploy flags",
+                }
+                .to_owned(),
+            );
+            layers
+        }),
         interpreter: None,
         build: crate::model::BuildSpec::default(),
         bytecode: crate::model::BytecodeSpec::default(),
@@ -6890,21 +7261,39 @@ fn parse_or<T: std::str::FromStr<Err = muru_config::ParseError>>(
         .map_err(|error: muru_config::ParseError| error.to_string())
 }
 
-/// One variable of an `[env]` table as the spec records it.
-pub(crate) fn env_spec_from_table(
+/// One variable of an `[env]` table as the spec records it. `scope`
+/// says whose table it is, and so which references a template of it
+/// takes and whether an input may be its value.
+pub fn env_spec_from_table(
+    scope: muru_config::templates::Scope,
     name: &str,
     value: &muru_config::EnvValue,
 ) -> Result<EnvSpec, String> {
     muru_config::check_env_name(name)?;
 
     Ok(match value {
-        muru_config::EnvValue::Plain(text) => EnvSpec {
-            name: name.to_owned(),
-            value: Some(text.clone()),
-            secret_store: None,
-            secret_key: None,
-            as_file: false,
-        },
+        muru_config::EnvValue::Input(value) => {
+            if scope != muru_config::templates::Scope::COMMAND {
+                return Err(muru_config::input_elsewhere(name));
+            }
+
+            EnvSpec {
+                value: None,
+                input: Some(value.input.clone()),
+                ..EnvSpec::plain(name, "")
+            }
+        }
+        muru_config::EnvValue::Plain(text) => EnvSpec::plain(name, text),
+        muru_config::EnvValue::Place(value) => {
+            muru_config::check_env_place(name, &value.place)?;
+
+            EnvSpec {
+                value: None,
+                place: Some(muru_config::places::env_place_reference(&value.place)),
+                ..EnvSpec::plain(name, "")
+            }
+        }
+        muru_config::EnvValue::Template(value) => EnvSpec::templated(scope, name, &value.template)?,
         muru_config::EnvValue::Secret(secret) => {
             if secret.secret.store.is_empty() || secret.secret.key.is_empty() {
                 return Err(format!("env {name}: a secret needs a store and a key"));
@@ -6919,11 +7308,11 @@ pub(crate) fn env_spec_from_table(
             };
 
             EnvSpec {
-                name: name.to_owned(),
                 value: None,
                 secret_store: Some(secret.secret.store.clone()),
                 secret_key: Some(secret.secret.key.clone()),
                 as_file,
+                ..EnvSpec::plain(name, "")
             }
         }
     })
@@ -7075,6 +7464,12 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                 .as_ref()
                 .and_then(|t| t.gil_stall_timeout.as_ref()),
         ),
+        start_timeout_ms: duration_field(
+            table
+                .timeouts
+                .as_ref()
+                .and_then(|t| t.start_timeout.as_ref()),
+        ),
         memory_measure: table
             .memory
             .as_ref()
@@ -7105,6 +7500,21 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                     secret_store: secret.secret.store.clone(),
                     secret_key: secret.secret.key.clone(),
                     as_file: secret.deliver.as_deref() == Some("file"),
+                    ..Default::default()
+                },
+                muru_config::EnvValue::Place(value) => pb::EnvEntry {
+                    name: name.clone(),
+                    place: value.place.clone(),
+                    ..Default::default()
+                },
+                muru_config::EnvValue::Template(value) => pb::EnvEntry {
+                    name: name.clone(),
+                    template: value.template.clone(),
+                    ..Default::default()
+                },
+                muru_config::EnvValue::Input(value) => pb::EnvEntry {
+                    name: name.clone(),
+                    input: value.input.clone(),
                     ..Default::default()
                 },
             })
@@ -7307,6 +7717,9 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                     gil_stall_timeout: Some(muru_config::format_duration(Duration::from_millis(
                         spec.timeouts.gil_stall_timeout_ms,
                     ))),
+                    start_timeout: Some(muru_config::format_duration(Duration::from_millis(
+                        spec.timeouts.start_timeout_ms,
+                    ))),
                     ..muru_config::Timeouts::default()
                 }
             }),
@@ -7339,10 +7752,39 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
     }
 }
 
-/// The environment as the table that declares it, secrets as references.
+/// The environment as the table that declares it, secrets as references
+/// and a template as written, without the entries it is laid over, which
+/// the tables they came from still give.
 pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::EnvValue> {
     env.iter()
         .map(|entry| {
+            if let Some(template) = &entry.template {
+                return (
+                    entry.name.clone(),
+                    muru_config::EnvValue::Template(muru_config::TemplateValue {
+                        template: template.clone(),
+                    }),
+                );
+            }
+
+            if let Some(place) = &entry.place {
+                let place = place.strip_suffix(':').unwrap_or(place).to_owned();
+
+                return (
+                    entry.name.clone(),
+                    muru_config::EnvValue::Place(muru_config::PlaceValue { place }),
+                );
+            }
+
+            if let Some(input) = &entry.input {
+                return (
+                    entry.name.clone(),
+                    muru_config::EnvValue::Input(muru_config::InputValue {
+                        input: input.clone(),
+                    }),
+                );
+            }
+
             let value = match (&entry.secret_store, &entry.secret_key) {
                 (Some(store), Some(key)) => {
                     muru_config::EnvValue::Secret(muru_config::SecretValue {
@@ -7363,7 +7805,7 @@ pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::E
 
 /// Section 7.6: a soft timeout is a duration, and the hard timeout, the
 /// backstop for a request the soft timeout could not interrupt, must
-/// exceed it by at least 5 s.
+/// exceed it by at least 5 s. A start may take no less than 1 s.
 pub fn check_timeouts(timeouts: &crate::model::WorkerTimeouts) -> Result<(), String> {
     if timeouts.soft_timeout_ms == Some(0) {
         return Err("soft_timeout must be longer than nothing".to_owned());
@@ -7375,6 +7817,10 @@ pub fn check_timeouts(timeouts: &crate::model::WorkerTimeouts) -> Result<(), Str
 
     if timeouts.gil_stall_timeout_ms == 0 {
         return Err("gil_stall_timeout must be longer than nothing".to_owned());
+    }
+
+    if timeouts.start_timeout_ms < 1_000 {
+        return Err("start_timeout must be at least 1s".to_owned());
     }
 
     if let (Some(soft), Some(hard)) = (timeouts.soft_timeout_ms, timeouts.hard_timeout_ms)
@@ -7600,6 +8046,37 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         declared.sendfile_header.clone().unwrap_or_default(),
         recorded.sendfile_header.clone().unwrap_or_default(),
     );
+
+    // Issue 1030: the places the source declares, which a changed
+    // project file changes under a release id that stayed the same.
+
+    let places = |spec: &ReleaseSpec| {
+        spec.places
+            .iter()
+            .map(|(name, declaration)| {
+                format!(
+                    "{name} = {}",
+                    declaration.default().unwrap_or("(no default)")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    compare("places", places(declared), places(recorded));
+
+    // Issue 1042: the vars it declares, likewise.
+
+    let vars = |spec: &ReleaseSpec| {
+        spec.vars
+            .iter()
+            .map(|(name, declaration)| match declaration.default() {
+                Some(value) => format!("{name} = {value:?}"),
+                None => format!("{name} (no value)"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    compare("vars", vars(declared), vars(recorded));
     compare(
         "max_requests",
         declared
@@ -7670,6 +8147,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "gil_stall_timeout",
         describe_ms(Some(declared.timeouts.gil_stall_timeout_ms)),
         describe_ms(Some(recorded.timeouts.gil_stall_timeout_ms)),
+    );
+    compare(
+        "start_timeout",
+        describe_ms(Some(declared.timeouts.start_timeout_ms)),
+        describe_ms(Some(recorded.timeouts.start_timeout_ms)),
     );
     compare(
         "memory",
@@ -7896,6 +8378,7 @@ fn describe_groups(groups: &[GroupSpec]) -> String {
                 ("hard_drain_grace", group.timeouts.hard_drain_grace_ms),
                 ("loop_stall_timeout", group.timeouts.loop_stall_timeout_ms),
                 ("gil_stall_timeout", group.timeouts.gil_stall_timeout_ms),
+                ("start_timeout", group.timeouts.start_timeout_ms),
             ]
             .into_iter()
             .filter_map(|(name, ms)| ms.map(|ms| format!("{name} {}", describe_ms(Some(ms)))))
@@ -8177,6 +8660,85 @@ mod tests {
             let refused = resolve(initial, &own).unwrap_err();
             assert!(refused.contains(expected), "{refused}");
         }
+    }
+
+    // Issue 1130: the start timeout is the release's, else 120 s, and a
+    // group's own over it; the release's workers are waited for as long
+    // as the longest of its required groups'.
+
+    #[test]
+    fn a_release_and_each_group_take_a_start_timeout() {
+        let source = source_dir();
+        let group = |text: &str| toml::from_str::<GroupTable>(text).unwrap();
+        let groups: BTreeMap<String, GroupTable> = [
+            (
+                "reports".to_owned(),
+                group("paths = ['/reports']\ntimeouts = { start_timeout = '10m' }\n"),
+            ),
+            (
+                "batch".to_owned(),
+                group(
+                    "paths = ['/batch']\noptional = true\n\
+                     timeouts = { start_timeout = '1h' }\n",
+                ),
+            ),
+            ("plain".to_owned(), group("paths = ['/plain']\n")),
+        ]
+        .into();
+        let resolve = |start: Option<u64>, groups: Option<&BTreeMap<String, GroupTable>>| {
+            let request = pb::DeployRequest {
+                app: "shop".to_owned(),
+                source: source.display().to_string(),
+                entrypoint: "shop.wsgi:application".to_owned(),
+                python: "/usr/bin/python3".to_owned(),
+                start_timeout_ms: start,
+                ..Default::default()
+            };
+            let tables = Tables {
+                groups,
+                ..Tables::default()
+            };
+            resolve_spec(&request, &tables, &crate::provision::Provisioning::off())
+        };
+
+        let spec = resolve(None, None).unwrap();
+        assert_eq!(spec.timeouts.start_timeout_ms, 120_000);
+        assert_eq!(spec.load_timeout(), Duration::from_secs(120));
+        assert_eq!(spec.ready_timeout(), Duration::from_secs(120));
+
+        // Each group's own stands over the release's, and an optional
+        // group's is not waited for.
+
+        let spec = resolve(Some(30_000), Some(&groups)).unwrap();
+        let resolved = |name: &str| {
+            let group = spec.groups.iter().find(|group| group.name == name).unwrap();
+            group.timeouts.resolve(&spec.timeouts).start_timeout_ms
+        };
+        assert_eq!(
+            (resolved("reports"), resolved("batch"), resolved("plain")),
+            (600_000, 3_600_000, 30_000)
+        );
+        assert_eq!(spec.load_timeout(), Duration::from_secs(30));
+        assert_eq!(spec.ready_timeout(), Duration::from_secs(600));
+
+        // Under a second is refused, for the release or a group.
+
+        let refused = resolve(Some(500), None).unwrap_err();
+        assert!(
+            refused.contains("start_timeout must be at least 1s"),
+            "{refused}"
+        );
+
+        let short: BTreeMap<String, GroupTable> = [(
+            "reports".to_owned(),
+            group("paths = ['/reports']\ntimeouts = { start_timeout = '0s' }\n"),
+        )]
+        .into();
+        let refused = resolve(None, Some(&short)).unwrap_err();
+        assert!(
+            refused.contains("worker group reports: start_timeout must be at least 1s"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -8547,9 +9109,23 @@ mod tests {
         let error = static_spec(&entry("source:gone"), source.path()).unwrap_err();
         assert!(error.contains("is not a directory"), "{error}");
 
+        // Issue 1030: an absolute directory is a place's binding to give,
+        // and a named place is kept by its name.
+
         let absolute = source.path().join("assets").display().to_string();
-        let spec = static_spec(&entry(&absolute), source.path()).unwrap();
-        assert_eq!((spec.within, spec.table().dir), (None, absolute));
+        let error = static_spec(&entry(&absolute), source.path()).unwrap_err();
+        assert!(
+            error.contains("is an absolute path; declare a place"),
+            "{error}"
+        );
+
+        let spec = static_spec(&entry("datasets:public"), source.path()).unwrap();
+        assert_eq!(
+            spec.within,
+            Some(crate::model::Within::Place("datasets".to_owned()))
+        );
+        assert_eq!(spec.table().dir, "datasets:public");
+        assert_eq!(root_by_place("datasets:public"), "datasets:public");
 
         // File hint roots in the source are kept as source:SUBDIR too.
 
@@ -8557,6 +9133,16 @@ mod tests {
         assert_eq!(root_by_place("source:./downloads"), "source:downloads");
         assert_eq!(root_by_place("media:"), "media:");
         assert_eq!(root_by_place("/srv/files"), "/srv/files");
+
+        // Issue 1027: a path that leaves the source is never rewritten
+        // as one in it, so the check that follows refuses what was given.
+
+        assert_eq!(root_by_place("../downloads"), "../downloads");
+        let error = static_spec(&entry("../assets"), source.path()).unwrap_err();
+        assert!(
+            error.contains("\"../assets\" leaves the release's source ("),
+            "{error}"
+        );
     }
 
     #[test]
@@ -10397,8 +10983,8 @@ inputs.pw = { secret = true }
             exclusive = true
 
             [add-user]
-            run = ["python", "manage.py", "createsuperuser", "--username", "{username}"]
-            env = { DJANGO_SUPERUSER_PASSWORD = "{password}" }
+            run = ["python", "manage.py", "createsuperuser", "--username", "${input:username}"]
+            env = { DJANGO_SUPERUSER_PASSWORD = { input = "password" } }
             inputs.username = { required = true, pattern = "[a-z]+" }
             inputs.password = { required = true, secret = true }
 
@@ -10424,6 +11010,78 @@ inputs.pw = { secret = true }
         let exported = commands_table_from(&commands);
         assert_eq!(resolve_commands(&exported).unwrap(), commands);
 
+        // Issue 1034: a command's env takes every form an env table
+        // does, and exports with them.
+
+        let formed = resolved(
+            r#"
+            [train]
+            run = ["python", "train.py"]
+            inputs.run = { required = true }
+
+            [train.env]
+            NAME = { template = "run-${input:run}" }
+            BRACES = "run-{run}"
+            RUN = { input = "run" }
+            MODELS = { place = "models" }
+            OUT = { template = "${place:data}/runs/${input:run}" }
+            PATH = { template = "${place:tools}/bin:${env:PATH}" }
+            TOKEN = { secret = { store = "vault", key = "train/token" }, as = "file" }
+            "#,
+        )
+        .unwrap();
+        let env = &formed[0].env;
+        let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(of("NAME").template.as_deref(), Some("run-${input:run}"));
+        assert_eq!(of("BRACES").value.as_deref(), Some("run-{run}"));
+        assert_eq!(of("RUN").input.as_deref(), Some("run"));
+        assert_eq!(of("RUN").value, None);
+        assert_eq!(of("MODELS").place.as_deref(), Some("models:"));
+        assert_eq!(
+            of("OUT").template.as_deref(),
+            Some("${place:data}/runs/${input:run}")
+        );
+        assert_eq!(of("TOKEN").secret_store.as_deref(), Some("vault"));
+        assert!(of("TOKEN").as_file);
+        assert_eq!(
+            of("TOKEN").describe(),
+            "TOKEN=secret vault/train/token as file"
+        );
+        assert_eq!(
+            resolve_commands(&commands_table_from(&formed)).unwrap(),
+            formed
+        );
+
+        // A record written when a command's env held text alone reads
+        // as text.
+
+        let old: crate::model::CommandSpec = serde_json::from_str(
+            r#"{"name": "m", "run": ["x"], "env": [["A", "b"], {"name": "C", "place": "models:"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.env[0], EnvSpec::plain("A", "b"));
+        assert_eq!(old.env[1].place.as_deref(), Some("models:"));
+
+        let env_refused = |env: &str| refused(&format!("[m]\nrun = ['x']\n[m.env]\n{env}"));
+        assert!(
+            env_refused("A = { template = '${place:data}/${input:who}' }")
+                .contains("env.A: ${input:who} names no input of the command")
+        );
+        assert!(env_refused("A = { template = '$HOME' }").contains("commands.m: env A"));
+        assert!(env_refused("A = { place = '../up' }").contains("commands.m: env A"));
+        assert!(
+            env_refused("A = { secret = { store = '', key = 'k' } }")
+                .contains("a secret needs a store and a key")
+        );
+        assert!(
+            env_refused("A = { template = '${env:B}' }\nB = { template = '${env:A}' }")
+                .contains("refers to itself through other templates")
+        );
+        assert!(
+            env_refused("MURU_APP = { place = 'models' }")
+                .contains("is not a variable name a command can set")
+        );
+
         assert!(refused("[Migrate]\nrun = ['x']").contains("lowercase letters"));
         assert!(refused("[m]\nrun = ['x']\ncall = 'a:b'").contains("not both"));
         assert!(refused("[m]\ndescription = 'nothing'").contains("give run"));
@@ -10433,10 +11091,52 @@ inputs.pw = { secret = true }
             refused("[m]\nrun = ['x']\nstop_timeout = '0s'")
                 .contains("stop_timeout must be longer than nothing")
         );
-        assert!(refused("[m]\nrun = ['x', '{who}']").contains("{who} names no input"));
         assert!(
-            refused("[m]\nrun = ['x', '{pw}']\ninputs.pw = { secret = true }")
-                .contains("the secret input pw goes in env")
+            refused("[m]\nrun = ['x', '${input:who}']")
+                .contains("run: ${input:who} names no input of the command")
+        );
+        assert!(
+            env_refused("A = { input = 'who' }")
+                .contains("env.A: input = \"who\" names no input of the command")
+        );
+
+        // Braces are text, and a dollar sign that begins no reference,
+        // or a prefix that is another's, is refused.
+
+        assert!(resolved("[m]\nrun = ['x', '{who}', '{{', '$$HOME']").is_ok());
+        assert!(refused("[m]\nrun = ['sh', '-c', 'echo $HOME']").contains(
+            "commands.m: run: the argument \"echo $HOME\" has a $ that begins no reference"
+        ));
+        assert!(
+            refused("[m]\nrun = ['x', '${service:index}']")
+                .contains("which belongs in a service's command")
+        );
+        assert!(
+            env_refused("A = { template = '${server:bind}' }")
+                .contains("which belongs in the command of a managed HTTP server's release")
+        );
+
+        // A secret input is a whole value: not part of a template, and
+        // not what a template or an argument refers to.
+
+        let secret = "inputs.pw = { secret = true }";
+
+        assert!(
+            refused(&format!(
+                "[m]\nrun = ['x']\n{secret}\nenv = {{ A = {{ template = 'p-${{input:pw}}' }} }}"
+            ))
+            .contains("env.A: the secret input pw is given whole")
+        );
+        assert!(
+            refused(&format!(
+                "[m]\nrun = ['x']\n{secret}\n\
+                 env = {{ P = {{ input = 'pw' }}, A = {{ template = '${{env:P}}' }} }}"
+            ))
+            .contains("whose value is a secret")
+        );
+        assert!(
+            refused("[m]\nrun = ['x', '${input:pw}']\ninputs.pw = { secret = true }")
+                .contains("run: the secret input pw is given whole")
         );
         assert!(
             refused("[m]\nrun = ['x']\ninputs.n = { required = true, default = 'a' }")
@@ -10452,5 +11152,92 @@ inputs.pw = { secret = true }
             refused("[m]\nrun = ['x']\nenv = { MURU_APP = 'x' }")
                 .contains("not a variable name a command can set")
         );
+    }
+
+    #[test]
+    fn a_template_that_refers_to_itself_keeps_the_entries_it_is_laid_over() {
+        let template = |name: &str, text: &str| pb::EnvEntry {
+            name: name.to_owned(),
+            template: text.to_owned(),
+            ..Default::default()
+        };
+        let table: BTreeMap<String, muru_config::EnvValue> = toml::from_str(
+            "LIBS = '/project'\n\
+             PATH = { template = '${place:tools}/bin:${env:PATH}' }\n\
+             KEY = { secret = { store = 'local', key = 'k' } }\n",
+        )
+        .unwrap();
+
+        // The application's entry reaches the request ahead of the
+        // release's own, which stands on it and on the project's.
+
+        let request = [
+            template("LIBS", "/app:${env:LIBS}"),
+            template("LIBS", "/release:${env:LIBS}"),
+            template("PATH", "${place:tools}/bin:${env:PATH}"),
+            template("URL", "https://${env:HOST}/"),
+        ];
+        let (env, layers) =
+            resolve_env_specs(&table, "[tool.muru.env]", &request, "--env").unwrap();
+        let of = |name: &str| env.iter().find(|entry| entry.name == name).unwrap();
+
+        assert_eq!(
+            of("LIBS").declared(),
+            [
+                muru_config::templates::Declared::Value("/project".to_owned()),
+                muru_config::templates::Declared::Template("/app:${env:LIBS}".to_owned()),
+                muru_config::templates::Declared::Template("/release:${env:LIBS}".to_owned()),
+            ]
+        );
+        assert_eq!(layers["env.LIBS"], "--env");
+        assert_eq!(layers["env.KEY"], "[tool.muru.env]");
+        assert_eq!(request_env_layer(true), "the release table");
+
+        // An entry equal to the one below takes its place, so a release
+        // exported and applied again adds to PATH once; one that refers
+        // to another variable keeps nothing.
+
+        assert!(of("PATH").below.is_empty());
+        assert!(of("URL").below.is_empty());
+        assert_eq!(of("PATH").places(), ["tools"]);
+        assert_eq!(
+            env_table_from(&env)["LIBS"],
+            muru_config::EnvValue::Template(muru_config::TemplateValue {
+                template: "/release:${env:LIBS}".to_owned()
+            })
+        );
+
+        // What a release cannot have is refused when it is created: a
+        // secret in a template, a cycle, and a text that is no template.
+
+        for (entries, why) in [
+            (
+                vec![template("DB", "db://${env:KEY}@h")],
+                "whose value is a secret",
+            ),
+            (
+                vec![template("KEY", "k-${env:KEY}")],
+                "whose value is a secret",
+            ),
+            (
+                vec![template("A", "${env:B}"), template("B", "${env:A}")],
+                "env A: its template refers to itself through other templates: A -> B -> A",
+            ),
+            (
+                vec![template("A", "$HOME")],
+                "has a $ that begins no reference",
+            ),
+            (
+                vec![pb::EnvEntry {
+                    place: "data".to_owned(),
+                    ..template("A", "x")
+                }],
+                "a secret, a place or a template, not two of them",
+            ),
+        ] {
+            let error =
+                resolve_env_specs(&table, "[tool.muru.env]", &entries, "--env").unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
     }
 }

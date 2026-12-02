@@ -937,7 +937,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "release",
-            description: "One release in full: its state and message, source, settings, mounts and worker groups, and whether it serves.",
+            description: "One release in full: its state and message, source, settings, mounts and worker groups, whether it serves, and its places and vars with the value a start resolves for each now and where each came from.",
             changes: false,
             properties: json!({"release": {"type": "string", "description": "app@release, such as shop@r3"}}),
             required: &["release"],
@@ -1044,12 +1044,20 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "events",
-            description: "The daemon's events in order (deploys, state changes, rollouts, worker faults), up to 200 after a sequence number.",
+            description: "The daemon's events in order (deploys, state changes, rollouts, worker faults): the newest 200, or with after the first 200 after a sequence number.",
             changes: false,
-            properties: json!({"after": {"type": "integer", "description": "Only events after this sequence number; 0 for the oldest kept"}}),
+            properties: json!({
+                "after": {"type": "integer", "description": "The first events after this sequence number instead of the newest; 0 for the oldest kept"},
+                "last": {"type": "integer", "description": "How many events (default 200): the newest, or the first after after"},
+            }),
             required: &[],
             command: |arguments| {
-                Ok([words(&["events"]), option(arguments, "after", "--after")].concat())
+                Ok([
+                    words(&["events"]),
+                    option(arguments, "after", "--after"),
+                    option(arguments, "last", "--lines"),
+                ]
+                .concat())
             },
         },
         Spec {
@@ -1390,7 +1398,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "docs",
-            description: "The Muru user guide: without a page, the list of pages (tutorials, howto, explanation, reference); with one, its Markdown.",
+            description: "The Muru user guide: without a page, the list of pages (tutorials, howto, how-it-works, reference); with one, its Markdown.",
             changes: false,
             properties: json!({"page": {"type": "string", "description": "A page name from the list, such as howto/deploy"}}),
             required: &[],
@@ -1442,7 +1450,7 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "set_app_settings",
-            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
+            description: "Set release settings on an application, which every release deployed from now takes over the source's [tool.muru] and under a deploy's own flags: env (variables), secrets (NAME to STORE:KEY, or STORE:KEY:file), processes, threads, sync_threads, concurrency, max_requests, max_lifetime, max_surge, max_unavailable, timeouts (NAME to a duration: soft, hard, hard_drain_grace, shutdown, websocket_drain_grace, exit_grace, loop_stall, gil_stall, start) and memory (KEY to a value). replace removes the others first. No running release changes; the application is created when it does not exist.",
             changes: true,
             properties: json!({
                 "app": {"type": "string"},

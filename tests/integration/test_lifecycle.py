@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import sysconfig
@@ -432,6 +433,69 @@ def test_failing_on_load_hook_stops_the_host(tmp_path: os.PathLike[str]) -> None
     assert "load-boom" in str(excinfo.value)
 
 
+LINGERING_TOOL = """
+import threading
+
+STOP = threading.Event()
+
+
+def sample():
+    STOP.wait()
+
+
+def load_started(context):
+    threading.Thread(target=sample, name="lingering-sampler", daemon=True).start()
+"""
+
+
+def test_the_warning_before_a_fork_names_an_instrumentation_modules_thread(
+    tmp_path: Path,
+) -> None:
+    # Issue 1065: a tool that does not stop the thread it started in
+    # load_started forks every worker with it running, and the warning
+    # says it is the tool's to stop, not the application's to move.
+
+    (tmp_path / "lingering_tool.py").write_text(LINGERING_TOOL)
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.muru]\nentrypoint = 'plain_wsgi:application'\n\n"
+        "[[tool.muru.instrumentation]]\nmodule = 'lingering_tool'\n"
+    )
+    server = support.start(None, chdir=tmp_path, workers=1)
+
+    try:
+        assert (
+            "forking worker 0 while 1 other thread is running; it does not exist in the worker: "
+            "instrumentation module lingering_tool's thread lingering-sampler should be stopped "
+            "in its load_finished, before the fork"
+        ) in server.log(), server.log()
+        assert "post_fork" not in server.log()
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    ("hook", "variable"),
+    [("on_ready", "MURU_TEST_FAIL_ON_READY"), ("post_fork", "MURU_TEST_FAIL_POST_FORK")],
+)
+def test_a_worker_whose_hook_fails_names_the_hook(hook: str, variable: str) -> None:
+    # Issue 1091: the worker's line names the hook, as the host's do, and
+    # the traceback is the hook's own, with no second one for the wrapper.
+
+    with pytest.raises(RuntimeError) as excinfo:
+        support.start(
+            "plain_wsgi:application", workers=1, args=["--hooks", "stop_hooks"], env={variable: "1"}
+        )
+
+    output = support.untimed(str(excinfo.value))
+    assert (
+        f"worker 0 failed to start: the {hook} hook failed: "
+        "RuntimeError: this worker will not start"
+    ) in output, output
+    assert f"in {hook}" in output, output
+    assert "direct cause" not in output and "HookFailed" not in output, output
+
+
 def test_single_serves_in_the_host_process_without_forking() -> None:
     server = support.start(
         "preload_wsgi:application", workers=3, threads=4, args=["--single", "--hooks", "hooks_log"]
@@ -453,5 +517,60 @@ def test_single_serves_in_the_host_process_without_forking() -> None:
         for name in ("on_load", "post_fork", "on_ready"):
             assert [line["pid"] for line in hook_lines(server, name)] == [str(host)], name
         assert hook_lines(server, "pre_fork") == []
+    finally:
+        server.stop()
+
+
+def ready_workers(log: str) -> dict[str, int]:
+    """The pid of each worker the log says is ready, by its name, the last one each."""
+
+    return {name: int(pid) for name, pid in re.findall(r"worker (\S+) \(pid (\d+)\) is ready", log)}
+
+
+def test_a_worker_is_killed_past_its_groups_start_timeout_and_started_within_it(
+    tmp_path: Path,
+) -> None:
+    # Issue 1130: the start timeout is the release's, here 1s, and a
+    # group's own, here 10s. Workers started again with post_fork taking
+    # three seconds: the default group's is killed as a failed start,
+    # the slow group's starts.
+
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", tmp_path)
+    shutil.copy(support.FIXTURES / "hooks_slow_start.py", tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.muru]\nentrypoint = 'plain_wsgi:application'\nhooks = 'hooks_slow_start'\n\n"
+        "[tool.muru.timeouts]\nstart_timeout = '1s'\n\n"
+        "[tool.muru.groups.slow]\npaths = ['/info']\nprocesses = 1\n"
+        "timeouts = { start_timeout = '10s' }\n"
+    )
+    slow = tmp_path / "slow-start"
+    server = support.start(None, chdir=tmp_path, workers=1, env={"MURU_TEST_SLOW_START": str(slow)})
+
+    try:
+        ready = ready_workers(server.log())
+        assert set(ready) == {"0", "slow/0"}, server.log()
+
+        slow.touch()
+        server.mark_log()
+
+        for pid in ready.values():
+            os.kill(pid, signal.SIGKILL)
+
+        # Once the default group's worker has been given up, the file
+        # goes, so the one started in its place starts at once.
+
+        assert server.wait_for_log("did not report within the start timeout of 1 s, restarting")
+        slow.unlink()
+
+        deadline = time.monotonic() + 10
+
+        while len(ready_workers(server.log_since_mark())) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        log = server.log_since_mark()
+        again = ready_workers(log)
+        assert set(again) == {"0", "slow/0"}, log
+        assert re.findall(r"worker (\S+) \(pid \d+\) did not report", log) == ["0", "0"], log
+        assert json.loads(server.get("/info").body)["pid"] == again["slow/0"]
     finally:
         server.stop()

@@ -11,7 +11,7 @@ runs:
 
 | Field | Value |
 | --- | --- |
-| `app` | The application name as `muructl deploy` gave it; under `muructl run` and `muructl serve` the name the terminal and the commands use: `--name` (or `MURU_SERVE_NAME` for `muructl serve`) when given, else `[project] name` from the project's `pyproject.toml`, with underscores and dots as hyphens, else the entrypoint's top-level module with underscores as hyphens, so `shop_site.wsgi:application` is `shop-site` |
+| `app` | The application name as `muructl deploy` gave it; under `muructl run` and `muructl serve` the name the terminal and the commands use: `--name` (or `MURU_SERVE_NAME` for `muructl serve`) when given, else `app` in `[tool.muru]`, else `[project] name` from the project's `pyproject.toml`, with underscores and dots as hyphens, else the entrypoint's top-level module with underscores as hyphens, so `shop_site.wsgi:application` is `shop-site` |
 | `release` | The release identifier; under `muructl run` the one the terminal names, `r1`, then `r2` after a reload |
 | `group` | The [worker group](../howto/worker-groups.md); `default` for the release's own workers and in the host |
 | `worker_id` | The worker's index within its group, from 0, or `None` in the host (and outside Muru); the environment variable `MURU_WORKER_ID` holds the same in a worker |
@@ -47,7 +47,7 @@ or `on_ready` stops that process with a traceback in the log; exceptions in
 the other three are logged and otherwise ignored. With `--single` there is
 no fork, so `pre_fork` does not run.
 
-[Preload and fork safety](../explanation/preload.md) explains what the
+[Preload and fork safety](../how-it-works/preload.md) explains what the
 hooks are for.
 
 ## Signals Muru keeps

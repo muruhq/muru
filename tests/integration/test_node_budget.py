@@ -259,9 +259,13 @@ def workers_of(daemon: Daemon, release: str) -> str:
     """The WORKERS column of the default group of `shop@release`."""
 
     lines = daemon.muructl("scale", "status", f"shop@{release}").stdout.splitlines()
-    fields = next(line for line in lines[2:] if line.startswith("default")).split()
-    slots = next(index for index, field in enumerate(fields) if "/" in field)
-    return " ".join(fields[1:slots])
+    header = next(line for line in lines if line.startswith("GROUP"))
+    row = next(line for line in lines if line.startswith("default"))
+
+    # The cell is taken by the header's columns, since SLOTS shows `-`
+    # until the group's first sample (issue 1120).
+
+    return row[header.index("WORKERS") : header.index("SLOTS")].strip()
 
 
 def test_a_release_starts_small_to_fit_the_budget_and_takes_its_count_once_it_serves(

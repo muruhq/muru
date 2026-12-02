@@ -130,16 +130,17 @@ pub struct StaticSpec {
     pub redirect_slash: bool,
     /// Whether names may differ from the file's on disk in case.
     pub case_insensitive: bool,
-    /// The directory Muru provides that `dir` lies in, which is then
-    /// relative to it (issues 849 and 850): the application's media part
-    /// or the release's directory of built static files. Resolved each
-    /// time the edge is given the entry, since the media part may move.
+    /// The place that `dir` lies in, which is then relative to it
+    /// (issues 849, 850 and 1030): the application's media part, the
+    /// release's directory of built static files, its source or a named
+    /// place. Resolved each time the edge is given the entry, since the
+    /// media part and a place's binding may move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<Within>,
 }
 
-/// A directory Muru provides that a static entry names by its prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A place that a static entry names by its prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Within {
     /// `media:`, the application's media part.
@@ -149,15 +150,18 @@ pub enum Within {
     /// `source:`, or a relative path: the release's own source (issue
     /// 900).
     Source,
+    /// `NAME:`, a named place (issue 1030), by its name.
+    Place(String),
 }
 
 impl Within {
     /// The prefix configuration names it by.
-    pub fn prefix(self) -> &'static str {
+    pub fn prefix(&self) -> String {
         match self {
-            Self::Media => "media:",
-            Self::Static => "static:",
-            Self::Source => "source:",
+            Self::Media => "media:".to_owned(),
+            Self::Static => "static:".to_owned(),
+            Self::Source => "source:".to_owned(),
+            Self::Place(name) => format!("{name}:"),
         }
     }
 }
@@ -167,11 +171,12 @@ impl StaticSpec {
     /// it names, the release's `source` or a place Muru provides, or none
     /// when the release does not have it.
     pub fn directory(&self, source: &Path, places: &crate::places::Places) -> Option<PathBuf> {
-        let base = match self.within {
+        let base = match &self.within {
             None => return Some(self.dir.clone()),
             Some(Within::Source) => source.to_path_buf(),
             Some(Within::Media) => places.data.as_ref().map(|dirs| dirs.media.clone())?,
             Some(Within::Static) => places.static_dir.clone()?,
+            Some(Within::Place(name)) => places.named.get(name)?.path.clone(),
         };
 
         Some(if self.dir.as_os_str().is_empty() {
@@ -179,6 +184,19 @@ impl StaticSpec {
         } else {
             base.join(&self.dir)
         })
+    }
+
+    /// Whether the entry's directory lies in the media part: named
+    /// `media:`, or through a named place that leads there.
+    fn in_media(&self, places: &crate::places::Places) -> bool {
+        match &self.within {
+            Some(Within::Media) => true,
+            Some(Within::Place(name)) => places
+                .named
+                .get(name)
+                .is_some_and(|place| place.base == muru_config::places::Base::Media),
+            _ => false,
+        }
     }
 
     /// The entry as the snapshot carries it, or none when it names a
@@ -193,9 +211,7 @@ impl StaticSpec {
         let dir = self.directory(source, places)?;
 
         Some(muru_proto::edge::v1::StaticDir {
-            owner: (self.within == Some(Within::Media))
-                .then_some(places.owner)
-                .flatten(),
+            owner: self.in_media(places).then_some(places.owner).flatten(),
             path: self.path.clone(),
             dir: dir.display().to_string(),
             index: self.index.clone(),
@@ -213,7 +229,7 @@ impl StaticSpec {
     pub fn table(&self) -> muru_config::StaticDir {
         muru_config::StaticDir {
             path: self.path.clone(),
-            dir: match self.within {
+            dir: match &self.within {
                 Some(within) => format!("{}{}", within.prefix(), self.dir.display()),
                 None => self.dir.display().to_string(),
             },
@@ -493,6 +509,9 @@ pub struct GroupTimeouts {
     /// How long no thread may run Python, or no report arrive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gil_stall_timeout_ms: Option<u64>,
+    /// How long a worker may take from its fork to its first report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout_ms: Option<u64>,
 }
 
 impl GroupTimeouts {
@@ -518,6 +537,7 @@ impl GroupTimeouts {
             gil_stall_timeout_ms: self
                 .gil_stall_timeout_ms
                 .unwrap_or(release.gil_stall_timeout_ms),
+            start_timeout_ms: self.start_timeout_ms.unwrap_or(release.start_timeout_ms),
         }
     }
 
@@ -537,6 +557,7 @@ impl GroupTimeouts {
             hard_drain_grace: format(self.hard_drain_grace_ms),
             loop_stall_timeout: format(self.loop_stall_timeout_ms),
             gil_stall_timeout: format(self.gil_stall_timeout_ms),
+            start_timeout: format(self.start_timeout_ms),
             ..muru_config::Timeouts::default()
         })
     }
@@ -660,6 +681,16 @@ pub struct ReleaseSpec {
     /// A second header honoured as X-Muru-Sendfile is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
+    /// The places the source's project declares (issue 1030), by name,
+    /// as declared: a default is resolved against this release's own
+    /// source, and the application's bindings replace it, at each start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<String, muru_config::places::Declaration>,
+    /// The named values the source's project declares (issue 1042), by
+    /// name, as declared: the application's own replace them, and each
+    /// is resolved, with the places, at each start.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, muru_config::vars::Declaration>,
     /// Custom error pages (section 4.12), by status or status:reason; a
     /// relative file is taken from the source directory.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -738,6 +769,26 @@ impl ReleaseSpec {
         }
     }
 
+    /// How long the release's host may take to load the application
+    /// (section 9.1): the release's `start_timeout`.
+    pub fn load_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeouts.start_timeout_ms)
+    }
+
+    /// How long the release's workers may take to be ready once the host
+    /// forks them (section 9.1): the largest `start_timeout` of the
+    /// default group and the groups the release cannot be ready without.
+    pub fn ready_timeout(&self) -> std::time::Duration {
+        let largest = self
+            .groups
+            .iter()
+            .filter(|group| !group.optional)
+            .map(|group| group.timeouts.resolve(&self.timeouts).start_timeout_ms)
+            .fold(self.timeouts.start_timeout_ms, u64::max);
+
+        std::time::Duration::from_millis(largest)
+    }
+
     /// The workers the default group's host forks at start: the
     /// release's initial count, or its `processes` (issue 964).
     pub fn starting_processes(&self) -> u32 {
@@ -782,6 +833,31 @@ impl ReleaseSpec {
     }
 }
 
+/// A command's variables as a record holds them. A record written before
+/// a command's table took every value form (issue 1034) holds each as a
+/// pair of name and text, which is the text form.
+fn recorded_command_env<'de, D>(deserializer: D) -> Result<Vec<EnvSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Recorded {
+        Spec(EnvSpec),
+        Pair(String, String),
+    }
+
+    let recorded = Vec::<Recorded>::deserialize(deserializer)?;
+
+    Ok(recorded
+        .into_iter()
+        .map(|entry| match entry {
+            Recorded::Spec(spec) => spec,
+            Recorded::Pair(name, value) => EnvSpec::plain(&name, &value),
+        })
+        .collect())
+}
+
 /// Section 9.12: a command the application declares, resolved and
 /// checked from its table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,17 +867,23 @@ pub struct CommandSpec {
     /// What it does.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    /// The program and its arguments, with `{input}` placeholders; empty
-    /// for a callable.
+    /// The program and its arguments, each a template that takes
+    /// `${input:NAME}` (section 8.7.2); empty for a callable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
     /// The callable as module:function, called with the inputs as
     /// keyword arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<String>,
-    /// Its own environment variables, with `{input}` placeholders.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<(String, String)>,
+    /// Its own environment variables, each in any form an `env` table
+    /// takes (issue 1034) or an input's value, with `${input:NAME}` in a
+    /// template (issue 1039).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "recorded_command_env"
+    )]
+    pub env: Vec<EnvSpec>,
     /// The inputs it takes, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<CommandInputSpec>,
@@ -1194,7 +1276,9 @@ impl Eq for Interpreter {}
 pub struct HttpServerSpec {
     /// The server, which fixes how it binds and how it is stopped.
     pub profile: ServerProfile,
-    /// The command, with `{bind}` where the server takes its address.
+    /// The command, each argument a template that takes
+    /// `${server:bind}` and the like where the server takes its address
+    /// (section 8.7.2).
     pub command: Vec<String>,
     /// How each instance binds.
     pub bind: ServerBind,
@@ -1353,11 +1437,40 @@ pub struct EnvSpec {
     /// Whether the secret is delivered as a file named by NAME_FILE.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_file: bool,
+    /// The place whose absolute path is the value (issue 1030), as a
+    /// reference, `NAME:` or `NAME:SUBDIR`, resolved at each start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// The template the value is built from (issue 1031), as written,
+    /// resolved at each start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The input of a command whose value is the variable's (issue
+    /// 1039), in a command's own table alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// The entries of the same variable below this one in the `env`
+    /// precedence, lowest first: kept only under a template that refers
+    /// to its own variable, which stands for the value they give.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below: Vec<EnvSpec>,
 }
 
 impl EnvSpec {
     /// The variable as a phrase that never shows a secret's value.
     pub fn describe(&self) -> String {
+        if let Some(place) = &self.place {
+            return format!("{}=place {place}", self.name);
+        }
+
+        if let Some(template) = &self.template {
+            return format!("{}=template {template}", self.name);
+        }
+
+        if let Some(input) = &self.input {
+            return format!("{}=input {input}", self.name);
+        }
+
         match (&self.secret_store, &self.secret_key) {
             (Some(store), Some(key)) => format!(
                 "{}=secret {store}/{key}{}",
@@ -1366,6 +1479,219 @@ impl EnvSpec {
             ),
             _ => format!("{}={}", self.name, self.value.clone().unwrap_or_default()),
         }
+    }
+
+    /// The variable an admin message gives, checked: text, a secret by
+    /// its store and key, a place by its reference, or a template. A
+    /// message carries a release's or an application's variables, which
+    /// take no input of a command.
+    pub fn from_entry(entry: &muru_proto::admin::v1::EnvEntry) -> Result<Self, String> {
+        muru_config::check_env_name(&entry.name)?;
+
+        if !entry.input.is_empty() {
+            return Err(muru_config::input_elsewhere(&entry.name));
+        }
+
+        if !entry.template.is_empty() {
+            if !entry.secret_store.is_empty() || !entry.place.is_empty() {
+                return Err(format!(
+                    "env {}: a value is a secret, a place or a template, not two of them",
+                    entry.name
+                ));
+            }
+
+            return Self::templated(
+                muru_config::templates::Scope::ENV,
+                &entry.name,
+                &entry.template,
+            );
+        }
+
+        if entry.secret_store.is_empty() != entry.secret_key.is_empty() {
+            return Err(format!(
+                "env {}: a secret needs both a store and a key",
+                entry.name
+            ));
+        }
+
+        if !entry.place.is_empty() {
+            if !entry.secret_store.is_empty() {
+                return Err(format!(
+                    "env {}: a value is a secret or a place, not both",
+                    entry.name
+                ));
+            }
+
+            muru_config::check_env_place(&entry.name, &entry.place)?;
+
+            return Ok(Self {
+                value: None,
+                place: Some(muru_config::places::env_place_reference(&entry.place)),
+                ..Self::plain(&entry.name, "")
+            });
+        }
+
+        Ok(Self {
+            name: entry.name.clone(),
+            value: entry.secret_store.is_empty().then(|| entry.value.clone()),
+            secret_store: (!entry.secret_store.is_empty()).then(|| entry.secret_store.clone()),
+            secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
+            as_file: entry.as_file && !entry.secret_store.is_empty(),
+            place: None,
+            template: None,
+            input: None,
+            below: Vec::new(),
+        })
+    }
+
+    /// A variable built from a template of a table in `scope`, which is
+    /// checked.
+    pub fn templated(
+        scope: muru_config::templates::Scope,
+        name: &str,
+        template: &str,
+    ) -> Result<Self, String> {
+        muru_config::check_env_template(scope, name, template)?;
+
+        Ok(Self {
+            value: None,
+            template: Some(template.to_owned()),
+            ..Self::plain(name, "")
+        })
+    }
+
+    /// This entry laid over `lower`, the entry of the same variable
+    /// below it in the `env` precedence. A template that refers to its
+    /// own variable keeps what is below, which it stands on; any other
+    /// entry replaces it. An entry equal to the one below takes its
+    /// place, so a release written out and declared again is the same
+    /// release.
+    pub fn over(mut self, lower: Option<EnvSpec>) -> Self {
+        let Some(mut lower) = lower else {
+            return self;
+        };
+
+        let refers = self
+            .template
+            .as_deref()
+            .is_some_and(|text| muru_config::templates::refers_to_itself(&self.name, text));
+
+        if !refers {
+            return self;
+        }
+
+        let mut below = std::mem::take(&mut lower.below);
+
+        if lower != self {
+            below.push(lower);
+        }
+
+        self.below = below;
+        self
+    }
+
+    /// What the variable is given, as a template that refers to it sees
+    /// it: the entries below, lowest first, then this one.
+    pub fn declared(&self) -> Vec<muru_config::templates::Declared> {
+        use muru_config::templates::Declared;
+
+        let one = |entry: &EnvSpec| match (&entry.template, &entry.place, &entry.input) {
+            (Some(template), ..) => Declared::Template(template.clone()),
+            (_, Some(place), _) => Declared::Place(place.clone()),
+            (.., Some(input)) => Declared::Own(muru_config::templates::Kind::Input, input.clone()),
+            _ if entry.secret_store.is_some() => Declared::Secret,
+            _ => Declared::Value(entry.value.clone().unwrap_or_default()),
+        };
+
+        self.below.iter().chain([self]).map(one).collect()
+    }
+
+    /// What each variable of an environment is given, for the
+    /// templates among them to be checked or resolved.
+    pub fn declared_env(
+        env: &[EnvSpec],
+    ) -> BTreeMap<String, Vec<muru_config::templates::Declared>> {
+        env.iter()
+            .map(|entry| (entry.name.clone(), entry.declared()))
+            .collect()
+    }
+
+    /// The places the variable names, each as written, `NAME:`, `NAME`
+    /// or `NAME:SUBDIR`: a place value's own and a template's, of this
+    /// entry and of those below it.
+    pub fn places(&self) -> Vec<String> {
+        self.below
+            .iter()
+            .chain([self])
+            .flat_map(|entry| {
+                let named = entry.template.as_deref().and_then(|text| {
+                    muru_config::check_env_template(
+                        muru_config::templates::Scope::ANY,
+                        &entry.name,
+                        text,
+                    )
+                    .ok()
+                    .map(|template| template.places().map(str::to_owned).collect::<Vec<_>>())
+                });
+
+                entry.place.iter().cloned().chain(named.unwrap_or_default())
+            })
+            .collect()
+    }
+
+    /// The vars the variable's templates name (issue 1042), of this
+    /// entry and of those below it.
+    pub fn vars(&self) -> Vec<String> {
+        self.below
+            .iter()
+            .chain([self])
+            .filter_map(|entry| entry.template.as_deref())
+            .flat_map(muru_config::templates::vars_in)
+            .collect()
+    }
+
+    /// The variable as an admin message carries it.
+    pub fn entry(&self) -> muru_proto::admin::v1::EnvEntry {
+        muru_proto::admin::v1::EnvEntry {
+            name: self.name.clone(),
+            value: self.value.clone().unwrap_or_default(),
+            secret_store: self.secret_store.clone().unwrap_or_default(),
+            secret_key: self.secret_key.clone().unwrap_or_default(),
+            as_file: self.as_file,
+            place: self.place.clone().unwrap_or_default(),
+            template: self.template.clone().unwrap_or_default(),
+            input: self.input.clone().unwrap_or_default(),
+        }
+    }
+
+    /// A variable with a value as written.
+    pub fn plain(name: &str, value: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            value: Some(value.to_owned()),
+            secret_store: None,
+            secret_key: None,
+            as_file: false,
+            place: None,
+            template: None,
+            input: None,
+            below: Vec::new(),
+        }
+    }
+
+    /// Whether the variable's value is a secret from a store.
+    pub fn is_secret(&self) -> bool {
+        self.secret_store.is_some() && self.secret_key.is_some()
+    }
+
+    /// The names of the variables of `env` whose values are secrets from
+    /// a store, which no template and no command line may refer to,
+    /// however each is delivered.
+    pub fn secrets(env: &[EnvSpec]) -> std::collections::BTreeSet<String> {
+        env.iter()
+            .filter(|entry| entry.is_secret())
+            .map(|entry| entry.name.clone())
+            .collect()
     }
 
     /// The variable whose value `muructl debug inspect` shows without
@@ -1576,6 +1902,10 @@ pub struct WorkerTimeouts {
     /// no report to its host, before it is replaced.
     #[serde(default = "default_gil_stall_timeout_ms")]
     pub gil_stall_timeout_ms: u64,
+    /// How long a start may take: the host loading the application, and
+    /// each worker from its fork to its first report to its host.
+    #[serde(default = "default_start_timeout_ms")]
+    pub start_timeout_ms: u64,
 }
 
 impl Default for WorkerTimeouts {
@@ -1589,6 +1919,7 @@ impl Default for WorkerTimeouts {
             exit_grace_ms: default_exit_grace_ms(),
             loop_stall_timeout_ms: default_loop_stall_timeout_ms(),
             gil_stall_timeout_ms: default_gil_stall_timeout_ms(),
+            start_timeout_ms: default_start_timeout_ms(),
         }
     }
 }
@@ -1707,6 +2038,10 @@ fn default_loop_stall_timeout_ms() -> u64 {
 
 fn default_gil_stall_timeout_ms() -> u64 {
     30_000
+}
+
+fn default_start_timeout_ms() -> u64 {
+    120_000
 }
 
 /// Section 9.3: where a rollout is.
@@ -1933,6 +2268,12 @@ pub struct App {
     pub media_dir: Option<String>,
     /// Where its uploads part is, a relative one in the data directory.
     pub uploads_dir: Option<String>,
+    /// Where its named places are on this node (issue 1030), by name,
+    /// for every release: each an absolute path or a place reference.
+    pub places: BTreeMap<String, muru_config::places::Binding>,
+    /// The values of its named values on this node (issue 1042), by
+    /// name, for every release: each as written, a template.
+    pub vars: BTreeMap<String, String>,
     /// The release settings every release deployed from now takes
     /// (issue 899).
     pub settings: crate::app_settings::AppSettings,

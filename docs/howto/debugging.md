@@ -201,11 +201,16 @@ these:
 
 - under the daemon, what it passes on: `HOME`, `USER`, `LOGNAME` (the
   release's own user's, when it runs as another user), `TMPDIR` and the
-  variables `[daemon] pass_env` names.
+  variables `[daemon] pass_env` names;
 
-Every other variable is named without its value. Under `muructl run`
-and `muructl serve`, which keep the environment they were started with,
-that is most of them:
+- under `muructl run` and `muructl serve` with
+  [`clean_env`](environment.md#variables-from-outside-the-project),
+  the same: `HOME`, `USER`, `LOGNAME`, `TMPDIR` and the variables their
+  own `pass_env` names.
+
+Every other variable is named without its value. Under a `muructl run`
+or a `muructl serve` without `clean_env`, which keeps the environment
+it was started with, that is most of them:
 
 ```
   environment (64 values left out; --env shows them):
@@ -214,6 +219,19 @@ that is most of them:
     MURU_APP=shop
     PATH=/usr/bin:/bin
     SENTRY_ENVIRONMENT
+```
+
+With `clean_env` the worker has the variables listed above, each shown
+with its value, and at most a few the operating system adds itself:
+
+```
+  environment (1 values left out; --env shows them):
+    DATABASE_URL=postgres://shop:***@db/shop
+    HOME=/Users/me
+    MURU_DEVELOPMENT=1
+    PATH=/usr/bin:/bin
+    SENTRY_ENVIRONMENT=staging
+    __CF_USER_TEXT_ENCODING
 ```
 
 `muructl debug inspect --env` shows every variable's value. In `--json`,
@@ -255,6 +273,25 @@ the GIL it waits its turn for the interpreter like any other thread,
 and on a free-threaded build it pauses the other threads for the moment
 each sample takes. Sampling much more often costs more in proportion;
 at a 1 ms interval, expect a busy worker to lose a few percent.
+
+Read from outside, a profile of every worker of the release takes in a
+worker that starts while it runs, in the place of one that crashed or
+was recycled, or added by scaling, from when that worker is ready. The
+host pauses the sampling for each worker it starts, for as long as
+starting it takes, and the summary on standard error says how often and
+for how long:
+
+```
+the profile was paused 2 times for 0.1 s in all while workers were started
+```
+
+A profile paused more than 10 times, or for more than a quarter of its
+period in all, stops there and gives the samples it has, and the
+summary says so:
+
+```
+the profile is incomplete, interrupted by worker replacements: it sampled for 21.4 s
+```
 
 On a busy worker, `--path` samples only the threads serving requests
 whose path starts with a prefix, and `--requests` ends the profile once
