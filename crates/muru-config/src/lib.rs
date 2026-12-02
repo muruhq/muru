@@ -1558,7 +1558,8 @@ pub struct Scaling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 4))]
     pub max_step_up: Option<usize>,
-    /// Reaps allowed per hour per release before scale-in is suspended.
+    /// Reaps allowed per hour per worker group before its scale-in is
+    /// suspended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 6))]
     pub churn_budget: Option<usize>,

@@ -395,7 +395,7 @@ The same keys apply at `[tool.muru.groups.NAME.scaling]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `advisory` | boolean | `false` | Decide and report without acting. |
-| `churn_budget` | integer | `6` | Reaps allowed per hour per release before scale-in is suspended. |
+| `churn_budget` | integer | `6` | Reaps allowed per hour per worker group before its scale-in is suspended. |
 | `hold_after_growth` | string | `"5m"` | No scale-in this long after a scale-out. |
 | `host_idle_timeout` | string |  | How long the release's host stays once every group has scaled to zero, after which it stops too and the next request starts it again; it stays while the release runs when omitted. In the release's own scaling table. |
 | `idle_reap_after` | string | `"10m"` | A group wholly idle this long scales in without waiting for the scale-in window. |

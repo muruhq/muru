@@ -1246,7 +1246,7 @@
         },
         "churn_budget": {
           "default": 6,
-          "description": "Reaps allowed per hour per release before scale-in is suspended.",
+          "description": "Reaps allowed per hour per worker group before its scale-in is suspended.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"

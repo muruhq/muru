@@ -75,11 +75,14 @@ rules as spare mode.
 
 ## The churn budget
 
-Each release has a `churn_budget` of reaps per hour (6 by default),
-counted across its groups' scale-ins. When it is spent, scale-in is
-suspended until the hour passes, a `churn_budget.exhausted` warning is
-raised, and the scale-in window is doubled until no reap remains in the
-last hour. Timeout kills and recycles do not count against it.
+Each worker group has a `churn_budget` of reaps per hour (6 by
+default), counted over its own scale-ins and set in its `scaling`
+table, the release's for the default group. When a group's is spent,
+its scale-in is suspended until the hour passes, a
+`churn_budget.exhausted` warning naming the group is raised, and its
+scale-in window is doubled until no reap remains in the last hour. The
+release's other groups go on scaling in. Timeout kills and recycles do
+not count against it.
 
 ## Scale to zero
 
