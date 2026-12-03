@@ -4,6 +4,7 @@ built."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -81,6 +82,77 @@ def test_an_entrypoint_that_does_not_resolve_fails_with_the_error(tmp_path: Path
     assert completed.returncode != 0
     assert "muru: check: error: AttributeError" in completed.stdout
     assert "the check failed" in completed.stderr
+
+
+def test_json_is_one_document_with_each_problem_and_the_same_exit_status(tmp_path: Path) -> None:
+    # A sound project: the outcome, what was checked and no problems.
+
+    source = tmp_path / "shop"
+    shutil.copytree(SHOP, source, ignore=shutil.ignore_patterns("__pycache__"))
+    completed = check(str(source), "--json")
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    passed = json.loads(completed.stdout)
+    assert passed["ok"] is True
+    assert passed["project"] == str(source)
+    assert passed["file"] == str(source / "pyproject.toml")
+    assert passed["entrypoint"] == "shop.wsgi:application"
+    assert passed["interpreter"]["path"] == sys.executable
+    assert passed["interpreter"]["version"] == ".".join(map(str, sys.version_info[:3]))
+    assert passed["runtime_library"]["version"]
+    assert passed["entrypoints"][0]["interface"] == "wsgi"
+    assert passed["hooks"] == ["on_load", "on_reopen_logs"]
+    assert passed["problems"] == [] and passed["imports"] is None
+
+    # An application that does not load: an error with its traceback,
+    # the exit status of the text form, and nothing but the document.
+
+    directory = tmp_path / "project"
+    directory.mkdir()
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", directory / "app.py")
+    (directory / "pyproject.toml").write_text("[tool.muru]\nentrypoint = 'app:nothing'\n")
+    completed = check(str(directory), "--json")
+
+    assert completed.returncode == 1
+    assert completed.stderr == ""
+    failed = json.loads(completed.stdout)
+    assert failed["ok"] is False
+    [problem] = failed["problems"]
+    assert problem["severity"] == "error" and problem["concerns"] == "application"
+    assert problem["message"].startswith("AttributeError")
+    assert "Traceback" in problem["traceback"]
+
+    # Settings that do not validate end the check early, as a problem of
+    # the same document.
+
+    (directory / "pyproject.toml").write_text("[tool.muru]\nno_such_key = 1\n")
+    completed = check(str(directory), "--json")
+
+    assert completed.returncode == 1
+    invalid = json.loads(completed.stdout)
+    assert invalid["ok"] is False and invalid["interpreter"] is None
+    [problem] = invalid["problems"]
+    assert problem["severity"] == "error" and problem["concerns"] == "settings"
+    assert "no_such_key" in problem["message"]
+
+    # A finding of the import check is a warning with advice, which
+    # fails the check only under --strict.
+
+    arguments = ("unsafe_import_wsgi:application", "--chdir", str(support.FIXTURES), "--json")
+    completed = check(*arguments)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    warned = json.loads(completed.stdout)
+    assert warned["ok"] is True and warned["file"] is None
+    assert warned["problems"]
+
+    for problem in warned["problems"]:
+        assert problem["severity"] == "warning" and problem["concerns"] == "import_check"
+        assert problem["message"].startswith("the import of unsafe_import_wsgi left")
+        assert problem["advice"]
+
+    strict = check(*arguments, "--strict")
+    assert strict.returncode == 1
+    assert json.loads(strict.stdout)["ok"] is False
 
 
 def test_preload_modules_are_imported_and_one_missing_fails_the_check(tmp_path: Path) -> None:

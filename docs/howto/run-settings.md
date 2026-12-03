@@ -98,6 +98,11 @@ reload = true            # default
 # The interpreter is Python 3.13.1 (cp313) at ./.venv/bin/python (the project's .venv).
 ```
 
+`muructl project show` prints the project's own settings, as its file
+has them and with nothing a flag, `muru.local.toml` or a default adds,
+and `muructl project show --json` prints them as JSON, for a script or
+[a command of your own](external-commands.md#reading-the-project).
+
 While the run serves, `muructl deployment show --effective` from the project
 directory lists the settings it runs with, each with where it came from,
 the `[run]` table's as `run.port` and so on. `muructl serve` answers the
