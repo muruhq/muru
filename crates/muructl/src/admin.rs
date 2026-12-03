@@ -14486,7 +14486,14 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let mut document: muru_config::Document =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+
+    // Issue 1161: a relative path in the file is taken from its
+    // directory, as the daemon takes it.
+
+    muru_controller::settings::absolute_paths(&mut document, path);
+    Ok(document)
 }
 
 #[cfg(test)]

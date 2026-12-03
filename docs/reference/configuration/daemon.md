@@ -132,7 +132,7 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
-| `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute. |
+| `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
 | `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
@@ -156,7 +156,7 @@ An `[[events.sink]]` entry: a webhook that receives events as signed CloudEvents
 | `levels` | array of strings |  | Levels delivered (info, notice, warning, error); every level when empty. |
 | `name` | string | required | The sink's name. |
 | `secret` | string |  | The key deliveries are signed with. |
-| `secret_file` | string |  | A file holding the key, instead of `secret`. |
+| `secret_file` | string |  | A file holding the key, instead of `secret`. A relative path is taken from the file's directory. |
 | `types` | array of strings |  | Event types delivered, as patterns such as `release.*`; every type when empty. |
 | `url` | string | required | Where deliveries go, an http:// or https:// URL. |
 
@@ -286,7 +286,7 @@ The `[overlay_webhook]` table: where the daemon takes signed requests from monit
 | --- | --- | --- | --- |
 | `listen` | string | required | The address served, such as 0.0.0.0:9466. |
 | `secret` | string |  | The key requests are signed with. |
-| `secret_file` | string |  | A file holding the key, in place of `secret`. |
+| `secret_file` | string |  | A file holding the key, in place of `secret`. A relative path is taken from the file's directory. |
 
 (config-daemon-places-name)=
 ## `[places.NAME]`
@@ -357,7 +357,7 @@ One `[secrets.store.NAME]` table.
 | --- | --- | --- | --- |
 | `command` | array of strings |  | For an exec store, the command and arguments, with `${store:key}` where the key goes; `$$` is a `$`, and any other `$` is refused. |
 | `kind` | string | `""` | `file`, `env` or `exec`. |
-| `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. |
+| `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. A relative path is taken from the file's directory. |
 | `timeout` | string | `"5s"` | For an exec store, how long the command may take. |
 
 (config-daemon-shutdown)=
@@ -380,8 +380,8 @@ The `[tools]` table of the daemon's file: uv, and how interpreters are installed
 | --- | --- | --- | --- |
 | `offline` | boolean | `false` | No network at all: nothing is downloaded, so a build installs only what the daemon's uv cache already holds. |
 | `python_downloads` | string | `"automatic"` | Whether a Python the node lacks is downloaded for a release that requests it. `automatic`: Download a Python a release requests and the node lacks. `never`: Never download; a request the node cannot satisfy fails the release. |
-| `python_install_dir` | string | `python` in the state directory | Where managed interpreters go; a shared read-only directory for several daemons. |
-| `uv` | string |  | The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH). |
-| `uv_config` | string |  | A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies. |
+| `python_install_dir` | string | `python` in the state directory | Where managed interpreters go; a shared read-only directory for several daemons. A relative path is taken from the file's directory. |
+| `uv` | string |  | The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH). A relative path with a directory in it is taken from the file's directory; a name alone is looked up on PATH. |
+| `uv_config` | string |  | A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies. A relative path is taken from the file's directory. |
 | `uv_version` | string |  | The uv versions accepted, as a specifier such as `>=0.9`; the daemon reports what an older one cannot do. |
-| `wheel_dir` | string | `MURU_WHEEL_DIR`, when set | A local directory of wheels for the runtime library. |
+| `wheel_dir` | string | `MURU_WHEEL_DIR`, when set | A local directory of wheels for the runtime library. A relative path is taken from the file's directory. |

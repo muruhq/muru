@@ -1970,7 +1970,9 @@ pub struct Daemon {
 #[serde(deny_unknown_fields)]
 pub struct Tools {
     /// The uv to run, in place of the lookup order (`MURU_UV`, a uv
-    /// beside muructl, uv on PATH).
+    /// beside muructl, uv on PATH). A relative path with a directory in
+    /// it is taken from the file's directory; a name alone is looked up
+    /// on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv: Option<String>,
     /// The uv versions accepted, as a specifier such as `>=0.9`; the
@@ -1979,7 +1981,7 @@ pub struct Tools {
     pub uv_version: Option<String>,
     /// A `uv.toml` passed to builds as their configuration file, for
     /// mirrors and TLS settings; the project's own `[tool.uv]` still
-    /// applies.
+    /// applies. A relative path is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_config: Option<String>,
     /// Whether a Python the node lacks is downloaded for a release that
@@ -1988,7 +1990,8 @@ pub struct Tools {
     #[schemars(extend("default" = "automatic"))]
     pub python_downloads: Option<PythonDownloads>,
     /// Where managed interpreters go; a shared read-only directory for
-    /// several daemons.
+    /// several daemons. A relative path is taken from the file's
+    /// directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`python` in the state directory"))]
     pub python_install_dir: Option<String>,
@@ -1997,7 +2000,8 @@ pub struct Tools {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub offline: Option<bool>,
-    /// A local directory of wheels for the runtime library.
+    /// A local directory of wheels for the runtime library. A relative
+    /// path is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`MURU_WHEEL_DIR`, when set"))]
     pub wheel_dir: Option<String>,
@@ -2053,7 +2057,8 @@ pub struct SecretStore {
     #[serde(default)]
     pub kind: String,
     /// For a file store, the directory; the daemon's secrets directory
-    /// under the store's name otherwise.
+    /// under the store's name otherwise. A relative path is taken from
+    /// the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`secrets/NAME` in the state directory"))]
     pub path: Option<String>,
@@ -2349,7 +2354,8 @@ pub struct OverlayWebhook {
     /// The key requests are signed with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// A file holding the key, in place of `secret`.
+    /// A file holding the key, in place of `secret`. A relative path
+    /// is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
 }
@@ -2370,7 +2376,8 @@ pub struct EventSink {
     /// The key deliveries are signed with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// A file holding the key, instead of `secret`.
+    /// A file holding the key, instead of `secret`. A relative path is
+    /// taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
     /// Event types delivered, as patterns such as `release.*`; every
@@ -5134,8 +5141,8 @@ pub struct ErrorPage {
     /// A relative path is taken from the source directory for a
     /// release's own page (in `[tool.muru]`, `muru.toml` or the
     /// release's table), and from the file's directory for any other
-    /// page in a file `muructl apply` reads; in the daemon's own file
-    /// the path is absolute.
+    /// page in a file `muructl apply` reads, the daemon's own file
+    /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// A MiniJinja template the edge renders for each error, such as

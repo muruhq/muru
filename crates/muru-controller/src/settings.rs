@@ -198,6 +198,13 @@ impl NodeSettings {
         secrets_dir: &Path,
         overrides: &Overrides,
     ) -> Result<Self, String> {
+        // Issue 1161: the file's paths are absolute before anything
+        // reads one, a relative one taken from the file's directory.
+
+        let mut document = document.clone();
+        absolute_paths(&mut document, path);
+        let document = &document;
+
         let listeners = match overrides.listen {
             Some(listen) => vec![(listen, false)],
             None => listeners_from(document)?,
@@ -304,6 +311,61 @@ impl NodeSettings {
 pub fn config_directory(path: &Path) -> PathBuf {
     path.parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Make every path the daemon's own file names absolute (issue 1161): a
+/// relative one is taken from the file's directory, as `[places]` and
+/// the lists of client classes are, so that it names the same file
+/// whichever directory the daemon was started in. The keys are a secret
+/// store's `path`, an event sink's and the overlay webhook's
+/// `secret_file`, an error page's `file`, and `uv`, `uv_config`,
+/// `python_install_dir` and `wheel_dir` in `[tools]`. A `uv` with no
+/// directory in it stays a name looked up on PATH, as `MURU_UV` has it.
+pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
+    let directory = config_directory(path);
+    let directory = std::path::absolute(&directory).unwrap_or(directory);
+
+    let absolute = |value: &mut String| {
+        if !value.is_empty() && Path::new(value.as_str()).is_relative() {
+            *value = directory.join(value.as_str()).display().to_string();
+        }
+    };
+
+    for store in document
+        .secrets
+        .iter_mut()
+        .flat_map(|secrets| secrets.store.values_mut())
+    {
+        store.path.iter_mut().for_each(absolute);
+    }
+
+    for sink in document
+        .events
+        .iter_mut()
+        .flat_map(|events| events.sink.iter_mut())
+    {
+        sink.secret_file.iter_mut().for_each(absolute);
+    }
+
+    if let Some(webhook) = &mut document.overlay_webhook {
+        webhook.secret_file.iter_mut().for_each(absolute);
+    }
+
+    for page in document.error_pages.values_mut() {
+        page.file.iter_mut().for_each(absolute);
+    }
+
+    if let Some(tools) = &mut document.tools {
+        if let Some(uv) = &mut tools.uv
+            && Path::new(uv.as_str()).components().count() > 1
+        {
+            absolute(uv);
+        }
+
+        tools.uv_config.iter_mut().for_each(absolute);
+        tools.python_install_dir.iter_mut().for_each(absolute);
+        tools.wheel_dir.iter_mut().for_each(absolute);
+    }
 }
 
 /// The listeners of the file, or plain HTTP on 127.0.0.1:8080.
@@ -810,6 +872,60 @@ mod tests {
             Path::new("/var/lib/muru/secrets"),
             &Overrides::default(),
         )
+    }
+
+    #[test]
+    fn a_relative_path_in_the_file_is_taken_from_the_files_directory() {
+        // Issue 1161: each key names the same file whichever directory
+        // the daemon starts in, and an absolute path is left alone.
+
+        let mut document = muru_config::Document::parse(
+            "[overlay_webhook]\nlisten = '127.0.0.1:9466'\nsecret_file = 'hook.secret'\n\
+             [secrets.store.local]\nkind = 'file'\npath = 'secrets/local'\n\
+             [[events.sink]]\nname = 'out'\nurl = 'http://127.0.0.1:1/'\n\
+             secret_file = '/run/keys/out'\n\
+             [error_pages]\n503 = { file = 'pages/503.html' }\n\
+             [tools]\nuv = 'bin/uv'\nuv_config = 'uv.toml'\nwheel_dir = 'wheels'\n\
+             python_install_dir = 'pythons'\n",
+        )
+        .expect("a parsable document");
+        absolute_paths(&mut document, Path::new("/etc/muru/muru.toml"));
+
+        let webhook = document.overlay_webhook.as_ref().expect("the webhook");
+        assert_eq!(
+            webhook.secret_file.as_deref(),
+            Some("/etc/muru/hook.secret")
+        );
+
+        let secrets = document.secrets.as_ref().expect("the stores");
+        assert_eq!(
+            secrets.store["local"].path.as_deref(),
+            Some("/etc/muru/secrets/local")
+        );
+
+        let events = document.events.as_ref().expect("the sinks");
+        assert_eq!(events.sink[0].secret_file.as_deref(), Some("/run/keys/out"));
+        assert_eq!(
+            document.error_pages["503"].file.as_deref(),
+            Some("/etc/muru/pages/503.html")
+        );
+
+        let tools = document.tools.as_ref().expect("the tools");
+        assert_eq!(tools.uv.as_deref(), Some("/etc/muru/bin/uv"));
+        assert_eq!(tools.uv_config.as_deref(), Some("/etc/muru/uv.toml"));
+        assert_eq!(tools.wheel_dir.as_deref(), Some("/etc/muru/wheels"));
+        assert_eq!(
+            tools.python_install_dir.as_deref(),
+            Some("/etc/muru/pythons")
+        );
+
+        // A uv with no directory in it is a name looked up on PATH, and
+        // the settings read from the file carry the absolute paths.
+
+        let read = settings("[tools]\nuv = 'uv'\nwheel_dir = 'wheels'\n").expect("valid");
+        assert_eq!(read.tools.uv.as_deref(), Some("uv"));
+        assert_eq!(read.tools.wheel_dir.as_deref(), Some("/etc/muru/wheels"));
+        assert!(settings("[error_pages]\n503 = { file = 'pages/503.html' }\n").is_ok());
     }
 
     #[test]
