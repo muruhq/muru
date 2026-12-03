@@ -109,3 +109,29 @@ def test_a_run_of_a_relative_project_is_given_absolute_directories(project: Path
         assert server.get("/file").body == b"from the file\n"
     finally:
         server.stop()
+
+
+def test_a_relative_home_gives_the_application_absolute_directories(project: Path) -> None:
+    # Issue 1164: the default locations are worked out from HOME, and a
+    # command runs in the project, where a relative one names nothing.
+
+    (project / "relhome").mkdir()
+    script = "import os; print(os.environ['MURU_DATA_DIR'])"
+    variables = {"HOME": "relhome", "MURU_STATE_DIR": "", "XDG_STATE_HOME": ""}
+    completed = run(
+        project,
+        "exec",
+        "--chdir",
+        "proj",
+        "--python",
+        sys.executable,
+        "--",
+        "python",
+        "-c",
+        script,
+        env=variables,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    data = Path(completed.stdout.strip().splitlines()[-1])
+    assert data.is_absolute() and data.is_relative_to(project / "relhome"), data
