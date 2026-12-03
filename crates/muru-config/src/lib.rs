@@ -7859,6 +7859,11 @@ pub struct RunSettings {
     /// `muructl serve` take the project's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<Tracing>,
+    /// Whether `muructl run` records the import report of each load, in
+    /// place of the project's `import_report`. The daemon and `muructl
+    /// serve` take the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_report: Option<bool>,
     /// A `.env` file whose variables the run starts with, relative to the
     /// project. Its values override `[tool.muru.env]`. None is read unless
     /// this names one.
@@ -7939,6 +7944,7 @@ impl RunSettings {
             toolbar: over.toolbar.or(self.toolbar),
             timestamps: over.timestamps.or(self.timestamps),
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
+            import_report: over.import_report.or(self.import_report),
             env_file: over.env_file.clone().or_else(|| self.env_file.clone()),
             clean_env: over.clean_env.or(self.clean_env),
             pass_env: join(&self.pass_env, &over.pass_env),
@@ -8223,6 +8229,26 @@ impl std::fmt::Display for Count {
     }
 }
 
+/// The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a
+/// muru.toml (section 8.8): what a project adds to and takes from the
+/// files `muructl source pack` puts in the archive of its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pack {
+    /// Files to pack although `.gitignore` leaves them out, as globs
+    /// against paths relative to the project, such as `staticfiles/**`;
+    /// a pattern that matches a directory takes everything in it. What
+    /// is never packed stays out: `.git`, virtual environments, bytecode
+    /// caches and `muru.local.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Files to leave out, as globs against paths relative to the
+    /// project, such as `tests/**` or `*.md`; a pattern that matches a
+    /// directory leaves out everything in it. Applied after `include`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
 /// The `[tool.muru]` table: defaults an application ships with (section
 /// 6.8). Every field is optional; what a command line or a release
 /// definition sets takes precedence.
@@ -8443,6 +8469,11 @@ pub struct ToolMuru {
     /// 13.9), which the daemon and `muructl run` ignore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve: Option<ServeSettings>,
+    /// What `muructl source pack` puts in the archive of the project's
+    /// source (section 8.8), which the daemon, `muructl run` and
+    /// `muructl serve` ignore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<Pack>,
     /// When and how the environment is built (section 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Build>,
@@ -10345,6 +10376,33 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             run.layered(&RunSettings::default()).tracing,
             Some(Tracing::Enabled(true))
         );
+    }
+
+    #[test]
+    fn the_run_table_takes_import_report_and_the_local_run_table_wins() {
+        let table = parse_muru_toml("[run]\nimport_report = true\n").unwrap();
+        let run = table.run.unwrap();
+        assert_eq!(run.import_report, Some(true));
+        assert_eq!(table.import_report, None);
+
+        let pyproject = parse_pyproject("[tool.muru.run]\nimport_report = true\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pyproject.run.unwrap().import_report, Some(true));
+
+        let off = RunSettings {
+            import_report: Some(false),
+            ..RunSettings::default()
+        };
+        assert_eq!(run.layered(&off).import_report, Some(false));
+        assert_eq!(
+            run.layered(&RunSettings::default()).import_report,
+            Some(true)
+        );
+
+        let local = parse_local("[run]\nimport_report = false\n", None).unwrap();
+        assert_eq!(local.run.import_report, Some(false));
+        assert_eq!(local.import_report, None);
     }
 
     #[test]

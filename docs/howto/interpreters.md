@@ -187,6 +187,12 @@ the whole of a pre-deploy test:
 muructl build --deployment --target /tmp/env && muructl check --python /tmp/env/bin/python
 ```
 
+`muructl check --json` prints what the check found as one JSON document
+in place of the lines: whether it passed, the interpreter and the
+runtime library used, the entrypoints loaded, and each problem with its
+severity and what it concerns. The exit status is the same. The
+[JSON output reference](../reference/json-output.md) lists the fields.
+
 ## The runtime library
 
 The `muru` package that runs inside your interpreter is Muru's, not your

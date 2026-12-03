@@ -436,7 +436,8 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         top.push(Row::new("tracing_middleware", middleware, project.clone()));
     }
 
-    // Section 6.17: deferring imports, from muru.local.toml or the project.
+    // Section 6.17: deferring imports, from muru.local.toml or the project,
+    // and section 6.18: the import report, from where tracing may come.
 
     if let Some(lazy_imports) = resolved.lazy_imports {
         let source = match &resolved.lazy_imports_from_local {
@@ -449,8 +450,13 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
 
     if let Some(import_report) = resolved.import_report {
         let source = match &resolved.import_report_from_local {
+            _ if args.import_report || args.no_import_report => COMMAND_LINE.to_owned(),
             Some(path) => path.display().to_string(),
-            None => project.clone(),
+            None => match &local {
+                Some(local) if has(&layers.local, "import_report") => local.clone(),
+                _ if has(&layers.run, "import_report") => run_table.clone(),
+                _ => project.clone(),
+            },
         };
 
         top.push(Row::new("import_report", import_report, source));

@@ -194,6 +194,10 @@
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
         },
+        "import_report": {
+          "description": "Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's.",
+          "type": "boolean"
+        },
         "pass_env": {
           "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
           "items": {
