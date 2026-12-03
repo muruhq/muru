@@ -1018,9 +1018,10 @@ struct RunArgs {
     data_dir: Option<PathBuf>,
 
     /// Where one of the project's named places is, as NAME=DIR, over
-    /// [tool.muru.run.places] and the [places] table of muru.local.toml;
-    /// a relative DIR is taken from the directory the command runs in,
-    /// and NAME:SUBDIR names a directory in another place. Repeatable.
+    /// [tool.muru.run.places] and the [places] table of muru.local.toml.
+    /// DIR is an absolute path, or a relative one, which is a directory
+    /// in the project with no .. in it, and NAME:SUBDIR names a
+    /// directory in another place. Repeatable.
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
     places: Vec<(String, String)>,
 

@@ -160,3 +160,12 @@ ADR 0099 declares values by name in the same way, set beside each
 table that binds places, and makes what resolves named places a core
 that both use (`muru_config::named`). Nothing of this record's
 decision changes.
+
+The column of the binding table that says where a relative binding is
+taken from, and that the serve table takes an absolute path, are
+superseded by
+[ADR 0107](0107-a-place-binding-is-checked-by-where-it-is-written.md):
+a relative binding is the project's on every option and in every file
+of a project, with no `..`, and an absolute path is taken only where
+one machine says it, in an option, a variable or `muru.local.toml`. The
+rest of this record stands.

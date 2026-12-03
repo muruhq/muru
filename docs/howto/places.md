@@ -64,16 +64,18 @@ Where it is written depends on how the project runs.
 
 ### Under muructl run
 
-| Written in | A relative path is taken from |
+| Written in | May hold |
 | --- | --- |
-| `[tool.muru.run.places]` in the project's file (`[run.places]` in a `muru.toml`) | the project |
-| `[places]` in `muru.local.toml` | that file's directory |
-| `--place NAME=DIR`, which may be repeated | the directory the command runs in |
+| `[tool.muru.run.places]` in the project's file (`[run.places]` in a `muru.toml`) | a directory in the project |
+| `[places]` in `muru.local.toml` | a directory in the project, or an absolute path |
+| `--place NAME=DIR`, which may be repeated | a directory in the project, or an absolute path |
 
-Each replaces the one above it. `[tool.muru.run.places]` is committed
-with the project, so it holds place references and relative paths in
-the project, and an absolute path there is refused. It gives a place
-that has no default a directory for development:
+Each replaces the one above it. A relative path is taken from the
+project in all three, whichever directory the command runs in, and has
+no `..` in it: a directory outside the project is given as an absolute
+path. `[tool.muru.run.places]` is committed with the project, so an
+absolute path there is refused. It gives a place that has no default a
+directory for development:
 
 ```toml
 [tool.muru.places]
@@ -97,14 +99,17 @@ bindings from `[tool.muru.run.places]` and `muru.local.toml`.
 
 ### Under muructl serve
 
-| Written in | A relative path is taken from |
+| Written in | May hold |
 | --- | --- |
-| `[tool.muru.serve.places]` in the project's file, or `[serve.places]` in the settings file `--config` or `MURU_SERVE_CONFIG` names | the project |
-| `MURU_SERVE_PLACE_NAME`, the place's name in upper case | the project |
-| `--place NAME=DIR`, which may be repeated | the project |
+| `[tool.muru.serve.places]` in the project's file, or `[serve.places]` in the settings file `--config` or `MURU_SERVE_CONFIG` names | a directory in the project |
+| `MURU_SERVE_PLACE_NAME`, the place's name in upper case | a directory in the project, or an absolute path |
+| `--place NAME=DIR`, which may be repeated | a directory in the project, or an absolute path |
 
-Each replaces the one above it. An absolute path is allowed in all
-three:
+Each replaces the one above it. A relative path is taken from the
+project in all three and has no `..` in it. The serve table is
+committed with the project, so an absolute path there is refused. A
+volume is bound where the image's layout is written, with the variable
+or the option:
 
 ```dockerfile
 ENV MURU_SERVE_PLACE_DATASETS=/datasets

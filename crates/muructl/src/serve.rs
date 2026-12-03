@@ -236,8 +236,9 @@ pub struct ServeArgs {
 
     /// Where one of the project's named places is in the container, as
     /// NAME=DIR, over a MURU_SERVE_PLACE_NAME variable and the serve
-    /// table's places; a relative DIR is taken from the project.
-    /// Repeatable.
+    /// table's places. DIR is an absolute path, or a relative one, which
+    /// is a directory in the project with no .. in it, and NAME:SUBDIR
+    /// names a directory in another place. Repeatable.
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
     places: Vec<(String, String)>,
 

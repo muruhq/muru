@@ -922,9 +922,11 @@ filesystem. Its `static` line at start-up says `(not there)`, and a
 
 A directory the project declares as a [named place](places.md), such as
 a volume of data sets, is bound for the container by a
-`MURU_SERVE_PLACE_NAME` variable, `--place NAME=DIR` or the
-`[tool.muru.serve.places]` table, with the variable over the table and
-the option over both:
+`MURU_SERVE_PLACE_NAME` variable or `--place NAME=DIR`, with the option
+over the variable. Either takes an absolute path, or a relative one,
+which is a directory in the project. The `[tool.muru.serve.places]`
+table, beneath both, is committed with the project and binds a place to
+a directory in the project alone:
 
 ```toml
 [tool.muru.places]

@@ -381,10 +381,10 @@ datasets = "/Volumes/research/datasets"
 muructl run --place datasets=/tmp/datasets
 ```
 
-A relative path in the run table is taken from the project, one in
-`muru.local.toml` from that file's directory and one given to `--place`
-from the directory the command runs in. The run table is committed, so
-an absolute path there is refused. The run prints each place when it
+A relative path is taken from the project in all three, whichever
+directory the command runs in, and has no `..` in it. `muru.local.toml`
+and `--place` take an absolute path as well. The run table is
+committed, so an absolute path there is refused. The run prints each place when it
 starts and gives the application `MURU_PLACE_DATASETS`. A run with a
 place that has no default and no binding does not start, and says which
 place to bind.

@@ -946,11 +946,8 @@ mod tests {
         // table's named places and its clean environment settings.
 
         let volume = tempfile::tempdir().unwrap();
-        let datasets = tempfile::tempdir().unwrap();
-        let dir = project(&format!(
-            "[places]\ndatasets = {{}}\n[serve.places]\ndatasets = '{}'\n",
-            datasets.path().display()
-        ));
+        let dir = project("[places]\ndatasets = {}\n[serve.places]\ndatasets = 'sets'\n");
+        std::fs::create_dir(dir.path().join("sets")).unwrap();
         let table = muru_config::load_settings(dir.path(), None)
             .unwrap()
             .unwrap()
@@ -964,7 +961,7 @@ mod tests {
             Some(&*dir.path().join("staticfiles"))
         );
         assert!(!dir.path().join("staticfiles").exists());
-        assert_eq!(places.named["datasets"].path, datasets.path());
+        assert_eq!(places.named["datasets"].path, dir.path().join("sets"));
         assert_eq!(base, None);
 
         let named = crate::serve::ServeWay {
