@@ -1599,16 +1599,6 @@
           "type": "string",
           "x-default": "found at start"
         },
-        "run_dir": {
-          "default": "/run/muru",
-          "description": "Where everything written at run time goes.",
-          "type": "string"
-        },
-        "runtime_dir": {
-          "default": "/opt/muru",
-          "description": "Where the image holds the runtime library.",
-          "type": "string"
-        },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
           "items": {

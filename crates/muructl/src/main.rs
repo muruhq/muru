@@ -98,7 +98,8 @@ enum Command {
         after_help = "Every setting can also come from the project's [tool.muru.serve] table, or \
                       an environment variable named MURU_SERVE_ and the flag in upper snake case, \
                       such as MURU_SERVE_PROCESSES; a flag wins over both, and --print-config \
-                      shows where each came from. --config or MURU_SERVE_CONFIG names a project \
+                      shows where each came from. --run-dir and --runtime-dir have the \
+                      variable and no key in the table. --config or MURU_SERVE_CONFIG names a project \
                       settings file to read in place of the one beside the code."
     )]
     Serve(Box<serve::ServeArgs>),

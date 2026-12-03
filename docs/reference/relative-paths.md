@@ -64,9 +64,6 @@ These are relative to the directory the command runs in:
 
 - `muructl build --target`, `-o` and `--dir`
 
-The `run_dir` and `runtime_dir` keys of the serve table are taken from
-the directory the command runs in too, as the flags they stand for are.
-
 ## A path written in a file
 
 A path written in a file is relative to that file's directory. For the

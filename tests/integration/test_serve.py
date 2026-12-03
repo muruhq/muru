@@ -203,8 +203,8 @@ def test_a_relative_run_directory_is_the_working_directorys_for_every_process(
         cwd=here,
         check=True,
     ).stdout
-    assert f'run_dir = "{here / "r"}"' in shown, shown
-    assert f'runtime_dir = "{here / "rt"}"' in shown, shown
+    assert f"# The run directory is {here / 'r'} (command line)." in shown, shown
+    assert f"# The runtime directory is {here / 'rt'} (command line)." in shown, shown
 
 
 def test_started_with_a_short_command_line_its_title_names_the_application(

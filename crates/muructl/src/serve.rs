@@ -38,7 +38,8 @@ pub const ADMIN_SOCKET: &str = "admin.sock";
 
 /// The arguments of `muructl serve`. Every setting can also come from the
 /// project's serve table or an environment variable named `MURU_SERVE_`
-/// and the flag in upper snake case.
+/// and the flag in upper snake case; the run and runtime directories
+/// have the variable and no key in the table (issue 1169).
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// The application as module:callable, or the project directory whose
@@ -210,12 +211,13 @@ pub struct ServeArgs {
 
     /// Where everything written at run time goes; a relative path is
     /// taken from the directory the command runs in (default /run/muru,
-    /// or MURU_RUN_DIR).
+    /// or MURU_RUN_DIR). Not a key of the serve table.
     #[arg(long, value_name = "DIR")]
     run_dir: Option<String>,
 
     /// Where the image holds the runtime library; a relative path is
-    /// taken from the directory the command runs in (default /opt/muru).
+    /// taken from the directory the command runs in (default: the build
+    /// record's, else /opt/muru). Not a key of the serve table.
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<String>,
 
@@ -313,7 +315,8 @@ enum Kind {
     Flag,
 }
 
-/// Every setting, by its key: the flag in snake case.
+/// Every setting, by its key: the flag in snake case. Those of
+/// `LOCATION_KEYS` are flags and variables only.
 const KEYS: &[(&str, Kind)] = &[
     ("entrypoint", Kind::Text),
     ("listen", Kind::Text),
@@ -843,8 +846,8 @@ fn with_build_record(
 }
 
 /// Issue 1162: the run and runtime directories, made absolute where the
-/// settings are read, whichever of the flag, the variable, the serve
-/// table or a build record gave them. A relative one is taken from the
+/// settings are read, whichever of the flag, the variable or a build
+/// record gave them. A relative one is taken from the
 /// directory the command runs in, as the daemon's location options are.
 /// The host and the project's commands run in the project, and another
 /// muructl reads what serve records from its own directory, so a path
@@ -1247,6 +1250,11 @@ fn prepare(
     Ok((run_args, mode, layered))
 }
 
+/// The settings that say where this process runs (issue 1169): flags
+/// and variables, with no key in the serve table and no row in the table
+/// `--print-config` prints.
+const LOCATION_KEYS: &[&str] = &["run_dir", "runtime_dir"];
+
 /// The application's settings among serve's keys, which the report
 /// writes at the top level, where the project's file has them.
 const APPLICATION_KEYS: &[&str] = &[
@@ -1292,8 +1300,6 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         ("log_format", "text".into()),
         ("timestamps", false.into()),
         ("clean_env", false.into()),
-        ("run_dir", DEFAULT_RUN_DIR.into()),
-        ("runtime_dir", DEFAULT_RUNTIME_DIR.into()),
         ("static_dir", muru_config::places::SERVE_STATIC_DIR.into()),
         (
             "spool_quota",
@@ -1307,7 +1313,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
     let mut rows = Vec::new();
 
     for (key, _) in KEYS {
-        if APPLICATION_KEYS.contains(key) {
+        if APPLICATION_KEYS.contains(key) || LOCATION_KEYS.contains(key) {
             continue;
         }
 
@@ -1342,7 +1348,24 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
         rows.extend(row);
     }
 
-    let mut trailer = vec![mode.shutdown.describe()];
+    // Issue 1169: the run and runtime directories are no keys of the
+    // table, so each is a line after it, with what named it.
+
+    let location = |what: &str, key: &str, dir: &Path| {
+        let from = layered
+            .values
+            .get(key)
+            .map_or("default", |(_, source)| source.as_str());
+
+        format!("The {what} directory is {} ({from}).", dir.display())
+    };
+
+    let mut trailer = vec![
+        location("run", "run_dir", &mode.run_dir),
+        location("runtime", "runtime_dir", &mode.runtime_dir),
+        mode.shutdown.describe(),
+    ];
+
     trailer.extend(mode.start_lines.iter().cloned());
 
     // Issue 1052: a list that is given and not applied is said.
@@ -1633,7 +1656,7 @@ mod tests {
         std::fs::write(
             dir.path().join("muru.toml"),
             "entrypoint = 'app:application'\n[serve]\npython = '/table/python'\n\
-             runtime_dir = '/table/runtime'\ndata_dir = '/table/data'\nclean_env = true\n\
+             data_dir = '/table/data'\nclean_env = true\n\
              pass_env = ['TZ']\n",
         )
         .expect("the project file");
@@ -1642,6 +1665,7 @@ mod tests {
             "MURU_SERVE_CHDIR" => Some(project.clone()),
             "MURU_SERVE_PYTHON" => Some("/env/python".to_owned()),
             "MURU_SERVE_STATIC_DIR" => Some("/env/static".to_owned()),
+            "MURU_SERVE_RUNTIME_DIR" => Some("/env/runtime".to_owned()),
             "MURU_SERVE_PASS_ENV" => Some("TZ,LANG".to_owned()),
             "VIRTUAL_ENV" => Some("/venv".to_owned()),
             _ => None,
@@ -1655,7 +1679,7 @@ mod tests {
         assert_eq!(settings.python.as_deref(), Some("/env/python"));
         assert_eq!(
             settings.runtime_dir.as_deref(),
-            Some(Path::new("/table/runtime"))
+            Some(Path::new("/env/runtime"))
         );
 
         // Issue 1105: serve's places and clean environment, from its
@@ -1703,7 +1727,7 @@ mod tests {
     #[test]
     fn relative_run_and_runtime_directories_are_made_absolute_where_they_are_read() {
         // Issue 1162: from the directory the command runs in, whichever
-        // of the flag, the variable or the key gave the value.
+        // of the flag and the variable gave the value.
 
         let here = std::env::current_dir().expect("a working directory");
         let args = parse(&["app:application", "--run-dir", "run"]);
@@ -1725,15 +1749,12 @@ mod tests {
         assert_eq!(mode.run_dir, Path::new(DEFAULT_RUN_DIR));
 
         let dir = tempfile::tempdir().expect("a directory");
-        std::fs::write(
-            dir.path().join("muru.toml"),
-            "entrypoint = 'app:application'\n[serve]\nruntime_dir = 'table/rt'\n",
-        )
-        .expect("the project file");
-        let none = |_: &str| None;
-        let keyed = command_settings(Some(dir.path()), None, None, None, none).expect("settings");
-        assert_eq!(keyed.runtime_dir, Some(here.join("table/rt")));
+        let variable = |name: &str| (name == "MURU_SERVE_RUNTIME_DIR").then(|| "env/rt".to_owned());
+        let named =
+            command_settings(Some(dir.path()), None, None, None, variable).expect("settings");
+        assert_eq!(named.runtime_dir, Some(here.join("env/rt")));
 
+        let none = |_: &str| None;
         let flagged = command_settings(Some(dir.path()), None, None, Some(Path::new("rt")), none)
             .expect("settings");
         assert_eq!(flagged.runtime_dir, Some(here.join("rt")));
@@ -1924,6 +1945,18 @@ mod tests {
         assert_eq!(mode.runtime_dir, Path::new("/opt/recorded"));
         assert_eq!(mode.runtime_dir_from.as_deref(), Some(from.as_str()));
         assert_eq!(layered.values["runtime_dir"].1, from);
+
+        // Issue 1169: neither directory is a row of the serve table
+        // --print-config prints; each is a line after it.
+
+        let shown = report(&layered, &mode);
+        assert_eq!(
+            shown.trailer[..2],
+            [
+                format!("The run directory is {DEFAULT_RUN_DIR} (default)."),
+                format!("The runtime directory is /opt/recorded ({from})."),
+            ]
+        );
 
         let (_, mode, _) = prepare(&args, None, |name| {
             (name == "MURU_SERVE_RUNTIME_DIR").then(|| "/opt/set".to_owned())

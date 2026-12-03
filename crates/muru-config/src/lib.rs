@@ -8001,6 +8001,23 @@ impl RunSettings {
     }
 }
 
+/// What a serve table with a `run_dir` key is told (issue 1169).
+pub const NO_RUN_DIR_KEY: &str = "run_dir is not a key of the serve table: the run directory is \
+     set with --run-dir, MURU_SERVE_RUN_DIR or MURU_RUN_DIR where muructl serve is started";
+
+/// What a serve table with a `runtime_dir` key is told (issue 1169).
+pub const NO_RUNTIME_DIR_KEY: &str = "runtime_dir is not a key of the serve table: the runtime \
+     directory is set with --runtime-dir or MURU_SERVE_RUNTIME_DIR where muructl serve is \
+     started, and is otherwise the one the build record names";
+
+fn no_run_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_RUN_DIR_KEY))
+}
+
+fn no_runtime_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_RUNTIME_DIR_KEY))
+}
+
 /// The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the
 /// file `muructl serve --config` names in its place): how `muructl serve`
 /// runs the application in a container (section 13.9). A key is a flag of the command in snake
@@ -8137,14 +8154,16 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "found at start"))]
     pub python: Option<String>,
-    /// Where everything written at run time goes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "/run/muru"))]
-    pub run_dir: Option<String>,
-    /// Where the image holds the runtime library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "/opt/muru"))]
-    pub runtime_dir: Option<String>,
+    /// Not a key (issue 1169): the run and runtime directories are where
+    /// one process runs, not what the application is. A file that has
+    /// either is told what sets it.
+    #[serde(default, skip_serializing, deserialize_with = "no_run_dir")]
+    #[schemars(skip)]
+    pub run_dir: (),
+    /// Not a key, as `run_dir` is not.
+    #[serde(default, skip_serializing, deserialize_with = "no_runtime_dir")]
+    #[schemars(skip)]
+    pub runtime_dir: (),
     /// The application's data directory, normally a mounted volume, which
     /// must exist and be writable; its media and uploads parts are made in
     /// it. With none, the application is given no data directory.
@@ -10757,6 +10776,25 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         std::fs::remove_file(dir.join("muru.toml")).unwrap();
         assert_eq!(passed_over(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_serve_table_has_no_run_or_runtime_directory() {
+        // Issue 1169: each is refused with what does set it.
+
+        for (key, said) in [
+            ("run_dir", NO_RUN_DIR_KEY),
+            ("runtime_dir", NO_RUNTIME_DIR_KEY),
+        ] {
+            let refused = toml::from_str::<ServeSettings>(&format!("{key} = '/somewhere'\n"))
+                .expect_err("refused")
+                .to_string();
+            assert!(refused.contains(said), "{refused}");
+        }
+
+        let table: ServeSettings = toml::from_str("data_dir = '/data'\n").expect("valid");
+        let written = toml::to_string(&table).expect("written");
+        assert_eq!(written, "data_dir = \"/data\"\n");
     }
 
     #[test]

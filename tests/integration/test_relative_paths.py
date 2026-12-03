@@ -276,23 +276,37 @@ def test_a_serve_setting_that_is_the_projects_is_one_by_flag_variable_and_key(
     assert str(path / rest).rstrip("/") in completed.stdout + completed.stderr, completed.stderr
 
 
-@pytest.mark.parametrize("how", ["flag", "variable", "key"])
+@pytest.mark.parametrize("how", ["flag", "variable"])
 @pytest.mark.parametrize("name", ["run_dir", "runtime_dir"])
 def test_a_serve_location_is_taken_from_the_directory_the_command_runs_in(
     project: Path, name: str, how: str
 ) -> None:
-    # The session's MURU_RUN_DIR would stand over the table's key; an
-    # empty one means the default and stands over nothing (issue 1167).
+    # Neither is a key of the serve table (issue 1169), so each is a line
+    # after the table --print-config prints, with what named it.
 
     setting, variables = serve_setting(project, how, name, "sub/dir")
-    variables = {"MURU_RUN_DIR": "", **variables}
     shown = run(
         project, "serve", "--chdir", "proj", "--python", sys.executable, "--print-config", *setting,
         env=variables,
     )  # fmt: skip
 
+    what = name.removesuffix("_dir")
+    source = "command line" if how == "flag" else f"MURU_SERVE_{name.upper()}"
     assert shown.returncode == 0, shown.stdout + shown.stderr
-    assert f'{name} = "{project / "sub" / "dir"}"' in shown.stdout, shown.stdout
+    assert f"# The {what} directory is {project / 'sub' / 'dir'} ({source})." in shown.stdout
+    assert f"{name} =" not in shown.stdout, shown.stdout
+
+
+@pytest.mark.parametrize("name", ["run_dir", "runtime_dir"])
+def test_the_serve_table_takes_no_run_or_runtime_directory(project: Path, name: str) -> None:
+    setting, variables = serve_setting(project, "key", name, "/somewhere")
+    refused = run(project, "serve", "--chdir", "proj", "--print-config", *setting, env=variables)
+
+    said = refused.stdout + refused.stderr
+    option = "--" + name.replace("_", "-")
+    assert refused.returncode != 0, said
+    assert f"{name} is not a key of the serve table" in said, said
+    assert option in said and f"MURU_SERVE_{name.upper()}" in said, said
 
 
 def test_a_settings_file_and_a_build_target_are_taken_from_where_the_command_runs(

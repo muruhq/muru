@@ -596,9 +596,8 @@ def test_serve_runs_as_an_arbitrary_user_on_a_read_only_root(
         timeout=120,
     )
     assert printed.returncode == 0, printed.stdout + printed.stderr
-    runtime_dir = [line for line in printed.stdout.splitlines() if line.startswith("runtime_dir")]
-    assert runtime_dir[0].startswith('runtime_dir = "/opt/built"'), printed.stdout
-    assert runtime_dir[0].endswith("# the build record /built/.venv/muru.build.toml"), runtime_dir
+    recorded = "the build record /built/.venv/muru.build.toml"
+    assert f"# The runtime directory is /opt/built ({recorded})." in printed.stdout, printed.stdout
 
     # Section 13.9: over its hard limit with no room for a second worker
     # of that size, the worker stops first and its successor starts after.

@@ -227,7 +227,8 @@ places, each taking precedence over the one before:
 
 1. the project's `[tool.muru]` table, as for a deployment;
 2. its `[tool.muru.serve]` table (`[serve]` at the top level of a
-   `muru.toml`), whose keys are the flags in snake case;
+   `muru.toml`), whose keys are the flags in snake case, without
+   `--chdir`, `--config`, `--run-dir` and `--runtime-dir`;
 3. an environment variable per flag, `MURU_SERVE_` and the flag's name in
    upper snake case: `MURU_SERVE_LISTEN` for `--listen`,
    `MURU_SERVE_PROCESSES` for `--processes`.
@@ -266,7 +267,15 @@ threads = 4                             # default
 listen = "0.0.0.0:8080"                 # default
 access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.toml
 ...
+
+# The run directory is /run/muru (default).
+# The runtime directory is /opt/muru (the build record /app/.venv/muru.build.toml).
 ```
+
+The run and runtime directories are set where the container is
+started, with `--run-dir` and `--runtime-dir` or `MURU_SERVE_RUN_DIR`
+and `MURU_SERVE_RUNTIME_DIR`, and are not keys of the serve table. The
+lines after the table say which directory each is and what named it.
 
 The `[run]` table is `muructl run`'s and is not read here, so a setting
 both commands have, such as `access_log` or `slow`, is set again under
@@ -368,8 +377,8 @@ setting over it.
 | `--access-log-query WHAT` | `keep` | what the access log keeps of each [query string](logging.md#the-query-string): `keep`, `mask` or `drop` |
 | `--log-format FORMAT` | `text` | `text`, or `json` for a log collector |
 | `--timestamps` | off | the full UTC time in front of every line |
-| `--run-dir DIR` | `/run/muru` | where everything written at run time goes (also `MURU_RUN_DIR`) |
-| `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library |
+| `--run-dir DIR` | `/run/muru` | where everything written at run time goes (also `MURU_RUN_DIR`); no key in the serve table |
+| `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library; no key in the serve table |
 | `--spool-quota SIZE` | 1GB | the most request bodies spooled to disk at once |
 | `--shutdown-delay DURATION` | `0s` | how long the listener keeps accepting after SIGTERM; see [stopping](#stopping) |
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
