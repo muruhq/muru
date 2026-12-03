@@ -66,6 +66,19 @@ pub struct Isolation {
     pub config_file: Option<PathBuf>,
 }
 
+/// The uv a `MURU_UV` value names (issue 1163). A relative path with a
+/// directory in it is made absolute here, once, from the directory the
+/// command runs in, since uv is run from that directory for some calls
+/// and from the project for a build. A value with no directory in it,
+/// such as `uv`, stays a name looked up on PATH.
+fn from_variable(value: &Path) -> PathBuf {
+    if value.is_absolute() || value.components().count() < 2 {
+        return value.to_path_buf();
+    }
+
+    std::path::absolute(value).unwrap_or_else(|_| value.to_path_buf())
+}
+
 /// What went wrong running uv.
 #[derive(Debug, thiserror::Error)]
 pub enum UvError {
@@ -101,7 +114,7 @@ impl Uv {
 
         if let Some(path) = std::env::var_os(UV_VARIABLE).filter(|value| !value.is_empty()) {
             return Some(Self {
-                path: PathBuf::from(path),
+                path: from_variable(Path::new(&path)),
                 found: Found::Variable,
             });
         }
@@ -316,6 +329,17 @@ pub(crate) mod tests {
             uv.python_find("3.13", &Isolation::default()).unwrap(),
             Some(PathBuf::from("/opt/python/bin/python3.13"))
         );
+    }
+
+    #[test]
+    fn a_relative_muru_uv_with_a_directory_is_made_absolute_and_a_name_is_kept() {
+        // Issue 1163: one file whichever directory uv is then run from.
+
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(from_variable(Path::new("tools/uv")), here.join("tools/uv"));
+        assert_eq!(from_variable(Path::new("./uv")), here.join("uv"));
+        assert_eq!(from_variable(Path::new("uv")), Path::new("uv"));
+        assert_eq!(from_variable(Path::new("/opt/uv")), Path::new("/opt/uv"));
     }
 
     #[test]

@@ -71,7 +71,7 @@ The interface, process count and thread count are not variables (issue 852). Int
 | --- | --- |
 | MURU_DAEMON_CONFIG | the daemon's configuration file (section 13.8); its earlier name, MURU_CONFIG, is refused |
 | MURU_SOCKET, MURU_SERVER | admin endpoint for client commands |
-| MURU_UV | path to uv |
+| MURU_UV | path to uv; a relative path is taken from the directory the command runs in, and a name with no directory in it is looked up on PATH |
 | MURU_LOG | muructl's own log filter (tracing syntax); `info,rmcp=warn` when unset |
 | MURU_NO_INIT | set to 1, muructl as a container's PID 1 runs the command itself instead of forking the built-in init (section 6.10), for images that bring tini or use `docker run --init` |
 | NO_COLOR | disable coloured output |

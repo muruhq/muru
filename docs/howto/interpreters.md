@@ -72,7 +72,9 @@ environment, unless its `[tools]` table says `python_downloads =
 
 Without uv, a path or an existing environment works as before, and a
 request fails with a message saying uv is needed. Install uv, or set
-`MURU_UV` to where it is.
+`MURU_UV` to where it is. A relative path in `MURU_UV` is taken from the
+directory the command runs in, and a name with no directory in it, such
+as `uv`, is looked up on `PATH`.
 
 ## Building the environment
 
