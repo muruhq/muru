@@ -157,6 +157,14 @@ fn lookup() -> Vec<PathBuf> {
     )
 }
 
+/// The names of the external commands found, in order: what `muructl
+/// help` lists, and what a shell completes as a first word.
+pub fn names(command: &clap::Command) -> Vec<String> {
+    list_in(&lookup(), &own_names(command))
+        .into_keys()
+        .collect()
+}
+
 /// The project's settings file in `directory`, when it is a project as
 /// muructl finds one: a `muru.toml`, or a `pyproject.toml` with a
 /// `[tool.muru]` table. The file is not checked beyond that, so an

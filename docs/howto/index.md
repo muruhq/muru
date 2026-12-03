@@ -153,6 +153,11 @@ Recipes for specific tasks, assuming you already know the basics. The
   with `__lazy_modules__` and unwrapt, when that pays off, and the
   import report that says what to defer.
 
+## The command line
+
+- [Tab completion in your shell](shell-completion.md): muructl's
+  commands, subcommands and flags completed in bash, zsh and fish.
+
 ## Coding agents
 
 - [Coding agents](coding-agents.md): an AI coding agent driving Muru
@@ -236,6 +241,7 @@ panels
 instrumentation
 tracing
 lazy-imports
+shell-completion
 coding-agents
 admin-api-client
 external-commands

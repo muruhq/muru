@@ -10,6 +10,7 @@
 mod admin;
 mod browser;
 mod clean_env;
+mod completion;
 mod daemon_config;
 mod daemon_reset;
 mod dashboard;
@@ -110,6 +111,9 @@ enum Command {
 
     /// Load an application in a throwaway host and report what would fail, without serving.
     Check(Box<CheckArgs>),
+
+    /// Print the script a shell reads to complete muructl's commands with the tab key.
+    Completion(completion::CompletionArgs),
 
     /// A project's settings as Muru reads them, with no daemon.
     Project {
@@ -1536,6 +1540,7 @@ fn main() -> anyhow::Result<()> {
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),
         Command::Render(args) => runtime.block_on(render::render(*args)),
+        Command::Completion(args) => completion::completion(&args, &mut Cli::command()),
         Command::Project {
             command: project::ProjectCommand::Show(args),
         } => project::show(&args),

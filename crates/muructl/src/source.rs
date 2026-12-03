@@ -371,10 +371,13 @@ pub fn list(args: &ListArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // A reader that takes only the start of the list, as `head` does,
+    // ends the command as it ends any that only prints.
+
     let mut out = std::io::stdout().lock();
 
     for file in &files {
-        writeln!(out, "{}", file.path)?;
+        writeln!(out, "{}", file.path).inspect_err(muru_common::log::reader_gone)?;
     }
 
     Ok(())

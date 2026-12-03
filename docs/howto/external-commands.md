@@ -169,6 +169,23 @@ External commands:
 A name that is neither muructl's nor an external command's is an error,
 which suggests the near names of both.
 
+## Tab completion
+
+With [tab completion](shell-completion.md) set up for muructl, a shell
+completes an external command's name as a first word, and hands what
+follows it to the completion the shell has for `muructl-NAME`. A
+command that gives its users completion for `muructl-NAME`, in the way
+its shell expects, so has it as `muructl NAME` with nothing more to do:
+
+```console
+$ muructl hos<TAB>
+$ muructl hosting dep<TAB>
+$ muructl hosting deploy
+```
+
+A command with no completion of its own has file names completed after
+its name.
+
 ## Where a command keeps its settings
 
 A project's settings files are Muru's own, and a key Muru does not know
