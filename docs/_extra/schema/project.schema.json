@@ -925,6 +925,27 @@
       ],
       "description": "A mount's own threads: a fixed pool, `threads = 4`, or a reserved minimum that borrows threads of the shared pool up to a maximum, `threads = { reserved = 2, max = 6 }`."
     },
+    "Pack": {
+      "additionalProperties": false,
+      "description": "The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a muru.toml: what a project adds to and takes from the files `muructl source pack` puts in the archive of its source.",
+      "properties": {
+        "exclude": {
+          "description": "Files to leave out, as globs against paths relative to the project, such as `tests/**` or `*.md`; a pattern that matches a directory leaves out everything in it. Applied after `include`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "description": "Files to pack although `.gitignore` leaves them out, as globs against paths relative to the project, such as `staticfiles/**`; a pattern that matches a directory takes everything in it. What is never packed stays out: `.git`, virtual environments, bytecode caches and `muru.local.toml`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "PlaceValue": {
       "additionalProperties": false,
       "description": "A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.",
@@ -2220,6 +2241,10 @@
       },
       "description": "Mounts by name.",
       "type": "object"
+    },
+    "pack": {
+      "$ref": "#/$defs/Pack",
+      "description": "What `muructl source pack` puts in the archive of the project's source, which the daemon, `muructl run` and `muructl serve` ignore."
     },
     "places": {
       "additionalProperties": {

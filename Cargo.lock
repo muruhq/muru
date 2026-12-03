@@ -1640,6 +1640,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "terminal_size",
  "time",

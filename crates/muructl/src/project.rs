@@ -3,9 +3,10 @@
 //! a tool that works on a project before it is deployed.
 //!
 //! What it prints is the project's alone: the file that was read, and
-//! the settings a release takes from the source, apart from the `run`
-//! and `serve` tables, which only `muructl run` and `muructl serve`
-//! read. `muru.local.toml` is one developer's and is named, never read.
+//! the settings a release takes from the source, apart from the `run`,
+//! `serve` and `pack` tables, which only `muructl run`, `muructl serve`
+//! and `muructl source` read. `muru.local.toml` is one developer's and
+//! is named, never read.
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,8 @@ pub struct Shown {
     run: serde_json::Value,
     /// The serve table, which only `muructl serve` reads.
     serve: serde_json::Value,
+    /// The pack table, which only `muructl source` reads.
+    pack: serde_json::Value,
     /// The project's muru.local.toml, when it has one. It is one
     /// developer's, and no release takes anything from it.
     local_file: Option<PathBuf>,
@@ -61,7 +64,7 @@ pub struct Shown {
 
 /// The tables of a project's settings that belong to one command, not
 /// to a release.
-const COMMAND_TABLES: [&str; 2] = ["run", "serve"];
+const COMMAND_TABLES: [&str; 3] = ["run", "serve", "pack"];
 
 /// Read the project in `dir` as Muru reads it.
 pub fn read(dir: &Path) -> anyhow::Result<Shown> {
@@ -86,7 +89,7 @@ pub fn read(dir: &Path) -> anyhow::Result<Shown> {
 
     settings.retain(|_, value| !value.is_null());
 
-    let [run, serve] = COMMAND_TABLES.map(|name| {
+    let [run, serve, pack] = COMMAND_TABLES.map(|name| {
         settings
             .remove(name)
             .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
@@ -106,6 +109,7 @@ pub fn read(dir: &Path) -> anyhow::Result<Shown> {
         settings,
         run,
         serve,
+        pack,
         local_file,
     })
 }
@@ -136,7 +140,11 @@ fn render(shown: &Shown) -> anyhow::Result<String> {
 
     let mut document = shown.settings.clone();
 
-    for (name, table) in [("run", &shown.run), ("serve", &shown.serve)] {
+    for (name, table) in [
+        ("run", &shown.run),
+        ("serve", &shown.serve),
+        ("pack", &shown.pack),
+    ] {
         if table.as_object().is_some_and(|table| !table.is_empty()) {
             document.insert(name.to_owned(), table.clone());
         }

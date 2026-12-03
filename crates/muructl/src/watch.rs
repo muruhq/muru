@@ -177,7 +177,7 @@ fn globs(patterns: &[String]) -> anyhow::Result<GlobSet> {
 /// its own, ignores it as a whole: the ignore files from that
 /// repository's root down to the directory's parent, and its
 /// `.git/info/exclude`, match the directory or a directory above it.
-fn ignored_by_enclosing(directory: &Path) -> bool {
+pub(crate) fn ignored_by_enclosing(directory: &Path) -> bool {
     let Ok(directory) = directory.canonicalize() else {
         return false;
     };

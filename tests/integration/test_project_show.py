@@ -78,6 +78,7 @@ def test_the_settings_a_release_takes_are_apart_from_the_run_table(tmp_path: Pat
 
     assert shown["run"] == {"port": 9000, "import_report": True}
     assert shown["serve"] == {}
+    assert shown["pack"] == {}
     assert shown["local_file"] == str(tmp_path / "muru.local.toml")
     assert shown["notes"] == []
 

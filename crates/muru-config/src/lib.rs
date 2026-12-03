@@ -8229,6 +8229,26 @@ impl std::fmt::Display for Count {
     }
 }
 
+/// The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a
+/// muru.toml (section 8.8): what a project adds to and takes from the
+/// files `muructl source pack` puts in the archive of its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pack {
+    /// Files to pack although `.gitignore` leaves them out, as globs
+    /// against paths relative to the project, such as `staticfiles/**`;
+    /// a pattern that matches a directory takes everything in it. What
+    /// is never packed stays out: `.git`, virtual environments, bytecode
+    /// caches and `muru.local.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    /// Files to leave out, as globs against paths relative to the
+    /// project, such as `tests/**` or `*.md`; a pattern that matches a
+    /// directory leaves out everything in it. Applied after `include`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
 /// The `[tool.muru]` table: defaults an application ships with (section
 /// 6.8). Every field is optional; what a command line or a release
 /// definition sets takes precedence.
@@ -8449,6 +8469,11 @@ pub struct ToolMuru {
     /// 13.9), which the daemon and `muructl run` ignore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve: Option<ServeSettings>,
+    /// What `muructl source pack` puts in the archive of the project's
+    /// source (section 8.8), which the daemon, `muructl run` and
+    /// `muructl serve` ignore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<Pack>,
     /// When and how the environment is built (section 8.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Build>,

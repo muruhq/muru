@@ -44,6 +44,7 @@ mod serve_limits;
 mod serve_scaling;
 mod service;
 mod skill;
+mod source;
 mod watch;
 
 use std::net::{IpAddr, SocketAddr};
@@ -114,6 +115,12 @@ enum Command {
     Project {
         #[command(subcommand)]
         command: project::ProjectCommand,
+    },
+
+    /// The files of a project's source, and the archive of them a daemon elsewhere is sent.
+    Source {
+        #[command(subcommand)]
+        command: source::SourceCommand,
     },
 
     /// Run a one-off command with a release's interpreter, environment, user and source directory.
@@ -1532,6 +1539,12 @@ fn main() -> anyhow::Result<()> {
         Command::Project {
             command: project::ProjectCommand::Show(args),
         } => project::show(&args),
+        Command::Source {
+            command: source::SourceCommand::List(args),
+        } => source::list(&args),
+        Command::Source {
+            command: source::SourceCommand::Pack(args),
+        } => runtime.block_on(source::pack(args)),
         Command::App { command } => runtime.block_on(async move {
             match command {
                 admin::AppCommand::List {

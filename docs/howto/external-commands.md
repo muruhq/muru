@@ -66,8 +66,8 @@ of these needs a daemon, and both are in the
 
 `muructl project show --json` prints the project's settings as muructl
 reads them: the file, the settings a release takes from the source, and
-the `run` and `serve` tables apart, which only `muructl run` and
-`muructl serve` read:
+the `run`, `serve` and `pack` tables apart, which only `muructl run`,
+`muructl serve` and [`muructl source`](source-archives.md) read:
 
 ```console
 $ "$MURUCTL" project show --json
@@ -89,6 +89,7 @@ $ "$MURUCTL" project show --json
     "port": 9000
   },
   "serve": {},
+  "pack": {},
   "local_file": null,
   "notes": []
 }

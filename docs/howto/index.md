@@ -166,6 +166,9 @@ Recipes for specific tasks, assuming you already know the basics. The
 - [Adding a command to muructl](external-commands.md): a tool of your
   own run as `muructl NAME`, what it is told, and where it keeps its
   settings.
+- [Packing a project's source](source-archives.md): the files of a
+  project as one archive, the same bytes for the same files, with its
+  digest and commit.
 
 ```{toctree}
 :hidden:
@@ -236,4 +239,5 @@ lazy-imports
 coding-agents
 admin-api-client
 external-commands
+source-archives
 ```
