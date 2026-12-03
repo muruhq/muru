@@ -757,7 +757,7 @@ fn below_flags(
         .values
         .get("run_dir")
         .is_some_and(|(_, source)| source.starts_with(ENV_PREFIX))
-        && let Some(dir) = read("MURU_RUN_DIR")
+        && let Some(dir) = read("MURU_RUN_DIR").filter(|dir| !dir.is_empty())
     {
         layered
             .values
@@ -1708,6 +1708,13 @@ mod tests {
             layered.text("run_dir"),
             Some(here.join("run").to_str().expect("text"))
         );
+
+        // Issue 1167: an empty MURU_RUN_DIR means the default, as it does
+        // for the daemon's locations.
+
+        let empty = |name: &str| (name == "MURU_RUN_DIR").then(String::new);
+        let (_, mode, _) = prepare(&parse(&["app:application"]), None, empty).expect("valid");
+        assert_eq!(mode.run_dir, Path::new(DEFAULT_RUN_DIR));
 
         let dir = tempfile::tempdir().expect("a directory");
         std::fs::write(
