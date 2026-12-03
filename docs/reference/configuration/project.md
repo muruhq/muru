@@ -41,6 +41,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `max_unavailable` | integer | `0` | How many workers a group may run under its count while workers are swapped. Both this and `max_surge` 0 is refused. |
 | `memory` | table, {ref}`[tool.muru.memory] <config-project-tool-muru-memory>` |  | The memory policy for the workers. |
 | `mounts` | table of tables, {ref}`[tool.muru.mounts.NAME] <config-project-tool-muru-mounts-name>` |  | Mounts by name. |
+| `pack` | table, {ref}`[tool.muru.pack] <config-project-tool-muru-pack>` |  | What `muructl source pack` puts in the archive of the project's source, which the daemon, `muructl run` and `muructl serve` ignore. |
 | `places` | table of strings or tables, {ref}`[tool.muru.places.NAME] <config-project-tool-muru-places-name>` |  | The directories the application needs besides its source and its data directory, by name: a default as a place reference such as `media:reports` or a relative path in the source, a table with `default`, `create` and `mode`, or `{}` for a place every way of running must bind. `NAME:SUBDIR` names one in `sendfile_roots`, a static entry's `dir` and an `env` value, and the application is given `MURU_PLACE_NAME`. |
 | `preload` | string | `"auto"` | Whether the application is imported once, in the host, before the workers are forked from it. `auto`: Preload when the import check passes, otherwise import per worker. `true`: Preload, and fail the release when the import check does not pass. `false`: Import in every worker. |
 | `preload_modules` | array of strings |  | Modules the host imports after the entrypoint and the mounts, and before the `on_load` and `pre_fork` hooks, so a module the application only imports on first use is loaded once before the fork rather than in every worker. With per-worker imports each worker imports them as part of its load. A module that cannot be imported fails the load. |
@@ -325,6 +326,16 @@ The table form of a mount's threads.
 | `max` | integer | required | The most requests the mount runs at once, on its reserved threads and borrowed ones together. |
 | `reserved` | integer | required | Threads only the mount uses. |
 
+(config-project-tool-muru-pack)=
+## `[tool.muru.pack]`
+
+The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a muru.toml: what a project adds to and takes from the files `muructl source pack` puts in the archive of its source.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `exclude` | array of strings |  | Files to leave out, as globs against paths relative to the project, such as `tests/**` or `*.md`; a pattern that matches a directory leaves out everything in it. Applied after `include`. |
+| `include` | array of strings |  | Files to pack although `.gitignore` leaves them out, as globs against paths relative to the project, such as `staticfiles/**`; a pattern that matches a directory takes everything in it. What is never packed stays out: `.git`, virtual environments, bytecode caches and `muru.local.toml`. |
+
 (config-project-tool-muru-places-name)=
 ## `[tool.muru.places.NAME]`
 
@@ -356,6 +367,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `https` | boolean | `false` | Serve HTTPS beside HTTP. Not used by a detour. |
 | `https_only` | boolean | `false` | Serve HTTPS alone, HTTP redirecting to it. Not used by a detour. |
 | `https_port` | integer or string | `8443`, or `auto` when `port` is | The HTTPS port, or `auto`. Not used by a detour. |
+| `import_report` | boolean |  | Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's. |
 | `pass_env` | array of strings |  | Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`. |
 | `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`. |
 | `port` | integer or string | `8080` | The HTTP port, or `auto`. Not used by a detour. |

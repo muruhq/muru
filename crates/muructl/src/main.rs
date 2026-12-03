@@ -10,6 +10,7 @@
 mod admin;
 mod browser;
 mod clean_env;
+mod completion;
 mod daemon_config;
 mod daemon_reset;
 mod dashboard;
@@ -18,6 +19,7 @@ mod devcert;
 mod diagnostics;
 mod doctor;
 mod edge;
+mod external;
 mod imports;
 mod init;
 mod instances;
@@ -28,6 +30,7 @@ mod places;
 mod preview;
 mod print_config;
 mod processes;
+mod project;
 mod project_commands;
 mod proto;
 mod provision;
@@ -42,6 +45,7 @@ mod serve_limits;
 mod serve_scaling;
 mod service;
 mod skill;
+mod source;
 mod watch;
 
 use std::net::{IpAddr, SocketAddr};
@@ -51,7 +55,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use tokio::sync::mpsc;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -107,6 +111,21 @@ enum Command {
 
     /// Load an application in a throwaway host and report what would fail, without serving.
     Check(Box<CheckArgs>),
+
+    /// Print the script a shell reads to complete muructl's commands with the tab key.
+    Completion(completion::CompletionArgs),
+
+    /// A project's settings as Muru reads them, with no daemon.
+    Project {
+        #[command(subcommand)]
+        command: project::ProjectCommand,
+    },
+
+    /// The files of a project's source, and the archive of them a daemon elsewhere is sent.
+    Source {
+        #[command(subcommand)]
+        command: source::SourceCommand,
+    },
 
     /// Run a one-off command with a release's interpreter, environment, user and source directory.
     Exec(admin::RunExecArgs),
@@ -816,6 +835,16 @@ struct RunArgs {
     #[arg(long)]
     no_tracing: bool,
 
+    /// Record the import report of each load of this run, over the
+    /// settings files' import_report.
+    #[arg(long, conflicts_with = "no_import_report")]
+    import_report: bool,
+
+    /// No import report for this run, over settings files that turn it
+    /// on.
+    #[arg(long)]
+    no_import_report: bool,
+
     /// Serve an address other than loopback. Development behaviours are
     /// then off (no tracebacks in error pages, the 10MB body limit, no
     /// dashboard unless asked for), but this is still not the supported
@@ -1347,7 +1376,20 @@ fn main() -> anyhow::Result<()> {
                 })),
         )
         .init();
-    let cli = Cli::parse();
+
+    // Section 13.14: a command muructl does not have is an external
+    // one's, muructl-NAME beside this executable or on PATH, which takes
+    // this process's place. Only a command line that needs them has the
+    // external commands looked for.
+
+    let argv = muru_common::title::args_os();
+
+    if let Some(error) = external::dispatch(&Cli::command(), &argv) {
+        return Err(error);
+    }
+
+    let matches = external::with_external(Cli::command(), &argv).get_matches_from(&argv);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 
     // Section 13.8: what the command is, for choosing the instance it
     // reaches and saying where a change went.
@@ -1430,7 +1472,7 @@ fn main() -> anyhow::Result<()> {
         Command::Serve(args) => runtime.block_on(serve::serve(*args)),
         Command::Probe(args) => serve::probe(args),
         Command::Build(args) => runtime.block_on(provision::build(*args)),
-        Command::Check(args) => runtime.block_on(check(*args)),
+        Command::Check(args) => exit_with(runtime, check(*args)),
         Command::ServeStatic(args) => runtime.block_on(serve_static(*args)),
         Command::Daemon {
             command:
@@ -1498,6 +1540,16 @@ fn main() -> anyhow::Result<()> {
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),
         Command::Render(args) => runtime.block_on(render::render(*args)),
+        Command::Completion(args) => completion::completion(&args, &mut Cli::command()),
+        Command::Project {
+            command: project::ProjectCommand::Show(args),
+        } => project::show(&args),
+        Command::Source {
+            command: source::SourceCommand::List(args),
+        } => source::list(&args),
+        Command::Source {
+            command: source::SourceCommand::Pack(args),
+        } => runtime.block_on(source::pack(args)),
         Command::App { command } => runtime.block_on(async move {
             match command {
                 admin::AppCommand::List {
@@ -2621,8 +2673,8 @@ struct Resolved {
     lazy_imports: Option<bool>,
     /// The muru.local.toml `lazy_imports` came from, when it came from one.
     lazy_imports_from_local: Option<PathBuf>,
-    /// `import_report` (section 6.18) as written: muru.local.toml's, else
-    /// the table's.
+    /// `import_report` (section 6.18) as written: a flag's, else
+    /// muru.local.toml's, else a run table's, else the table's.
     import_report: Option<bool>,
     /// The muru.local.toml `import_report` came from, when it came from one.
     import_report_from_local: Option<PathBuf>,
@@ -2933,12 +2985,28 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // by a module of Muru's own too, at the very head of the list, so the
     // imports of the modules after it can be deferred and recorded.
     // muru.local.toml's lazy_imports and import_report take the place of
-    // the project's.
+    // the project's. The import report, like tracing, is also a key of
+    // the run tables and a flag (issue 1144), for runs alone: the flags,
+    // then muru.local.toml's import_report, then the run tables
+    // (muru.local.toml's over the project's), then the project's.
 
     let lazy_imports_from_local = local_lazy.is_some().then(|| local.clone()).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
-    let import_report_from_local = local_report.is_some().then(|| local.clone()).flatten();
-    let import_report = local_report.or(table.import_report);
+
+    let import_report_flag = match (args.import_report, args.no_import_report) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+
+    let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
+        .then(|| local.clone())
+        .flatten();
+    let import_report = import_report_flag
+        .or(local_report)
+        .or(local_run.import_report)
+        .or(run_table.import_report)
+        .or(table.import_report);
     muru_config::lazy_imports_instrumentation(lazy_imports, import_report, 0, &instrumentation)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
@@ -3807,6 +3875,12 @@ struct CheckArgs {
     /// fork. The project's environment needs the unwrapt package.
     #[arg(long)]
     imports: bool,
+
+    /// Print what the check found as one JSON document: the outcome,
+    /// the interpreter used and each problem with its severity and what
+    /// it concerns.
+    #[arg(long)]
+    json: bool,
 }
 
 /// The variables of a `.env` file, or why it cannot be used.
@@ -3844,14 +3918,14 @@ struct CheckReport {
 
 /// An instrumentation module the check imported (section 6.15), with the
 /// callbacks it defines.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct CheckInstrument {
     module: String,
     #[serde(default)]
     callbacks: Vec<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct CheckEntrypoint {
     entrypoint: String,
     interface: String,
@@ -3874,11 +3948,151 @@ struct CheckError {
     traceback: String,
 }
 
+/// One thing `muructl check` found wrong, as `--json` gives it.
+#[derive(Debug, serde::Serialize)]
+struct CheckProblem {
+    /// `error`, which fails the check, or `warning`, which fails it only
+    /// under `--strict` when the import check found it.
+    severity: &'static str,
+    /// What it concerns: `settings`, `interpreter`, `runtime_library`,
+    /// `source`, `data`, `import_check` or `application`.
+    concerns: &'static str,
+    /// The problem, as the text form says it.
+    message: String,
+    /// What to do about it, for a finding of the import check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advice: Option<String>,
+    /// The Python traceback, for an error raised while loading.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traceback: Option<String>,
+}
+
+/// The interpreter a check used.
+#[derive(Debug, serde::Serialize)]
+struct CheckInterpreter {
+    /// Its executable.
+    path: PathBuf,
+    /// Its version, as `3.13.9`.
+    version: String,
+    /// `sys.implementation.cache_tag`, as `cpython-313`.
+    cache_tag: String,
+    /// Whether the GIL is disabled.
+    free_threaded: bool,
+    /// The interpreter and how it was chosen, as the text form says it.
+    description: String,
+}
+
+/// The runtime library a check loaded the application with.
+#[derive(Debug, serde::Serialize)]
+struct CheckLibrary {
+    /// The version the interpreter imports.
+    version: String,
+    /// Where it comes from, as the text form says it.
+    description: String,
+}
+
+/// What `muructl check --json` prints (issue 1146): the outcome, what
+/// was checked and every problem found.
+#[derive(Debug, Default, serde::Serialize)]
+struct CheckDocument {
+    /// Whether the check passed, which is the exit status too.
+    ok: bool,
+    /// The project's directory.
+    project: Option<PathBuf>,
+    /// The file the project's settings came from, when there is one.
+    file: Option<PathBuf>,
+    /// The application's entrypoint.
+    entrypoint: Option<String>,
+    /// The interpreter used, once one was found.
+    interpreter: Option<CheckInterpreter>,
+    /// The runtime library, once it was provided.
+    runtime_library: Option<CheckLibrary>,
+    /// Each entrypoint loaded, with the interface it is served as.
+    entrypoints: Vec<CheckEntrypoint>,
+    /// The callbacks the hooks module defines.
+    hooks: Vec<String>,
+    /// The `preload_modules` imported, in order.
+    preload_modules: Vec<String>,
+    /// The instrumentation modules imported, with their callbacks.
+    instrumentation: Vec<CheckInstrument>,
+    /// Everything found wrong.
+    problems: Vec<CheckProblem>,
+    /// The import report, as `muructl debug imports --json` gives it,
+    /// when one was recorded.
+    imports: Option<serde_json::Value>,
+}
+
+/// A check as it goes: each thing found is said at once as text, or
+/// kept for the one document `--json` prints.
+struct Checking {
+    json: bool,
+    /// What is being checked, which an error that ends the check
+    /// concerns.
+    stage: &'static str,
+    document: CheckDocument,
+}
+
+impl Checking {
+    /// A line of the text form; nothing with `--json`.
+    fn say(&self, line: impl std::fmt::Display) {
+        if !self.json {
+            println!("muru: check: {line}");
+        }
+    }
+
+    /// Something that does not fail the check.
+    fn warning(&mut self, concerns: &'static str, message: String) {
+        self.say(format_args!("warning: {message}"));
+        self.document.problems.push(CheckProblem {
+            severity: "warning",
+            concerns,
+            message,
+            advice: None,
+            traceback: None,
+        });
+    }
+}
+
+/// `muructl check`: the check itself, then its outcome as text and an
+/// error, or with `--json` as one document whatever happened, with the
+/// same exit status.
+async fn check(args: CheckArgs) -> anyhow::Result<i32> {
+    let mut checking = Checking {
+        json: args.json,
+        stage: "settings",
+        document: CheckDocument::default(),
+    };
+
+    let outcome = check_into(&args, &mut checking).await;
+
+    if !args.json {
+        anyhow::ensure!(outcome?, "the check failed");
+        return Ok(0);
+    }
+
+    // What ended the check early is a problem like the others.
+
+    if let Err(error) = &outcome {
+        checking.document.problems.push(CheckProblem {
+            severity: "error",
+            concerns: checking.stage,
+            message: format!("{error:#}"),
+            advice: None,
+            traceback: None,
+        });
+    }
+
+    checking.document.ok = matches!(outcome, Ok(true));
+    println!("{}", serde_json::to_string_pretty(&checking.document)?);
+    Ok(i32::from(!checking.document.ok))
+}
+
 /// Validate a project the way `muructl run` would start it, and stop
 /// there: the tables, the interpreter and its requirement, the runtime
 /// library, then the application loaded in the interpreter under the
 /// import check, with the mounts and hooks. Nothing is built or served.
-async fn check(args: CheckArgs) -> anyhow::Result<()> {
+/// Returns whether the check passed, or the error that ended it early.
+async fn check_into(args: &CheckArgs, checking: &mut Checking) -> anyhow::Result<bool> {
     // The project and its tables resolve exactly as a run's would, so the
     // check sees what the run sees.
 
@@ -3905,29 +4119,55 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
     let resolved = resolve(&run_args)?;
     let mut failed = false;
 
+    // Absolute, so the document means the same wherever it is read.
+
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    checking.document.project = Some(absolute(&resolved.project));
+    checking.document.file = resolved.source.as_deref().map(absolute);
+    checking.document.entrypoint = Some(resolved.entrypoint.clone());
+
     if let Some(source) = &resolved.source {
-        println!(
-            "muru: check: [tool.muru] from {} is valid",
+        checking.say(format_args!(
+            "[tool.muru] from {} is valid",
             source.display()
-        );
+        ));
     }
 
     if let Some(note) = passed_over_note(&resolved.project) {
-        println!("muru: check: {note}");
+        checking.say(note);
     }
 
+    checking.stage = "interpreter";
     let python = interpreter(&run_args, &resolved, false)?;
-    println!("muru: check: {}", python.describe());
+    checking.say(python.describe());
+
+    checking.document.interpreter = Some(CheckInterpreter {
+        path: python.python.clone(),
+        version: python.probe.version.clone(),
+        cache_tag: python.probe.cache_tag.clone(),
+        free_threaded: python.probe.free_threaded,
+        description: python.describe(),
+    });
+
+    checking.stage = "runtime_library";
     let library = provision::runtime(&python.probe).await?;
 
     for note in &library.notes {
-        println!("muru: check: {note}");
+        checking.say(note);
     }
 
-    println!("muru: check: {}", library.describe());
+    checking.say(library.describe());
+
+    checking.document.runtime_library = Some(CheckLibrary {
+        version: library.version.clone(),
+        description: library.describe(),
+    });
 
     if library.how == muru_provision::How::Fallback {
-        println!("muru: check: warning: the runtime library does not match muructl");
+        checking.warning(
+            "runtime_library",
+            "the runtime library does not match muructl".to_owned(),
+        );
     }
 
     // Section 8.2: a source nobody can write to, with no bytecode compiled
@@ -3943,10 +4183,14 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
 
     if !writable && !muru_provision::build::precompiled(&resolved.project, &python.probe.cache_tag)
     {
-        println!(
-            "muru: check: warning: {} is not writable and holds no bytecode compiled for {}, so              outside the daemon every start recompiles the application; muructl build --deployment              compiles it",
-            resolved.project.display(),
-            python.probe.cache_tag
+        checking.warning(
+            "source",
+            format!(
+                "{} is not writable and holds no bytecode compiled for {}, so outside the daemon \
+                 every start recompiles the application; muructl build --deployment compiles it",
+                resolved.project.display(),
+                python.probe.cache_tag
+            ),
         );
     }
 
@@ -3969,12 +4213,13 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
         );
 
         for warning in &data.warnings {
-            println!("muru: check: warning: {warning}");
+            checking.warning("data", warning.clone());
         }
     }
 
     // The application, loaded in the interpreter under the import check.
 
+    checking.stage = "application";
     let mut command = tokio::process::Command::new(&python.python);
     command
         .arg("-m")
@@ -4069,24 +4314,27 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
     };
 
     if !report.muru.is_empty() && report.muru != library.version {
-        println!(
-            "muru: check: warning: the interpreter imported muru {} where {} was provided",
-            report.muru, library.version
+        checking.warning(
+            "runtime_library",
+            format!(
+                "the interpreter imported muru {} where {} was provided",
+                report.muru, library.version
+            ),
         );
     }
 
     for instrument in &report.instrumentation {
         if instrument.callbacks.is_empty() {
-            println!(
-                "muru: check: instrumentation module {} defines no callbacks",
+            checking.say(format_args!(
+                "instrumentation module {} defines no callbacks",
                 instrument.module
-            );
+            ));
         } else {
-            println!(
-                "muru: check: instrumentation module {} defines {}",
+            checking.say(format_args!(
+                "instrumentation module {} defines {}",
                 instrument.module,
                 instrument.callbacks.join(", ")
-            );
+            ));
         }
     }
 
@@ -4097,36 +4345,44 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
         };
 
         match entrypoint.factory.as_deref() {
-            Some("worker") => println!(
-                "muru: check: {what} is a factory called in each worker, so its application is                  not checked here"
-            ),
-            _ => println!(
-                "muru: check: {what} is served as {}",
+            Some("worker") => checking.say(format_args!(
+                "{what} is a factory called in each worker, so its application is not checked here"
+            )),
+            _ => checking.say(format_args!(
+                "{what} is served as {}",
                 interface_label(&entrypoint.interface)
-            ),
+            )),
         }
     }
 
     if !report.hooks.is_empty() {
-        println!(
-            "muru: check: hooks module {} defines {}",
+        checking.say(format_args!(
+            "hooks module {} defines {}",
             resolved.hooks.as_deref().unwrap_or("?"),
             report.hooks.join(", ")
-        );
+        ));
     }
 
     if !report.modules.is_empty() {
-        println!(
-            "muru: check: preload_modules imported: {}",
+        checking.say(format_args!(
+            "preload_modules imported: {}",
             report.modules.join(", ")
-        );
+        ));
     }
 
     for finding in &report.findings {
-        println!(
-            "muru: check: warning: {}; {}",
+        checking.say(format_args!(
+            "warning: {}; {}",
             finding.description, finding.advice
-        );
+        ));
+
+        checking.document.problems.push(CheckProblem {
+            severity: "warning",
+            concerns: "import_check",
+            message: finding.description.clone(),
+            advice: Some(finding.advice.clone()),
+            traceback: None,
+        });
     }
 
     // Section 6.18: the import report, with --imports or import_report.
@@ -4142,14 +4398,31 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
             ..muru_proto::admin::v1::DebugResponse::default()
         };
         let found = imports::document(&response, None, &imports::Filters::default())?;
-        print!("{}", imports::render(&found));
+
+        if !checking.json {
+            print!("{}", imports::render(&found));
+        }
+
+        checking.document.imports = Some(found);
     } else if args.imports {
-        println!("muru: check: no import report was recorded; the reason is above");
+        checking.say("no import report was recorded; the reason is above");
     }
 
     for error in &report.errors {
-        println!("muru: check: error: {}", error.error);
-        eprint!("{}", error.traceback);
+        checking.say(format_args!("error: {}", error.error));
+
+        if !checking.json {
+            eprint!("{}", error.traceback);
+        }
+
+        checking.document.problems.push(CheckProblem {
+            severity: "error",
+            concerns: "application",
+            message: error.error.clone(),
+            advice: None,
+            traceback: Some(error.traceback.clone()).filter(|traceback| !traceback.is_empty()),
+        });
+
         failed = true;
     }
 
@@ -4158,19 +4431,23 @@ async fn check(args: CheckArgs) -> anyhow::Result<()> {
     }
 
     if args.strict && !report.findings.is_empty() {
-        println!(
-            "muru: check: {} finding(s) fail the check under --strict",
+        checking.say(format_args!(
+            "{} finding(s) fail the check under --strict",
             report.findings.len()
-        );
+        ));
         failed = true;
     }
 
-    if failed {
-        anyhow::bail!("the check failed");
+    checking.document.entrypoints = report.entrypoints;
+    checking.document.hooks = report.hooks;
+    checking.document.preload_modules = report.modules;
+    checking.document.instrumentation = report.instrumentation;
+
+    if !failed {
+        checking.say(format_args!("{} passed", resolved.entrypoint));
     }
 
-    println!("muru: check: {} passed", resolved.entrypoint);
-    Ok(())
+    Ok(!failed)
 }
 
 /// An interface as the check names it.

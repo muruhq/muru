@@ -198,10 +198,27 @@ entrypoint = "shop.app:app"
 import_report = true
 ```
 
+A release's table for `muructl apply` takes `import_report` too. It needs
+unwrapt in the project's environment, as `lazy_imports` does.
+
+`import_report` in the project's run table, `[tool.muru.run]` (or `[run]`
+in a `muru.toml`), takes the place of the project's `import_report` for
+`muructl run` and `muructl detour run` and nowhere else, so a project can
+have the report for every development run, for everyone who checks it
+out, while the daemon and `muructl serve` record none:
+
+```toml
+[tool.muru.run]
+import_report = true
+```
+
 `import_report` in `muru.local.toml` takes the place of the project's for
-that machine's runs, and a release's table for `muructl apply` takes it
-too. It needs unwrapt in the project's environment, as `lazy_imports`
-does.
+that machine's runs, and its `[run]` table takes the key as well.
+`muructl run --import-report` turns the report on for one run, and
+`--no-import-report` turns it off, over every settings file. The order,
+highest first, is the flags, `muru.local.toml`'s `import_report`, its
+`[run]` table's, the project's run table's, then `[tool.muru]`'s, and
+`muructl run --print-config` shows which one it came from.
 
 `muructl debug imports` prints the report of the host's load:
 

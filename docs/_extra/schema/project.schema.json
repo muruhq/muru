@@ -925,6 +925,27 @@
       ],
       "description": "A mount's own threads: a fixed pool, `threads = 4`, or a reserved minimum that borrows threads of the shared pool up to a maximum, `threads = { reserved = 2, max = 6 }`."
     },
+    "Pack": {
+      "additionalProperties": false,
+      "description": "The `[tool.muru.pack]` table of a pyproject.toml, or `[pack]` in a muru.toml: what a project adds to and takes from the files `muructl source pack` puts in the archive of its source.",
+      "properties": {
+        "exclude": {
+          "description": "Files to leave out, as globs against paths relative to the project, such as `tests/**` or `*.md`; a pattern that matches a directory leaves out everything in it. Applied after `include`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "description": "Files to pack although `.gitignore` leaves them out, as globs against paths relative to the project, such as `staticfiles/**`; a pattern that matches a directory takes everything in it. What is never packed stays out: `.git`, virtual environments, bytecode caches and `muru.local.toml`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "PlaceValue": {
       "additionalProperties": false,
       "description": "A place in an `[env]` table: the variable is given the absolute path of the place's directory, or of a directory in it.",
@@ -1147,6 +1168,10 @@
           "$ref": "#/$defs/RunPort",
           "description": "The HTTPS port, or `auto`. Not used by a detour.",
           "x-default": "`8443`, or `auto` when `port` is"
+        },
+        "import_report": {
+          "description": "Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's.",
+          "type": "boolean"
         },
         "pass_env": {
           "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
@@ -2216,6 +2241,10 @@
       },
       "description": "Mounts by name.",
       "type": "object"
+    },
+    "pack": {
+      "$ref": "#/$defs/Pack",
+      "description": "What `muructl source pack` puts in the archive of the project's source, which the daemon, `muructl run` and `muructl serve` ignore."
     },
     "places": {
       "additionalProperties": {

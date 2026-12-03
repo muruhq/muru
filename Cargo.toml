@@ -19,7 +19,7 @@ default-members = [
 
 [workspace.package]
 # The only place the project version is stated. Change it with `just bump`.
-version = "0.1.0-alpha.39"
+version = "0.1.0-alpha.40"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -35,6 +35,7 @@ askama = { version = "0.16", default-features = false, features = ["derive", "st
 brotli = "9"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
 flate2 = "1"
 futures = "0.3"
 globset = "0.4"
