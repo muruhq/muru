@@ -9,6 +9,41 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a40 (2026-12-03)
+
+### Added
+
+- Added `muructl completion SHELL`, which prints the script that makes bash,
+  zsh or fish complete muructl's commands, subcommands and flags with the
+  tab key. External commands are completed by name, and what follows one by
+  the completion the shell has for `muructl-NAME`.
+  ([#388](https://github.com/muruhq/muru/issues/388))
+- Added `import_report` to the run table, `[tool.muru.run]` or `[run]` in a
+  `muru.toml`, where it takes the place of the project's `import_report` for
+  `muructl run` and `muructl detour run` alone, as `tracing` there does, and
+  the `--import-report` and `--no-import-report` flags of both commands,
+  which apply over every settings file.
+  ([#1144](https://github.com/muruhq/muru/issues/1144))
+- Added external commands: `muructl NAME`, for a `NAME` muructl does not
+  have, runs an executable called `muructl-NAME`, found beside `muructl` and
+  then on `PATH`, with the rest of the command line, and with `MURUCTL`,
+  `MURUCTL_VERSION`, `MURU_PROJECT` and `MURU_PROJECT_FILE` in its
+  environment. `muructl help` lists the external commands it finds, and
+  `muructl help NAME` runs `muructl-NAME --help`.
+  ([#1145](https://github.com/muruhq/muru/issues/1145))
+- Added `muructl project show`, which prints a project's settings as Muru
+  reads them with no daemon, as text or with `--json`, and `muructl check
+  --json`, which prints the outcome of a check, the interpreter used and
+  each problem with its severity and what it concerns as one JSON document.
+  ([#1146](https://github.com/muruhq/muru/issues/1146))
+- Added `muructl source pack`, which writes a project's source as a
+  reproducible tar archive and reports its SHA-256 digest, size, file count
+  and the git commit, ref and dirty flag, and `muructl source list`, which
+  lists the files that would go in. A `[tool.muru.pack]` table, `[pack]` in
+  a `muru.toml`, adds to and takes from the files with `include` and
+  `exclude`. ([#1147](https://github.com/muruhq/muru/issues/1147))
+
+
 ## 0.1.0a39 (2026-12-02)
 
 ### Added
