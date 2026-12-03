@@ -214,6 +214,15 @@ pub struct DetourRunArgs {
     #[arg(long)]
     no_tracing: bool,
 
+    /// Record the import report of each load of the run, over the
+    /// settings files' import_report.
+    #[arg(long, conflicts_with = "no_import_report")]
+    import_report: bool,
+
+    /// No import report for the run, whatever the settings say.
+    #[arg(long)]
+    no_import_report: bool,
+
     /// The address of the run's own dashboard, or off (default: a free
     /// loopback port).
     #[arg(long, value_name = "ADDRESS")]
@@ -366,6 +375,8 @@ impl DetourRunArgs {
             ("no-toolbar", self.no_toolbar),
             ("tracing", self.tracing),
             ("no-tracing", self.no_tracing),
+            ("import-report", self.import_report),
+            ("no-import-report", self.no_import_report),
             ("print-config", self.print_config),
         ] {
             if on {

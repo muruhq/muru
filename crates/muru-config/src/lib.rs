@@ -7859,6 +7859,11 @@ pub struct RunSettings {
     /// `muructl serve` take the project's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<Tracing>,
+    /// Whether `muructl run` records the import report of each load, in
+    /// place of the project's `import_report`. The daemon and `muructl
+    /// serve` take the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_report: Option<bool>,
     /// A `.env` file whose variables the run starts with, relative to the
     /// project. Its values override `[tool.muru.env]`. None is read unless
     /// this names one.
@@ -7939,6 +7944,7 @@ impl RunSettings {
             toolbar: over.toolbar.or(self.toolbar),
             timestamps: over.timestamps.or(self.timestamps),
             tracing: over.tracing.clone().or_else(|| self.tracing.clone()),
+            import_report: over.import_report.or(self.import_report),
             env_file: over.env_file.clone().or_else(|| self.env_file.clone()),
             clean_env: over.clean_env.or(self.clean_env),
             pass_env: join(&self.pass_env, &over.pass_env),
@@ -10345,6 +10351,33 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             run.layered(&RunSettings::default()).tracing,
             Some(Tracing::Enabled(true))
         );
+    }
+
+    #[test]
+    fn the_run_table_takes_import_report_and_the_local_run_table_wins() {
+        let table = parse_muru_toml("[run]\nimport_report = true\n").unwrap();
+        let run = table.run.unwrap();
+        assert_eq!(run.import_report, Some(true));
+        assert_eq!(table.import_report, None);
+
+        let pyproject = parse_pyproject("[tool.muru.run]\nimport_report = true\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pyproject.run.unwrap().import_report, Some(true));
+
+        let off = RunSettings {
+            import_report: Some(false),
+            ..RunSettings::default()
+        };
+        assert_eq!(run.layered(&off).import_report, Some(false));
+        assert_eq!(
+            run.layered(&RunSettings::default()).import_report,
+            Some(true)
+        );
+
+        let local = parse_local("[run]\nimport_report = false\n", None).unwrap();
+        assert_eq!(local.run.import_report, Some(false));
+        assert_eq!(local.import_report, None);
     }
 
     #[test]

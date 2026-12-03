@@ -816,6 +816,16 @@ struct RunArgs {
     #[arg(long)]
     no_tracing: bool,
 
+    /// Record the import report of each load of this run, over the
+    /// settings files' import_report.
+    #[arg(long, conflicts_with = "no_import_report")]
+    import_report: bool,
+
+    /// No import report for this run, over settings files that turn it
+    /// on.
+    #[arg(long)]
+    no_import_report: bool,
+
     /// Serve an address other than loopback. Development behaviours are
     /// then off (no tracebacks in error pages, the 10MB body limit, no
     /// dashboard unless asked for), but this is still not the supported
@@ -2621,8 +2631,8 @@ struct Resolved {
     lazy_imports: Option<bool>,
     /// The muru.local.toml `lazy_imports` came from, when it came from one.
     lazy_imports_from_local: Option<PathBuf>,
-    /// `import_report` (section 6.18) as written: muru.local.toml's, else
-    /// the table's.
+    /// `import_report` (section 6.18) as written: a flag's, else
+    /// muru.local.toml's, else a run table's, else the table's.
     import_report: Option<bool>,
     /// The muru.local.toml `import_report` came from, when it came from one.
     import_report_from_local: Option<PathBuf>,
@@ -2933,12 +2943,28 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // by a module of Muru's own too, at the very head of the list, so the
     // imports of the modules after it can be deferred and recorded.
     // muru.local.toml's lazy_imports and import_report take the place of
-    // the project's.
+    // the project's. The import report, like tracing, is also a key of
+    // the run tables and a flag (issue 1144), for runs alone: the flags,
+    // then muru.local.toml's import_report, then the run tables
+    // (muru.local.toml's over the project's), then the project's.
 
     let lazy_imports_from_local = local_lazy.is_some().then(|| local.clone()).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
-    let import_report_from_local = local_report.is_some().then(|| local.clone()).flatten();
-    let import_report = local_report.or(table.import_report);
+
+    let import_report_flag = match (args.import_report, args.no_import_report) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+
+    let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
+        .then(|| local.clone())
+        .flatten();
+    let import_report = import_report_flag
+        .or(local_report)
+        .or(local_run.import_report)
+        .or(run_table.import_report)
+        .or(table.import_report);
     muru_config::lazy_imports_instrumentation(lazy_imports, import_report, 0, &instrumentation)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 

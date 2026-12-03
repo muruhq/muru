@@ -287,6 +287,46 @@ def test_the_run_table_turns_tracing_on_for_runs_alone(tmp_path: Path) -> None:
     assert tracing("--tracing") == ("true", "command line")
 
 
+def test_the_run_table_turns_the_import_report_on_for_runs_alone(tmp_path: Path) -> None:
+    # As tracing does: the run table's import_report takes the place of
+    # the project's for a run, and muru.local.toml's, then a flag, take
+    # the place of the run table's.
+
+    directory = project(tmp_path / "project", "import_report = true\n")
+    pyproject = directory / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text().replace("[tool.muru.run]", "import_report = false\n\n[tool.muru.run]")
+    )
+
+    def import_report(*flags: str) -> tuple[str, str]:
+        completed = subprocess.run(
+            [str(muructl()), "run", str(directory), "--print-config", *flags],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        lines = [
+            line for line in completed.stdout.splitlines() if line.startswith("import_report = ")
+        ]
+        assert len(lines) == 1, completed.stdout
+        value, source = lines[0].removeprefix("import_report = ").split("# ", 1)
+        return value.strip(), source
+
+    assert import_report() == ("true", f"[tool.muru.run] in {pyproject}")
+
+    local = directory / "muru.local.toml"
+    local.write_text("[run]\nimport_report = false\n")
+    assert import_report() == ("false", f"[run] in {local}")
+
+    local.write_text("import_report = false\n")
+    assert import_report() == ("false", str(local))
+    assert import_report("--import-report") == ("true", "command line")
+
+    local.unlink()
+    assert import_report("--no-import-report") == ("false", "command line")
+
+
 def test_mistakes_name_the_file_they_are_in(tmp_path: Path) -> None:
     directory = project(tmp_path / "project", "port = 'free'\n")
     refused = subprocess.run(

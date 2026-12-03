@@ -34,6 +34,7 @@ dashboard = "127.0.0.1:8082"    # or "off"
 compression = false
 toolbar = true                  # the debug toolbar on HTML pages
 tracing = true                  # tracing with wrapture, for runs alone
+import_report = true            # the import report of each load, for runs alone
 timestamps = true               # the full UTC time in front of every line
 env_file = ".env"               # variables the run starts with
 clean_env = true                # start the application from a clean environment
@@ -46,6 +47,7 @@ Each key is a flag of `muructl run`, named in snake case and taking the
 same values; `compression = false` stands for `--no-compression`,
 `--no-toolbar` turns a table's `toolbar = true` off for one run,
 `--no-tracing` turns a table's `tracing` off for one run,
+`--no-import-report` turns a table's `import_report = true` off for one run,
 `--no-timestamps` turns a table's `timestamps = true` off for one run,
 and `--no-clean-env` turns a table's `clean_env = true` off for one run.
 `pass_env` is `--pass-env NAME`, repeated for each name. With
@@ -460,7 +462,7 @@ leave the current release serving, and the terminal says why.
 
 The run table's settings (the port, HTTPS, the dashboard, the reload
 patterns, the access log, the toolbar and the rest, apart from
-`tracing`), `python` and the limits on a request (`max_body_size` and the
+`tracing` and `import_report`), `python` and the limits on a request (`max_body_size` and the
 request timeouts) apply only as the run starts. A change to one of them is named on a line of its own,
 once, against the file it changed in, and the run keeps the value it
 started with until it is restarted:
