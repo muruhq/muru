@@ -48,3 +48,16 @@ application runs:
 `MURU_MEDIA_DIR` and `MURU_UPLOADS_DIR` are `media` and `uploads` in the
 data directory unless the daemon's `media_dir` and `uploads_dir`, or
 serve's `--media-dir` and `--uploads-dir`, move them.
+
+## External commands
+
+The variables `muructl NAME` sets for an
+[external command](../howto/external-commands.md), the executable
+`muructl-NAME` it runs, beside the environment `muructl` was run with:
+
+| Variable | Set to |
+| --- | --- |
+| `MURUCTL` | The path of the `muructl` executable that ran the command |
+| `MURUCTL_VERSION` | That muructl's version, as `muructl --version` prints it |
+| `MURU_PROJECT` | The directory the command was run in, when it is a project; not set otherwise |
+| `MURU_PROJECT_FILE` | The project's settings file, its `muru.toml` or `pyproject.toml`; not set when the directory is not a project |

@@ -163,6 +163,9 @@ Recipes for specific tasks, assuming you already know the basics. The
 - [Writing a client of the admin API](admin-api-client.md): the
   `.proto` files of the installed release, stubs generated from them,
   and calls to the admin socket.
+- [Adding a command to muructl](external-commands.md): a tool of your
+  own run as `muructl NAME`, what it is told, and where it keeps its
+  settings.
 
 ```{toctree}
 :hidden:
@@ -232,4 +235,5 @@ tracing
 lazy-imports
 coding-agents
 admin-api-client
+external-commands
 ```

@@ -18,6 +18,7 @@ mod devcert;
 mod diagnostics;
 mod doctor;
 mod edge;
+mod external;
 mod imports;
 mod init;
 mod instances;
@@ -51,7 +52,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use tokio::sync::mpsc;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -1357,7 +1358,20 @@ fn main() -> anyhow::Result<()> {
                 })),
         )
         .init();
-    let cli = Cli::parse();
+
+    // Section 13.14: a command muructl does not have is an external
+    // one's, muructl-NAME beside this executable or on PATH, which takes
+    // this process's place. Only a command line that needs them has the
+    // external commands looked for.
+
+    let argv = muru_common::title::args_os();
+
+    if let Some(error) = external::dispatch(&Cli::command(), &argv) {
+        return Err(error);
+    }
+
+    let matches = external::with_external(Cli::command(), &argv).get_matches_from(&argv);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 
     // Section 13.8: what the command is, for choosing the instance it
     // reaches and saying where a change went.
