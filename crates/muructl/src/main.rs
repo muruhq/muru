@@ -2882,6 +2882,15 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         None => (None, chdir.unwrap_or_else(|| PathBuf::from("."))),
     };
 
+    // Issue 1156: the project is absolute from here on, taken from the
+    // directory the command runs in. The host, the build and the project's
+    // commands run in the project, where the path as typed would name
+    // another directory, and every path built from the project below is
+    // absolute with it.
+
+    let project = std::path::absolute(&project)
+        .with_context(|| format!("finding the project {}", project.display()))?;
+
     let (source, table) = match muru_config::load_settings(&project, args.settings_file.as_deref())?
     {
         Some((path, table)) => (Some(path), table),
@@ -3099,7 +3108,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the file hint keys, the release's and each mount's
     // over them.
 
-    let release_source = std::path::absolute(&project).unwrap_or_else(|_| project.clone());
+    let release_source = project.clone();
     muru_config::check_release_sendfile(
         &table.sendfile_roots,
         table.sendfile_header.as_deref(),
