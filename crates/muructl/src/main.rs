@@ -3874,7 +3874,8 @@ struct CheckArgs {
     #[arg(long)]
     strict: bool,
 
-    /// A .env file of NAME=VALUE lines, for settings the import reads.
+    /// A .env file of NAME=VALUE lines, for settings the import reads;
+    /// a relative path is the project's.
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
 
@@ -4297,8 +4298,11 @@ async fn check_into(args: &CheckArgs, checking: &mut Checking) -> anyhow::Result
         }
     }
 
+    // Issue 1165: the file is the project's when relative, as the same
+    // flag of a run is, so the check reads what the run would.
+
     if let Some(file) = &args.env_file {
-        command.envs(read_env_file(file)?);
+        command.envs(read_env_file(&resolved.project.join(file))?);
     }
 
     let output = command

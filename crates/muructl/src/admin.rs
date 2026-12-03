@@ -5072,7 +5072,8 @@ pub struct ReleaseArgs {
 
     /// The interpreter: a path, or a version request such as 3.13 that
     /// the daemon resolves with uv (default: the source's .venv, else
-    /// its own request).
+    /// its own request). A relative path with a directory in it is the
+    /// source's.
     #[arg(long)]
     pub(crate) python: Option<PathBuf>,
 
@@ -5649,6 +5650,9 @@ fn parse_host_timeout(text: &str) -> Result<(String, Duration), String> {
 /// An interpreter as the daemon should see it: a path with a directory in
 /// it is made absolute against `base` (else the working directory), since
 /// the daemon runs elsewhere; a bare command name is left for the PATH.
+/// For `muructl deploy` the base is the source (issue 1165), as `--python`
+/// on every other command and `python` in the project's table are the
+/// project's; for a file `muructl apply` reads it is the file's directory.
 fn absolute_interpreter(python: &Path, base: Option<&Path>) -> String {
     if python.is_absolute() || python.components().count() < 2 {
         return python.display().to_string();
@@ -5852,7 +5856,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         .settings
         .python
         .as_deref()
-        .map(|path| absolute_interpreter(path, None))
+        .map(|path| absolute_interpreter(path, Some(&source)))
         .unwrap_or_default();
 
     let request = pb::DeployRequest {

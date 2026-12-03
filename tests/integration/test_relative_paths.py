@@ -135,3 +135,32 @@ def test_a_relative_home_gives_the_application_absolute_directories(project: Pat
     assert completed.returncode == 0, completed.stdout + completed.stderr
     data = Path(completed.stdout.strip().splitlines()[-1])
     assert data.is_absolute() and data.is_relative_to(project / "relhome"), data
+
+
+def test_check_reads_a_relative_env_file_from_the_project_as_a_run_does(project: Path) -> None:
+    # Issue 1165: the file beside the command is not the one read.
+
+    (project / ".env").write_text("SETTING=outer\n")
+    (project / "proj" / ".env").write_text("SETTING=inner\n")
+    (project / "proj" / "hello.py").write_text(
+        "import os\nassert os.environ['SETTING'] == 'inner', os.environ['SETTING']\n" + APP
+    )
+
+    checked = run(project, "check", "proj", "--env-file", ".env", "--python", sys.executable)
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
+def test_render_writes_a_relative_python_as_the_sources(project: Path) -> None:
+    # Issue 1165: joined to the source as the table names it, so the file
+    # applied from this directory names the source's interpreter. A name
+    # with no directory in it is not a path.
+
+    rendered = run(
+        project, "render", "app", "proj", "--release", "r1", "--python", ".venv/bin/python"
+    )
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    assert 'source = "proj"' in rendered.stdout, rendered.stdout
+    assert 'python = "proj/.venv/bin/python"' in rendered.stdout, rendered.stdout
+
+    named = run(project, "render", "app", "proj", "--release", "r1", "--python", "python3.13")
+    assert 'python = "python3.13"' in named.stdout, named.stdout + named.stderr

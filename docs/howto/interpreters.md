@@ -11,10 +11,16 @@ and where the runtime library comes from.
 `muructl run` and `muructl deploy` settle on an interpreter the same way:
 
 1. **A path.** `--python .venv/bin/python` or `--python /usr/bin/python3`
-   is used as it is. A relative path is taken from the project.
+   is used as it is. A relative path is taken from the project, which
+   for `muructl deploy` and `muructl render` is the source. A value is a
+   path when it has a directory in it, so an interpreter at the top of
+   the project is written `./python3.13`.
 
 2. **A request on the command line.** `--python 3.13` names a version,
-   whatever environment exists, and uv finds it.
+   whatever environment exists, and uv finds it. A value with no
+   directory in it is always a request, whatever files are in the
+   directory the command runs in: `--python python3.13` is the
+   `python3.13` on `PATH`.
 
 3. **An environment that exists.** Under `muructl run`, the active
    virtualenv (`VIRTUAL_ENV`) and then the project's own `.venv`; under
