@@ -49,6 +49,12 @@ project runs with nothing to list. The application can then read
 anything the shell holds, and a variable it depends on is written
 nowhere in the project. Under a daemon that variable is not there.
 
+A variable passed on is passed on as it is. The host, the workers and
+the project's commands run in the project, so a relative path in an
+inherited variable, such as `PYTHONPATH=lib` or `MURU_SOCKET=run/admin.sock`,
+names a directory under the project there, whichever directory
+`muructl run` was started in. Give such a variable an absolute path.
+
 ### Saying what the project takes
 
 Turn `clean_env` on in the run table, and list the variables the

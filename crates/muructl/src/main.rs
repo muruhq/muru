@@ -531,7 +531,8 @@ struct ServeStaticArgs {
     access_log: String,
 
     /// Write the access log to this file, as JSON lines, in place of the
-    /// terminal.
+    /// terminal; a relative path is taken from the directory the command
+    /// runs in.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 }
@@ -709,7 +710,7 @@ struct RunArgs {
     access_log: Option<String>,
 
     /// Write the access log to this file, as JSON lines, in place of the
-    /// terminal.
+    /// terminal; a relative path is the project's.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 
@@ -998,15 +999,17 @@ struct RunArgs {
     #[arg(long = "reload-exclude", value_name = "GLOB")]
     reload_exclude: Vec<String>,
 
-    /// The interpreter: a path (a relative one is the project's), or a
-    /// version request such as 3.13, 3.14t or >=3.12 that uv resolves.
+    /// The interpreter: a path (a relative one with a directory in it is
+    /// the project's), or a version request such as 3.13, 3.14t or >=3.12
+    /// that uv resolves.
     /// Without it: the active virtualenv, else the project's .venv, else
     /// the project's own request (python in [tool.muru], .python-version,
     /// requires-python), else python3 on PATH.
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 
-    /// Directory to run the host in, added to the module search path.
+    /// Directory to run the host in, added to the module search path; a
+    /// relative path is taken from the directory the command runs in.
     #[arg(long)]
     chdir: Option<PathBuf>,
 
@@ -3861,13 +3864,15 @@ struct CheckArgs {
     #[arg(value_name = "ENTRYPOINT or PATH")]
     app: Option<String>,
 
-    /// The interpreter, as muructl run takes it: a path or a version
-    /// request. Without it: the active virtualenv, the project's .venv,
-    /// the project's own request, python3 on PATH.
+    /// The interpreter, as muructl run takes it: a path (a relative one
+    /// with a directory in it is the project's) or a version request.
+    /// Without it: the active virtualenv, the project's .venv, the
+    /// project's own request, python3 on PATH.
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 
-    /// The project directory, when the entrypoint is given.
+    /// The project directory, when the entrypoint is given; a relative
+    /// path is taken from the directory the command runs in.
     #[arg(long, value_name = "DIR")]
     chdir: Option<PathBuf>,
 

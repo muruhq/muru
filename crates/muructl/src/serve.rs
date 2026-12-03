@@ -46,14 +46,16 @@ pub struct ServeArgs {
     #[arg(value_name = "ENTRYPOINT or PATH")]
     app: Option<String>,
 
-    /// The directory to find the project in.
+    /// The directory to find the project in; a relative path is taken
+    /// from the directory the command runs in.
     #[arg(long, value_name = "DIR")]
     chdir: Option<PathBuf>,
 
     /// A project settings file used in place of the pyproject.toml or
     /// muru.toml beside the code, such as one a deployment mounts: the
     /// keys of a muru.toml, with serve's own under [serve] (also
-    /// MURU_SERVE_CONFIG).
+    /// MURU_SERVE_CONFIG). A relative path is taken from the directory
+    /// the command runs in.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -161,7 +163,9 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     max_requests_per_connection: Option<String>,
 
-    /// A directory of files the edge serves, as PREFIX=DIR. Repeatable.
+    /// A directory of the application's own files the edge serves under
+    /// a path prefix, as PREFIX=DIR, with DIR source:SUBDIR or relative
+    /// for a directory in the project, static: or media:. Repeatable.
     #[arg(long = "static", value_name = "PREFIX=DIR")]
     static_dirs: Vec<String>,
 
@@ -198,23 +202,27 @@ pub struct ServeArgs {
     #[arg(long)]
     timestamps: bool,
 
-    /// The interpreter (default: VIRTUAL_ENV, the project's .venv,
-    /// /app/.venv, python3 on PATH).
+    /// The interpreter; a relative path with a directory in it is the
+    /// project's (default: VIRTUAL_ENV, the project's .venv, /app/.venv,
+    /// python3 on PATH).
     #[arg(long, value_name = "PATH")]
     python: Option<String>,
 
-    /// Where everything written at run time goes (default /run/muru, or
-    /// MURU_RUN_DIR).
+    /// Where everything written at run time goes; a relative path is
+    /// taken from the directory the command runs in (default /run/muru,
+    /// or MURU_RUN_DIR).
     #[arg(long, value_name = "DIR")]
     run_dir: Option<String>,
 
-    /// Where the image holds the runtime library (default /opt/muru).
+    /// Where the image holds the runtime library; a relative path is
+    /// taken from the directory the command runs in (default /opt/muru).
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<String>,
 
     /// The application's data directory, given to it as MURU_DATA_DIR:
     /// normally a mounted volume, which must exist and be writable; its
-    /// media and uploads parts are made in it (default: none).
+    /// media and uploads parts are made in it. A relative path is the
+    /// project's (default: none).
     #[arg(long, value_name = "DIR")]
     data_dir: Option<String>,
 

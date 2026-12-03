@@ -5220,8 +5220,9 @@ pub struct ReleaseArgs {
     pub(crate) liveness: Vec<(String, String)>,
 
     /// A directory a path in an X-Muru-Sendfile response header must lie
-    /// in for the file to be served, relative to the source unless
-    /// absolute; repeatable (default the table's).
+    /// in for the file to be served: source:SUBDIR or relative for a
+    /// directory in the source, or a place such as media:; repeatable
+    /// (default the table's).
     #[arg(long = "sendfile-root", value_name = "DIR")]
     pub(crate) sendfile_roots: Vec<String>,
 

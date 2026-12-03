@@ -17,5 +17,6 @@ errors
 json-output
 mcp-tools
 python-api
+relative-paths
 platforms
 ```
