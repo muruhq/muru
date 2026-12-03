@@ -86,10 +86,12 @@ def start(
     wait: bool = True,
     short: bool = False,
     wrap: Callable[[list[str]], list[str]] | None = None,
+    cwd: Path | None = None,
 ) -> Serve:
     """Start muructl serve; `short` starts it as `muructl serve` alone, as a
-    container's command line does, with every setting in its variable, and
-    `wrap` runs its command line through another, which execs it."""
+    container's command line does, with every setting in its variable,
+    `wrap` runs its command line through another, which execs it, and
+    `cwd` is the directory it is started in."""
 
     muructl = support.muructl_path()
     if muructl is None:
@@ -139,6 +141,7 @@ def start(
         stderr=subprocess.PIPE,
         text=True,
         env=variables,
+        cwd=cwd,
     )
     serve = Serve(process, port, admin_port, run_dir)
 
@@ -168,6 +171,40 @@ def start(
                 time.sleep(0.05)
 
     return serve
+
+
+def test_a_relative_run_directory_is_the_working_directorys_for_every_process(
+    tmp_path: Path,
+) -> None:
+    """Issue 1162: started from outside the project with a relative
+    --run-dir, the host, which runs in the project, binds where muructl
+    waits, and what is recorded for other commands is absolute."""
+
+    here = support.short_dir("muru-serve-").resolve()
+    (here / "p").mkdir()
+    (here / "p" / "plain_wsgi.py").write_text((support.FIXTURES / "plain_wsgi.py").read_text())
+    serve = start(tmp_path, "--chdir", "p", "--run-dir", "r", cwd=here)
+
+    try:
+        assert serve.get("/")[0] == 200
+        assert not (here / "p" / "r").exists()
+        record = json.loads((here / "r" / "serve.json").read_text())
+        assert Path(record["socket"]).parent == here / "r", record
+        assert record["project"] == str(here / "p"), record
+    finally:
+        serve.stop()
+
+    directories = ["--chdir", "p", "--run-dir", "r", "--runtime-dir", "rt"]
+    rest = ["--python", sys.executable, "--print-config"]
+    shown = subprocess.run(
+        [str(support.muructl_path()), "serve", "plain_wsgi:application", *directories, *rest],
+        capture_output=True,
+        text=True,
+        cwd=here,
+        check=True,
+    ).stdout
+    assert f'run_dir = "{here / "r"}"' in shown, shown
+    assert f'runtime_dir = "{here / "rt"}"' in shown, shown
 
 
 def test_started_with_a_short_command_line_its_title_names_the_application(

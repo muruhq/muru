@@ -833,6 +833,28 @@ fn with_build_record(
     Ok(())
 }
 
+/// Issue 1162: the run and runtime directories, made absolute where the
+/// settings are read, whichever of the flag, the variable, the serve
+/// table or a build record gave them. A relative one is taken from the
+/// directory the command runs in, as the daemon's location options are.
+/// The host and the project's commands run in the project, and another
+/// muructl reads what serve records from its own directory, so a path
+/// kept as typed would name a different directory for each.
+fn absolute_directories(layered: &mut Layered) {
+    for key in ["run_dir", "runtime_dir"] {
+        let Some((Value::Text(text), _)) = layered.values.get_mut(key) else {
+            continue;
+        };
+
+        if !text.is_empty()
+            && Path::new(text.as_str()).is_relative()
+            && let Ok(path) = std::path::absolute(text.as_str())
+        {
+            *text = path.display().to_string();
+        }
+    }
+}
+
 /// What a command run for the project takes from where `serve` takes
 /// its settings (section 9.12), so a Job and a Deployment made from one
 /// image and environment find the same project, interpreter and runtime
@@ -893,6 +915,7 @@ pub fn command_settings(
     }
 
     layered.over(flags, "command line");
+    absolute_directories(&mut layered);
 
     // Issue 1105: serve's places and clean environment, as serve lays
     // them beneath its flags, for a command that takes its way.
@@ -945,6 +968,7 @@ fn prepare(
     let mut layered = below_flags(table.as_ref(), &read)?;
     layered.over(from_flags(args), "command line");
     with_build_record(&mut layered, &project, &read)?;
+    absolute_directories(&mut layered);
 
     // An entrypoint from a layer is the argument, unless the argument is
     // the project directory.
@@ -1665,6 +1689,38 @@ mod tests {
         assert_eq!(unset.python, None);
         assert_eq!(unset.runtime_dir, None);
         assert_eq!(unset.serve, ServeWay::default());
+    }
+
+    #[test]
+    fn relative_run_and_runtime_directories_are_made_absolute_where_they_are_read() {
+        // Issue 1162: from the directory the command runs in, whichever
+        // of the flag, the variable or the key gave the value.
+
+        let here = std::env::current_dir().expect("a working directory");
+        let args = parse(&["app:application", "--run-dir", "run"]);
+        let environment =
+            |name: &str| (name == "MURU_SERVE_RUNTIME_DIR").then(|| "opt/rt".to_owned());
+        let (_, mode, layered) = prepare(&args, None, environment).expect("valid");
+        assert_eq!(mode.run_dir, here.join("run"));
+        assert_eq!(mode.runtime_dir, here.join("opt/rt"));
+        assert_eq!(
+            layered.text("run_dir"),
+            Some(here.join("run").to_str().expect("text"))
+        );
+
+        let dir = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            dir.path().join("muru.toml"),
+            "entrypoint = 'app:application'\n[serve]\nruntime_dir = 'table/rt'\n",
+        )
+        .expect("the project file");
+        let none = |_: &str| None;
+        let keyed = command_settings(Some(dir.path()), None, None, None, none).expect("settings");
+        assert_eq!(keyed.runtime_dir, Some(here.join("table/rt")));
+
+        let flagged = command_settings(Some(dir.path()), None, None, Some(Path::new("rt")), none)
+            .expect("settings");
+        assert_eq!(flagged.runtime_dir, Some(here.join("rt")));
     }
 
     #[test]
