@@ -18,7 +18,10 @@ serve`. A plain relative path means the same as `source:PATH`.
 has a colon in its first part is written `./x:y`.
 
 `..` and an absolute path are refused. A directory outside the source
-is a [named place](../howto/places.md).
+is a [named place](../howto/places.md). A static entry that one machine
+writes may name an absolute path: `--static` on `muructl run` and
+`muructl serve`, `MURU_SERVE_STATIC`, and `[[static]]` in
+`muru.local.toml` and the serve file.
 
 ## A file or directory muructl reads for the project
 
@@ -27,14 +30,14 @@ allowed:
 
 | Flag | Key |
 | --- | --- |
-| `--python`, when the value has a directory in it | `python` |
+| `--python`, when the value has a directory in it | `python` in `[tool.muru]` |
 | `--env-file` | `env_file` in the run table |
 | `--tls-cert`, `--tls-key` | `tls_cert`, `tls_key` in the run table |
 | `--reload-dir` | `reload_dirs` in the run table |
 | `--access-log-file` on `muructl run` | `access_log_file` in the run table |
-| `--data-dir` | `data_dir` in the run table and the serve table |
-| `--static-dir` on `muructl serve` | `static_dir` in the serve table |
-| `--place NAME=DIR` | `[places]` in `muru.local.toml` and the run and serve tables |
+| `--data-dir` | `data_dir` in the run table, the serve table and the serve file |
+| `--static-dir` on `muructl serve` | `static_dir` in the serve table and the serve file |
+| `--place NAME=DIR` | `[places]` in `muru.local.toml` and the serve file, and in the run and serve tables |
 
 For `muructl deploy` and `muructl render` the project is the source
 they are given.
@@ -72,6 +75,10 @@ its flag means. A file `muructl apply` reads and the daemon's own
 configuration file take their relative paths from their own
 directories.
 
+The serve file that `muructl serve --config` names is the exception. A
+relative path in it is taken from the project, wherever the file is,
+since every path it holds names something of the project's.
+
 ## Examples
 
 Run from `/home/me`, with the project in `/home/me/proj`:
@@ -85,6 +92,8 @@ Run from `/home/me`, with the project in `/home/me/proj`:
 | `muructl run proj --static /assets=build/assets` | `/home/me/proj/build/assets` |
 | `muructl run proj --static /files=media:public` | `public` in the media part of the data directory |
 | `muructl run proj --static /x=../shared` | refused: it leaves the source |
+| `muructl run proj --static /x=/srv/shared` | `/srv/shared` |
+| `data_dir = "var"` in `/etc/shop/serve.toml`, for `muructl serve proj --config /etc/shop/serve.toml` | `/home/me/proj/var` |
 | `sendfile_roots = ["reports:out"]` | `out` in the place `reports` |
 | `muructl run proj --place reports=out` | `/home/me/proj/out` |
 | `muructl serve proj --run-dir run` | `/home/me/run` |

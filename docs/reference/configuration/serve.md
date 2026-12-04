@@ -1,0 +1,126 @@
+<!-- Generated from crates/muru-config by tests/reference.rs; do not edit. -->
+
+# The serve file
+
+The settings of whoever operates one deployment, in the file `muructl serve --config FILE` or `MURU_SERVE_CONFIG` names. It is read over the project's own settings: a key it sets takes precedence over the project's, and a key it leaves out is the project's. A `MURU_SERVE_*` variable takes precedence over the file, and an option over the variable. Its `[serve]` table holds the keys of `[tool.muru.serve]`. Its `[places]` and `[vars]` set the project's named places and values by name, and its `[[static]]` entries each take the place of the project's entry with the same path prefix, or are added to them. Its `[[instrumentation]]` entries come before the project's, and its `tracing`, `lazy_imports` and `import_report` take the place of the project's. In the `[serve]` table `timeout` and `memory` are merged with the project's by name, `pass_env` and `access_log_exclude` add to the project's lists, and `trusted_proxy` and `services` take the place of the project's. A relative path in the file is taken from the project. Any other key is refused.
+
+The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/serve.schema.json`.
+
+(config-serve)=
+## Top level
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `import_report` | boolean |  | The import report in this deployment, in place of the project's `import_report`. |
+| `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-serve-instrumentation>` |  | Instrumentation modules for this deployment, before the project's own. |
+| `lazy_imports` | boolean |  | Deferring imports with unwrapt in this deployment, in place of the project's `lazy_imports`. |
+| `places` | table of strings or tables, {ref}`[places.NAME] <config-serve-places-name>` |  | Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
+| `serve` | table, {ref}`[serve] <config-serve-serve>` |  | How `muructl serve` runs the application in this deployment, over `[tool.muru.serve]`. |
+| `static` | array of tables, {ref}`[[static]] <config-serve-static>` |  | Directories of files the edge serves in this deployment, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
+| `tracing` | boolean or table, {ref}`[tracing] <config-serve-tracing>` |  | Tracing with wrapture in this deployment, in place of the project's `tracing`. |
+| `vars` | table of strings |  | The values of the project's named values in this deployment, by name, over `[tool.muru.serve.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
+
+(config-serve-instrumentation)=
+## `[[instrumentation]]`
+
+One instrumentation module of a release: a tool such as an import timer or an APM agent, imported before the application and set up apart from it, with settings that only it is given.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `module` | string | required | The module, as a dotted Python module name. |
+| `settings` | table |  | The settings its `configure` function is given, as a table of any values. |
+
+(config-serve-places-name)=
+## `[places.NAME]`
+
+The table form of a place's binding.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
+| `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
+| `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
+(config-serve-serve)=
+## `[serve]`
+
+The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `access_log` | string | `"on"` | The access log: `on` (the default), `errors` or `off`. |
+| `access_log_exclude` | array of strings |  | Paths left out of the access log. |
+| `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep`, `mask` or `drop`. |
+| `admin_listen` | string | `"0.0.0.0:9090"` | Where the probes and metrics are served, IP:PORT or `off`. |
+| `admin_status` | boolean | `false` | Whether `/status` is served on the admin port. |
+| `clean_env` | boolean | `false` | Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything the container has. |
+| `compression` | boolean | `true` | Whether responses are compressed. |
+| `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
+| `data_dir` | string | none | The application's data directory, normally a mounted volume, which must exist and be writable; its media and uploads parts are made in it. With none, the application is given no data directory. |
+| `entrypoint` | string |  | The application as module:callable. |
+| `factory` | boolean | `false` | Whether the entrypoint is a factory. |
+| `hooks` | string |  | The module providing the lifecycle hooks. |
+| `interface` | string | `"auto"` | The interface the entrypoint speaks. |
+| `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
+| `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
+| `max_body_size` | string | `"10MB"` | The largest request body accepted. |
+| `max_connections` | integer | `65536` | Connections open at once. |
+| `max_connections_per_client` | integer | `256` | Connections one client may have open. |
+| `max_lifetime` | string |  | How long a worker lives before it is replaced. |
+| `max_requests` | integer |  | Requests a worker serves before it is replaced. |
+| `max_requests_per_connection` | integer | `0` | Requests one connection may carry. |
+| `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped. |
+| `max_unavailable` | integer | `0` | How many workers a group may run under its count while workers are swapped. |
+| `media_dir` | string | `"media"` | The media part, the one part ever served, a relative one taken from the data directory. |
+| `memory` | array of strings |  | The memory policy as KEY=VALUE. |
+| `min_ready` | integer | `1` | The workers ready in every worker group for `/readyz` to pass. |
+| `pass_env` | array of strings |  | Variables of the container's environment that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`. |
+| `preload` | string | `"auto"` | Whether the application is imported before the workers are forked: `auto`, `true` or `false`. |
+| `processes` | integer or string | `"auto"` | Worker processes, or `auto` for the container's CPU limit, else the CPU count. |
+| `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
+| `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
+| `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
+| `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
+| `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
+| `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
+| `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
+| `threads` | integer | `4` | Threads per WSGI worker. |
+| `timeout` | array of strings |  | Timeouts as NAME=DURATION, as `--timeout` takes them. |
+| `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
+| `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
+| `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
+
+(config-serve-static)=
+## `[[static]]`
+
+A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cache` | table, {ref}`[static.cache] <config-serve-static-cache>` |  | The cache headers files are sent with. |
+| `case` | string | `"strict"` | `strict` (the default), which matches names as they are on disk, or `insensitive`. |
+| `dir` | string | required | The directory: `source:` for the release's source directory, `static:` for the release's built static files or `media:` for the application's media part, each with an optional directory inside it after the colon; or a path, absolute, or relative to the source directory as `source:` is. |
+| `fallback` | string |  | The file served for paths with no file of their own, for a single-page application under the prefix. |
+| `index` | array of strings | `["index.html"]` | The files tried, in order, when a directory is requested. |
+| `path` | string | required | The path prefix, such as `/static/`; the longest wins, on segment boundaries, and `/` is not allowed, since every path would then be looked up as a file first. |
+| `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |
+
+(config-serve-static-cache)=
+## `[static.cache]`
+
+A static route's cache headers.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `except` | array of strings |  | Files that get no-cache instead, by pattern on their path within the route. |
+| `immutable` | boolean | `false` | Whether files are marked immutable. |
+| `max_age` | string |  | How long clients may keep a file, for example 1y or 1h. |
+
+(config-serve-tracing)=
+## `[tracing]`
+
+Tracing turned on with its settings, in place of `tracing = true`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `config` | string | found by wrapture | The wrapture configuration: a `wrapture.toml`, or a `pyproject.toml` with a `[tool.wrapture]` table, relative to the project's directory. |

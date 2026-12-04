@@ -5055,9 +5055,26 @@ pub fn check_release_static(entries: &[StaticDir], source: &std::path::Path) -> 
     check_static_from(entries, Some(source))
 }
 
+/// [`check_static`] for entries that are one machine's (issue 1158): a
+/// `--static` option or `MURU_SERVE_STATIC` of `muructl run` and `muructl
+/// serve`, or `[[static]]` in a muru.local.toml or a serve file. A `dir`
+/// may be an absolute path there, which a table committed with the
+/// project and a release may not have.
+pub fn check_machine_static(entries: &[StaticDir]) -> Result<(), String> {
+    check_static_with(entries, None, true)
+}
+
 fn check_static_from(
     entries: &[StaticDir],
     source: Option<&std::path::Path>,
+) -> Result<(), String> {
+    check_static_with(entries, source, false)
+}
+
+fn check_static_with(
+    entries: &[StaticDir],
+    source: Option<&std::path::Path>,
+    machine: bool,
 ) -> Result<(), String> {
     for (index, entry) in entries.iter().enumerate() {
         let label = format!("static {:?}", entry.path);
@@ -5076,7 +5093,12 @@ fn check_static_from(
             return Err(format!("{label}: dir names the directory served"));
         }
 
-        places::Place::parse_in(&entry.dir, source).map_err(|error| format!("{label}: {error}"))?;
+        if machine {
+            places::Place::parse_machine(&entry.dir)
+        } else {
+            places::Place::parse_in(&entry.dir, source)
+        }
+        .map_err(|error| format!("{label}: {error}"))?;
 
         if let Some(other) = entries[..index]
             .iter()
@@ -7713,6 +7735,11 @@ pub struct LocalFile {
     /// The `[vars]` table (issue 1042): the values of the project's
     /// named values on this machine, over the project's run table's.
     pub vars: BTreeMap<String, String>,
+    /// The `[[static]]` entries (issue 1158): directories of files this
+    /// machine's runs serve, each in place of the project's entry with
+    /// the same path prefix or added to them. A `dir` may be an absolute
+    /// path, since the file is one machine's.
+    pub static_dirs: Vec<StaticDir>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -8010,6 +8037,15 @@ pub const NO_RUNTIME_DIR_KEY: &str = "runtime_dir is not a key of the serve tabl
      directory is set with --runtime-dir or MURU_SERVE_RUNTIME_DIR where muructl serve is \
      started, and is otherwise the one the build record names";
 
+/// What a serve table with a `python` key is told (issue 1158).
+pub const NO_PYTHON_KEY: &str = "python is not a key of the serve table: the interpreter is set \
+     with --python or MURU_SERVE_PYTHON where muructl serve is started, and the version of \
+     Python the project needs is python in the project's own table";
+
+fn no_python<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_PYTHON_KEY))
+}
+
 fn no_run_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(NO_RUN_DIR_KEY))
 }
@@ -8019,10 +8055,11 @@ fn no_runtime_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error
 }
 
 /// The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the
-/// file `muructl serve --config` names in its place): how `muructl serve`
-/// runs the application in a container (section 13.9). A key is a flag of the command in snake
-/// case, taking the flag's value; a list key takes the values the flag
-/// would be repeated with.
+/// file `muructl serve --config` names, which is laid over it): how
+/// `muructl serve` runs the application in a container (section 13.9,
+/// ADR 0108). A key is a flag of the command in snake case, taking the
+/// flag's value; a list key takes the values the flag would be repeated
+/// with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServeSettings {
@@ -8116,9 +8153,13 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
     pub max_requests_per_connection: Option<u64>,
-    /// Directories of files as PREFIX=DIR.
-    #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
-    pub static_dirs: Option<Vec<String>>,
+    /// Directories of files the edge serves under `muructl serve`, as
+    /// entries with the keys of `[[tool.muru.static]]`, each in place of
+    /// the project's entry with the same path prefix, or added to them.
+    /// A key of the project's own serve table; in the file `muructl serve
+    /// --config` names the entries are `[[static]]`.
+    #[serde(default, rename = "static", skip_serializing_if = "Vec::is_empty")]
+    pub static_dirs: Vec<StaticDir>,
     /// Whether responses are compressed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
@@ -8148,12 +8189,12 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub timestamps: Option<bool>,
-    /// The interpreter: a path, or a request in uv's syntax. When absent,
-    /// `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`,
-    /// else the interpreter `muructl run` would find.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "found at start"))]
-    pub python: Option<String>,
+    /// Not a key (issue 1158): which interpreter one start uses is said
+    /// where it is started, as `muructl run` takes it. A file that has
+    /// it is told what sets it.
+    #[serde(default, skip_serializing, deserialize_with = "no_python")]
+    #[schemars(skip)]
+    pub python: (),
     /// Not a key (issue 1169): the run and runtime directories are where
     /// one process runs, not what the application is. A file that has
     /// either is told what sets it.
@@ -8728,47 +8769,6 @@ fn with_daemon_hint(message: String, text: &str) -> String {
     }
 }
 
-/// Read a project's settings from one named file, used in place of the
-/// file beside the code (section 13.9): a file named pyproject.toml for
-/// its `[tool.muru]` table, and any other as a muru.toml, the keys at its
-/// top level.
-pub fn load_project_file(path: &Path) -> Result<(PathBuf, ToolMuru), ProjectError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ProjectError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let invalid = |message: String| ProjectError::Invalid {
-        path: path.to_path_buf(),
-        message,
-    };
-
-    let table = if path
-        .file_name()
-        .is_some_and(|name| name == "pyproject.toml")
-    {
-        parse_pyproject(&text)
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("it has no [tool.muru] table".to_owned()))?
-    } else {
-        parse_muru_toml(&text).map_err(|message| invalid(with_daemon_hint(message, &text)))?
-    };
-
-    Ok((path.to_path_buf(), table))
-}
-
-/// A project's settings: from `file` when one is named, in place of
-/// whatever is beside the code, else from `dir` as [`load_project`]
-/// reads them.
-pub fn load_settings(
-    dir: &Path,
-    file: Option<&Path>,
-) -> Result<Option<(PathBuf, ToolMuru)>, ProjectError> {
-    match file {
-        Some(file) => load_project_file(file).map(Some),
-        None => load_project(dir),
-    }
-}
-
 /// The pyproject.toml whose `[tool.muru]` table is not read because the
 /// project has a muru.toml too, which is used in its place: the two are
 /// never merged.
@@ -8837,10 +8837,11 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "instance"
                 | "places"
                 | "vars"
+                | "static"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places] and [vars]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars] and [[static]]; the application's settings belong in {there}"
         ));
     }
 
@@ -8954,6 +8955,205 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         instance,
         places,
         vars,
+        static_dirs: machine_static(&document)?,
+    })
+}
+
+/// The `[[static]]` entries of a file that is one machine's, a
+/// muru.local.toml or the file `muructl serve --config` names (issue
+/// 1158): full entries, checked as the project's are, except that a
+/// `dir` may be an absolute path.
+fn machine_static(document: &toml::Table) -> Result<Vec<StaticDir>, String> {
+    let entries = match document.get("static") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<StaticDir>>()
+            .map_err(|error| format!("[[static]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_machine_static(&entries).map_err(|error| format!("[[static]] {error}"))?;
+    Ok(entries)
+}
+
+/// What the file `muructl serve --config` or `MURU_SERVE_CONFIG` names
+/// holds (section 13.9, ADR 0108): the settings of whoever operates one
+/// deployment, laid over the project's own as muru.local.toml's are for
+/// `muructl run`. A key it does not set is the project's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeFile {
+    /// The `[serve]` table, over the project's serve table.
+    pub serve: ServeSettings,
+    /// The `[places]` table: where the project's named places are in
+    /// this deployment, over the project's serve table's.
+    pub places: BTreeMap<String, places::Binding>,
+    /// The `[vars]` table: the values of the project's named values in
+    /// this deployment, over the project's serve table's.
+    pub vars: BTreeMap<String, String>,
+    /// The `[[static]]` entries, each in place of the project's entry
+    /// with the same path prefix or added to them. A `dir` may be an
+    /// absolute path.
+    pub static_dirs: Vec<StaticDir>,
+    /// The `[[instrumentation]]` entries, which come before the
+    /// project's.
+    pub instrumentation: Vec<Instrumentation>,
+    /// `tracing`, in place of the project's.
+    pub tracing: Option<Tracing>,
+    /// `lazy_imports`, in place of the project's.
+    pub lazy_imports: Option<bool>,
+    /// `import_report`, in place of the project's.
+    pub import_report: Option<bool>,
+}
+
+/// What the serve file is called in a message.
+const SERVE_FILE: &str = "the file muructl serve --config names";
+
+/// The keys of the serve file's `[serve]` table that are refused, each
+/// with where what it would set is said (issue 1158). Those that find
+/// the files or act on one invocation are options, and the tables of
+/// names sit at the file's top level, as muru.local.toml has them.
+const SERVE_FILE_REFUSED: [(&str, &str); 7] = [
+    (
+        "chdir",
+        "the project is found before any file is read, with --chdir or MURU_SERVE_CHDIR",
+    ),
+    (
+        "config",
+        "this file is the one --config or MURU_SERVE_CONFIG names",
+    ),
+    (
+        "print_config",
+        "--print-config is given to the one command that is to print its settings",
+    ),
+    (
+        "label",
+        "a label belongs to one start, and is given with --label",
+    ),
+    (
+        "places",
+        "in this file the places of the deployment are bound in [places]",
+    ),
+    (
+        "vars",
+        "in this file the named values of the deployment are set in [vars]",
+    ),
+    ("static", "in this file the entries are [[static]]"),
+];
+
+/// Read the serve file at `path`.
+pub fn load_serve_file(path: &Path) -> Result<ServeFile, ProjectError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ProjectError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    parse_serve_file(&text).map_err(|message| ProjectError::Invalid {
+        path: path.to_path_buf(),
+        message,
+    })
+}
+
+/// Parse a serve file: the `[serve]` table, `[places]`, `[vars]`,
+/// `[[static]]`, `[[instrumentation]]`, `tracing`, `lazy_imports` and
+/// `import_report`. Anything else is refused, saying where it belongs.
+pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
+    let document: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
+
+    if document.contains_key("env") {
+        return Err(format!(
+            "env is not a key of {SERVE_FILE}: set a variable on the container, and name it in \
+             pass_env when clean_env is on"
+        ));
+    }
+
+    if let Some(key) = document.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "serve"
+                | "places"
+                | "vars"
+                | "static"
+                | "instrumentation"
+                | "tracing"
+                | "lazy_imports"
+                | "import_report"
+        )
+    }) {
+        return Err(format!(
+            "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
+             [vars], [[static]], [[instrumentation]], tracing, lazy_imports and import_report; \
+             the application's settings belong in the project's pyproject.toml or muru.toml"
+        ));
+    }
+
+    let serve = match document.get("serve") {
+        Some(toml::Value::Table(serve)) => {
+            if let Some((key, why)) = SERVE_FILE_REFUSED
+                .iter()
+                .find(|(key, _)| serve.contains_key(*key))
+            {
+                return Err(format!("[serve] {key} is not a key of {SERVE_FILE}: {why}"));
+            }
+
+            toml::Value::Table(serve.clone())
+                .try_into::<ServeSettings>()
+                .map_err(|error| format!("[serve] {error}"))?
+        }
+        Some(_) => return Err("[serve] is not a table".to_owned()),
+        None => ServeSettings::default(),
+    };
+
+    let places = match document.get("places") {
+        Some(places) => places
+            .clone()
+            .try_into::<BTreeMap<String, places::Binding>>()
+            .map_err(|error| format!("[places] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    let vars = match document.get("vars") {
+        Some(vars) => vars
+            .clone()
+            .try_into::<BTreeMap<String, String>>()
+            .map_err(|error| format!("[vars] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    let instrumentation = match document.get("instrumentation") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<Instrumentation>>()
+            .map_err(|error| format!("[[instrumentation]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_instrumentation(&instrumentation)?;
+
+    let tracing = match document.get("tracing") {
+        Some(tracing) => Some(
+            tracing
+                .clone()
+                .try_into::<Tracing>()
+                .map_err(|error| format!("tracing: {error}"))?,
+        ),
+        None => None,
+    };
+
+    let flag = |key: &str| match document.get(key) {
+        Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
+        Some(_) => Err(format!("{key}: true or false")),
+        None => Ok(None),
+    };
+
+    Ok(ServeFile {
+        serve,
+        places,
+        vars,
+        static_dirs: machine_static(&document)?,
+        instrumentation,
+        tracing,
+        lazy_imports: flag("lazy_imports")?,
+        import_report: flag("import_report")?,
     })
 }
 
@@ -10798,41 +10998,118 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
-    fn a_named_file_is_read_in_place_of_the_projects() {
-        let dir = std::env::temp_dir().join(format!("muru-config-named-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("mounted")).unwrap();
-        std::fs::write(dir.join("muru.toml"), "entrypoint = 'in:project'\n").unwrap();
+    fn the_serve_table_has_no_python() {
+        // Issue 1158: the interpreter is an option and a variable only.
 
-        // Any name is read as a muru.toml, and pyproject.toml for its table.
+        let refused = toml::from_str::<ServeSettings>("python = '/app/.venv/bin/python'\n")
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains(NO_PYTHON_KEY), "{refused}");
+    }
 
-        let settings = dir.join("mounted/settings.toml");
-        std::fs::write(
-            &settings,
-            "entrypoint = 'in:mount'\n[serve]\nprocesses = 3\n",
+    #[test]
+    fn the_serve_tables_static_entries_are_full_entries() {
+        let table: ServeSettings = toml::from_str(
+            "[[static]]\npath = '/assets/'\ndir = 'static:'\ncache = { max_age = '1y' }\n",
         )
-        .unwrap();
-        let (path, table) = load_settings(&dir, Some(&settings)).unwrap().unwrap();
-        assert_eq!(path, settings);
-        assert_eq!(table.entrypoint.as_deref(), Some("in:mount"));
-        assert!(table.serve.is_some());
+        .expect("valid");
+        assert_eq!(table.static_dirs.len(), 1);
+        assert_eq!(table.static_dirs[0].path, "/assets/");
+        assert!(table.static_dirs[0].cache.is_some());
 
-        let pyproject = dir.join("mounted/pyproject.toml");
-        std::fs::write(&pyproject, "[tool.muru]\nentrypoint = 'in:pyproject'\n").unwrap();
-        let (_, table) = load_project_file(&pyproject).unwrap();
-        assert_eq!(table.entrypoint.as_deref(), Some("in:pyproject"));
-        std::fs::write(&pyproject, "[project]\nname = 'x'\n").unwrap();
-        let error = load_project_file(&pyproject).unwrap_err().to_string();
-        assert!(error.ends_with("it has no [tool.muru] table"), "{error}");
+        // The short form is an option's and a variable's.
 
-        // With none named, the project's own is read.
+        assert!(toml::from_str::<ServeSettings>("static = ['/assets/=static:']\n").is_err());
+    }
 
-        let (_, table) = load_settings(&dir, None).unwrap().unwrap();
-        assert_eq!(table.entrypoint.as_deref(), Some("in:project"));
-        assert!(matches!(
-            load_settings(&dir, Some(&dir.join("missing.toml"))),
-            Err(ProjectError::Read { .. })
-        ));
-        std::fs::remove_dir_all(&dir).unwrap();
+    #[test]
+    fn a_serve_file_holds_the_operators_settings_and_no_others() {
+        // Issue 1158: the file is laid over the project's settings, so
+        // it holds what one deployment changes and nothing else.
+
+        let file = parse_serve_file(
+            "tracing = true\nlazy_imports = false\nimport_report = true\n\
+             [serve]\nprocesses = 3\ntimeout = ['hard=30s']\n\
+             [places]\nreports = '/srv/reports'\n\
+             [vars]\nqueue = 'shop'\n\
+             [[static]]\npath = '/assets/'\ndir = '/srv/assets'\nfallback = 'index.html'\n\
+             [[instrumentation]]\nmodule = 'timer'\n",
+        )
+        .expect("valid");
+
+        assert_eq!(file.serve.processes, Some(Count::Number(3)));
+        assert_eq!(file.serve.timeout, Some(vec!["hard=30s".to_owned()]));
+        assert_eq!(
+            file.places["reports"],
+            places::Binding::Path("/srv/reports".to_owned())
+        );
+        assert_eq!(file.vars["queue"], "shop");
+        assert_eq!(file.static_dirs[0].dir, "/srv/assets");
+        assert_eq!(file.static_dirs[0].fallback.as_deref(), Some("index.html"));
+        assert_eq!(file.instrumentation[0].module, "timer");
+        assert_eq!(file.tracing, Some(Tracing::Enabled(true)));
+        assert_eq!(file.lazy_imports, Some(false));
+        assert_eq!(file.import_report, Some(true));
+        assert_eq!(parse_serve_file("").unwrap(), ServeFile::default());
+
+        // Each key refused says where what it would set belongs.
+
+        for (text, said) in [
+            (
+                "entrypoint = 'shop:app'\n",
+                "the application's settings belong in",
+            ),
+            ("[mounts.api]\npath = '/api'\n", "mounts is not a key of"),
+            ("[env]\nA = 'b'\n", "set a variable on the container"),
+            ("[serve]\nchdir = '/app'\n", "--chdir or MURU_SERVE_CHDIR"),
+            (
+                "[serve]\nconfig = 'x.toml'\n",
+                "--config or MURU_SERVE_CONFIG",
+            ),
+            ("[serve]\nprint_config = true\n", "--print-config"),
+            ("[serve]\nlabel = 'a'\n", "--label"),
+            ("[serve]\nrun_dir = '/run/x'\n", NO_RUN_DIR_KEY),
+            ("[serve]\nruntime_dir = '/opt/x'\n", NO_RUNTIME_DIR_KEY),
+            ("[serve]\npython = '3.15t'\n", NO_PYTHON_KEY),
+            ("[serve.places]\na = 'b'\n", "bound in [places]"),
+            ("[serve.vars]\na = 'b'\n", "set in [vars]"),
+            (
+                "[[serve.static]]\npath = '/a/'\ndir = 'a'\n",
+                "the entries are [[static]]",
+            ),
+            (
+                "[[static]]\npath = '/'\ndir = 'a'\n",
+                "cannot be a static prefix",
+            ),
+        ] {
+            let refused = parse_serve_file(text).expect_err(text);
+            assert!(refused.contains(said), "{text}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_machines_static_entry_may_name_an_absolute_directory() {
+        // Issue 1158: muru.local.toml and the serve file are one
+        // machine's; a table committed with the project is not.
+
+        let entry = StaticDir {
+            path: "/assets/".to_owned(),
+            dir: "/srv/assets".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(check_machine_static(std::slice::from_ref(&entry)), Ok(()));
+        assert!(
+            check_static(std::slice::from_ref(&entry))
+                .unwrap_err()
+                .contains("is an absolute path")
+        );
+
+        let local = parse_local("[[static]]\npath = '/assets/'\ndir = '/srv/assets'\n", None)
+            .expect("valid");
+        assert_eq!(local.static_dirs, vec![entry]);
+
+        let refused = parse_local("[[static]]\npath = 'assets'\ndir = 'a'\n", None).unwrap_err();
+        assert!(refused.contains("must start with /"), "{refused}");
     }
 
     #[test]

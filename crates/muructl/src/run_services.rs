@@ -46,14 +46,11 @@ impl Choice {
     }
 }
 
-/// The services the project declares, read from its file as it is now,
-/// or from `file` in its place, and checked as a release's are.
-pub fn declared(
-    project: &Path,
-    file: Option<&Path>,
-) -> Result<BTreeMap<String, muru_config::Service>, String> {
+/// The services the project declares, read from its file as it is now
+/// and checked as a release's are.
+pub fn declared(project: &Path) -> Result<BTreeMap<String, muru_config::Service>, String> {
     let Some((path, table)) =
-        muru_config::load_settings(project, file).map_err(|error| error.to_string())?
+        muru_config::load_project(project).map_err(|error| error.to_string())?
     else {
         return Ok(BTreeMap::new());
     };

@@ -57,6 +57,29 @@
         }
       ]
     },
+    "CacheTable": {
+      "additionalProperties": false,
+      "description": "A static route's cache headers.",
+      "properties": {
+        "except": {
+          "description": "Files that get no-cache instead, by pattern on their path within the route.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "immutable": {
+          "default": false,
+          "description": "Whether files are marked immutable.",
+          "type": "boolean"
+        },
+        "max_age": {
+          "description": "How long clients may keep a file, for example 1y or 1h.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "Create": {
       "description": "Whether Muru makes a named place's directory when it is missing.",
       "oneOf": [
@@ -285,6 +308,53 @@
       },
       "type": "object"
     },
+    "StaticDir": {
+      "additionalProperties": false,
+      "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
+      "properties": {
+        "cache": {
+          "$ref": "#/$defs/CacheTable",
+          "description": "The cache headers files are sent with."
+        },
+        "case": {
+          "default": "strict",
+          "description": "`strict` (the default), which matches names as they are on disk, or `insensitive`.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "The directory: `source:` for the release's source directory, `static:` for the release's built static files or `media:` for the application's media part, each with an optional directory inside it after the colon; or a path, absolute, or relative to the source directory as `source:` is.",
+          "type": "string"
+        },
+        "fallback": {
+          "description": "The file served for paths with no file of their own, for a single-page application under the prefix.",
+          "type": "string"
+        },
+        "index": {
+          "default": [
+            "index.html"
+          ],
+          "description": "The files tried, in order, when a directory is requested.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "The path prefix, such as `/static/`; the longest wins, on segment boundaries, and `/` is not allowed, since every path would then be looked up as a file first.",
+          "type": "string"
+        },
+        "redirect_slash": {
+          "default": true,
+          "description": "Whether a directory asked for without a trailing slash is redirected to the slash form.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "dir"
+      ],
+      "type": "object"
+    },
     "Tracing": {
       "anyOf": [
         {
@@ -349,6 +419,13 @@
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, over `[tool.muru.run]`."
+    },
+    "static": {
+      "description": "Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path.",
+      "items": {
+        "$ref": "#/$defs/StaticDir"
+      },
+      "type": "array"
     },
     "tracing": {
       "$ref": "#/$defs/Tracing",

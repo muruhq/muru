@@ -1422,7 +1422,7 @@
     },
     "ServeSettings": {
       "additionalProperties": false,
-      "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names in its place): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
+      "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
       "properties": {
         "access_log": {
           "default": "on",
@@ -1594,11 +1594,6 @@
           "default": "auto",
           "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
         },
-        "python": {
-          "description": "The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find.",
-          "type": "string",
-          "x-default": "found at start"
-        },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
           "items": {
@@ -1628,9 +1623,9 @@
           "type": "string"
         },
         "static": {
-          "description": "Directories of files as PREFIX=DIR.",
+          "description": "Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/StaticDir"
           },
           "type": "array"
         },

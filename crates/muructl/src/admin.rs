@@ -11613,8 +11613,7 @@ impl<'a> Place<'a> {
                     .into_inner())
             }
             Self::Own(project) => {
-                crate::project_commands::listed(&project.project(), project.file().as_deref())
-                    .map_err(anyhow::Error::msg)
+                crate::project_commands::listed(&project.project()).map_err(anyhow::Error::msg)
             }
         }
     }

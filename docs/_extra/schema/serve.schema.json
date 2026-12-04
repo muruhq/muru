@@ -1,0 +1,484 @@
+{
+  "$defs": {
+    "Binding": {
+      "anyOf": [
+        {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/BindingTable",
+          "description": "The table form."
+        }
+      ],
+      "description": "Where a place is in one way of running, an entry of a `[places]` table of bindings: the directory as a string, or a table."
+    },
+    "BindingTable": {
+      "additionalProperties": false,
+      "description": "The table form of a place's binding.",
+      "properties": {
+        "create": {
+          "$ref": "#/$defs/Create",
+          "description": "Whether the directory is made when it is missing, in place of what the declaration says."
+        },
+        "mode": {
+          "description": "The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "The directory: an absolute path, a relative path, or a place reference such as `media:reports`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "CacheTable": {
+      "additionalProperties": false,
+      "description": "A static route's cache headers.",
+      "properties": {
+        "except": {
+          "description": "Files that get no-cache instead, by pattern on their path within the route.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "immutable": {
+          "default": false,
+          "description": "Whether files are marked immutable.",
+          "type": "boolean"
+        },
+        "max_age": {
+          "description": "How long clients may keep a file, for example 1y or 1h.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Count": {
+      "anyOf": [
+        {
+          "description": "A number.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "description": "A word.",
+          "type": "string"
+        }
+      ],
+      "description": "A count given as a number or as a word such as `auto`."
+    },
+    "Create": {
+      "description": "Whether Muru makes a named place's directory when it is missing.",
+      "oneOf": [
+        {
+          "const": "no",
+          "description": "Nothing is made, and a missing directory stops the start.",
+          "type": "string"
+        },
+        {
+          "const": "dir",
+          "description": "The directory alone is made; its parent must exist.",
+          "type": "string"
+        },
+        {
+          "const": "parents",
+          "description": "The directory and every missing directory above it are made.",
+          "type": "string"
+        }
+      ]
+    },
+    "Instrumentation": {
+      "additionalProperties": false,
+      "description": "One instrumentation module of a release: a tool such as an import timer or an APM agent, imported before the application and set up apart from it, with settings that only it is given.",
+      "properties": {
+        "module": {
+          "description": "The module, as a dotted Python module name.",
+          "type": "string"
+        },
+        "settings": {
+          "additionalProperties": true,
+          "description": "The settings its `configure` function is given, as a table of any values.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "module"
+      ],
+      "type": "object"
+    },
+    "ServeSettings": {
+      "additionalProperties": false,
+      "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
+      "properties": {
+        "access_log": {
+          "default": "on",
+          "description": "The access log: `on` (the default), `errors` or `off`.",
+          "type": "string"
+        },
+        "access_log_exclude": {
+          "description": "Paths left out of the access log.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "access_log_query": {
+          "default": "keep",
+          "description": "What the access log keeps of each request's query string: `keep`, `mask` or `drop`.",
+          "type": "string"
+        },
+        "admin_listen": {
+          "default": "0.0.0.0:9090",
+          "description": "Where the probes and metrics are served, IP:PORT or `off`.",
+          "type": "string"
+        },
+        "admin_status": {
+          "default": false,
+          "description": "Whether `/status` is served on the admin port.",
+          "type": "boolean"
+        },
+        "clean_env": {
+          "default": false,
+          "description": "Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything the container has.",
+          "type": "boolean"
+        },
+        "compression": {
+          "default": true,
+          "description": "Whether responses are compressed.",
+          "type": "boolean"
+        },
+        "concurrency": {
+          "default": 1000,
+          "description": "Requests an ASGI worker's event loop takes at once.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "data_dir": {
+          "description": "The application's data directory, normally a mounted volume, which must exist and be writable; its media and uploads parts are made in it. With none, the application is given no data directory.",
+          "type": "string",
+          "x-default": "none"
+        },
+        "entrypoint": {
+          "description": "The application as module:callable.",
+          "type": "string"
+        },
+        "factory": {
+          "default": false,
+          "description": "Whether the entrypoint is a factory.",
+          "type": "boolean"
+        },
+        "hooks": {
+          "description": "The module providing the lifecycle hooks.",
+          "type": "string"
+        },
+        "interface": {
+          "default": "auto",
+          "description": "The interface the entrypoint speaks.",
+          "type": "string"
+        },
+        "listen": {
+          "default": "0.0.0.0:8080",
+          "description": "Where the application is served, IP:PORT.",
+          "type": "string"
+        },
+        "log_format": {
+          "default": "text",
+          "description": "The lines on standard output: `text` (the default), or `json` for a log collector.",
+          "type": "string"
+        },
+        "max_body_size": {
+          "default": "10MB",
+          "description": "The largest request body accepted.",
+          "type": "string"
+        },
+        "max_connections": {
+          "default": 65536,
+          "description": "Connections open at once.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_connections_per_client": {
+          "default": 256,
+          "description": "Connections one client may have open.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_lifetime": {
+          "description": "How long a worker lives before it is replaced.",
+          "type": "string"
+        },
+        "max_requests": {
+          "description": "Requests a worker serves before it is replaced.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_requests_per_connection": {
+          "default": 0,
+          "description": "Requests one connection may carry.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_surge": {
+          "default": 1,
+          "description": "How many workers a group may run over its count while workers are swapped.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_unavailable": {
+          "default": 0,
+          "description": "How many workers a group may run under its count while workers are swapped.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "media_dir": {
+          "default": "media",
+          "description": "The media part, the one part ever served, a relative one taken from the data directory.",
+          "type": "string"
+        },
+        "memory": {
+          "description": "The memory policy as KEY=VALUE.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_ready": {
+          "default": 1,
+          "description": "The workers ready in every worker group for `/readyz` to pass.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pass_env": {
+          "description": "Variables of the container's environment that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preload": {
+          "default": "auto",
+          "description": "Whether the application is imported before the workers are forked: `auto`, `true` or `false`.",
+          "type": "string"
+        },
+        "processes": {
+          "$ref": "#/$defs/Count",
+          "default": "auto",
+          "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
+        },
+        "services": {
+          "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-default": "`all`: those that start automatically"
+        },
+        "shutdown_budget": {
+          "default": "8s",
+          "description": "How long the whole stop may take, the delay included.",
+          "type": "string"
+        },
+        "shutdown_delay": {
+          "default": "0s",
+          "description": "How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response.",
+          "type": "string"
+        },
+        "slow": {
+          "default": "1s",
+          "description": "How slow a request is to count as an error for `access_log = \"errors\"`.",
+          "type": "string"
+        },
+        "spool_quota": {
+          "default": "1GB",
+          "description": "The most request bodies spooled to disk at once.",
+          "type": "string"
+        },
+        "static_dir": {
+          "default": "staticfiles",
+          "description": "The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project.",
+          "type": "string"
+        },
+        "sync_threads": {
+          "default": 8,
+          "description": "Threads for synchronous code called from an ASGI application.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "threads": {
+          "default": 4,
+          "description": "Threads per WSGI worker.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout": {
+          "description": "Timeouts as NAME=DURATION, as `--timeout` takes them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timestamps": {
+          "default": false,
+          "description": "Whether every line carries the full UTC time.",
+          "type": "boolean"
+        },
+        "trusted_proxy": {
+          "description": "The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-default": "loopback peers, for their forwarding headers alone"
+        },
+        "uploads_dir": {
+          "default": "uploads",
+          "description": "The uploads part, never served, a relative one taken from the data directory.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "StaticDir": {
+      "additionalProperties": false,
+      "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
+      "properties": {
+        "cache": {
+          "$ref": "#/$defs/CacheTable",
+          "description": "The cache headers files are sent with."
+        },
+        "case": {
+          "default": "strict",
+          "description": "`strict` (the default), which matches names as they are on disk, or `insensitive`.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "The directory: `source:` for the release's source directory, `static:` for the release's built static files or `media:` for the application's media part, each with an optional directory inside it after the colon; or a path, absolute, or relative to the source directory as `source:` is.",
+          "type": "string"
+        },
+        "fallback": {
+          "description": "The file served for paths with no file of their own, for a single-page application under the prefix.",
+          "type": "string"
+        },
+        "index": {
+          "default": [
+            "index.html"
+          ],
+          "description": "The files tried, in order, when a directory is requested.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "The path prefix, such as `/static/`; the longest wins, on segment boundaries, and `/` is not allowed, since every path would then be looked up as a file first.",
+          "type": "string"
+        },
+        "redirect_slash": {
+          "default": true,
+          "description": "Whether a directory asked for without a trailing slash is redirected to the slash form.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "dir"
+      ],
+      "type": "object"
+    },
+    "Tracing": {
+      "anyOf": [
+        {
+          "description": "`true` to trace with the configuration wrapture finds itself: `WRAPTURE_CONFIG`, else `wrapture.toml`, else a `[tool.wrapture]` table in `pyproject.toml`, in the project's directory.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/TracingSettings",
+          "description": "Tracing on, with its settings."
+        }
+      ],
+      "description": "Whether and how a release is traced with wrapture: `tracing = true`, or a `[tracing]` table."
+    },
+    "TracingSettings": {
+      "additionalProperties": false,
+      "description": "Tracing turned on with its settings, in place of `tracing = true`.",
+      "properties": {
+        "config": {
+          "description": "The wrapture configuration: a `wrapture.toml`, or a `pyproject.toml` with a `[tool.wrapture]` table, relative to the project's directory.",
+          "type": "string",
+          "x-default": "found by wrapture"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://docs.muruhq.dev/en/latest/schema/serve.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The serve file as a schema sees it. The file is parsed by [`crate::parse_serve_file`], which takes the tables apart itself.",
+  "properties": {
+    "import_report": {
+      "description": "The import report in this deployment, in place of the project's `import_report`.",
+      "type": "boolean"
+    },
+    "instrumentation": {
+      "description": "Instrumentation modules for this deployment, before the project's own.",
+      "items": {
+        "$ref": "#/$defs/Instrumentation"
+      },
+      "type": "array"
+    },
+    "lazy_imports": {
+      "description": "Deferring imports with unwrapt in this deployment, in place of the project's `lazy_imports`.",
+      "type": "boolean"
+    },
+    "places": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Binding"
+      },
+      "description": "Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`.",
+      "type": "object"
+    },
+    "serve": {
+      "$ref": "#/$defs/ServeSettings",
+      "description": "How `muructl serve` runs the application in this deployment, over `[tool.muru.serve]`."
+    },
+    "static": {
+      "description": "Directories of files the edge serves in this deployment, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path.",
+      "items": {
+        "$ref": "#/$defs/StaticDir"
+      },
+      "type": "array"
+    },
+    "tracing": {
+      "$ref": "#/$defs/Tracing",
+      "description": "Tracing with wrapture in this deployment, in place of the project's `tracing`."
+    },
+    "vars": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "The values of the project's named values in this deployment, by name, over `[tool.muru.serve.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+      "type": "object"
+    }
+  },
+  "title": "The serve file",
+  "type": "object"
+}

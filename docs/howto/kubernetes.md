@@ -273,8 +273,8 @@ spec:
 
 `fsGroup` gives the volumes to the pod's group, so its user can write
 them. A Job that runs a migration mounts the same claims and sets the
-same variables, or mounts the same [settings
-file](containers.md#a-settings-file-from-outside-the-image), and
+same variables, or mounts the same [serve
+file](containers.md#the-serve-file), and
 `muructl command run` in an image `muructl build --deployment` made
 takes the data directory they name as `muructl serve` does. With a database server in place of SQLite, the data directory is
 only for files, and the replicas can share it on a ReadWriteMany claim.
@@ -319,7 +319,7 @@ With no application named and nothing serving in the Job's pod,
 `muructl` runs the command itself, with the image's interpreter, the
 project's `[tool.muru.env]` variables and the command's timeout, and
 exits with its status, so a failed migration fails the Job. Give the Job
-the environment variables, secrets, settings file and volumes the
+the environment variables, secrets, serve file and volumes the
 Deployment's containers have: in an image `muructl build --deployment`
 made, the migration takes the places `muructl serve` would, so it reads
 the same settings and uses the same [data directory](#keeping-data).
@@ -429,7 +429,7 @@ The pieces, in turn:
   it again.
 
 - **The same settings as the web side.** Give the worker the environment
-  variables, secrets, settings file and volumes the web Deployment's
+  variables, secrets, serve file and volumes the web Deployment's
   containers have: it reads the same settings, reaches the same broker
   and database and uses the same [data directory](#keeping-data). The shutdown delay and budget of `muructl
   serve` do not apply to it; its stop is the command's own, below.

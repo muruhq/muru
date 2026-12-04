@@ -418,22 +418,10 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     // the project's, so the row names both when both give some.
 
     if !resolved.instrumentation.is_empty() {
-        let from_table = layers.table["instrumentation"]
-            .as_array()
-            .map_or(0, Vec::len);
-
-        let source = match (&serving.local, from_table) {
-            (Some(path), 0) => format!("[[instrumentation]] in {}", path.display()),
-            (Some(path), _) if resolved.instrumentation.len() > from_table => {
-                format!("[[instrumentation]] in {}, then {project}", path.display())
-            }
-            _ => project.clone(),
-        };
-
         top.push(Row::new(
             "instrumentation",
             &resolved.instrumentation,
-            source,
+            instrumentation_source(resolved, &project),
         ));
     }
 
@@ -730,6 +718,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     }
 
     trailer.extend(unwrapt_note(resolved));
+    trailer.extend(static_notes(resolved));
     trailer.extend(place_notes(resolved));
     trailer.extend(serving.start.not_applied());
 
@@ -761,6 +750,31 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         rows,
         trailer,
     }
+}
+
+/// Where the instrumentation entries came from (section 6.15): those of
+/// muru.local.toml, or of the serve file under `muructl serve`, come
+/// before the project's, so the row names both when both give some.
+fn instrumentation_source(resolved: &crate::Resolved, project: &str) -> String {
+    let from_table = resolved.layers.table["instrumentation"]
+        .as_array()
+        .map_or(0, Vec::len);
+
+    match (&resolved.instrumentation_from_local, from_table) {
+        (Some(path), 0) => format!("[[instrumentation]] in {}", path.display()),
+        (Some(path), _) if resolved.instrumentation.len() > from_table => {
+            format!("[[instrumentation]] in {}, then {project}", path.display())
+        }
+        _ => project.to_owned(),
+    }
+}
+
+/// The lines of the report for the static entries in force, when a
+/// layer above the project's own table gave one (ADR 0108).
+fn static_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .statics
+        .lines(&table_name(resolved.source.as_deref(), "static"))
 }
 
 /// The lines of the report naming each of the project's named places
@@ -872,18 +886,22 @@ pub struct Serve {
     pub set: std::collections::BTreeMap<&'static str, String>,
     /// What serve worked out, as sentences.
     pub trailer: Vec<String>,
+    /// The serve file, when one is named, which the report says is read
+    /// over the project's settings.
+    pub file: Option<std::path::PathBuf>,
 }
 
 /// `muructl serve --print-config`: the flags over the environment over
-/// the serve table of the project's settings over the defaults.
+/// the serve file over the serve table of the project's settings over
+/// the defaults.
 pub fn for_serve(resolved: &crate::Resolved, serve: Serve) -> String {
     render(&serve_settings(resolved, serve))
 }
 
 /// Issue 1170: the paths of serve's table as the directories they name.
-/// The interpreter, the data directory and the static directory are the
-/// project's when relative, and a relative media or uploads part is the
-/// data directory's.
+/// The data directory and the static directory are the project's when
+/// relative, and a relative media or uploads part is the data
+/// directory's.
 fn serve_paths(mut rows: Vec<Row>, project: &std::path::Path) -> Vec<Row> {
     let text = |row: &Row| row.value.as_str().map(str::to_owned);
 
@@ -892,10 +910,8 @@ fn serve_paths(mut rows: Vec<Row>, project: &std::path::Path) -> Vec<Row> {
             continue;
         };
 
-        match row.key {
-            "python" => row.value = shown_python(&written, project).into(),
-            "data_dir" | "static_dir" => row.value = shown(&written, project).into(),
-            _ => {}
+        if let "data_dir" | "static_dir" = row.key {
+            row.value = shown(&written, project).into();
         }
     }
 
@@ -951,16 +967,30 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
         ));
     }
 
+    // ADR 0108: the serve file's instrumentation entries come before
+    // the project's, and its tracing, lazy_imports and import_report
+    // take the place of the project's, so each row names the file that
+    // set it.
+
+    let from = |file: &Option<std::path::PathBuf>| {
+        file.as_ref()
+            .map_or_else(|| project.clone(), |path| path.display().to_string())
+    };
+
     if !resolved.instrumentation.is_empty() {
         top.push(Row::new(
             "instrumentation",
             &resolved.instrumentation,
-            project.clone(),
+            instrumentation_source(resolved, &project),
         ));
     }
 
     if let Some(tracing) = &resolved.tracing {
-        top.push(Row::new("tracing", tracing, project.clone()));
+        top.push(Row::new(
+            "tracing",
+            tracing,
+            from(&resolved.tracing_from_local),
+        ));
     }
 
     if let Some(middleware) = resolved.tracing_middleware {
@@ -968,11 +998,19 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
     }
 
     if let Some(lazy_imports) = resolved.lazy_imports {
-        top.push(Row::new("lazy_imports", lazy_imports, project.clone()));
+        top.push(Row::new(
+            "lazy_imports",
+            lazy_imports,
+            from(&resolved.lazy_imports_from_local),
+        ));
     }
 
     if let Some(import_report) = resolved.import_report {
-        top.push(Row::new("import_report", import_report, project.clone()));
+        top.push(Row::new(
+            "import_report",
+            import_report,
+            from(&resolved.import_report_from_local),
+        ));
     }
 
     if let Some(requests) = resolved.max_requests {
@@ -996,13 +1034,20 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
 
     let top: Vec<Row> = top.into_iter().flatten().collect();
 
-    let notes = match source {
+    let mut notes = match source {
         Some(path) => vec![format!(
             "The project's settings are read from {}.",
             path.display()
         )],
         None => vec!["The project has no settings file.".to_owned()],
     };
+
+    if let Some(file) = &serve.file {
+        notes.push(format!(
+            "The settings of {} are read over them.",
+            file.display()
+        ));
+    }
 
     let mut trailer = other_tables_note(&other_tables(&layers.table, &top), source);
 
@@ -1011,6 +1056,7 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
     }
 
     trailer.extend(unwrapt_note(resolved));
+    trailer.extend(static_notes(resolved));
     trailer.extend(place_notes(resolved));
 
     trailer.extend(serve.trailer);

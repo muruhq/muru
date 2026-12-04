@@ -36,20 +36,16 @@ pub struct Context {
     /// environment, when the project runs from a clean one (section
     /// 8.7.4): the base and what `pass_env` names.
     pub base: Option<Vec<(String, String)>>,
-    /// The project settings file read in place of the one beside the
-    /// code, when one is named (section 13.9).
-    pub file: Option<PathBuf>,
     /// The application's places (issues 849 and 850), which the command
     /// is given as the application is.
     pub places: muru_controller::places::Places,
 }
 
-/// The commands the project declares, read from its file as it is now,
-/// or from `file` in its place, and checked as a release's are when it is
-/// created.
-pub fn declared(project: &Path, file: Option<&Path>) -> Result<Vec<CommandSpec>, String> {
+/// The commands the project declares, read from its file as it is now
+/// and checked as a release's are when it is created.
+pub fn declared(project: &Path) -> Result<Vec<CommandSpec>, String> {
     let Some((path, table)) =
-        muru_config::load_settings(project, file).map_err(|error| error.to_string())?
+        muru_config::load_project(project).map_err(|error| error.to_string())?
     else {
         return Ok(Vec::new());
     };
@@ -74,18 +70,15 @@ pub fn label(project: &Path, entrypoint: Option<&str>) -> String {
 
 /// The project's commands as `muructl command list` shows them, with no
 /// application or release to name, for a command run on its own.
-pub fn listed(
-    project: &Path,
-    file: Option<&Path>,
-) -> Result<muru_proto::admin::v1::ListCommandsResponse, String> {
-    let entrypoint = muru_config::load_settings(project, file)
+pub fn listed(project: &Path) -> Result<muru_proto::admin::v1::ListCommandsResponse, String> {
+    let entrypoint = muru_config::load_project(project)
         .map_err(|error| error.to_string())?
         .and_then(|(_, table)| table.entrypoint);
 
     Ok(muru_proto::admin::v1::ListCommandsResponse {
         app: label(project, entrypoint.as_deref()),
         release: String::new(),
-        commands: declared(project, file)?
+        commands: declared(project)?
             .iter()
             .map(|command| muru_controller::commands::info(command, None))
             .collect(),
@@ -105,11 +98,7 @@ type Found = (
 /// before anything is provisioned. A secret store is the daemon's, so an
 /// input named as an entry of one is refused. Gives the declared command
 /// a request names, or none for a one-off.
-pub fn check(
-    project: &Path,
-    file: Option<&Path>,
-    request: &CommandRequest,
-) -> Result<Option<Found>, String> {
+pub fn check(project: &Path, request: &CommandRequest) -> Result<Option<Found>, String> {
     match request {
         CommandRequest::OneOff(argv) if argv.is_empty() => Err("no command was given".to_owned()),
         CommandRequest::OneOff(_) => Ok(None),
@@ -125,10 +114,9 @@ pub fn check(
                 ));
             }
 
-            if file.is_none()
-                && !muru_config::PROJECT_FILES
-                    .iter()
-                    .any(|name| project.join(name).is_file())
+            if !muru_config::PROJECT_FILES
+                .iter()
+                .any(|name| project.join(name).is_file())
             {
                 return Err(format!(
                     "{} has no pyproject.toml or muru.toml to declare {name} in; to run a \
@@ -137,7 +125,7 @@ pub fn check(
                 ));
             }
 
-            let commands = declared(project, file)?;
+            let commands = declared(project)?;
             let subject = format!("the project in {}", project.display());
             let command = muru_controller::commands::find(&commands, name, &subject)?.clone();
             let values = muru_controller::commands::input_values(&command, inputs)?;
@@ -150,7 +138,7 @@ pub fn check(
 /// declarations, with the interpreter, environment and directory the
 /// application is served with.
 pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, String> {
-    let declared_command = check(&context.project, context.file.as_deref(), &request)?;
+    let declared_command = check(&context.project, &request)?;
     let (places, mut unset) = crate::places::variables(&context.places);
 
     // Issue 852: a command is no worker, and is a development run's only
@@ -298,10 +286,11 @@ pub struct ProjectArgs {
     #[arg(long, value_name = "DIR")]
     pub chdir: Option<PathBuf>,
 
-    /// A project settings file used in place of the pyproject.toml or
-    /// muru.toml beside the code, as muructl serve takes it (also
-    /// MURU_SERVE_CONFIG); a relative path is taken from the directory
-    /// the command runs in.
+    /// The file of one deployment's settings that muructl serve reads
+    /// over the project's, for a command that takes serve's way (also
+    /// MURU_SERVE_CONFIG, which a command that takes run's way does not
+    /// read); a relative path is taken from the directory the command
+    /// runs in.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -343,14 +332,6 @@ impl ProjectArgs {
             .or_else(|| std::env::var_os("MURU_SERVE_CHDIR").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         project.canonicalize().unwrap_or(project)
-    }
-
-    /// The project settings file the flag or the environment names, in
-    /// place of the one beside the code.
-    pub fn file(&self) -> Option<PathBuf> {
-        crate::serve::settings_file(self.config.as_deref(), &|name: &str| {
-            std::env::var(name).ok()
-        })
     }
 }
 
@@ -417,13 +398,12 @@ pub async fn own(
 ) -> anyhow::Result<Context> {
     let settings = crate::serve::command_settings(
         args.chdir.as_deref(),
-        args.config.as_deref(),
         args.python.as_deref(),
         args.runtime_dir.as_deref(),
         |name| std::env::var(name).ok(),
     )?;
 
-    let found = muru_config::load_settings(&settings.project, settings.file.as_deref())?;
+    let found = muru_config::load_project(&settings.project)?;
     let source = found.as_ref().map(|(path, _)| path.clone());
     anyhow::ensure!(
         settings.project.is_dir(),
@@ -435,8 +415,11 @@ pub async fn own(
         .project
         .canonicalize()
         .unwrap_or_else(|_| settings.project.clone());
-    let table = found.map(|(_, table)| table).unwrap_or_default();
-    check(&project, settings.file.as_deref(), request).map_err(anyhow::Error::msg)?;
+    let table = found
+        .as_ref()
+        .map(|(_, table)| table.clone())
+        .unwrap_or_default();
+    check(&project, request).map_err(anyhow::Error::msg)?;
 
     let uv = muru_provision::Uv::find(None);
     let isolation = muru_provision::Isolation::default();
@@ -492,9 +475,29 @@ pub async fn own(
 
     let app = label(&project, table.entrypoint.as_deref());
 
+    // Issue 1158: the serve file is serve's, so a command reads it only
+    // when it takes serve's way, and one that takes the run's is told so
+    // when the option names one. The variable is passed over there, as
+    // the other MURU_SERVE_ variables are.
+
     let (places, base) = match way {
-        crate::places::Way::Run => as_run(&project, &app, &table, source.as_deref())?,
-        crate::places::Way::Serve => as_serve(&project, &table, &settings.serve)?,
+        crate::places::Way::Run => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "--config names the file of muructl serve's settings, and this command takes \
+                 muructl run's places and settings; give --as serve for it to take serve's"
+            );
+            as_run(&project, &app, &table, source.as_deref())?
+        }
+        crate::places::Way::Serve => {
+            let serve = crate::serve::serve_way(
+                &project,
+                found.as_ref(),
+                args.config.as_deref(),
+                |name| std::env::var(name).ok(),
+            )?;
+            as_serve(&project, &table, &serve)?
+        }
     };
 
     // Issue 1055: the templates see what Muru sets for the command, as a
@@ -539,7 +542,6 @@ pub async fn own(
         pythonpath: library.pythonpath.clone(),
         env,
         base,
-        file: settings.file,
         places,
     })
 }
@@ -645,6 +647,10 @@ fn as_serve(
                 vars: serve.vars.clone(),
             })
             .unwrap_or_default(),
+        serve
+            .file
+            .as_ref()
+            .map(|(path, tables)| (path.as_path(), tables)),
         &crate::places::Tables::of_serve_variables(std::env::vars()),
         &crate::places::Tables::default(),
     )?;
@@ -686,7 +692,6 @@ mod tests {
             pythonpath: Some(PathBuf::from("/opt/muru")),
             env: vec![("SETTINGS".to_owned(), "shop.settings".to_owned())],
             base: None,
-            file: None,
             places: muru_controller::places::Places {
                 data: Some(muru_config::places::DataDirs::new(
                     PathBuf::from("/state/runs/shop-1/data"),
@@ -952,10 +957,7 @@ mod tests {
         let volume = tempfile::tempdir().unwrap();
         let dir = project("[places]\ndatasets = {}\n[serve.places]\ndatasets = 'sets'\n");
         std::fs::create_dir(dir.path().join("sets")).unwrap();
-        let table = muru_config::load_settings(dir.path(), None)
-            .unwrap()
-            .unwrap()
-            .1;
+        let table = muru_config::load_project(dir.path()).unwrap().unwrap().1;
 
         let (places, base) =
             as_serve(dir.path(), &table, &crate::serve::ServeWay::default()).expect("serve's way");
@@ -975,6 +977,7 @@ mod tests {
             },
             clean_env: true,
             pass_env: vec!["TZ".to_owned()],
+            file: None,
         };
         let (places, base) = as_serve(dir.path(), &table, &named).expect("serve's way");
         assert_eq!(places.data.unwrap().data, volume.path());

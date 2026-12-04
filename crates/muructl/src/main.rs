@@ -46,6 +46,7 @@ mod serve_scaling;
 mod service;
 mod skill;
 mod source;
+mod statics;
 mod watch;
 
 use std::net::{IpAddr, SocketAddr};
@@ -95,12 +96,13 @@ enum Command {
 
     /// Run one application in a container: configured from the image and the environment, probes and metrics on an admin port, logs on standard output.
     #[command(
-        after_help = "Every setting can also come from the project's [tool.muru.serve] table, or \
-                      an environment variable named MURU_SERVE_ and the flag in upper snake case, \
-                      such as MURU_SERVE_PROCESSES; a flag wins over both, and --print-config \
-                      shows where each came from. --run-dir and --runtime-dir have the \
-                      variable and no key in the table. --config or MURU_SERVE_CONFIG names a project \
-                      settings file to read in place of the one beside the code."
+        after_help = "Every setting can also come from the project's [tool.muru.serve] table, the \
+                      file --config or MURU_SERVE_CONFIG names, or an environment variable named \
+                      MURU_SERVE_ and the flag in upper snake case, such as MURU_SERVE_PROCESSES. \
+                      The file is read over the project's settings, a variable wins over the \
+                      file and a flag over the variable, and --print-config shows where each \
+                      came from. --python, --run-dir and --runtime-dir have the variable and no \
+                      key in a table."
     )]
     Serve(Box<serve::ServeArgs>),
 
@@ -926,11 +928,6 @@ struct RunArgs {
     #[arg(long)]
     print_config: bool,
 
-    /// The project settings file muructl serve was given, read in place
-    /// of the one beside the code (section 13.9).
-    #[arg(skip)]
-    settings_file: Option<PathBuf>,
-
     /// Set by `muructl detour run`, whose run has no listener of its own
     /// (section 13.12).
     #[arg(skip)]
@@ -943,10 +940,11 @@ struct RunArgs {
 
     /// A directory of the application's own files the edge serves under
     /// a path prefix, as PREFIX=DIR, with DIR source:SUBDIR or relative
-    /// for a directory in the project, static: or media:, over the
-    /// [[tool.muru.static]] entries by prefix. Repeatable.
-    #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = parse_static_setting)]
-    static_dirs: Vec<(String, String)>,
+    /// for a directory in the project, static:, media: or an absolute
+    /// path, over the [[static]] entries of muru.local.toml and the
+    /// project by prefix. Repeatable.
+    #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = statics::parse_short)]
+    static_dirs: Vec<muru_config::StaticDir>,
 
     /// Start a new release when a watched source file changes: the
     /// default in development mode, so this turns it back on over a run
@@ -2722,8 +2720,12 @@ struct Resolved {
     sendfile_roots: Vec<String>,
     sendfile_header: Option<String>,
     /// Section 4.9: the application's own directories of files, the
-    /// table's with the flags' over them by prefix.
-    static_dirs: Vec<muru_config::StaticDir>,
+    /// table's with the layers above laid over them by prefix, each with
+    /// where it was written (ADR 0108).
+    statics: statics::Laid,
+    /// The muru.local.toml, or under serve the serve file, whose
+    /// instrumentation modules come before the project's.
+    instrumentation_from_local: Option<PathBuf>,
     /// Section 4.12: the error pages and the override from the table.
     error_pages: std::collections::BTreeMap<String, muru_config::ErrorPage>,
     error_override: Option<muru_config::ErrorOverride>,
@@ -2896,8 +2898,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let project = std::path::absolute(&project)
         .with_context(|| format!("finding the project {}", project.display()))?;
 
-    let (source, table) = match muru_config::load_settings(&project, args.settings_file.as_deref())?
-    {
+    let (source, table) = match muru_config::load_project(&project)? {
         Some((path, table)) => (Some(path), table),
         None => (None, muru_config::ToolMuru::default()),
     };
@@ -2934,6 +2935,11 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         })
         .unwrap_or_default();
 
+    let local_static = local_file
+        .as_ref()
+        .map(|(_, file)| file.static_dirs.clone())
+        .unwrap_or_default();
+
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
             Some((path, file)) => (
@@ -2954,6 +2960,29 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             ),
         };
     let (local_lazy, local_report) = local_imports;
+
+    // ADR 0108: under muructl serve the serve file stands where
+    // muru.local.toml does for a run, for the settings that take the
+    // place of the project's where the application is loaded.
+
+    let overlay = serve.and_then(|mode| mode.overlay.as_ref());
+
+    let (over, local_instrumentation, local_tracing, local_lazy, local_report) = match overlay {
+        Some(overlay) => (
+            Some(overlay.path.clone()),
+            overlay.instrumentation.clone(),
+            overlay.tracing.clone(),
+            overlay.lazy_imports,
+            overlay.import_report,
+        ),
+        None => (
+            local.clone(),
+            local_instrumentation,
+            local_tracing,
+            local_lazy,
+            local_report,
+        ),
+    };
 
     // Section 6.15: this machine's instrumentation modules come before the
     // project's, so a tool one developer adds measures the others too.
@@ -2979,7 +3008,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let tracing_from_local = (tracing_flag.is_none() && local_tracing.is_some())
-        .then(|| local.clone())
+        .then(|| over.clone())
         .flatten();
     let tracing = tracing_flag
         .or(local_tracing)
@@ -3004,7 +3033,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // then muru.local.toml's import_report, then the run tables
     // (muru.local.toml's over the project's), then the project's.
 
-    let lazy_imports_from_local = local_lazy.is_some().then(|| local.clone()).flatten();
+    let lazy_imports_from_local = local_lazy.is_some().then(|| over.clone()).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
 
     let import_report_flag = match (args.import_report, args.no_import_report) {
@@ -3014,7 +3043,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
-        .then(|| local.clone())
+        .then(|| over.clone())
         .flatten();
     let import_report = import_report_flag
         .or(local_report)
@@ -3141,22 +3170,38 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     muru_config::check_handoff(table.handoff, Some(interface))
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
-    // Section 4.9: the table's static directories, a flag replacing the
-    // entry with its prefix or adding one.
+    // Section 4.9 and ADR 0108: the table's static directories, with
+    // each layer above them laid by prefix, an entry in place of the one
+    // with its prefix or added. A run lays muru.local.toml's entries and
+    // then its options; serve lays what its own layers gave.
 
     muru_config::check_release_static(&table.static_dirs, &release_source)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
-    let mut static_dirs = table.static_dirs.clone();
 
-    for (prefix, directory) in &args.static_dirs {
-        let key = muru_edge::routing::group_prefix(prefix);
-        static_dirs.retain(|entry| muru_edge::routing::group_prefix(&entry.path) != key);
-        static_dirs.push(muru_config::StaticDir {
-            path: prefix.clone(),
-            dir: directory.clone(),
-            ..Default::default()
-        });
+    let mut statics = statics::Laid::of(
+        &table.static_dirs,
+        &print_config::table_name(source.as_deref(), "static"),
+        false,
+    );
+
+    match serve {
+        Some(mode) => statics.over(&mode.statics),
+        None => {
+            if let Some(local) = &serving.local {
+                statics.over(&statics::Laid::of(
+                    &local_static,
+                    &format!("[[static]] in {}", local.display()),
+                    true,
+                ));
+            }
+
+            for entry in &args.static_dirs {
+                statics.lay(entry.clone(), print_config::COMMAND_LINE, true);
+            }
+        }
     }
+
+    let static_dirs = statics.entries.clone();
 
     // Issues 849 and 850: the places the application is given, and what
     // it serves checked against them, as a deploy checks a release.
@@ -3206,7 +3251,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         },
     )?;
 
-    check_places(&places, &absolute, &table, &static_dirs)?;
+    check_places(&places, &absolute, &table, &statics)?;
 
     // Section 4.6: the table's own limits on a request, and those of
     // its groups and mounts.
@@ -3270,7 +3315,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         cgi_local_redirect: table.cgi_local_redirect.unwrap_or(false),
         sendfile_roots: table.sendfile_roots,
         sendfile_header: table.sendfile_header,
-        static_dirs,
+        statics,
+        instrumentation_from_local: over,
         error_pages: table.error_pages,
         error_override: table.error_override,
         logging: match table.logging {
@@ -3316,7 +3362,7 @@ fn check_places(
     places: &muru_controller::places::Places,
     project: &Path,
     table: &muru_config::ToolMuru,
-    static_dirs: &[muru_config::StaticDir],
+    statics: &statics::Laid,
 ) -> anyhow::Result<()> {
     if let Some(dirs) = &places.data {
         dirs.check().map_err(anyhow::Error::msg)?;
@@ -3366,8 +3412,9 @@ fn check_places(
         return Ok(());
     };
 
-    for entry in static_dirs {
-        let (dir, _) = places::static_directory(&entry.dir, project, places)
+    for entry in &statics.entries {
+        let machine = statics.machine(&entry.path);
+        let (dir, _) = places::static_directory(&entry.dir, machine, project, places)
             .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
         muru_config::places::check_served(&format!("static {}", entry.path), &dir, dirs)
             .map_err(anyhow::Error::msg)?;
@@ -3597,16 +3644,21 @@ fn mount_serves(mount: &muru_config::Mount) -> String {
 /// be a directory.
 fn static_paths(resolved: &Resolved) -> anyhow::Result<Vec<muru_edge::routing::StaticPath>> {
     resolved
-        .static_dirs
+        .statics
+        .entries
         .iter()
         .map(|entry| {
             // Issues 849 and 850: a directory Muru provides may be empty
             // or missing until the application fills it, its requests
             // reaching the application meanwhile; any other must be there.
 
-            let (directory, within) =
-                places::static_directory(&entry.dir, &resolved.project, &resolved.places)
-                    .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
+            let (directory, within) = places::static_directory(
+                &entry.dir,
+                resolved.statics.machine(&entry.path),
+                &resolved.project,
+                &resolved.places,
+            )
+            .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
             anyhow::ensure!(
                 within.is_some() || directory.is_dir(),
                 "static {}: {} is not a directory",
@@ -3718,7 +3770,7 @@ async fn take_services(
     release: u32,
     places: &muru_controller::places::Places,
 ) {
-    let tables = run_services::declared(project, served.file.as_deref())
+    let tables = run_services::declared(project)
         .and_then(|declared| run_services::chosen(&declared, choice));
 
     let tables = match tables {
@@ -3743,7 +3795,6 @@ async fn take_services(
         pythonpath,
         env: served.env.clone(),
         base: served.base.clone(),
-        file: served.file.clone(),
         places: places.clone(),
     };
 
@@ -4828,17 +4879,14 @@ fn restart_only(args: &RunArgs, resolved: &Resolved) -> Vec<(String, String)> {
 }
 
 /// The project's settings files a run reads, for a reload to tell a
-/// change to one: the project file, muru.toml or pyproject.toml, the
-/// local file, and the file `--settings-file` names.
-fn settings_files(args: &RunArgs, project: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = muru_config::PROJECT_FILES
+/// change to one: the project file, muru.toml or pyproject.toml, and
+/// the local file.
+fn settings_files(project: &Path) -> Vec<PathBuf> {
+    muru_config::PROJECT_FILES
         .iter()
         .chain([&muru_config::LOCAL_FILE])
         .map(|name| project.join(name))
-        .collect();
-
-    files.extend(args.settings_file.clone());
-    files
+        .collect()
 }
 
 /// What a reload after a change to a settings file starts the next
@@ -4918,7 +4966,7 @@ fn restart_line(
         return None;
     }
 
-    let settings = settings_files(args, &next.project);
+    let settings = settings_files(&next.project);
     let files: Vec<String> = paths
         .iter()
         .filter(|path| is_settings_file(std::slice::from_ref(path), &settings))
@@ -5063,9 +5111,7 @@ async fn run_with(
         muru_common::muru_println!("using [tool.muru] from {}", source.display());
     }
 
-    if args.settings_file.is_none()
-        && let Some(note) = passed_over_note(&resolved.project)
-    {
+    if let Some(note) = passed_over_note(&resolved.project) {
         muru_common::muru_println!("{note}");
     }
 
@@ -5165,7 +5211,7 @@ async fn run_with(
             .map(|name| resolved.project.join(name))
             .collect();
 
-        for file in settings_files(&args, &resolved.project) {
+        for file in settings_files(&resolved.project) {
             if !files.contains(&file) {
                 files.push(file);
             }
@@ -5491,7 +5537,6 @@ async fn run_with(
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
         base: resolved.serving.start.base(),
-        file: args.settings_file.clone(),
     });
 
     // Section 9.17: the project's services, which this process
@@ -5823,8 +5868,7 @@ async fn run_with(
     // what is scheduled and runs none of it.
 
     if serve.is_none() {
-        let commands = project_commands::declared(&resolved.project, args.settings_file.as_deref())
-            .unwrap_or_default();
+        let commands = project_commands::declared(&resolved.project).unwrap_or_default();
 
         for command in commands {
             let Some(schedule) = &command.schedule else {
@@ -6721,7 +6765,7 @@ async fn run_with(
                 // value from the start and is named; settings that cannot
                 // be used leave the current release serving.
 
-                if is_settings_file(&paths, &settings_files(&args, &resolved.project)) {
+                if is_settings_file(&paths, &settings_files(&resolved.project)) {
                     let next = match reread(&args, serve.as_ref(), &label, &release_name(release + 1), &spec, release_mounts.as_ref()).await {
                         Ok(next) => next,
                         Err(error) => {

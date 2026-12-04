@@ -419,18 +419,31 @@ def test_a_named_proxy_has_the_header_types_of_the_built_in_trust(tmp_path: Path
 
 
 def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None:
-    # A project settings file named in place of the one beside the code,
-    # as a deployment mounts one, with serve's settings under [serve].
+    # The project's own file, with serve's settings under [serve], and
+    # the file a deployment mounts read over it.
 
-    config = tmp_path / "settings.toml"
+    project = tmp_path / "shop"
+    project.mkdir()
+    (project / "plain_wsgi.py").write_text((support.FIXTURES / "plain_wsgi.py").read_text())
+    (project / "docs").mkdir()
+    config = project / "muru.toml"
     config.write_text(
         "entrypoint = 'plain_wsgi:application'\nsync_threads = 2\n"
-        "\n[serve]\naccess_log = 'errors'\nthreads = 3\n\n[run]\nport = 9\n"
+        "\n[serve]\naccess_log = 'errors'\nthreads = 3\nslow = '2s'\ntimeout = ['hard=30s']\n"
+        "\n[[serve.static]]\npath = '/docs/'\ndir = 'docs'\n"
+        "\n[run]\nport = 9\n"
+    )
+    mounted = tmp_path / "mounted.toml"
+    mounted.write_text(
+        "import_report = false\n\n[serve]\nslow = '3s'\nmin_ready = 1\ntimeout = ['start=20s']\n"
+        f"\n[[static]]\npath = '/assets/'\ndir = '{tmp_path}'\n"
     )
     serve = start(
         tmp_path,
+        "--chdir",
+        str(project),
         "--print-config",
-        env={"MURU_SERVE_CONFIG": str(config), "MURU_SERVE_THREADS": "5"},
+        env={"MURU_SERVE_CONFIG": str(mounted), "MURU_SERVE_THREADS": "5"},
         app=None,
         wait=False,
     )
@@ -446,15 +459,22 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert output.startswith(
         "# The settings this muructl serve would use, and where each came from.\n"
         f"# The project's settings are read from {config}.\n"
+        f"# The settings of {mounted} are read over them.\n"
     ), output
     assert source("entrypoint") == str(config)
     assert source("sync_threads") == str(config)
     assert source("threads") == "MURU_SERVE_THREADS"
     assert source("processes") == "command line"
     assert source("access_log") == f"[serve] in {config}"
+    assert source("slow") == f"[serve] in {mounted}"
+    assert source("min_ready") == f"[serve] in {mounted}"
+    assert source("timeout") == f"[serve] in {config}, [serve] in {mounted}"
+    assert source("import_report") == str(mounted)
     assert source("admin_listen") == "command line"
-    assert source("slow") == "default"
+    assert source("log_format") == "default"
     assert "# The run table is muructl run's, and is not read here." in output
+    assert f"# static /docs/ serves docs ([serve.static] in {config})." in output, output
+    assert f"# static /assets/ serves {tmp_path} ([[static]] in {mounted})." in output, output
 
     # It reads as the project's file does, so it can be saved as one.
 
@@ -462,11 +482,13 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert document["threads"] == 5 and document["sync_threads"] == 2
     assert document["serve"]["access_log"] == "errors"
     assert document["serve"]["compression"] is True
+    assert document["serve"]["timeout"] == ["hard=30s", "start=20s"]
 
 
-def test_a_named_settings_file_is_used_in_place_of_the_projects(tmp_path: Path) -> None:
-    # Section 13.9: --config names a project settings file, and the one
-    # beside the code is not read at all. Paths in it are the project's.
+def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path) -> None:
+    # Issue 1158: --config names the settings of one deployment. What it
+    # sets takes the place of the project's, what it leaves out is still
+    # the project's, and it holds nothing of the application's own.
 
     muructl = support.muructl_path()
     assert muructl is not None
@@ -475,18 +497,23 @@ def test_a_named_settings_file_is_used_in_place_of_the_projects(tmp_path: Path) 
     (project / "app.py").write_text((support.FIXTURES / "plain_wsgi.py").read_text())
     (project / "public").mkdir()
     (project / "public" / "hello.txt").write_text("from the project\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "hello.txt").write_text("from the deployment\n")
     (project / "pyproject.toml").write_text(
-        "[tool.muru]\nentrypoint = 'missing:application'\n"
-        "[tool.muru.commands.only-in-project]\nrun = ['true']\n"
+        "[tool.muru]\nentrypoint = 'app:application'\nenv = { WHERE = { place = 'reports' } }\n"
+        "\n[tool.muru.places]\nreports = {}\n"
+        "\n[[tool.muru.static]]\npath = '/public'\ndir = 'public'\n"
+        "\n[[tool.muru.static]]\npath = '/kept'\ndir = 'public'\n"
+        "\n[tool.muru.commands.where]\n"
+        "run = ['python', '-c', 'import os; print(os.environ[\"WHERE\"])']\n"
+        "\n[tool.muru.serve]\naccess_log = 'off'\n"
     )
     mounted = tmp_path / "mounted"
     mounted.mkdir()
-    settings = mounted / "settings.toml"
+    settings = mounted / "serve.toml"
     settings.write_text(
-        "entrypoint = 'app:application'\nenv = { GREETING = 'mounted' }\n"
-        "\n[[static]]\npath = '/public'\ndir = 'public'\n"
-        "\n[commands.greet]\nrun = ['python', '-c', 'import os; print(os.environ[\"GREETING\"])']\n"
-        "\n[serve]\naccess_log = 'off'\n"
+        f"[places]\nreports = '{outside}'\n\n[[static]]\npath = '/public/'\ndir = '{outside}'\n"
     )
     serve = start(tmp_path, "--chdir", str(project), "--config", str(settings), app=None)
 
@@ -502,31 +529,60 @@ def test_a_named_settings_file_is_used_in_place_of_the_projects(tmp_path: Path) 
         )
 
     try:
+        # The entrypoint and the entry the file leaves alone are the
+        # project's; the entry with the file's prefix is the file's.
+
         assert serve.get("/info")[0] == 200
-        assert serve.get("/public/hello.txt") == (200, "from the project\n")
+        assert serve.get("/public/hello.txt") == (200, "from the deployment\n")
+        assert serve.get("/kept/hello.txt") == (200, "from the project\n")
 
-        # The serve's commands are those of the file it was given.
-
-        listed = run("command", "list", MURU_RUN_DIR=str(serve.run_dir))
-        assert "greet" in listed.stdout and "only-in-project" not in listed.stdout, listed
-        ran = run("command", "run", "greet", MURU_RUN_DIR=str(serve.run_dir))
-        assert (ran.returncode, ran.stdout) == (0, "mounted\n"), ran.stderr
+        ran = run("command", "run", "where", MURU_RUN_DIR=str(serve.run_dir))
+        assert (ran.returncode, ran.stdout) == (0, f"{outside}\n"), ran.stderr
     finally:
         assert serve.stop() == 0
 
-    # With nothing serving, as in a Job, a command reads the same file
-    # from the variable the Deployment sets, or from the flag.
+    # With nothing serving, as in a Job, a command that takes serve's way
+    # reads the same file, from the variable the Deployment sets or from
+    # the option.
 
     empty = support.short_dir("muru-none-")
     where = ["--chdir", str(project), "--python", sys.executable]
     own = run(
-        "command", "run", "greet", *where, MURU_RUN_DIR=str(empty), MURU_SERVE_CONFIG=str(settings)
-    )
-    assert (own.returncode, own.stdout) == (0, "mounted\n"), own.stderr
-    flagged = run("command", "list", "--config", str(settings), *where, MURU_RUN_DIR=str(empty))
-    assert "greet" in flagged.stdout and "only-in-project" not in flagged.stdout, flagged
-    beside = run("command", "list", *where, MURU_RUN_DIR=str(empty))
-    assert "only-in-project" in beside.stdout, beside.stdout + beside.stderr
+        "command", "run", "where", "--as", "serve", *where,
+        MURU_RUN_DIR=str(empty), MURU_SERVE_CONFIG=str(settings),
+    )  # fmt: skip
+    assert (own.returncode, own.stdout) == (0, f"{outside}\n"), own.stderr
+    flagged = run(
+        "command", "run", "where", "--as", "serve", "--config", str(settings), *where,
+        MURU_RUN_DIR=str(empty),
+    )  # fmt: skip
+    assert (flagged.returncode, flagged.stdout) == (0, f"{outside}\n"), flagged.stderr
+
+    # One that takes the run's way passes the variable over, and is told
+    # what the option is for.
+
+    (project / "muru.local.toml").write_text(f"[places]\nreports = '{project}'\n")
+    passed = run(
+        "command", "run", "where", "--as", "run", *where,
+        MURU_RUN_DIR=str(empty), MURU_SERVE_CONFIG=str(mounted / "missing.toml"),
+    )  # fmt: skip
+    assert (passed.returncode, passed.stdout) == (0, f"{project}\n"), passed.stderr
+    refused = run(
+        "command", "run", "where", "--as", "run", "--config", str(settings), *where,
+        MURU_RUN_DIR=str(empty),
+    )  # fmt: skip
+    assert refused.returncode != 0, refused.stdout
+    assert "give --as serve" in refused.stderr, refused.stderr
+
+    # What is the application's own is refused in the file, saying where
+    # it belongs.
+
+    settings.write_text("entrypoint = 'other:application'\n")
+    stopped = run("serve", "--chdir", str(project), "--config", str(settings), "--print-config")
+    said = stopped.stdout + stopped.stderr
+    assert stopped.returncode != 0, said
+    assert "entrypoint is not a key of the file muructl serve --config names" in said, said
+    assert "belong in the project's pyproject.toml or muru.toml" in said, said
 
 
 def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:

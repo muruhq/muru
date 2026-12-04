@@ -294,6 +294,17 @@ impl<'a> Place<'a> {
         }
     }
 
+    /// [`Place::parse_in`] for a directory one machine names (issue
+    /// 1158), in an option, a variable or a file that is its own and
+    /// never part of a release: an absolute path is a path there.
+    pub fn parse_machine(text: &'a str) -> Result<Self, String> {
+        if reference(text).is_none() && Path::new(text).is_absolute() {
+            return Ok(Self::Path(text));
+        }
+
+        Self::parse_in(text, None)
+    }
+
     /// Read a directory that is given to the application rather than
     /// served, a named place's default or an `env` value: as
     /// [`Place::parse_in`], with `data:` and `uploads:` allowed.

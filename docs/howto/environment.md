@@ -353,7 +353,7 @@ declared one, and is written as a declared one is.
 | Running under | Set in, each replacing the one before |
 | --- | --- |
 | `muructl run` | `[tool.muru.run.vars]` in the project's file (`[run.vars]` in a `muru.toml`); `[vars]` in `muru.local.toml`; `--var NAME=VALUE`, which may be repeated |
-| `muructl serve` | `[tool.muru.serve.vars]` in the project's file, or `[serve.vars]` in the settings file `--config` or `MURU_SERVE_CONFIG` names; `MURU_SERVE_VAR_NAME`, the name in upper case; `--var NAME=VALUE`, which may be repeated |
+| `muructl serve` | `[tool.muru.serve.vars]` in the project's file; `[vars]` in the [serve file](containers.md#the-serve-file) that `--config` or `MURU_SERVE_CONFIG` names; `MURU_SERVE_VAR_NAME`, the name in upper case; `--var NAME=VALUE`, which may be repeated |
 | The daemon | `[vars]` in the [daemon's configuration file](daemon.md#the-daemons-configuration-file), for every application on the node; `[app.NAME.vars]` in a file `muructl apply` reads, for every release of the application |
 
 ```toml

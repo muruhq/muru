@@ -2,7 +2,7 @@
 
 # The project's [tool.muru] table
 
-The keys an application ships with: the `[tool.muru]` table of its `pyproject.toml`, or the same keys at the top level of a `muru.toml` beside it. A project with both uses its `muru.toml`: the `[tool.muru]` table is then not read, and the two are never merged. `muructl serve --config FILE` reads FILE, in the form of a `muru.toml`, in place of either. Every key is optional. A command line flag, or a release declared to the daemon, takes precedence over the key.
+The keys an application ships with: the `[tool.muru]` table of its `pyproject.toml`, or the same keys at the top level of a `muru.toml` beside it. A project with both uses its `muru.toml`: the `[tool.muru]` table is then not read, and the two are never merged. Every key is optional. A command line flag, or a release declared to the daemon, takes precedence over the key.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/project.schema.json`.
 
@@ -427,7 +427,7 @@ The same keys apply at `[tool.muru.groups.NAME.scaling]`.
 (config-project-tool-muru-serve)=
 ## `[tool.muru.serve]`
 
-The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names in its place): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.
+The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -461,13 +461,12 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
 | `preload` | string | `"auto"` | Whether the application is imported before the workers are forked: `auto`, `true` or `false`. |
 | `processes` | integer or string | `"auto"` | Worker processes, or `auto` for the container's CPU limit, else the CPU count. |
-| `python` | string | found at start | The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find. |
 | `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
 | `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
 | `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
-| `static` | array of strings |  | Directories of files as PREFIX=DIR. |
+| `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
@@ -564,6 +563,8 @@ The `restart` table of a managed HTTP release: what happens when an instance exi
 ## `[[tool.muru.static]]`
 
 A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.
+
+The same keys apply at `[[tool.muru.serve.static]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

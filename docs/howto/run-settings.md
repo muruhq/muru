@@ -125,7 +125,10 @@ Beside the `[run]` table it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
 which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
 which takes the place of the project's, a [`[places]`](#named-places)
-table and a [`[vars]`](#named-values) table. Any other key is refused with a
+table, a [`[vars]`](#named-values) table and
+[`[[static]]`](static-files.md#one-machines-entries) entries, each in
+place of the project's static entry with the same path prefix or added
+to them. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -460,8 +463,7 @@ watched directories matches the patterns, the start-up line says that no
 change reloads the run.
 
 The settings files are watched whatever the patterns say:
-`pyproject.toml`, `muru.toml`, `muru.local.toml` and the file
-`--settings-file` names. A change to one reads the project's settings
+`pyproject.toml`, `muru.toml` and `muru.local.toml`. A change to one reads the project's settings
 again, and the new release starts with them: `preload_modules`,
 `import_report`, `lazy_imports`, `tracing`, `preload`, the hooks, the
 mounts and groups, the worker timeouts and the rest of what a release
