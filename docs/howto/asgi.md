@@ -120,10 +120,36 @@ Sending `websocket.close` before accepting declines the handshake with
 your own, send `websocket.http.response.start` and
 `websocket.http.response.body` instead.
 
-A message larger than 1 MiB closes the socket with 1009. The edge pings a
-client that has been quiet for 30 seconds and closes a socket that stays
-silent for five minutes with 1001. Open sockets count against the worker's
-`--concurrency`, not against any thread count.
+A message from the client larger than 1MB closes the socket with 1009.
+A project asks for another size with `websocket_max_message_size`, in
+its `[tool.muru]` table for every socket, or in a
+[`[[tool.muru.requests]]` rule](request-settings.md) for the paths that
+need it:
+
+```toml
+[tool.muru]
+entrypoint = "chat.asgi:application"
+
+[[tool.muru.requests]]
+paths = ["/collab"]
+websocket_max_message_size = "16MB"
+```
+
+A socket opened under `/collab` takes messages of up to 16MB, and every
+other socket 1MB. The size holds under `muructl run`, `muructl serve`
+and the daemon. The operator caps what a project may ask, as for the
+[other limits on a request](timeouts.md#the-operators-caps): 64MB
+unless a `limits` table, `--websocket-max-message-size` or
+`MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE` sets another cap, and a size
+that a cap lowers is reported as the application starts. Each message
+is held whole in memory, at the edge and in the worker, so a transfer
+larger than a few megabytes belongs on an [upload](uploads.md). The
+limit is on what the client sends: a message the application sends is
+not bounded by it.
+
+The edge pings a client that has been quiet for 30 seconds and closes a
+socket that stays silent for five minutes with 1001. Open sockets count
+against the worker's `--concurrency`, not against any thread count.
 
 A worker that stops, because its release is drained or replaced or the
 worker itself is recycled, closes its open sockets with 1001 ("the server

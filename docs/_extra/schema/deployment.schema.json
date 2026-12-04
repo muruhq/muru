@@ -2241,6 +2241,11 @@
         "timeouts": {
           "$ref": "#/$defs/Timeouts",
           "description": "The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces."
+        },
+        "websocket_max_message_size": {
+          "default": "1MB",
+          "description": "The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -2262,7 +2267,7 @@
     },
     "RequestCaps": {
       "additionalProperties": false,
-      "description": "The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
+      "description": "The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
       "properties": {
         "body_idle_timeout": {
           "description": "The longest a client may pause while sending a body.",
@@ -2288,6 +2293,11 @@
           "description": "The longest a worker may pause mid-response.",
           "type": "string",
           "x-default": "the wider cap, else 5m"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send, for example 64MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 64MB"
         }
       },
       "type": "object"
@@ -2379,6 +2389,11 @@
         "upload": {
           "description": "Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file.",
           "type": "string"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send on a socket the rule covers, for example 16MB.",
+          "type": "string",
+          "x-default": "the release's"
         }
       },
       "type": "object"

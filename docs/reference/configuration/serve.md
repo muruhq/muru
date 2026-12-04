@@ -93,7 +93,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 (config-serve-serve-limits)=
 ## `[serve.limits]`
 
-The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -102,6 +102,7 @@ The operator's caps on the five limits an application may ask for a request: a `
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-serve-static)=
 ## `[[static]]`

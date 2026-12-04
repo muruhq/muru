@@ -743,6 +743,14 @@ struct RunArgs {
     #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
     max_body_size: Option<u64>,
 
+    /// The largest WebSocket message the application may ask for a
+    /// client to send, for example 256MB: a cap, 64MB by default, on
+    /// the websocket_max_message_size of its settings and its requests
+    /// rules. A socket takes messages of 1MB where the application
+    /// asks for nothing, and is closed with 1009 for a larger one.
+    #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
+    websocket_max_message_size: Option<u64>,
+
     /// Set a timeout as NAME=DURATION. Four are caps on what the
     /// application may ask for a request in its settings and its
     /// requests rules, each with what a request has where nothing is
@@ -2222,7 +2230,8 @@ fn group_queue_timeout(group: &muru_config::Group) -> Result<Option<Duration>, S
         ..Default::default()
     };
 
-    muru_config::check_request_limits(None, Some(&timeouts)).map(|settings| settings.queue_timeout)
+    muru_config::check_request_limits(None, Some(&timeouts), None)
+        .map(|settings| settings.queue_timeout)
 }
 
 /// The limits a table sets on the requests it serves (section 4.6), as
@@ -2234,6 +2243,7 @@ fn served_limits(settings: &muru_config::RequestLimitSettings) -> muru_edge::Req
         request_deadline: settings.request_deadline,
         body_idle_timeout: settings.body_idle_timeout,
         response_idle_timeout: settings.response_idle_timeout,
+        websocket_max_message_size: settings.websocket_max_message_size,
     }
 }
 
@@ -2411,9 +2421,12 @@ fn group_memory(
 pub(crate) fn request_caps(
     args: &RunArgs,
     resolved: &Resolved,
-) -> (muru_edge::RequestValues, [Option<&'static str>; 5]) {
+) -> (
+    muru_edge::RequestValues,
+    [Option<&'static str>; muru_controller::caps::COUNT],
+) {
     let mut caps = muru_edge::RequestValues::CAPS;
-    let mut from = [None; 5];
+    let mut from = [None; muru_controller::caps::COUNT];
     let local = &resolved.serving.caps;
 
     if let Some(size) = local.max_body_size {
@@ -2437,9 +2450,19 @@ pub(crate) fn request_caps(
         }
     }
 
+    if let Some(size) = local.websocket_max_message_size {
+        caps.websocket_max_message_size = size;
+        from[5] = Some("[run.limits]");
+    }
+
     if let Some(size) = args.max_body_size {
         caps.max_body_size = size;
         from[0] = Some("--max-body-size");
+    }
+
+    if let Some(size) = args.websocket_max_message_size {
+        caps.websocket_max_message_size = size;
+        from[5] = Some("--websocket-max-message-size");
     }
 
     for (name, duration) in &args.timeouts {
@@ -2460,13 +2483,14 @@ pub(crate) fn request_caps(
 
 /// How a run or a serve raises each of the five caps, as a message
 /// that says a request was lowered names it.
-pub(crate) fn cap_options(serve: bool) -> [String; 5] {
+pub(crate) fn cap_options(serve: bool) -> [String; muru_controller::caps::COUNT] {
     let options = [
         "--max-body-size",
         "--timeout queue=",
         "--timeout deadline=",
         "--timeout body_idle=",
         "--timeout response_idle=",
+        "--websocket-max-message-size",
     ];
     let keys = [
         "max_body_size",
@@ -2474,6 +2498,7 @@ pub(crate) fn cap_options(serve: bool) -> [String; 5] {
         "request_deadline",
         "body_idle_timeout",
         "response_idle_timeout",
+        "websocket_max_message_size",
     ];
 
     let table = if serve {
@@ -2516,7 +2541,7 @@ pub(crate) fn lowered_requests(args: &RunArgs, resolved: &Resolved, serve: bool)
 
         Some(caps::Ask {
             who: format!("group {name}"),
-            asked: [None, Some(queue.as_millis() as u64), None, None, None],
+            asked: [None, Some(queue.as_millis() as u64), None, None, None, None],
         })
     }));
 
@@ -3405,9 +3430,12 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.6: the table's own limits on a request, those of its
     // rules for some of its requests, and its groups' queues.
 
-    let served =
-        muru_config::check_served_limits(table.max_body_size.as_deref(), table.timeouts.as_ref())
-            .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let served = muru_config::check_served_limits(
+        table.max_body_size.as_deref(),
+        table.timeouts.as_ref(),
+        table.websocket_max_message_size.as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     let requests = muru_controller::requests::messages(&table.requests)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;

@@ -139,8 +139,8 @@ pub struct Https {
     pub only: bool,
 }
 
-/// The five limits on one request that an application may ask for and
-/// an operator caps (section 4.6, ADR 0110), as values.
+/// The limits on one request that an application may ask for and an
+/// operator caps (section 4.6, ADR 0110), as values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestValues {
     /// The largest request body.
@@ -153,6 +153,8 @@ pub struct RequestValues {
     pub body_idle_timeout: Duration,
     /// How long a worker may pause mid-response.
     pub response_idle_timeout: Duration,
+    /// The largest WebSocket message a client may send (section 4.18).
+    pub websocket_max_message_size: u64,
 }
 
 impl RequestValues {
@@ -165,6 +167,7 @@ impl RequestValues {
         request_deadline: Duration::from_secs(60),
         body_idle_timeout: Duration::from_secs(60),
         response_idle_timeout: Duration::from_secs(60),
+        websocket_max_message_size: 1024 * 1024,
     };
 
     /// The most an application may have where the operator states no
@@ -175,6 +178,7 @@ impl RequestValues {
         request_deadline: Duration::from_secs(600),
         body_idle_timeout: Duration::from_secs(300),
         response_idle_timeout: Duration::from_secs(300),
+        websocket_max_message_size: 64 * 1024 * 1024,
     };
 }
 
@@ -303,7 +307,8 @@ impl Default for Limits {
             keep_alive_timeout_proxy: Duration::from_secs(75),
             max_requests_per_connection: 0,
             http2_max_concurrent_streams: 128,
-            websocket_max_message_size: 1024 * 1024,
+            websocket_max_message_size: usize::try_from(defaults.websocket_max_message_size)
+                .unwrap_or(usize::MAX),
             websocket_ping_interval: Duration::from_secs(30),
             websocket_idle_timeout: Duration::from_secs(300),
             spool_quota: 0,
@@ -331,6 +336,12 @@ impl Limits {
         self.response_idle_timeout = defaults
             .response_idle_timeout
             .min(caps.response_idle_timeout);
+        self.websocket_max_message_size = usize::try_from(
+            defaults
+                .websocket_max_message_size
+                .min(caps.websocket_max_message_size),
+        )
+        .unwrap_or(usize::MAX);
         self
     }
 
@@ -373,8 +384,6 @@ impl Limits {
             max_header_bytes: usize::try_from(message.max_header_bytes).unwrap_or(usize::MAX),
             max_headers: message.max_headers as usize,
             header_read_timeout: millis(message.header_read_timeout_ms),
-            websocket_max_message_size: usize::try_from(message.websocket_max_message_size)
-                .unwrap_or(usize::MAX),
             websocket_ping_interval: millis(message.websocket_ping_interval_ms),
             websocket_idle_timeout: millis(message.websocket_idle_timeout_ms),
             max_connections: usize::try_from(message.max_connections).unwrap_or(usize::MAX),
@@ -393,6 +402,7 @@ impl Limits {
             request_deadline: millis(message.request_deadline_ms),
             body_idle_timeout: millis(message.body_idle_timeout_ms),
             response_idle_timeout: millis(message.response_idle_timeout_ms),
+            websocket_max_message_size: message.websocket_max_message_size,
         })
     }
 
@@ -415,7 +425,7 @@ impl Limits {
             max_requests_per_connection: self.max_requests_per_connection,
             http2_max_concurrent_streams: self.http2_max_concurrent_streams,
             spool_quota: self.spool_quota,
-            websocket_max_message_size: self.websocket_max_message_size as u64,
+            websocket_max_message_size: self.caps.websocket_max_message_size,
             websocket_ping_interval_ms: millis(self.websocket_ping_interval),
             websocket_idle_timeout_ms: millis(self.websocket_idle_timeout),
         }
@@ -437,6 +447,8 @@ pub struct RequestLimits {
     pub body_idle_timeout: Option<Duration>,
     /// How long a worker may pause mid-response.
     pub response_idle_timeout: Option<Duration>,
+    /// The largest WebSocket message a client may send.
+    pub websocket_max_message_size: Option<u64>,
 }
 
 impl RequestLimits {
@@ -455,6 +467,8 @@ impl RequestLimits {
             request_deadline: duration(message.request_deadline_ms),
             body_idle_timeout: duration(message.body_idle_timeout_ms),
             response_idle_timeout: duration(message.response_idle_timeout_ms),
+            websocket_max_message_size: (message.websocket_max_message_size > 0)
+                .then_some(message.websocket_max_message_size),
         }
     }
 
@@ -477,6 +491,7 @@ impl RequestLimits {
             request_deadline_ms: millis(self.request_deadline),
             body_idle_timeout_ms: millis(self.body_idle_timeout),
             response_idle_timeout_ms: millis(self.response_idle_timeout),
+            websocket_max_message_size: self.websocket_max_message_size.unwrap_or(0),
         })
     }
 
@@ -494,6 +509,9 @@ impl RequestLimits {
             request_deadline: self.request_deadline.or(wider.request_deadline),
             body_idle_timeout: self.body_idle_timeout.or(wider.body_idle_timeout),
             response_idle_timeout: self.response_idle_timeout.or(wider.response_idle_timeout),
+            websocket_max_message_size: self
+                .websocket_max_message_size
+                .or(wider.websocket_max_message_size),
         }
     }
 }
@@ -575,6 +593,9 @@ impl Bounds {
         (limits.queue_timeout, _) = lay!(queue_timeout);
         (limits.body_idle_timeout, _) = lay!(body_idle_timeout);
         (limits.response_idle_timeout, _) = lay!(response_idle_timeout);
+
+        let (size, _) = lay!(websocket_max_message_size);
+        limits.websocket_max_message_size = usize::try_from(size).unwrap_or(usize::MAX);
         limits
     }
 }
@@ -3269,6 +3290,30 @@ mod tests {
         assert_eq!(limits.queue_timeout, Duration::from_secs(1));
         assert_eq!(limits.body_idle_timeout, Duration::from_secs(60));
         assert_eq!(Limits::from_message(&small.to_message()), small);
+
+        // Section 4.18: a WebSocket's largest message goes the same
+        // way: 1MB where nothing is asked, what a rule asks under the
+        // most specific cap, and never more than the node's 64MB.
+
+        let message = |size: u64| RequestLimits {
+            websocket_max_message_size: Some(size * mb),
+            ..Default::default()
+        };
+
+        for (asked, host, expected) in [
+            (none, none, 1),
+            (message(16), none, 16),
+            (message(16), message(4), 4),
+            (message(200), none, 64),
+        ] {
+            let limits = Bounds {
+                asked,
+                host,
+                ..Default::default()
+            }
+            .resolve(&node);
+            assert_eq!(limits.websocket_max_message_size as u64, expected * mb);
+        }
     }
 
     /// An edge on a free loopback port with no workers.

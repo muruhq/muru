@@ -182,6 +182,7 @@ The `[limits]` table: sizes and durations as the configuration writes them. Its 
 | `request_deadline` | string | `"10m"` | The longest an application may ask for a request to take to produce its response head. |
 | `response_idle_timeout` | string | `"5m"` | The longest an application may ask for a worker to pause mid-response. |
 | `spool_quota` | string |  | What stored uploads may hold at once across every application; no limit without it. |
+| `websocket_max_message_size` | string | `"64MB"` | The largest WebSocket message an application may ask for, for example 64MB. |
 
 (config-daemon-limits-http2)=
 ## `[limits.http2]`

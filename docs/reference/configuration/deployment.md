@@ -116,7 +116,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 (config-deployment-app-name-limits)=
 ## `[app.NAME.limits]`
 
-The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
 
 The same keys apply at `[host.NAME.limits]` and `[route.limits]`.
 
@@ -127,6 +127,7 @@ The same keys apply at `[host.NAME.limits]` and `[route.limits]`.
 | `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
 
 (config-deployment-app-name-memory)=
 ## `[app.NAME.memory]`
@@ -217,6 +218,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Application threads per worker. |
 | `timeouts` | table, {ref}`[app.NAME.release.ID.timeouts] <config-deployment-app-name-release-id-timeouts>` |  | The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces. |
+| `websocket_max_message_size` | string | `"1MB"` | The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more. |
 
 (config-deployment-app-name-release-id-build)=
 ## `[app.NAME.release.ID.build]`
@@ -418,6 +420,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
 | `timeouts` | table, {ref}`[app.NAME.release.ID.requests.timeouts] <config-deployment-app-name-release-id-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
+| `websocket_max_message_size` | string | the release's | The largest WebSocket message a client may send on a socket the rule covers, for example 16MB. |
 
 (config-deployment-app-name-release-id-requests-timeouts)=
 ## `[app.NAME.release.ID.requests.timeouts]`

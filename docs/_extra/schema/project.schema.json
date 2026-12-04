@@ -1136,6 +1136,11 @@
         "upload": {
           "description": "Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file.",
           "type": "string"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send on a socket the rule covers, for example 16MB.",
+          "type": "string",
+          "x-default": "the release's"
         }
       },
       "type": "object"
@@ -2519,6 +2524,11 @@
       },
       "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
       "type": "object"
+    },
+    "websocket_max_message_size": {
+      "default": "1MB",
+      "description": "The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more.",
+      "type": "string"
     }
   },
   "title": "The project's [tool.muru] table",

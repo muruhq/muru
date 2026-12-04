@@ -22,7 +22,9 @@ request, so the right value is the slowest legitimate one plus margin.
 Timeouts are of two kinds. Those about a request say how long it may
 wait, run and pause: `queue_timeout`, `request_deadline`,
 `body_idle_timeout` and `response_idle_timeout`, with its largest body,
-`max_body_size`. The application asks for them and the operator caps
+`max_body_size`, and the largest message of a
+[WebSocket](asgi.md#websockets), `websocket_max_message_size`. The
+application asks for them and the operator caps
 what it may ask. Those about a connection and about a worker are set
 where they apply, and are the rest of this page.
 
@@ -75,13 +77,14 @@ deploy` takes them from the source's table.
 
 The operator sets the most an application may have. Each of these takes
 `max_body_size`, `queue_timeout`, `request_deadline`,
-`body_idle_timeout` and `response_idle_timeout`:
+`body_idle_timeout`, `response_idle_timeout` and
+`websocket_max_message_size`:
 
 | Where | Caps |
 | --- | --- |
-| `--max-body-size` and `--timeout` on `muructl run` and `muructl serve` | the run |
+| `--max-body-size`, `--websocket-max-message-size` and `--timeout` on `muructl run` and `muructl serve` | the run |
 | `[run.limits]` in [`muru.local.toml`](run-settings.md#your-own-machine-murulocaltoml) | a `muructl run` on that machine |
-| `[serve.limits]` in the [serve file](containers.md#the-serve-file), `MURU_SERVE_MAX_BODY_SIZE` and `MURU_SERVE_TIMEOUT` | a `muructl serve` |
+| `[serve.limits]` in the [serve file](containers.md#the-serve-file), `MURU_SERVE_MAX_BODY_SIZE`, `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE` and `MURU_SERVE_TIMEOUT` | a `muructl serve` |
 | the daemon's `[limits]` table | every request of the node |
 | a [virtual host's](virtual-hosts.md#settings-for-a-hosts-routes) `limits` | the host's requests |
 | `[app.NAME.limits]`, or `muructl app set NAME --limit` | the application's requests |
@@ -113,7 +116,8 @@ limits = { request_deadline = "10m" }
 ```
 
 Where nothing sets a cap it is 100MB for the body, 30 seconds for the
-queue, 10 minutes for the deadline and 5 minutes for each idle timeout.
+queue, 10 minutes for the deadline, 5 minutes for each idle timeout and
+64MB for a WebSocket message.
 
 A request has what the application asks, or the default, lowered to the
 caps over it:

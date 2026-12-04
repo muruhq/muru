@@ -3820,6 +3820,7 @@ fn request_limits_message(limits: &muru_config::RequestLimitSettings) -> Option<
         request_deadline: limits.request_deadline,
         body_idle_timeout: limits.body_idle_timeout,
         response_idle_timeout: limits.response_idle_timeout,
+        websocket_max_message_size: limits.websocket_max_message_size,
     }
     .to_message()
 }

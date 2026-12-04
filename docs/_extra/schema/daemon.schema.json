@@ -530,6 +530,11 @@
         "spool_quota": {
           "description": "What stored uploads may hold at once across every application; no limit without it.",
           "type": "string"
+        },
+        "websocket_max_message_size": {
+          "default": "64MB",
+          "description": "The largest WebSocket message an application may ask for, for example 64MB.",
+          "type": "string"
         }
       },
       "type": "object"

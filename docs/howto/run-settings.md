@@ -64,8 +64,9 @@ timeouts, the memory policy and the static directories describe the
 application and stay in `[tool.muru]`. `--bind` and `--allow-public` stay
 on the command line, so that serving beyond loopback is something typed
 each time; so do `--python` and `--chdir`, which describe the machine and
-the invocation, `--single` and the link flags, and `--max-body-size`
-and the request timeouts of `--timeout`, which are [caps on what the
+the invocation, `--single` and the link flags, and `--max-body-size`,
+`--websocket-max-message-size` and the request timeouts of `--timeout`,
+which are [caps on what the
 application asks](timeouts.md#the-operators-caps) and no part of the
 project.
 
@@ -125,7 +126,8 @@ dashboard = "off"
 
 Its `[run.limits]` table holds this machine's
 [caps](timeouts.md#the-operators-caps) on what the application asks for
-a request, beneath `--max-body-size` and `--timeout`:
+a request, beneath `--max-body-size`, `--websocket-max-message-size`
+and `--timeout`:
 
 ```toml
 [run.limits]

@@ -90,6 +90,7 @@ pub fn limits_of(rules: &[muru_config::RequestRule]) -> Vec<(String, ServedLimit
             let limits = muru_config::check_request_limits(
                 rule.max_body_size.as_deref(),
                 rule.timeouts.as_ref(),
+                rule.websocket_max_message_size.as_deref(),
             )
             .ok()?;
 
@@ -118,6 +119,10 @@ pub fn settings_of(rule: &muru_config::RequestRule) -> Vec<String> {
                 parts.push(format!("{key} {value}"));
             }
         }
+    }
+
+    if let Some(size) = &rule.websocket_max_message_size {
+        parts.push(format!("websocket_max_message_size {size}"));
     }
 
     if let Some(mode) = &rule.upload {

@@ -82,7 +82,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | asked by a release and a requests rule; a group asks queue_timeout alone | 5s, 60s, 60s, 60s | 4.6 |
 | response.flush, coalesce_min_bytes, coalesce_max_delay, first_block | release, route | coalesce, 16KiB, 10ms, immediate | 5.4 |
 | max_body_size | asked by a release and a requests rule | 10MB | 4.6 |
-| limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m | 4.6 |
+| websocket_max_message_size | asked by a release and a requests rule | 1MB | 4.18 |
+| limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout, websocket_max_message_size): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--websocket-max-message-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m, 64MB | 4.6 |
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
 | buffer_body, chunked_body, buffer_response | route and wider | off, buffer, on | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |

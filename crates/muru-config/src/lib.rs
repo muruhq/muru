@@ -1127,6 +1127,11 @@ pub struct RequestRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send on a socket the
+    /// rule covers, for example 16MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub websocket_max_message_size: Option<String>,
     /// The timeouts of a request the rule covers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<RequestTimeouts>,
@@ -1223,8 +1228,12 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
             paths.push(pattern);
         }
 
-        let limits = check_request_limits(rule.max_body_size.as_deref(), rule.timeouts.as_ref())
-            .map_err(fail)?;
+        let limits = check_request_limits(
+            rule.max_body_size.as_deref(),
+            rule.timeouts.as_ref(),
+            rule.websocket_max_message_size.as_deref(),
+        )
+        .map_err(fail)?;
 
         let upload = check_upload(&Route {
             upload: rule.upload.clone(),
@@ -1526,6 +1535,12 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send to the release,
+    /// for example 16MB (section 4.18), which the edge enforces, closing
+    /// the socket with 1009 for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
@@ -2421,9 +2436,10 @@ impl Timeouts {
 pub fn check_served_limits(
     max_body_size: Option<&str>,
     timeouts: Option<&Timeouts>,
+    websocket_max_message_size: Option<&str>,
 ) -> Result<RequestLimitSettings, String> {
     let request = timeouts.map(Timeouts::request);
-    check_request_limits(max_body_size, request.as_ref())
+    check_request_limits(max_body_size, request.as_ref(), websocket_max_message_size)
 }
 
 /// The `[logging.python]` table (section 11.4): what loggers without
@@ -2678,6 +2694,11 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "100MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message an application may ask for, for
+    /// example 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "64MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// Largest request head, for example 64KB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "64KB"))]
@@ -3234,7 +3255,7 @@ pub struct RequestTimeouts {
     pub response_idle_timeout: Option<String>,
 }
 
-/// The operator's caps on the five limits an application may ask for a
+/// The operator's caps on the limits an application may ask for a
 /// request (section 4.6, ADR 0110): a `limits` table of a virtual host,
 /// an application or a route, `[serve.limits]` in the serve file and
 /// `[run.limits]` in muru.local.toml. A cap is the most an application
@@ -3263,6 +3284,11 @@ pub struct RequestCaps {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the wider cap, else 5m"))]
     pub response_idle_timeout: Option<String>,
+    /// The largest WebSocket message a client may send, for example
+    /// 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 64MB"))]
+    pub websocket_max_message_size: Option<String>,
 }
 
 impl RequestCaps {
@@ -3280,6 +3306,10 @@ impl RequestCaps {
             ("request_deadline", &self.request_deadline),
             ("body_idle_timeout", &self.body_idle_timeout),
             ("response_idle_timeout", &self.response_idle_timeout),
+            (
+                "websocket_max_message_size",
+                &self.websocket_max_message_size,
+            ),
         ]
         .into_iter()
         .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
@@ -3302,6 +3332,7 @@ pub fn check_request_caps(caps: Option<&RequestCaps>) -> Result<RequestLimitSett
             body_idle_timeout: caps.body_idle_timeout.clone(),
             response_idle_timeout: caps.response_idle_timeout.clone(),
         }),
+        caps.websocket_max_message_size.as_deref(),
     )
     .map_err(|error| format!("limits: {}", error.trim_start_matches("timeouts.")))
 }
@@ -3321,6 +3352,8 @@ pub struct RequestLimitSettings {
     pub body_idle_timeout: Option<Duration>,
     /// Time a worker may pause mid-response.
     pub response_idle_timeout: Option<Duration>,
+    /// The largest WebSocket message a client may send, in bytes.
+    pub websocket_max_message_size: Option<u64>,
 }
 
 impl RequestLimitSettings {
@@ -3330,13 +3363,39 @@ impl RequestLimitSettings {
     }
 }
 
+/// The largest `websocket_max_message_size` there can be: what a
+/// worker's HELLO can declare (section 5.2).
+pub const MAX_WEBSOCKET_MESSAGE_SIZE: u64 = u32::MAX as u64;
+
 /// Check and parse the limits a level sets on a request: `max_body_size`
-/// of at least a byte, and timeouts of more than nothing.
+/// and `websocket_max_message_size` of at least a byte, and timeouts of
+/// more than nothing.
 pub fn check_request_limits(
     max_body_size: Option<&str>,
     timeouts: Option<&RequestTimeouts>,
+    websocket_max_message_size: Option<&str>,
 ) -> Result<RequestLimitSettings, String> {
     let mut settings = RequestLimitSettings::default();
+
+    if let Some(size) = websocket_max_message_size {
+        let bytes =
+            parse_size(size).map_err(|error| format!("websocket_max_message_size: {error}"))?;
+
+        if bytes == 0 {
+            return Err(
+                "websocket_max_message_size must be at least 1 byte; leave it out to say nothing"
+                    .to_owned(),
+            );
+        }
+
+        if bytes > MAX_WEBSOCKET_MESSAGE_SIZE {
+            return Err(format!(
+                "websocket_max_message_size must be less than 4GB, not {size}"
+            ));
+        }
+
+        settings.websocket_max_message_size = Some(bytes);
+    }
 
     if let Some(size) = max_body_size {
         let bytes = parse_size(size).map_err(|error| format!("max_body_size: {error}"))?;
@@ -8396,6 +8455,14 @@ pub const NO_MAX_BODY_SIZE_KEY: &str = "max_body_size is not a key of the serve 
      and the operator caps it as max_body_size in [serve.limits] of the file muructl serve \
      --config names, with --max-body-size or with MURU_SERVE_MAX_BODY_SIZE";
 
+/// What a serve table with a `websocket_max_message_size` key is told
+/// (issue 1171).
+pub const NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY: &str = "websocket_max_message_size is not a key of      the serve table: the application asks for a WebSocket message size as      websocket_max_message_size in its own table or in a requests rule, and the operator caps      it as websocket_max_message_size in [serve.limits] of the file muructl serve --config      names, with --websocket-max-message-size or with MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE";
+
+fn no_websocket_max_message_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY))
+}
+
 fn no_max_body_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(NO_MAX_BODY_SIZE_KEY))
 }
@@ -8485,6 +8552,15 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing, deserialize_with = "no_max_body_size")]
     #[schemars(skip)]
     pub max_body_size: (),
+    /// Not a key (issue 1171): the application asks for a WebSocket
+    /// message size in its own table, and the operator caps it.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "no_websocket_max_message_size"
+    )]
+    #[schemars(skip)]
+    pub websocket_max_message_size: (),
     /// The most the application may have for a request (section 4.6):
     /// caps on what it asks in its own table and its requests rules. A
     /// table of the serve file alone.
@@ -8841,6 +8917,12 @@ pub struct ToolMuru {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send to the release,
+    /// for example 16MB (section 4.18), which the edge enforces, closing
+    /// the socket with 1009 for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
@@ -10431,10 +10513,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     #[test]
     fn a_levels_request_limits_are_parsed_and_must_be_more_than_nothing() {
         assert_eq!(
-            check_request_limits(None, None),
+            check_request_limits(None, None, None),
             Ok(RequestLimitSettings::default())
         );
-        assert!(check_request_limits(None, None).unwrap().is_empty());
+        assert!(check_request_limits(None, None, None).unwrap().is_empty());
 
         let timeouts = RequestTimeouts {
             queue_timeout: Some("2s".to_owned()),
@@ -10443,29 +10525,30 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             response_idle_timeout: Some("250ms".to_owned()),
         };
         assert_eq!(
-            check_request_limits(Some("1MB"), Some(&timeouts)),
+            check_request_limits(Some("1MB"), Some(&timeouts), Some("16MB")),
             Ok(RequestLimitSettings {
                 max_body_size: Some(1024 * 1024),
                 queue_timeout: Some(Duration::from_secs(2)),
                 request_deadline: Some(Duration::from_secs(30)),
                 body_idle_timeout: None,
                 response_idle_timeout: Some(Duration::from_millis(250)),
+                websocket_max_message_size: Some(16 * 1024 * 1024),
             })
         );
 
-        let error = check_request_limits(Some("0"), None).unwrap_err();
+        let error = check_request_limits(Some("0"), None, None).unwrap_err();
         assert!(
             error.starts_with("max_body_size must be at least 1 byte"),
             "{error}"
         );
-        let error = check_request_limits(Some("lots"), None).unwrap_err();
+        let error = check_request_limits(Some("lots"), None, None).unwrap_err();
         assert!(error.starts_with("max_body_size:"), "{error}");
 
         let zero = RequestTimeouts {
             request_deadline: Some("0s".to_owned()),
             ..RequestTimeouts::default()
         };
-        let error = check_request_limits(None, Some(&zero)).unwrap_err();
+        let error = check_request_limits(None, Some(&zero), None).unwrap_err();
         assert!(
             error.starts_with("timeouts.request_deadline must be more than 0"),
             "{error}"
@@ -10475,9 +10558,39 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             queue_timeout: Some("soon".to_owned()),
             ..RequestTimeouts::default()
         };
-        let error = check_request_limits(None, Some(&unreadable)).unwrap_err();
+        let error = check_request_limits(None, Some(&unreadable), None).unwrap_err();
         assert!(error.starts_with("timeouts.queue_timeout:"), "{error}");
         assert!(toml::from_str::<Host>("timeouts = { deadline = '1s' }").is_err());
+
+        // Issue 1171: a WebSocket message size is at least a byte and
+        // no more than a worker can declare.
+
+        for (size, message) in [
+            ("0", "websocket_max_message_size must be at least 1 byte"),
+            ("4GB", "websocket_max_message_size must be less than 4GB"),
+            ("big", "websocket_max_message_size:"),
+        ] {
+            let error = check_request_limits(None, None, Some(size)).unwrap_err();
+            assert!(error.starts_with(message), "{error}");
+        }
+
+        // It is a key of a rule, a release and a limits table, and of
+        // no mount, group or serve table.
+
+        assert!(
+            toml::from_str::<RequestRule>("paths = ['/a']\nwebsocket_max_message_size = '2MB'")
+                .is_ok()
+        );
+        assert!(toml::from_str::<RequestCaps>("websocket_max_message_size = '2MB'").is_ok());
+        assert!(toml::from_str::<Group>("websocket_max_message_size = '2MB'").is_err());
+        assert!(toml::from_str::<Mount>("websocket_max_message_size = '2MB'").is_err());
+        let refused = toml::from_str::<ServeSettings>("websocket_max_message_size = '2MB'");
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("websocket_max_message_size in [serve.limits]")
+        );
     }
 
     #[test]

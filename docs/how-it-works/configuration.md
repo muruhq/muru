@@ -206,7 +206,7 @@ $ muructl deployment show --app shop --effective
 ## Caps and defaults
 
 The application asks for what a request may do, and the operator caps
-what it may ask. Five limits work this way, the same under `muructl
+what it may ask. Six limits work this way, the same under `muructl
 run`, `muructl serve` and the daemon:
 
 | Limit | Where the application asks for nothing | The most it may have, where the operator sets no cap |
@@ -216,18 +216,19 @@ run`, `muructl serve` and the daemon:
 | `queue_timeout` | 5s | 30s |
 | `body_idle_timeout` | 60s | 5m |
 | `response_idle_timeout` | 60s | 5m |
+| `websocket_max_message_size` | 1MB | 64MB |
 
 The application asks in its `[tool.muru]` table, in a
 [`[[tool.muru.requests]]` rule](../howto/request-settings.md) and, for
 `queue_timeout`, in a [worker group](../howto/worker-groups.md). The
-operator caps in a `limits` table, with the same five keys, or with an
+operator caps in a `limits` table, with the same six keys, or with an
 option:
 
 | The operator's | Caps |
 | --- | --- |
-| `--max-body-size` and `--timeout` | a `muructl run` or a `muructl serve` |
+| `--max-body-size`, `--websocket-max-message-size` and `--timeout` | a `muructl run` or a `muructl serve` |
 | `[run.limits]` in `muru.local.toml` | a `muructl run` on one machine |
-| `[serve.limits]` in the serve file, `MURU_SERVE_MAX_BODY_SIZE`, `MURU_SERVE_TIMEOUT` | a `muructl serve` |
+| `[serve.limits]` in the serve file, `MURU_SERVE_MAX_BODY_SIZE`, `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE`, `MURU_SERVE_TIMEOUT` | a `muructl serve` |
 | the daemon's `[limits]` | every request of the node |
 | a virtual host's `limits` | the host's requests |
 | `[app.NAME.limits]` in an applied file, `muructl app set NAME --limit` | the application's requests, for every release of it |

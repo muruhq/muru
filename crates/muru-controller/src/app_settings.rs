@@ -87,12 +87,13 @@ pub struct AppSettings {
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
-pub const LIMITS: [&str; 5] = [
+pub const LIMITS: [&str; 6] = [
     "max_body_size",
     "queue_timeout",
     "request_deadline",
     "body_idle_timeout",
     "response_idle_timeout",
+    "websocket_max_message_size",
 ];
 
 /// The host timeouts an application sets, by their key in a `timeouts`
@@ -225,12 +226,13 @@ impl AppSettings {
             request_deadline_ms: limit("request_deadline"),
             body_idle_timeout_ms: limit("body_idle_timeout"),
             response_idle_timeout_ms: limit("response_idle_timeout"),
+            websocket_max_message_size: limit("websocket_max_message_size"),
         }
     }
 
     /// A cap as a table writes it: a size, or a duration.
     fn limit_text(key: &str, value: u64) -> String {
-        if key == "max_body_size" {
+        if key == "max_body_size" || key == "websocket_max_message_size" {
             muru_config::format_size(value)
         } else {
             duration(value)
@@ -366,6 +368,7 @@ impl AppSettings {
                         ms(caps.request_deadline),
                         ms(caps.body_idle_timeout),
                         ms(caps.response_idle_timeout),
+                        caps.websocket_max_message_size,
                     ])
                     .filter_map(|(key, value)| Some(((*key).to_owned(), value?)))
                     .collect()
@@ -424,6 +427,7 @@ impl AppSettings {
             request_deadline: limit("request_deadline"),
             body_idle_timeout: limit("body_idle_timeout"),
             response_idle_timeout: limit("response_idle_timeout"),
+            websocket_max_message_size: limit("websocket_max_message_size"),
         });
     }
 

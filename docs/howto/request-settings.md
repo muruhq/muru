@@ -38,6 +38,7 @@ for a deadline unless the operator sets others, so the 2GB here needs
 | Key | Sets |
 | --- | --- |
 | `max_body_size` | the largest request body |
+| `websocket_max_message_size` | the largest message a client may send on a [WebSocket](asgi.md#websockets) |
 | `timeouts` | `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md) describes |
 | `upload`, `precheck`, `max_file_size`, `max_files`, `hash` | that the edge receives the body and stores its files, as [uploads](uploads.md) describes |
 | `compression` | the [compression](compression.md) of the responses: `enabled`, `encodings`, `min_size`, `types`, `level` |
@@ -112,7 +113,8 @@ max_body_size = "200MB"
 A request for `/api/imports/csv` may carry 200MB, from the longer path,
 and has 30 seconds, from the only rule that sets a deadline.
 
-The keys of `timeouts` and of `compression` are taken one at a time.
+`max_body_size`, `websocket_max_message_size` and the keys of `timeouts`
+and of `compression` are taken one at a time.
 The upload keys go together, from the first rule that covers the
 request and sets `upload`, and `response_headers` is one table, from the
 first rule that has it.
@@ -124,7 +126,8 @@ could order them: their keys go in one rule.
 
 The operator has settings of the same kinds. For a request:
 
-- `max_body_size` and each timeout is the rule's, then the release's,
+- `max_body_size`, `websocket_max_message_size` and each timeout is the
+  rule's, then the release's,
   then the default, lowered to the operator's
   [caps](timeouts.md#the-operators-caps): the `limits` of the route, the
   application and the virtual host, and the daemon's `[limits]`, or the

@@ -455,6 +455,10 @@ fn workers(
     writer.whole("requests", !table.requests.is_empty());
     writer.whole("logging", table.logging.is_some());
     writer.whole("max_body_size", table.max_body_size.is_some());
+    writer.whole(
+        "websocket_max_message_size",
+        table.websocket_max_message_size.is_some(),
+    );
     writer.whole("error_pages", !table.error_pages.is_empty());
     writer.whole("error_override", table.error_override.is_some());
     writer.whole("maintenance", table.maintenance.is_some());
@@ -565,6 +569,7 @@ fn workers(
         ),
         timeouts: (timeouts != muru_config::Timeouts::default()).then_some(timeouts),
         max_body_size: table.max_body_size,
+        websocket_max_message_size: table.websocket_max_message_size,
         memory: (memory != muru_config::Memory::default()).then_some(memory),
         env,
         accel_redirect: writer.one(

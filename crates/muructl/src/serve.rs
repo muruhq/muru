@@ -136,6 +136,13 @@ pub struct ServeArgs {
     #[arg(long, value_name = "SIZE")]
     max_body_size: Option<String>,
 
+    /// The largest WebSocket message the application may ask for a
+    /// client to send (default 64MB): a cap on the
+    /// websocket_max_message_size of its settings and its requests
+    /// rules. A socket takes 1MB where it asks for nothing.
+    #[arg(long, value_name = "SIZE")]
+    websocket_max_message_size: Option<String>,
+
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
     max_requests: Option<String>,
@@ -344,6 +351,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("name", Kind::Text),
     ("timeout", Kind::List),
     ("max_body_size", Kind::Text),
+    ("websocket_max_message_size", Kind::Text),
     ("max_requests", Kind::Text),
     ("max_lifetime", Kind::Text),
     ("max_surge", Kind::Text),
@@ -535,6 +543,10 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
     text("hooks", &args.hooks);
     text("name", &args.name);
     text("max_body_size", &args.max_body_size);
+    text(
+        "websocket_max_message_size",
+        &args.websocket_max_message_size,
+    );
     text("max_requests", &args.max_requests);
     text("max_lifetime", &args.max_lifetime);
     text("max_surge", &args.max_surge);
@@ -950,7 +962,7 @@ fn below_flags(
 
         // Section 4.6: the operator's caps on what the application may
         // ask, which the options and the variables that set a cap lie
-        // over: max_body_size, and the four request timeouts by the
+        // over: the two sizes, and the four request timeouts by the
         // names --timeout gives them.
 
         if let Some(limits) = &file.serve.limits {
@@ -964,7 +976,7 @@ fn below_flags(
                 {
                     Some((name, _)) => timeouts.push(format!("{name}={value}")),
                     None => {
-                        layer.insert("max_body_size", Value::Text(value.to_owned()));
+                        layer.insert(key, Value::Text(value.to_owned()));
                     }
                 }
             }
@@ -1440,6 +1452,7 @@ fn prepare(
         ("preload", "--preload"),
         ("hooks", "--hooks"),
         ("max_body_size", "--max-body-size"),
+        ("websocket_max_message_size", "--websocket-max-message-size"),
         ("max_requests", "--max-requests"),
         ("max_lifetime", "--max-lifetime"),
         ("max_surge", "--max-surge"),

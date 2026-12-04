@@ -248,6 +248,7 @@ pub(crate) async fn relay(relay: Relay) {
         WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
 
     let mut closing = Closing::default();
+    let mut pieces = frame::Pieces::default();
     let mut intact = true;
     let mut last_activity = Instant::now();
     let mut ping = tokio::time::interval(limits.websocket_ping_interval);
@@ -318,15 +319,22 @@ pub(crate) async fn relay(relay: Relay) {
             }
             Ok(Step::Worker(next)) => match next {
                 Ok(Some(next)) if next.kind == kind::MESSAGE => {
-                    let size = next.payload.len() as u64;
+                    // A message larger than one frame carries comes in
+                    // pieces, and goes on once whole.
 
-                    let message = if next.flags & flag::TEXT != 0 {
-                        match std::str::from_utf8(&next.payload) {
+                    let Some((flags, payload)) = pieces.take(next) else {
+                        continue;
+                    };
+
+                    let size = payload.len() as u64;
+
+                    let message = if flags & flag::TEXT != 0 {
+                        match std::str::from_utf8(&payload) {
                             Ok(text) => Message::Text(text.into()),
-                            Err(_) => Message::Binary(next.payload),
+                            Err(_) => Message::Binary(payload),
                         }
                     } else {
-                        Message::Binary(next.payload)
+                        Message::Binary(payload)
                     };
 
                     if closing.stream_done {
@@ -461,7 +469,7 @@ where
                 return Ok(None);
             }
 
-            frame::write(writer, kind::MESSAGE, flag::TEXT, payload)
+            frame::write_message(writer, flag::TEXT, payload)
                 .await
                 .map_err(|_| ())?;
             Ok(Some(size))
@@ -473,7 +481,7 @@ where
                 return Ok(None);
             }
 
-            frame::write(writer, kind::MESSAGE, 0, data)
+            frame::write_message(writer, 0, data)
                 .await
                 .map_err(|_| ())?;
             Ok(Some(size))

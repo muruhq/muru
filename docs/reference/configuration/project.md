@@ -62,6 +62,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` | `false` | Trace the application with wrapture: `true` to use the configuration wrapture finds itself, or a table naming the file. The project's environment needs the wrapture package. |
 | `tracing_middleware` | boolean | `false` | Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
 | `vars` | table of strings or tables, {ref}`[tool.muru.vars.NAME] <config-project-tool-muru-vars-name>` |  | Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret. |
+| `websocket_max_message_size` | string | `"1MB"` | The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more. |
 
 (config-project-tool-muru-build)=
 ## `[tool.muru.build]`
@@ -367,6 +368,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `response_headers` | table, {ref}`[tool.muru.requests.response_headers] <config-project-tool-muru-requests-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
 | `timeouts` | table, {ref}`[tool.muru.requests.timeouts] <config-project-tool-muru-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
+| `websocket_max_message_size` | string | the release's | The largest WebSocket message a client may send on a socket the rule covers, for example 16MB. |
 
 (config-project-tool-muru-requests-compression)=
 ## `[tool.muru.requests.compression]`

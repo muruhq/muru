@@ -318,6 +318,9 @@ pub struct ServedLimits {
     /// How long a worker may pause mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_idle_timeout_ms: Option<u64>,
+    /// The largest WebSocket message a client may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_max_message_size: Option<u64>,
 }
 
 impl ServedLimits {
@@ -338,6 +341,7 @@ impl ServedLimits {
             request_deadline_ms: millis(settings.request_deadline),
             body_idle_timeout_ms: millis(settings.body_idle_timeout),
             response_idle_timeout_ms: millis(settings.response_idle_timeout),
+            websocket_max_message_size: settings.websocket_max_message_size,
         }
     }
 
@@ -350,12 +354,19 @@ impl ServedLimits {
             request_deadline_ms: self.request_deadline_ms.unwrap_or(0),
             body_idle_timeout_ms: self.body_idle_timeout_ms.unwrap_or(0),
             response_idle_timeout_ms: self.response_idle_timeout_ms.unwrap_or(0),
+            websocket_max_message_size: self.websocket_max_message_size.unwrap_or(0),
         })
     }
 
     /// The largest body as a table writes it.
     pub fn max_body_size_text(&self) -> Option<String> {
         self.max_body_size.map(muru_config::format_size)
+    }
+
+    /// The largest WebSocket message as a table writes it.
+    pub fn websocket_size_text(&self) -> Option<String> {
+        self.websocket_max_message_size
+            .map(muru_config::format_size)
     }
 
     /// The request timeouts by the key a `timeouts` table gives each,
@@ -396,6 +407,10 @@ impl ServedLimits {
             .max_body_size_text()
             .map(|size| format!("max_body_size {size}"))
             .into_iter()
+            .chain(
+                self.websocket_size_text()
+                    .map(|size| format!("websocket_max_message_size {size}")),
+            )
             .collect();
         parts.extend(
             self.timeouts()

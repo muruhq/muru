@@ -4365,8 +4365,11 @@ pub fn resolve_declared(
     // Section 4.6: the limits the release sets on the requests it
     // serves, which no deploy flag carries.
 
-    let served =
-        muru_config::check_served_limits(table.max_body_size.as_deref(), table.timeouts.as_ref())?;
+    let served = muru_config::check_served_limits(
+        table.max_body_size.as_deref(),
+        table.timeouts.as_ref(),
+        table.websocket_max_message_size.as_deref(),
+    )?;
 
     let tables = Tables {
         limits: (!served.is_empty()).then_some(served),
@@ -4465,6 +4468,7 @@ fn resolve_settings(
         None => muru_config::check_served_limits(
             table.max_body_size.as_deref(),
             table.timeouts.as_ref(),
+            table.websocket_max_message_size.as_deref(),
         )?,
     };
 
@@ -4628,6 +4632,7 @@ fn resolve_settings(
                 queue_timeout: own.queue_timeout.clone(),
                 ..Default::default()
             }),
+            None,
         )
         .map_err(|error| format!("worker group {name}: {error}"))?;
 
@@ -6109,6 +6114,11 @@ pub(crate) fn served_settings(limits: &crate::model::ServedLimits) -> Vec<(Strin
         .into_iter()
         .chain(
             limits
+                .websocket_size_text()
+                .map(|size| ("websocket_max_message_size".to_owned(), size)),
+        )
+        .chain(
+            limits
                 .timeouts()
                 .into_iter()
                 .map(|(key, value)| (format!("timeouts.{key}"), value)),
@@ -6231,7 +6241,7 @@ pub fn route_layers(store: &Store, document: &Document, node: &muru_edge::Limits
             (
                 serving
                     .as_ref()
-                    .map_or([None; 5], |(limits, _)| caps::stated(limits)),
+                    .map_or([None; caps::COUNT], |(limits, _)| caps::stated(limits)),
                 serving
                     .as_ref()
                     .map(|(_, id)| format!("release {}@{id}", route.app))
@@ -6243,7 +6253,8 @@ pub fn route_layers(store: &Store, document: &Document, node: &muru_edge::Limits
                     },
                     caps::Level {
                         name: format!("application {}'s limits", route.app),
-                        caps: app.map_or([None; 5], |app| caps::stated(&app.settings.cap())),
+                        caps: app
+                            .map_or([None; caps::COUNT], |app| caps::stated(&app.settings.cap())),
                     },
                     caps::Level {
                         name: format!("host {}'s limits", route.host),
@@ -6767,6 +6778,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             ..muru_config::Timeouts::default()
         }),
         max_body_size: None,
+        websocket_max_message_size: None,
         memory: match memory_given {
             true => Some(muru_config::Memory {
                 measure: parse_optional(&request.memory_measure)
@@ -7590,6 +7602,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             memory: spec.memory.instance_table(),
             stop_signal: http.stop_signal.clone(),
             max_body_size: spec.limits.max_body_size_text(),
+            websocket_max_message_size: spec.limits.websocket_size_text(),
             timeouts: with_served(
                 Some(muru_config::Timeouts {
                     shutdown_timeout: Some(format_ms(spec.timeouts.shutdown_timeout_ms)),
@@ -7717,6 +7730,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         max_surge: Some(spec.max_surge),
         max_unavailable: Some(spec.max_unavailable),
         max_body_size: spec.limits.max_body_size_text(),
+        websocket_max_message_size: spec.limits.websocket_size_text(),
         timeouts: with_served(
             (spec.timeouts != crate::model::WorkerTimeouts::default()).then(|| {
                 muru_config::Timeouts {

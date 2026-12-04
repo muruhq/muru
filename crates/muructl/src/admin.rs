@@ -7506,7 +7506,7 @@ pub struct AppSetArgs {
     service: Vec<(String, String, String)>,
 
     /// Cap what the application may ask for a request, as KEY=VALUE:
-    /// max_body_size as a size, and queue_timeout, request_deadline,
+    /// max_body_size and websocket_max_message_size as sizes, and queue_timeout, request_deadline,
     /// body_idle_timeout and response_idle_timeout as durations, for
     /// example max_body_size=50MB. The cap bounds the releases that
     /// serve, with no new release. Repeatable.
@@ -7612,8 +7612,8 @@ impl AppSetArgs {
 }
 
 /// Parse KEY=VALUE for --limit: a cap of an application's `limits`, a
-/// size in bytes for max_body_size and a duration in milliseconds for
-/// the timeouts.
+/// size in bytes for max_body_size and websocket_max_message_size and a
+/// duration in milliseconds for the timeouts.
 fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
     let keys = muru_controller::app_settings::LIMITS;
     let (key, value) = text
@@ -7625,7 +7625,7 @@ fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
         return Err(format!("{key:?} is not a limit: {}", keys.join(", ")));
     }
 
-    let number = if key == "max_body_size" {
+    let number = if key == "max_body_size" || key == "websocket_max_message_size" {
         muru_config::parse_size(value)?
     } else {
         muru_config::parse_duration(value)?.as_millis() as u64

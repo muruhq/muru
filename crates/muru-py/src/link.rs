@@ -43,8 +43,10 @@ use crate::wsgi::{self, Outgoing};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The largest WebSocket message the worker declares it takes (section
-/// 5.6); the edge closes a socket with 1009 for more.
-const MAX_MESSAGE_SIZE: u32 = 1024 * 1024;
+/// 5.6): any the edge lets through, since the limit is the edge's to
+/// enforce for each path (section 4.18), closing a socket with 1009 for
+/// more, and a message larger than a frame crosses the link in pieces.
+const MAX_MESSAGE_SIZE: u32 = u32::MAX;
 
 /// Flush settings from section 5.4, fixed for the spike.
 const COALESCE_MIN_BYTES: usize = 16 * 1024;
@@ -1919,6 +1921,7 @@ async fn handle_websocket(
 
     let mut draining = shared.draining();
     let mut drained = false;
+    let mut pieces = frame::Pieces::default();
 
     let read_side = async {
         channel.deliver_connect().await;
@@ -1971,8 +1974,11 @@ async fn handle_websocket(
 
             match next.kind {
                 kind::MESSAGE => {
-                    let text = next.flags & flag::TEXT != 0;
-                    channel.deliver_message(next.payload, text).await;
+                    if let Some((flags, payload)) = pieces.take(next) {
+                        channel
+                            .deliver_message(payload, flags & flag::TEXT != 0)
+                            .await;
+                    }
                 }
                 kind::CLOSE => {
                     let close = pb::Close::decode(next.payload).unwrap_or_default();
@@ -2537,7 +2543,7 @@ async fn write_response_after(
             Some(Some(Outgoing::Message { data, text })) => {
                 if upgraded {
                     let flags = if text { flag::TEXT } else { 0 };
-                    frame::write(writer, kind::MESSAGE, flags, data).await?;
+                    frame::write_message(writer, flags, data).await?;
                 }
             }
             Some(Some(Outgoing::Trailers(_))) => {

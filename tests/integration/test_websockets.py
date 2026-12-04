@@ -8,6 +8,7 @@ application chose.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import socket
@@ -142,6 +143,86 @@ def test_message_over_the_limit_closes_with_1009(server: support.Server) -> None
 
     assert closed.value.rcvd is not None
     assert closed.value.rcvd.code == 1009
+
+
+def test_a_rule_asks_for_larger_messages_under_the_operators_cap(tmp_path: Path) -> None:
+    # Issue 1171: the project asks for a WebSocket message size, for the
+    # whole release and for some paths, and the run's option caps it.
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text((support.FIXTURES / "plain_asgi.py").read_text())
+    (project / "pyproject.toml").write_text(
+        "[tool.muru]\nentrypoint = 'app:application'\n"
+        "websocket_max_message_size = '64KB'\n\n"
+        "[[tool.muru.requests]]\npaths = ['/ws/echo']\n"
+        "websocket_max_message_size = '6MB'\n"
+    )
+
+    def refused(socket_: ClientConnection, size: int) -> int:
+        # The close frame is read as it arrives, and the client then
+        # hangs up, where waiting for the edge to end the connection
+        # takes 20 seconds (issue 1187).
+
+        with contextlib.suppress(ConnectionClosed):
+            socket_.send(b"x" * size)
+
+        deadline = time.monotonic() + 10
+
+        while socket_.protocol.close_rcvd is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert socket_.protocol.close_rcvd is not None
+        socket_.socket.shutdown(socket.SHUT_RDWR)
+        return socket_.protocol.close_rcvd.code
+
+    instance = support.start(str(project), workers=1, threads=None, chdir=None)
+
+    try:
+        # The rule's paths take 6MB, more than one frame of the worker
+        # link carries, in both directions, and 1009 over it.
+
+        with open_socket(instance, "/ws/echo", max_size=None) as socket_:
+            message = bytes(range(256)) * (5 * 4096)
+            socket_.send(message)
+            assert socket_.recv() == message
+            text = "y" * (5 * 1024 * 1024)
+            socket_.send(text)
+            assert socket_.recv() == text
+            assert refused(socket_, 6 * 1024 * 1024 + 1) == 1009
+
+        # Another path has what the release asks.
+
+        with open_socket(instance, "/ws/small", max_size=None) as socket_:
+            socket_.send(b"s" * (64 * 1024))
+            assert len(socket_.recv()) == 64 * 1024
+            assert refused(socket_, 64 * 1024 + 1) == 1009
+    finally:
+        instance.stop()
+
+    # The option is a cap: it lowers what the rule asks, which the
+    # start says, and leaves the release's smaller size alone.
+
+    capped = support.start(
+        str(project),
+        workers=1,
+        threads=None,
+        chdir=None,
+        args=["--websocket-max-message-size", "1MB"],
+    )
+
+    try:
+        assert (
+            "warning: /ws/echo asks for websocket_max_message_size 6MB; lowered to the cap of 1MB "
+            "(raise it with --websocket-max-message-size" in capped.log()
+        )
+
+        with open_socket(capped, "/ws/echo", max_size=None) as socket_:
+            socket_.send(b"z" * (1024 * 1024))
+            assert len(socket_.recv()) == 1024 * 1024
+            assert refused(socket_, 1024 * 1024 + 1) == 1009
+    finally:
+        capped.stop()
 
 
 def test_client_vanishing_is_a_1006_disconnect(server: support.Server) -> None:

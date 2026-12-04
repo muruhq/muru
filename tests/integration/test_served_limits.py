@@ -76,6 +76,7 @@ python = '{sys.executable}'
 entrypoint = 'plain_wsgi:application'
 processes = 1
 max_body_size = "2KB"
+websocket_max_message_size = "2MB"
 timeouts = {{ request_deadline = "1s" }}
 
 [app.echo.release.r1.groups.slow]
@@ -97,7 +98,12 @@ max_body_size = "1MB"
 
 [host.site]
 names = ["site.test"]
-limits = {{ max_body_size = "8KB", request_deadline = "30s", queue_timeout = "3s" }}
+
+[host.site.limits]
+max_body_size = "8KB"
+request_deadline = "30s"
+queue_timeout = "3s"
+websocket_max_message_size = "1MB"
 
 [[route]]
 host = "site"
@@ -141,6 +147,8 @@ limits = {{ max_body_size = "1MB" }}
     lowered = [
         "/up /echo asks for max_body_size 1MB; lowered to the cap of 8KB (host site's limits)",
         "group slow asks for queue_timeout 4s; lowered to the cap of 3s (host site's limits)",
+        "the release asks for websocket_max_message_size 2MB; lowered to the cap of 1MB (host "
+        "site's limits)",
     ]
 
     for line in [
@@ -154,6 +162,9 @@ limits = {{ max_body_size = "1MB" }}
         "route site /: timeouts.queue_timeout = 3s (default 5s; lowered to the cap of host "
         "site's limits)",
         "route site /up: max_body_size = 2KB (release echo@r1)",
+        "echo@r1: websocket_max_message_size = 2MB (the release)",
+        "route site /: websocket_max_message_size = 1MB (release echo@r1 asks 2MB; lowered to the "
+        "cap of host site's limits)",
         *(f"echo@r1: {line}" for line in lowered),
     ]:
         assert line in effective, f"{line!r} missing from:\n{effective}"

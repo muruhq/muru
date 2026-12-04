@@ -814,6 +814,7 @@ fn cap_notes(args: &crate::RunArgs, resolved: &crate::Resolved, serve: bool) -> 
             let set = match (from[index], serve, index) {
                 (None, _, _) => DEFAULT,
                 (Some(_), true, 0) => "max_body_size above",
+                (Some(_), true, 5) => "websocket_max_message_size above",
                 (Some(_), true, _) => "timeout above",
                 (Some(from), false, _) => from,
             };

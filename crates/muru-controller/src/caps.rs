@@ -13,22 +13,25 @@ use std::time::Duration;
 
 use crate::model::{ReleaseSpec, ServedLimits};
 
-/// The five limits, by the key a release's table gives each.
-pub const KEYS: [&str; 5] = [
+/// How many limits there are.
+pub const COUNT: usize = 6;
+
+/// The limits, by the key a release's table gives each.
+pub const KEYS: [&str; COUNT] = [
     "max_body_size",
     "timeouts.queue_timeout",
     "timeouts.request_deadline",
     "timeouts.body_idle_timeout",
     "timeouts.response_idle_timeout",
+    "websocket_max_message_size",
 ];
 
-/// The five limits as numbers, in the order of `KEYS`: the size in
-/// bytes and the timeouts in milliseconds.
-pub type Values = [u64; 5];
+/// The limits as numbers, in the order of `KEYS`: the sizes in bytes
+/// and the timeouts in milliseconds.
+pub type Values = [u64; COUNT];
 
-/// What one level states of the five limits, none where it says
-/// nothing.
-pub type Stated = [Option<u64>; 5];
+/// What one level states of the limits, none where it says nothing.
+pub type Stated = [Option<u64>; COUNT];
 
 /// A level's limits as numbers.
 pub fn stated(limits: &ServedLimits) -> Stated {
@@ -38,6 +41,7 @@ pub fn stated(limits: &ServedLimits) -> Stated {
         limits.request_deadline_ms,
         limits.body_idle_timeout_ms,
         limits.response_idle_timeout_ms,
+        limits.websocket_max_message_size,
     ]
 }
 
@@ -51,6 +55,7 @@ pub fn values(values: &muru_edge::RequestValues) -> Values {
         ms(values.request_deadline),
         ms(values.body_idle_timeout),
         ms(values.response_idle_timeout),
+        values.websocket_max_message_size,
     ]
 }
 
@@ -59,10 +64,10 @@ pub fn defaults() -> Values {
     values(&muru_edge::RequestValues::DEFAULTS)
 }
 
-/// A value as a table writes it: a size for the first key, a duration
-/// for the others.
+/// A value as a table writes it: a size for the first key and the
+/// last, a duration for the others.
 pub fn text(index: usize, value: u64) -> String {
-    if index == 0 {
+    if index == 0 || index == COUNT - 1 {
         muru_config::format_size(value)
     } else {
         muru_config::format_duration(Duration::from_millis(value))
@@ -90,7 +95,7 @@ pub struct Context {
     pub node: Values,
     /// What a message calls the node's cap on each limit: the daemon's
     /// table, or the option that raises it for a run or a serve.
-    pub node_names: [String; 5],
+    pub node_names: [String; COUNT],
 }
 
 /// A limit as worked out.
@@ -236,7 +241,7 @@ pub fn contexts(store: &crate::store::Store, app: &str, node: &muru_edge::Limits
         name: format!("application {app}'s limits"),
         caps: store
             .app(app)
-            .map_or([None; 5], |app| stated(&app.settings.cap())),
+            .map_or([None; COUNT], |app| stated(&app.settings.cap())),
     };
     let hosts: std::collections::BTreeMap<_, _> =
         store.hosts().unwrap_or_default().into_iter().collect();
@@ -290,7 +295,7 @@ mod tests {
     const MB: u64 = 1024 * 1024;
 
     fn body(size: u64) -> Stated {
-        [Some(size * MB), None, None, None, None]
+        [Some(size * MB), None, None, None, None, None]
     }
 
     #[test]
@@ -340,7 +345,7 @@ mod tests {
         let asks = [
             Ask {
                 who: "the release".to_owned(),
-                asked: [Some(5 * MB), None, Some(3_600_000), None, None],
+                asked: [Some(5 * MB), None, Some(3_600_000), None, None, None],
             },
             Ask {
                 who: "/uploads".to_owned(),

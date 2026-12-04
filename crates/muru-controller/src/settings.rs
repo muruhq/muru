@@ -846,10 +846,18 @@ fn limits_from(document: &muru_config::Document) -> Result<muru_edge::Limits, St
         }
     }
 
-    // Section 4.6: the five limits an application may ask for are the
+    // Section 4.6: the limits an application may ask for are the
     // node's caps here, over the built-in ones.
 
     let mut caps = muru_edge::RequestValues::CAPS;
+
+    if let Some(size) =
+        muru_config::check_request_limits(None, None, table.websocket_max_message_size.as_deref())
+            .map_err(|error| format!("[limits] {error}"))?
+            .websocket_max_message_size
+    {
+        caps.websocket_max_message_size = size;
+    }
 
     if let Some(size) = &table.max_body_size {
         caps.max_body_size = muru_config::parse_size(size)?;
