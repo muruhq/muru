@@ -75,7 +75,9 @@ own `[serve]` table.
 
 `muructl run --print-config` prints the settings the run would use and
 exits: the application's settings, then the `[run]` table, each with
-where it came from, in the shape of the project's file. It ends with the
+where it came from, in the shape of the project's file. A relative path
+the run reads for the project, such as `data_dir` or `env_file`, is
+shown as the absolute path it names. It ends with the
 interpreter the run would use, and an interpreter the run could not use
 is refused here as the run would refuse it.
 
@@ -229,12 +231,13 @@ the environment `muructl run` was started with, or what a [clean
 environment](#a-clean-environment) lets through of it. The file is read
 when the run starts, so a change to it takes a restart.
 
-`muructl run --print-config` shows the file as the layer it came from
-and names the variables it sets, without their values:
+`muructl run --print-config` shows the file as the layer it came from,
+as the absolute path it names, and names the variables it sets, without
+their values:
 
 ```text
 [run]
-env_file = ".env"    # [run] in ./muru.local.toml
+env_file = "/home/me/shop/.env"    # [run] in ./muru.local.toml
 ...
 
 # .env sets DEBUG, DATABASE_URL, SECRET_KEY. Over [tool.muru.env]: DEBUG.

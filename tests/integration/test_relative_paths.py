@@ -297,6 +297,43 @@ def test_a_serve_location_is_taken_from_the_directory_the_command_runs_in(
     assert f"{name} =" not in shown.stdout, shown.stdout
 
 
+def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: Path) -> None:
+    # Issue 1170: what the path names, whether a flag or a key gave it,
+    # with a part of the data directory from the data directory and a
+    # request for an interpreter as written.
+
+    here = project / "proj"
+
+    with (here / "pyproject.toml").open("a") as file:
+        file.write('\n[tool.muru.run]\ndata_dir = "var"\nreload_dirs = ["lib"]\n')
+        file.write('\n[tool.muru.serve]\ndata_dir = "var"\nmedia_dir = "m"\n')
+
+    (here / ".env").write_text("")
+    ran = run(project, "run", "proj", "--python", "python3", "--env-file", ".env", "--print-config")
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+    for line in (
+        'python = "python3"',
+        f'env_file = "{here / ".env"}"',
+        f'data_dir = "{here / "var"}"',
+        f'reload_dirs = ["{here / "lib"}"]',
+    ):
+        assert line in ran.stdout, ran.stdout
+
+    served = run(
+        project, "serve", "--chdir", "proj", "--python", "venv/bin/python", "--print-config"
+    )
+    assert served.returncode == 0, served.stdout + served.stderr
+
+    for line in (
+        f'python = "{here / "venv" / "bin" / "python"}"',
+        f'data_dir = "{here / "var"}"',
+        f'media_dir = "{here / "var" / "m"}"',
+        f'static_dir = "{here / "staticfiles"}"',
+    ):
+        assert line in served.stdout, served.stdout
+
+
 @pytest.mark.parametrize("name", ["run_dir", "runtime_dir"])
 def test_the_serve_table_takes_no_run_or_runtime_directory(project: Path, name: str) -> None:
     setting, variables = serve_setting(project, "key", name, "/somewhere")

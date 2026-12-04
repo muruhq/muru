@@ -272,6 +272,11 @@ access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.to
 # The runtime directory is /opt/muru (the build record /app/.venv/muru.build.toml).
 ```
 
+A relative path serve reads for the project, such as `data_dir`,
+`static_dir` or a `python` path, is shown as the absolute path it names,
+and a relative `media_dir` or `uploads_dir` as the directory in the data
+directory.
+
 The run and runtime directories are set where the container is
 started, with `--run-dir` and `--runtime-dir` or `MURU_SERVE_RUN_DIR`
 and `MURU_SERVE_RUNTIME_DIR`, and are not keys of the serve table. The
