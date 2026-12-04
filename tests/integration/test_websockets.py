@@ -8,7 +8,6 @@ application chose.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 import socket
@@ -145,6 +144,22 @@ def test_message_over_the_limit_closes_with_1009(server: support.Server) -> None
     assert closed.value.rcvd.code == 1009
 
 
+def test_the_edge_hangs_up_once_its_close_is_answered(server: support.Server) -> None:
+    # Issue 1187: a client that answers the edge's close frame and then
+    # waits for the edge to end the connection does not wait long.
+
+    started = time.monotonic()
+
+    with open_socket(server, "/ws/echo", max_size=None) as socket_:
+        with pytest.raises(ConnectionClosed) as closed:
+            socket_.send("x" * (1024 * 1024 + 1))
+            socket_.recv()
+
+    assert closed.value.rcvd is not None
+    assert closed.value.rcvd.code == 1009
+    assert time.monotonic() - started < 5
+
+
 def test_a_rule_asks_for_larger_messages_under_the_operators_cap(tmp_path: Path) -> None:
     # Issue 1171: the project asks for a WebSocket message size, for the
     # whole release and for some paths, and the run's option caps it.
@@ -160,21 +175,14 @@ def test_a_rule_asks_for_larger_messages_under_the_operators_cap(tmp_path: Path)
     )
 
     def refused(socket_: ClientConnection, size: int) -> int:
-        # The close frame is read as it arrives, and the client then
-        # hangs up, where waiting for the edge to end the connection
-        # takes 20 seconds (issue 1187).
+        # The edge may close while the message is still being sent.
 
-        with contextlib.suppress(ConnectionClosed):
+        with pytest.raises(ConnectionClosed) as closed:
             socket_.send(b"x" * size)
+            socket_.recv()
 
-        deadline = time.monotonic() + 10
-
-        while socket_.protocol.close_rcvd is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-
-        assert socket_.protocol.close_rcvd is not None
-        socket_.socket.shutdown(socket.SHUT_RDWR)
-        return socket_.protocol.close_rcvd.code
+        assert closed.value.rcvd is not None
+        return closed.value.rcvd.code
 
     instance = support.start(str(project), workers=1, threads=None, chdir=None)
 

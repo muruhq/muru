@@ -6,7 +6,9 @@
 //! message is one MESSAGE frame and each end of the socket one CLOSE frame.
 //! Masking, fragment reassembly, pings and pongs never reach the worker.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use muru_proto::frame::{self, flag, kind};
 use muru_proto::worker::v1 as pb;
 use prost::Message as _;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -244,8 +246,12 @@ pub(crate) async fn relay(relay: Relay) {
     let config = WebSocketConfig::default()
         .max_message_size(Some(limits.websocket_max_message_size))
         .max_frame_size(Some(limits.websocket_max_message_size));
-    let mut socket =
-        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config)).await;
+    let mut socket = WebSocketStream::from_raw_socket(
+        Watched::new(TokioIo::new(upgraded)),
+        Role::Server,
+        Some(config),
+    )
+    .await;
 
     let mut closing = Closing::default();
     let mut pieces = frame::Pieces::default();
@@ -415,8 +421,9 @@ pub(crate) async fn relay(relay: Relay) {
 
     // Dropping a socket with bytes unread resets the connection, and a reset
     // discards the close frame queued before it at the client. What the
-    // client is still sending is read away first, until it hangs up on
-    // seeing the close frame or the time allowed for the handshake is up.
+    // client is still sending is read away first, until its own close
+    // frame has arrived, it hangs up or the time allowed for the handshake
+    // is up.
 
     if closing.drain_client {
         drain(socket.get_mut(), limits.response_idle_timeout).await;
@@ -587,20 +594,166 @@ where
     socket.close(Some(frame)).await
 }
 
-/// Read and discard what the client still sends, until it hangs up or
-/// `wait` has passed, so that the socket can be dropped without a reset.
-async fn drain<S>(stream: &mut S, wait: Duration)
+/// Read and discard what the client still sends, until its close frame
+/// has arrived, it hangs up or `wait` has passed, so that the socket can
+/// be dropped without a reset.
+async fn drain<S>(stream: &mut Watched<S>, wait: Duration)
 where
-    S: tokio::io::AsyncRead + Unpin,
+    S: AsyncRead + Unpin,
 {
     let mut scratch = [0u8; 16 * 1024];
     let deadline = tokio::time::Instant::now() + wait;
 
-    loop {
+    while !stream.frames.closed {
         match tokio::time::timeout_at(deadline, stream.read(&mut scratch)).await {
             Ok(Ok(read)) if read > 0 => {}
             _ => break,
         }
+    }
+}
+
+/// The client's connection, with the frames that arrive on it followed as
+/// they are read, so that the edge knows when the client's close frame has
+/// arrived after the WebSocket layer has stopped reading messages.
+struct Watched<S> {
+    inner: S,
+    frames: Frames,
+}
+
+impl<S> Watched<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            frames: Frames::default(),
+        }
+    }
+}
+
+impl<S> AsyncRead for Watched<S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let this = &mut *self;
+        let read = Pin::new(&mut this.inner).poll_read(context, buffer);
+
+        if matches!(read, Poll::Ready(Ok(()))) {
+            this.frames.follow(&buffer.filled()[before..]);
+        }
+
+        read
+    }
+}
+
+impl<S> AsyncWrite for Watched<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, data)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+/// Where the bytes read from a client stand in its stream of WebSocket
+/// frames (RFC 6455 section 5.2): only the headers are looked at, and a
+/// payload is counted past.
+#[derive(Default)]
+struct Frames {
+    /// The bytes of the header being read.
+    header: [u8; 14],
+    /// How many of them have arrived.
+    have: usize,
+    /// The bytes of the payload being read that are still to come.
+    payload: u64,
+    /// The frame being read is a close frame.
+    closing: bool,
+    /// A whole close frame has arrived; nothing after it is looked at.
+    closed: bool,
+}
+
+impl Frames {
+    /// The opcode of a close frame.
+    const CLOSE: u8 = 0x8;
+
+    fn follow(&mut self, mut data: &[u8]) {
+        while !self.closed && !data.is_empty() {
+            if self.payload > 0 {
+                let skip = usize::try_from(self.payload)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                data = &data[skip..];
+                self.payload -= skip as u64;
+            } else {
+                self.header[self.have] = data[0];
+                self.have += 1;
+                data = &data[1..];
+
+                let Some(length) = self.length() else {
+                    continue;
+                };
+
+                self.closing = self.header[0] & 0x0f == Self::CLOSE;
+                self.payload = length;
+                self.have = 0;
+            }
+
+            if self.payload == 0 && self.have == 0 && self.closing {
+                self.closed = true;
+            }
+        }
+    }
+
+    /// The length of the payload, once the whole header has arrived.
+    fn length(&self) -> Option<u64> {
+        if self.have < 2 {
+            return None;
+        }
+
+        let masked = self.header[1] & 0x80 != 0;
+        let short = self.header[1] & 0x7f;
+
+        let extended = match short {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+
+        if self.have < 2 + extended + if masked { 4 } else { 0 } {
+            return None;
+        }
+
+        Some(match short {
+            126 => u64::from(u16::from_be_bytes([self.header[2], self.header[3]])),
+            127 => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&self.header[2..10]);
+                u64::from_be_bytes(bytes)
+            }
+            short => u64::from(short),
+        })
     }
 }
 
@@ -610,21 +763,71 @@ mod tests {
 
     #[tokio::test]
     async fn drain_reads_to_the_end_of_the_stream() {
-        let (mut client, mut server) = tokio::io::duplex(1024);
+        // One frame of 100,000 bytes that never ends in a close frame.
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut server = Watched::new(server);
         let sender = tokio::spawn(async move {
-            tokio::io::AsyncWriteExt::write_all(&mut client, &[0u8; 100_000])
+            let mut data = vec![0x82, 127];
+            data.extend_from_slice(&100_000u64.to_be_bytes());
+            data.resize(data.len() + 100_000, 0);
+            tokio::io::AsyncWriteExt::write_all(&mut client, &data)
                 .await
                 .unwrap();
         });
 
         drain(&mut server, Duration::from_secs(5)).await;
         sender.await.unwrap();
+        assert!(!server.frames.closed);
     }
 
     #[tokio::test]
     async fn drain_gives_up_when_the_time_is_up() {
-        let (_client, mut server) = tokio::io::duplex(1024);
-        drain(&mut server, Duration::from_millis(100)).await;
+        let (_client, server) = tokio::io::duplex(1024);
+        drain(&mut Watched::new(server), Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_close_frame_of_a_client_that_stays() {
+        // Issue 1187: the rest of a masked message, a ping and then the
+        // client's close frame, with the connection left open after it.
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut server = Watched::new(server);
+        let mut data = vec![0x81, 0x80 | 126, 0x75, 0x30, 1, 2, 3, 4];
+        data.resize(data.len() + 30_000, 0x88);
+        data.extend_from_slice(&[0x89, 0x80, 1, 2, 3, 4]);
+        data.extend_from_slice(&[0x88, 0x82, 1, 2, 3, 4, 0x03, 0xf1]);
+
+        let sender = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(&mut client, &data)
+                .await
+                .unwrap();
+            client
+        });
+
+        let started = Instant::now();
+        drain(&mut server, Duration::from_secs(30)).await;
+        assert!(server.frames.closed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(sender.await.unwrap());
+    }
+
+    #[test]
+    fn frames_are_followed_a_byte_at_a_time() {
+        let mut frames = Frames::default();
+        let mut data = vec![0x82, 0x80 | 127];
+        data.extend_from_slice(&70_000u64.to_be_bytes());
+        data.extend_from_slice(&[9, 9, 9, 9]);
+        data.resize(data.len() + 70_000, 0x88);
+        data.extend_from_slice(&[0x88, 0x80, 1, 2, 3, 4]);
+
+        for (at, byte) in data.iter().enumerate() {
+            assert!(!frames.closed, "closed at byte {at}");
+            frames.follow(std::slice::from_ref(byte));
+        }
+
+        assert!(frames.closed);
     }
 
     #[test]
