@@ -329,7 +329,7 @@ pub struct RunState {
     /// The places and vars as `debug inspect` lists them (issue 1054),
     /// with the layer of the run each came from.
     pub named: muru_controller::places::Listing,
-    /// The upload spool, under `muructl serve`.
+    /// The upload spool.
     pub spool: Option<PathBuf>,
 }
 

@@ -719,6 +719,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
 
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
+    trailer.extend(request_notes(resolved));
     trailer.extend(place_notes(resolved));
     trailer.extend(serving.start.not_applied());
 
@@ -775,6 +776,23 @@ fn static_notes(resolved: &crate::Resolved) -> Vec<String> {
     resolved
         .statics
         .lines(&table_name(resolved.source.as_deref(), "static"))
+}
+
+/// The lines of the report for the project's rules for some of its
+/// requests (section 4.6): each rule with what it is for and what it
+/// sets, in the order written.
+fn request_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .request_rules
+        .iter()
+        .map(|rule| {
+            format!(
+                "requests {}: {}.",
+                muru_controller::requests::name(rule),
+                muru_controller::requests::settings_of(rule).join(", ")
+            )
+        })
+        .collect()
 }
 
 /// The lines of the report naming each of the project's named places
@@ -1057,6 +1075,7 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
 
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
+    trailer.extend(request_notes(resolved));
     trailer.extend(place_notes(resolved));
 
     trailer.extend(serve.trailer);

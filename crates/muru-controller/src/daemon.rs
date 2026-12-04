@@ -4216,7 +4216,7 @@ fn request_headers_message(table: &muru_config::RequestHeaders) -> pb::HeaderRul
 
 /// A `response_headers` table (section 4.7) as the snapshot carries it,
 /// a header added more than once with a field for each value.
-fn response_headers_message(table: &muru_config::ResponseHeaders) -> pb::HeaderRules {
+pub(crate) fn response_headers_message(table: &muru_config::ResponseHeaders) -> pb::HeaderRules {
     pb::HeaderRules {
         remove: table.remove.clone(),
         set: header_fields(&table.set),
@@ -10967,8 +10967,8 @@ impl Daemon {
                     .filter(|app| !app.access_log.is_empty())
                     .map(|app| app.access_log.choice().to_message());
 
-                // Section 4.6: the limits the release, its groups and its
-                // mounts set on the requests they serve.
+                // Section 4.6: the limits the release and its rules set
+                // on the requests it serves, and its groups' queues.
 
                 let spec = self
                     .store
@@ -10981,6 +10981,14 @@ impl Daemon {
                         .and_then(|own| own.limits.message())
                 };
 
+                // The rules were checked when the release was made, so
+                // one that fails here leaves the release none.
+
+                let requests = spec
+                    .as_ref()
+                    .and_then(|spec| crate::requests::messages(&spec.requests).ok())
+                    .unwrap_or_default();
+
                 apps.push(pb::AppWorkers {
                     preview_secret: secrets
                         .get(&(name.clone(), id.clone()))
@@ -10989,6 +10997,8 @@ impl Daemon {
                     detour_paths: Vec::new(),
                     sticky: running.sticky_until.is_some(),
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
+
+                    requests,
                     app: name.clone(),
                     release: id.clone(),
                     serving: self.serving.get(name) == Some(id),
@@ -11047,7 +11057,6 @@ impl Daemon {
                                 .mounts
                                 .iter()
                                 .map(|mount| pb::Mount {
-                                    limits: mount.limits.message(),
                                     name: mount.name.clone(),
                                     path: mount.path.clone(),
                                     internal: mount.internal,

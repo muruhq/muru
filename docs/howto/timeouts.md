@@ -70,9 +70,15 @@ route's timeouts with where each came from.
 
 ## With the application
 
-An application can ship the same four timeouts, and its largest request
-body, in the `[tool.muru]` table of its project, or a release's table
-in an applied file. They are for the requests that release serves:
+Timeouts are of two kinds. Those about a request say how long it may
+wait, run and pause: `queue_timeout`, `request_deadline`,
+`body_idle_timeout` and `response_idle_timeout`, with its largest body,
+`max_body_size`. Those about a worker say when it is interrupted,
+replaced, started and stopped, and are the rest of this page.
+
+An application sets the ones about a request in the `[tool.muru]` table
+of its project, for every request, and in
+[`[[tool.muru.requests]]` rules](request-settings.md) for some of them:
 
 ```toml
 [tool.muru]
@@ -80,50 +86,55 @@ entrypoint = "shop.wsgi:application"
 max_body_size = "5MB"
 timeouts = { request_deadline = "20s" }
 
-[tool.muru.groups.reports]
-paths = ["/reports/*"]
-timeouts = { request_deadline = "300s", queue_timeout = "30s" }
+[[tool.muru.requests]]
+paths = ["/reports"]
+timeouts = { request_deadline = "300s" }
 
-[tool.muru.mounts.uploads]
-path = "/uploads"
-entrypoint = "shop.uploads:application"
+[[tool.muru.requests]]
+paths = ["/uploads"]
 max_body_size = "500MB"
+
+[tool.muru.groups.reports]
+paths = ["/reports"]
+processes = 2
+timeouts = { queue_timeout = "30s" }
 ```
 
 | Where | Keys | For |
 | --- | --- | --- |
-| the release's table | `max_body_size`, and `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` in `timeouts` | every request the release serves |
-| a [worker group](worker-groups.md) | the same | the requests the group's workers serve |
-| a [mount](mounts.md) | `max_body_size` | the requests the mount serves |
+| `[tool.muru]`, or a release's table in an applied file | `max_body_size`, and `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` in `timeouts` | every request no rule covers |
+| a [`[[tool.muru.requests]]` rule](request-settings.md) | the same | the requests the rule covers |
+| a [worker group](worker-groups.md) | `queue_timeout` in `timeouts` | how long a request waits for one of the group's workers |
 
 A request's limit is the first of these that sets it:
 
 1. its route;
-2. the mount that serves it, then the worker group, then the release;
-3. its virtual host;
-4. the daemon's `[limits]` table;
-5. the default.
+2. the rules that cover it, in [their order of rank](request-settings.md#which-rule-wins);
+3. for `queue_timeout`, the worker group that serves it;
+4. the release;
+5. its virtual host;
+6. the daemon's `[limits]` table;
+7. the default.
 
-Here a request under `/reports/` has 300 seconds wherever it is routed
-from, unless its route sets a deadline of its own, and a host's
-`request_deadline` applies only to applications that set none. So an
-application says what its own paths need, a host gives a site its
-defaults, and a route has the last word. `muructl deployment show
---effective` lists what each release, group and mount sets beside the
+Here a request under `/reports` has 300 seconds wherever it is routed
+from, unless its route sets a deadline of its own, and waits up to 30
+seconds for one of the group's two workers. A host's `request_deadline`
+applies only to applications that set none. `muructl deployment show
+--effective` lists what each release, rule and group sets beside the
 routes:
 
 ```
 #   shop@r7: max_body_size = 5MB (the release)
-#   shop@r7 group reports: timeouts.request_deadline = 300s (the worker group)
+#   shop@r7 requests /reports: timeouts.request_deadline = 300s (the requests rule)
+#   shop@r7 group reports: timeouts.queue_timeout = 30s (the worker group)
 #   route shop /: timeouts.request_deadline = 20s (release shop@r7)
 ```
 
 `muructl run` and `muructl serve` read the same keys from the project,
 beneath their own flags: `--max-body-size` and `--timeout deadline=30s`
-replace the table's values for the release, and a group's and a mount's
-own still apply to what they serve. `muructl deploy` takes them from the
-source's table, and they are part of the release, as its other settings
-are.
+replace the table's values for the release, and a rule's own still apply
+to the requests it covers. `muructl deploy` takes them from the source's
+table, and they are part of the release, as its other settings are.
 
 ## Past the deadline
 
@@ -260,7 +271,9 @@ start_timeout = "120s"
 A [worker group](worker-groups.md#timeouts-memory-and-recycling-per-group) can
 set the soft, hard, hard drain grace, loop stall, GIL stall and start
 timeouts for itself, so that a group of slow paths has long ones while
-the rest of the application keeps short ones.
+the rest of the application keeps short ones. A group sets no deadline:
+`request_deadline` and the idle timeouts are a request's, set in a
+[rule](request-settings.md) with the group's `paths`.
 
 Set the hard timeout above the edge's `deadline`, so that a slow request
 is answered 504 by the edge first and only a request that never returns
@@ -428,4 +441,5 @@ them: `--max-body-size 100MB` (the development default; 10 MB with
 `--allow-public`), with 413 `body_too_large` when it is passed. Under
 the daemon it is `max_body_size` in the `[limits]` table, on a virtual
 host and on a route, the route's replacing the host's and the host's
-the table's.
+the table's. An application sets it in its `[tool.muru]` table and, for
+some of its paths, in a [rule](request-settings.md).

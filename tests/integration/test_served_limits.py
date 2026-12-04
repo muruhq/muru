@@ -53,7 +53,7 @@ def post(port: int, path: str, size: int, host: str | None = None) -> int:
         connection.close()
 
 
-def test_a_release_its_groups_and_its_mounts_set_limits_between_the_hosts_and_a_routes(
+def test_a_release_and_its_rules_set_limits_between_the_hosts_and_a_routes(
     daemon: Daemon, tmp_path: Path
 ) -> None:
     config = tmp_path / "site.toml"
@@ -69,11 +69,18 @@ timeouts = {{ request_deadline = "1s" }}
 [app.echo.release.r1.groups.slow]
 paths = ["/sleep"]
 processes = 1
-timeouts = {{ request_deadline = "20s" }}
+timeouts = {{ queue_timeout = "4s" }}
 
 [app.echo.release.r1.mounts.up]
 path = "/up"
 entrypoint = 'plain_wsgi:application'
+
+[[app.echo.release.r1.requests]]
+paths = ["/sleep"]
+timeouts = {{ request_deadline = "20s" }}
+
+[[app.echo.release.r1.requests]]
+paths = ["/up"]
 max_body_size = "1MB"
 
 [host.site]
@@ -97,8 +104,9 @@ max_body_size = "1MB"
     daemon.wait_for_routing("echo")
     site = "site.test"
 
-    # The release's body limit stands over its host's, its mount's over
-    # the release's, and the route's over them all.
+    # The release's body limit stands over its host's, its rule's for
+    # the mount's path over the release's, and the route's over them
+    # all.
 
     environ = json.loads(daemon.request("/info", host=site).body)["environ"]
     assert environ["muru.max_body_size"] == 2048
@@ -107,7 +115,7 @@ max_body_size = "1MB"
     assert post(daemon.port, "/echo", 4096, site) == 200
 
     # So does its deadline: one second for the release, where the host
-    # allows thirty, and twenty for the requests its group serves.
+    # allows thirty, and twenty for the requests its rule covers.
 
     assert daemon.request("/busy?seconds=2", host=site).status == 504
     assert daemon.request("/sleep?seconds=2", host=site).status == 200
@@ -119,8 +127,9 @@ max_body_size = "1MB"
     for line in [
         "echo@r1: max_body_size = 2KB (the release)",
         "echo@r1: timeouts.request_deadline = 1s (the release)",
-        "echo@r1 group slow: timeouts.request_deadline = 20s (the worker group)",
-        "echo@r1 mount up: max_body_size = 1MB (the mount)",
+        "echo@r1 group slow: timeouts.queue_timeout = 4s (the worker group)",
+        "echo@r1 requests /sleep: timeouts.request_deadline = 20s (the requests rule)",
+        "echo@r1 requests /up: max_body_size = 1MB (the requests rule)",
         "route site /: max_body_size = 2KB (release echo@r1)",
         "route site /: timeouts.request_deadline = 1s (release echo@r1)",
         "route site /: timeouts.queue_timeout = 3s (host site)",
@@ -151,7 +160,7 @@ max_body_size = "1MB"
     )
     refused = apply(daemon, config)
     assert refused.returncode != 0
-    assert "worker group slow: timeouts.request_deadline must be more than 0" in (
+    assert "requests rule for /sleep: timeouts.request_deadline must be more than 0" in (
         refused.stdout + refused.stderr
     )
 

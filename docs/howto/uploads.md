@@ -1,13 +1,28 @@
 # Uploads
 
-A route with `upload` set makes the edge receive the request body before
-the application sees the request, and store each file it carries. The
-application's thread or task is not held while a large file arrives, and
-the file is already on disk, with its digest computed, when the request
-reaches it.
+With `upload` set for a request, the edge receives the request body
+before the application sees the request, and stores each file it
+carries. The application's thread or task is not held while a large file
+arrives, and the file is already on disk, with its digest computed, when
+the request reaches it.
 
-Upload routes are served under the daemon. `muructl run` has no routes,
-so there an upload reaches the application in the body as usual.
+An application sets `upload` in a
+[`[[tool.muru.requests]]` rule](request-settings.md) of its project, for
+the paths and methods that take files:
+
+```toml
+[[tool.muru.requests]]
+paths = ['/media/upload']
+match = { method = ['POST'] }
+upload = 'multipart'
+max_body_size = '2GB'
+max_file_size = '1GB'
+max_files = 10
+```
+
+The rule is part of the release, and applies under `muructl run`,
+`muructl serve` and the daemon alike. Under the daemon an operator can
+set the same keys on a route, in an applied file:
 
 ```toml
 [[route]]
@@ -19,6 +34,13 @@ max_body_size = '2GB'
 max_file_size = '1GB'
 max_files = 10
 ```
+
+A route that sets `upload` replaces the upload keys of the
+application's rules for the requests it carries: `upload`, `precheck`,
+`max_file_size`, `max_files` and `hash` together. A rule's upload keys
+go together too: a request takes them from the first rule in
+[rank](request-settings.md#which-rule-wins) that covers it and sets
+`upload`, and a rule that sets one of the others sets `upload` with it.
 
 `upload = 'multipart'` takes `multipart/form-data` forms; a body of any
 other type goes to the application unchanged. `upload = 'raw'` stores the
@@ -61,7 +83,7 @@ def application(environ, start_response):
 
 `uploads.files(request)` lists every file in the order it arrived, and
 `uploads.get(request, ref)` finds the one a form's `FIELD.ref` value
-names. Outside Muru, and on a route without `upload`, `files()` returns
+names. Outside Muru, and for a request without `upload`, `files()` returns
 an empty list and `get()` returns `None`, so the same code runs under any
 server. Each upload has:
 
@@ -141,18 +163,21 @@ is logged as part of it rather than as a line of its own.
 
 | Key | Where | Default | Answer when exceeded |
 | --- | --- | --- | --- |
-| `max_body_size` | route | the release's, mount's or group's, else the host's, else the daemon's `[limits]` value, 10MB | 413 `body_too_large` |
-| `max_file_size` | route | no limit | 413 `upload_too_large` |
-| `max_files` | route | 100, at most 500 | 413 `too_many_files` |
+| `max_body_size` | rule or route | the release's, else the host's, else the daemon's `[limits]` value, 10MB | 413 `body_too_large` |
+| `max_file_size` | rule or route | no limit beside the body's | 413 `upload_too_large` |
+| `max_files` | rule or route | 100, at most 500 | 413 `too_many_files` |
 | `spool_quota` | route | 10GB | 507 `upload_spool_full` |
 | `spool_quota` | the daemon's `[limits]` table | no limit | 507 `upload_spool_full` |
+| `--spool-quota` | `muructl run` and `muructl serve` | 1GB | 507 `upload_spool_full` |
 
-On an upload route `max_body_size` bounds the body as received, files
-included, so a route that takes large files raises it. A route's
+For an upload `max_body_size` bounds the body as received, files
+included, so a rule or route that takes large files raises it. A route's
 `spool_quota` bounds what its application's stored files hold at once,
-across the requests in progress, when a request on the route arrives;
-the `[limits]` table's bounds every application's together. A full disk
-is also 507. The form's ordinary fields stay in memory and together may
+across the requests in progress, when a request on the route arrives,
+and an upload a rule alone declares has the default; the `[limits]`
+table's bounds every application's together. `--spool-quota` bounds what
+the one application of `muructl run` or `muructl serve` holds. A full
+disk is also 507. The form's ordinary fields stay in memory and together may
 hold 10MB. A form that cannot be parsed is 400 `upload_malformed`.
 
 The edge stores files in `spool/` under the daemon's state directory, in
@@ -163,6 +188,13 @@ The request deadline starts once the upload has arrived, and the body
 idle timeout bounds each pause while it arrives.
 `muru_upload_spool_bytes` reports what each application's uploads hold,
 and `muructl route list` marks upload routes.
+
+`muructl serve` stores files in `spool/` under its run directory, and
+`muructl run` in `spool/` beside the run's other files in the user's
+state directory. With a [data directory](data-directory.md), `save()`
+puts a file in its uploads part, linking it when the two are on one
+file system. `muructl run --print-config` and `muructl serve
+--print-config` list each rule with what it sets, an upload among them.
 
 ## Framework recipes
 

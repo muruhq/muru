@@ -160,6 +160,7 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             groups: Vec::new(),
             mounts: Vec::new(),
             static_dirs: Vec::new(),
+            requests: Vec::new(),
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

@@ -3945,6 +3945,8 @@ pub struct Tables<'a> {
     pub mounts: Option<&'a BTreeMap<String, MountTable>>,
     /// The release's own directories of files (section 4.9).
     pub static_dirs: Option<&'a [muru_config::StaticDir]>,
+    /// The release's rules for some of its requests (section 4.6).
+    pub requests: Option<&'a [muru_config::RequestRule]>,
     /// Logging (section 11.4).
     pub logging: Option<&'a muru_config::Logging>,
     /// Scaling (section 7.2).
@@ -3992,6 +3994,8 @@ pub struct GroupMatchSpec {
 pub fn group_match(name: &str, group: &muru_config::Group) -> Result<GroupMatchSpec, String> {
     muru_config::check_group_name(name)?;
     muru_config::check_group_match(group.matches.as_ref())
+        .map_err(|error| format!("worker group {name}: {error}"))?;
+    muru_config::check_group_paths(&group.paths)
         .map_err(|error| format!("worker group {name}: {error}"))?;
     let matches = group.matches.clone().unwrap_or_default();
     let mut host = Vec::new();
@@ -4168,11 +4172,13 @@ pub fn check_groups_and_mounts(
             }
 
             for prefix in group_prefixes(&group.paths) {
-                let under = |path: &str, prefix: &str| {
-                    prefix == "/" || path == prefix || path.starts_with(&format!("{prefix}/"))
-                };
+                // A path some request could have under both the group's
+                // pattern and the mount's prefix.
 
-                if under(path, &prefix) || under(&prefix, path) {
+                let meets = muru_common::patterns::Pattern::parse(&prefix)
+                    .is_ok_and(|pattern| pattern.meets(path));
+
+                if meets {
                     return Err(format!(
                         "worker group {name}: its path {prefix} reaches mount {mount} at {path}, which it does not serve"
                     ));
@@ -4184,8 +4190,10 @@ pub fn check_groups_and_mounts(
     Ok(())
 }
 
-/// A group's paths as the edge matches them: prefixes without their
-/// `*`, and `/` alone for a group that claims every path.
+/// A group's paths as the edge matches them: patterns without a
+/// trailing slash, and `/` alone for a group that claims every path. A
+/// path that is no pattern, which the check before this one refuses, is
+/// left as written.
 fn group_prefixes(paths: &[String]) -> Vec<String> {
     if paths.is_empty() {
         return vec!["/".to_owned()];
@@ -4193,7 +4201,10 @@ fn group_prefixes(paths: &[String]) -> Vec<String> {
 
     paths
         .iter()
-        .map(|path| muru_edge::routing::group_prefix(path))
+        .map(|path| {
+            muru_common::patterns::Pattern::parse(path)
+                .map_or_else(|_| path.clone(), |pattern| pattern.text())
+        })
         .collect()
 }
 
@@ -4364,6 +4375,7 @@ pub fn resolve_declared(
         groups: (!table.groups.is_empty()).then_some(&table.groups),
         mounts: (!table.mounts.is_empty()).then_some(&table.mounts),
         static_dirs: (!table.static_dirs.is_empty()).then_some(&table.static_dirs[..]),
+        requests: (!table.requests.is_empty()).then_some(&table.requests[..]),
         logging: table.logging.as_ref(),
         scaling: table.scaling.as_ref(),
         error_pages: (!table.error_pages.is_empty()).then_some(&table.error_pages),
@@ -4609,11 +4621,15 @@ fn resolve_settings(
             ));
         }
 
-        // Section 4.6: the group's own limits on the requests it serves.
+        // Section 4.6: how long a request waits for one of the group's
+        // workers, the one limit on a request that is a group's.
 
-        let served = muru_config::check_served_limits(
-            group.max_body_size.as_deref(),
-            group.timeouts.as_ref(),
+        let served = muru_config::check_request_limits(
+            None,
+            Some(&muru_config::RequestTimeouts {
+                queue_timeout: own.queue_timeout.clone(),
+                ..Default::default()
+            }),
         )
         .map_err(|error| format!("worker group {name}: {error}"))?;
 
@@ -4716,13 +4732,7 @@ fn resolve_settings(
         // Section 4.10: a mount's redirect settings, with the release's
         // as the defaults.
 
-        // Section 4.6: the largest body of a request the mount serves.
-
-        let served = muru_config::check_request_limits(mount.max_body_size.as_deref(), None)
-            .map_err(|error| format!("mount {name}: {error}"))?;
-
         resolved_mounts.push(MountSpec {
-            limits: crate::model::ServedLimits::from_settings(&served),
             name: name.clone(),
             path,
             entrypoint: mount.entrypoint.clone(),
@@ -4749,6 +4759,13 @@ fn resolve_settings(
         &request.static_dirs,
         &source,
     )?;
+
+    // Section 4.6: the release's rules for some of its requests, a
+    // declared release's own or else the source's table's, checked as
+    // the edge will read them.
+
+    let requests = tables.requests.unwrap_or(&table.requests).to_vec();
+    crate::requests::messages(&requests)?;
 
     // Section 7.6 and 7.7: the host's own timeouts and recycling, from
     // the request, else the table, else the defaults of appendix C.
@@ -5126,6 +5143,7 @@ fn resolve_settings(
         groups: resolved_groups,
         mounts: resolved_mounts,
         static_dirs,
+        requests,
         accel_redirect,
         cgi_local_redirect,
         sendfile_roots,
@@ -6101,8 +6119,9 @@ pub(crate) fn served_settings(limits: &crate::model::ServedLimits) -> Vec<(Strin
 }
 
 /// Section 4.6: the limits on a request that the releases an exported
-/// document declares set, with those of their worker groups and mounts,
-/// one line a limit, for `deployment show --effective`.
+/// document declares set, with those of their rules and the
+/// queue_timeout of their worker groups, one line a limit, for
+/// `deployment show --effective`.
 pub fn served_layers(store: &Store, document: &Document) -> Result<Vec<String>, StoreError> {
     let mut lines = Vec::new();
 
@@ -6123,11 +6142,10 @@ pub fn served_layers(store: &Store, document: &Document) -> Result<Vec<String>, 
                 }
             }
 
-            for mount in &spec.mounts {
-                for (key, value) in served_settings(&mount.limits) {
+            for (rule, limits) in crate::requests::limits_of(&spec.requests) {
+                for (key, value) in served_settings(&limits) {
                     lines.push(format!(
-                        "{app}@{id} mount {}: {key} = {value} (the mount)",
-                        mount.name
+                        "{app}@{id} requests {rule}: {key} = {value} (the requests rule)"
                     ));
                 }
             }
@@ -6692,6 +6710,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
                 ..Default::default()
             })
             .collect(),
+        requests: Vec::new(),
         kind: parse_optional(&request.kind)?,
         profile: parse_optional(&request.profile)?,
         command: request.command.clone(),
@@ -6849,12 +6868,19 @@ fn resolve_http_spec(
         &source,
     )?;
 
+    // Section 4.6: a managed server's rules for some of its requests
+    // are its declared table's, since it reads no project table.
+
+    let requests = tables.requests.unwrap_or_default().to_vec();
+    crate::requests::messages(&requests)?;
+
     // A managed server's release reads no project table, so it declares
     // no places: those it names are bound by its application's table or
     // are the daemon's machine-wide ones (issue 1030).
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        requests,
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
         limits: tables
@@ -7634,7 +7660,6 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         concurrency: Some(group.concurrency as usize),
                         scaling: scaling_table(&group.scaling),
                         timeouts: with_served(group.timeouts.table(), &group.limits),
-                        max_body_size: group.limits.max_body_size_text(),
                         memory: group.memory.as_ref().map(crate::model::MemoryPolicy::table),
                         max_requests: group.max_requests,
                         max_lifetime: group.max_lifetime_ms.map(format_ms),
@@ -7645,6 +7670,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             })
             .collect(),
         static_dirs: spec.static_dirs.iter().map(StaticSpec::table).collect(),
+        requests: spec.requests.clone(),
         mounts: spec
             .mounts
             .iter()
@@ -7670,7 +7696,6 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
                         concurrency: mount.concurrency.map(|value| value as usize),
                         max_connections: mount.max_connections.map(|value| value as usize),
                         handoff: mount.handoff,
-                        max_body_size: mount.limits.max_body_size_text(),
                         tracing_middleware: None,
                     },
                 )
@@ -8025,6 +8050,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "static",
         describe_static(&declared.static_dirs),
         describe_static(&recorded.static_dirs),
+    );
+    compare(
+        "requests",
+        crate::requests::describe(&declared.requests),
+        crate::requests::describe(&recorded.requests),
     );
     compare(
         "accel_redirect",
@@ -8465,10 +8495,6 @@ fn describe_mounts(mounts: &[MountSpec]) -> String {
 
             if let Some(handoff) = mount.handoff {
                 flags.push(format!("handoff {handoff}"));
-            }
-
-            if !mount.limits.is_empty() {
-                flags.push(mount.limits.describe());
             }
 
             let flags = if flags.is_empty() {

@@ -472,8 +472,8 @@ leave the current release serving, and the terminal says why.
 
 The run table's settings (the port, HTTPS, the dashboard, the reload
 patterns, the access log, the toolbar and the rest, apart from
-`tracing` and `import_report`), `python` and the limits on a request (`max_body_size` and the
-request timeouts) apply only as the run starts. A change to one of them is named on a line of its own,
+`tracing` and `import_report`), `python` and the limits on a request (`max_body_size`, the
+request timeouts and the [`requests` rules](request-settings.md)) apply only as the run starts. A change to one of them is named on a line of its own,
 once, against the file it changed in, and the run keeps the value it
 started with until it is restarted:
 

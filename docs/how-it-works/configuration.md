@@ -31,6 +31,40 @@ port = 9000
 `[tool.muru.run]` says how `muructl run` serves the project, and
 `[tool.muru.serve]` how `muructl serve` does. The daemon reads neither.
 
+### Which table a setting goes in
+
+Within the project's settings, each table answers one question:
+
+| Table | Says |
+| --- | --- |
+| `[tool.muru.mounts.NAME]` | which entrypoint serves a path |
+| `[tool.muru.groups.NAME]` | which processes serve a request: how many, with how many threads, their worker timeouts, memory and recycling |
+| `[[tool.muru.requests]]` | what a request may do: its largest body, its timeouts, how its upload is received, its compression and response headers |
+| `[tool.muru]` | the same for every request no rule covers |
+
+Routes, virtual hosts and the daemon's `[limits]` table are the
+operator's, in applied files and the daemon's configuration.
+
+A group and a rule select requests the same way, by `paths` and
+`match`, and are often written as a pair. Crawlers given one worker and
+ten seconds:
+
+```toml
+[tool.muru.groups.crawlers]
+match = { client_class = ["ai-crawler"] }
+processes = 1
+
+[[tool.muru.requests]]
+match = { client_class = ["ai-crawler"] }
+timeouts = { request_deadline = "10s" }
+```
+
+[Worker groups](../howto/worker-groups.md), [mounts](../howto/mounts.md)
+and [settings for some requests](../howto/request-settings.md) cover
+each.
+
+### One machine's settings
+
 `muru.local.toml`, beside the project and never committed, holds one
 developer's settings for `muructl run` on one machine: its own `[run]`
 table, where the project's places are, its named values, tracing. The

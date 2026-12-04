@@ -302,7 +302,7 @@ def test_names_the_daemon_refuses_are_refused(tmp_path: Path, table: str, messag
     ("table", "message"),
     [
         ("[tool.muru.groups.reports]\nprocesses = 1\n", "has no paths and no match"),
-        ("[tool.muru.groups.reports]\npaths = ['reports']\n", "does not start with /"),
+        ("[tool.muru.groups.reports]\npaths = ['reports']\n", "is not a path from /"),
         (
             "[tool.muru.groups.one]\npaths = ['/reports']\n\n"
             "[tool.muru.groups.two]\npaths = ['/reports']\n",

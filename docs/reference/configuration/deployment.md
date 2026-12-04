@@ -189,6 +189,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax. A relative path with a directory in it, such as `.venv/bin/python`, is taken from the file's directory. |
 | `readiness` | table, {ref}`[app.NAME.release.ID.readiness] <config-deployment-app-name-release-id-readiness>` |  | How an `http` release's instances are known to be ready. |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the services the release's gRPC mounts register (default false). |
+| `requests` | array of tables, {ref}`[[app.NAME.release.ID.requests]] <config-deployment-app-name-release-id-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `restart` | table, {ref}`[service.NAME.restart] <config-deployment-service-name-restart>` |  | What happens when an `http` release's instance exits. |
 | `scaling` | table, {ref}`[app.NAME.release.ID.scaling] <config-deployment-app-name-release-id-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
@@ -263,13 +264,12 @@ When the daemon runs a command by itself.
 (config-deployment-app-name-release-id-groups-name)=
 ## `[app.NAME.release.ID.groups.NAME]`
 
-A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings.
+A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `concurrency` | integer | the release's | Requests an ASGI worker's event loop takes at once. |
 | `match` | table, {ref}`[app.NAME.release.ID.groups.NAME.match] <config-deployment-app-name-release-id-groups-name-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
-| `max_body_size` | string | the release's | The largest body of a request the group serves, for example 200MB, which the edge enforces. |
 | `max_lifetime` | string | the release's | How long a worker of the group lives before it is replaced, for example 1h, with jitter. |
 | `max_requests` | integer | the release's | Requests a worker of the group serves before it is replaced, with jitter. |
 | `max_surge` | integer | the release's | How many workers the group may run over its count while workers are swapped. |
@@ -277,17 +277,19 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | `memory` | table, {ref}`[app.NAME.memory] <config-deployment-app-name-memory>` |  | The group's own memory policy, each key the release's when absent. |
 | `mounts` | array of strings |  | The named mounts the group's workers serve, beside the default mount, which every worker serves; every mount when absent. The group's paths must lie within them. |
 | `optional` | boolean | `false` | Whether the release is ready without the group's workers: its requests wait until one listens. |
-| `paths` | array of strings |  | Path prefixes, with an optional trailing `*`; the most specific match across all groups wins. |
+| `paths` | array of strings |  | Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`. |
 | `processes` | integer | the release's, or `scaling.min_workers` when higher | The group's worker processes. |
 | `scaling` | table, {ref}`[app.NAME.release.ID.scaling] <config-deployment-app-name-release-id-scaling>` |  | How the group is scaled; static when absent. |
 | `sync_threads` | integer | the release's | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | the release's | Application threads per worker. |
-| `timeouts` | table, {ref}`[app.NAME.release.ID.timeouts] <config-deployment-app-name-release-id-timeouts>` |  | The group's own timeouts, each the release's when absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to the release. |
+| `timeouts` | table, {ref}`[app.NAME.release.ID.timeouts] <config-deployment-app-name-release-id-timeouts>` |  | The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's. |
 
 (config-deployment-app-name-release-id-groups-name-match)=
 ## `[app.NAME.release.ID.groups.NAME.match]`
 
 The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+The same keys apply at `[app.NAME.release.ID.requests.match]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -342,7 +344,7 @@ The `[logging.python]` table: what loggers without handlers of their own do, set
 (config-deployment-app-name-release-id-mounts-name)=
 ## `[app.NAME.release.ID.mounts.NAME]`
 
-A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /.
+A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /. What a mount's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule for its path.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -354,7 +356,6 @@ A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` ta
 | `handoff` | string |  | The interface the mount's requests may be handed to; none when absent. `asgi`: Continue the request as an ASGI application on the event loop. `wsgi`: Continue the request as a WSGI callable on the thread pool. |
 | `interface` | string | `"auto"` | The interface, when declared rather than detected. `auto`: Detect from the callable: a coroutine function or an object with an `async def __call__` is ASGI, anything else WSGI. `wsgi`: PEP 3333. `asgi`: ASGI 3. `grpc`: gRPC services: the entrypoint is a registration function given a server to add grpcio servicers to. |
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for its path is answered 404. |
-| `max_body_size` | string | the worker group's, else the release's | The largest body of a request the mount serves, for example 200MB, which the edge enforces. |
 | `max_connections` | integer |  | Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent. |
 | `path` | string |  | The path prefix; the longest wins, on segment boundaries. A gRPC mount has none: its calls are matched by service name. |
 | `sendfile_header` | string | the release's | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
@@ -381,6 +382,26 @@ The `readiness` table of a managed HTTP release: how an instance is known to be 
 | --- | --- | --- | --- |
 | `path` | string |  | The path probed with a GET until it answers 2xx or 3xx; without it, any HTTP response makes the instance ready. |
 | `timeout` | string | `"60s"` | How long the instances get to become ready. |
+
+(config-deployment-app-name-release-id-requests)=
+## `[[app.NAME.release.ID.requests]]`
+
+A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
+| `match` | table, {ref}`[app.NAME.release.ID.groups.NAME.match] <config-deployment-app-name-release-id-groups-name-match>` |  | What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries. |
+| `max_body_size` | string | the release's | The largest body of a request the rule covers, for example 100MB. |
+| `max_file_size` | string |  | The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`. |
+| `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
+| `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
+| `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
+| `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
+| `timeouts` | table, {ref}`[host.NAME.timeouts] <config-deployment-host-name-timeouts>` |  | The timeouts of a request the rule covers. |
+| `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
 
 (config-deployment-app-name-release-id-scaling)=
 ## `[app.NAME.release.ID.scaling]`
@@ -568,7 +589,7 @@ A virtual host, the `[host.NAME]` table.
 
 The `[compression]` table: how the edge compresses responses. Every key is optional. A virtual host and a route take the same table, where a key left out is the level beneath's.
 
-The same keys apply at `[route.compression]`.
+The same keys apply at `[route.compression]` and `[app.NAME.release.ID.requests.compression]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -635,7 +656,7 @@ The same keys apply at `[route.request_headers]` and `[overlay.NAME.routes.NAME.
 
 What a virtual host or a route does to the headers of a response: the `response_headers` table. The names are removed first, then the headers set, then those added.
 
-The same keys apply at `[route.response_headers]` and `[overlay.NAME.routes.NAME.response_headers]`.
+The same keys apply at `[route.response_headers]`, `[overlay.NAME.routes.NAME.response_headers]` and `[app.NAME.release.ID.requests.response_headers]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -648,7 +669,7 @@ The same keys apply at `[route.response_headers]` and `[overlay.NAME.routes.NAME
 
 The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.
 
-The same keys apply at `[route.timeouts]`.
+The same keys apply at `[route.timeouts]` and `[app.NAME.release.ID.requests.timeouts]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

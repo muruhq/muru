@@ -50,6 +50,7 @@ pub mod reload;
 pub mod removal;
 pub mod renames;
 pub mod render;
+pub mod requests;
 pub mod rollouts;
 pub mod rotation;
 pub mod runs;

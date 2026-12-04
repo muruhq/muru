@@ -957,7 +957,7 @@
     },
     "Group": {
       "additionalProperties": false,
-      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings.",
+      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.",
       "properties": {
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once.",
@@ -969,11 +969,6 @@
         "match": {
           "$ref": "#/$defs/GroupMatch",
           "description": "What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path."
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the group serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the release's"
         },
         "max_lifetime": {
           "description": "How long a worker of the group lives before it is replaced, for example 1h, with jitter.",
@@ -1018,7 +1013,7 @@
           "type": "boolean"
         },
         "paths": {
-          "description": "Path prefixes, with an optional trailing `*`; the most specific match across all groups wins.",
+          "description": "Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`.",
           "items": {
             "type": "string"
           },
@@ -1051,7 +1046,7 @@
         },
         "timeouts": {
           "$ref": "#/$defs/Timeouts",
-          "description": "The group's own timeouts, each the release's when absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to the release."
+          "description": "The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's."
         }
       },
       "type": "object"
@@ -1555,7 +1550,7 @@
     },
     "Mount": {
       "additionalProperties": false,
-      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /.",
+      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /. What a mount's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule for its path.",
       "properties": {
         "accel_redirect": {
           "description": "Treat an `X-Accel-Redirect` response header from the mount as an internal redirect.",
@@ -1597,11 +1592,6 @@
           "default": false,
           "description": "Reachable only through internal redirects: a client's request for its path is answered 404.",
           "type": "boolean"
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the mount serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the worker group's, else the release's"
         },
         "max_connections": {
           "description": "Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent.",
@@ -2186,6 +2176,13 @@
           "description": "Serve gRPC server reflection for the services the release's gRPC mounts register (default false).",
           "type": "boolean"
         },
+        "requests": {
+          "description": "Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers.",
+          "items": {
+            "$ref": "#/$defs/RequestRule"
+          },
+          "type": "array"
+        },
         "restart": {
           "$ref": "#/$defs/Restart",
           "description": "What happens when an `http` release's instance exits."
@@ -2281,6 +2278,76 @@
           },
           "description": "Headers set on the request, by name, each replacing any the client sent.",
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "RequestRule": {
+      "additionalProperties": false,
+      "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
+      "properties": {
+        "compression": {
+          "$ref": "#/$defs/Compression",
+          "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "hash": {
+          "default": [
+            "sha256"
+          ],
+          "description": "The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries."
+        },
+        "max_body_size": {
+          "description": "The largest body of a request the rule covers, for example 100MB.",
+          "type": "string",
+          "x-default": "the release's"
+        },
+        "max_file_size": {
+          "description": "The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`.",
+          "type": "string"
+        },
+        "max_files": {
+          "default": 100,
+          "description": "The most files of one request. Needs `upload`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "description": "Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "precheck": {
+          "default": false,
+          "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
+          "type": "boolean"
+        },
+        "response_headers": {
+          "$ref": "#/$defs/ResponseHeaders",
+          "description": "Headers removed from, set on and added to the responses. It applies to the release's own static files as well."
+        },
+        "timeouts": {
+          "$ref": "#/$defs/RequestTimeouts",
+          "description": "The timeouts of a request the rule covers."
+        },
+        "upload": {
+          "description": "Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file.",
+          "type": "string"
         }
       },
       "type": "object"

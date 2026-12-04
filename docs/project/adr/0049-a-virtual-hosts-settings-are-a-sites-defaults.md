@@ -102,3 +102,9 @@ Chosen option: the second.
 
 Sections 3.3, 4.3, 4.6, 4.7, 4.12 and 11.2, and appendix C. Issues
 #171, #155, #316 and #404.
+
+That a mount and a worker group take request limits is superseded by
+[ADR 0109](0109-a-requests-rule-says-what-some-requests-may-do.md): a
+release's requests rules set what some of its requests may do, a mount
+takes no limit, and a group takes `queue_timeout` alone. The rest of
+this record stands.

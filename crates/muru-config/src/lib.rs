@@ -516,7 +516,9 @@ pub fn format_duration(duration: Duration) -> String {
 /// A mount, the `[app.NAME.release.ID.mounts.NAME]` or
 /// `[tool.muru.mounts.NAME]` table (section 6.7): a path served by another
 /// entrypoint in the same workers. The release's own entrypoint is the
-/// default mount at /.
+/// default mount at /. What a mount's requests may do, their body size
+/// and deadlines, is set by a `[[tool.muru.requests]]` rule for its
+/// path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
@@ -579,11 +581,6 @@ pub struct Mount {
     /// 6.14); none when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Handoff>,
-    /// The largest body of a request the mount serves, for example 200MB
-    /// (section 4.6), which the edge enforces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the worker group's, else the release's"))]
-    pub max_body_size: Option<String>,
     /// Wrap the mount's application in wrapture's request middleware when
     /// tracing is on, so each request records as one tree. For an
     /// application no framework instrumentation records requests for.
@@ -936,12 +933,17 @@ pub fn check_mount_threads(
 /// A worker group, the `[app.NAME.release.ID.groups.NAME]` or
 /// `[tool.muru.groups.NAME]` table (section 7.1): the paths it serves
 /// and its own sizes. Paths not claimed by a group go to the default
-/// group, which is the release's own settings.
+/// group, which is the release's own settings. What a group's requests
+/// may do, their body size and deadlines, is set by a
+/// `[[tool.muru.requests]]` rule with the same `paths` and `match`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
-    /// Path prefixes, with an optional trailing `*`; the most specific
-    /// match across all groups wins.
+    /// Path patterns: each a prefix on segment boundaries, in which `*`
+    /// stands for exactly one segment, so `/reports` covers `/reports`
+    /// and every path under it. Across all groups the path with more
+    /// segments wins, and between two of a length the one with a
+    /// literal segment where the other first has `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The named mounts (section 6.7) the group's workers serve, beside
@@ -981,15 +983,12 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<Scaling>,
     /// The group's own timeouts (section 7.6), each the release's when
-    /// absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace`
-    /// belong to the release.
+    /// absent: those about a worker, `soft_timeout`, `hard_timeout`,
+    /// `hard_drain_grace`, `start_timeout` and the stall timeouts, and
+    /// `queue_timeout`, how long a request waits for one of the group's
+    /// workers. No other key of the table is a group's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
-    /// The largest body of a request the group serves, for example 200MB
-    /// (section 4.6), which the edge enforces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the release's"))]
-    pub max_body_size: Option<String>,
     /// The group's own memory policy (section 7.7), each key the
     /// release's when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1073,6 +1072,255 @@ pub fn check_group_timeouts(timeouts: Option<&Timeouts>) -> Result<(), String> {
 
     if timeouts.exit_grace.is_some() {
         return Err("timeouts.exit_grace applies to the whole release".to_owned());
+    }
+
+    // Issue 1154: the timeouts of a request are no keys of a group,
+    // whichever processes serve it; the queue is the group's own.
+
+    for (key, given) in [
+        ("request_deadline", timeouts.request_deadline.is_some()),
+        ("body_idle_timeout", timeouts.body_idle_timeout.is_some()),
+        (
+            "response_idle_timeout",
+            timeouts.response_idle_timeout.is_some(),
+        ),
+    ] {
+        if given {
+            return Err(format!("timeouts: unknown key {key}"));
+        }
+    }
+
+    Ok(())
+}
+
+/// A rule for some of a release's requests, one of the
+/// `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]`
+/// entries (section 4.6): which requests it is for, selected as a worker
+/// group selects its own, and what those requests may do. A request
+/// takes each key from the rule that ranks first among those that match
+/// it and set the key, then from the release's own table. A rule asking
+/// with more `match` lists ranks before one asking with fewer; among
+/// rules asking as much, the path with more segments does, and between
+/// two of a length the one with a literal segment where the other first
+/// has `*`. A rule without `paths` ranks as `/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestRule {
+    /// Path patterns, matched against the path the release sees: each a
+    /// prefix on segment boundaries, in which `*` stands for exactly one
+    /// segment, so `/reports` covers `/reports` and every path under it
+    /// and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when
+    /// absent, and then `match` is needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// What the rule asks of a request beside its path: the client
+    /// classes (section 4.14), hosts and methods it takes, each list any
+    /// of its entries.
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<GroupMatch>,
+    /// Whether each of `paths` covers that path alone, and not the paths
+    /// under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub exact: Option<bool>,
+    /// The largest body of a request the rule covers, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub max_body_size: Option<String>,
+    /// The timeouts of a request the rule covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<RequestTimeouts>,
+    /// Have the edge receive the upload before the application is asked
+    /// (section 4.11): `multipart` for a form's files, or `raw` for a
+    /// body that is one file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<String>,
+    /// Ask the application with the request's headers alone before the
+    /// body is read. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub precheck: Option<bool>,
+    /// The largest file of an upload, for example 10MB, where that is
+    /// less than the body may be; a file is bounded by `max_body_size`
+    /// when absent. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_size: Option<String>,
+    /// The most files of one request. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 100))]
+    pub max_files: Option<u32>,
+    /// The digests computed while a file arrives: `sha256`, `sha384`,
+    /// `sha512` or `sha1`. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = ["sha256"]))]
+    pub hash: Option<Vec<String>>,
+    /// How the responses are compressed (section 4.17), each key over
+    /// the same key of the level beneath. It applies to the release's
+    /// own static files as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<Compression>,
+    /// Headers removed from, set on and added to the responses (section
+    /// 4.7). It applies to the release's own static files as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<ResponseHeaders>,
+}
+
+/// A rule's settings as numbers, as `check_request_rules` resolves them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRuleSettings {
+    /// The path patterns, as written without a trailing slash.
+    pub paths: Vec<String>,
+    /// Each path covers that path alone.
+    pub exact: bool,
+    /// The client classes, hosts in lower case and methods in upper case
+    /// it takes.
+    pub matches: GroupMatch,
+    /// The limits it sets.
+    pub limits: RequestLimitSettings,
+    /// How uploads are received, when it says.
+    pub upload: Option<UploadSettings>,
+}
+
+/// Check the rules for some of a release's requests (section 4.6), and
+/// resolve what each selects and its limits and upload keys. A rule
+/// needs `paths` or `match`, its paths are patterns, it sets something,
+/// and no two rules ask the same of the same path, since nothing would
+/// rank them.
+pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSettings>, String> {
+    let mut resolved: Vec<RequestRuleSettings> = Vec::new();
+
+    for (index, rule) in rules.iter().enumerate() {
+        let named = if rule.paths.is_empty() {
+            format!("requests rule {}", index + 1)
+        } else {
+            format!("requests rule for {}", rule.paths.join(", "))
+        };
+        let fail = |error: String| format!("{named}: {error}");
+
+        if rule.paths.is_empty() && rule.matches.is_none() {
+            return Err(fail(
+                "a rule needs paths, match or both to say which requests it is for".to_owned(),
+            ));
+        }
+
+        check_group_match(rule.matches.as_ref()).map_err(fail)?;
+
+        if rule.exact == Some(true) && rule.paths.is_empty() {
+            return Err(fail("exact needs paths".to_owned()));
+        }
+
+        let mut paths = Vec::new();
+
+        for path in &rule.paths {
+            let pattern = muru_common::patterns::Pattern::parse(path)
+                .map_err(|error| fail(format!("paths: {error}")))?
+                .text();
+
+            if paths.contains(&pattern) {
+                return Err(fail(format!("paths names {pattern} twice")));
+            }
+
+            paths.push(pattern);
+        }
+
+        let limits = check_request_limits(rule.max_body_size.as_deref(), rule.timeouts.as_ref())
+            .map_err(fail)?;
+
+        let upload = check_upload(&Route {
+            upload: rule.upload.clone(),
+            precheck: rule.precheck,
+            max_file_size: rule.max_file_size.clone(),
+            max_files: rule.max_files,
+            hash: rule.hash.clone(),
+            ..Default::default()
+        })
+        .map_err(fail)?;
+
+        if let Some(table) = &rule.response_headers {
+            check_response_headers(table).map_err(fail)?;
+        }
+
+        let sets = !limits.is_empty()
+            || upload.is_some()
+            || rule.compression.is_some()
+            || rule
+                .response_headers
+                .as_ref()
+                .is_some_and(|table| *table != ResponseHeaders::default());
+
+        if !sets {
+            return Err(fail("the rule sets nothing".to_owned()));
+        }
+
+        let matches = rule.matches.clone().unwrap_or_default();
+
+        let matches = GroupMatch {
+            client_class: matches.client_class,
+            host: matches
+                .host
+                .iter()
+                .map(|host| host.to_ascii_lowercase())
+                .collect(),
+            method: matches
+                .method
+                .iter()
+                .map(|method| method.to_ascii_uppercase())
+                .collect(),
+        };
+
+        let settings = RequestRuleSettings {
+            paths,
+            exact: rule.exact.unwrap_or(false),
+            matches,
+            limits,
+            upload,
+        };
+
+        // Two rules that ask the same of the same path could not be
+        // ranked. Lists that share no entry never take the same request.
+
+        let overlap = |mine: &[String], theirs: &[String]| {
+            (mine.is_empty() && theirs.is_empty())
+                || mine.iter().any(|value| theirs.contains(value))
+        };
+        let root = ["/".to_owned()];
+
+        let paths_of = |settings: &RequestRuleSettings| -> Vec<String> {
+            if settings.paths.is_empty() {
+                root.to_vec()
+            } else {
+                settings.paths.clone()
+            }
+        };
+
+        for other in &resolved {
+            let shared = paths_of(&settings)
+                .into_iter()
+                .find(|path| paths_of(other).contains(path));
+
+            if let Some(path) = shared
+                && settings.exact == other.exact
+                && overlap(&settings.matches.client_class, &other.matches.client_class)
+                && overlap(&settings.matches.host, &other.matches.host)
+                && overlap(&settings.matches.method, &other.matches.method)
+            {
+                return Err(fail(format!(
+                    "another rule asks the same of {path}; put their keys in one rule"
+                )));
+            }
+        }
+
+        resolved.push(settings);
+    }
+
+    Ok(resolved)
+}
+
+/// Check a worker group's `paths` (section 7.1): each a pattern, as a
+/// rule's are.
+pub fn check_group_paths(paths: &[String]) -> Result<(), String> {
+    for path in paths {
+        muru_common::patterns::Pattern::parse(path).map_err(|error| format!("paths: {error}"))?;
     }
 
     Ok(())
@@ -1239,6 +1487,12 @@ pub struct Release {
     /// directory under `muructl run`.
     #[serde(rename = "static", default, skip_serializing_if = "Vec::is_empty")]
     pub static_dirs: Vec<StaticDir>,
+    /// Rules for some of the release's requests (section 4.6): what
+    /// they may do, their body size, timeouts, uploads, compression and
+    /// response headers. The release's own keys are for every request
+    /// no rule covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -8436,6 +8690,12 @@ pub struct ToolMuru {
     /// directory under `muructl run`.
     #[serde(rename = "static", default, skip_serializing_if = "Vec::is_empty")]
     pub static_dirs: Vec<StaticDir>,
+    /// Rules for some of the release's requests (section 4.6): what
+    /// they may do, their body size, timeouts, uploads, compression and
+    /// response headers. The release's own keys are for every request
+    /// no rule covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,

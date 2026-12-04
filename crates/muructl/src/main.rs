@@ -580,6 +580,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         groups: Vec::new(),
         mounts: Vec::new(),
         static_dirs: Vec::new(),
+        requests: Vec::new(),
         accel_redirect: false,
         cgi_local_redirect: false,
         grpc_web_origins: Vec::new(),
@@ -766,6 +767,11 @@ struct RunArgs {
     /// no limit).
     #[arg(long, value_name = "N")]
     max_requests_per_connection: Option<u64>,
+
+    /// The most uploads the edge receives for the application may hold on
+    /// disk at once, for example 2GB (default 1GB).
+    #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
+    spool_quota: Option<u64>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -2201,6 +2207,21 @@ pub(crate) struct HostTimeouts {
     pub start: Duration,
 }
 
+/// How long a request may wait for one of a group's workers (section
+/// 4.6), when its `timeouts` table says: the one limit on a request that
+/// is a group's.
+fn group_queue_timeout(group: &muru_config::Group) -> Result<Option<Duration>, String> {
+    let timeouts = muru_config::RequestTimeouts {
+        queue_timeout: group
+            .timeouts
+            .as_ref()
+            .and_then(|timeouts| timeouts.queue_timeout.clone()),
+        ..Default::default()
+    };
+
+    muru_config::check_request_limits(None, Some(&timeouts)).map(|settings| settings.queue_timeout)
+}
+
 /// The limits a table sets on the requests it serves (section 4.6), as
 /// the edge takes them.
 fn served_limits(settings: &muru_config::RequestLimitSettings) -> muru_edge::RequestLimits {
@@ -2713,6 +2734,11 @@ struct Resolved {
     /// The table's own limits on a request (section 4.6): its
     /// `max_body_size` and the request timeouts of its `timeouts`.
     served: muru_config::RequestLimitSettings,
+    /// The table's rules for some of its requests (section 4.6), as the
+    /// edge takes them.
+    requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// The same rules as the table has them, for `--print-config`.
+    request_rules: Vec<muru_config::RequestRule>,
     /// Section 4.10: the default mount's redirect settings from the table.
     accel_redirect: bool,
     cgi_local_redirect: bool,
@@ -3253,25 +3279,25 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
 
     check_places(&places, &absolute, &table, &statics)?;
 
-    // Section 4.6: the table's own limits on a request, and those of
-    // its groups and mounts.
+    // Section 4.6: the table's own limits on a request, those of its
+    // rules for some of its requests, and its groups' queues.
 
     let served =
         muru_config::check_served_limits(table.max_body_size.as_deref(), table.timeouts.as_ref())
             .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
-    for (name, group) in &table.groups {
-        muru_config::check_served_limits(group.max_body_size.as_deref(), group.timeouts.as_ref())
-            .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
-    }
+    let requests = muru_controller::requests::messages(&table.requests)
+        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
-    for (name, mount) in &table.mounts {
-        muru_config::check_request_limits(mount.max_body_size.as_deref(), None)
-            .map_err(|error| anyhow::anyhow!("[tool.muru.mounts.{name}] {error}"))?;
+    for (name, group) in &table.groups {
+        group_queue_timeout(group)
+            .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
     }
 
     Ok(Resolved {
         served,
+        requests,
+        request_rules: table.requests.clone(),
         entrypoint,
         python: table.python.clone(),
         build: table.build.clone(),
@@ -3441,17 +3467,10 @@ fn group_sockets_from(
     announced
         .iter()
         .map(|(name, sockets)| muru_edge::routing::GroupSockets {
-            limits: groups
+            queue_timeout: groups
                 .get(name)
-                .and_then(|group| {
-                    muru_config::check_served_limits(
-                        group.max_body_size.as_deref(),
-                        group.timeouts.as_ref(),
-                    )
-                    .ok()
-                })
-                .map(|settings| served_limits(&settings))
-                .unwrap_or_default(),
+                .and_then(|group| group_queue_timeout(group).ok())
+                .flatten(),
             name: name.clone(),
             paths: groups
                 .get(name)
@@ -3704,9 +3723,6 @@ fn mount_paths(resolved: &Resolved) -> Vec<muru_edge::routing::MountPath> {
         .mounts
         .iter()
         .map(|(name, mount)| muru_edge::routing::MountPath {
-            limits: muru_config::check_request_limits(mount.max_body_size.as_deref(), None)
-                .map(|settings| served_limits(&settings))
-                .unwrap_or_default(),
             name: name.clone(),
             path: mount.path.clone(),
             internal: mount.internal.unwrap_or(false),
@@ -4854,6 +4870,7 @@ fn restart_only(args: &RunArgs, resolved: &Resolved) -> Vec<(String, String)> {
     found.extend(
         [
             ("python", format!("{:?}", resolved.python)),
+            ("requests", format!("{:?}", resolved.request_rules)),
             ("max_body_size", format!("{:?}", served.max_body_size)),
             (
                 "timeouts.queue_timeout",
@@ -5689,13 +5706,26 @@ async fn run_with(
         (None, None) => muru_edge::proxy::Trust::loopback(),
     };
 
-    let spool = match &serve {
-        Some(mode) => Some(
-            muru_edge::uploads::Spool::new(mode.run_dir.join("spool"), Some(mode.spool_quota))
-                .with_context(|| format!("creating {}", mode.run_dir.join("spool").display()))?,
-        ),
-        None => None,
+    // Section 4.11 (issue 1151): where the edge stores the uploads a
+    // rule of the project has it receive. A serve spools in its run
+    // directory. A development run spools beside its hosts' regular
+    // files, in the user state location, which is on disk where its
+    // sockets' directory may be held in memory.
+
+    let spool_dir = match &serve {
+        Some(mode) => mode.run_dir.join("spool"),
+        None => files_dir.join("spool"),
     };
+
+    let spool_quota = match &serve {
+        Some(mode) => mode.spool_quota,
+        None => args.spool_quota.unwrap_or(serve::DEFAULT_SPOOL_QUOTA),
+    };
+
+    let spool = Some(
+        muru_edge::uploads::Spool::new(spool_dir.clone(), Some(spool_quota))
+            .with_context(|| format!("creating {}", spool_dir.display()))?,
+    );
 
     // Section 11.7: a development run keeps a record of each request,
     // for the dashboard and the admin socket as well as the edge.
@@ -5714,6 +5744,7 @@ async fn run_with(
         groups: group_sockets(&current, &resolved.groups),
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
+        requests: resolved.requests.clone(),
         accel_redirect: resolved.accel_redirect,
         cgi_local_redirect: resolved.cgi_local_redirect,
         grpc_web_origins: resolved.grpc_web_origins.clone(),
@@ -6266,7 +6297,7 @@ async fn run_with(
             services: Arc::clone(&services),
             places: resolved.places.clone(),
             named: resolved.listing(),
-            spool: serve.as_ref().map(|mode| mode.run_dir.join("spool")),
+            spool: Some(spool_dir.clone()),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {
@@ -6559,6 +6590,11 @@ async fn run_with(
                                 .with_grpc_web(&resolved.grpc_web_origins)
                                 .with_static_dirs(static_paths.clone())
                                 .with_waking(&waiting)
+                        })
+                        .and_then(|pools| {
+                            pools
+                                .with_requests(&resolved.requests)
+                                .map_err(anyhow::Error::msg)
                         });
 
                         match connected {
@@ -6896,6 +6932,11 @@ async fn run_with(
                                         .with_errors(Arc::clone(&error_policy))
                                         .with_grpc_web(&resolved.grpc_web_origins)
                                 .with_static_dirs(static_paths.clone())
+                                })
+                                .and_then(|pools| {
+                                    pools
+                                        .with_requests(&resolved.requests)
+                                        .map_err(anyhow::Error::msg)
                                 });
 
                                 match connected {

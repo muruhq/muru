@@ -127,11 +127,11 @@ pub fn settings(store: &Store, app: &str, id: &str) -> Result<Vec<Setting>, Stor
         ));
     }
 
-    for mount in &spec.mounts {
+    for (rule, limits) in crate::requests::limits_of(&spec.requests) {
         settings.extend(served(
-            format!("{scope} mount {}", mount.name),
-            "the mount",
-            &mount.limits,
+            format!("{scope} requests {rule}"),
+            "the requests rule",
+            &limits,
         ));
     }
 

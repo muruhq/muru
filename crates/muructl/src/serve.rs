@@ -28,7 +28,7 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 /// The admin port's address by default.
 const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9090";
 /// The spool's quota by default: 1 GiB.
-const DEFAULT_SPOOL_QUOTA: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_SPOOL_QUOTA: u64 = 1024 * 1024 * 1024;
 /// The prefix of the environment variable for each flag.
 const ENV_PREFIX: &str = "MURU_SERVE_";
 /// The probes' socket in the run directory.

@@ -54,6 +54,7 @@ pub mod ratelimit;
 pub mod recorder;
 pub mod requests;
 pub mod routing;
+pub mod rules;
 pub mod static_files;
 pub mod tls;
 pub mod toolbar;
@@ -85,6 +86,8 @@ pub struct Config {
     pub mounts: Vec<routing::MountPath>,
     /// The release's own directories of files (section 4.9).
     pub static_dirs: Vec<routing::StaticPath>,
+    /// The release's rules for some of its requests (section 4.6).
+    pub requests: Vec<muru_proto::edge::v1::RequestRule>,
     /// The default mount honours X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
@@ -881,7 +884,9 @@ impl Edge {
                     .await?
                     .with_errors(Arc::clone(&config.errors))
                     .with_grpc_web(&config.grpc_web_origins)
-                    .with_static_dirs(config.static_dirs.clone()),
+                    .with_static_dirs(config.static_dirs.clone())
+                    .with_requests(&config.requests)
+                    .map_err(anyhow::Error::msg)?,
                 )
                 .with_compression(config.compression.clone())
                 .with_trust(config.trust.clone()),
@@ -1621,7 +1626,14 @@ async fn serve<I>(
             // the compression policy and the header rules.
 
             let site = routing.site(host.as_deref(), parts.uri.path(), &client_class, &listener);
-            let compression = site.compression;
+
+            // Section 4.6: what the rules of the release that serves the
+            // client's own request set for it besides its limits, its
+            // compression settings and its response headers, which its
+            // sub-requests keep.
+
+            let mut ruled_compression: Option<compression::Compression> = None;
+            let mut ruled_headers: Option<Arc<headers::Rules>> = None;
 
             // Section 11.1: the body's bytes are counted as they are read,
             // and each record of the request takes what was counted.
@@ -1682,7 +1694,18 @@ async fn serve<I>(
                     if !own.is_empty() {
                         in_force = Arc::new(own.over(&limits));
                     }
+
+                    if let routing::Decision::Serve { selection, .. } = &decision {
+                        ruled_compression = selection
+                            .rules
+                            .compression
+                            .as_deref()
+                            .map(|choice| site.compression_with(choice));
+                        ruled_headers.clone_from(&selection.rules.response_headers);
+                    }
                 }
+
+                let compression = ruled_compression.as_ref().unwrap_or(site.compression);
 
                 // Section 4.12: the error pages in force come from the
                 // route, the release the request was routed to, the host
@@ -2380,8 +2403,13 @@ async fn serve<I>(
                 }
             }
 
-            // Section 4.7: the host's and then the route's rules for
-            // response headers, whatever answered.
+            // Sections 4.6 and 4.7: the rules for response headers of
+            // the release's rule, then the host's and then the route's,
+            // whatever answered.
+
+            if let Some(rules) = &ruled_headers {
+                rules.apply(response.headers_mut());
+            }
 
             for rules in site.response_headers.iter().flatten() {
                 rules.apply(response.headers_mut());
@@ -2430,6 +2458,7 @@ async fn serve<I>(
             // Section 4.17: compressed for the client when the policy and
             // the response allow it.
 
+            let compression = ruled_compression.as_ref().unwrap_or(site.compression);
             let (mut response, compressed) =
                 compression::apply(compression, &method, accept_encoding.as_ref(), response);
 
@@ -2954,6 +2983,7 @@ mod tests {
             groups: Vec::new(),
             mounts: Vec::new(),
             static_dirs: Vec::new(),
+            requests: Vec::new(),
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

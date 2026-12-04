@@ -724,10 +724,17 @@ path = "/reports"
 entrypoint = "shop.reports:application"
 
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 mounts = ["reports"]
 processes = 1
 ```
+
+Its [`requests` rules](request-settings.md) apply too: body sizes,
+timeouts, compression and response headers for some paths, and
+[uploads](uploads.md) the edge receives. An upload's files are stored
+in `spool/` under the run directory, within `--spool-quota`, and
+`upload.save()` puts one in the uploads part of the
+[data directory](#keeping-data).
 
 `--processes` sizes the default group. A named group's own `processes`, `threads`, `sync_threads` and
 `concurrency` size its workers, and a group that leaves one out takes
