@@ -43,7 +43,9 @@ Within the project's settings, each table answers one question:
 | `[tool.muru]` | the same for every request no rule covers |
 
 Routes, virtual hosts and the daemon's `[limits]` table are the
-operator's, in applied files and the daemon's configuration.
+operator's, in applied files and the daemon's configuration. What the
+application asks for a request there is bounded by the operator's
+[caps](#caps-and-defaults).
 
 A group and a rule select requests the same way, by `paths` and
 `match`, and are often written as a pair. Crawlers given one worker and
@@ -200,3 +202,64 @@ $ muructl deployment show --app shop --effective
 [The daemon](../howto/daemon.md#settings-on-the-application),
 [environment variables](../howto/environment.md) and
 [named places](../howto/places.md) say more.
+
+## Caps and defaults
+
+The application asks for what a request may do, and the operator caps
+what it may ask. Five limits work this way, the same under `muructl
+run`, `muructl serve` and the daemon:
+
+| Limit | Where the application asks for nothing | The most it may have, where the operator sets no cap |
+| --- | --- | --- |
+| `max_body_size` | 10MB | 100MB |
+| `request_deadline` | 60s | 10m |
+| `queue_timeout` | 5s | 30s |
+| `body_idle_timeout` | 60s | 5m |
+| `response_idle_timeout` | 60s | 5m |
+
+The application asks in its `[tool.muru]` table, in a
+[`[[tool.muru.requests]]` rule](../howto/request-settings.md) and, for
+`queue_timeout`, in a [worker group](../howto/worker-groups.md). The
+operator caps in a `limits` table, with the same five keys, or with an
+option:
+
+| The operator's | Caps |
+| --- | --- |
+| `--max-body-size` and `--timeout` | a `muructl run` or a `muructl serve` |
+| `[run.limits]` in `muru.local.toml` | a `muructl run` on one machine |
+| `[serve.limits]` in the serve file, `MURU_SERVE_MAX_BODY_SIZE`, `MURU_SERVE_TIMEOUT` | a `muructl serve` |
+| the daemon's `[limits]` | every request of the node |
+| a virtual host's `limits` | the host's requests |
+| `[app.NAME.limits]` in an applied file, `muructl app set NAME --limit` | the application's requests, for every release of it |
+| a route's `limits` | the route's requests |
+
+A request's limit is worked out in three steps:
+
+1. what the application asks for the request, or the default;
+2. lowered to the cap of the most specific of the route, the
+   application and the virtual host that states one;
+3. lowered to the node's cap, which bounds everything.
+
+A cap lowers and never raises: it gives no request more than was asked
+for it.
+
+| Case | The application asks | The operator's caps | The request has |
+| --- | --- | --- | --- |
+| Nobody says anything | | | 10MB |
+| The application asks within the cap | 50MB | | 50MB |
+| The application asks for more than the cap | 500MB | | 100MB, and it is reported |
+| The operator raises the cap for it | 500MB | node 1GB | 500MB |
+| The operator raises the cap and the application asks nothing | | node 1GB | 10MB |
+| The operator's cap is under the default | | host 1MB | 1MB |
+| A route's cap is used before its host's | 50MB | host 1MB, route 200MB | 50MB |
+| The node bounds a wider cap | 500MB | route 1GB | 100MB, and it is reported |
+
+A limit the application asked for and a cap lowered is reported by
+`muructl run` and `muructl serve` as they start and by `muructl deploy`,
+with the cap and what raises it. `muructl release show`, `muructl
+deployment show --effective` and `--print-config` show it afterwards,
+and the 413 or 504 page of a request a cap bounded names the cap.
+
+A route to an upstream or to static files has no application, so its
+`limits` are the values its requests have, lowered to the host's and
+the node's caps. [Timeouts](../howto/timeouts.md) covers each limit.

@@ -123,7 +123,10 @@ location, since the directory of its sockets may be held in memory.
   show --effective` list the rules to make that readable.
 
 - Neutral: an application can still state a limit above its host's,
-  as ADR 0049 left it; issue 1153 takes that up.
+  as ADR 0049 left it; issue 1153 takes that up, in
+  [ADR 0110](0110-the-application-asks-and-the-operator-caps.md), under
+  which a route's limits no longer come before the rules' but cap
+  them.
 
 ## More information
 

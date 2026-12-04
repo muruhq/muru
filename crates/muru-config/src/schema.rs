@@ -336,7 +336,8 @@ pub fn json_schema(file: File) -> Value {
         File::Deployment => keep_top_level(&mut value, &|key| {
             DEPLOYMENT_TABLES.contains(&key) || SHARED_TABLES.contains(&key)
         }),
-        File::Project | File::Local => {}
+        File::Project => drop_operator_caps(&mut value),
+        File::Local => {}
         File::Serve => drop_serve_file_tables(&mut value),
     }
 
@@ -360,6 +361,26 @@ pub fn json_schema(file: File) -> Value {
     }
 
     value
+}
+
+/// A project's run and serve tables without `limits`, which is a table
+/// of muru.local.toml and of the serve file alone (ADR 0110): caps are
+/// the operator's.
+fn drop_operator_caps(schema: &mut Value) {
+    for table in ["RunSettings", "ServeSettings"] {
+        let properties = schema
+            .get_mut("$defs")
+            .and_then(|definitions| definitions.get_mut(table))
+            .and_then(|table| table.get_mut("properties"));
+
+        if let Some(Value::Object(properties)) = properties {
+            properties.remove("limits");
+        }
+    }
+
+    if let Some(Value::Object(definitions)) = schema.get_mut("$defs") {
+        definitions.remove("RequestCaps");
+    }
 }
 
 /// The serve file's `[serve]` table without the three keys that sit at

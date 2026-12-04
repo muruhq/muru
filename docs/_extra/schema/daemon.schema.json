@@ -448,11 +448,11 @@
     },
     "Limits": {
       "additionalProperties": false,
-      "description": "The `[limits]` table: sizes and durations as the configuration writes them.",
+      "description": "The `[limits]` table: sizes and durations as the configuration writes them. Its `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` are the node's caps on what an application may ask for a request: nothing served goes above them, and an application that asks nothing has the built-in default (10MB, 5s, 60s, 60s and 60s), lowered to the cap.",
       "properties": {
         "body_idle_timeout": {
-          "default": "60s",
-          "description": "Time a client may pause while sending a body.",
+          "default": "5m",
+          "description": "The longest an application may ask for a client to pause while sending a body.",
           "type": "string"
         },
         "header_read_timeout": {
@@ -475,8 +475,8 @@
           "type": "string"
         },
         "max_body_size": {
-          "default": "10MB",
-          "description": "Largest request body, for example 10MB.",
+          "default": "100MB",
+          "description": "The largest request body an application may ask for, for example 100MB.",
           "type": "string"
         },
         "max_connections": {
@@ -513,18 +513,18 @@
           "type": "integer"
         },
         "queue_timeout": {
-          "default": "5s",
-          "description": "Time a request may wait for a worker.",
+          "default": "30s",
+          "description": "The longest an application may ask for a request to wait for a worker.",
           "type": "string"
         },
         "request_deadline": {
-          "default": "300s",
-          "description": "Time a request may take to produce its response head.",
+          "default": "10m",
+          "description": "The longest an application may ask for a request to take to produce its response head.",
           "type": "string"
         },
         "response_idle_timeout": {
-          "default": "60s",
-          "description": "Time a worker may pause mid-response.",
+          "default": "5m",
+          "description": "The longest an application may ask for a worker to pause mid-response.",
           "type": "string"
         },
         "spool_quota": {

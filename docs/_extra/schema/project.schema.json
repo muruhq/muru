@@ -1142,27 +1142,27 @@
     },
     "RequestTimeouts": {
       "additionalProperties": false,
-      "description": "The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.",
+      "description": "The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.",
       "properties": {
         "body_idle_timeout": {
           "description": "Time a client may pause while sending a body.",
           "type": "string",
-          "x-default": "`body_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "queue_timeout": {
           "description": "Time a request may wait for a worker.",
           "type": "string",
-          "x-default": "`queue_timeout` in `[limits]`"
+          "x-default": "the release's, else 5s"
         },
         "request_deadline": {
           "description": "Time a request may take to produce its response head.",
           "type": "string",
-          "x-default": "`request_deadline` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "response_idle_timeout": {
           "description": "Time a worker may pause mid-response.",
           "type": "string",
-          "x-default": "`response_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         }
       },
       "type": "object"
@@ -1680,11 +1680,6 @@
           "description": "The lines on standard output: `text` (the default), or `json` for a log collector.",
           "type": "string"
         },
-        "max_body_size": {
-          "default": "10MB",
-          "description": "The largest request body accepted.",
-          "type": "string"
-        },
         "max_connections": {
           "default": 65536,
           "description": "Connections open at once.",
@@ -1828,7 +1823,7 @@
           "type": "integer"
         },
         "timeout": {
-          "description": "Timeouts as NAME=DURATION, as `--timeout` takes them.",
+          "description": "The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`.",
           "items": {
             "type": "string"
           },
@@ -2367,9 +2362,9 @@
       "description": "What maintenance mode lets through."
     },
     "max_body_size": {
+      "default": "10MB",
       "description": "The largest body of a request the release serves, for example 50MB, which the edge enforces.",
-      "type": "string",
-      "x-default": "the host's, else `max_body_size` in `[limits]`"
+      "type": "string"
     },
     "max_lifetime": {
       "description": "How long a worker lives before it is replaced.",

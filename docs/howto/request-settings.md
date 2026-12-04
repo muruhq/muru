@@ -28,6 +28,11 @@ the release's 5MB and 20 seconds. In a `muru.toml` the table is
 `[[requests]]`. Rules are part of the release, and apply under `muructl
 run`, `muructl serve` and the daemon alike.
 
+What a rule asks for is bounded by the operator's
+[caps](timeouts.md#the-operators-caps): 100MB for a body and 10 minutes
+for a deadline unless the operator sets others, so the 2GB here needs
+`--max-body-size 2GB`, or a `limits` table that allows it.
+
 ## What a rule sets
 
 | Key | Sets |
@@ -117,12 +122,13 @@ could order them: their keys go in one rule.
 
 ## Rules and the operator's settings
 
-Under the daemon a route, a virtual host and the daemon's `[limits]`
-table set the same things for the operator. For a request:
+The operator has settings of the same kinds. For a request:
 
-- `max_body_size` and each timeout is the route's where the route sets
-  it, then the rule's, then the release's, then the host's, then the
-  `[limits]` table's;
+- `max_body_size` and each timeout is the rule's, then the release's,
+  then the default, lowered to the operator's
+  [caps](timeouts.md#the-operators-caps): the `limits` of the route, the
+  application and the virtual host, and the daemon's `[limits]`, or the
+  options of `muructl run` and `muructl serve`;
 - a route with `upload` replaces the upload keys of the rules;
 - each `compression` key is the route's where the route sets it, then
   the rule's, then the host's, then the daemon's;
@@ -173,7 +179,7 @@ paths, gives them workers of their own with worker timeouts to match.
 ```toml
 [[tool.muru.requests]]
 paths = ["/events"]
-timeouts = { request_deadline = "1h", response_idle_timeout = "5m" }
+timeouts = { request_deadline = "10m", response_idle_timeout = "5m" }
 compression = { enabled = false }
 response_headers = { set = { Cache-Control = "no-store" } }
 ```
@@ -197,12 +203,14 @@ the rules for paths alone, and the group gives the class one worker.
 ## What is in force
 
 `muructl run --print-config` and `muructl serve --print-config` list
-each rule with what it sets:
+each rule with what it sets, and then the caps:
 
 ```text
 # requests /media/upload exact method POST: max_body_size 2GB, upload multipart, precheck, max_file_size 1GB.
 # requests /reports /api/*/export: request_deadline 300s.
 # requests client_class ai-crawler: request_deadline 10s, response_headers X-Robots-Tag.
+# The caps on what the application asks for a request: max_body_size 100MB (default), queue_timeout 30s (default), request_deadline 600s (default), body_idle_timeout 300s (default), response_idle_timeout 300s (default).
+# /media/upload exact method POST asks for max_body_size 2GB; lowered to the cap of 100MB (raise it with --max-body-size, or max_body_size in [run.limits] of muru.local.toml).
 ```
 
 Under the daemon, `muructl deployment show --effective` lists each
@@ -213,9 +221,13 @@ rule's limits beside the release's and the routes':
 #   shop@r7 requests /reports: timeouts.request_deadline = 300s (the requests rule)
 ```
 
+A limit a rule asks for that a cap lowers is [reported at the
+start](timeouts.md#when-a-cap-lowers-what-was-asked) with the cap and
+what raises it.
+
 A rule that cannot be used is refused when the project is read, by
 `muructl run`, `muructl serve` and `muructl deploy`, with the rule's
 paths in the message.
 
-Under `muructl run` a change to the rules takes effect when the run is
-restarted, and the reload says so.
+Under `muructl run` a change to the rules takes effect at the reload
+that follows it.

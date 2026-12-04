@@ -88,6 +88,9 @@ pub struct Config {
     pub static_dirs: Vec<routing::StaticPath>,
     /// The release's rules for some of its requests (section 4.6).
     pub requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// What the release asks for a request of its own (section 4.6):
+    /// its table's `max_body_size` and request timeouts.
+    pub asked: RequestLimits,
     /// The default mount honours X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
@@ -136,11 +139,102 @@ pub struct Https {
     pub only: bool,
 }
 
+/// The five limits on one request that an application may ask for and
+/// an operator caps (section 4.6, ADR 0110), as values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestValues {
+    /// The largest request body.
+    pub max_body_size: u64,
+    /// How long a request may wait for a worker.
+    pub queue_timeout: Duration,
+    /// How long a request may take to produce its response head.
+    pub request_deadline: Duration,
+    /// How long a client may pause while sending a body.
+    pub body_idle_timeout: Duration,
+    /// How long a worker may pause mid-response.
+    pub response_idle_timeout: Duration,
+}
+
+impl RequestValues {
+    /// What a request has where its application asks for nothing: the
+    /// same under a development run, `muructl serve` and the daemon,
+    /// and not an operator's to change.
+    pub const DEFAULTS: Self = Self {
+        max_body_size: 10 * 1024 * 1024,
+        queue_timeout: Duration::from_secs(5),
+        request_deadline: Duration::from_secs(60),
+        body_idle_timeout: Duration::from_secs(60),
+        response_idle_timeout: Duration::from_secs(60),
+    };
+
+    /// The most an application may have where the operator states no
+    /// cap of their own.
+    pub const CAPS: Self = Self {
+        max_body_size: 100 * 1024 * 1024,
+        queue_timeout: Duration::from_secs(30),
+        request_deadline: Duration::from_secs(600),
+        body_idle_timeout: Duration::from_secs(300),
+        response_idle_timeout: Duration::from_secs(300),
+    };
+}
+
+/// Whose cap bounds a request's limit (section 4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapLevel {
+    /// The route's `limits`.
+    Route,
+    /// The application's `limits`.
+    Application,
+    /// The virtual host's `limits`.
+    Host,
+    /// The node's: the daemon's `[limits]`, or a run's or serve's
+    /// options.
+    Node,
+}
+
+impl CapLevel {
+    /// The level as an answer names it. `option` is how a run or a
+    /// serve raises the node's cap, and none under the daemon.
+    pub fn named(self, option: Option<&str>) -> String {
+        match (self, option) {
+            (Self::Route, _) => "the route's limits".to_owned(),
+            (Self::Application, _) => "the application's limits".to_owned(),
+            (Self::Host, _) => "the virtual host's limits".to_owned(),
+            (Self::Node, None) => "the daemon's [limits]".to_owned(),
+            (Self::Node, Some(option)) => option.to_owned(),
+        }
+    }
+}
+
+/// Which of a request's limits a cap lowered, and whose (section 4.6):
+/// what the 413 and the 504 name, so that nobody is sent to change a
+/// setting that would not help.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capped {
+    /// The cap that lowered `max_body_size`.
+    pub max_body_size: Option<CapLevel>,
+    /// The cap that lowered `request_deadline`.
+    pub request_deadline: Option<CapLevel>,
+}
+
 /// The limits and timeouts of sections 4.6 and 7.6, with their defaults.
+///
+/// The five limits on one request are those in force for a request
+/// whose application asks for nothing: the built-in default, lowered to
+/// the node's cap. `caps` holds the node's caps, and
+/// [`Bounds::resolve`] gives the limits of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
+    /// The node's caps on the five limits an application may ask for
+    /// (section 4.6, ADR 0110).
+    pub caps: RequestValues,
+    /// Which of the limits here a cap lowered.
+    pub capped: Capped,
+    /// Whether the node's caps are a run's or a serve's options, which
+    /// an answer then names in place of the daemon's table.
+    pub caps_are_options: bool,
     /// Largest request body accepted, else 413 (max_body_size in section
-    /// 4.6; 10 MB by ADR 0008, 100 MB in development).
+    /// 4.6).
     pub max_body_size: u64,
     /// Largest request head accepted, else 431.
     pub max_header_bytes: usize,
@@ -189,15 +283,20 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
+        let defaults = RequestValues::DEFAULTS;
+
         Self {
-            max_body_size: 10 * 1024 * 1024,
+            caps: RequestValues::CAPS,
+            capped: Capped::default(),
+            caps_are_options: false,
+            max_body_size: defaults.max_body_size,
             max_header_bytes: 64 * 1024,
             max_headers: 100,
             header_read_timeout: Duration::from_secs(30),
-            queue_timeout: Duration::from_secs(5),
-            request_deadline: Duration::from_secs(300),
-            body_idle_timeout: Duration::from_secs(60),
-            response_idle_timeout: Duration::from_secs(60),
+            queue_timeout: defaults.queue_timeout,
+            request_deadline: defaults.request_deadline,
+            body_idle_timeout: defaults.body_idle_timeout,
+            response_idle_timeout: defaults.response_idle_timeout,
             max_connections: 65_536,
             max_connections_per_client: 256,
             keep_alive_timeout: Duration::from_secs(20),
@@ -213,18 +312,67 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// The limits a snapshot carries (section 4.6).
+    /// These limits under the node's caps given: each of the five
+    /// limits on a request becomes the built-in default, lowered to its
+    /// cap.
+    #[must_use]
+    pub fn with_caps(mut self, caps: RequestValues) -> Self {
+        let defaults = RequestValues::DEFAULTS;
+        self.caps = caps;
+        self.capped = Capped {
+            max_body_size: (caps.max_body_size < defaults.max_body_size).then_some(CapLevel::Node),
+            request_deadline: (caps.request_deadline < defaults.request_deadline)
+                .then_some(CapLevel::Node),
+        };
+        self.max_body_size = defaults.max_body_size.min(caps.max_body_size);
+        self.queue_timeout = defaults.queue_timeout.min(caps.queue_timeout);
+        self.request_deadline = defaults.request_deadline.min(caps.request_deadline);
+        self.body_idle_timeout = defaults.body_idle_timeout.min(caps.body_idle_timeout);
+        self.response_idle_timeout = defaults
+            .response_idle_timeout
+            .min(caps.response_idle_timeout);
+        self
+    }
+
+    /// How a run or a serve raises the node's cap on a limit, where the
+    /// caps are its options.
+    pub fn option_for(&self, option: &'static str) -> Option<&'static str> {
+        self.caps_are_options.then_some(option)
+    }
+
+    /// What a 413 adds when a cap lowered the body size: whose cap it
+    /// is, so the application's developer knows which setting to change.
+    pub fn body_cap_note(&self) -> String {
+        self.capped.max_body_size.map_or_else(String::new, |level| {
+            format!(
+                " The limit is the cap of {}.",
+                level.named(self.option_for("--max-body-size"))
+            )
+        })
+    }
+
+    /// What a 504 adds when a cap lowered the deadline.
+    pub fn deadline_cap_note(&self) -> String {
+        self.capped
+            .request_deadline
+            .map_or_else(String::new, |level| {
+                format!(
+                    " The deadline is the cap of {}.",
+                    level.named(self.option_for("--timeout deadline="))
+                )
+            })
+    }
+
+    /// The limits a snapshot carries (section 4.6): the five limits on
+    /// a request are the node's caps.
     pub fn from_message(message: &muru_proto::edge::v1::Limits) -> Self {
         let millis = Duration::from_millis;
+        let defaults = Self::default();
+
         Self {
-            max_body_size: message.max_body_size,
             max_header_bytes: usize::try_from(message.max_header_bytes).unwrap_or(usize::MAX),
             max_headers: message.max_headers as usize,
             header_read_timeout: millis(message.header_read_timeout_ms),
-            queue_timeout: millis(message.queue_timeout_ms),
-            request_deadline: millis(message.request_deadline_ms),
-            body_idle_timeout: millis(message.body_idle_timeout_ms),
-            response_idle_timeout: millis(message.response_idle_timeout_ms),
             websocket_max_message_size: usize::try_from(message.websocket_max_message_size)
                 .unwrap_or(usize::MAX),
             websocket_ping_interval: millis(message.websocket_ping_interval_ms),
@@ -237,21 +385,29 @@ impl Limits {
             max_requests_per_connection: message.max_requests_per_connection,
             http2_max_concurrent_streams: message.http2_max_concurrent_streams,
             spool_quota: message.spool_quota,
+            ..defaults
         }
+        .with_caps(RequestValues {
+            max_body_size: message.max_body_size,
+            queue_timeout: millis(message.queue_timeout_ms),
+            request_deadline: millis(message.request_deadline_ms),
+            body_idle_timeout: millis(message.body_idle_timeout_ms),
+            response_idle_timeout: millis(message.response_idle_timeout_ms),
+        })
     }
 
     /// These limits as a snapshot carries them.
     pub fn to_message(&self) -> muru_proto::edge::v1::Limits {
         let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         muru_proto::edge::v1::Limits {
-            max_body_size: self.max_body_size,
+            max_body_size: self.caps.max_body_size,
             max_header_bytes: self.max_header_bytes as u64,
             max_headers: u32::try_from(self.max_headers).unwrap_or(u32::MAX),
             header_read_timeout_ms: millis(self.header_read_timeout),
-            queue_timeout_ms: millis(self.queue_timeout),
-            request_deadline_ms: millis(self.request_deadline),
-            body_idle_timeout_ms: millis(self.body_idle_timeout),
-            response_idle_timeout_ms: millis(self.response_idle_timeout),
+            queue_timeout_ms: millis(self.caps.queue_timeout),
+            request_deadline_ms: millis(self.caps.request_deadline),
+            body_idle_timeout_ms: millis(self.caps.body_idle_timeout),
+            response_idle_timeout_ms: millis(self.caps.response_idle_timeout),
             max_connections: self.max_connections as u64,
             max_connections_per_client: self.max_connections_per_client as u64,
             keep_alive_timeout_ms: millis(self.keep_alive_timeout),
@@ -340,30 +496,85 @@ impl RequestLimits {
             response_idle_timeout: self.response_idle_timeout.or(wider.response_idle_timeout),
         }
     }
+}
 
-    /// The node's limits with these laid over them.
+/// What bounds one request's limits (section 4.6, ADR 0110): what the
+/// application asks for it, and the caps of the route, the application
+/// and the virtual host it came by. For a route with no application
+/// behind it, an upstream's or a static directory's, `asked` is the
+/// route's own `limits`, since nothing behind it can ask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bounds {
+    /// What the application asks: its rules', its group's
+    /// `queue_timeout` and the release's.
+    pub asked: RequestLimits,
+    /// The route's cap.
+    pub route: RequestLimits,
+    /// The application's cap.
+    pub app: RequestLimits,
+    /// The virtual host's cap.
+    pub host: RequestLimits,
+}
+
+impl Bounds {
+    /// Whether nothing is asked and nothing but the node caps.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The limits of the request under the node's: each is what is
+    /// asked, or else the built-in default, lowered to the most
+    /// specific cap of the route's, the application's and the host's,
+    /// and then to the node's, which bounds everything.
     #[must_use]
-    pub fn over(&self, node: &Limits) -> Limits {
+    pub fn resolve(&self, node: &Limits) -> Limits {
+        fn settle<T: Ord + Copy>(
+            asked: Option<T>,
+            default: T,
+            caps: [Option<T>; 3],
+            node: T,
+        ) -> (T, Option<CapLevel>) {
+            let mut value = asked.unwrap_or(default);
+            let mut by = None;
+            let levels = [CapLevel::Route, CapLevel::Application, CapLevel::Host];
+
+            if let Some((cap, level)) = caps
+                .into_iter()
+                .zip(levels)
+                .find_map(|(cap, level)| cap.map(|cap| (cap, level)))
+                && cap < value
+            {
+                value = cap;
+                by = Some(level);
+            }
+
+            if node < value {
+                value = node;
+                by = Some(CapLevel::Node);
+            }
+
+            (value, by)
+        }
+
+        let defaults = RequestValues::DEFAULTS;
         let mut limits = node.clone();
 
-        if let Some(size) = self.max_body_size {
-            limits.max_body_size = size;
+        macro_rules! lay {
+            ($field:ident) => {
+                settle(
+                    self.asked.$field,
+                    defaults.$field,
+                    [self.route.$field, self.app.$field, self.host.$field],
+                    node.caps.$field,
+                )
+            };
         }
 
-        for (value, field) in [
-            (self.queue_timeout, &mut limits.queue_timeout),
-            (self.request_deadline, &mut limits.request_deadline),
-            (self.body_idle_timeout, &mut limits.body_idle_timeout),
-            (
-                self.response_idle_timeout,
-                &mut limits.response_idle_timeout,
-            ),
-        ] {
-            if let Some(duration) = value {
-                *field = duration;
-            }
-        }
-
+        (limits.max_body_size, limits.capped.max_body_size) = lay!(max_body_size);
+        (limits.request_deadline, limits.capped.request_deadline) = lay!(request_deadline);
+        (limits.queue_timeout, _) = lay!(queue_timeout);
+        (limits.body_idle_timeout, _) = lay!(body_idle_timeout);
+        (limits.response_idle_timeout, _) = lay!(response_idle_timeout);
         limits
     }
 }
@@ -885,6 +1096,7 @@ impl Edge {
                     .with_errors(Arc::clone(&config.errors))
                     .with_grpc_web(&config.grpc_web_origins)
                     .with_static_dirs(config.static_dirs.clone())
+                    .with_limits(config.asked)
                     .with_requests(&config.requests)
                     .map_err(anyhow::Error::msg)?,
                 )
@@ -1692,7 +1904,7 @@ async fn serve<I>(
                     let own = decision.request_limits();
 
                     if !own.is_empty() {
-                        in_force = Arc::new(own.over(&limits));
+                        in_force = Arc::new(own.resolve(&limits));
                     }
 
                     if let routing::Decision::Serve { selection, .. } = &decision {
@@ -2971,7 +3183,93 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{Config, Edge, Limits, access, compression, errors, occasions, proxy};
+    use super::{
+        Bounds, CapLevel, Config, Edge, Limits, RequestLimits, RequestValues, access, compression,
+        errors, occasions, proxy,
+    };
+
+    #[test]
+    fn a_request_has_what_is_asked_or_the_default_lowered_to_its_caps() {
+        let mb = 1024 * 1024;
+        let body = |size: u64| RequestLimits {
+            max_body_size: Some(size * mb),
+            ..Default::default()
+        };
+        let none = RequestLimits::default();
+        let node = Limits::default();
+        let small = Limits::default().with_caps(RequestValues {
+            max_body_size: mb,
+            ..RequestValues::CAPS
+        });
+
+        // The cases of section 4.6: asked, the host's cap, the
+        // application's, the route's, and what comes of them in MB.
+
+        for (asked, host, app, route, expected, by) in [
+            (none, none, none, none, 10, None),
+            (none, body(1), none, none, 1, Some(CapLevel::Host)),
+            (body(5), body(20), none, none, 5, None),
+            (body(30), body(20), none, none, 20, Some(CapLevel::Host)),
+            (body(30), none, body(50), none, 30, None),
+            (body(300), none, none, body(500), 100, Some(CapLevel::Node)),
+            (none, none, none, body(500), 10, None),
+            (body(40), body(20), body(50), none, 40, None),
+            (
+                body(80),
+                body(20),
+                body(50),
+                body(60),
+                60,
+                Some(CapLevel::Route),
+            ),
+        ] {
+            let limits = Bounds {
+                asked,
+                route,
+                app,
+                host,
+            }
+            .resolve(&node);
+            assert_eq!(limits.max_body_size, expected * mb, "{asked:?} {host:?}");
+            assert_eq!(limits.capped.max_body_size, by, "{asked:?} {host:?}");
+        }
+
+        // A node's cap below the default lowers what asks nothing, and
+        // everything else.
+
+        assert_eq!(small.max_body_size, mb);
+        assert_eq!(small.capped.max_body_size, Some(CapLevel::Node));
+
+        let limits = Bounds {
+            asked: body(5),
+            route: body(500),
+            ..Default::default()
+        }
+        .resolve(&small);
+        assert_eq!(limits.max_body_size, mb);
+        assert!(
+            limits
+                .body_cap_note()
+                .contains("the cap of the daemon's [limits]")
+        );
+
+        // The timeouts go the same way, and the node's caps travel in
+        // the snapshot.
+
+        let limits = Bounds {
+            asked: RequestLimits {
+                request_deadline: Some(Duration::from_secs(3600)),
+                queue_timeout: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .resolve(&node);
+        assert_eq!(limits.request_deadline, Duration::from_secs(600));
+        assert_eq!(limits.queue_timeout, Duration::from_secs(1));
+        assert_eq!(limits.body_idle_timeout, Duration::from_secs(60));
+        assert_eq!(Limits::from_message(&small.to_message()), small);
+    }
 
     /// An edge on a free loopback port with no workers.
     async fn bare_edge() -> Edge {
@@ -2984,6 +3282,7 @@ mod tests {
             mounts: Vec::new(),
             static_dirs: Vec::new(),
             requests: Vec::new(),
+            asked: RequestLimits::default(),
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),

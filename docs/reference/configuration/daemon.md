@@ -163,24 +163,24 @@ An `[[events.sink]]` entry: a webhook that receives events as signed CloudEvents
 (config-daemon-limits)=
 ## `[limits]`
 
-The `[limits]` table: sizes and durations as the configuration writes them.
+The `[limits]` table: sizes and durations as the configuration writes them. Its `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` are the node's caps on what an application may ask for a request: nothing served goes above them, and an application that asks nothing has the built-in default (10MB, 5s, 60s, 60s and 60s), lowered to the cap.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `body_idle_timeout` | string | `"60s"` | Time a client may pause while sending a body. |
+| `body_idle_timeout` | string | `"5m"` | The longest an application may ask for a client to pause while sending a body. |
 | `header_read_timeout` | string | `"30s"` | Time allowed for a complete request head. |
 | `http2` | table, {ref}`[limits.http2] <config-daemon-limits-http2>` |  | HTTP/2 settings. |
 | `keep_alive_timeout` | string | `"20s"` | Idle time before a keep-alive connection is closed. |
 | `keep_alive_timeout_proxy` | string | `"75s"` | The same for connections from trusted proxies. |
-| `max_body_size` | string | `"10MB"` | Largest request body, for example 10MB. |
+| `max_body_size` | string | `"100MB"` | The largest request body an application may ask for, for example 100MB. |
 | `max_connections` | integer | `65536` | Open connections per listener. |
 | `max_connections_per_client` | integer | `256` | Open connections per client address; 0 disables it. |
 | `max_header_bytes` | string | `"64KB"` | Largest request head, for example 64KB. |
 | `max_headers` | integer | `100` | Most headers in a request. |
 | `max_requests_per_connection` | integer | `0` | Requests served on one connection before it is closed; 0 for no limit. |
-| `queue_timeout` | string | `"5s"` | Time a request may wait for a worker. |
-| `request_deadline` | string | `"300s"` | Time a request may take to produce its response head. |
-| `response_idle_timeout` | string | `"60s"` | Time a worker may pause mid-response. |
+| `queue_timeout` | string | `"30s"` | The longest an application may ask for a request to wait for a worker. |
+| `request_deadline` | string | `"10m"` | The longest an application may ask for a request to take to produce its response head. |
+| `response_idle_timeout` | string | `"5m"` | The longest an application may ask for a worker to pause mid-response. |
 | `spool_quota` | string |  | What stored uploads may hold at once across every application; no limit without it. |
 
 (config-daemon-limits-http2)=

@@ -1524,7 +1524,7 @@ pub struct Release {
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's, else `max_body_size` in `[limits]`"))]
+    #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2664,13 +2664,19 @@ pub struct Events {
 }
 
 /// The `[limits]` table (appendix C): sizes and durations as the
-/// configuration writes them.
+/// configuration writes them. Its `max_body_size`, `queue_timeout`,
+/// `request_deadline`, `body_idle_timeout` and `response_idle_timeout`
+/// are the node's caps on what an application may ask for a request
+/// (section 4.6, ADR 0110): nothing served goes above them, and an
+/// application that asks nothing has the built-in default (10MB, 5s,
+/// 60s, 60s and 60s), lowered to the cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// Largest request body, for example 10MB.
+    /// The largest request body an application may ask for, for example
+    /// 100MB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "10MB"))]
+    #[schemars(extend("default" = "100MB"))]
     pub max_body_size: Option<String>,
     /// Largest request head, for example 64KB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2684,21 +2690,25 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "30s"))]
     pub header_read_timeout: Option<String>,
-    /// Time a request may wait for a worker.
+    /// The longest an application may ask for a request to wait for a
+    /// worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "5s"))]
+    #[schemars(extend("default" = "30s"))]
     pub queue_timeout: Option<String>,
-    /// Time a request may take to produce its response head.
+    /// The longest an application may ask for a request to take to
+    /// produce its response head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "300s"))]
+    #[schemars(extend("default" = "10m"))]
     pub request_deadline: Option<String>,
-    /// Time a client may pause while sending a body.
+    /// The longest an application may ask for a client to pause while
+    /// sending a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "60s"))]
+    #[schemars(extend("default" = "5m"))]
     pub body_idle_timeout: Option<String>,
-    /// Time a worker may pause mid-response.
+    /// The longest an application may ask for a worker to pause
+    /// mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "60s"))]
+    #[schemars(extend("default" = "5m"))]
     pub response_idle_timeout: Option<String>,
     /// Open connections per listener (section 4.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2954,17 +2964,12 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
     pub canonical_redirect: bool,
-    /// The largest request body for the host's routes, for example 1MB,
-    /// replacing the daemon's `[limits]` value (section 4.6). A route's
-    /// own replaces it.
+    /// The most an application reached through the host may have for a
+    /// request (section 4.6): caps on what it asks, within the daemon's
+    /// `[limits]`. An application's own `limits` and a route's are used
+    /// in their place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`max_body_size` in `[limits]`"))]
-    pub max_body_size: Option<String>,
-    /// The timeouts of a request for the host's routes, each replacing
-    /// the daemon's `[limits]` value (section 4.6). A route's own
-    /// replace them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeouts: Option<RequestTimeouts>,
+    pub limits: Option<RequestCaps>,
     /// Which of the host's requests the access log writes: `on`,
     /// `errors` or `off`, replacing the `[logs]` table's (section 11.2).
     /// An application's own replaces it.
@@ -3205,28 +3210,100 @@ pub fn check_header_tables(
     Ok(())
 }
 
-/// The timeouts of one request (section 4.6), the `timeouts` table of a
-/// virtual host or a route. Each key replaces the same key of the level
-/// beneath, down to the daemon's `[limits]`.
+/// The timeouts of one request (section 4.6) that an application asks
+/// for, in the `timeouts` table of a requests rule. Each is lowered to
+/// the operator's cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestTimeouts {
     /// Time a request may wait for a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`queue_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 5s"))]
     pub queue_timeout: Option<String>,
     /// Time a request may take to produce its response head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`request_deadline` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub request_deadline: Option<String>,
     /// Time a client may pause while sending a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`body_idle_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub body_idle_timeout: Option<String>,
     /// Time a worker may pause mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`response_idle_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub response_idle_timeout: Option<String>,
+}
+
+/// The operator's caps on the five limits an application may ask for a
+/// request (section 4.6, ADR 0110): a `limits` table of a virtual host,
+/// an application or a route, `[serve.limits]` in the serve file and
+/// `[run.limits]` in muru.local.toml. A cap is the most an application
+/// may have: it lowers what the application asks, or the built-in
+/// default where it asks nothing, and never raises or supplies a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestCaps {
+    /// The largest request body, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 100MB"))]
+    pub max_body_size: Option<String>,
+    /// The longest a request may wait for a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 30s"))]
+    pub queue_timeout: Option<String>,
+    /// The longest a request may take to produce its response head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 10m"))]
+    pub request_deadline: Option<String>,
+    /// The longest a client may pause while sending a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub body_idle_timeout: Option<String>,
+    /// The longest a worker may pause mid-response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub response_idle_timeout: Option<String>,
+}
+
+impl RequestCaps {
+    /// Whether the table sets nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The keys set, each with its value as written, in the order of
+    /// the table.
+    pub fn entries(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("max_body_size", &self.max_body_size),
+            ("queue_timeout", &self.queue_timeout),
+            ("request_deadline", &self.request_deadline),
+            ("body_idle_timeout", &self.body_idle_timeout),
+            ("response_idle_timeout", &self.response_idle_timeout),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+        .collect()
+    }
+}
+
+/// Check and parse a `limits` table of caps: a size of at least a byte
+/// and durations of more than nothing.
+pub fn check_request_caps(caps: Option<&RequestCaps>) -> Result<RequestLimitSettings, String> {
+    let Some(caps) = caps else {
+        return Ok(RequestLimitSettings::default());
+    };
+
+    check_request_limits(
+        caps.max_body_size.as_deref(),
+        Some(&RequestTimeouts {
+            queue_timeout: caps.queue_timeout.clone(),
+            request_deadline: caps.request_deadline.clone(),
+            body_idle_timeout: caps.body_idle_timeout.clone(),
+            response_idle_timeout: caps.response_idle_timeout.clone(),
+        }),
+    )
+    .map_err(|error| format!("limits: {}", error.trim_start_matches("timeouts.")))
 }
 
 /// The limits one level sets on a request (section 4.6), as numbers:
@@ -3266,8 +3343,7 @@ pub fn check_request_limits(
 
         if bytes == 0 {
             return Err(
-                "max_body_size must be at least 1 byte; leave it out for the max_body_size of [limits]"
-                    .to_owned(),
+                "max_body_size must be at least 1 byte; leave it out to say nothing".to_owned(),
             );
         }
 
@@ -3420,17 +3496,15 @@ pub struct Route {
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
-    /// The largest request body, for example 1GB, replacing the host's,
-    /// or else the daemon's `[limits]` value, for the route (section
-    /// 4.6). On an upload route it bounds the body as received, files
-    /// included.
+    /// The most the route's application may have for a request (section
+    /// 4.6): caps on what it asks, in place of the application's and
+    /// the host's `limits` and within the daemon's `[limits]`. A cap
+    /// lowers what the application asks and never supplies a value. On
+    /// a route with no application behind it, an upstream's or a static
+    /// directory's, these are the values themselves, within the host's
+    /// and the daemon's caps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's `max_body_size`"))]
-    pub max_body_size: Option<String>,
-    /// The timeouts of the route's requests, each replacing the host's,
-    /// or else the daemon's `[limits]` value (section 4.6).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeouts: Option<RequestTimeouts>,
+    pub limits: Option<RequestCaps>,
     /// How the route's responses are compressed (section 4.17), each key
     /// replacing the host's, or else the daemon's `[compression]` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4813,7 +4887,7 @@ pub const DEFAULT_SPOOL_QUOTA: u64 = 10 * 1024 * 1024 * 1024;
 /// The upload keys other than `upload` need it, and `max_files` stays
 /// within what one request can pass to a worker.
 pub fn check_upload(route: &Route) -> Result<Option<UploadSettings>, String> {
-    check_request_limits(route.max_body_size.as_deref(), route.timeouts.as_ref())?;
+    check_request_caps(route.limits.as_ref())?;
 
     let Some(mode) = &route.upload else {
         let stray = [
@@ -7041,6 +7115,13 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
     pub priority: Option<i32>,
+    /// The most the application may have for a request (section 4.6):
+    /// caps on what its releases ask, in place of its virtual host's
+    /// `limits` and within the daemon's `[limits]`. A route's own are
+    /// used in their place. They apply to the releases that serve, with
+    /// no new release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RequestCaps>,
     /// Which of the application's requests the access log writes, over
     /// the `[logs]` table's choice: `on`, `errors` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7286,6 +7367,7 @@ impl App {
             group,
             umask,
             priority,
+            limits,
             access_log,
             access_log_exclude,
             slow,
@@ -7313,6 +7395,7 @@ impl App {
             || group.is_some()
             || umask.is_some()
             || priority.is_some()
+            || limits.is_some()
             || access_log.is_some()
             || !access_log_exclude.is_empty()
             || slow.is_some()
@@ -7346,6 +7429,7 @@ impl App {
             group,
             umask,
             priority,
+            limits,
             access_log,
             access_log_exclude,
             slow,
@@ -7373,6 +7457,7 @@ impl App {
         self.group = group;
         self.umask = umask;
         self.priority = priority;
+        self.limits = limits;
         self.access_log = access_log;
         self.access_log_exclude = access_log_exclude;
         self.slow = slow;
@@ -8193,6 +8278,12 @@ pub struct RunSettings {
     /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// The most the application may have for a request on this machine
+    /// (section 4.6): caps on what it asks in its own table and its
+    /// requests rules, which `--max-body-size` and `--timeout` set for
+    /// one run. A table of muru.local.toml alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RequestCaps>,
 }
 
 impl RunSettings {
@@ -8249,11 +8340,14 @@ impl RunSettings {
                 .chain(&over.vars)
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
+            limits: over.limits.clone().or_else(|| self.limits.clone()),
         }
     }
 
     /// Check the values, as the flags they stand for are checked.
     pub fn check(&self) -> Result<(), String> {
+        check_request_caps(self.limits.as_ref())?;
+
         for (key, port) in [("port", &self.port), ("https_port", &self.https_port)] {
             if let Some(RunPort::Named(name)) = port
                 && !name.eq_ignore_ascii_case("auto")
@@ -8295,6 +8389,16 @@ pub const NO_RUNTIME_DIR_KEY: &str = "runtime_dir is not a key of the serve tabl
 pub const NO_PYTHON_KEY: &str = "python is not a key of the serve table: the interpreter is set \
      with --python or MURU_SERVE_PYTHON where muructl serve is started, and the version of \
      Python the project needs is python in the project's own table";
+
+/// What a serve table with a `max_body_size` key is told (issue 1153).
+pub const NO_MAX_BODY_SIZE_KEY: &str = "max_body_size is not a key of the serve table: the \
+     application asks for a body size as max_body_size in its own table or in a requests rule, \
+     and the operator caps it as max_body_size in [serve.limits] of the file muructl serve \
+     --config names, with --max-body-size or with MURU_SERVE_MAX_BODY_SIZE";
+
+fn no_max_body_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_MAX_BODY_SIZE_KEY))
+}
 
 fn no_python<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(NO_PYTHON_KEY))
@@ -8369,13 +8473,23 @@ pub struct ServeSettings {
     /// The module providing the lifecycle hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<String>,
-    /// Timeouts as NAME=DURATION, as `--timeout` takes them.
+    /// The workers' and the connections' timeouts as NAME=DURATION, as
+    /// `--timeout` takes them. The four timeouts of a request (`queue`,
+    /// `deadline`, `body_idle` and `response_idle`) are not set here:
+    /// the application asks for them in its own table, and the operator
+    /// caps them in `[serve.limits]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Vec<String>>,
-    /// The largest request body accepted.
+    /// Not a key (issue 1153): the application asks for a body size in
+    /// its own table, and the operator caps it.
+    #[serde(default, skip_serializing, deserialize_with = "no_max_body_size")]
+    #[schemars(skip)]
+    pub max_body_size: (),
+    /// The most the application may have for a request (section 4.6):
+    /// caps on what it asks in its own table and its requests rules. A
+    /// table of the serve file alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "10MB"))]
-    pub max_body_size: Option<String>,
+    pub limits: Option<RequestCaps>,
     /// Requests a worker serves before it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -8725,7 +8839,7 @@ pub struct ToolMuru {
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's, else `max_body_size` in `[limits]`"))]
+    #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9363,6 +9477,10 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
         None => ServeSettings::default(),
     };
 
+    check_request_caps(serve.limits.as_ref()).map_err(|error| format!("[serve] {error}"))?;
+    check_serve_timeout_names(&serve, "the [serve] table")
+        .map_err(|error| format!("[serve] {error}"))?;
+
     let places = match document.get("places") {
         Some(places) => places
             .clone()
@@ -9433,13 +9551,76 @@ pub fn parse_muru_toml(text: &str) -> Result<ToolMuru, String> {
 /// A project's table with its `app` checked as an application name is
 /// (issue 1121).
 fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
-    match &table.app {
-        Some(app) if !valid_name(app) => Err(format!(
+    if let Some(app) = &table.app
+        && !valid_name(app)
+    {
+        return Err(format!(
             "app {app:?} is not a valid application name: lowercase letters, digits and \
              hyphens, up to 63 characters"
-        )),
-        _ => Ok(table),
+        ));
     }
+
+    // Section 4.6 (ADR 0110): caps are the operator's, and the tables
+    // committed with the project are the application's.
+
+    if table.run.as_ref().is_some_and(|run| run.limits.is_some()) {
+        return Err(format!(
+            "limits is not a table of the project's run table: caps on what the application \
+             asks are one machine's, set in [run.limits] of {LOCAL_FILE} or with \
+             --max-body-size and --timeout; the application asks in its own table and its \
+             requests rules"
+        ));
+    }
+
+    if let Some(serve) = &table.serve {
+        if serve.limits.is_some() {
+            return Err(
+                "limits is not a table of the project's serve table: caps on what the \
+                 application asks are the operator's, set in [serve.limits] of the file \
+                 muructl serve --config names, with --max-body-size and --timeout, or with \
+                 MURU_SERVE_MAX_BODY_SIZE and MURU_SERVE_TIMEOUT; the application asks in its \
+                 own table and its requests rules"
+                    .to_owned(),
+            );
+        }
+
+        check_serve_timeout_names(serve, "the project's serve table")?;
+    }
+
+    Ok(table)
+}
+
+/// The names `--timeout` takes for the four timeouts of a request that
+/// an application asks for and an operator caps (section 4.6), each
+/// with its key in a `limits` table.
+pub const REQUEST_TIMEOUT_NAMES: [(&str, &str); 4] = [
+    ("queue", "queue_timeout"),
+    ("deadline", "request_deadline"),
+    ("body_idle", "body_idle_timeout"),
+    ("response_idle", "response_idle_timeout"),
+];
+
+/// Refuse a request timeout in a serve table's `timeout` list: the
+/// application asks for one in its own table, and the operator caps it
+/// in `[serve.limits]`, with `--timeout` or with `MURU_SERVE_TIMEOUT`.
+fn check_serve_timeout_names(serve: &ServeSettings, table: &str) -> Result<(), String> {
+    for item in serve.timeout.iter().flatten() {
+        let name = item.split_once('=').map_or(item.as_str(), |(name, _)| name);
+
+        if let Some((name, key)) = REQUEST_TIMEOUT_NAMES
+            .iter()
+            .find(|(known, _)| *known == name.trim())
+        {
+            return Err(format!(
+                "timeout: {name} is not a timeout of {table}: the application asks for \
+                 {key} in the timeouts of its own table or of a requests rule, and the \
+                 operator caps it as {key} in [serve.limits] of the file muructl serve \
+                 --config names, with --timeout {name}= or with MURU_SERVE_TIMEOUT"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// The `[tool.muru]` table of a pyproject.toml, if it has one.
@@ -10199,9 +10380,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             ),
             ("upload = 'raw'\nhash = ['md5']", "hash: \"md5\""),
             ("upload = 'raw'\nmax_file_size = 'big'", "max_file_size:"),
-            ("max_body_size = 'lots'", "max_body_size:"),
+            ("limits = { max_body_size = 'lots' }", "max_body_size:"),
             (
-                "max_body_size = '0'",
+                "limits = { max_body_size = '0' }",
                 "max_body_size must be at least 1 byte",
             ),
         ] {
@@ -10426,10 +10607,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                 https_redirect: true,
                 canonical: Some("shop.example.com".to_owned()),
                 canonical_redirect: true,
-                max_body_size: Some("1MB".to_owned()),
-                timeouts: Some(RequestTimeouts {
+                limits: Some(RequestCaps {
+                    max_body_size: Some("1MB".to_owned()),
                     request_deadline: Some("30s".to_owned()),
-                    ..RequestTimeouts::default()
+                    ..RequestCaps::default()
                 }),
                 access_log: Some("errors".to_owned()),
                 ..Host::default()
@@ -10459,10 +10640,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                 sticky: Some(true),
                 ..Traffic::default()
             }),
-            max_body_size: Some("1GB".to_owned()),
-            timeouts: Some(RequestTimeouts {
+            limits: Some(RequestCaps {
+                max_body_size: Some("1GB".to_owned()),
                 queue_timeout: Some("2s".to_owned()),
-                ..RequestTimeouts::default()
+                ..RequestCaps::default()
             }),
             compression: Some(Compression {
                 enabled: Some(false),
@@ -10509,9 +10690,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(text.contains("trusted = [\"10.0.0.0/8\"]"), "{text}");
         assert!(text.contains("max_connections = 500"), "{text}");
         assert!(text.contains("canonical_redirect = true"), "{text}");
-        assert!(text.contains("[host.shop.timeouts]"), "{text}");
+        assert!(text.contains("[host.shop.limits]"), "{text}");
         assert!(text.contains("request_deadline = \"30s\""), "{text}");
-        assert!(text.contains("[route.timeouts]"), "{text}");
+        assert!(text.contains("[route.limits]"), "{text}");
         assert!(text.contains("[route.compression]"), "{text}");
         assert!(text.contains("[route.request_headers]"), "{text}");
         assert!(text.contains("remove = [\"X-Debug\"]"), "{text}");

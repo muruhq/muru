@@ -130,6 +130,38 @@
       },
       "type": "object"
     },
+    "RequestCaps": {
+      "additionalProperties": false,
+      "description": "The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "The longest a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "max_body_size": {
+          "description": "The largest request body, for example 100MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 100MB"
+        },
+        "queue_timeout": {
+          "description": "The longest a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the wider cap, else 30s"
+        },
+        "request_deadline": {
+          "description": "The longest a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the wider cap, else 10m"
+        },
+        "response_idle_timeout": {
+          "description": "The longest a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        }
+      },
+      "type": "object"
+    },
     "RunPort": {
       "anyOf": [
         {
@@ -220,6 +252,10 @@
         "import_report": {
           "description": "Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's.",
           "type": "boolean"
+        },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the application may have for a request on this machine: caps on what it asks in its own table and its requests rules, which `--max-body-size` and `--timeout` set for one run. A table of muru.local.toml alone."
         },
         "pass_env": {
           "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",

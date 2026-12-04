@@ -131,7 +131,7 @@ request waits for one of the group's workers. The other request
 timeouts, `request_deadline`, `body_idle_timeout` and
 `response_idle_timeout`, and `max_body_size` are set in a
 [rule](request-settings.md) with the group's paths, as
-[timeouts](timeouts.md#with-the-application) describes, and a group that
+[timeouts](timeouts.md#what-the-application-asks) describes, and a group that
 sets one is refused.
 
 A group's `start_timeout` is how long each of its workers may take from

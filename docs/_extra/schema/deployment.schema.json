@@ -40,6 +40,10 @@
           "type": "string",
           "x-default": "the user's primary group"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
+        },
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced, for every release, over the source's.",
           "type": "string",
@@ -1174,6 +1178,10 @@
           "description": "Redirect plain HTTP requests to HTTPS.",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place."
+        },
         "listeners": {
           "description": "The listener addresses it answers on; every listener when empty.",
           "items": {
@@ -1184,11 +1192,6 @@
         "maintenance": {
           "$ref": "#/$defs/Maintenance",
           "description": "What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on."
-        },
-        "max_body_size": {
-          "description": "The largest request body for the host's routes, for example 1MB, replacing the daemon's `[limits]` value. A route's own replaces it.",
-          "type": "string",
-          "x-default": "`max_body_size` in `[limits]`"
         },
         "names": {
           "description": "The names it answers to: exact names, or `*.example.com` for one label. Compared case-insensitively, without a port or trailing dot.",
@@ -1216,10 +1219,6 @@
           "description": "How slow a request is to be written under `access_log = \"errors\"`.",
           "type": "string",
           "x-default": "`slow` in `[logs]`"
-        },
-        "timeouts": {
-          "$ref": "#/$defs/RequestTimeouts",
-          "description": "The timeouts of a request for the host's routes, each replacing the daemon's `[limits]` value. A route's own replace them."
         },
         "tls": {
           "$ref": "#/$defs/HostTls",
@@ -2093,9 +2092,9 @@
           "description": "What maintenance mode lets through."
         },
         "max_body_size": {
+          "default": "10MB",
           "description": "The largest body of a request the release serves, for example 50MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the host's, else `max_body_size` in `[limits]`"
+          "type": "string"
         },
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced, for example 1h, with jitter; off when absent.",
@@ -2261,6 +2260,38 @@
         }
       ]
     },
+    "RequestCaps": {
+      "additionalProperties": false,
+      "description": "The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "The longest a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "max_body_size": {
+          "description": "The largest request body, for example 100MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 100MB"
+        },
+        "queue_timeout": {
+          "description": "The longest a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the wider cap, else 30s"
+        },
+        "request_deadline": {
+          "description": "The longest a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the wider cap, else 10m"
+        },
+        "response_idle_timeout": {
+          "description": "The longest a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        }
+      },
+      "type": "object"
+    },
     "RequestHeaders": {
       "additionalProperties": false,
       "description": "What a virtual host or a route does to the headers of a request before anything is asked to serve it: the `request_headers` table. The names are removed first, then the headers set.",
@@ -2354,27 +2385,27 @@
     },
     "RequestTimeouts": {
       "additionalProperties": false,
-      "description": "The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.",
+      "description": "The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.",
       "properties": {
         "body_idle_timeout": {
           "description": "Time a client may pause while sending a body.",
           "type": "string",
-          "x-default": "`body_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "queue_timeout": {
           "description": "Time a request may wait for a worker.",
           "type": "string",
-          "x-default": "`queue_timeout` in `[limits]`"
+          "x-default": "the release's, else 5s"
         },
         "request_deadline": {
           "description": "Time a request may take to produce its response head.",
           "type": "string",
-          "x-default": "`request_deadline` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "response_idle_timeout": {
           "description": "Time a worker may pause mid-response.",
           "type": "string",
-          "x-default": "`response_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         }
       },
       "type": "object"
@@ -2549,14 +2580,13 @@
           "description": "Reachable only through internal redirects: a client's request for the path is answered 404.",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the route's application may have for a request: caps on what it asks, in place of the application's and the host's `limits` and within the daemon's `[limits]`. A cap lowers what the application asks and never supplies a value. On a route with no application behind it, an upstream's or a static directory's, these are the values themselves, within the host's and the daemon's caps."
+        },
         "match": {
           "$ref": "#/$defs/ClientMatch",
           "description": "The client classes the route takes; every request without it. Among routes with the same path, one naming the request's class comes first."
-        },
-        "max_body_size": {
-          "description": "The largest request body, for example 1GB, replacing the host's, or else the daemon's `[limits]` value, for the route. On an upload route it bounds the body as received, files included.",
-          "type": "string",
-          "x-default": "the host's `max_body_size`"
         },
         "max_file_size": {
           "description": "The largest uploaded file, for example 512MB; no limit without it.",
@@ -2623,10 +2653,6 @@
         "strip_prefix": {
           "description": "The leading part of `path` that is where the application lives: `path` itself, or a leading part of it whole segments long, so `/sub` of `/sub/path` and never `/su`. An application's release gets it as SCRIPT_NAME, after a trusted X-Forwarded-Prefix and before a mount's path, and its mounts and worker groups are matched against the rest of the path. An upstream, a managed HTTP release or a detour is sent the rest of the path, with this part appended to X-Forwarded-Prefix. A static route takes it only with a fallback, which it applies to. Without it nothing is stripped.",
           "type": "string"
-        },
-        "timeouts": {
-          "$ref": "#/$defs/RequestTimeouts",
-          "description": "The timeouts of the route's requests, each replacing the host's, or else the daemon's `[limits]` value."
         },
         "traffic": {
           "$ref": "#/$defs/Traffic",

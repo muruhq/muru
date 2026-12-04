@@ -1854,12 +1854,10 @@ fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: 
             }
         }
 
-        // Sections 4.6 and 11.2: the host's limits on a request and its
-        // access log choice.
+        // Sections 4.6 and 11.2: the host's caps on a request's limits
+        // and its access log choice.
 
-        if let Err(error) =
-            muru_config::check_request_limits(host.max_body_size.as_deref(), host.timeouts.as_ref())
-        {
+        if let Err(error) = muru_config::check_request_caps(host.limits.as_ref()) {
             plan.errors.push(format!("host {name}: {error}"));
             valid = false;
         }
@@ -6121,8 +6119,13 @@ pub(crate) fn served_settings(limits: &crate::model::ServedLimits) -> Vec<(Strin
 /// Section 4.6: the limits on a request that the releases an exported
 /// document declares set, with those of their rules and the
 /// queue_timeout of their worker groups, one line a limit, for
-/// `deployment show --effective`.
-pub fn served_layers(store: &Store, document: &Document) -> Result<Vec<String>, StoreError> {
+/// `deployment show --effective`, and after them each of those that a
+/// cap lowers, with the cap.
+pub fn served_layers(
+    store: &Store,
+    document: &Document,
+    node: &muru_edge::Limits,
+) -> Result<Vec<String>, StoreError> {
     let mut lines = Vec::new();
 
     for (app, table) in &document.app {
@@ -6149,6 +6152,10 @@ pub fn served_layers(store: &Store, document: &Document) -> Result<Vec<String>, 
                     ));
                 }
             }
+
+            for line in crate::caps::lowered_for(store, app, &spec, node) {
+                lines.push(format!("{app}@{id}: {line}"));
+            }
         }
     }
 
@@ -6171,110 +6178,107 @@ fn with_served(
 }
 
 /// Section 4.6: the limits of each route an exported document declares,
-/// with the level each came from, one line a limit, for `deployment show
-/// --effective`: the route, the serving release of the application it
-/// routes to, its virtual host, the daemon's `[limits]` table or the
-/// default. A worker group or a mount of the release may set its own for
-/// the requests it serves, which `served_layers` lists.
+/// one line a limit, for `deployment show --effective`: the value in
+/// force for a request that the application's rules do not cover, with
+/// where it came from (the serving release of the application the route
+/// goes to, the route itself where no application is behind it, or the
+/// default) and the cap that lowered it, when one did: the route's, the
+/// application's or the virtual host's `limits`, or the daemon's
+/// `[limits]`. A rule or a worker group of the release may ask its own
+/// for the requests it covers, which `served_layers` lists.
 pub fn route_layers(store: &Store, document: &Document, node: &muru_edge::Limits) -> Vec<String> {
+    use crate::caps;
+
     let stored: BTreeMap<String, VirtualHost> =
         store.hosts().unwrap_or_default().into_iter().collect();
-    let defaults = muru_edge::Limits::default();
+    let table = caps::table;
     let mut lines = Vec::new();
 
     for route in &document.route {
-        let own = muru_config::check_request_limits(
-            route.max_body_size.as_deref(),
-            route.timeouts.as_ref(),
-        )
-        .unwrap_or_default();
-        let host = document
-            .host
-            .get(&route.host)
-            .or_else(|| stored.get(&route.host))
-            .and_then(|host| {
-                muru_config::check_request_limits(
-                    host.max_body_size.as_deref(),
-                    host.timeouts.as_ref(),
-                )
-                .ok()
-            })
-            .unwrap_or_default();
-        let size = |bytes: u64| muru_config::format_size(bytes);
-        let time = |duration: Duration| muru_config::format_duration(duration);
-        let millis = |ms: u64| time(Duration::from_millis(ms));
+        let own = table(route.limits.as_ref());
+        let host = table(
+            document
+                .host
+                .get(&route.host)
+                .or_else(|| stored.get(&route.host))
+                .and_then(|host| host.limits.as_ref()),
+        );
 
         // The release that serves the route's application, when it has
         // one and nothing else chooses among its releases.
 
-        let serving = (!route.app.is_empty())
-            .then(|| store.app(&route.app).ok()?.current)
-            .flatten()
+        let app = (!route.app.is_empty())
+            .then(|| store.app(&route.app).ok())
+            .flatten();
+        let serving = app
+            .as_ref()
+            .and_then(|app| app.current.clone())
             .and_then(|id| Some((store.release(&route.app, &id).ok()?.spec.limits, id)));
-        let release = serving
-            .as_ref()
-            .map_or_else(crate::model::ServedLimits::default, |(limits, _)| *limits);
-        let release_layer = serving
-            .as_ref()
-            .map(|(_, id)| format!("release {}@{id}", route.app))
-            .unwrap_or_default();
 
-        let settings = [
-            (
-                "max_body_size",
-                own.max_body_size.map(size),
-                release.max_body_size.map(size),
-                host.max_body_size.map(size),
-                size(node.max_body_size),
-                node.max_body_size == defaults.max_body_size,
-            ),
-            (
-                "timeouts.queue_timeout",
-                own.queue_timeout.map(time),
-                release.queue_timeout_ms.map(millis),
-                host.queue_timeout.map(time),
-                time(node.queue_timeout),
-                node.queue_timeout == defaults.queue_timeout,
-            ),
-            (
-                "timeouts.request_deadline",
-                own.request_deadline.map(time),
-                release.request_deadline_ms.map(millis),
-                host.request_deadline.map(time),
-                time(node.request_deadline),
-                node.request_deadline == defaults.request_deadline,
-            ),
-            (
-                "timeouts.body_idle_timeout",
-                own.body_idle_timeout.map(time),
-                release.body_idle_timeout_ms.map(millis),
-                host.body_idle_timeout.map(time),
-                time(node.body_idle_timeout),
-                node.body_idle_timeout == defaults.body_idle_timeout,
-            ),
-            (
-                "timeouts.response_idle_timeout",
-                own.response_idle_timeout.map(time),
-                release.response_idle_timeout_ms.map(millis),
-                host.response_idle_timeout.map(time),
-                time(node.response_idle_timeout),
-                node.response_idle_timeout == defaults.response_idle_timeout,
-            ),
-        ];
+        // An application asks and the route caps it; nothing behind an
+        // upstream or a directory can ask, so the route's are the values.
 
-        for (key, route_value, release_value, host_value, node_value, node_is_default) in settings {
-            let (value, layer) = match (route_value, release_value, host_value) {
-                (Some(value), _, _) => (value, "the route".to_owned()),
-                (None, Some(value), _) => (value, release_layer.clone()),
-                (None, None, Some(value)) => (value, format!("host {}", route.host)),
-                (None, None, None) if node_is_default => (node_value, "default".to_owned()),
-                (None, None, None) => (node_value, "[limits]".to_owned()),
+        let (asked, from, specific) = if route.app.is_empty() {
+            (
+                own,
+                "the route".to_owned(),
+                vec![caps::Level {
+                    name: format!("host {}'s limits", route.host),
+                    caps: host,
+                }],
+            )
+        } else {
+            (
+                serving
+                    .as_ref()
+                    .map_or([None; 5], |(limits, _)| caps::stated(limits)),
+                serving
+                    .as_ref()
+                    .map(|(_, id)| format!("release {}@{id}", route.app))
+                    .unwrap_or_default(),
+                vec![
+                    caps::Level {
+                        name: "the route's limits".to_owned(),
+                        caps: own,
+                    },
+                    caps::Level {
+                        name: format!("application {}'s limits", route.app),
+                        caps: app.map_or([None; 5], |app| caps::stated(&app.settings.cap())),
+                    },
+                    caps::Level {
+                        name: format!("host {}'s limits", route.host),
+                        caps: host,
+                    },
+                ],
+            )
+        };
+
+        let context = caps::Context {
+            specific,
+            ..caps::Context::node(&node.caps, caps::NODE)
+        };
+
+        for (index, key) in caps::KEYS.iter().enumerate() {
+            let settled = context.settle(index, asked[index]);
+
+            let from = match (asked[index], &settled.lowered) {
+                (Some(_), None) => from.clone(),
+                (None, None) => "default".to_owned(),
+                (Some(asked), Some((_, cap))) => format!(
+                    "{from} asks {}; lowered to the cap of {cap}",
+                    caps::text(index, asked)
+                ),
+                (None, Some((before, cap))) => format!(
+                    "default {}; lowered to the cap of {cap}",
+                    caps::text(index, *before)
+                ),
             };
 
             lines.push(format!(
-                "route {} {}: {key} = {value} ({layer})",
+                "route {} {}: {key} = {} ({from})",
                 route.host,
-                route.key()
+                route.key(),
+                caps::text(index, settled.value),
             ));
         }
     }

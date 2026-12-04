@@ -30,7 +30,7 @@ host = 'site'
 path = '/media/upload'
 app = 'media'
 upload = 'multipart'
-max_body_size = '2GB'
+limits = { max_body_size = '2GB' }
 max_file_size = '1GB'
 max_files = 10
 ```
@@ -163,7 +163,7 @@ is logged as part of it rather than as a line of its own.
 
 | Key | Where | Default | Answer when exceeded |
 | --- | --- | --- | --- |
-| `max_body_size` | rule or route | the release's, else the host's, else the daemon's `[limits]` value, 10MB | 413 `body_too_large` |
+| `max_body_size` | rule | the release's, else 10MB, under the operator's [caps](timeouts.md#the-operators-caps) | 413 `body_too_large` |
 | `max_file_size` | rule or route | no limit beside the body's | 413 `upload_too_large` |
 | `max_files` | rule or route | 100, at most 500 | 413 `too_many_files` |
 | `spool_quota` | route | 10GB | 507 `upload_spool_full` |
@@ -171,7 +171,9 @@ is logged as part of it rather than as a line of its own.
 | `--spool-quota` | `muructl run` and `muructl serve` | 1GB | 507 `upload_spool_full` |
 
 For an upload `max_body_size` bounds the body as received, files
-included, so a rule or route that takes large files raises it. A route's
+included, so a rule that takes large files asks for more, and the
+operator's cap allows it: 100MB unless a `limits` table or
+`--max-body-size` sets another. A route's
 `spool_quota` bounds what its application's stored files hold at once,
 across the requests in progress, when a request on the route arrives,
 and an upload a rule alone declares has the default; the `[limits]`

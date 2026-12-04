@@ -25,7 +25,7 @@ def test_single_process_run_reports_multiprocess_false() -> None:
         data = environ(server)
         assert data["wsgi.multiprocess"] is False
         assert data["wsgi.multithread"] is True
-        assert data["muru.max_body_size"] == 100 * 1024 * 1024
+        assert data["muru.max_body_size"] == 10 * 1024 * 1024
     finally:
         server.stop()
 

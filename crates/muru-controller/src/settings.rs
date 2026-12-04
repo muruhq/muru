@@ -792,10 +792,6 @@ fn limits_from(document: &muru_config::Document) -> Result<muru_edge::Limits, St
         return Ok(limits);
     };
 
-    if let Some(size) = &table.max_body_size {
-        limits.max_body_size = muru_config::parse_size(size)?;
-    }
-
     if let Some(size) = &table.max_header_bytes {
         limits.max_header_bytes = usize::try_from(muru_config::parse_size(size)?)
             .map_err(|_| format!("[limits] max_header_bytes = {size:?} is too large"))?;
@@ -839,13 +835,6 @@ fn limits_from(document: &muru_config::Document) -> Result<muru_edge::Limits, St
 
     for (value, field) in [
         (&table.header_read_timeout, &mut limits.header_read_timeout),
-        (&table.queue_timeout, &mut limits.queue_timeout),
-        (&table.request_deadline, &mut limits.request_deadline),
-        (&table.body_idle_timeout, &mut limits.body_idle_timeout),
-        (
-            &table.response_idle_timeout,
-            &mut limits.response_idle_timeout,
-        ),
         (&table.keep_alive_timeout, &mut limits.keep_alive_timeout),
         (
             &table.keep_alive_timeout_proxy,
@@ -857,7 +846,51 @@ fn limits_from(document: &muru_config::Document) -> Result<muru_edge::Limits, St
         }
     }
 
-    Ok(limits)
+    // Section 4.6: the five limits an application may ask for are the
+    // node's caps here, over the built-in ones.
+
+    let mut caps = muru_edge::RequestValues::CAPS;
+
+    if let Some(size) = &table.max_body_size {
+        caps.max_body_size = muru_config::parse_size(size)?;
+
+        if caps.max_body_size == 0 {
+            return Err("[limits] max_body_size must be at least 1 byte".to_owned());
+        }
+    }
+
+    for (key, value, field) in [
+        (
+            "queue_timeout",
+            &table.queue_timeout,
+            &mut caps.queue_timeout,
+        ),
+        (
+            "request_deadline",
+            &table.request_deadline,
+            &mut caps.request_deadline,
+        ),
+        (
+            "body_idle_timeout",
+            &table.body_idle_timeout,
+            &mut caps.body_idle_timeout,
+        ),
+        (
+            "response_idle_timeout",
+            &table.response_idle_timeout,
+            &mut caps.response_idle_timeout,
+        ),
+    ] {
+        if let Some(text) = value {
+            *field = muru_config::parse_duration(text)?;
+
+            if field.is_zero() {
+                return Err(format!("[limits] {key} must be more than 0"));
+            }
+        }
+    }
+
+    Ok(limits.with_caps(caps))
 }
 
 #[cfg(test)]

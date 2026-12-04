@@ -170,6 +170,7 @@ releases](data-directory.md#flask) has the rest.
   in Django, or `SESSION_COOKIE_SECURE` in Flask. Do not turn on HSTS in
   development: Muru warns if the application sends the header, because the
   browser would apply it to every server on localhost.
-- Request bodies up to 100 MB are accepted in development; the framework's
+- Request bodies up to 10 MB are accepted unless the project asks for
+  another [`max_body_size`](timeouts.md#what-the-application-asks); the framework's
   own limits (`DATA_UPLOAD_MAX_MEMORY_SIZE`, `MAX_CONTENT_LENGTH`) still
   apply inside the application.

@@ -720,6 +720,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
     trailer.extend(serving.start.not_applied());
 
@@ -793,6 +794,49 @@ fn request_notes(resolved: &crate::Resolved) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The lines of the report for the caps on what the application asks
+/// for a request (section 4.6): each cap with what set it, and each
+/// limit the project asks that a cap lowers.
+fn cap_notes(args: &crate::RunArgs, resolved: &crate::Resolved, serve: bool) -> Vec<String> {
+    use muru_controller::caps;
+
+    let (node, from) = crate::request_caps(args, resolved);
+
+    let stated: Vec<String> = caps::values(&node)
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            // Serve gives the run its caps as options, whatever layer
+            // set them, and its rows above say which did.
+
+            let set = match (from[index], serve, index) {
+                (None, _, _) => DEFAULT,
+                (Some(_), true, 0) => "max_body_size above",
+                (Some(_), true, _) => "timeout above",
+                (Some(from), false, _) => from,
+            };
+
+            format!(
+                "{} {} ({set})",
+                caps::KEYS[index].trim_start_matches("timeouts."),
+                caps::text(index, value),
+            )
+        })
+        .collect();
+
+    let mut notes = vec![format!(
+        "The caps on what the application asks for a request: {}.",
+        stated.join(", ")
+    )];
+
+    notes.extend(
+        crate::lowered_requests(args, resolved, serve)
+            .into_iter()
+            .map(|line| format!("{line}.")),
+    );
+    notes
 }
 
 /// The lines of the report naming each of the project's named places
@@ -912,8 +956,8 @@ pub struct Serve {
 /// `muructl serve --print-config`: the flags over the environment over
 /// the serve file over the serve table of the project's settings over
 /// the defaults.
-pub fn for_serve(resolved: &crate::Resolved, serve: Serve) -> String {
-    render(&serve_settings(resolved, serve))
+pub fn for_serve(args: &crate::RunArgs, resolved: &crate::Resolved, serve: Serve) -> String {
+    render(&serve_settings(args, resolved, serve))
 }
 
 /// Issue 1170: the paths of serve's table as the directories they name.
@@ -947,7 +991,7 @@ fn serve_paths(mut rows: Vec<Row>, project: &std::path::Path) -> Vec<Row> {
 }
 
 /// The settings a `muructl serve` uses, each with where it came from.
-pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
+pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: Serve) -> Settings {
     let layers = &resolved.layers;
     let source = resolved.source.as_deref();
     let project = table_name(source, "");
@@ -1076,6 +1120,7 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));
 
     trailer.extend(serve.trailer);

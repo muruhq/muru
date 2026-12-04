@@ -436,6 +436,7 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     mounted = tmp_path / "mounted.toml"
     mounted.write_text(
         "import_report = false\n\n[serve]\nslow = '3s'\nmin_ready = 1\ntimeout = ['start=20s']\n"
+        "\n[serve.limits]\nmax_body_size = '50MB'\nrequest_deadline = '90s'\n"
         f"\n[[static]]\npath = '/assets/'\ndir = '{tmp_path}'\n"
     )
     serve = start(
@@ -468,7 +469,10 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert source("access_log") == f"[serve] in {config}"
     assert source("slow") == f"[serve] in {mounted}"
     assert source("min_ready") == f"[serve] in {mounted}"
-    assert source("timeout") == f"[serve] in {config}, [serve] in {mounted}"
+    assert source("timeout") == (
+        f"[serve] in {config}, [serve] in {mounted}, [serve.limits] in {mounted}"
+    )
+    assert source("max_body_size") == f"[serve.limits] in {mounted}"
     assert source("import_report") == str(mounted)
     assert source("admin_listen") == "command line"
     assert source("log_format") == "default"
@@ -482,7 +486,30 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
     assert document["threads"] == 5 and document["sync_threads"] == 2
     assert document["serve"]["access_log"] == "errors"
     assert document["serve"]["compression"] is True
-    assert document["serve"]["timeout"] == ["hard=30s", "start=20s"]
+    assert document["serve"]["timeout"] == ["hard=30s", "start=20s", "deadline=90s"]
+
+    # Issue 1153: the file's limits are caps on what the application
+    # asks, said as one line, and the serve table has no body size.
+
+    assert (
+        "# The caps on what the application asks for a request: max_body_size 50MB "
+        "(max_body_size above), queue_timeout 30s (default), request_deadline 90s (timeout above)"
+    ) in output, output
+
+    config.write_text(config.read_text().replace("slow = '2s'", "max_body_size = '1MB'"))
+    refused = subprocess.run(
+        [str(support.muructl_path()), "serve", "--chdir", str(project), "--print-config"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    said = refused.stdout + refused.stderr
+    assert refused.returncode != 0, said
+    assert "max_body_size is not a key of the serve table" in said, said
+    assert "max_body_size in [serve.limits]" in said, said
 
 
 def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path) -> None:

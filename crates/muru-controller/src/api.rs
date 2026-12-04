@@ -647,6 +647,24 @@ impl Admin for Service {
             .map_err(internal)?
             .map_err(Status::invalid_argument)?;
 
+        // Section 4.6: the caps bound the releases that serve, so the
+        // edge is told now.
+
+        if settings.limits != before.limits {
+            let (done, pushed) = oneshot::channel();
+
+            self.handle
+                .commands
+                .send(Command::Republish { done })
+                .await
+                .map_err(|_| Status::unavailable(STOPPING))?;
+
+            pushed
+                .await
+                .map_err(|_| Status::unavailable(STOPPING))?
+                .map_err(Status::internal)?;
+        }
+
         // Section 11.5: the change is an event, naming the keys and never
         // a value, since a variable may hold something private.
 
@@ -1060,6 +1078,17 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            lowered: spec
+                .as_ref()
+                .map(|spec| {
+                    crate::caps::lowered_for(
+                        &self.handle.store,
+                        &request.app,
+                        spec,
+                        &self.handle.info.limits.read().expect("limits poisoned"),
+                    )
+                })
+                .unwrap_or_default(),
             commands,
             places: listing.places,
             vars: listing.vars,
@@ -3301,8 +3330,8 @@ impl Admin for Service {
                     use_canonical_name: host.use_canonical_name,
                     default: host.default,
                     canonical_redirect: host.canonical_redirect,
-                    max_body_size: host.max_body_size.unwrap_or_default(),
-                    timeouts: timeouts_map(host.timeouts.as_ref()),
+                    max_body_size: cap_text(host.limits.as_ref(), "max_body_size"),
+                    timeouts: timeouts_map(host.limits.as_ref()),
                     access_log: host.access_log.unwrap_or_default(),
                     compression: compression_note(host.compression.as_ref()),
                     request_headers: crate::overlays::describe_request_headers(
@@ -3490,8 +3519,8 @@ impl Admin for Service {
                         (Some(mode), _) => mode.clone(),
                         (None, _) => String::new(),
                     },
-                    max_body_size: route.max_body_size.clone().unwrap_or_default(),
-                    timeouts: timeouts_map(route.timeouts.as_ref()),
+                    max_body_size: cap_text(route.limits.as_ref(), "max_body_size"),
+                    timeouts: timeouts_map(route.limits.as_ref()),
                     compression: compression_note(route.compression.as_ref()),
                     request_headers: crate::overlays::describe_request_headers(
                         route.request_headers.as_ref(),
@@ -3804,7 +3833,9 @@ impl Admin for Service {
                 .read()
                 .expect("limits poisoned")
                 .clone();
-            layers.extend(config::served_layers(&self.handle.store, &document).map_err(internal)?);
+            layers.extend(
+                config::served_layers(&self.handle.store, &document, &limits).map_err(internal)?,
+            );
             let python_logging = self
                 .handle
                 .info
@@ -3837,22 +3868,26 @@ impl Admin for Service {
     }
 }
 
-/// A host's or a route's own request timeouts (section 4.6), by key, as
-/// configured.
-fn timeouts_map(timeouts: Option<&muru_config::RequestTimeouts>) -> BTreeMap<String, String> {
-    let Some(timeouts) = timeouts else {
-        return BTreeMap::new();
-    };
+/// One key of a host's or a route's `limits` (section 4.6), as
+/// configured; empty where it is not set.
+fn cap_text(limits: Option<&muru_config::RequestCaps>, key: &str) -> String {
+    limits
+        .into_iter()
+        .flat_map(muru_config::RequestCaps::entries)
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.to_owned())
+        .unwrap_or_default()
+}
 
-    [
-        ("queue_timeout", &timeouts.queue_timeout),
-        ("request_deadline", &timeouts.request_deadline),
-        ("body_idle_timeout", &timeouts.body_idle_timeout),
-        ("response_idle_timeout", &timeouts.response_idle_timeout),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| Some((key.to_owned(), value.clone()?)))
-    .collect()
+/// The timeouts of a host's or a route's `limits` (section 4.6), by
+/// key, as configured.
+fn timeouts_map(limits: Option<&muru_config::RequestCaps>) -> BTreeMap<String, String> {
+    limits
+        .into_iter()
+        .flat_map(muru_config::RequestCaps::entries)
+        .filter(|(key, _)| *key != "max_body_size")
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
 }
 
 /// A host's or a route's own compression settings (section 4.17) as one
@@ -5890,6 +5925,15 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         .get(&(release.app.clone(), release.id.clone()))
         .and_then(|restart| restart.progress.as_ref().map(restart_status));
 
+    // Section 4.6: what it asks for a request that a cap lowers now.
+
+    let lowered = crate::caps::lowered_for(
+        &handle.store,
+        &release.app,
+        &release.spec,
+        &handle.info.limits.read().expect("limits poisoned"),
+    );
+
     pb::Release {
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,
@@ -6028,6 +6072,7 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
             })
             .collect(),
         initial_processes: release.spec.initial_processes,
+        lowered,
         places: Vec::new(),
         vars: Vec::new(),
         named_error: String::new(),

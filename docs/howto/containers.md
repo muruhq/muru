@@ -381,6 +381,10 @@ processes = 4
 trusted_proxy = ["10.0.0.0/8"]
 timeout = ["hard=60s"]
 
+[serve.limits]
+max_body_size = "500MB"
+request_deadline = "20m"
+
 [places]
 reports = "/srv/reports"
 
@@ -402,6 +406,7 @@ The file is read only when the flag or the variable names it. It holds:
 | Part | Holds |
 | --- | --- |
 | `[serve]` | The keys of `[tool.muru.serve]`, each over the project's |
+| `[serve.limits]` | The operator's [caps](timeouts.md#the-operators-caps) on what the application asks for a request: `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` |
 | `[places]`, `[vars]` | Where the project's [named places](places.md) are and what its [named values](environment.md#named-values) are, by name, over `[tool.muru.serve.places]` and `[tool.muru.serve.vars]`. A place may be an absolute path |
 | `[[static]]` | Static entries with every key of [`[[tool.muru.static]]`](static-files.md), each in place of the project's entry with the same path prefix, or added. A `dir` may be an absolute path |
 | `[[instrumentation]]` | [Instrumentation modules](instrumentation.md), which come before the project's |
@@ -439,12 +444,14 @@ reference](../reference/configuration/serve.md).
 | `--run-dir DIR` | `/run/muru` | where everything written at run time goes (also `MURU_RUN_DIR`); no key in the serve table |
 | `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library; no key in the serve table |
 | `--spool-quota SIZE` | 1GB | the most request bodies spooled to disk at once |
+| `--max-body-size SIZE` | 100MB | the largest request body the application may ask for: a cap, also `MURU_SERVE_MAX_BODY_SIZE` and `max_body_size` in `[serve.limits]` |
+| `--timeout NAME=DURATION` | | a timeout by name, repeatable, also `MURU_SERVE_TIMEOUT`: `queue`, `deadline`, `body_idle` and `response_idle` are caps on what the application asks, as the keys of `[serve.limits]` are, and the others are values |
 | `--shutdown-delay DURATION` | `0s` | how long the listener keeps accepting after SIGTERM; see [stopping](#stopping) |
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
 | `--trusted-proxy ADDRESS` | loopback peers' headers | a proxy whose forwarding headers are applied: an address, a CIDR range, or `loopback`, `private` or `unix`, repeatable; see [behind a proxy](behind-a-proxy.md) |
 
 `--interface`, `--factory`, `--sync-threads`, `--concurrency`,
-`--preload`, `--hooks`, `--timeout`, `--max-body-size`, `--max-requests`,
+`--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
 connection limits, `--static` and `--no-compression` work as they do
 for [`muructl run`](run-settings.md).

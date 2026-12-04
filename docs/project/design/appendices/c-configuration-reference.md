@@ -22,7 +22,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default |
 | `[dashboard]` | daemon file | the loopback address the dashboard and JSON gateway are served on (`listen`), none by default |
 | `[overlay_webhook]` | daemon file | the address of the overlays' signed webhook (`listen`) and its key (`secret` or `secret_file`), none by default |
-| `[limits]` | global, host, route, mount, group | request limits and timeouts |
+| `[limits]` | global, host, application, route | the caps on a request's limits and timeouts, and the node's connection limits |
 | `[logging.access]`, `[logging.apps]`, `[logging.python]` | global, application, release | sinks, formats, rotation, Python defaults |
 | `[shutdown]` | daemon file | what SIGTERM means (`on_sigterm`), the delay the edge keeps accepting for and the budget the whole shutdown fits (section 13.3) |
 | `[[events.sink]]` | daemon file | event sinks |
@@ -79,9 +79,10 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |
 | memory.soft_limit, soft_for, hard_limit | managed server release, service | off, 2m, off | 7.7, 9.9, 9.17 |
 | timeouts (soft_timeout, hard_timeout, hard_drain_grace, shutdown_timeout, websocket_drain_grace, exit_grace, loop_stall_timeout, gil_stall_timeout, start_timeout, idle_timeout) | release, group, except shutdown_timeout, websocket_drain_grace and exit_grace, which are the release's | off, off, 10s, 5s, 0s, 2s, 10s, 30s, 120s, 60s | 7.6 |
-| timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | host, release, requests rule, route; a group takes queue_timeout alone | 5s, 300s, 60s, 60s, from `[limits]` | 4.6 |
+| timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | asked by a release and a requests rule; a group asks queue_timeout alone | 5s, 60s, 60s, 60s | 4.6 |
 | response.flush, coalesce_min_bytes, coalesce_max_delay, first_block | release, route | coalesce, 16KiB, 10ms, immediate | 5.4 |
-| max_body_size | `[limits]`, host, release, requests rule, route | 10MB | 4.6 |
+| max_body_size | asked by a release and a requests rule | 10MB | 4.6 |
+| limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m | 4.6 |
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
 | buffer_body, chunked_body, buffer_response | route and wider | off, buffer, on | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |

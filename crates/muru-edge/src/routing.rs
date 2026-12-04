@@ -350,6 +350,9 @@ pub struct Selection {
     /// of the release's rules that match it, the worker group's
     /// queue_timeout, then the release's.
     pub limits: crate::RequestLimits,
+    /// The operator's cap on what the application may ask (section
+    /// 4.6): its `limits`, set with its settings.
+    pub cap: crate::RequestLimits,
     /// What the release's rules that match the request set for it
     /// beside its limits (section 4.6): how its upload is received, its
     /// compression settings and its response headers.
@@ -660,6 +663,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         grpc_web: Arc::default(),
         static_path: None,
         limits: crate::RequestLimits::default(),
+        cap: crate::RequestLimits::default(),
         rules: crate::rules::Applied::default(),
         detour: None,
         stripped: String::new(),
@@ -910,6 +914,9 @@ pub struct AppPools {
     /// The release's own limits on a request (section 4.6), which its
     /// rules' and a named group's queue_timeout are laid over.
     limits: crate::RequestLimits,
+    /// The operator's cap on what the application may ask (section
+    /// 4.6).
+    cap: crate::RequestLimits,
     /// The release's rules for some of its requests (section 4.6).
     rules: Arc<crate::rules::Rules>,
     /// Section 4.22: the release's secret, which a preview of it must
@@ -1057,6 +1064,7 @@ impl AppPools {
             server: None,
             grpc_web: Arc::default(),
             limits: crate::RequestLimits::default(),
+            cap: crate::RequestLimits::default(),
             rules: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
@@ -1079,6 +1087,7 @@ impl AppPools {
             server: None,
             grpc_web: Arc::default(),
             limits: crate::RequestLimits::default(),
+            cap: crate::RequestLimits::default(),
             rules: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
@@ -1206,6 +1215,13 @@ impl AppPools {
         self
     }
 
+    /// The same pools under the operator's cap on what the application
+    /// may ask (section 4.6).
+    pub fn with_cap(mut self, cap: crate::RequestLimits) -> Self {
+        self.cap = cap;
+        self
+    }
+
     /// The same pools with the release's rules for some of its
     /// requests (section 4.6), which a rule the edge cannot read
     /// refuses.
@@ -1267,6 +1283,7 @@ impl AppPools {
                 grpc_web: Arc::default(),
                 static_path: None,
                 limits: rules.limits.or(self.limits),
+                cap: self.cap,
                 rules,
                 detour: self.is_detour().then(|| crate::detour::Via {
                     previewed: self.previewed_in(client.headers),
@@ -1350,6 +1367,7 @@ impl AppPools {
             grpc_web: Arc::clone(&self.grpc_web),
             static_path,
             limits,
+            cap: self.cap,
             rules,
             detour: None,
             stripped: String::new(),
@@ -1544,9 +1562,10 @@ pub enum Decision {
         auth: Option<Arc<crate::auth::Auth>>,
         /// How the route's uploads are received (section 4.11).
         upload: Option<Arc<crate::uploads::Policy>>,
-        /// The route's limits on the request over its host's (section
-        /// 4.6).
-        request_limits: crate::RequestLimits,
+        /// What bounds the request's limits (section 4.6): what its
+        /// application asks, under the route's, the application's and
+        /// the host's caps.
+        request_limits: crate::Bounds,
         /// The host's and the route's rate limits (section 4.15).
         limits: Vec<Arc<crate::ratelimit::Limit>>,
         /// The methods the route refuses.
@@ -1600,9 +1619,10 @@ pub enum Decision {
         cookies: Vec<String>,
         /// The check the route asks for first (section 4.16).
         auth: Option<Arc<crate::auth::Auth>>,
-        /// The route's limits on the request over its host's (section
-        /// 4.6), for what the fallback serves.
-        request_limits: crate::RequestLimits,
+        /// What bounds the request's limits (section 4.6): the route's
+        /// own under the host's cap, or what a fallback application
+        /// asks under the route's, its own and the host's caps.
+        request_limits: crate::Bounds,
         /// The host's and the route's rate limits (section 4.15).
         limits: Vec<Arc<crate::ratelimit::Limit>>,
     },
@@ -1640,14 +1660,14 @@ impl Decision {
         }
     }
 
-    /// The limits the route sets on the request, over its host's
-    /// (section 4.6); nothing where no route serves it.
-    pub fn request_limits(&self) -> crate::RequestLimits {
+    /// What bounds the request's limits (section 4.6); nothing where
+    /// no route serves it.
+    pub fn request_limits(&self) -> crate::Bounds {
         match self {
             Self::Serve { request_limits, .. } | Self::Static { request_limits, .. } => {
                 *request_limits
             }
-            _ => crate::RequestLimits::default(),
+            _ => crate::Bounds::default(),
         }
     }
 }
@@ -1758,6 +1778,7 @@ impl Routing {
             .with_errors(Arc::new(errors))
             .with_maintenance(maintenance)
             .with_limits(crate::RequestLimits::from_message(app.limits.as_ref()))
+            .with_cap(crate::RequestLimits::from_message(app.cap.as_ref()))
             .with_waking(&app.waking_groups)
             .with_grpc_web(&app.grpc_web_origins)
             .with_sticky(app.sticky)
@@ -2333,22 +2354,23 @@ impl Routing {
         &self.compression
     }
 
-    /// The longest request deadline in force (section 4.6): the node's,
-    /// or a virtual host's, a route's, a release's or a worker group's
-    /// own when one is longer, which is
+    /// The longest request deadline in force (section 4.6): the
+    /// longest a release or one of its rules asks, or a route with no
+    /// application behind it states, never less than what a request
+    /// asking nothing has and never more than the node's cap, which is
     /// how long an edge that stops gives its requests to finish.
-    pub fn longest_deadline(&self, node: std::time::Duration) -> std::time::Duration {
-        self.hosts
+    pub fn longest_deadline(&self, node: &crate::Limits) -> std::time::Duration {
+        self.routes
             .iter()
-            .map(|host| host.limits)
-            .chain(self.routes.iter().flatten().map(|route| route.limits))
-            .filter_map(|limits| limits.request_deadline)
+            .flatten()
+            .filter_map(|route| route.limits.request_deadline)
             .chain(
                 self.app_pools()
                     .iter()
                     .flat_map(|pools| pools.deadlines().collect::<Vec<_>>()),
             )
-            .fold(node, std::time::Duration::max)
+            .fold(node.request_deadline, std::time::Duration::max)
+            .min(node.caps.request_deadline)
     }
 
     /// What the host and the route a client's request names set for it
@@ -2524,7 +2546,11 @@ impl Routing {
 
             return match selection {
                 Some(selection) => Decision::Serve {
-                    request_limits: selection.limits,
+                    request_limits: crate::Bounds {
+                        asked: selection.limits,
+                        app: selection.cap,
+                        ..Default::default()
+                    },
                     upload: selection.rules.upload.clone(),
                     selection,
                     server_name: None,
@@ -2631,9 +2657,24 @@ impl Routing {
                 )
             }
             .map(|selection| route.stripping(selection));
-            let served = fallback
-                .as_ref()
-                .map_or_else(crate::RequestLimits::default, |selection| selection.limits);
+
+            // Section 4.6: a fallback application asks, and the route
+            // caps it; a directory alone has the route's own values.
+
+            let request_limits = match &fallback {
+                Some(selection) => crate::Bounds {
+                    asked: selection.limits,
+                    route: route.limits,
+                    app: selection.cap,
+                    host: host.limits,
+                },
+                None => crate::Bounds {
+                    asked: route.limits,
+                    host: host.limits,
+                    ..Default::default()
+                },
+            };
+
             return Decision::Static {
                 route: Arc::clone(static_route),
                 prefix: route.path.clone(),
@@ -2645,7 +2686,7 @@ impl Routing {
                 }),
                 cookies,
                 auth: route.auth.clone(),
-                request_limits: route.limits.or(served).or(host.limits),
+                request_limits,
                 limits: host
                     .rate_limits
                     .iter()
@@ -2695,12 +2736,31 @@ impl Routing {
             .clone()
             .or_else(|| selection.rules.upload.clone());
 
+        // Section 4.6: an application asks and the route's limits cap
+        // it; nothing behind an upstream can ask, so there the route's
+        // limits are the values.
+
+        let request_limits = if route.upstream.is_some() {
+            crate::Bounds {
+                asked: route.limits,
+                host: host.limits,
+                ..Default::default()
+            }
+        } else {
+            crate::Bounds {
+                asked: selection.limits,
+                route: route.limits,
+                app: selection.cap,
+                host: host.limits,
+            }
+        };
+
         Decision::Serve {
             server_name,
             cookies,
             auth: route.auth.clone(),
             upload,
-            request_limits: route.limits.or(selection.limits).or(host.limits),
+            request_limits,
             selection,
             limits: host
                 .rate_limits
@@ -2806,6 +2866,7 @@ impl Routing {
                 grpc_web: Arc::default(),
                 static_path: None,
                 limits: crate::RequestLimits::default(),
+                cap: crate::RequestLimits::default(),
                 rules: crate::rules::Applied::default(),
                 detour: None,
                 stripped: String::new(),
@@ -3275,27 +3336,27 @@ mod tests {
             .unwrap();
         let plain = "127.0.0.1:8080";
 
-        // The route's limits are laid over its host's, and both over the
-        // node's.
+        // The route's and the host's limits are caps on what the
+        // application asks, the route's the more specific, and what is
+        // not asked is the built-in default under them.
 
-        let limits = select(&routing, Some("www.example.com"), "/", plain, false).request_limits();
-        assert_eq!(
-            limits,
-            crate::RequestLimits {
-                max_body_size: Some(4096),
-                queue_timeout: Some(std::time::Duration::from_secs(2)),
-                request_deadline: Some(std::time::Duration::from_secs(30)),
-                body_idle_timeout: None,
-                response_idle_timeout: None,
-            }
-        );
+        let bounds = select(&routing, Some("www.example.com"), "/", plain, false).request_limits();
+        assert_eq!(bounds.route.max_body_size, Some(4096));
+        assert_eq!(bounds.host.max_body_size, Some(1024));
+        assert!(bounds.asked.is_empty());
         let node = crate::Limits::default();
-        let in_force = limits.over(&node);
+        let in_force = bounds.resolve(&node);
         assert_eq!(in_force.max_body_size, 4096);
+        assert_eq!(in_force.capped.max_body_size, Some(crate::CapLevel::Route));
         assert_eq!(
             in_force.request_deadline,
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(
+            in_force.capped.request_deadline,
+            Some(crate::CapLevel::Host)
+        );
+        assert_eq!(in_force.queue_timeout, std::time::Duration::from_secs(2));
         assert_eq!(in_force.body_idle_timeout, node.body_idle_timeout);
         assert_eq!(in_force.max_headers, node.max_headers);
         assert!(
@@ -3323,12 +3384,12 @@ mod tests {
             _ => panic!("not redirected"),
         }
 
-        // An edge that stops waits for the longest deadline any level
-        // sets.
+        // An edge that stops waits for the longest deadline a request
+        // may have: what one asking nothing has, since no release here
+        // asks for more.
 
         let second = std::time::Duration::from_secs(1);
-        assert_eq!(routing.longest_deadline(second), 30 * second);
-        assert_eq!(routing.longest_deadline(300 * second), 300 * second);
+        assert_eq!(routing.longest_deadline(&node), 60 * second);
 
         // A request's host is known by its configured name.
 

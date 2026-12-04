@@ -34,7 +34,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `lazy_imports` | boolean | `false` | Defer imports with unwrapt: each module's `__lazy_modules__` from Python 3.11 to 3.14, and the `[tool.unwrapt.lazy_modules]` table on every version. The project's environment needs the unwrapt package. |
 | `logging` | table, {ref}`[tool.muru.logging] <config-project-tool-muru-logging>` |  | How Python logging is set up in the workers. |
 | `maintenance` | table, {ref}`[tool.muru.maintenance] <config-project-tool-muru-maintenance>` |  | What maintenance mode lets through. |
-| `max_body_size` | string | the host's, else `max_body_size` in `[limits]` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
+| `max_body_size` | string | `"10MB"` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
 | `max_requests` | integer |  | Requests a worker serves before it is replaced. |
 | `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped: recycled, or restarted on request. A replacement is started before the old worker stops while the group is within it; with 0 the old worker stops first. |
@@ -395,14 +395,14 @@ What a virtual host or a route does to the headers of a response: the `response_
 (config-project-tool-muru-requests-timeouts)=
 ## `[tool.muru.requests.timeouts]`
 
-The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.
+The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `body_idle_timeout` | string | `body_idle_timeout` in `[limits]` | Time a client may pause while sending a body. |
-| `queue_timeout` | string | `queue_timeout` in `[limits]` | Time a request may wait for a worker. |
-| `request_deadline` | string | `request_deadline` in `[limits]` | Time a request may take to produce its response head. |
-| `response_idle_timeout` | string | `response_idle_timeout` in `[limits]` | Time a worker may pause mid-response. |
+| `body_idle_timeout` | string | the release's, else 60s | Time a client may pause while sending a body. |
+| `queue_timeout` | string | the release's, else 5s | Time a request may wait for a worker. |
+| `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
+| `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
 
 (config-project-tool-muru-run)=
 ## `[tool.muru.run]`
@@ -503,7 +503,6 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `interface` | string | `"auto"` | The interface the entrypoint speaks. |
 | `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
-| `max_body_size` | string | `"10MB"` | The largest request body accepted. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
@@ -527,7 +526,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
-| `timeout` | array of strings |  | Timeouts as NAME=DURATION, as `--timeout` takes them. |
+| `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |

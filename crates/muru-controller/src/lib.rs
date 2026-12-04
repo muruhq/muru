@@ -9,6 +9,7 @@ pub mod api;
 pub mod app_settings;
 pub mod budget;
 pub mod cache;
+pub mod caps;
 pub mod catalogue;
 pub mod cgroup;
 pub mod client;

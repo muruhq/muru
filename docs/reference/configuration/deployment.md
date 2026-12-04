@@ -35,6 +35,7 @@ An application's table and its releases.
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
 | `group` | string | the user's primary group | The group, else the user's primary group. |
+| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. |
 | `max_lifetime` | string | the source's, else never | How long a worker lives before it is replaced, for every release, over the source's. |
 | `max_requests` | integer | the source's, else never | Requests a worker serves before it is replaced, for every release, over the source's. |
 | `max_surge` | integer | the source's, else 1 | How many workers a group may run over its count while workers are swapped, for every release, over the source's. |
@@ -112,6 +113,21 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 | --- | --- | --- | --- |
 | `input` | string | required | The input's name, one the command declares. |
 
+(config-deployment-app-name-limits)=
+## `[app.NAME.limits]`
+
+The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+
+The same keys apply at `[host.NAME.limits]` and `[route.limits]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the wider cap, else 5m | The longest a client may pause while sending a body. |
+| `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
+| `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
+| `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+
 (config-deployment-app-name-memory)=
 ## `[app.NAME.memory]`
 
@@ -174,7 +190,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `liveness` | table, {ref}`[app.NAME.release.ID.liveness] <config-deployment-app-name-release-id-liveness>` |  | A check that each running instance of an `http` release still answers; one that fails it is stopped and started again. |
 | `logging` | table, {ref}`[app.NAME.release.ID.logging] <config-deployment-app-name-release-id-logging>` |  | How Python logging is set up in the workers. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What maintenance mode lets through. |
-| `max_body_size` | string | the host's, else `max_body_size` in `[limits]` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
+| `max_body_size` | string | `"10MB"` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced, for example 1h, with jitter; off when absent. |
 | `max_requests` | integer |  | Requests a worker serves before it is replaced, with jitter; off when absent. |
 | `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped: recycled, or restarted on request. A replacement is started before the old worker stops while the group is within it; with 0 the old worker stops first. |
@@ -400,8 +416,20 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
-| `timeouts` | table, {ref}`[host.NAME.timeouts] <config-deployment-host-name-timeouts>` |  | The timeouts of a request the rule covers. |
+| `timeouts` | table, {ref}`[app.NAME.release.ID.requests.timeouts] <config-deployment-app-name-release-id-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
+
+(config-deployment-app-name-release-id-requests-timeouts)=
+## `[app.NAME.release.ID.requests.timeouts]`
+
+The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the release's, else 60s | Time a client may pause while sending a body. |
+| `queue_timeout` | string | the release's, else 5s | Time a request may wait for a worker. |
+| `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
+| `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
 
 (config-deployment-app-name-release-id-scaling)=
 ## `[app.NAME.release.ID.scaling]`
@@ -572,15 +600,14 @@ A virtual host, the `[host.NAME]` table.
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
 | `https_redirect` | boolean | `false` | Redirect plain HTTP requests to HTTPS. |
+| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place. |
 | `listeners` | array of strings |  | The listener addresses it answers on; every listener when empty. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on. |
-| `max_body_size` | string | `max_body_size` in `[limits]` | The largest request body for the host's routes, for example 1MB, replacing the daemon's `[limits]` value. A route's own replaces it. |
 | `names` | array of strings |  | The names it answers to: exact names, or `*.example.com` for one label. Compared case-insensitively, without a port or trailing dot. |
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to every request for the host, before a route's. |
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the host's requests before anything is asked to serve them. A route's own are applied after them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the host's requests. A route's own are applied after them. |
 | `slow` | string | `slow` in `[logs]` | How slow a request is to be written under `access_log = "errors"`. |
-| `timeouts` | table, {ref}`[host.NAME.timeouts] <config-deployment-host-name-timeouts>` |  | The timeouts of a request for the host's routes, each replacing the daemon's `[limits]` value. A route's own replace them. |
 | `tls` | table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate and key, for TLS listeners. |
 | `use_canonical_name` | boolean | `false` | Give the application the canonical name as SERVER_NAME rather than the name matched. |
 
@@ -663,20 +690,6 @@ The same keys apply at `[route.response_headers]`, `[overlay.NAME.routes.NAME.re
 | `add` | table of strings or arrays of strings |  | Headers added to the response beside any it has, by name: a value, or a list of values for a header sent more than once. |
 | `remove` | array of strings |  | Headers removed from the response, by name. |
 | `set` | table of strings |  | Headers set on the response, by name, each replacing any the response has. |
-
-(config-deployment-host-name-timeouts)=
-## `[host.NAME.timeouts]`
-
-The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.
-
-The same keys apply at `[route.timeouts]` and `[app.NAME.release.ID.requests.timeouts]`.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `body_idle_timeout` | string | `body_idle_timeout` in `[limits]` | Time a client may pause while sending a body. |
-| `queue_timeout` | string | `queue_timeout` in `[limits]` | Time a request may wait for a worker. |
-| `request_deadline` | string | `request_deadline` in `[limits]` | Time a request may take to produce its response head. |
-| `response_idle_timeout` | string | `response_idle_timeout` in `[limits]` | Time a worker may pause mid-response. |
 
 (config-deployment-host-name-tls)=
 ## `[host.NAME.tls]`
@@ -858,8 +871,8 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `host` | string | required | The virtual host. |
 | `index` | array of strings | `["index.html"]` | The files tried, in order, when a directory is requested. |
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for the path is answered 404. |
+| `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the route's application may have for a request: caps on what it asks, in place of the application's and the host's `limits` and within the daemon's `[limits]`. A cap lowers what the application asks and never supplies a value. On a route with no application behind it, an upstream's or a static directory's, these are the values themselves, within the host's and the daemon's caps. |
 | `match` | table, {ref}`[rate_limit.NAME.match] <config-deployment-rate-limit-name-match>` |  | The client classes the route takes; every request without it. Among routes with the same path, one naming the request's class comes first. |
-| `max_body_size` | string | the host's `max_body_size` | The largest request body, for example 1GB, replacing the host's, or else the daemon's `[limits]` value, for the route. On an upload route it bounds the body as received, files included. |
 | `max_file_size` | string |  | The largest uploaded file, for example 512MB; no limit without it. |
 | `max_files` | integer | `100` | The most files in one request. |
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
@@ -874,7 +887,6 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `spool_quota` | string | `"10GB"` | What the application's stored uploads may hold at once when a request on the route arrives. |
 | `static` | string |  | The directory served by the edge, instead of an application. A relative path is taken from the file's directory. |
 | `strip_prefix` | string |  | The leading part of `path` that is where the application lives: `path` itself, or a leading part of it whole segments long, so `/sub` of `/sub/path` and never `/su`. An application's release gets it as SCRIPT_NAME, after a trusted X-Forwarded-Prefix and before a mount's path, and its mounts and worker groups are matched against the rest of the path. An upstream, a managed HTTP release or a detour is sent the rest of the path, with this part appended to X-Forwarded-Prefix. A static route takes it only with a fallback, which it applies to. Without it nothing is stripped. |
-| `timeouts` | table, {ref}`[host.NAME.timeouts] <config-deployment-host-name-timeouts>` |  | The timeouts of the route's requests, each replacing the host's, or else the daemon's `[limits]` value. |
 | `traffic` | table, {ref}`[route.traffic] <config-deployment-route-traffic>` |  | How requests are shared between the application's releases; without it every request goes to the serving release. |
 | `upload` | string |  | `multipart` or `raw` makes the edge receive and store uploads before the application sees the request; off without it. |
 | `upstream` | string |  | The HTTP upstream that takes the requests, instead of an application. |

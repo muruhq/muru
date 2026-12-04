@@ -122,13 +122,17 @@ pub struct ServeArgs {
     #[arg(long, value_name = "MODULE")]
     hooks: Option<String>,
 
-    /// Override a timeout as NAME=DURATION, as muructl run takes it,
-    /// over the timeout of that name a variable or a file sets.
+    /// Set a timeout as NAME=DURATION, as muructl run takes it, over
+    /// the timeout of that name a variable or a file sets: queue,
+    /// deadline, body_idle and response_idle are caps on what the
+    /// application may ask for a request, and the others are values.
     /// Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION")]
     timeout: Vec<String>,
 
-    /// Largest request body accepted (default 10MB).
+    /// The largest request body the application may ask for (default
+    /// 100MB): a cap on the max_body_size of its settings and its
+    /// requests rules. A request has 10MB where it asks for nothing.
     #[arg(long, value_name = "SIZE")]
     max_body_size: Option<String>,
 
@@ -844,7 +848,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                     0,
                     format!("The interpreter is {}.", mode.interpreter(&python)),
                 );
-                print!("{}", crate::print_config::for_serve(&resolved, settings));
+                print!(
+                    "{}",
+                    crate::print_config::for_serve(&run_args, &resolved, settings)
+                );
                 Ok(())
             })
         }
@@ -940,6 +947,34 @@ fn below_flags(
             &in_serve_file("[serve]", path),
             true,
         )?;
+
+        // Section 4.6: the operator's caps on what the application may
+        // ask, which the options and the variables that set a cap lie
+        // over: max_body_size, and the four request timeouts by the
+        // names --timeout gives them.
+
+        if let Some(limits) = &file.serve.limits {
+            let mut layer = BTreeMap::new();
+            let mut timeouts = Vec::new();
+
+            for (key, value) in limits.entries() {
+                match muru_config::REQUEST_TIMEOUT_NAMES
+                    .iter()
+                    .find(|(_, long)| *long == key)
+                {
+                    Some((name, _)) => timeouts.push(format!("{name}={value}")),
+                    None => {
+                        layer.insert("max_body_size", Value::Text(value.to_owned()));
+                    }
+                }
+            }
+
+            if !timeouts.is_empty() {
+                layer.insert("timeout", Value::List(timeouts));
+            }
+
+            layered.lay(layer, &in_serve_file("[serve.limits]", path), true)?;
+        }
     }
 
     layered.lay_environment(read)?;

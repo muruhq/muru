@@ -578,6 +578,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         release: String::new(),
         sockets: Vec::new(),
         groups: Vec::new(),
+        asked: muru_edge::RequestLimits::default(),
         mounts: Vec::new(),
         static_dirs: Vec::new(),
         requests: Vec::new(),
@@ -734,22 +735,28 @@ struct RunArgs {
     #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
     slow: Option<Duration>,
 
-    /// Largest request body accepted, for example 100MB or 512KB (KB, MB
-    /// and GB are powers of 1024). Development runs default to 100MB, and
-    /// 10MB with --allow-public.
+    /// The largest request body the application may ask for, for
+    /// example 1GB or 512KB (KB, MB and GB are powers of 1024): a cap,
+    /// 100MB by default, on the max_body_size of its settings and its
+    /// requests rules. A request has 10MB where the application asks
+    /// for nothing.
     #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
     max_body_size: Option<u64>,
 
-    /// Override a timeout as NAME=DURATION: queue (5s), deadline (300s),
-    /// header_read (30s), body_idle (60s), response_idle (60s),
-    /// keep_alive (20s) or keep_alive_proxy (75s) at the edge; soft
-    /// (off), hard (off), hard_drain_grace (10s), shutdown (5s),
-    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s),
-    /// gil_stall (30s) or start (120s) in the host, which interrupts a
-    /// request that runs past the soft timeout, replaces a worker whose
-    /// request runs past the hard timeout, whose event loop stalls past
-    /// loop_stall, or in which no thread has run Python for gil_stall,
-    /// and kills a worker that has not started within start. Repeatable.
+    /// Set a timeout as NAME=DURATION. Four are caps on what the
+    /// application may ask for a request in its settings and its
+    /// requests rules, each with what a request has where nothing is
+    /// asked: queue (30s, and 5s), deadline (10m, and 60s), body_idle
+    /// (5m, and 60s) and response_idle (5m, and 60s). The others are
+    /// values: header_read (30s), keep_alive (20s) or keep_alive_proxy
+    /// (75s) at the edge; soft (off), hard (off), hard_drain_grace
+    /// (10s), shutdown (5s), websocket_drain_grace (0s), exit_grace
+    /// (2s), loop_stall (10s), gil_stall (30s) or start (120s) in the
+    /// host, which interrupts a request that runs past the soft
+    /// timeout, replaces a worker whose request runs past the hard
+    /// timeout, whose event loop stalls past loop_stall, or in which no
+    /// thread has run Python for gil_stall, and kills a worker that has
+    /// not started within start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -1947,11 +1954,7 @@ pub(crate) fn parse_timeout(text: &str) -> Result<(String, Duration), String> {
 pub(crate) fn apply_timeouts(limits: &mut muru_edge::Limits, timeouts: &[(String, Duration)]) {
     for (name, duration) in timeouts {
         match name.as_str() {
-            "queue" => limits.queue_timeout = *duration,
-            "deadline" => limits.request_deadline = *duration,
             "header_read" => limits.header_read_timeout = *duration,
-            "body_idle" => limits.body_idle_timeout = *duration,
-            "response_idle" => limits.response_idle_timeout = *duration,
             "keep_alive" => limits.keep_alive_timeout = *duration,
             "keep_alive_proxy" => limits.keep_alive_timeout_proxy = *duration,
             _ => {}
@@ -2399,27 +2402,142 @@ fn group_memory(
     }
 }
 
-/// Largest request body in development (section 13.1, ADR 0008).
-const DEVELOPMENT_MAX_BODY_SIZE: u64 = 100 * 1024 * 1024;
+/// The caps on what the application may ask for a request (section
+/// 4.6, ADR 0110), with where each was raised or lowered from the
+/// built-in cap: `[run.limits]` in muru.local.toml, and over it
+/// `--max-body-size` and the four request timeouts of `--timeout`,
+/// which under `muructl serve` carry the serve file's `[serve.limits]`
+/// and the variables too.
+pub(crate) fn request_caps(
+    args: &RunArgs,
+    resolved: &Resolved,
+) -> (muru_edge::RequestValues, [Option<&'static str>; 5]) {
+    let mut caps = muru_edge::RequestValues::CAPS;
+    let mut from = [None; 5];
+    let local = &resolved.serving.caps;
 
-/// The run's limits: the defaults, with the project table's own limits
-/// on a request over them (section 4.6), and the flags over those.
+    if let Some(size) = local.max_body_size {
+        caps.max_body_size = size;
+        from[0] = Some("[run.limits]");
+    }
+
+    for (index, value, field) in [
+        (1, local.queue_timeout, &mut caps.queue_timeout),
+        (2, local.request_deadline, &mut caps.request_deadline),
+        (3, local.body_idle_timeout, &mut caps.body_idle_timeout),
+        (
+            4,
+            local.response_idle_timeout,
+            &mut caps.response_idle_timeout,
+        ),
+    ] {
+        if let Some(duration) = value {
+            *field = duration;
+            from[index] = Some("[run.limits]");
+        }
+    }
+
+    if let Some(size) = args.max_body_size {
+        caps.max_body_size = size;
+        from[0] = Some("--max-body-size");
+    }
+
+    for (name, duration) in &args.timeouts {
+        let (index, field) = match name.as_str() {
+            "queue" => (1, &mut caps.queue_timeout),
+            "deadline" => (2, &mut caps.request_deadline),
+            "body_idle" => (3, &mut caps.body_idle_timeout),
+            "response_idle" => (4, &mut caps.response_idle_timeout),
+            _ => continue,
+        };
+
+        *field = *duration;
+        from[index] = Some("--timeout");
+    }
+
+    (caps, from)
+}
+
+/// How a run or a serve raises each of the five caps, as a message
+/// that says a request was lowered names it.
+pub(crate) fn cap_options(serve: bool) -> [String; 5] {
+    let options = [
+        "--max-body-size",
+        "--timeout queue=",
+        "--timeout deadline=",
+        "--timeout body_idle=",
+        "--timeout response_idle=",
+    ];
+    let keys = [
+        "max_body_size",
+        "queue_timeout",
+        "request_deadline",
+        "body_idle_timeout",
+        "response_idle_timeout",
+    ];
+
+    let table = if serve {
+        "[serve.limits] of the serve file"
+    } else {
+        "[run.limits] of muru.local.toml"
+    };
+
+    std::array::from_fn(|index| {
+        format!(
+            "raise it with {}, or {} in {table}",
+            options[index], keys[index]
+        )
+    })
+}
+
+/// What the project asks for a request that the run's or the serve's
+/// caps lower (section 4.6), one line each, for the start to report.
+pub(crate) fn lowered_requests(args: &RunArgs, resolved: &Resolved, serve: bool) -> Vec<String> {
+    use muru_controller::caps;
+
+    let (node, _) = request_caps(args, resolved);
+    let mut asks = vec![caps::Ask {
+        who: "the project".to_owned(),
+        asked: caps::stated(&muru_controller::model::ServedLimits::from_settings(
+            &resolved.served,
+        )),
+    }];
+
+    asks.extend(
+        muru_controller::requests::limits_of(&resolved.request_rules)
+            .into_iter()
+            .map(|(who, limits)| caps::Ask {
+                who,
+                asked: caps::stated(&limits),
+            }),
+    );
+    asks.extend(resolved.groups.iter().filter_map(|(name, group)| {
+        let queue = group_queue_timeout(group).ok().flatten()?;
+
+        Some(caps::Ask {
+            who: format!("group {name}"),
+            asked: [None, Some(queue.as_millis() as u64), None, None, None],
+        })
+    }));
+
+    caps::lowered(
+        &asks,
+        &[caps::Context {
+            node_names: cap_options(serve),
+            ..caps::Context::node(&node, "")
+        }],
+    )
+}
+
+/// The run's limits (section 4.6): the caps of its options and
+/// `[run.limits]` on what the application may ask, and the values of
+/// the limits that are the operator's alone. What the project asks goes
+/// to the edge with its release.
 fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
     let defaults = muru_edge::Limits::default();
-    let served = served_limits(&resolved.served).over(&defaults);
+    let (caps, _) = request_caps(args, resolved);
     let mut limits = muru_edge::Limits {
-        max_body_size: args
-            .max_body_size
-            .or(resolved.served.max_body_size)
-            .unwrap_or(if args.allow_public {
-                defaults.max_body_size
-            } else {
-                DEVELOPMENT_MAX_BODY_SIZE
-            }),
-        queue_timeout: served.queue_timeout,
-        request_deadline: served.request_deadline,
-        body_idle_timeout: served.body_idle_timeout,
-        response_idle_timeout: served.response_idle_timeout,
+        caps_are_options: true,
         max_connections: args.max_connections.unwrap_or(defaults.max_connections),
         max_connections_per_client: args
             .max_connections_per_client
@@ -2428,7 +2546,8 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
             .max_requests_per_connection
             .unwrap_or(defaults.max_requests_per_connection),
         ..defaults
-    };
+    }
+    .with_caps(caps);
     apply_timeouts(&mut limits, &args.timeouts);
     limits
 }
@@ -2509,6 +2628,9 @@ struct Serving {
     local: Option<PathBuf>,
     /// The application's data directory, when one is named (issue 849).
     data_dir: Option<PathBuf>,
+    /// The caps of `[run.limits]` in muru.local.toml on what the
+    /// application may ask for a request (section 4.6).
+    caps: muru_config::RequestLimitSettings,
     /// Whether the application's processes start from a clean
     /// environment, and what is let through to one (issue 1052).
     start: clean_env::Start,
@@ -2641,6 +2763,8 @@ impl Serving {
                 .data_dir
                 .clone()
                 .or_else(|| settings.data_dir.as_deref().map(PathBuf::from)),
+            caps: muru_config::check_request_caps(settings.limits.as_ref())
+                .map_err(|error| anyhow::anyhow!("[run] {error}"))?,
             start: clean_env::Start {
                 clean: !args.no_clean_env && (args.clean_env || settings.clean_env == Some(true)),
                 pass: strings(&settings.pass_env, &args.pass_env),
@@ -2807,7 +2931,6 @@ impl Resolved {
         std::mem::swap(&mut self.python, &mut running.python);
         std::mem::swap(&mut self.layers.run, &mut running.layers.run);
         std::mem::swap(&mut self.layers.local, &mut running.layers.local);
-        self.served = running.served;
         self
     }
 
@@ -4864,34 +4987,8 @@ fn redirect_flags(resolved: &Resolved) -> muru_edge::routing::RedirectFlags {
 /// for a reload to name those a changed settings file changed (issue
 /// 783): the run table's, the interpreter and the limits on a request.
 fn restart_only(args: &RunArgs, resolved: &Resolved) -> Vec<(String, String)> {
-    let served = &resolved.served;
     let mut found = print_config::run_settings(args, resolved).section_values();
-
-    found.extend(
-        [
-            ("python", format!("{:?}", resolved.python)),
-            ("requests", format!("{:?}", resolved.request_rules)),
-            ("max_body_size", format!("{:?}", served.max_body_size)),
-            (
-                "timeouts.queue_timeout",
-                format!("{:?}", served.queue_timeout),
-            ),
-            (
-                "timeouts.request_deadline",
-                format!("{:?}", served.request_deadline),
-            ),
-            (
-                "timeouts.body_idle_timeout",
-                format!("{:?}", served.body_idle_timeout),
-            ),
-            (
-                "timeouts.response_idle_timeout",
-                format!("{:?}", served.response_idle_timeout),
-            ),
-        ]
-        .map(|(key, value)| (key.to_owned(), value)),
-    );
-
+    found.push(("python".to_owned(), format!("{:?}", resolved.python)));
     found
 }
 
@@ -5089,7 +5186,7 @@ async fn run_with(
     // socket gives a command that asks for the effective configuration.
 
     let settings = Arc::new(std::sync::RwLock::new(match serve_settings {
-        Some(serve) => print_config::serve_settings(&resolved, serve),
+        Some(serve) => print_config::serve_settings(&args, &resolved, serve),
         None => print_config::run_settings(&args, &resolved),
     }));
 
@@ -5130,6 +5227,15 @@ async fn run_with(
 
     if let Some(note) = passed_over_note(&resolved.project) {
         muru_common::muru_println!("{note}");
+    }
+
+    // Section 4.6: a limit the project asks for that a cap lowers is
+    // said as the run starts, with what raises the cap.
+
+    let mut lowered = lowered_requests(&args, &resolved, serve.is_some());
+
+    for line in &lowered {
+        muru_common::muru_println!("warning: {line}");
     }
 
     // Every flag and setting is checked before anything is built or
@@ -5745,6 +5851,7 @@ async fn run_with(
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
         requests: resolved.requests.clone(),
+        asked: served_limits(&resolved.served),
         accel_redirect: resolved.accel_redirect,
         cgi_local_redirect: resolved.cgi_local_redirect,
         grpc_web_origins: resolved.grpc_web_origins.clone(),
@@ -6589,6 +6696,7 @@ async fn run_with(
                                 .with_errors(Arc::clone(&error_policy))
                                 .with_grpc_web(&resolved.grpc_web_origins)
                                 .with_static_dirs(static_paths.clone())
+                                .with_limits(served_limits(&resolved.served))
                                 .with_waking(&waiting)
                         })
                         .and_then(|pools| {
@@ -6824,6 +6932,17 @@ async fn run_with(
                     redirect_flags = self::redirect_flags(&next.resolved);
                     resolved = next.resolved.keeping_restart_only(resolved);
 
+                    // Section 4.6: what a cap lowers is said again when a
+                    // reload changes it.
+
+                    let now = lowered_requests(&args, &resolved, serve.is_some());
+
+                    for line in now.iter().filter(|line| !lowered.contains(line)) {
+                        muru_common::muru_println!("warning: {line}");
+                    }
+
+                    lowered = now;
+
                     if serve.is_none() {
                         *settings.write().expect("settings poisoned") = print_config::run_settings(&args, &resolved);
                     }
@@ -6931,7 +7050,8 @@ async fn run_with(
                                     pools
                                         .with_errors(Arc::clone(&error_policy))
                                         .with_grpc_web(&resolved.grpc_web_origins)
-                                .with_static_dirs(static_paths.clone())
+                                        .with_static_dirs(static_paths.clone())
+                                        .with_limits(served_limits(&resolved.served))
                                 })
                                 .and_then(|pools| {
                                     pools

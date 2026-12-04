@@ -61,9 +61,9 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `factory` | boolean | `false` | Whether the entrypoint is a factory. |
 | `hooks` | string |  | The module providing the lifecycle hooks. |
 | `interface` | string | `"auto"` | The interface the entrypoint speaks. |
+| `limits` | table, {ref}`[serve.limits] <config-serve-serve-limits>` |  | The most the application may have for a request: caps on what it asks in its own table and its requests rules. A table of the serve file alone. |
 | `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
-| `max_body_size` | string | `"10MB"` | The largest request body accepted. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
@@ -85,10 +85,23 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
-| `timeout` | array of strings |  | Timeouts as NAME=DURATION, as `--timeout` takes them. |
+| `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
+
+(config-serve-serve-limits)=
+## `[serve.limits]`
+
+The operator's caps on the five limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the wider cap, else 5m | The longest a client may pause while sending a body. |
+| `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
+| `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
+| `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
 
 (config-serve-static)=
 ## `[[static]]`
