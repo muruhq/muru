@@ -772,15 +772,26 @@ fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
         .named
         .iter()
         .map(|(name, place)| {
-            let from = resolved
-                .given
-                .places
-                .get(name)
-                .map_or("its default in [tool.muru.places]", |bound| {
-                    bound.origin.as_str()
-                });
+            let bound = resolved.given.places.get(name);
+            let from = bound.map_or("its default in [tool.muru.places]", |bound| {
+                bound.origin.as_str()
+            });
 
-            format!("place {name} is {} ({from}).", place.path.display())
+            // Issue 1170: a place written as a reference keeps it beside
+            // the directory, so what it is anchored to stays in view.
+
+            let declared = &resolved.layers.table["places"][name.as_str()];
+
+            let written = bound
+                .map(|bound| bound.value.as_str())
+                .or_else(|| declared.as_str().or_else(|| declared["default"].as_str()));
+
+            let anchor = written
+                .filter(|text| muru_config::places::reference(text).is_some())
+                .map(|text| format!("; as {text}"))
+                .unwrap_or_default();
+
+            format!("place {name} is {} ({from}{anchor}).", place.path.display())
         })
         .chain(resolved.places.vars.iter().map(|(name, value)| {
             // Issue 1042: each var, with the table or the option that

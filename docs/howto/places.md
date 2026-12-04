@@ -374,7 +374,14 @@ place reports   /Users/me/Library/Application Support/muru/runs/shop-3f9a1c2e7b4
 ```
 
 `muructl run --print-config` and `muructl serve --print-config` show
-the bindings in force and where each came from.
+the bindings in force and where each came from. A place given through
+another keeps its reference beside the directory:
+
+```text
+# place datasets is /Volumes/research/datasets ([places] in ./muru.local.toml).
+# place reports is /srv/shop/data/media/reports (its default in [tool.muru.places]; as media:reports).
+# place archive is /srv/shop/data/media/reports/archive (its default in [tool.muru.places]; as reports:archive).
+```
 
 Under the daemon, `muructl release show` lists a release's places with
 the directory a start of it resolves for each now and where each came

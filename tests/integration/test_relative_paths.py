@@ -300,13 +300,15 @@ def test_a_serve_location_is_taken_from_the_directory_the_command_runs_in(
 def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: Path) -> None:
     # Issue 1170: what the path names, whether a flag or a key gave it,
     # with a part of the data directory from the data directory and a
-    # request for an interpreter as written.
+    # request for an interpreter as written. A place keeps its reference
+    # beside the directory it is.
 
     here = project / "proj"
 
     with (here / "pyproject.toml").open("a") as file:
         file.write('\n[tool.muru.run]\ndata_dir = "var"\nreload_dirs = ["lib"]\n')
         file.write('\n[tool.muru.serve]\ndata_dir = "var"\nmedia_dir = "m"\n')
+        file.write('\n[tool.muru.places]\nreports = "media:reports"\nold = "reports:old"\n')
 
     (here / ".env").write_text("")
     ran = run(project, "run", "proj", "--python", "python3", "--env-file", ".env", "--print-config")
@@ -330,6 +332,10 @@ def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: 
         f'data_dir = "{here / "var"}"',
         f'media_dir = "{here / "var" / "m"}"',
         f'static_dir = "{here / "staticfiles"}"',
+        f"place reports is {here / 'var' / 'm' / 'reports'} "
+        "(its default in [tool.muru.places]; as media:reports).",
+        f"place old is {here / 'var' / 'm' / 'reports' / 'old'} "
+        "(its default in [tool.muru.places]; as reports:old).",
     ):
         assert line in served.stdout, served.stdout
 
