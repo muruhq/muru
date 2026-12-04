@@ -98,7 +98,8 @@ enum Command {
         after_help = "Every setting can also come from the project's [tool.muru.serve] table, or \
                       an environment variable named MURU_SERVE_ and the flag in upper snake case, \
                       such as MURU_SERVE_PROCESSES; a flag wins over both, and --print-config \
-                      shows where each came from. --config or MURU_SERVE_CONFIG names a project \
+                      shows where each came from. --run-dir and --runtime-dir have the \
+                      variable and no key in the table. --config or MURU_SERVE_CONFIG names a project \
                       settings file to read in place of the one beside the code."
     )]
     Serve(Box<serve::ServeArgs>),
@@ -531,7 +532,8 @@ struct ServeStaticArgs {
     access_log: String,
 
     /// Write the access log to this file, as JSON lines, in place of the
-    /// terminal.
+    /// terminal; a relative path is taken from the directory the command
+    /// runs in.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 }
@@ -709,7 +711,7 @@ struct RunArgs {
     access_log: Option<String>,
 
     /// Write the access log to this file, as JSON lines, in place of the
-    /// terminal.
+    /// terminal; a relative path is the project's.
     #[arg(long, value_name = "PATH")]
     access_log_file: Option<PathBuf>,
 
@@ -998,15 +1000,17 @@ struct RunArgs {
     #[arg(long = "reload-exclude", value_name = "GLOB")]
     reload_exclude: Vec<String>,
 
-    /// The interpreter: a path (a relative one is the project's), or a
-    /// version request such as 3.13, 3.14t or >=3.12 that uv resolves.
+    /// The interpreter: a path (a relative one with a directory in it is
+    /// the project's), or a version request such as 3.13, 3.14t or >=3.12
+    /// that uv resolves.
     /// Without it: the active virtualenv, else the project's .venv, else
     /// the project's own request (python in [tool.muru], .python-version,
     /// requires-python), else python3 on PATH.
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 
-    /// Directory to run the host in, added to the module search path.
+    /// Directory to run the host in, added to the module search path; a
+    /// relative path is taken from the directory the command runs in.
     #[arg(long)]
     chdir: Option<PathBuf>,
 
@@ -1018,9 +1022,10 @@ struct RunArgs {
     data_dir: Option<PathBuf>,
 
     /// Where one of the project's named places is, as NAME=DIR, over
-    /// [tool.muru.run.places] and the [places] table of muru.local.toml;
-    /// a relative DIR is taken from the directory the command runs in,
-    /// and NAME:SUBDIR names a directory in another place. Repeatable.
+    /// [tool.muru.run.places] and the [places] table of muru.local.toml.
+    /// DIR is an absolute path, or a relative one, which is a directory
+    /// in the project with no .. in it, and NAME:SUBDIR names a
+    /// directory in another place. Repeatable.
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = parse_place_setting)]
     places: Vec<(String, String)>,
 
@@ -2882,6 +2887,15 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         None => (None, chdir.unwrap_or_else(|| PathBuf::from("."))),
     };
 
+    // Issue 1156: the project is absolute from here on, taken from the
+    // directory the command runs in. The host, the build and the project's
+    // commands run in the project, where the path as typed would name
+    // another directory, and every path built from the project below is
+    // absolute with it.
+
+    let project = std::path::absolute(&project)
+        .with_context(|| format!("finding the project {}", project.display()))?;
+
     let (source, table) = match muru_config::load_settings(&project, args.settings_file.as_deref())?
     {
         Some((path, table)) => (Some(path), table),
@@ -3099,7 +3113,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // Section 4.9: the file hint keys, the release's and each mount's
     // over them.
 
-    let release_source = std::path::absolute(&project).unwrap_or_else(|_| project.clone());
+    let release_source = project.clone();
     muru_config::check_release_sendfile(
         &table.sendfile_roots,
         table.sendfile_header.as_deref(),
@@ -3851,13 +3865,15 @@ struct CheckArgs {
     #[arg(value_name = "ENTRYPOINT or PATH")]
     app: Option<String>,
 
-    /// The interpreter, as muructl run takes it: a path or a version
-    /// request. Without it: the active virtualenv, the project's .venv,
-    /// the project's own request, python3 on PATH.
+    /// The interpreter, as muructl run takes it: a path (a relative one
+    /// with a directory in it is the project's) or a version request.
+    /// Without it: the active virtualenv, the project's .venv, the
+    /// project's own request, python3 on PATH.
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 
-    /// The project directory, when the entrypoint is given.
+    /// The project directory, when the entrypoint is given; a relative
+    /// path is taken from the directory the command runs in.
     #[arg(long, value_name = "DIR")]
     chdir: Option<PathBuf>,
 
@@ -3865,7 +3881,8 @@ struct CheckArgs {
     #[arg(long)]
     strict: bool,
 
-    /// A .env file of NAME=VALUE lines, for settings the import reads.
+    /// A .env file of NAME=VALUE lines, for settings the import reads;
+    /// a relative path is the project's.
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
 
@@ -4288,8 +4305,11 @@ async fn check_into(args: &CheckArgs, checking: &mut Checking) -> anyhow::Result
         }
     }
 
+    // Issue 1165: the file is the project's when relative, as the same
+    // flag of a run is, so the check reads what the run would.
+
     if let Some(file) = &args.env_file {
-        command.envs(read_env_file(file)?);
+        command.envs(read_env_file(&resolved.project.join(file))?);
     }
 
     let output = command
@@ -5221,7 +5241,10 @@ async fn run_with(
             | muru_provision::Chosen::ActiveVirtualenv
             | muru_provision::Chosen::ProjectVirtualenv
     ) {
-        muru_common::muru_println!("{}", python.describe());
+        match &serve {
+            Some(mode) => muru_common::muru_println!("{}", mode.interpreter(&python)),
+            None => muru_common::muru_println!("{}", python.describe()),
+        }
     }
 
     // Section 8.3: the runtime library, from the environment when it

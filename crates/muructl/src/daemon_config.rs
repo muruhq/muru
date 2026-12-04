@@ -778,9 +778,25 @@ fn write_whole(path: &Path, text: &str) -> anyhow::Result<()> {
 /// that hold a list or named entries are written as the file has them.
 /// The result is a file the daemon takes, and means what the file means.
 fn full_form(text: &str, path: &Path, flags: &[String]) -> anyhow::Result<String> {
-    let file: toml::Table = text
+    let mut file: toml::Table = text
         .parse()
         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+
+    // Issue 1161: a relative path in the file is shown as the absolute
+    // one it is read as, taken from the file's directory. A file with
+    // none is shown from its own text.
+
+    if let Ok(document) = muru_config::Document::parse(text) {
+        let mut read = document.clone();
+        muru_controller::settings::absolute_paths(&mut read, path);
+
+        if read != document
+            && let Ok(table) = toml::Table::try_from(&read)
+        {
+            file = table;
+        }
+    }
+
     let schema = muru_config::schema::json_schema(muru_config::schema::File::Daemon);
     let definitions = schema.get("$defs").cloned().unwrap_or_default();
     let resolve = |schema: &Value| -> Value {
@@ -1033,6 +1049,18 @@ mod tests {
         // With no file it is the defaults, and still a file.
 
         check(&full_form("", &path, &[]).unwrap()).unwrap();
+
+        // Issue 1161: a relative path is shown as it is read, from the
+        // file's directory.
+
+        let relative = "[tools]\nwheel_dir = \"wheels\"\nuv = \"uv\"\n";
+        let shown = full_form(relative, &path, &[]).unwrap();
+        let wheels = path.parent().unwrap().join("wheels");
+        assert!(
+            shown.contains(&format!("wheel_dir = \"{}\"", wheels.display())),
+            "{shown}"
+        );
+        assert!(shown.contains("uv = \"uv\""), "{shown}");
     }
 
     #[test]

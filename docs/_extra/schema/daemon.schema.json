@@ -343,7 +343,7 @@
           "type": "string"
         },
         "file": {
-          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute.",
+          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included.",
           "type": "string"
         },
         "path": {
@@ -382,7 +382,7 @@
           "type": "string"
         },
         "secret_file": {
-          "description": "A file holding the key, instead of `secret`.",
+          "description": "A file holding the key, instead of `secret`. A relative path is taken from the file's directory.",
           "type": "string"
         },
         "types": {
@@ -773,7 +773,7 @@
           "type": "string"
         },
         "secret_file": {
-          "description": "A file holding the key, in place of `secret`.",
+          "description": "A file holding the key, in place of `secret`. A relative path is taken from the file's directory.",
           "type": "string"
         }
       },
@@ -964,7 +964,7 @@
           "type": "string"
         },
         "path": {
-          "description": "For a file store, the directory; the daemon's secrets directory under the store's name otherwise.",
+          "description": "For a file store, the directory; the daemon's secrets directory under the store's name otherwise. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`secrets/NAME` in the state directory"
         },
@@ -1052,16 +1052,16 @@
           "description": "Whether a Python the node lacks is downloaded for a release that requests it."
         },
         "python_install_dir": {
-          "description": "Where managed interpreters go; a shared read-only directory for several daemons.",
+          "description": "Where managed interpreters go; a shared read-only directory for several daemons. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`python` in the state directory"
         },
         "uv": {
-          "description": "The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH).",
+          "description": "The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH). A relative path with a directory in it is taken from the file's directory; a name alone is looked up on PATH.",
           "type": "string"
         },
         "uv_config": {
-          "description": "A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies.",
+          "description": "A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies. A relative path is taken from the file's directory.",
           "type": "string"
         },
         "uv_version": {
@@ -1069,7 +1069,7 @@
           "type": "string"
         },
         "wheel_dir": {
-          "description": "A local directory of wheels for the runtime library.",
+          "description": "A local directory of wheels for the runtime library. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`MURU_WHEEL_DIR`, when set"
         }

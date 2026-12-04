@@ -18,24 +18,23 @@ pub enum Python {
 
 impl Python {
     /// Read a `--python` value or a `python` key. A value with a directory
-    /// separator, or that names an existing file, is a path; a relative
-    /// path with a directory in it is the project's. Anything else is a
-    /// request, which uv parses.
+    /// separator, or that starts with `.` or `~`, is a path, and a
+    /// relative one is the project's. Anything else is a request, which uv
+    /// parses: a version, or a name such as `python3.13` that is looked up
+    /// on PATH. A name with no directory in it is never a path, whatever
+    /// files the directory the command runs in holds (issue 1166); a file
+    /// of the project is written `./NAME`.
     pub fn parse(text: &str, project: &Path) -> Self {
         let text = text.trim();
 
         if text.contains('/') || text.starts_with('.') || text.starts_with('~') {
             let path = PathBuf::from(text);
 
-            return Python::Path(if path.is_absolute() || path.components().count() < 2 {
+            return Python::Path(if path.is_absolute() {
                 path
             } else {
                 project.join(path)
             });
-        }
-
-        if Path::new(text).is_file() {
-            return Python::Path(PathBuf::from(text));
         }
 
         Python::Request(text.to_owned())
@@ -250,6 +249,19 @@ mod tests {
         assert_eq!(
             Python::parse("python3", project),
             Python::Request("python3".to_owned())
+        );
+        assert_eq!(
+            Python::parse("./python3", project),
+            Python::Path(PathBuf::from("/srv/shop/./python3"))
+        );
+
+        // Issue 1166: a name alone is a request even when a file of that
+        // name is in the directory the test runs in, as Cargo.toml is.
+
+        assert!(Path::new("Cargo.toml").is_file());
+        assert_eq!(
+            Python::parse("Cargo.toml", project),
+            Python::Request("Cargo.toml".to_owned())
         );
     }
 

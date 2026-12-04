@@ -108,7 +108,7 @@ def test_a_run_binds_the_projects_places_and_gives_them_to_the_application(
     write_project(project)
     write_datasets(project / "sample", "sample\n")
     write_datasets(tmp_path / "local", "local\n")
-    write_datasets(tmp_path / "flag", "flag\n")
+    write_datasets(tmp_path / "flag", "outside\n")
 
     # A place with no default must be bound, and a binding that nothing
     # declares or uses is a misspelling.
@@ -186,29 +186,42 @@ def test_a_run_binds_the_projects_places_and_gives_them_to_the_application(
     finally:
         server.stop()
 
-    # muru.local.toml replaces the run table's binding for this machine,
-    # a relative path taken from the file's directory, and --place
-    # replaces both.
+    # muru.local.toml replaces the run table's binding for this machine
+    # and --place replaces both. A relative path is the project's in
+    # each, wherever the command runs, and an absolute one is allowed.
 
-    (project / "muru.local.toml").write_text('[places]\ndatasets = "../local"\n')
+    write_datasets(project / "local", "local\n")
+    write_datasets(project / "flag", "flag\n")
+    (project / "muru.local.toml").write_text('[places]\ndatasets = "local"\n')
     server = support.start(None, workers=1, threads=1, chdir=project)
 
     try:
         assert server.get("/datasets/a.txt").body == b"local\n"
         assert json.loads(server.get("/").body)["MURU_PLACE_DATASETS"] == str(
-            tmp_path.resolve() / "local"
+            project.resolve() / "local"
         )
     finally:
         server.stop()
 
-    server = support.start(
-        None, workers=1, threads=1, chdir=project, args=["--place", f"datasets={tmp_path / 'flag'}"]
-    )
+    for flag, body in [
+        ("datasets=flag", b"flag\n"),
+        (f"datasets={tmp_path / 'flag'}", b"outside\n"),
+    ]:
+        server = support.start(None, workers=1, threads=1, chdir=project, args=["--place", flag])
 
-    try:
-        assert server.get("/datasets/a.txt").body == b"flag\n"
-    finally:
-        server.stop()
+        try:
+            assert server.get("/datasets/a.txt").body == body
+        finally:
+            server.stop()
+
+    # A relative path that leaves the project is refused, saying what to
+    # write instead.
+
+    said = refused_run(project, "--place", "datasets=../flag")
+    assert (
+        '--place: place datasets: "../flag" has a .. in it; a relative path is a directory in '
+        "the project: give an absolute path for a directory elsewhere"
+    ) in said, said
 
     # A command run on its own for the project has the run's places.
 
@@ -228,7 +241,7 @@ def test_a_run_binds_the_projects_places_and_gives_them_to_the_application(
         text=True,
         check=True,
     )
-    assert alone.stdout.split() == [str(tmp_path.resolve() / "local"), str(data / "models" / "hf")]
+    assert alone.stdout.split() == [str(project.resolve() / "local"), str(data / "models" / "hf")]
 
     # A missing directory that nothing asked to be made stops the start.
 

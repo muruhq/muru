@@ -664,15 +664,80 @@ pub struct Bound {
 /// the ones before it.
 pub type Bindings = BTreeMap<String, Bound>;
 
-/// How a layer of bindings reads a path.
+/// How a layer of bindings reads a path, which goes by where the layer
+/// is written (ADR 0107). Under every check a place reference is kept
+/// as it is and never joined to a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paths {
     /// Absolute paths, and relative ones taken from the layer's base,
-    /// which may leave it: a machine's own file or a command line.
+    /// which may leave it: the daemon's own files, whose directory is
+    /// not a project.
     Any,
     /// Relative paths in the layer's base alone, with no `..`: a table
-    /// committed with the project.
-    InProject,
+    /// committed with the project, read on every machine.
+    InProject(Committed),
+    /// Relative paths in the layer's base, with no `..`, and absolute
+    /// paths: one machine's statement about a project, in an option, a
+    /// variable or muru.local.toml.
+    InProjectOrAbsolute,
+}
+
+/// The table committed with a project that a layer of bindings is,
+/// which decides where a refusal says a directory elsewhere is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Committed {
+    /// `[tool.muru.run.places]`.
+    Run,
+    /// `[tool.muru.serve.places]`, or `[serve.places]` in a file named
+    /// in the project file's place.
+    Serve,
+}
+
+impl Committed {
+    /// Where a directory outside the project is bound for `name`.
+    fn elsewhere(self, name: &str) -> String {
+        match self {
+            Committed::Run => format!(
+                "bind a directory elsewhere in {} or with --place {name}=DIR",
+                crate::LOCAL_FILE
+            ),
+            Committed::Serve => format!(
+                "bind a directory elsewhere with {}=DIR or --place {name}=DIR",
+                place_variable(name).replace(PLACE_VARIABLE_PREFIX, SERVE_PLACE_VARIABLE_PREFIX)
+            ),
+        }
+    }
+}
+
+/// Check a binding that is a path, not a reference, against how its
+/// layer reads paths: `..` is refused by component, so `sub/../out` is
+/// refused although it stays in the base, and the refusal says what to
+/// write instead.
+fn check_path(name: &str, text: &str, paths: Paths) -> Result<(), String> {
+    let path = Path::new(text);
+
+    let climbs = path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir));
+
+    match paths {
+        Paths::Any => Ok(()),
+        Paths::InProject(table) if path.is_absolute() => Err(format!(
+            "{text:?} is an absolute path; a table committed with the project names a \
+             directory in the project: {}",
+            table.elsewhere(name)
+        )),
+        Paths::InProject(table) if climbs => Err(format!(
+            "{text:?} has a .. in it; a table committed with the project names a directory in \
+             the project: {}",
+            table.elsewhere(name)
+        )),
+        Paths::InProjectOrAbsolute if climbs && !path.is_absolute() => Err(format!(
+            "{text:?} has a .. in it; a relative path is a directory in the project: give an \
+             absolute path for a directory elsewhere"
+        )),
+        Paths::InProject(_) | Paths::InProjectOrAbsolute => Ok(()),
+    }
 }
 
 /// Lay a table of bindings over `into`: each name is checked, a relative
@@ -703,14 +768,9 @@ pub fn bind(
             Place::parse_any(text, None)
                 .map_err(|error| refused(format!("place {name}: {error}")))?;
             text.to_owned()
-        } else if paths == Paths::InProject {
-            // A committed table is shared by every checkout, so it names
-            // a directory in the project and no machine's path.
-
-            Place::parse_any(text, Some(base))
-                .map_err(|error| refused(format!("place {name}: {error}")))?;
-            normal(&base.join(text)).display().to_string()
         } else {
+            check_path(name, text, paths)
+                .map_err(|error| refused(format!("place {name}: {error}")))?;
             normal(&base.join(text)).display().to_string()
         };
 
@@ -1310,7 +1370,7 @@ mod tests {
             &bindings("datasets = 'sample'"),
             Path::new("/checkout"),
             "[tool.muru.run.places]",
-            Paths::InProject,
+            Paths::InProject(Committed::Run),
         )
         .unwrap();
         let named = resolve(&bound).unwrap();
@@ -1436,7 +1496,7 @@ mod tests {
             &bindings("datasets = '/srv/d'"),
             Path::new("/checkout"),
             "[tool.muru.run.places]",
-            Paths::InProject,
+            Paths::InProject(Committed::Run),
         )
         .unwrap_err();
         assert!(
@@ -1445,6 +1505,45 @@ mod tests {
             ),
             "{refused}"
         );
+
+        // Issue 1159: the daemon's own files take anything, a relative
+        // path from the file's directory, and a place reference is kept
+        // under every check.
+
+        for (text, value) in [
+            ("out", "/etc/muru/out"),
+            ("../out", "/etc/out"),
+            ("sub/../out", "/etc/muru/out"),
+            ("/srv/out", "/srv/out"),
+            ("other:sub", "other:sub"),
+            ("./x:y", "/etc/muru/x:y"),
+        ] {
+            let mut bound = Bindings::new();
+            bind(
+                &mut bound,
+                &bindings(&format!("datasets = '{text}'")),
+                Path::new("/etc/muru"),
+                "[places]",
+                Paths::Any,
+            )
+            .unwrap();
+            assert_eq!(bound["datasets"].value, value, "{text}");
+        }
+
+        for paths in [
+            Paths::InProject(Committed::Serve),
+            Paths::InProjectOrAbsolute,
+        ] {
+            let refused = bind(
+                &mut Bindings::new(),
+                &bindings("datasets = 'other:../sub'"),
+                Path::new("/checkout"),
+                "--place",
+                paths,
+            )
+            .unwrap_err();
+            assert!(refused.contains("what follows the prefix"), "{refused}");
+        }
 
         // A default is never absolute, and a mode is permission bits.
 

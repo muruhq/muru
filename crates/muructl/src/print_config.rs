@@ -19,6 +19,28 @@ pub struct Row {
     source: String,
 }
 
+/// Issue 1170: a path the command reads for the project, as the report
+/// shows it. A relative one is shown as the absolute path it names, from
+/// `base`, so the reader need not know the rule or the directory. None
+/// of these settings takes a place reference: those are in the tables
+/// the report leaves to the file, and the place lines resolve them.
+fn shown(text: &str, base: &std::path::Path) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+
+    base.join(text).display().to_string()
+}
+
+/// A `python` value as the report shows it (issue 1170): a path as the
+/// absolute path it names, and a request as written.
+fn shown_python(text: &str, project: &std::path::Path) -> String {
+    match muru_provision::Python::parse(text, project) {
+        muru_provision::Python::Path(path) => path.display().to_string(),
+        muru_provision::Python::Request(_) => text.to_owned(),
+    }
+}
+
 /// The settings a run or a serve uses, as its report sets them out: the
 /// application's own, then the command's table.
 pub struct Settings {
@@ -465,7 +487,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(python) = args.python.as_ref().or(resolved.python.as_ref()) {
         top.push(Row::new(
             "python",
-            python,
+            shown_python(python, &resolved.project),
             app(args.python.is_some(), "python"),
         ));
     }
@@ -511,6 +533,11 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         run(args.reload || args.no_reload, "reload")
     };
 
+    // Issue 1170: a path of the project's is shown as the directory or
+    // file it names.
+
+    let path = |path: &std::path::Path| shown(&path.display().to_string(), &resolved.project);
+
     let mut rows = vec![
         Row::new(
             "port",
@@ -540,7 +567,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(certificate) = &serving.tls_cert {
         rows.push(Row::new(
             "tls_cert",
-            certificate.display().to_string(),
+            path(certificate),
             run(args.tls_cert.is_some(), "tls_cert"),
         ));
     }
@@ -548,7 +575,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(key) = &serving.tls_key {
         rows.push(Row::new(
             "tls_key",
-            key.display().to_string(),
+            path(key),
             run(args.tls_key.is_some(), "tls_key"),
         ));
     }
@@ -564,7 +591,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(file) = &serving.env_file {
         rows.push(Row::new(
             "env_file",
-            file.display().to_string(),
+            path(file),
             run(args.env_file.is_some(), "env_file"),
         ));
     }
@@ -572,7 +599,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(dir) = &serving.data_dir {
         rows.push(Row::new(
             "data_dir",
-            dir.display().to_string(),
+            path(dir),
             run(args.data_dir.is_some(), "data_dir"),
         ));
     }
@@ -597,10 +624,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     rows.push(Row::new("reload", serving.reload, reload));
 
     let paths = |paths: &[std::path::PathBuf]| -> Vec<String> {
-        paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect()
+        paths.iter().map(|dir| path(dir)).collect()
     };
 
     if !serving.reload_dirs.is_empty() {
@@ -636,7 +660,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     if let Some(file) = &serving.access_log_file {
         rows.push(Row::new(
             "access_log_file",
-            file.display().to_string(),
+            path(file),
             run(args.access_log_file.is_some(), "access_log_file"),
         ));
     }
@@ -748,15 +772,26 @@ fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
         .named
         .iter()
         .map(|(name, place)| {
-            let from = resolved
-                .given
-                .places
-                .get(name)
-                .map_or("its default in [tool.muru.places]", |bound| {
-                    bound.origin.as_str()
-                });
+            let bound = resolved.given.places.get(name);
+            let from = bound.map_or("its default in [tool.muru.places]", |bound| {
+                bound.origin.as_str()
+            });
 
-            format!("place {name} is {} ({from}).", place.path.display())
+            // Issue 1170: a place written as a reference keeps it beside
+            // the directory, so what it is anchored to stays in view.
+
+            let declared = &resolved.layers.table["places"][name.as_str()];
+
+            let written = bound
+                .map(|bound| bound.value.as_str())
+                .or_else(|| declared.as_str().or_else(|| declared["default"].as_str()));
+
+            let anchor = written
+                .filter(|text| muru_config::places::reference(text).is_some())
+                .map(|text| format!("; as {text}"))
+                .unwrap_or_default();
+
+            format!("place {name} is {} ({from}{anchor}).", place.path.display())
         })
         .chain(resolved.places.vars.iter().map(|(name, value)| {
             // Issue 1042: each var, with the table or the option that
@@ -843,6 +878,38 @@ pub struct Serve {
 /// the serve table of the project's settings over the defaults.
 pub fn for_serve(resolved: &crate::Resolved, serve: Serve) -> String {
     render(&serve_settings(resolved, serve))
+}
+
+/// Issue 1170: the paths of serve's table as the directories they name.
+/// The interpreter, the data directory and the static directory are the
+/// project's when relative, and a relative media or uploads part is the
+/// data directory's.
+fn serve_paths(mut rows: Vec<Row>, project: &std::path::Path) -> Vec<Row> {
+    let text = |row: &Row| row.value.as_str().map(str::to_owned);
+
+    for row in &mut rows {
+        let Some(written) = text(row) else {
+            continue;
+        };
+
+        match row.key {
+            "python" => row.value = shown_python(&written, project).into(),
+            "data_dir" | "static_dir" => row.value = shown(&written, project).into(),
+            _ => {}
+        }
+    }
+
+    let data = rows.iter().find(|row| row.key == "data_dir").and_then(text);
+
+    if let Some(data) = data {
+        for row in &mut rows {
+            if let ("media_dir" | "uploads_dir", Some(written)) = (row.key, text(row)) {
+                row.value = shown(&written, std::path::Path::new(&data)).into();
+            }
+        }
+    }
+
+    rows
 }
 
 /// The settings a `muructl serve` uses, each with where it came from.
@@ -952,7 +1019,7 @@ pub fn serve_settings(resolved: &crate::Resolved, serve: Serve) -> Settings {
         notes,
         top,
         section: "serve",
-        rows: serve.rows,
+        rows: serve_paths(serve.rows, &resolved.project),
         trailer,
     }
 }

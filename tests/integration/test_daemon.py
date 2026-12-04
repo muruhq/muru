@@ -520,18 +520,20 @@ def test_detached_daemon_leaves_traffic_flowing_and_is_readopted(tmp_path: Path)
     assert ours and not support.still_running(ours), ours
 
 
-def test_a_relative_interpreter_path_is_resolved_where_the_command_runs(
+def test_a_relative_interpreter_path_is_the_sources_and_absolute_for_the_daemon(
     daemon: Daemon,
 ) -> None:
-    # The daemon starts the host elsewhere, so a path relative to the
-    # shell is made absolute by the client; a bare name stays a command.
+    # The daemon starts the host elsewhere, so a relative path is made
+    # absolute by the client: against the source, as --python is the
+    # project's on every other command (issue 1165), whichever directory
+    # the command runs in. A bare name stays a command.
 
-    relative = os.path.relpath(sys.executable)
+    relative = os.path.relpath(sys.executable, SHOP)
     assert not os.path.isabs(relative) and os.sep in relative
     deployed = daemon.muructl("deploy", "shop", str(SHOP), "--python", relative)
     assert deployed.stdout.strip() == "muru: release shop@r1 is ready and serving"
     inspected = daemon.muructl("debug", "inspect", "shop").stdout
-    assert f"at {os.path.abspath(relative)}," in inspected, inspected
+    assert f"at {os.path.normpath(SHOP / relative)}," in inspected, inspected
 
 
 def test_daemon_stop_gives_up_on_a_silent_socket(tmp_path: Path) -> None:

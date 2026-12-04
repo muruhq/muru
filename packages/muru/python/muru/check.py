@@ -91,8 +91,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.chdir:
-        os.chdir(args.chdir)
-        sys.path.insert(0, args.chdir)
+        # Issue 1156: the directory is made absolute before the move, so
+        # that the entry on the module search path still names it after.
+
+        directory = os.path.abspath(args.chdir)
+        os.chdir(directory)
+        sys.path.insert(0, directory)
 
     report: dict[str, Any] = {
         "ok": True,

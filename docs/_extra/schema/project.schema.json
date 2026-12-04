@@ -444,7 +444,7 @@
           "type": "string"
         },
         "file": {
-          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute.",
+          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included.",
           "type": "string"
         },
         "path": {
@@ -1598,16 +1598,6 @@
           "description": "The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find.",
           "type": "string",
           "x-default": "found at start"
-        },
-        "run_dir": {
-          "default": "/run/muru",
-          "description": "Where everything written at run time goes.",
-          "type": "string"
-        },
-        "runtime_dir": {
-          "default": "/opt/muru",
-          "description": "Where the image holds the runtime library.",
-          "type": "string"
         },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",

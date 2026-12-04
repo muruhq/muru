@@ -1970,7 +1970,9 @@ pub struct Daemon {
 #[serde(deny_unknown_fields)]
 pub struct Tools {
     /// The uv to run, in place of the lookup order (`MURU_UV`, a uv
-    /// beside muructl, uv on PATH).
+    /// beside muructl, uv on PATH). A relative path with a directory in
+    /// it is taken from the file's directory; a name alone is looked up
+    /// on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv: Option<String>,
     /// The uv versions accepted, as a specifier such as `>=0.9`; the
@@ -1979,7 +1981,7 @@ pub struct Tools {
     pub uv_version: Option<String>,
     /// A `uv.toml` passed to builds as their configuration file, for
     /// mirrors and TLS settings; the project's own `[tool.uv]` still
-    /// applies.
+    /// applies. A relative path is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_config: Option<String>,
     /// Whether a Python the node lacks is downloaded for a release that
@@ -1988,7 +1990,8 @@ pub struct Tools {
     #[schemars(extend("default" = "automatic"))]
     pub python_downloads: Option<PythonDownloads>,
     /// Where managed interpreters go; a shared read-only directory for
-    /// several daemons.
+    /// several daemons. A relative path is taken from the file's
+    /// directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`python` in the state directory"))]
     pub python_install_dir: Option<String>,
@@ -1997,7 +2000,8 @@ pub struct Tools {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub offline: Option<bool>,
-    /// A local directory of wheels for the runtime library.
+    /// A local directory of wheels for the runtime library. A relative
+    /// path is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`MURU_WHEEL_DIR`, when set"))]
     pub wheel_dir: Option<String>,
@@ -2053,7 +2057,8 @@ pub struct SecretStore {
     #[serde(default)]
     pub kind: String,
     /// For a file store, the directory; the daemon's secrets directory
-    /// under the store's name otherwise.
+    /// under the store's name otherwise. A relative path is taken from
+    /// the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`secrets/NAME` in the state directory"))]
     pub path: Option<String>,
@@ -2349,7 +2354,8 @@ pub struct OverlayWebhook {
     /// The key requests are signed with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// A file holding the key, in place of `secret`.
+    /// A file holding the key, in place of `secret`. A relative path
+    /// is taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
 }
@@ -2370,7 +2376,8 @@ pub struct EventSink {
     /// The key deliveries are signed with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// A file holding the key, instead of `secret`.
+    /// A file holding the key, instead of `secret`. A relative path is
+    /// taken from the file's directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<String>,
     /// Event types delivered, as patterns such as `release.*`; every
@@ -5134,8 +5141,8 @@ pub struct ErrorPage {
     /// A relative path is taken from the source directory for a
     /// release's own page (in `[tool.muru]`, `muru.toml` or the
     /// release's table), and from the file's directory for any other
-    /// page in a file `muructl apply` reads; in the daemon's own file
-    /// the path is absolute.
+    /// page in a file `muructl apply` reads, the daemon's own file
+    /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// A MiniJinja template the edge renders for each error, such as
@@ -7994,6 +8001,23 @@ impl RunSettings {
     }
 }
 
+/// What a serve table with a `run_dir` key is told (issue 1169).
+pub const NO_RUN_DIR_KEY: &str = "run_dir is not a key of the serve table: the run directory is \
+     set with --run-dir, MURU_SERVE_RUN_DIR or MURU_RUN_DIR where muructl serve is started";
+
+/// What a serve table with a `runtime_dir` key is told (issue 1169).
+pub const NO_RUNTIME_DIR_KEY: &str = "runtime_dir is not a key of the serve table: the runtime \
+     directory is set with --runtime-dir or MURU_SERVE_RUNTIME_DIR where muructl serve is \
+     started, and is otherwise the one the build record names";
+
+fn no_run_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_RUN_DIR_KEY))
+}
+
+fn no_runtime_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_RUNTIME_DIR_KEY))
+}
+
 /// The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the
 /// file `muructl serve --config` names in its place): how `muructl serve`
 /// runs the application in a container (section 13.9). A key is a flag of the command in snake
@@ -8130,14 +8154,16 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "found at start"))]
     pub python: Option<String>,
-    /// Where everything written at run time goes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "/run/muru"))]
-    pub run_dir: Option<String>,
-    /// Where the image holds the runtime library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "/opt/muru"))]
-    pub runtime_dir: Option<String>,
+    /// Not a key (issue 1169): the run and runtime directories are where
+    /// one process runs, not what the application is. A file that has
+    /// either is told what sets it.
+    #[serde(default, skip_serializing, deserialize_with = "no_run_dir")]
+    #[schemars(skip)]
+    pub run_dir: (),
+    /// Not a key, as `run_dir` is not.
+    #[serde(default, skip_serializing, deserialize_with = "no_runtime_dir")]
+    #[schemars(skip)]
+    pub runtime_dir: (),
     /// The application's data directory, normally a mounted volume, which
     /// must exist and be writable; its media and uploads parts are made in
     /// it. With none, the application is given no data directory.
@@ -10750,6 +10776,25 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         std::fs::remove_file(dir.join("muru.toml")).unwrap();
         assert_eq!(passed_over(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_serve_table_has_no_run_or_runtime_directory() {
+        // Issue 1169: each is refused with what does set it.
+
+        for (key, said) in [
+            ("run_dir", NO_RUN_DIR_KEY),
+            ("runtime_dir", NO_RUNTIME_DIR_KEY),
+        ] {
+            let refused = toml::from_str::<ServeSettings>(&format!("{key} = '/somewhere'\n"))
+                .expect_err("refused")
+                .to_string();
+            assert!(refused.contains(said), "{refused}");
+        }
+
+        let table: ServeSettings = toml::from_str("data_dir = '/data'\n").expect("valid");
+        let written = toml::to_string(&table).expect("written");
+        assert_eq!(written, "data_dir = \"/data\"\n");
     }
 
     #[test]

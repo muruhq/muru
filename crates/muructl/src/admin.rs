@@ -5072,7 +5072,8 @@ pub struct ReleaseArgs {
 
     /// The interpreter: a path, or a version request such as 3.13 that
     /// the daemon resolves with uv (default: the source's .venv, else
-    /// its own request).
+    /// its own request). A relative path with a directory in it is the
+    /// source's.
     #[arg(long)]
     pub(crate) python: Option<PathBuf>,
 
@@ -5219,8 +5220,9 @@ pub struct ReleaseArgs {
     pub(crate) liveness: Vec<(String, String)>,
 
     /// A directory a path in an X-Muru-Sendfile response header must lie
-    /// in for the file to be served, relative to the source unless
-    /// absolute; repeatable (default the table's).
+    /// in for the file to be served: source:SUBDIR or relative for a
+    /// directory in the source, or a place such as media:; repeatable
+    /// (default the table's).
     #[arg(long = "sendfile-root", value_name = "DIR")]
     pub(crate) sendfile_roots: Vec<String>,
 
@@ -5649,6 +5651,9 @@ fn parse_host_timeout(text: &str) -> Result<(String, Duration), String> {
 /// An interpreter as the daemon should see it: a path with a directory in
 /// it is made absolute against `base` (else the working directory), since
 /// the daemon runs elsewhere; a bare command name is left for the PATH.
+/// For `muructl deploy` the base is the source (issue 1165), as `--python`
+/// on every other command and `python` in the project's table are the
+/// project's; for a file `muructl apply` reads it is the file's directory.
 fn absolute_interpreter(python: &Path, base: Option<&Path>) -> String {
     if python.is_absolute() || python.components().count() < 2 {
         return python.display().to_string();
@@ -5852,7 +5857,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         .settings
         .python
         .as_deref()
-        .map(|path| absolute_interpreter(path, None))
+        .map(|path| absolute_interpreter(path, Some(&source)))
         .unwrap_or_default();
 
     let request = pb::DeployRequest {
@@ -14482,7 +14487,14 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let mut document: muru_config::Document =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+
+    // Issue 1161: a relative path in the file is taken from its
+    // directory, as the daemon takes it.
+
+    muru_controller::settings::absolute_paths(&mut document, path);
+    Ok(document)
 }
 
 #[cfg(test)]

@@ -390,11 +390,13 @@ pub struct BuildArgs {
     #[arg(long, value_name = "DIR")]
     target: Option<PathBuf>,
 
-    /// Where the runtime library goes (default: the user cache).
+    /// Where the runtime library goes, a relative path taken from the
+    /// working directory (default: the user cache).
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// The interpreter: a path, or a version request such as 3.13.
+    /// The interpreter: a path (a relative one with a directory in it is
+    /// the project's), or a version request such as 3.13.
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 

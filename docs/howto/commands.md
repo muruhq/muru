@@ -585,7 +585,7 @@ Where the command runs depends on what is running:
 | The project | `--chdir`, `MURU_SERVE_CHDIR`, the current directory |
 | The project's settings | The file `--config` or `MURU_SERVE_CONFIG` names, as [`muructl serve` takes it](containers.md#a-settings-file-from-outside-the-image); else the `muru.toml` or `pyproject.toml` in the project |
 | The interpreter | `--python`, `MURU_SERVE_PYTHON`, `python` in the settings' serve table, `python` in the settings, the active virtual environment, the project's `.venv`, `/app/.venv`, `python3` on `PATH` |
-| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir`, `MURU_SERVE_RUNTIME_DIR` or the serve table's `runtime_dir` names; else the directory the environment's [build record](#the-places-of-a-command-muructl-runs-itself) names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
+| The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir` or `MURU_SERVE_RUNTIME_DIR` names; else the directory the environment's [build record](#the-places-of-a-command-muructl-runs-itself) names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
 
 A Job and a Deployment made from one image, with the same environment
 variables, so find the same settings, interpreter and library. No environment is

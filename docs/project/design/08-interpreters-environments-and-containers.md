@@ -150,7 +150,7 @@ The runtime library is Muru's, not the application's (ADR 0037). muructl puts th
 
 - muructl[uv] is an optional extra that installs uv beside muructl. uv tool install muructl uses the uv already present. uv tool install never exposes executables of dependencies, so the extra cannot shadow a user's uv.
 
-- Lookup order: tools.uv in daemon configuration, MURU_UV, a uv beside muructl, uv on PATH (ADR 0057). `uv --version` is read once at daemon start and once per `muructl run`, and features that need a newer uv are reported, not assumed.
+- Lookup order: tools.uv in daemon configuration, MURU_UV, a uv beside muructl, uv on PATH (ADR 0057). A relative MURU_UV with a directory in it is made absolute when it is read, from the directory the command runs in, since uv is run from there for some calls and from the project for the build; a value with no directory in it stays a name looked up on PATH (issue 1163). `uv --version` is read once at daemon start and once per `muructl run`, and features that need a newer uv are reported, not assumed.
 
 - **Development uses the developer's uv as it is.** `muructl run` and `muructl build` set no cache, install directory or configuration variables, so the laptop has one set of Pythons and one cache, and the developer's mirrors and indexes apply.
 

@@ -352,6 +352,17 @@ def test_a_rendered_release_is_applied_held_and_a_deploy_is_planned(
     layers = {setting["key"]: setting["layer"] for setting in as_json["settings"]}
     assert layers["threads"] == "[tool.muru]" and layers["sync_threads"] == "default"
 
+    # Issue 1165: a relative --python with a directory in it is the
+    # source's, whichever directory the command runs in.
+
+    relative = daemon.muructl(
+        "deploy", "shop", SHOP.name, "--python", "absent/bin/python", "--dry-run", "--json",
+        cwd=SHOP.parent, check=False,
+    )  # fmt: skip
+    assert str(SHOP / "absent" / "bin" / "python") in relative.stdout + relative.stderr, (
+        relative.stdout + relative.stderr
+    )
+
     # What would refuse the deploy is said, with exit code 1.
 
     refused = daemon.muructl(

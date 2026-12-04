@@ -292,24 +292,28 @@ pub fn run(
 /// settings `muructl run` and `muructl serve` take for the same thing.
 #[derive(Debug, Clone, Default, Args)]
 pub struct ProjectArgs {
-    /// The project directory, when no application is named (default:
+    /// The project directory, when no application is named; a relative
+    /// path is taken from the directory the command runs in (default:
     /// MURU_SERVE_CHDIR, else the current directory).
     #[arg(long, value_name = "DIR")]
     pub chdir: Option<PathBuf>,
 
     /// A project settings file used in place of the pyproject.toml or
     /// muru.toml beside the code, as muructl serve takes it (also
-    /// MURU_SERVE_CONFIG).
+    /// MURU_SERVE_CONFIG); a relative path is taken from the directory
+    /// the command runs in.
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// The interpreter a command run on its own uses (default: as
-    /// muructl serve and muructl run find it).
+    /// The interpreter a command run on its own uses; a relative path
+    /// with a directory in it is the project's (default: as muructl
+    /// serve and muructl run find it).
     #[arg(long, value_name = "PATH or VERSION")]
     pub python: Option<String>,
 
     /// Where the image holds the runtime library, for a command run on
-    /// its own (default: /opt/muru when it holds one).
+    /// its own; a relative path is taken from the directory the command
+    /// runs in (default: /opt/muru when it holds one).
     #[arg(long, value_name = "DIR")]
     pub runtime_dir: Option<PathBuf>,
 }
@@ -946,11 +950,8 @@ mod tests {
         // table's named places and its clean environment settings.
 
         let volume = tempfile::tempdir().unwrap();
-        let datasets = tempfile::tempdir().unwrap();
-        let dir = project(&format!(
-            "[places]\ndatasets = {{}}\n[serve.places]\ndatasets = '{}'\n",
-            datasets.path().display()
-        ));
+        let dir = project("[places]\ndatasets = {}\n[serve.places]\ndatasets = 'sets'\n");
+        std::fs::create_dir(dir.path().join("sets")).unwrap();
         let table = muru_config::load_settings(dir.path(), None)
             .unwrap()
             .unwrap()
@@ -964,7 +965,7 @@ mod tests {
             Some(&*dir.path().join("staticfiles"))
         );
         assert!(!dir.path().join("staticfiles").exists());
-        assert_eq!(places.named["datasets"].path, datasets.path());
+        assert_eq!(places.named["datasets"].path, dir.path().join("sets"));
         assert_eq!(base, None);
 
         let named = crate::serve::ServeWay {

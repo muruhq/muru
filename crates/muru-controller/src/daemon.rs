@@ -4020,7 +4020,8 @@ pub fn proxy_message(proxy: &muru_config::Proxy) -> pb::Proxy {
 }
 
 /// The node-wide error pages and override as the snapshot carries them
-/// (section 4.12), checked; a page file must be an absolute path.
+/// (section 4.12), checked; a page file is absolute by now, a relative
+/// one having been taken from the file's directory (issue 1161).
 pub(crate) fn error_tables_message(
     pages: &std::collections::BTreeMap<String, muru_config::ErrorPage>,
     override_: Option<&muru_config::ErrorOverride>,
