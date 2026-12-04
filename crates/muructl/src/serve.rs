@@ -596,6 +596,9 @@ pub struct Mode {
     /// What named the runtime directory, when something did rather than
     /// the default: a setting, or the environment's build record.
     pub runtime_dir_from: Option<String>,
+    /// What named the interpreter, when it was not the flag: the
+    /// variable, the serve table, or the image's environment.
+    pub python_from: Option<String>,
     /// Lines as JSON objects.
     pub json: bool,
     /// The spool's quota in bytes, under the limits read at start.
@@ -622,6 +625,18 @@ pub struct Mode {
 }
 
 impl Mode {
+    /// The line naming the interpreter serve found (issue 1170), with
+    /// what named it: the run beneath is given every setting as
+    /// `--python`, which is the flag only when the flag was typed.
+    pub fn interpreter(&self, python: &muru_provision::Resolved) -> String {
+        let said = python.describe();
+
+        match &self.python_from {
+            Some(from) => said.replace("from --python", &format!("from {from}")),
+            None => said,
+        }
+    }
+
     /// The container's cgroup directory.
     pub fn cgroup(&self) -> Option<PathBuf> {
         self.limits.as_ref().map(|limits| limits.dir.clone())
@@ -700,11 +715,18 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let result = match prepare(&args, limits.as_ref(), |name| std::env::var(name).ok()) {
         Ok((run_args, mode, layered)) if args.print_config => {
-            crate::resolve_for(&run_args, Some(&mode)).map(|resolved| {
-                print!(
-                    "{}",
-                    crate::print_config::for_serve(&resolved, report(&layered, &mode))
+            // The interpreter is found as the start would find it, so
+            // one serve could not use is refused here in the same words.
+
+            crate::resolve_for(&run_args, Some(&mode)).and_then(|resolved| {
+                let python = crate::interpreter(&run_args, &resolved, false)?;
+                let mut settings = report(&layered, &mode);
+                settings.trailer.insert(
+                    0,
+                    format!("The interpreter is {}.", mode.interpreter(&python)),
                 );
+                print!("{}", crate::print_config::for_serve(&resolved, settings));
+                Ok(())
             })
         }
         Ok((run_args, mode, layered)) => {
@@ -1085,6 +1107,11 @@ fn prepare(
         min_ready,
         run_dir: run_dir.clone(),
         runtime_dir: PathBuf::from(layered.text("runtime_dir").unwrap_or(DEFAULT_RUNTIME_DIR)),
+        python_from: layered
+            .values
+            .get("python")
+            .map(|(_, source)| source.clone())
+            .filter(|source| source != "command line"),
         runtime_dir_from: layered.values.get("runtime_dir").map(|(_, source)| {
             if source == "command line" {
                 "--runtime-dir".to_owned()
@@ -1240,6 +1267,10 @@ fn prepare(
     // the places muructl run looks, when nothing nearer names one.
 
     if let Some(python) = python_setting(&layered, &project, &read) {
+        if layered.text("python").is_none() {
+            mode.python_from = Some("the image's /app/.venv".to_owned());
+        }
+
         argv.extend(["--python".to_owned(), python]);
     }
 

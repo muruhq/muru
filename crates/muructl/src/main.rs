@@ -5241,7 +5241,10 @@ async fn run_with(
             | muru_provision::Chosen::ActiveVirtualenv
             | muru_provision::Chosen::ProjectVirtualenv
     ) {
-        muru_common::muru_println!("{}", python.describe());
+        match &serve {
+            Some(mode) => muru_common::muru_println!("{}", mode.interpreter(&python)),
+            None => muru_common::muru_println!("{}", python.describe()),
+        }
     }
 
     // Section 8.3: the runtime library, from the environment when it

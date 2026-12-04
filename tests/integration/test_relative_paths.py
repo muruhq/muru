@@ -322,10 +322,17 @@ def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: 
     ):
         assert line in ran.stdout, ran.stdout
 
+    # Serve names the interpreter it found, and what named it.
+
+    (here / "venv" / "bin").mkdir(parents=True)
+    (here / "venv" / "bin" / "python").symlink_to(sys.executable)
     served = run(
-        project, "serve", "--chdir", "proj", "--python", "venv/bin/python", "--print-config"
-    )
+        project, "serve", "--chdir", "proj", "--print-config",
+        env={"MURU_SERVE_PYTHON": "venv/bin/python"},
+    )  # fmt: skip
     assert served.returncode == 0, served.stdout + served.stderr
+    assert "# The interpreter is Python " in served.stdout, served.stdout
+    assert "(from MURU_SERVE_PYTHON)." in served.stdout, served.stdout
 
     for line in (
         f'python = "{here / "venv" / "bin" / "python"}"',

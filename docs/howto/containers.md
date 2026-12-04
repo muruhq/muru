@@ -268,9 +268,13 @@ listen = "0.0.0.0:8080"                 # default
 access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.toml
 ...
 
+# The interpreter is Python 3.13.2 (cp313) at /app/.venv/bin/python (from the image's /app/.venv).
 # The run directory is /run/muru (default).
 # The runtime directory is /opt/muru (the build record /app/.venv/muru.build.toml).
 ```
+
+The interpreter is found as a start would find it, and one serve could
+not use is refused here as the start would refuse it.
 
 A relative path serve reads for the project, such as `data_dir`,
 `static_dir` or a `python` path, is shown as the absolute path it names,
