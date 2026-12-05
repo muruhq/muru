@@ -27,6 +27,7 @@ pub async fn serve(
     socket: PathBuf,
     handle: Handle,
     shutdown: oneshot::Receiver<()>,
+    mut retained: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
     // Unix socket paths are limited to about a hundred bytes, which a
     // deep runtime directory can exceed (section 13.8 keeps the defaults
@@ -41,10 +42,27 @@ pub async fn serve(
         )
     })?;
     let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
-    let service = AdminServer::new(Service {
+    let service = Service {
         handle,
         applying: Arc::default(),
+    };
+
+    // Issue 1157: the daemon names an application when one of its
+    // releases has taken all its traffic, and its keep_releases is
+    // applied here, one application at a time, as a prune by hand is.
+
+    let retention = Service {
+        handle: service.handle.clone(),
+        applying: service.applying.clone(),
+    };
+
+    tokio::spawn(async move {
+        while let Some(app) = retained.recv().await {
+            retention.apply_retention(&app).await;
+        }
     });
+
+    let service = AdminServer::new(service);
 
     // The server stops taking connections when told and finishes the
     // responses in flight, so the answer to a Shutdown call is flushed
@@ -3900,6 +3918,16 @@ impl Admin for Service {
             );
             layers.extend(config::route_layers(&self.handle.store, &document, &limits));
             layers.extend(named_layers(&document, &self.handle));
+
+            // Issue 1157: the releases kept of each application, with
+            // where the number is set.
+
+            for name in document.app.keys() {
+                if let Some((keep, layer)) = self.keep_releases(name) {
+                    layers.push(format!("{name}: keep_releases = {keep} ({layer})"));
+                }
+            }
+
             (attributions, layers)
         } else {
             (Vec::new(), Vec::new())
@@ -4214,6 +4242,140 @@ impl Service {
         store
             .mark_settings_deployed(&request.app, &file.path)
             .map_err(internal)
+    }
+
+    /// The releases kept of an application beside the serving and
+    /// rollback ones (issue 1157), with where the number is set: its own
+    /// `keep_releases`, else the daemon's; none when every release is
+    /// kept.
+    fn keep_releases(&self, app: &str) -> Option<(u32, &'static str)> {
+        let own = self
+            .handle
+            .store
+            .app(app)
+            .ok()
+            .and_then(|record| record.settings.keep_releases);
+
+        own.map(|keep| (keep, crate::app_settings::LAYER))
+            .or_else(|| {
+                self.handle
+                    .info
+                    .keep_releases
+                    .read()
+                    .expect("retention poisoned")
+                    .map(|keep| (keep, "daemon configuration"))
+            })
+    }
+
+    /// Issue 1157: prune the application to its `keep_releases`, as
+    /// `muructl release prune --keep` would, and the logs of the
+    /// releases that are gone with them. What was removed is an event
+    /// with the bytes given back, and a prune that fails is a warning
+    /// event and nothing more.
+    async fn apply_retention(&self, app: &str) {
+        let Some((keep, _)) = self.keep_releases(app) else {
+            return;
+        };
+
+        let pruned = Admin::prune_releases(
+            self,
+            Request::new(pb::PruneReleasesRequest {
+                app: app.to_owned(),
+                keep,
+                force: false,
+                keep_logs: false,
+                dry_run: false,
+            }),
+        )
+        .await
+        .map(Response::into_inner);
+
+        let answer = match pruned {
+            Ok(answer) => answer,
+            Err(status) => {
+                self.handle.events.emit(
+                    "release.retention_failed",
+                    app,
+                    "warning",
+                    &format!(
+                        "keep_releases = {keep} was not applied: {}",
+                        status.message()
+                    ),
+                );
+                return;
+            }
+        };
+
+        let removed: Vec<&str> = answer
+            .removed
+            .iter()
+            .filter(|release| release.error.is_empty())
+            .map(|release| release.id.as_str())
+            .collect();
+        let failed: Vec<String> = answer
+            .removed
+            .iter()
+            .filter(|release| !release.error.is_empty())
+            .map(|release| format!("{}: {}", release.id, release.error))
+            .collect();
+
+        if !failed.is_empty() {
+            self.handle.events.emit(
+                "release.retention_failed",
+                app,
+                "warning",
+                &format!(
+                    "keep_releases = {keep} could not remove {}",
+                    failed.join("; ")
+                ),
+            );
+        }
+
+        if removed.is_empty() {
+            return;
+        }
+
+        // The logs of releases that are gone, these and any removed
+        // before, with their archives.
+
+        let logs = Admin::prune_logs(
+            self,
+            Request::new(pb::PruneLogsRequest {
+                keep: None,
+                older_than_s: 0,
+                orphaned: true,
+                dry_run: false,
+            }),
+        )
+        .await
+        .map(Response::into_inner);
+
+        let logs_freed = match logs {
+            Ok(logs) => logs.freed,
+            Err(status) => {
+                self.handle.events.emit(
+                    "release.retention_failed",
+                    app,
+                    "warning",
+                    &format!(
+                        "the logs of releases that are gone were not removed: {}",
+                        status.message()
+                    ),
+                );
+                0
+            }
+        };
+
+        self.handle.events.emit(
+            "release.retention",
+            app,
+            "notice",
+            &format!(
+                "keep_releases = {keep}: removed {}, freeing {}",
+                removed.join(", "),
+                muru_config::format_size_approx(answer.freed + logs_freed)
+            ),
+        );
     }
 
     /// What the plan's deploys and promotions would do beyond starting

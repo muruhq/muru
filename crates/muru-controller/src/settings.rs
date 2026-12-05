@@ -98,6 +98,10 @@ pub struct NodeSettings {
     /// `[daemon] keep_command_runs`: how many ended runs of each command
     /// are kept (issue 688).
     pub keep_command_runs: usize,
+    /// `[daemon] keep_releases`: how many releases of an application
+    /// that sets none of its own are kept beside the serving and
+    /// rollback ones (issue 1157); none when every release is kept.
+    pub keep_releases: Option<u32>,
     /// The node's budget (section 7.4).
     pub budget: crate::budget::Budget,
     /// The `[tools]` table (section 8.4): uv and interpreter installs.
@@ -290,6 +294,7 @@ impl NodeSettings {
             places: places_from(document, path)?,
             vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
+            keep_releases: daemon.and_then(|table| table.keep_releases),
             budget,
             tools: document.tools.clone().unwrap_or_default(),
             proxy,

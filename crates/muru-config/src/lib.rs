@@ -2231,6 +2231,15 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 20))]
     pub keep_command_runs: Option<u32>,
+    /// How many of an application's releases are kept beside the one
+    /// that serves and the one a rollback restores, for every
+    /// application that sets no `keep_releases` of its own. After a
+    /// release takes all of an application's traffic the daemon removes
+    /// the older ones, as `muructl release prune --keep` does, with
+    /// their logs. Unset, nothing is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "every release is kept"))]
+    pub keep_releases: Option<u32>,
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how
@@ -7267,6 +7276,14 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the source's, else 0"))]
     pub max_unavailable: Option<u32>,
+    /// How many of the application's releases are kept beside the one
+    /// that serves and the one a rollback restores. After a release
+    /// takes all of the application's traffic the daemon removes the
+    /// older ones, as `muructl release prune --keep` does, with their
+    /// logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the daemon's keep_releases, else every release is kept"))]
+    pub keep_releases: Option<u32>,
     /// The host's timeouts for every release, each over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<HostTimeouts>,
@@ -7444,6 +7461,7 @@ impl App {
             max_lifetime,
             max_surge,
             max_unavailable,
+            keep_releases,
             timeouts,
             memory,
             service,
@@ -7472,6 +7490,7 @@ impl App {
             || max_lifetime.is_some()
             || max_surge.is_some()
             || max_unavailable.is_some()
+            || keep_releases.is_some()
             || timeouts.is_some()
             || memory.is_some()
             || !service.is_empty()
@@ -7506,6 +7525,7 @@ impl App {
             max_lifetime,
             max_surge,
             max_unavailable,
+            keep_releases,
             timeouts,
             memory,
             service,
@@ -7534,6 +7554,7 @@ impl App {
         self.max_lifetime = max_lifetime;
         self.max_surge = max_surge;
         self.max_unavailable = max_unavailable;
+        self.keep_releases = keep_releases;
         self.timeouts = timeouts;
         self.memory = memory;
         self.service = service;

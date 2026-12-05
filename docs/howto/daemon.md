@@ -264,6 +264,8 @@ creates it, so they can be in place before its first release.
 `muructl app set` takes the deploy flags for the variables and secrets,
 `--processes`, `--threads`, `--sync-threads`, `--concurrency`,
 `--max-requests`, `--max-lifetime`, `--max-surge`, `--max-unavailable`,
+`--keep-releases` (how many old releases the daemon keeps, see
+[disk space](disk-space.md#keeping-a-set-number-of-releases)),
 `--timeout NAME=DURATION` and `--memory KEY=VALUE`, and `--replace`
 removes the settings not given. `--limit KEY=VALUE` sets one of the
 application's [caps](timeouts.md#the-operators-caps) on what its
@@ -300,6 +302,7 @@ deployment = "shop"
 
 [app.shop]
 processes = 4
+keep_releases = 5
 
 [app.shop.env]
 SHOP_DATABASE = "postgres://db/shop"

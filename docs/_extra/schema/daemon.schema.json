@@ -280,6 +280,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "keep_releases": {
+          "description": "How many of an application's releases are kept beside the one that serves and the one a rollback restores, for every application that sets no `keep_releases` of its own. After a release takes all of an application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. Unset, nothing is removed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "every release is kept"
+        },
         "pass_env": {
           "description": "Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them.",
           "items": {

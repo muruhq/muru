@@ -1208,6 +1208,10 @@ pub struct Info {
     /// release's own (`[logging.python]`, section 11.4), as a reload may
     /// change them.
     pub python_logging: std::sync::RwLock<muru_config::PythonLogging>,
+    /// `[daemon] keep_releases`, the releases kept of an application
+    /// that sets none of its own (issue 1157), as a reload may change
+    /// it.
+    pub keep_releases: std::sync::RwLock<Option<u32>>,
     /// WebSockets open by application and release, from the edge's
     /// metrics as last sampled.
     pub websockets: std::sync::Mutex<HashMap<(String, String), u64>>,
@@ -2306,6 +2310,10 @@ struct Daemon {
     /// command's it keeps.
     runs: crate::runs::Runs,
     keep_command_runs: usize,
+    /// Where an application is named once one of its releases has taken
+    /// all its traffic, or has stopped, for its `keep_releases` to be
+    /// applied (issue 1157).
+    retention: mpsc::UnboundedSender<String>,
     /// The listeners' h2c policies, for every snapshot (section 6.13).
     h2c: Vec<pb::H2cPolicy>,
     /// The listeners' own limits, for every snapshot (section 4.18).
@@ -2697,6 +2705,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         dashboard_sessions: dashboard_sessions.clone(),
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
+        keep_releases: std::sync::RwLock::new(settings.keep_releases),
         interfaces: Interfaces::default(),
         websockets: std::sync::Mutex::new(HashMap::new()),
         process_figures: crate::processes::Live::default(),
@@ -2820,7 +2829,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    let api = match crate::api::serve(socket.clone(), handle, api_stopped).await {
+    let (retention, retained) = mpsc::unbounded_channel();
+
+    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained).await {
         Ok(api) => api,
         Err(error) => {
             remove_pid_file(&locations);
@@ -2914,6 +2925,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         detours_checked: Instant::now(),
         runs: runs.clone(),
         keep_command_runs: settings.keep_command_runs,
+        retention,
         h2c: settings.h2c.clone(),
         listener_limits: settings.listener_limits.clone(),
         listener_proxies: settings.listener_proxies.clone(),
@@ -5073,6 +5085,20 @@ impl Daemon {
             report.changed("[daemon] keep_command_runs", "as each run ends");
         } else {
             report.unchanged("[daemon] keep_command_runs");
+        }
+
+        // Issue 1157: the node's retention, read at each prune.
+
+        let kept = *self.info.keep_releases.read().expect("retention poisoned");
+
+        if kept != settings.keep_releases {
+            *self.info.keep_releases.write().expect("retention poisoned") = settings.keep_releases;
+            report.changed(
+                "[daemon] keep_releases",
+                "when a release next takes an application's traffic",
+            );
+        } else {
+            report.unchanged("[daemon] keep_releases");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.
@@ -9180,6 +9206,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, &release.id)
             .map_err(|error| error.to_string())
@@ -11681,6 +11708,21 @@ impl Daemon {
     /// Issue 699: a release's processes have stopped, or outlasted the
     /// wait for them: forget its run directory, record it stopped, and
     /// carry out what was waiting on the stop.
+    /// Issue 1157: have the application's `keep_releases` applied, now
+    /// that one of its releases has taken all its traffic or has
+    /// stopped. The prune itself is the API's, as `muructl release
+    /// prune` is; an application with no release serving is left alone.
+    fn retain_releases(&self, app: &str) {
+        let serves = self
+            .store
+            .app(app)
+            .is_ok_and(|record| record.current.is_some());
+
+        if serves {
+            let _ = self.retention.send(app.to_owned());
+        }
+    }
+
     async fn stopped(&mut self, app: &str, id: &str, why: &str, timed_out: bool) {
         let subject = format!("{app}@{id}");
         let Some(stop) = self.stops.remove(&(app.to_owned(), id.to_owned())) else {
@@ -11700,6 +11742,11 @@ impl Daemon {
             };
             self.events
                 .emit("release.stopped", &subject, "info", detail);
+
+            // Issue 1157: a release that was still stopping when the
+            // traffic moved can go now.
+
+            self.retain_releases(app);
         }
 
         for then in stop.waiters {
@@ -12811,6 +12858,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, id)
             .map_err(|error| error.to_string())
@@ -13086,6 +13134,7 @@ impl Daemon {
         committed.snapshot_error = self.push_snapshot().await.err();
 
         for (app, id, previous) in committed.promoted.clone() {
+            self.retain_releases(&app);
             let subject = format!("{app}@{id}");
             self.mark_ready(&app, &id, "");
 
@@ -15454,6 +15503,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, &previous)
             .map_err(|error| error.to_string())

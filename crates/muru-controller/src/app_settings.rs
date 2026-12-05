@@ -84,6 +84,12 @@ pub struct AppSettings {
     /// releases that serve, from the next snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, u64>,
+    /// How many of the application's releases are kept beside the
+    /// serving and rollback ones (issue 1157), which the daemon prunes
+    /// to after a release takes the traffic. No release's setting
+    /// either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_releases: Option<u32>,
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
@@ -111,7 +117,7 @@ pub const TIMEOUTS: [&str; 9] = [
 ];
 
 /// The keys `unset` takes besides `timeouts.KEY` and `env.NAME`.
-const SCALARS: [&str; 14] = [
+const SCALARS: [&str; 15] = [
     "processes",
     "threads",
     "sync_threads",
@@ -120,6 +126,7 @@ const SCALARS: [&str; 14] = [
     "max_lifetime",
     "max_surge",
     "max_unavailable",
+    "keep_releases",
     "memory.measure",
     "memory.soft_limit",
     "memory.soft_for",
@@ -193,6 +200,7 @@ impl AppSettings {
             max_lifetime_ms: message.max_lifetime_ms,
             max_surge: message.max_surge,
             max_unavailable: message.max_unavailable,
+            keep_releases: message.keep_releases,
             timeouts_ms,
             memory_measure,
             memory_soft_limit: message.memory_soft_limit,
@@ -253,6 +261,7 @@ impl AppSettings {
             max_lifetime_ms: self.max_lifetime_ms,
             max_surge: self.max_surge,
             max_unavailable: self.max_unavailable,
+            keep_releases: self.keep_releases,
             soft_timeout_ms: timeout("soft_timeout"),
             hard_timeout_ms: timeout("hard_timeout"),
             hard_drain_grace_ms: timeout("hard_drain_grace"),
@@ -348,6 +357,7 @@ impl AppSettings {
             max_lifetime_ms: optional_ms(&table.max_lifetime, "max_lifetime")?,
             max_surge: table.max_surge,
             max_unavailable: table.max_unavailable,
+            keep_releases: table.keep_releases,
             timeouts_ms,
             memory_measure: memory.measure,
             memory_soft_limit: optional_bytes(&memory.soft_limit, "memory.soft_limit")?,
@@ -392,6 +402,7 @@ impl AppSettings {
         table.max_lifetime = self.max_lifetime_ms.map(duration);
         table.max_surge = self.max_surge;
         table.max_unavailable = self.max_unavailable;
+        table.keep_releases = self.keep_releases;
         table.timeouts = (!self.timeouts_ms.is_empty()).then(|| muru_config::HostTimeouts {
             soft_timeout: timeout("soft_timeout"),
             hard_timeout: timeout("hard_timeout"),
@@ -524,6 +535,7 @@ impl AppSettings {
             max_lifetime_ms: over.max_lifetime_ms.or(self.max_lifetime_ms),
             max_surge: over.max_surge.or(self.max_surge),
             max_unavailable: over.max_unavailable.or(self.max_unavailable),
+            keep_releases: over.keep_releases.or(self.keep_releases),
             timeouts_ms,
             memory_measure: over.memory_measure.or(self.memory_measure),
             memory_soft_limit: over.memory_soft_limit.or(self.memory_soft_limit),
@@ -644,6 +656,7 @@ impl AppSettings {
             "max_lifetime" => self.max_lifetime_ms = None,
             "max_surge" => self.max_surge = None,
             "max_unavailable" => self.max_unavailable = None,
+            "keep_releases" => self.keep_releases = None,
             "memory.measure" => self.memory_measure = None,
             "memory.soft_limit" => self.memory_soft_limit = None,
             "memory.soft_for" => self.memory_soft_for_ms = None,
@@ -686,6 +699,10 @@ impl AppSettings {
             (
                 "max_unavailable",
                 self.max_unavailable.map(|value| value.to_string()),
+            ),
+            (
+                "keep_releases",
+                self.keep_releases.map(|value| value.to_string()),
             ),
         ]
         .into_iter()

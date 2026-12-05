@@ -30,6 +30,44 @@ says what removing the release would give back, which is less when uv's
 cache also holds its environment's files. A release's source directory is
 not counted.
 
+## Keeping a set number of releases
+
+`keep_releases` has the daemon remove old releases itself. It is the
+number of releases kept beside the one that serves and the one a
+rollback restores. Set in the `[daemon]` table of the daemon's
+configuration file, it holds for every application:
+
+```toml
+[daemon]
+keep_releases = 3
+```
+
+An application's own number stands over the daemon's. It is set with
+`muructl app set shop --keep-releases 5`, or as `keep_releases` in the
+application's table of an applied file or of the
+[`muru.deploy.toml` beside its source](daemon.md#the-file-beside-the-source):
+
+```toml
+[app.shop]
+keep_releases = 5
+```
+
+After a release takes all of an application's traffic, by a deploy, a
+promotion, a rollback or an apply, and again as each release it replaced
+stops, the daemon removes what `muructl release prune --keep N` would,
+and never the releases that command never takes (see
+[removing old releases](#removing-old-releases)). The logs and log
+archives of the removed releases go with them, and so do those of
+releases that were already gone, as `muructl logs prune --orphaned`
+removes them. A `release.retention` event says what was removed and how
+much space it gave back, and a removal that fails is a
+`release.retention_failed` warning event that changes nothing else.
+
+With no `keep_releases` set, the daemon removes no release.
+`muructl deployment show --effective` lists each application's number
+with where it is set, and a change to the daemon's takes effect with
+`muructl daemon reload`.
+
 ## Removing old releases
 
 `muructl release prune` removes old releases of one application, or of

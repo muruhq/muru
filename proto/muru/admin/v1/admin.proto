@@ -834,6 +834,7 @@ message AppSettings {
   optional uint64 memory_check_interval_ms = 21;
   string notice = 22;                        // on a change's answer: what its caller should be told, as that applied files last wrote these settings (issue 936)
   optional uint32 max_surge = 23;            // workers a group may run over its count while workers are swapped
+  optional uint32 keep_releases = 28;        // the releases kept beside the serving and rollback ones, which the daemon prunes to after a release takes the traffic (issue 1157); no release's setting
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
   map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report

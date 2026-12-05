@@ -7551,7 +7551,7 @@ pub enum AppCommand {
 
     /// Remove release settings from the application, by key: processes,
     /// threads, sync_threads, concurrency, max_requests, max_lifetime,
-    /// max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME,
+    /// max_surge, max_unavailable, keep_releases, timeouts.KEY, memory.KEY, env.NAME,
     /// or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
@@ -7610,6 +7610,14 @@ pub struct AppSetArgs {
     /// swapped (default 0).
     #[arg(long, value_name = "N")]
     max_unavailable: Option<u32>,
+
+    /// Releases kept beside the one that serves and the one a rollback
+    /// restores: after a release takes all the traffic the daemon
+    /// removes the older ones with their logs, as release prune --keep
+    /// does (default: the daemon's keep_releases, else every release is
+    /// kept).
+    #[arg(long, value_name = "N")]
+    keep_releases: Option<u32>,
 
     /// A host timeout as NAME=DURATION, as deploy --timeout takes it:
     /// soft, hard, hard_drain_grace, shutdown, websocket_drain_grace,
@@ -7717,6 +7725,7 @@ impl AppSetArgs {
                 .map(|lifetime| lifetime.as_millis() as u64),
             max_surge: self.max_surge,
             max_unavailable: self.max_unavailable,
+            keep_releases: self.keep_releases,
             soft_timeout_ms: timeout("soft"),
             hard_timeout_ms: timeout("hard"),
             hard_drain_grace_ms: timeout("hard_drain_grace"),

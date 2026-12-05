@@ -40,6 +40,13 @@
           "type": "string",
           "x-default": "the user's primary group"
         },
+        "keep_releases": {
+          "description": "How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "the daemon's keep_releases, else every release is kept"
+        },
         "limits": {
           "$ref": "#/$defs/RequestCaps",
           "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
