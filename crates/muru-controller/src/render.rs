@@ -481,7 +481,7 @@ fn workers(
         instances: None,
         readiness: None,
         stop_signal: None,
-        source: Some(source.to_owned()),
+        source: Some(source.into()),
         entrypoint,
         interface: writer.one(
             "interface",
@@ -959,7 +959,7 @@ run = ['python', 'manage.py', 'migrate']
         let rendered = render(&flags(directory.path()), "releases/42", false).unwrap();
         let table = &rendered.table;
 
-        assert_eq!(table.source.as_deref(), Some("releases/42"));
+        assert_eq!(table.source, Some("releases/42".into()));
         assert_eq!(table.processes, Some(4));
         assert_eq!(table.threads, Some(6));
         assert_eq!(table.sync_threads, None);
@@ -1039,7 +1039,7 @@ run = ['python', 'manage.py', 'migrate']
         assert_eq!(
             plain.table,
             ReleaseTable {
-                source: Some(".".to_owned()),
+                source: Some(".".into()),
                 entrypoint: "app:application".to_owned(),
                 ..ReleaseTable::default()
             }

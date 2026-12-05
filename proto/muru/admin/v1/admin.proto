@@ -145,6 +145,12 @@ service Admin {
   // Remove a certificate from the store, refused while a host or listener names it.
   rpc RemoveCertificate(RemoveCertificateRequest) returns (RemoveCertificateResponse);
 
+  // Store a source archive: a plain tar, as muructl source pack writes it, with its SHA-256.
+  // The first message names it; the archive's bytes follow in order.
+  rpc StoreSource(stream StoreSourceRequest) returns (StoredSource);
+  // The sources the daemon holds, each with what it takes and the releases that use it.
+  rpc ListStoredSources(ListStoredSourcesRequest) returns (ListStoredSourcesResponse);
+
   // The daemon's re-creatable data.
   rpc ListCache(ListCacheRequest) returns (ListCacheResponse);
   // Remove what is stale, or list what would go.
@@ -866,7 +872,7 @@ message SetAppSettingsRequest {
 // release (issue 861).
 message DeployRequest {
   string app = 1;
-  string source = 2;                // a directory
+  string source = 2;                // a directory; empty when stored_source names the source
   string entrypoint = 3;            // module:callable, else from [tool.muru]
   string interface = 4;             // auto, wsgi or asgi
   string python = 5;                // interpreter path, else the source's .venv or the daemon's
@@ -935,6 +941,7 @@ message DeployRequest {
   bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
   string deploy_file = 69;                  // the muru.deploy.toml beside the source, as text with its paths made absolute (issue 1200): its deployment key and the application's own table, applied before the release is made; none when empty
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
+  string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -1423,6 +1430,7 @@ message Release {
   repeated NamedValue vars = 50;    // its vars, likewise
   string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
   repeated string lowered = 52;     // each limit it asks for a request that a cap lowers now, as "/uploads asks for max_body_size 500MB; lowered to the cap of 100MB (the daemon's [limits])"
+  StoredSource stored_source = 53;  // the source the daemon holds that it runs from (issue 865); absent for a release run from a directory given by path
 }
 
 // One of a release's places or vars as a start resolves it now (issue
@@ -2211,6 +2219,49 @@ message RemoveCertificateRequest {
 
 message RemoveCertificateResponse {
   string name = 1;
+}
+
+// One message of a source's upload (issue 865): the header first, then
+// the archive's bytes in order, in chunks of any size.
+message StoreSourceRequest {
+  oneof part {
+    StoreSourceHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message StoreSourceHeader {
+  string app = 1;                   // the application the source is for; it need not exist yet
+  string digest = 2;                // sha256: and the 64 hexadecimal digits of the archive's SHA-256
+  uint64 size = 3;                  // the archive's size in bytes
+  string packed_from = 4;           // where it was packed, for a reader: a directory, with the machine when it is another
+  bool check = 5;                   // only ask whether the source is held; no bytes follow
+}
+
+// A source the daemon holds (issue 865).
+message StoredSource {
+  string app = 1;
+  string digest = 2;                // sha256: and 64 hexadecimal digits
+  bool held = 3;                    // false only in the answer to a check of a source the daemon does not hold
+  bool stored = 4;                  // this call stored it; false when the daemon held it already
+  uint64 archive_bytes = 5;         // the size of the archive it was unpacked from
+  uint64 files = 6;                 // how many files and links it holds
+  uint64 bytes = 7;                 // what its files hold together
+  uint64 disk_bytes = 8;            // what it takes on disk
+  uint64 stored_unix_ms = 9;        // when it was stored
+  string packed_from = 10;          // where it was packed, as its first upload said
+  string path = 11;                 // the directory it was unpacked into
+  repeated string releases = 12;    // the releases that run from it
+}
+
+message ListStoredSourcesRequest {
+  string app = 1;                   // every application when empty
+}
+
+message ListStoredSourcesResponse {
+  repeated StoredSource sources = 1;
+  string directory = 2;             // where the daemon keeps them
+  uint64 max_size = 3;              // the largest archive taken, and the most one may unpack to, in bytes
 }
 
 message ListCacheRequest {}

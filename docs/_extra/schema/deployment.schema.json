@@ -2229,8 +2229,8 @@
           "type": "object"
         },
         "source": {
-          "description": "The source directory. A relative path is taken from the file's directory. Required by `muructl apply` for a `workers` release.",
-          "type": "string"
+          "$ref": "#/$defs/Source",
+          "description": "The source: a directory, where a relative path is taken from the file's directory, or `{ stored = \"sha256:...\" }`, a source the daemon holds for the application, by its digest. Required by `muructl apply` for a `workers` release."
         },
         "static": {
           "description": "The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`.",
@@ -3252,6 +3252,19 @@
         }
       ]
     },
+    "Source": {
+      "anyOf": [
+        {
+          "description": "A directory on the node.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/StoredSource",
+          "description": "A source in the daemon's source store."
+        }
+      ],
+      "description": "A release's `source`: the directory it runs from, or a source the daemon holds, uploaded to it before the release is made."
+    },
     "StaticDir": {
       "additionalProperties": false,
       "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
@@ -3296,6 +3309,20 @@
       "required": [
         "path",
         "dir"
+      ],
+      "type": "object"
+    },
+    "StoredSource": {
+      "additionalProperties": false,
+      "description": "A source the daemon holds for the application.",
+      "properties": {
+        "stored": {
+          "description": "Its digest, as `sha256:` and 64 hexadecimal digits: what `muructl source pack` reports of the archive it was stored from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stored"
       ],
       "type": "object"
     },

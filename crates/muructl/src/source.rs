@@ -1,6 +1,7 @@
-//! `muructl source list` and `muructl source pack` (section 8.8, ADR
-//! 0105, issue 1147): which files are a project's source, and the
-//! archive of them that a daemon elsewhere is sent.
+//! `muructl source list`, `muructl source pack` and `muructl source
+//! stored` (section 8.8, ADRs 0105 and 0119, issues 1147 and 865):
+//! which files are a project's source, the archive of them that a
+//! daemon is sent, and what a daemon's source store holds.
 //!
 //! The archive is a plain tar whose bytes depend on nothing but the
 //! names, contents, kinds and executable bits of the files in it, so
@@ -10,12 +11,17 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use clap::{Args, Subcommand};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use muru_controller::client;
+use muru_controller::sources::link_stays_inside;
+use muru_proto::admin::v1 as pb;
+
+use crate::admin::{JsonArgs, SocketArgs};
 
 /// The time every entry of an archive carries, 2000-01-01T00:00:00Z: a
 /// fixed one, so the archive does not change with a checkout's, and one
@@ -36,6 +42,24 @@ pub enum SourceCommand {
     /// same files, and report its digest, its size and the git commit
     /// the source is at.
     Pack(PackArgs),
+
+    /// List the sources a daemon holds: the archives uploaded to it
+    /// and unpacked, which releases deployed as snapshots run from.
+    Stored(StoredArgs),
+}
+
+/// What `muructl source stored` takes.
+#[derive(Args)]
+pub struct StoredArgs {
+    /// The application whose stored sources to list (default: those of
+    /// every application).
+    app: Option<String>,
+
+    #[command(flatten)]
+    socket: SocketArgs,
+
+    #[command(flatten)]
+    output: JsonArgs,
 }
 
 /// Which files are the source, as both commands take it.
@@ -166,29 +190,6 @@ fn never_packed(entry: &ignore::DirEntry) -> bool {
         || (entry.depth() == 1 && name == muru_config::LOCAL_FILE)
 }
 
-/// Where a symbolic link at `relative` leads, when it stays inside the
-/// project: a relative target that does not climb out. Lexical, so a
-/// link is judged by what it holds, as the unpacker judges it.
-fn link_stays_inside(relative: &Path, target: &Path) -> bool {
-    if target.is_absolute() {
-        return false;
-    }
-
-    let mut depth = relative.components().count().saturating_sub(1);
-
-    for component in target.components() {
-        match component {
-            Component::ParentDir if depth == 0 => return false,
-            Component::ParentDir => depth -= 1,
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-
-    true
-}
-
 /// One walk of the project, with or without the ignore files, adding
 /// what it finds and `keep` accepts to `found`.
 fn walk(
@@ -295,7 +296,7 @@ fn walk(
 
 /// The files of the source in `root`, in the order of the archive: by
 /// path, as bytes.
-fn select(root: &Path, rules: &Rules) -> anyhow::Result<Vec<Entry>> {
+fn select_files(root: &Path, rules: &Rules) -> anyhow::Result<Vec<Entry>> {
     let mut found = BTreeMap::new();
 
     // What the ignore files leave in, then what the project asks for of
@@ -358,7 +359,7 @@ struct Listed {
 /// `muructl source list`.
 pub fn list(args: &ListArgs) -> anyhow::Result<()> {
     let (root, rules) = rules(&args.select, None)?;
-    let files = select(&root, &rules)?;
+    let files = select_files(&root, &rules)?;
 
     if args.json {
         let listed = Listed {
@@ -499,6 +500,71 @@ fn write_archive(root: &Path, files: &[Entry], out: impl Write) -> anyhow::Resul
     Ok((digesting.written, digest))
 }
 
+/// `muructl source stored`.
+pub async fn stored(args: StoredArgs) -> anyhow::Result<()> {
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let answer = client
+        .list_stored_sources(pb::ListStoredSourcesRequest {
+            app: args.app.clone().unwrap_or_default(),
+        })
+        .await
+        .map_err(crate::admin::explain)?
+        .into_inner();
+
+    if args.output.json {
+        return crate::admin::print_answer(&answer);
+    }
+
+    if answer.sources.is_empty() {
+        match &args.app {
+            Some(app) => println!("muru: the daemon holds no source for {app}"),
+            None => println!("muru: the daemon holds no sources"),
+        }
+
+        return Ok(());
+    }
+
+    let mut rows = vec![
+        ["APP", "DIGEST", "FILES", "SIZE", "STORED", "RELEASES"]
+            .map(str::to_owned)
+            .to_vec(),
+    ];
+
+    for source in &answer.sources {
+        rows.push(vec![
+            source.app.clone(),
+            short_digest(&source.digest),
+            source.files.to_string(),
+            crate::admin::human_size(source.disk_bytes),
+            crate::admin::format_time(source.stored_unix_ms),
+            if source.releases.is_empty() {
+                "-".to_owned()
+            } else {
+                source.releases.join(", ")
+            },
+        ]);
+    }
+
+    crate::instances::print_table(&rows);
+
+    println!(
+        "total {} in {}",
+        crate::admin::human_size(answer.sources.iter().map(|source| source.disk_bytes).sum()),
+        answer.directory
+    );
+
+    Ok(())
+}
+
+/// A digest as a list shows it: `sha256:` and its first twelve digits,
+/// which is how a commit is shortened.
+pub(crate) fn short_digest(digest: &str) -> String {
+    match digest.split_once(':') {
+        Some((algorithm, hex)) if hex.len() > 12 => format!("{algorithm}:{}", &hex[..12]),
+        _ => digest.to_owned(),
+    }
+}
+
 /// What a pack reports.
 #[derive(Debug, serde::Serialize)]
 struct Packed {
@@ -556,7 +622,7 @@ pub async fn pack(args: PackArgs) -> anyhow::Result<()> {
     };
 
     let (root, rules) = rules(&args.select, output.clone())?;
-    let files = select(&root, &rules)?;
+    let files = select_files(&root, &rules)?;
 
     anyhow::ensure!(
         !files.is_empty(),
@@ -709,7 +775,7 @@ mod tests {
     fn the_source_is_the_projects_files_without_what_is_never_or_not_by_default_packed() {
         let dir = project();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let files = select(&root, &plain()).unwrap();
+        let files = select_files(&root, &plain()).unwrap();
 
         assert_eq!(
             paths(&files),
@@ -743,7 +809,7 @@ mod tests {
         };
 
         assert_eq!(
-            paths(&select(&root, &rules).unwrap()),
+            paths(&select_files(&root, &rules).unwrap()),
             [
                 ".gitignore",
                 "manage.py",
@@ -757,7 +823,7 @@ mod tests {
             include_ignored: true,
             ..plain()
         };
-        let all = select(&root, &rules).unwrap();
+        let all = select_files(&root, &rules).unwrap();
 
         assert!(paths(&all).contains(&".env") && paths(&all).contains(&"debug.log"));
         assert!(!paths(&all).iter().any(|path| {
@@ -791,7 +857,7 @@ mod tests {
 
         let archive = |dir: &tempfile::TempDir| {
             let root = std::fs::canonicalize(dir.path()).unwrap();
-            let files = select(&root, &plain()).unwrap();
+            let files = select_files(&root, &plain()).unwrap();
             let mut bytes = Vec::new();
             let (size, digest) = write_archive(&root, &files, &mut bytes).unwrap();
             assert_eq!(size, bytes.len() as u64);
@@ -852,7 +918,7 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::os::unix::fs::symlink("/srv/media", root.join("media")).unwrap();
 
-        let error = select(&root, &plain()).unwrap_err().to_string();
+        let error = select_files(&root, &plain()).unwrap_err().to_string();
         assert!(
             error.starts_with("media is a symbolic link to /srv/media, outside the project"),
             "{error}"
@@ -862,6 +928,6 @@ mod tests {
             exclude: globs(&["media".to_owned()]).unwrap(),
             ..plain()
         };
-        assert!(select(&root, &rules).is_ok());
+        assert!(select_files(&root, &rules).is_ok());
     }
 }

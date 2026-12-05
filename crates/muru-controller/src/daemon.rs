@@ -1247,6 +1247,9 @@ pub struct Info {
     /// that sets none of its own (issue 1157), as a reload may change
     /// it.
     pub keep_releases: std::sync::RwLock<Option<u32>>,
+    /// `[daemon] max_source_size`, the largest source archive stored
+    /// (issue 865), in bytes, as a reload may change it.
+    pub max_source_size: std::sync::atomic::AtomicU64,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -2773,6 +2776,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
+        max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
         local_names: settings.local_names,
         listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
@@ -5182,6 +5186,19 @@ impl Daemon {
             );
         } else {
             report.unchanged("[daemon] keep_releases");
+        }
+
+        // Issue 865: the largest source taken, read at each upload.
+
+        let largest = self.info.max_source_size.swap(
+            settings.max_source_size,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        if largest != settings.max_source_size {
+            report.changed("[daemon] max_source_size", "at the next source stored");
+        } else {
+            report.unchanged("[daemon] max_source_size");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.

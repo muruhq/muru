@@ -45,6 +45,8 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | GetEffectiveConfig | GET /v1/apps/{app}/releases/{release}:effective | merged settings with sources |
 | Deploy | POST /v1/apps/{app}:deploy | create a release and apply the default strategy |
 | PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing |
+| StoreSource | POST /v1/apps/{app}/sources | client-streaming: a header naming the application, the archive's digest and size, then the archive's bytes; answers with the stored source, or the one already held; with `check`, whether it is held and nothing more (section 8.9) |
+| ListStoredSources | GET /v1/sources | the stored sources, of one application or all, with what each takes on disk and the releases using it |
 | Rollback | POST /v1/apps/{app}:rollback | restore the previous traffic policy |
 | ReloadApp | POST /v1/apps/{app}:reload | new release from the same source |
 | CheckRelease | POST /v1/apps/{app}:check | validate in a throwaway host |

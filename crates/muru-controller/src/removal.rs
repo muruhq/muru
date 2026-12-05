@@ -235,9 +235,12 @@ pub fn release_logs(locations: &Locations, app: &str, id: &str) -> Vec<PathBuf> 
 /// Everything of a release's that goes with it: its environment, bytecode,
 /// static directory and, unless `keep_logs`, its log and archives. Its
 /// host's directories are not among them: they went when the host
-/// stopped, and a release still running is never removed. Its source directory is never among them: Muru points at it
-/// and does not own it. Nor is the application's data directory, which
-/// every release shares (issue 849).
+/// stopped, and a release still running is never removed. A source
+/// directory given by path is never among them: Muru points at it and
+/// does not own it. A stored source (section 8.8) goes with the last
+/// release that runs from it, which the caller knows and these paths do
+/// not. Nor is the application's data directory among them, which every
+/// release shares (issue 849).
 pub fn release_paths(locations: &Locations, app: &str, id: &str, keep_logs: bool) -> Vec<PathBuf> {
     let state = &locations.state.path;
     let mut paths = vec![
@@ -266,16 +269,24 @@ pub fn measure_release(locations: &Locations, app: &str, id: &str, keep_logs: bo
 
 /// What each of several releases gives back and what removing all of them
 /// gives back together, for the question asked before a removal.
+/// `sources` has, beside each release, the stored source that goes with
+/// it: one no release left would run from.
 pub fn measure_releases(
     locations: &Locations,
     releases: &[(String, String)],
+    sources: &[Option<PathBuf>],
     keep_logs: bool,
 ) -> (Vec<DiskUse>, DiskUse) {
     let mut each = Vec::with_capacity(releases.len());
     let mut together = Measure::default();
 
-    for (app, id) in releases {
-        let measure = measure_release(locations, app, id, keep_logs);
+    for (index, (app, id)) in releases.iter().enumerate() {
+        let mut measure = measure_release(locations, app, id, keep_logs);
+
+        if let Some(source) = sources.get(index).and_then(Option::as_ref) {
+            measure.add(source);
+        }
+
         each.push(measure.total());
         together.merge(&measure);
     }

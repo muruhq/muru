@@ -105,6 +105,9 @@ pub struct NodeSettings {
     /// that sets none of its own are kept beside the serving and
     /// rollback ones (issue 1157); none when every release is kept.
     pub keep_releases: Option<u32>,
+    /// `[daemon] max_source_size`: the largest source archive stored,
+    /// and the most one may unpack to, in bytes (issue 865).
+    pub max_source_size: u64,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -303,6 +306,7 @@ impl NodeSettings {
             vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
             keep_releases: daemon.and_then(|table| table.keep_releases),
+            max_source_size: max_source_size_from(daemon)?,
             local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
             budget,
             tools: document.tools.clone().unwrap_or_default(),
@@ -748,6 +752,18 @@ fn keep_command_runs_from(daemon: Option<&muru_config::Daemon>) -> Result<usize,
         None => Ok(crate::runs::DEFAULT_KEEP),
         Some(0) => Err("[daemon] keep_command_runs must be at least 1".to_owned()),
         Some(keep) => Ok(keep as usize),
+    }
+}
+
+/// `[daemon] max_source_size` in bytes, or the default.
+fn max_source_size_from(daemon: Option<&muru_config::Daemon>) -> Result<u64, String> {
+    match daemon.and_then(|table| table.max_source_size.as_deref()) {
+        None => Ok(crate::sources::DEFAULT_MAX_SIZE),
+        Some(size) => match muru_config::parse_size(size) {
+            Ok(0) => Err("[daemon] max_source_size must be more than 0".to_owned()),
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(format!("[daemon] max_source_size: {error}")),
+        },
     }
 }
 

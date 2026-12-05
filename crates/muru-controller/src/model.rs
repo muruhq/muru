@@ -582,6 +582,11 @@ impl GroupTimeouts {
 pub struct ReleaseSpec {
     /// The source directory.
     pub source: PathBuf,
+    /// Section 8.8: the digest of the source the daemon holds that
+    /// `source` is the directory of, for a release deployed from a
+    /// stored source; none for one run from a directory given by path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<String>,
     /// The application as module:callable.
     pub entrypoint: String,
     /// The interface, auto when detected.
@@ -754,12 +759,18 @@ pub struct ReleaseSpec {
 }
 
 /// Where a release's code came from, as its `release.created` event says
-/// after "from": the source directory, and the commit and ref its
-/// metadata names (section 9.14).
+/// after "from": the source directory, or the stored source it runs
+/// from by its digest (section 8.8), and the commit and ref its metadata
+/// names (section 9.14).
 pub fn created_from(spec: &ReleaseSpec) -> String {
-    match muru_config::metadata_origin(&spec.metadata) {
-        Some(origin) => format!("{}, {origin}", spec.source.display()),
+    let source = match &spec.stored {
+        Some(digest) => format!("the stored source {digest}"),
         None => spec.source.display().to_string(),
+    };
+
+    match muru_config::metadata_origin(&spec.metadata) {
+        Some(origin) => format!("{source}, {origin}"),
+        None => source,
     }
 }
 

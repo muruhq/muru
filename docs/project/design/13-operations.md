@@ -255,7 +255,7 @@ The paragraphs below give each part of this in detail, in the order the issues f
 | Location | Holds | System mode (root, or --system) | User mode, Linux | User mode, macOS | Development (muructl run) |
 | --- | --- | --- | --- | --- | --- |
 | Config | daemon configuration file, and relative paths in it such as lists | /etc/muru/muru.toml | ~/.config/muru/muru.toml | ~/Library/Application Support/muru/muru.toml | none, configuration from flags and the project's [tool.muru] |
-| State | state store, built environments (envs/APP/RELEASE), redirected bytecode, each release's static directory (static/APP/RELEASE), each application's data directory (data/APP), runtime library directories per interpreter tag (runtime/TAG), uv's Python installs (python), per-user uv caches, and the runtime files (`run`, below) | /var/lib/muru | ~/.local/state/muru | ~/Library/Application Support/muru | in memory, or --state-dir; the run's places under the user state location (below) |
+| State | state store, built environments (envs/APP/RELEASE), redirected bytecode, each release's static directory (static/APP/RELEASE), each application's stored sources (sources/APP/DIGEST, section 8.9), each application's data directory (data/APP), runtime library directories per interpreter tag (runtime/TAG), uv's Python installs (python), per-user uv caches, and the runtime files (`run`, below) | /var/lib/muru | ~/.local/state/muru | ~/Library/Application Support/muru | in memory, or --state-dir; the run's places under the user state location (below) |
 | Runtime | sockets and nothing else (below): the admin socket, the edge's, and each host's control, relay and worker sockets | /run/muru | $XDG_RUNTIME_DIR/muru, else /tmp/muru-UID | /tmp/muru-UID (short, for the 104-byte socket path limit) | a per-run directory, `run-SHORTID`, under the run directory, removed on exit |
 | Logs | log files when file sinks are configured | /var/log/muru, or journald | ~/.local/state/muru/logs | ~/Library/Logs/muru | terminal, or --log-dir |
 | Cache | re-creatable files: development certificates, and in development the runtime library directories per interpreter tag (runtime/TAG) | /var/cache/muru | ~/.cache/muru | ~/Library/Caches/muru | the user cache location |
@@ -337,6 +337,7 @@ STATE/
   envs/APP/RELEASE/     per release
   pycache/APP/RELEASE/  per release
   static/APP/RELEASE/   per release: MURU_STATIC_DIR
+  sources/APP/DIGEST/   per stored source, read-only, shared by the releases made from it
   spool/APP/            the edge's alone: uploads still arriving
   data/APP/             per application: MURU_DATA_DIR
     media/              MURU_MEDIA_DIR, the one part ever served

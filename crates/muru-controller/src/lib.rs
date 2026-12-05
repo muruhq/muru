@@ -66,6 +66,7 @@ pub mod settings;
 pub mod shared;
 pub mod shutdown;
 pub mod sinks;
+pub mod sources;
 pub mod store;
 pub mod supervisor;
 pub mod triggers;

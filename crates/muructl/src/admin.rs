@@ -6272,6 +6272,7 @@ impl ReleaseArgs {
             group_initial_processes: std::collections::BTreeMap::new(),
             app: app.to_owned(),
             source: source.to_owned(),
+            stored_source: String::new(),
             kind: self.server.map(|_| "http".to_owned()).unwrap_or_default(),
             profile: self
                 .server
@@ -10121,6 +10122,15 @@ pub async fn release_list(
     Ok(())
 }
 
+/// A release's SOURCE cell: its directory, or `stored` and the
+/// shortened digest of the source the daemon holds that it runs from.
+fn source_column(release: &pb::Release) -> String {
+    match &release.stored_source {
+        Some(stored) => format!("stored {}", crate::source::short_digest(&stored.digest)),
+        None => release.source.clone(),
+    }
+}
+
 /// The lines of `muructl release list`: each column as wide as its
 /// widest value, a detour's WORKERS cell included, and no narrower than
 /// it always was.
@@ -10135,7 +10145,7 @@ fn release_table(releases: &[pb::Release]) -> Vec<String> {
                 workers_column(release),
                 commit_column(&release.metadata),
                 human_size(release.disk_bytes),
-                release.source.clone(),
+                source_column(release),
             ]
         })
         .collect();
@@ -10631,6 +10641,36 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
     }
 
     lines.push(("source".to_owned(), release.source.clone()));
+
+    // Section 8.8: the source the daemon holds that it runs from.
+
+    if let Some(stored) = &release.stored_source {
+        lines.push((
+            "stored".to_owned(),
+            format!(
+                "{}, {} file(s), {}, on {}",
+                stored.digest,
+                stored.files,
+                human_size(stored.bytes),
+                format_time(stored.stored_unix_ms)
+            ),
+        ));
+
+        if !stored.packed_from.is_empty() {
+            lines.push(("packed from".to_owned(), stored.packed_from.clone()));
+        }
+
+        let others: Vec<&str> = stored
+            .releases
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != release.id)
+            .collect();
+
+        if !others.is_empty() {
+            lines.push(("shared with".to_owned(), others.join(", ")));
+        }
+    }
 
     // Section 9.14: every key of its metadata, the well-known ones first.
 
@@ -11682,7 +11722,13 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
         }
 
         for release in app.release.values_mut() {
-            resolve(&mut release.source);
+            // A source the daemon holds is named by its digest, which is
+            // no path.
+
+            if let Some(muru_config::Source::Dir(source)) = &mut release.source {
+                *source = absolute(source);
+            }
+
             resolve(&mut release.cwd);
 
             if let Some(python) = &release.python {
@@ -15535,7 +15581,7 @@ tls = { ca = "ca.pem" }
         super::resolve_paths(&mut document, std::path::Path::new("/base"));
 
         let release = &document.app["shop"].release["r1"];
-        assert_eq!(release.source.as_deref(), Some("/base/src"));
+        assert_eq!(release.source, Some("/base/src".into()));
         assert_eq!(release.cwd.as_deref(), Some("/base/run"));
         assert_eq!(release.python.as_deref(), Some("/base/.venv/bin/python"));
 
