@@ -72,7 +72,7 @@ def post(daemon: Daemon, path: str, host: str, size: int) -> int:
         connection.close()
 
 
-def test_a_hosts_limits_apply_to_its_routes_and_a_route_replaces_them(
+def test_a_hosts_limits_cap_its_routes_and_a_routes_cap_is_used_before_them(
     daemon: Daemon, tmp_path: Path
 ) -> None:
     config = tmp_path / "hosts.toml"
@@ -80,8 +80,7 @@ def test_a_hosts_limits_apply_to_its_routes_and_a_route_replaces_them(
         ECHO
         + """[host.api]
 names = ["api.test"]
-max_body_size = "1KB"
-timeouts = { request_deadline = "1s", queue_timeout = "2s" }
+limits = { max_body_size = "1KB", request_deadline = "1s", queue_timeout = "2s" }
 
 [host.other]
 names = ["other.test"]
@@ -94,13 +93,13 @@ app = "echo"
 host = "api"
 path = "/echo"
 app = "echo"
-max_body_size = "1MB"
+limits = { max_body_size = "1MB" }
 
 [[route]]
 host = "api"
 path = "/sleep"
 app = "echo"
-timeouts = { request_deadline = "20s" }
+limits = { request_deadline = "20s" }
 
 [[route]]
 host = "other"
@@ -111,8 +110,9 @@ app = "echo"
     assert applied.returncode == 0, applied.stdout + applied.stderr
     daemon.wait_for_routing("echo")
 
-    # The host's body limit holds for its routes, the route's own replaces
-    # it, and a host that sets none has the node's.
+    # The host's limits are caps, which lower the default for its routes;
+    # a route's own cap is the one used where it states one, and a host
+    # that states none leaves the default.
 
     environ = json.loads(daemon.request("/info", host="api.test").body)["environ"]
     assert environ["muru.max_body_size"] == 1024
@@ -122,8 +122,8 @@ app = "echo"
     assert post(daemon, "/echo", "api.test", 4096) == 200
     assert post(daemon, "/echo", "other.test", 4096) == 200
 
-    # So does its deadline: a request that takes two seconds is cut off at
-    # the host's one second, and served by the route with its own.
+    # So with the deadline: a request that takes two seconds is cut off at
+    # the host's one second, and served by the route with a cap of its own.
 
     cut = daemon.request("/busy?seconds=2", host="api.test")
     assert cut.status == 504, cut.body
@@ -140,13 +140,17 @@ app = "echo"
     effective = daemon.muructl("deployment", "show", "--effective").stdout
 
     for line in [
-        "route api /: max_body_size = 1KB (host api)",
-        "route api /: timeouts.request_deadline = 1s (host api)",
-        "route api /echo: max_body_size = 1MB (the route)",
-        "route api /echo: timeouts.queue_timeout = 2s (host api)",
-        "route api /sleep: timeouts.request_deadline = 20s (the route)",
+        "route api /: max_body_size = 1KB (default 10MB; lowered to the cap of host api's limits)",
+        "route api /: timeouts.request_deadline = 1s (default 60s; lowered to the cap of host "
+        "api's limits)",
+        "route api /echo: max_body_size = 1MB (default 10MB; lowered to the cap of the route's "
+        "limits)",
+        "route api /echo: timeouts.queue_timeout = 2s (default 5s; lowered to the cap of host "
+        "api's limits)",
+        "route api /sleep: timeouts.request_deadline = 20s (default 60s; lowered to the cap of "
+        "the route's limits)",
         "route other /: max_body_size = 10MB (default)",
-        "route other /: timeouts.request_deadline = 300s (default)",
+        "route other /: timeouts.request_deadline = 60s (default)",
     ]:
         assert line in effective, f"{line!r} missing from:\n{effective}"
 
@@ -160,8 +164,8 @@ app = "echo"
     refused = apply(daemon, config)
     assert refused.returncode != 0
     errors = refused.stdout + refused.stderr
-    assert "host api: max_body_size must be at least 1 byte" in errors, errors
-    assert "timeouts.request_deadline:" in errors, errors
+    assert "host api: limits: max_body_size must be at least 1 byte" in errors, errors
+    assert 'route api /sleep: limits: request_deadline: "soon" is not a duration' in errors, errors
 
 
 def test_a_host_redirects_to_its_canonical_name_and_chooses_its_access_log(

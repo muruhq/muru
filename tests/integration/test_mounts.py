@@ -243,7 +243,8 @@ entrypoint = "plain_wsgi:application"
     for table, expected in [
         (
             "[app.echo.release.r1.groups.hot]\npaths = ['/asgi/*']\nmounts = ['other']\n",
-            "worker group hot: its path /asgi reaches mount asgi at /asgi, which it does not serve",
+            "worker group hot: its path /asgi/* reaches mount asgi at /asgi, which it does not "
+            "serve",
         ),
         (
             "[app.echo.release.r1.groups.hot]\npaths = ['/']\nmounts = ['other']\n",

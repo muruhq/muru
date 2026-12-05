@@ -530,6 +530,7 @@ def start(
     host: str = "127.0.0.1",
     new_session: bool = False,
     reload: bool | None = False,
+    cwd: Path | None = None,
 ) -> Server:
     """Start muructl for `module:callable`, skipping the test when it cannot run.
 
@@ -547,7 +548,8 @@ def start(
     to leave it to muructl's default; a `--reload` or `--no-reload` in
     `args` is left as given. The dashboard is on a free port, recorded as
     the server's `dashboard_port`, unless `args` set --dashboard or
-    --allow-public.
+    --allow-public. `cwd` is the directory muructl is started in, for a
+    test of what a relative path means.
     """
 
     muructl = muructl_path()
@@ -590,6 +592,7 @@ def start(
             stderr=subprocess.STDOUT,
             env={**os.environ, **(env or {})},
             start_new_session=new_session,
+            cwd=cwd,
         )
 
     server = Server(port, process, log, workers or 0, threads or 0, https_port, dashboard_port)

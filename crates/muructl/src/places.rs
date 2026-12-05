@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use muru_config::places::{Binding, Bindings, DataDirs, Paths, Place};
+use muru_config::places::{Binding, Bindings, Committed, DataDirs, Paths, Place};
 use muru_controller::model::Within;
 use muru_controller::places::Places;
 
@@ -133,41 +133,42 @@ pub struct Layer<T> {
 
 /// The tables a development run lays over a project's declarations
 /// (issues 1030 and 1042), each over the one before, the same for its
-/// places and its vars: the project's run table, which is committed and
-/// so names directories in the project alone; the table of the
-/// muru.local.toml at `local`, a relative path taken from that file's
-/// directory; and the option, a relative path taken from where the
-/// command runs.
+/// places and its vars: the project's run table, the table of the
+/// project's muru.local.toml, when it has one, and the option. A
+/// relative path is the project's in all three, with no `..` (issue
+/// 1159): the run table is committed and so names directories in the
+/// project alone, while muru.local.toml and the option are one machine's
+/// and may name an absolute path as well.
 pub fn run_layers<T>(
     noun: Noun,
     project: &Path,
     table: T,
-    local: Option<(&Path, T)>,
+    local: Option<T>,
     flags: T,
 ) -> Vec<Layer<T>> {
+    let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+
     let mut layers = vec![Layer {
         table,
-        base: project.to_path_buf(),
+        base: project.clone(),
         origin: format!("[tool.muru.run.{}]", noun.table()),
-        paths: Paths::InProject,
+        paths: Paths::InProject(Committed::Run),
     }];
 
-    if let Some((file, table)) = local {
-        let directory = file.parent().unwrap_or(project);
-
+    if let Some(table) = local {
         layers.push(Layer {
             table,
-            base: std::path::absolute(directory).unwrap_or(directory.to_path_buf()),
+            base: project.clone(),
             origin: format!("[{}] in {}", noun.table(), muru_config::LOCAL_FILE),
-            paths: Paths::Any,
+            paths: Paths::InProjectOrAbsolute,
         });
     }
 
     layers.push(Layer {
         table: flags,
-        base: std::env::current_dir().unwrap_or_else(|_| project.to_path_buf()),
+        base: project,
         origin: noun.flag().to_owned(),
-        paths: Paths::Any,
+        paths: Paths::InProjectOrAbsolute,
     });
 
     layers
@@ -175,30 +176,47 @@ pub fn run_layers<T>(
 
 /// The tables `muructl serve` lays over a project's declarations, each
 /// over the one before, the same for its places and its vars: the serve
-/// table's, the `MURU_SERVE_PLACE_NAME` or `MURU_SERVE_VAR_NAME`
-/// variables and the option. A relative path is taken from the project
-/// in all three, and an absolute one is allowed, since a container's
-/// layout is its image's.
+/// table's, the serve file's when one is named (issue 1158), the
+/// `MURU_SERVE_PLACE_NAME` or `MURU_SERVE_VAR_NAME` variables and the
+/// option. A relative path is the project's in all four, with no `..`
+/// (issue 1159). The serve table is committed with the project and so
+/// names directories in it alone; the serve file, the variables and the
+/// option are set where the image's layout is written and may name an
+/// absolute path.
 pub fn serve_layers<T>(
     noun: Noun,
     project: &Path,
     table: T,
+    file: Option<(&Path, T)>,
     variables: T,
     flags: T,
 ) -> Vec<Layer<T>> {
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
 
-    [
-        (table, format!("[tool.muru.serve.{}]", noun.table())),
-        (variables, noun.serve_variable()),
-        (flags, noun.flag().to_owned()),
-    ]
+    let file = file.map(|(path, table)| {
+        (
+            table,
+            format!("[{}] in {}", noun.table(), path.display()),
+            Paths::InProjectOrAbsolute,
+        )
+    });
+
+    [(
+        table,
+        format!("[tool.muru.serve.{}]", noun.table()),
+        Paths::InProject(Committed::Serve),
+    )]
     .into_iter()
-    .map(|(table, origin)| Layer {
+    .chain(file)
+    .chain([
+        (variables, noun.serve_variable(), Paths::InProjectOrAbsolute),
+        (flags, noun.flag().to_owned(), Paths::InProjectOrAbsolute),
+    ])
+    .map(|(table, origin, paths)| Layer {
         table,
         base: project.clone(),
         origin,
-        paths: Paths::Any,
+        paths,
     })
     .collect()
 }
@@ -287,7 +305,8 @@ impl Tables {
 /// What a development run gives the project's names (issues 1030 and
 /// 1042): `table` is the project's run table's, `local` the
 /// muru.local.toml's with the file's path, and `flags` the command
-/// line's, laid as `run_layers` orders them.
+/// line's, laid as `run_layers` orders them, a relative path taken from
+/// `project` in each.
 pub fn run_given(
     project: &Path,
     table: &Tables,
@@ -301,14 +320,14 @@ pub fn run_given(
             Noun::Places,
             project,
             &table.places,
-            local.map(|(file, tables)| (file, &tables.places)),
+            local.map(|(_, tables)| &tables.places),
             &flags.places,
         ),
         run_layers(
             Noun::Vars,
             project,
             &table.vars,
-            local.map(|(file, tables)| (file, &tables.vars)),
+            local.map(|(_, tables)| &tables.vars),
             &flags.vars,
         ),
     )?;
@@ -317,11 +336,13 @@ pub fn run_given(
 }
 
 /// What `muructl serve` gives the project's names: `table` is the serve
-/// table's, `variables` the environment's and `flags` the command
-/// line's, laid as `serve_layers` orders them.
+/// table's, `file` the serve file's with its path, `variables` the
+/// environment's and `flags` the command line's, laid as `serve_layers`
+/// orders them.
 pub fn serve_given(
     project: &Path,
     table: &Tables,
+    file: Option<(&Path, &Tables)>,
     variables: &Tables,
     flags: &Tables,
 ) -> anyhow::Result<Given> {
@@ -332,6 +353,7 @@ pub fn serve_given(
             Noun::Places,
             project,
             &table.places,
+            file.map(|(path, tables)| (path, &tables.places)),
             &variables.places,
             &flags.places,
         ),
@@ -339,6 +361,7 @@ pub fn serve_given(
             Noun::Vars,
             project,
             &table.vars,
+            file.map(|(path, tables)| (path, &tables.vars)),
             &variables.vars,
             &flags.vars,
         ),
@@ -826,13 +849,20 @@ pub fn lines(places: &Places) -> Vec<String> {
 
 /// A static entry's directory, resolved against the places: a relative
 /// path from the project, `media:` and `static:` from what they name,
-/// with which of the two it was.
+/// with which of the two it was. An entry that is one machine's own
+/// (issue 1158) may name an absolute path.
 pub fn static_directory(
     dir: &str,
+    machine: bool,
     project: &Path,
     places: &Places,
 ) -> anyhow::Result<(PathBuf, Option<Within>)> {
-    let place = Place::parse_in(dir, Some(project)).map_err(anyhow::Error::msg)?;
+    let place = if machine {
+        Place::parse_machine(dir)
+    } else {
+        Place::parse_in(dir, Some(project))
+    }
+    .map_err(anyhow::Error::msg)?;
     let resolved = place
         .resolve(project, &places.provided())
         .map_err(anyhow::Error::msg)?;
@@ -1041,9 +1071,10 @@ mod tests {
         assert_eq!(variables, tables("/datasets", "variable"));
 
         let serve = |variables: &Tables, flags: &Tables| {
-            serve_given(project, &tables("/srv/table", "table"), variables, flags).unwrap()
+            serve_given(project, &tables("table", "table"), None, variables, flags).unwrap()
         };
         assert_eq!(serve(&none, &none).vars["queue"].value, "table");
+        assert_eq!(serve(&none, &none).places["datasets"].value, "/app/table");
 
         let given = serve(&variables, &none);
         assert_eq!(given.places["datasets"].value, "/datasets");
@@ -1063,6 +1094,110 @@ mod tests {
         assert!(
             error.to_string().starts_with("--var: var queue: the value"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_binding_is_checked_by_where_it_is_written() {
+        // Issue 1159: each source of a project's bindings, with what it
+        // makes of a directory in the project, one that leaves it, an
+        // absolute path, a place reference and a name with a colon in
+        // it. A relative path is the project's in every one.
+
+        let project = Path::new("/home/me/proj");
+        let none = Tables::default();
+        let of = |path: &str| Tables {
+            places: BTreeMap::from([("reports".to_owned(), Binding::Path(path.to_owned()))]),
+            vars: BTreeMap::new(),
+        };
+
+        type Source<'a> = (
+            &'a str,
+            Box<dyn Fn(&str) -> anyhow::Result<Given> + 'a>,
+            bool,
+        );
+
+        let sources: Vec<Source<'_>> = vec![
+            (
+                "[tool.muru.run.places]",
+                Box::new(|path| run_given(project, &of(path), None, &none)),
+                false,
+            ),
+            (
+                "[places] in muru.local.toml",
+                Box::new(|path| {
+                    let local = of(path);
+                    let file = Path::new("/home/me/proj/muru.local.toml");
+                    run_given(project, &none, Some((file, &local)), &none)
+                }),
+                true,
+            ),
+            (
+                "--place",
+                Box::new(|path| run_given(project, &none, None, &of(path))),
+                true,
+            ),
+            (
+                "[tool.muru.serve.places]",
+                Box::new(|path| serve_given(project, &of(path), None, &none, &none)),
+                false,
+            ),
+            (
+                "MURU_SERVE_PLACE_NAME",
+                Box::new(|path| serve_given(project, &none, None, &of(path), &none)),
+                true,
+            ),
+            (
+                "--place",
+                Box::new(|path| serve_given(project, &none, None, &none, &of(path))),
+                true,
+            ),
+        ];
+
+        for (origin, given, absolute) in &sources {
+            let bound = |path: &str| {
+                given(path).map(|given| {
+                    assert_eq!(given.places["reports"].origin, *origin);
+                    given.places["reports"].value.clone()
+                })
+            };
+
+            assert_eq!(bound("out").unwrap(), "/home/me/proj/out", "{origin}");
+            assert_eq!(bound("other:sub").unwrap(), "other:sub", "{origin}");
+            assert_eq!(bound("./x:y").unwrap(), "/home/me/proj/x:y", "{origin}");
+
+            for leaves in ["../out", "sub/../out"] {
+                let refused = bound(leaves).unwrap_err().to_string();
+                assert!(refused.contains("has a .. in it"), "{origin}: {refused}");
+                assert!(refused.starts_with(origin), "{origin}: {refused}");
+            }
+
+            match (bound("/srv/out"), absolute) {
+                (Ok(path), true) => assert_eq!(path, "/srv/out", "{origin}"),
+                (Err(error), false) => {
+                    assert!(error.to_string().contains("is an absolute path"), "{error}")
+                }
+                (other, _) => panic!("{origin}: {other:?}"),
+            }
+        }
+
+        // A refusal says what to write instead.
+
+        let refused = |given: anyhow::Result<Given>| given.unwrap_err().to_string();
+        assert!(
+            refused(run_given(project, &of("/srv/out"), None, &none)).ends_with(
+                "bind a directory elsewhere in muru.local.toml or with --place reports=DIR"
+            )
+        );
+        assert!(
+            refused(serve_given(project, &of("/srv/out"), None, &none, &none)).ends_with(
+                "bind a directory elsewhere with MURU_SERVE_PLACE_REPORTS=DIR or --place \
+                 reports=DIR"
+            )
+        );
+        assert!(
+            refused(run_given(project, &none, None, &of("../out")))
+                .ends_with("give an absolute path for a directory elsewhere")
         );
     }
 

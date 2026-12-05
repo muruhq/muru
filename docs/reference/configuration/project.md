@@ -2,7 +2,7 @@
 
 # The project's [tool.muru] table
 
-The keys an application ships with: the `[tool.muru]` table of its `pyproject.toml`, or the same keys at the top level of a `muru.toml` beside it. A project with both uses its `muru.toml`: the `[tool.muru]` table is then not read, and the two are never merged. `muructl serve --config FILE` reads FILE, in the form of a `muru.toml`, in place of either. Every key is optional. A command line flag, or a release declared to the daemon, takes precedence over the key.
+The keys an application ships with: the `[tool.muru]` table of its `pyproject.toml`, or the same keys at the top level of a `muru.toml` beside it. A project with both uses its `muru.toml`: the `[tool.muru]` table is then not read, and the two are never merged. Every key is optional. A command line flag, or a release declared to the daemon, takes precedence over the key.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/project.schema.json`.
 
@@ -34,7 +34,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `lazy_imports` | boolean | `false` | Defer imports with unwrapt: each module's `__lazy_modules__` from Python 3.11 to 3.14, and the `[tool.unwrapt.lazy_modules]` table on every version. The project's environment needs the unwrapt package. |
 | `logging` | table, {ref}`[tool.muru.logging] <config-project-tool-muru-logging>` |  | How Python logging is set up in the workers. |
 | `maintenance` | table, {ref}`[tool.muru.maintenance] <config-project-tool-muru-maintenance>` |  | What maintenance mode lets through. |
-| `max_body_size` | string | the host's, else `max_body_size` in `[limits]` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
+| `max_body_size` | string | `"10MB"` | The largest body of a request the release serves, for example 50MB, which the edge enforces. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
 | `max_requests` | integer |  | Requests a worker serves before it is replaced. |
 | `max_surge` | integer | `1` | How many workers a group may run over its count while workers are swapped: recycled, or restarted on request. A replacement is started before the old worker stops while the group is within it; with 0 the old worker stops first. |
@@ -48,6 +48,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `processes` | integer | `1`; under `muructl serve`, the container's CPU limit, else the CPU count | The default group's worker processes. |
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax such as "3.13", "3.14t" or ">=3.12". |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the registered services. |
+| `requests` | array of tables, {ref}`[[tool.muru.requests]] <config-project-tool-muru-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
@@ -61,6 +62,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` | `false` | Trace the application with wrapture: `true` to use the configuration wrapture finds itself, or a table naming the file. The project's environment needs the wrapture package. |
 | `tracing_middleware` | boolean | `false` | Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
 | `vars` | table of strings or tables, {ref}`[tool.muru.vars.NAME] <config-project-tool-muru-vars-name>` |  | Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret. |
+| `websocket_max_message_size` | string | `"1MB"` | The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more. |
 
 (config-project-tool-muru-build)=
 ## `[tool.muru.build]`
@@ -194,20 +196,19 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
-| `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute. |
+| `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
 | `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-project-tool-muru-groups-name)=
 ## `[tool.muru.groups.NAME]`
 
-A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings.
+A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `concurrency` | integer | the release's | Requests an ASGI worker's event loop takes at once. |
 | `match` | table, {ref}`[tool.muru.groups.NAME.match] <config-project-tool-muru-groups-name-match>` |  | What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path. |
-| `max_body_size` | string | the release's | The largest body of a request the group serves, for example 200MB, which the edge enforces. |
 | `max_lifetime` | string | the release's | How long a worker of the group lives before it is replaced, for example 1h, with jitter. |
 | `max_requests` | integer | the release's | Requests a worker of the group serves before it is replaced, with jitter. |
 | `max_surge` | integer | the release's | How many workers the group may run over its count while workers are swapped. |
@@ -215,17 +216,19 @@ A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NA
 | `memory` | table, {ref}`[tool.muru.memory] <config-project-tool-muru-memory>` |  | The group's own memory policy, each key the release's when absent. |
 | `mounts` | array of strings |  | The named mounts the group's workers serve, beside the default mount, which every worker serves; every mount when absent. The group's paths must lie within them. |
 | `optional` | boolean | `false` | Whether the release is ready without the group's workers: its requests wait until one listens. |
-| `paths` | array of strings |  | Path prefixes, with an optional trailing `*`; the most specific match across all groups wins. |
+| `paths` | array of strings |  | Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`. |
 | `processes` | integer | the release's, or `scaling.min_workers` when higher | The group's worker processes. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the group is scaled; static when absent. |
 | `sync_threads` | integer | the release's | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | the release's | Application threads per worker. |
-| `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The group's own timeouts, each the release's when absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to the release. |
+| `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's. |
 
 (config-project-tool-muru-groups-name-match)=
 ## `[tool.muru.groups.NAME.match]`
 
 The requests a worker group takes for its paths: every list given must name the request's class, host or method.
+
+The same keys apply at `[tool.muru.requests.match]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -296,7 +299,7 @@ The same keys apply at `[tool.muru.groups.NAME.memory]`.
 (config-project-tool-muru-mounts-name)=
 ## `[tool.muru.mounts.NAME]`
 
-A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /.
+A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /. What a mount's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule for its path.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -308,7 +311,6 @@ A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` ta
 | `handoff` | string |  | The interface the mount's requests may be handed to; none when absent. `asgi`: Continue the request as an ASGI application on the event loop. `wsgi`: Continue the request as a WSGI callable on the thread pool. |
 | `interface` | string | `"auto"` | The interface, when declared rather than detected. `auto`: Detect from the callable: a coroutine function or an object with an `async def __call__` is ASGI, anything else WSGI. `wsgi`: PEP 3333. `asgi`: ASGI 3. `grpc`: gRPC services: the entrypoint is a registration function given a server to add grpcio servicers to. |
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for its path is answered 404. |
-| `max_body_size` | string | the worker group's, else the release's | The largest body of a request the mount serves, for example 200MB, which the edge enforces. |
 | `max_connections` | integer |  | Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent. |
 | `path` | string |  | The path prefix; the longest wins, on segment boundaries. A gRPC mount has none: its calls are matched by service name. |
 | `sendfile_header` | string | the release's | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
@@ -346,6 +348,63 @@ The table form of a place's declaration.
 | `create` | string | `"no"` | Whether the directory is made when it is missing. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `default` | string |  | The default: a place reference such as `media:reports`, or a relative path in the source. With none, the place must be bound. |
 | `mode` | integer | what the umask leaves | The permissions of each directory that is made, as an octal number such as 0o750. |
+
+(config-project-tool-muru-requests)=
+## `[[tool.muru.requests]]`
+
+A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `compression` | table, {ref}`[tool.muru.requests.compression] <config-project-tool-muru-requests-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
+| `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
+| `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
+| `match` | table, {ref}`[tool.muru.groups.NAME.match] <config-project-tool-muru-groups-name-match>` |  | What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries. |
+| `max_body_size` | string | the release's | The largest body of a request the rule covers, for example 100MB. |
+| `max_file_size` | string |  | The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`. |
+| `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
+| `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
+| `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
+| `response_headers` | table, {ref}`[tool.muru.requests.response_headers] <config-project-tool-muru-requests-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
+| `timeouts` | table, {ref}`[tool.muru.requests.timeouts] <config-project-tool-muru-requests-timeouts>` |  | The timeouts of a request the rule covers. |
+| `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
+| `websocket_max_message_size` | string | the release's | The largest WebSocket message a client may send on a socket the rule covers, for example 16MB. |
+
+(config-project-tool-muru-requests-compression)=
+## `[tool.muru.requests.compression]`
+
+The `[compression]` table: how the edge compresses responses. Every key is optional. A virtual host and a route take the same table, where a key left out is the level beneath's.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Whether responses are compressed at all. |
+| `encodings` | array of strings | `["br", "zstd", "gzip"]` | The encodings offered in preference order: br, zstd and gzip. An empty list is refused; `enabled = false` turns compression off. |
+| `level` | string | `"default"` | How hard to compress: fast, default or best. |
+| `min_size` | string | `"1KB"` | The smallest body worth compressing, for example 1KB; at least 1 byte. |
+| `types` | array of strings | `["text/*", "application/json", "application/javascript", "application/xml", "image/svg+xml"]` | The content types compressed: exact types or a family as text/*. An empty list is refused. |
+
+(config-project-tool-muru-requests-response-headers)=
+## `[tool.muru.requests.response_headers]`
+
+What a virtual host or a route does to the headers of a response: the `response_headers` table. The names are removed first, then the headers set, then those added.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `add` | table of strings or arrays of strings |  | Headers added to the response beside any it has, by name: a value, or a list of values for a header sent more than once. |
+| `remove` | array of strings |  | Headers removed from the response, by name. |
+| `set` | table of strings |  | Headers set on the response, by name, each replacing any the response has. |
+
+(config-project-tool-muru-requests-timeouts)=
+## `[tool.muru.requests.timeouts]`
+
+The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the release's, else 60s | Time a client may pause while sending a body. |
+| `queue_timeout` | string | the release's, else 5s | Time a request may wait for a worker. |
+| `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
+| `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
 
 (config-project-tool-muru-run)=
 ## `[tool.muru.run]`
@@ -427,7 +486,7 @@ The same keys apply at `[tool.muru.groups.NAME.scaling]`.
 (config-project-tool-muru-serve)=
 ## `[tool.muru.serve]`
 
-The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names in its place): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.
+The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -446,7 +505,6 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `interface` | string | `"auto"` | The interface the entrypoint speaks. |
 | `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
-| `max_body_size` | string | `"10MB"` | The largest request body accepted. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |
 | `max_lifetime` | string |  | How long a worker lives before it is replaced. |
@@ -461,19 +519,16 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `places` | table of strings or tables, {ref}`[tool.muru.run.places.NAME] <config-project-tool-muru-run-places-name>` |  | Where the project's named places are in the container, by name: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
 | `preload` | string | `"auto"` | Whether the application is imported before the workers are forked: `auto`, `true` or `false`. |
 | `processes` | integer or string | `"auto"` | Worker processes, or `auto` for the container's CPU limit, else the CPU count. |
-| `python` | string | found at start | The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find. |
-| `run_dir` | string | `"/run/muru"` | Where everything written at run time goes. |
-| `runtime_dir` | string | `"/opt/muru"` | Where the image holds the runtime library. |
 | `services` | array of strings | `all`: those that start automatically | Which of the project's services run in the container: `all`, `none`, or their names. |
 | `shutdown_budget` | string | `"8s"` | How long the whole stop may take, the delay included. |
 | `shutdown_delay` | string | `"0s"` | How long the listener keeps accepting after SIGTERM, readiness failing, with every connection closing after its response. |
 | `slow` | string | `"1s"` | How slow a request is to count as an error for `access_log = "errors"`. |
 | `spool_quota` | string | `"1GB"` | The most request bodies spooled to disk at once. |
-| `static` | array of strings |  | Directories of files as PREFIX=DIR. |
+| `static` | array of tables, {ref}`[[tool.muru.static]] <config-project-tool-muru-static>` |  | Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`. |
 | `static_dir` | string | `"staticfiles"` | The directory of built static files, given as `MURU_STATIC_DIR` and named `static:` in static entries, a relative one taken from the project. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
 | `threads` | integer | `4` | Threads per WSGI worker. |
-| `timeout` | array of strings |  | Timeouts as NAME=DURATION, as `--timeout` takes them. |
+| `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
@@ -566,6 +621,8 @@ The `restart` table of a managed HTTP release: what happens when an instance exi
 ## `[[tool.muru.static]]`
 
 A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.
+
+The same keys apply at `[[tool.muru.serve.static]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

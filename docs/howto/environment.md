@@ -49,6 +49,12 @@ project runs with nothing to list. The application can then read
 anything the shell holds, and a variable it depends on is written
 nowhere in the project. Under a daemon that variable is not there.
 
+A variable passed on is passed on as it is. The host, the workers and
+the project's commands run in the project, so a relative path in an
+inherited variable, such as `PYTHONPATH=lib` or `MURU_SOCKET=run/admin.sock`,
+names a directory under the project there, whichever directory
+`muructl run` was started in. Give such a variable an absolute path.
+
 ### Saying what the project takes
 
 Turn `clean_env` on in the run table, and list the variables the
@@ -347,7 +353,7 @@ declared one, and is written as a declared one is.
 | Running under | Set in, each replacing the one before |
 | --- | --- |
 | `muructl run` | `[tool.muru.run.vars]` in the project's file (`[run.vars]` in a `muru.toml`); `[vars]` in `muru.local.toml`; `--var NAME=VALUE`, which may be repeated |
-| `muructl serve` | `[tool.muru.serve.vars]` in the project's file, or `[serve.vars]` in the settings file `--config` or `MURU_SERVE_CONFIG` names; `MURU_SERVE_VAR_NAME`, the name in upper case; `--var NAME=VALUE`, which may be repeated |
+| `muructl serve` | `[tool.muru.serve.vars]` in the project's file; `[vars]` in the [serve file](containers.md#the-serve-file) that `--config` or `MURU_SERVE_CONFIG` names; `MURU_SERVE_VAR_NAME`, the name in upper case; `--var NAME=VALUE`, which may be repeated |
 | The daemon | `[vars]` in the [daemon's configuration file](daemon.md#the-daemons-configuration-file), for every application on the node; `[app.NAME.vars]` in a file `muructl apply` reads, for every release of the application |
 
 ```toml

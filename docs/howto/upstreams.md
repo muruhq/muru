@@ -75,7 +75,10 @@ HTTP/2 reaches the upstream as the HTTP/1.1 handshake, so the server sees
 an ordinary upgrade whichever protocol the client used. Limits apply as for
 applications: `max_body_size`, the request deadline (504 `deadline` when
 the response head does not arrive in time) and the response idle
-timeout.
+timeout. An upstream asks for nothing, so the route's
+[`limits`](timeouts.md#the-operators-caps) are the values its requests
+have, in place of the defaults, lowered to the host's and the daemon's
+caps.
 
 ## Addresses, probes and ejection
 

@@ -75,7 +75,8 @@ impl DevCertificate {
 
 /// The user cache directory for Muru (section 13.8): MURU_CACHE_DIR, else
 /// the platform's cache location. A relative MURU_CACHE_DIR was made
-/// absolute as muructl started (issue 1026), which the runtime library
+/// absolute as muructl started (issue 1026), and a relative HOME or
+/// XDG_CACHE_HOME is made absolute here, which the runtime library
 /// unpacked under it needs: it goes on the PYTHONPATH of a host that may
 /// start elsewhere (`--chdir`).
 pub fn cache_dir() -> anyhow::Result<PathBuf> {
@@ -83,7 +84,13 @@ pub fn cache_dir() -> anyhow::Result<PathBuf> {
         return Ok(dir);
     }
 
+    // Issue 1164: a relative HOME or XDG_CACHE_HOME is taken from the
+    // directory the command runs in, so the directory is absolute.
+
+    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+
     let home = env_path("HOME")
+        .map(absolute)
         .context("HOME is not set, so the cache directory is unknown; set MURU_CACHE_DIR")?;
 
     if cfg!(target_os = "macos") {
@@ -91,6 +98,7 @@ pub fn cache_dir() -> anyhow::Result<PathBuf> {
     }
 
     Ok(env_path("XDG_CACHE_HOME")
+        .map(absolute)
         .unwrap_or_else(|| home.join(".cache"))
         .join("muru"))
 }

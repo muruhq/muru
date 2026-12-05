@@ -151,7 +151,7 @@ mode = "spare"
 max_workers = 12
 
 [app.shop.release.r42.groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 processes = 1
 threads = 1
 scaling = { mode = "target", max_workers = 6, slot_utilization = 0.8 }

@@ -57,10 +57,13 @@ outside the source is a [named place](places.md), declared in
 `[tool.muru.places]` and bound on each machine, and `dir =
 'datasets:public'` names a directory in it; an absolute path is
 refused, saying to declare a place.
-`--static /static/=DIR`, repeatable on `muructl run` and `muructl
-deploy`, adds an entry or replaces the one with its prefix for that run
-or release. A deploy without the flag takes the source's entries alone,
-so a source that drops an entry drops it. The edge serves a path under the
+`--static /static/=DIR`, repeatable on `muructl run`, `muructl serve`
+and `muructl deploy`, adds an entry or replaces the one with its prefix
+for that run or release. The entry it replaces is replaced whole, so
+its `cache` and `fallback` go with it. A deploy without the flag takes
+the source's entries alone, so a source that drops an entry drops it.
+[One machine's entries](#one-machines-entries) says where a whole entry
+is written for one machine. The edge serves a path under the
 prefix from the directory when a file answers it, with the cache
 headers, conditional requests, ranges and precompressed variants of a
 static route; what has no file, and every method files do not answer,
@@ -78,6 +81,42 @@ directory as `source:SUBDIR`, so the exported release names its own
 source's directory rather than one path on one node. `muructl run`
 prints each entry at start-up and refuses a directory that does not
 exist, as a deploy does.
+
+## One machine's entries
+
+A file that belongs to one machine or one deployment holds whole
+entries, with every key a `[[tool.muru.static]]` entry has. Each takes
+the place of the project's entry with the same path prefix, or is
+added:
+
+| Written in | Read by |
+| --- | --- |
+| `[[static]]` in `muru.local.toml` | `muructl run` |
+| `[[tool.muru.serve.static]]` in the project's file (`[[serve.static]]` in a `muru.toml`) | `muructl serve` |
+| `[[static]]` in the [serve file](containers.md#the-serve-file) | `muructl serve` |
+
+```toml
+# muru.local.toml
+[[static]]
+path = '/static/'
+dir = '/Users/me/builds/shop-static'
+cache = { max_age = '0s' }
+```
+
+The entries are laid in order: the project's `[[tool.muru.static]]`,
+then for `muructl run` those of `muru.local.toml` and `--static`, and
+for `muructl serve` those of the serve table, the serve file,
+`MURU_SERVE_STATIC` and `--static`. `MURU_SERVE_STATIC` holds
+`PREFIX=DIR` entries separated by commas.
+
+A `dir` may be an absolute path in `muru.local.toml`, in the serve
+file, in `MURU_SERVE_STATIC` and in `--static` on `muructl run` and
+`muructl serve`. In `[[tool.muru.static]]`, in
+`[[tool.muru.serve.static]]` and in `muructl deploy --static` it names a
+directory in the source or a place.
+
+`--print-config` on either command names each entry in force and where
+it was written, when a level above the project's entries gives one.
 
 ## Built files
 

@@ -837,6 +837,7 @@ message AppSettings {
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
   map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
+  map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
 // Set some of an application's settings and remove others. The settings
@@ -967,6 +968,7 @@ message DeployPlan {
   repeated NamedValue vars = 17;    // its vars, likewise
   string named_error = 18;          // why its named places and vars cannot be resolved now, when they cannot
   repeated PlannedCommand commands = 19; // every command line it would run, as written and as a dry run resolves it (issue 1053)
+  repeated string lowered = 20;     // each limit it asks for a request that a cap would lower, as a release's lowered
 }
 
 // A command line a planned release would run (issue 1053): a managed
@@ -1408,6 +1410,7 @@ message Release {
   repeated NamedValue places = 49;  // its places, Muru's and its named ones, as a start resolves them now (issue 1054)
   repeated NamedValue vars = 50;    // its vars, likewise
   string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
+  repeated string lowered = 52;     // each limit it asks for a request that a cap lowers now, as "/uploads asks for max_body_size 500MB; lowered to the cap of 100MB (the daemon's [limits])"
 }
 
 // One of a release's places or vars as a start resolves it now (issue

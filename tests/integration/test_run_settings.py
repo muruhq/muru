@@ -389,13 +389,15 @@ def test_a_named_env_file_overrides_the_table_and_is_shown_as_a_layer(tmp_path: 
         return line in [re.sub(r" {2,}#", " #", each) for each in output.splitlines()]
 
     output = printed()
-    assert setting(output, f'env_file = "settings.env" # [tool.muru.run] in {pyproject}'), output
+    named = directory.resolve() / "settings.env"
+    assert setting(output, f'env_file = "{named}" # [tool.muru.run] in {pyproject}'), output
     assert "settings.env sets FROM_BOTH, FROM_FILE. Over [tool.muru.env]: FROM_BOTH." in output
     assert "hidden" not in output, output
 
     (directory / "other.env").write_text("FROM_FILE=other\n")
     output = printed("--env-file", "other.env")
-    assert setting(output, 'env_file = "other.env" # command line'), output
+    other = directory.resolve() / "other.env"
+    assert setting(output, f'env_file = "{other}" # command line'), output
 
     # The run starts with the file over the table, and only a named file
     # is read, so .env beside it changes nothing.

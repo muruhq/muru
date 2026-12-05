@@ -5072,7 +5072,8 @@ pub struct ReleaseArgs {
 
     /// The interpreter: a path, or a version request such as 3.13 that
     /// the daemon resolves with uv (default: the source's .venv, else
-    /// its own request).
+    /// its own request). A relative path with a directory in it is the
+    /// source's.
     #[arg(long)]
     pub(crate) python: Option<PathBuf>,
 
@@ -5219,8 +5220,9 @@ pub struct ReleaseArgs {
     pub(crate) liveness: Vec<(String, String)>,
 
     /// A directory a path in an X-Muru-Sendfile response header must lie
-    /// in for the file to be served, relative to the source unless
-    /// absolute; repeatable (default the table's).
+    /// in for the file to be served: source:SUBDIR or relative for a
+    /// directory in the source, or a place such as media:; repeatable
+    /// (default the table's).
     #[arg(long = "sendfile-root", value_name = "DIR")]
     pub(crate) sendfile_roots: Vec<String>,
 
@@ -5649,6 +5651,9 @@ fn parse_host_timeout(text: &str) -> Result<(String, Duration), String> {
 /// An interpreter as the daemon should see it: a path with a directory in
 /// it is made absolute against `base` (else the working directory), since
 /// the daemon runs elsewhere; a bare command name is left for the PATH.
+/// For `muructl deploy` the base is the source (issue 1165), as `--python`
+/// on every other command and `python` in the project's table are the
+/// project's; for a file `muructl apply` reads it is the file's directory.
 fn absolute_interpreter(python: &Path, base: Option<&Path>) -> String {
     if python.is_absolute() || python.components().count() < 2 {
         return python.display().to_string();
@@ -5852,7 +5857,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         .settings
         .python
         .as_deref()
-        .map(|path| absolute_interpreter(path, None))
+        .map(|path| absolute_interpreter(path, Some(&source)))
         .unwrap_or_default();
 
     let request = pb::DeployRequest {
@@ -5905,6 +5910,12 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
     if !release.notice.is_empty() {
         eprintln!("muru: warning: {}", release.notice);
+    }
+
+    // Section 4.6: each limit the release asks for that a cap lowers.
+
+    for line in &release.lowered {
+        eprintln!("muru: warning: {line}");
     }
 
     if args.no_wait {
@@ -6075,6 +6086,12 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
     // Issue 1054: the release's places and vars beside its variables.
 
     for line in named_lines(&plan.places, &plan.vars, &plan.named_error) {
+        println!("  {line}");
+    }
+
+    // Section 4.6: each limit the release asks for that a cap lowers.
+
+    for line in &plan.lowered {
         println!("  {line}");
     }
 
@@ -7488,6 +7505,14 @@ pub struct AppSetArgs {
     #[arg(long = "service", value_name = "SERVICE.KEY=VALUE", value_parser = parse_service_setting)]
     service: Vec<(String, String, String)>,
 
+    /// Cap what the application may ask for a request, as KEY=VALUE:
+    /// max_body_size and websocket_max_message_size as sizes, and queue_timeout, request_deadline,
+    /// body_idle_timeout and response_idle_timeout as durations, for
+    /// example max_body_size=50MB. The cap bounds the releases that
+    /// serve, with no new release. Repeatable.
+    #[arg(long = "limit", value_name = "KEY=VALUE", value_parser = parse_limit_setting)]
+    limits: Vec<(String, u64)>,
+
     /// Remove every setting the application has first, so it holds only
     /// those given here.
     #[arg(long)]
@@ -7580,9 +7605,37 @@ impl AppSetArgs {
                 .and_then(|text| muru_config::parse_duration(&text).ok())
                 .map(|duration| duration.as_millis() as u64),
             services: service_settings(&self.service),
+            limits: self.limits.iter().cloned().collect(),
             notice: String::new(),
         }
     }
+}
+
+/// Parse KEY=VALUE for --limit: a cap of an application's `limits`, a
+/// size in bytes for max_body_size and websocket_max_message_size and a
+/// duration in milliseconds for the timeouts.
+fn parse_limit_setting(text: &str) -> Result<(String, u64), String> {
+    let keys = muru_controller::app_settings::LIMITS;
+    let (key, value) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text:?} is not KEY=VALUE, for example max_body_size=50MB"))?;
+    let (key, value) = (key.trim(), value.trim());
+
+    if !keys.contains(&key) {
+        return Err(format!("{key:?} is not a limit: {}", keys.join(", ")));
+    }
+
+    let number = if key == "max_body_size" || key == "websocket_max_message_size" {
+        muru_config::parse_size(value)?
+    } else {
+        muru_config::parse_duration(value)?.as_millis() as u64
+    };
+
+    if number == 0 {
+        return Err(format!("{key} must be more than 0"));
+    }
+
+    Ok((key.to_owned(), number))
 }
 
 /// A --service setting as SERVICE.KEY=VALUE, checked as the key of that
@@ -7775,6 +7828,13 @@ fn report_app_settings(app: &str, settings: &pb::AppSettings, json: bool) -> any
         "muru: {app}'s settings are changed for the releases deployed from now; \
          no running release changes"
     );
+
+    // Section 4.6: its limits are caps, which hold for every release
+    // of it from the next snapshot.
+
+    if !settings.limits.is_empty() {
+        println!("muru: {app}'s limits cap what its releases ask, those serving now included");
+    }
 
     if !settings.notice.is_empty() {
         eprintln!("muru: warning: {}", settings.notice);
@@ -9817,6 +9877,17 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         println!("{line}");
     }
 
+    // Section 4.6: each limit the release asks for that a cap lowers
+    // now.
+
+    if !release.lowered.is_empty() {
+        println!("lowered");
+
+        for line in &release.lowered {
+            println!("  {line}");
+        }
+    }
+
     Ok(())
 }
 
@@ -11608,8 +11679,7 @@ impl<'a> Place<'a> {
                     .into_inner())
             }
             Self::Own(project) => {
-                crate::project_commands::listed(&project.project(), project.file().as_deref())
-                    .map_err(anyhow::Error::msg)
+                crate::project_commands::listed(&project.project()).map_err(anyhow::Error::msg)
             }
         }
     }
@@ -14482,7 +14552,14 @@ fn read_config(path: &Path) -> anyhow::Result<muru_config::Document> {
 
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    let mut document: muru_config::Document =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+
+    // Issue 1161: a relative path in the file is taken from its
+    // directory, as the daemon takes it.
+
+    muru_controller::settings::absolute_paths(&mut document, path);
+    Ok(document)
 }
 
 #[cfg(test)]

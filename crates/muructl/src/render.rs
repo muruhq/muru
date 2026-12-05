@@ -110,11 +110,23 @@ pub async fn render(args: RenderArgs) -> anyhow::Result<()> {
         eprintln!("muru: {note}");
     }
 
+    // Issue 1165: a relative --python with a directory in it is the
+    // source's, as on every other command, so it is written joined to the
+    // source as the table names it and means the same file when `muructl
+    // apply` reads the table from the directory it was rendered in. A
+    // name with no directory in it is not a path and is written as given.
+
     let python = args
         .settings
         .python
         .as_ref()
-        .map(|python| python.display().to_string())
+        .map(|python| {
+            if python.is_absolute() || python.components().count() < 2 {
+                python.display().to_string()
+            } else {
+                Path::new(&written).join(python).display().to_string()
+            }
+        })
         .unwrap_or_default();
 
     // Section 9.14: the commit and ref the source is at, under what the

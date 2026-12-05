@@ -135,8 +135,12 @@ message AccessLogOverride {
 }
 
 // Section 4.6: the limits and timeouts the edge enforces, durations in
-// milliseconds. A reload that changes the [limits] table sends them in
-// the next snapshot, and connections accepted from then on take them.
+// milliseconds. The five limits on one request (max_body_size and the
+// queue, deadline and two idle timeouts) are the node's caps on what an
+// application may ask; a request that asks nothing has the built-in
+// default, lowered to the cap. A reload that changes the [limits] table
+// sends them in the next snapshot, and connections accepted from then
+// on take them.
 message Limits {
   uint64 max_body_size = 1;
   uint64 max_header_bytes = 2;
@@ -158,16 +162,20 @@ message Limits {
   uint64 websocket_idle_timeout_ms = 18;
 }
 
-// Section 4.6: the limits one level sets on a request, each in place of
-// the level beneath's: a route's over those of the mount, the worker
-// group and the release that serve the request, over its virtual host's,
-// over the node's. A field left at 0 says nothing.
+// Section 4.6: the limits one level states for a request. A release's,
+// its rules' and a worker group's queue_timeout are what the application
+// asks, the first set of the rules that match the request, the group and
+// the release. A virtual host's, an application's and a route's are the
+// operator's caps, the most specific of which lowers what is asked; a
+// route with no application behind it has its own as the values. A field
+// left at 0 says nothing.
 message RequestLimits {
   uint64 max_body_size = 1;
   uint64 queue_timeout_ms = 2;
   uint64 request_deadline_ms = 3;
   uint64 body_idle_timeout_ms = 4;
   uint64 response_idle_timeout_ms = 5;
+  uint64 websocket_max_message_size = 6;   // section 4.18: the largest WebSocket message a client may send
 }
 
 // Sections 4.6 and 4.18: a listener's own limits on its connections and
@@ -353,7 +361,7 @@ message Host {
   repeated ErrorPage error_pages = 10;  // section 4.12: the host's pages
   ErrorOverride error_override = 11;
   repeated string rate_limits = 12;     // section 4.15: applied to every request for the host
-  RequestLimits limits = 13;            // section 4.6: the limits of a request for the host's routes; none when absent
+  RequestLimits limits = 13;            // section 4.6: the host's caps on what its applications may ask; none when absent
   bool canonical_redirect = 14;         // requests for the host's other names are redirected to the canonical name
   AccessLogChoice access_log = 15;      // section 11.2: the host's own access log choice; none when absent
   CompressionChoice compression = 16;   // section 4.17: the host's own compression settings; none when absent
@@ -391,7 +399,7 @@ message Route {
   Methods methods = 24;                 // methods the route refuses; none when absent
   string mode = 25;                     // the site mode the application sees as muru.mode; none when empty
   repeated string client_classes = 26;  // section 4.14: the classes the route takes; every request when empty
-  RequestLimits limits = 27;            // section 4.6: the limits of the route's requests, over the host's; none when absent
+  RequestLimits limits = 27;            // section 4.6: the route's caps on what its application may ask, or the values where no application is behind it; none when absent
   CompressionChoice compression = 28;   // section 4.17: the route's own compression settings, over the host's; none when absent
   HeaderRules request_headers = 29;     // section 4.7: applied to the route's requests after the host's
   HeaderRules response_headers = 30;    // applied to every response to the route's requests after the host's
@@ -460,10 +468,30 @@ message AppWorkers {
   repeated StaticDir static_dirs = 17;  // section 4.9: the release's own directories of files, by path prefix
   reserved 18;
   AccessLogChoice access_log = 19;      // section 11.2: the application's own access log choice; none when absent
-  RequestLimits limits = 20;            // section 4.6: the release's own limits on a request, over its host's; none when absent
+  RequestLimits limits = 20;            // section 4.6: what the release asks for a request of its own; none when absent
   string preview_secret = 21;           // section 4.22: the release's secret, which a preview must carry as RELEASE.SECRET; a detour's is its run's (section 4.21); empty where nothing is previewed
   repeated string detour_paths = 22;    // section 4.21: the client URL paths a detour takes requests under, without a trailing slash; every path when empty
   bool sticky = 23;                     // section 9.4: replaced, and kept for the clients whose sticky cookie names it, which reaches it though no policy shares to it (issue 955)
+  repeated RequestRule requests = 24;   // section 4.6: the release's rules for some of its requests, in the order written
+  RequestLimits cap = 25;               // section 4.6: the operator's cap on what the application may ask, its limits; none when absent
+}
+
+// Section 4.6: a rule of a release for some of its requests, which it
+// selects as a worker group does, by path and by class, host and
+// method. A request takes each setting from the rule that ranks first
+// among those that match it and set it: the rule asking with more
+// lists, then the one whose path has more segments, a literal segment
+// ahead of a * between paths of a length.
+message RequestRule {
+  repeated string paths = 1;            // patterns, prefixes in which * is one segment; every path when empty
+  bool exact = 2;                       // each of paths covers that path alone, not the paths under it
+  repeated string client_classes = 3;   // section 4.14: the classes it takes; every class when empty
+  repeated string hosts = 4;            // the hosts it takes, lower case; every host when empty
+  repeated string methods = 5;          // the methods it takes, upper case; every method when empty
+  RequestLimits limits = 6;             // the limits it sets; none when absent
+  Upload upload = 7;                    // section 4.11: uploads received and stored by the edge; says nothing when absent
+  CompressionChoice compression = 8;    // section 4.17: its compression settings, over the host's and under the route's; none when absent
+  HeaderRules response_headers = 9;     // section 4.7: applied to the responses before the host's and the route's; none when absent
 }
 
 // Section 4.9: a directory of a release's own files, served by the edge
@@ -489,17 +517,17 @@ message Mount {
   bool accel_redirect = 5;              // X-Accel-Redirect from the mount is an internal redirect
   bool cgi_local_redirect = 6;          // a 200 with a local Location and no body is an internal redirect
   reserved 7, 8;                        // the mount's file hint keys, which its workers enforce now (issue 848)
-  RequestLimits limits = 9;             // section 4.6: the mount's own limits on a request, over its group's and release's
+  reserved 9;                           // the mount's own limits on a request, which a rule of the release sets now (issue 1154)
 }
 
 message Group {
   string name = 1;
-  repeated string paths = 2;            // prefixes, with an optional trailing *
+  repeated string paths = 2;            // patterns, prefixes in which * is one segment
   repeated string sockets = 3;
   repeated string client_classes = 4;   // section 4.14: the classes the group takes, ahead of groups naming none
   repeated string hosts = 5;            // ADR 0033: the hosts it takes, lower case; every host when empty
   repeated string methods = 6;          // ADR 0033: the methods it takes, upper case; every method when empty
-  RequestLimits limits = 7;             // section 4.6: the group's own limits on a request, over its release's
+  RequestLimits limits = 7;             // section 4.6: the group's own queue_timeout, over its release's
 }
 
 message Applied {

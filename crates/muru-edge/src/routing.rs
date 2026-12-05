@@ -153,6 +153,9 @@ struct Route {
     /// when the route sets any of it: the host's with the route's laid
     /// over.
     compression: Option<Arc<crate::compression::Compression>>,
+    /// The route's own compression settings as it gave them, which are
+    /// laid over those of a release's rule (section 4.6).
+    compression_choice: Option<pb::CompressionChoice>,
     /// The route's rules for request headers (section 4.7), applied
     /// after the host's.
     request_headers: Option<Arc<crate::headers::Rules>>,
@@ -265,7 +268,8 @@ impl Sendfile {
 pub struct GroupSockets {
     /// The group's name.
     pub name: String,
-    /// The paths it serves: prefixes, with an optional trailing `*`.
+    /// The paths it serves: patterns, prefixes in which `*` is one
+    /// segment.
     pub paths: Vec<String>,
     /// The client classes it takes (section 4.14), ahead of the groups
     /// that name none; every path of theirs without `paths`.
@@ -277,9 +281,9 @@ pub struct GroupSockets {
     pub methods: Vec<String>,
     /// Its workers.
     pub sockets: Vec<std::path::PathBuf>,
-    /// The group's own limits on a request (section 4.6), over its
-    /// release's.
-    pub limits: crate::RequestLimits,
+    /// How long a request may wait for one of the group's workers
+    /// (section 4.6), over its release's; the release's when none.
+    pub queue_timeout: Option<std::time::Duration>,
 }
 
 /// A named mount of a release, as a snapshot or a development run names it.
@@ -298,9 +302,6 @@ pub struct MountPath {
     pub accel_redirect: bool,
     /// A 200 with a local Location and no body is an internal redirect.
     pub cgi_local_redirect: bool,
-    /// The mount's own limits on a request (section 4.6), over its
-    /// group's and its release's.
-    pub limits: crate::RequestLimits,
 }
 
 /// A directory of a release's own files (section 4.9), served under a
@@ -345,9 +346,17 @@ pub struct Selection {
     /// The origins that may call the release through gRPC-Web (section
     /// 6.13).
     pub grpc_web: Arc<crate::grpc::WebOrigins>,
-    /// The limits on a request of what serves it (section 4.6): the
-    /// mount's over the worker group's over the release's.
+    /// The limits on a request of what serves it (section 4.6): those
+    /// of the release's rules that match it, the worker group's
+    /// queue_timeout, then the release's.
     pub limits: crate::RequestLimits,
+    /// The operator's cap on what the application may ask (section
+    /// 4.6): its `limits`, set with its settings.
+    pub cap: crate::RequestLimits,
+    /// What the release's rules that match the request set for it
+    /// beside its limits (section 4.6): how its upload is received, its
+    /// compression settings and its response headers.
+    pub rules: crate::rules::Applied,
     /// Section 4.21: how the request reached a detour, which its run is
     /// told; none for anything else.
     pub detour: Option<crate::detour::Via>,
@@ -654,6 +663,8 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         grpc_web: Arc::default(),
         static_path: None,
         limits: crate::RequestLimits::default(),
+        cap: crate::RequestLimits::default(),
+        rules: crate::rules::Applied::default(),
         detour: None,
         stripped: String::new(),
         scoped_out: false,
@@ -900,10 +911,14 @@ pub struct AppPools {
     server: Option<Arc<Upstream>>,
     /// Section 6.13: the origins that may call it through gRPC-Web.
     grpc_web: Arc<crate::grpc::WebOrigins>,
-    /// The release's own limits on a request (section 4.6), which the
-    /// default group's requests have and a named group's or a mount's own
-    /// are laid over.
+    /// The release's own limits on a request (section 4.6), which its
+    /// rules' and a named group's queue_timeout are laid over.
     limits: crate::RequestLimits,
+    /// The operator's cap on what the application may ask (section
+    /// 4.6).
+    cap: crate::RequestLimits,
+    /// The release's rules for some of its requests (section 4.6).
+    rules: Arc<crate::rules::Rules>,
     /// Section 4.22: the release's secret, which a preview of it must
     /// carry; none on an edge that takes no previews.
     preview_secret: Option<Arc<str>>,
@@ -917,50 +932,17 @@ pub struct AppPools {
 
 /// A path that selects a worker group (section 7.1).
 struct GroupPath {
-    /// The prefix.
-    prefix: String,
-    /// The client classes the group is for; every class when empty.
-    classes: Vec<String>,
-    /// The hosts the group is for; every host when empty.
-    hosts: Vec<String>,
-    /// The methods the group is for; every method when empty.
-    methods: Vec<String>,
+    /// The path pattern: a prefix in which `*` is one segment.
+    pattern: muru_common::patterns::Pattern,
+    /// What the group asks of a request beside its path.
+    asks: crate::rules::Asks,
     /// The group's name.
     name: String,
     /// Its workers.
     pool: Arc<LinkPool>,
-    /// The group's own limits on a request (section 4.6).
-    limits: crate::RequestLimits,
-}
-
-impl GroupPath {
-    /// How many lists the group asks with, for its rank (ADR 0033).
-    fn lists(&self) -> usize {
-        [
-            !self.classes.is_empty(),
-            !self.hosts.is_empty(),
-            !self.methods.is_empty(),
-        ]
-        .into_iter()
-        .filter(|given| *given)
-        .count()
-    }
-
-    /// Whether a request of the client's class, carrying `carried` as
-    /// its host to the client's virtual host, with its method, satisfies
-    /// every list the group gives.
-    fn takes(&self, client: &Client<'_>, carried: Option<&str>) -> bool {
-        (self.classes.is_empty() || self.classes.iter().any(|name| name == client.client_class))
-            && (self.hosts.is_empty()
-                || self.hosts.iter().any(|host| {
-                    Some(host.as_str()) == carried || Some(host.as_str()) == client.virtual_host
-                }))
-            && (self.methods.is_empty()
-                || self
-                    .methods
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(client.method)))
-    }
+    /// How long a request may wait for one of its workers (section
+    /// 4.6), when the group says.
+    queue_timeout: Option<std::time::Duration>,
 }
 
 /// The group name a managed HTTP release's requests are logged under
@@ -1024,26 +1006,32 @@ impl AppPools {
 
             for path in paths {
                 connected.push(GroupPath {
-                    prefix: group_prefix(path),
-                    classes: group.client_classes.clone(),
-                    hosts: group.hosts.clone(),
-                    methods: group.methods.clone(),
+                    pattern: muru_common::patterns::Pattern::parse(path).map_err(|error| {
+                        anyhow::anyhow!("worker group {}: paths: {error}", group.name)
+                    })?,
+                    asks: crate::rules::Asks {
+                        classes: group.client_classes.clone(),
+                        hosts: group.hosts.clone(),
+                        methods: group.methods.clone(),
+                    },
                     name: group.name.clone(),
                     pool: Arc::clone(&pool),
-                    limits: group.limits,
+                    queue_timeout: group.queue_timeout,
                 });
             }
         }
 
-        // ADR 0033: a group asking more of a request comes before one
-        // asking less, and among groups asking as much the longer prefix
-        // wins.
+        // ADR 0033 and ADR 0109: a group asking more of a request comes
+        // before one asking less, and among groups asking as much the
+        // path with more segments wins, a literal segment ahead of a `*`
+        // between paths of a length.
 
-        connected.sort_by_key(|group| {
-            (
-                std::cmp::Reverse(group.lists()),
-                std::cmp::Reverse(group.prefix.len()),
-            )
+        connected.sort_by(|one, other| {
+            other
+                .asks
+                .lists()
+                .cmp(&one.asks.lists())
+                .then_with(|| one.pattern.rank(&other.pattern))
         });
 
         // Section 6.13: a gRPC mount has no path; its calls are matched by
@@ -1059,7 +1047,6 @@ impl AppPools {
                 accept_redirects_from: mount.accept_redirects_from.clone(),
                 accel_redirect: mount.accel_redirect,
                 cgi_local_redirect: mount.cgi_local_redirect,
-                limits: mount.limits,
             })
             .collect();
         mounts.sort_by_key(|mount| std::cmp::Reverse(mount.path.len()));
@@ -1077,6 +1064,8 @@ impl AppPools {
             server: None,
             grpc_web: Arc::default(),
             limits: crate::RequestLimits::default(),
+            cap: crate::RequestLimits::default(),
+            rules: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1098,6 +1087,8 @@ impl AppPools {
             server: None,
             grpc_web: Arc::default(),
             limits: crate::RequestLimits::default(),
+            cap: crate::RequestLimits::default(),
+            rules: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1224,13 +1215,28 @@ impl AppPools {
         self
     }
 
-    /// The request deadlines the release and its groups set, for the
+    /// The same pools under the operator's cap on what the application
+    /// may ask (section 4.6).
+    pub fn with_cap(mut self, cap: crate::RequestLimits) -> Self {
+        self.cap = cap;
+        self
+    }
+
+    /// The same pools with the release's rules for some of its
+    /// requests (section 4.6), which a rule the edge cannot read
+    /// refuses.
+    pub fn with_requests(mut self, rules: &[pb::RequestRule]) -> Result<Self, String> {
+        self.rules = Arc::new(crate::rules::Rules::compile(rules)?);
+        Ok(self)
+    }
+
+    /// The request deadlines the release and its rules set, for the
     /// longest in force.
     fn deadlines(&self) -> impl Iterator<Item = std::time::Duration> + '_ {
-        std::iter::once(self.limits)
-            .chain(self.groups.iter().map(|group| group.limits))
-            .chain(self.mounts.iter().map(|mount| mount.limits))
-            .filter_map(|limits| limits.request_deadline)
+        self.limits
+            .request_deadline
+            .into_iter()
+            .chain(self.rules.deadlines())
     }
 
     /// The same pools in maintenance mode, or out of it.
@@ -1243,7 +1249,8 @@ impl AppPools {
     /// it satisfies, by class, host and method (section 4.14 and ADR
     /// 0033), with the most specific path among those, else the default
     /// group, and the longest mount prefix, else the default mount
-    /// (section 6.7). An internal mount (section 4.10) is reached only
+    /// (section 6.7). The release's rules that match the request say
+    /// what it may do (section 4.6). An internal mount (section 4.10) is reached only
     /// by a redirect from the release's own application, or from one it
     /// accepts: a client's request for it, or an unaccepted redirect,
     /// gets nothing.
@@ -1253,6 +1260,9 @@ impl AppPools {
         client: &Client<'_>,
         origin: Option<&Origin>,
     ) -> Option<Selection> {
+        let carried = client.host.map(normalise);
+        let rules = self.rules.apply(path, client, carried.as_deref());
+
         if let Some(server) = &self.server {
             return Some(Selection {
                 pool: Arc::new(LinkPool::empty()),
@@ -1272,7 +1282,9 @@ impl AppPools {
                 upstream: Some(Arc::clone(server)),
                 grpc_web: Arc::default(),
                 static_path: None,
-                limits: self.limits,
+                limits: rules.limits.or(self.limits),
+                cap: self.cap,
+                rules,
                 detour: self.is_detour().then(|| crate::detour::Via {
                     previewed: self.previewed_in(client.headers),
                     base: String::new(),
@@ -1283,21 +1295,20 @@ impl AppPools {
             });
         }
 
-        let carried = client.host.map(normalise);
-        let (group, pool, group_limits) = self
+        let (group, pool, queue_timeout) = self
             .groups
             .iter()
             .find(|group| {
-                prefix_matches(&group.prefix, path) && group.takes(client, carried.as_deref())
+                group.pattern.matches(path, false) && group.asks.takes(client, carried.as_deref())
             })
-            .map(|group| (group.name.clone(), Arc::clone(&group.pool), group.limits))
-            .unwrap_or_else(|| {
+            .map(|group| {
                 (
-                    DEFAULT_GROUP.to_owned(),
-                    Arc::clone(&self.default),
-                    crate::RequestLimits::default(),
+                    group.name.clone(),
+                    Arc::clone(&group.pool),
+                    group.queue_timeout,
                 )
-            });
+            })
+            .unwrap_or_else(|| (DEFAULT_GROUP.to_owned(), Arc::clone(&self.default), None));
         let mount = self
             .mounts
             .iter()
@@ -1328,6 +1339,17 @@ impl AppPools {
             .find(|entry| prefix_matches(&entry.prefix, path))
             .cloned();
 
+        // Section 4.6: the rules' limits, then the queue_timeout of the
+        // group, whose queue it is, then the release's.
+
+        let limits = rules
+            .limits
+            .or(crate::RequestLimits {
+                queue_timeout,
+                ..Default::default()
+            })
+            .or(self.limits);
+
         Some(Selection {
             pool,
             app: self.app.clone(),
@@ -1344,10 +1366,9 @@ impl AppPools {
             upstream: None,
             grpc_web: Arc::clone(&self.grpc_web),
             static_path,
-            limits: mount
-                .map_or_else(crate::RequestLimits::default, |mount| mount.limits)
-                .or(group_limits)
-                .or(self.limits),
+            limits,
+            cap: self.cap,
+            rules,
             detour: None,
             stripped: String::new(),
             scoped_out: false,
@@ -1426,8 +1447,8 @@ impl AppPools {
 /// The name of the group a release's own settings size (section 7.1).
 pub const DEFAULT_GROUP: &str = "default";
 
-/// A group path as a route-style prefix: a trailing `*` means anything
-/// below, which is what a prefix already means.
+/// A mount's or a static entry's path as a route-style prefix, without
+/// a trailing slash or `*`.
 pub fn group_prefix(path: &str) -> String {
     let trimmed = path.trim_end_matches('*');
 
@@ -1513,6 +1534,11 @@ pub struct Site<'a> {
     /// The compression policy (section 4.17): the route's own over its
     /// host's over the node's.
     pub compression: &'a crate::compression::Compression,
+    /// The policy beneath the route's own settings: its host's over the
+    /// node's.
+    pub beneath: &'a crate::compression::Compression,
+    /// The route's own compression settings, when it gives any.
+    pub route_compression: Option<&'a pb::CompressionChoice>,
     /// The rules for request headers (section 4.7): the host's, then
     /// the route's.
     pub request_headers: [Option<&'a crate::headers::Rules>; 2],
@@ -1536,9 +1562,10 @@ pub enum Decision {
         auth: Option<Arc<crate::auth::Auth>>,
         /// How the route's uploads are received (section 4.11).
         upload: Option<Arc<crate::uploads::Policy>>,
-        /// The route's limits on the request over its host's (section
-        /// 4.6).
-        request_limits: crate::RequestLimits,
+        /// What bounds the request's limits (section 4.6): what its
+        /// application asks, under the route's, the application's and
+        /// the host's caps.
+        request_limits: crate::Bounds,
         /// The host's and the route's rate limits (section 4.15).
         limits: Vec<Arc<crate::ratelimit::Limit>>,
         /// The methods the route refuses.
@@ -1592,12 +1619,35 @@ pub enum Decision {
         cookies: Vec<String>,
         /// The check the route asks for first (section 4.16).
         auth: Option<Arc<crate::auth::Auth>>,
-        /// The route's limits on the request over its host's (section
-        /// 4.6), for what the fallback serves.
-        request_limits: crate::RequestLimits,
+        /// What bounds the request's limits (section 4.6): the route's
+        /// own under the host's cap, or what a fallback application
+        /// asks under the route's, its own and the host's caps.
+        request_limits: crate::Bounds,
         /// The host's and the route's rate limits (section 4.15).
         limits: Vec<Arc<crate::ratelimit::Limit>>,
     },
+}
+
+impl Site<'_> {
+    /// The compression policy with a release's rule's settings in it
+    /// (section 4.6): the rule's keys over the host's and the node's,
+    /// and the route's own over the rule's. The choices were checked
+    /// when they were compiled, so one that fails here leaves the level
+    /// beneath's.
+    pub fn compression_with(
+        &self,
+        rule: &pb::CompressionChoice,
+    ) -> crate::compression::Compression {
+        let ruled = self
+            .beneath
+            .with(rule)
+            .unwrap_or_else(|_| self.beneath.clone());
+
+        match self.route_compression {
+            Some(route) => ruled.with(route).unwrap_or(ruled),
+            None => ruled,
+        }
+    }
 }
 
 impl Decision {
@@ -1610,14 +1660,14 @@ impl Decision {
         }
     }
 
-    /// The limits the route sets on the request, over its host's
-    /// (section 4.6); nothing where no route serves it.
-    pub fn request_limits(&self) -> crate::RequestLimits {
+    /// What bounds the request's limits (section 4.6); nothing where
+    /// no route serves it.
+    pub fn request_limits(&self) -> crate::Bounds {
         match self {
             Self::Serve { request_limits, .. } | Self::Static { request_limits, .. } => {
                 *request_limits
             }
-            _ => crate::RequestLimits::default(),
+            _ => crate::Bounds::default(),
         }
     }
 }
@@ -1728,10 +1778,13 @@ impl Routing {
             .with_errors(Arc::new(errors))
             .with_maintenance(maintenance)
             .with_limits(crate::RequestLimits::from_message(app.limits.as_ref()))
+            .with_cap(crate::RequestLimits::from_message(app.cap.as_ref()))
             .with_waking(&app.waking_groups)
             .with_grpc_web(&app.grpc_web_origins)
             .with_sticky(app.sticky)
-            .with_static_dirs(static_paths_of(app)?);
+            .with_static_dirs(static_paths_of(app)?)
+            .with_requests(&app.requests)
+            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?;
 
             // Section 9.9: a managed HTTP release's instances stand in
             // for its workers, as an upstream named after the release.
@@ -2101,6 +2154,7 @@ impl Routing {
                     })?;
                 routing.routes[index].push(Route {
                     compression,
+                    compression_choice: route.compression.clone(),
                     request_headers,
                     response_headers,
                     strip: route.strip_prefix.trim_end_matches('/').to_owned(),
@@ -2300,22 +2354,23 @@ impl Routing {
         &self.compression
     }
 
-    /// The longest request deadline in force (section 4.6): the node's,
-    /// or a virtual host's, a route's, a release's or a worker group's
-    /// own when one is longer, which is
+    /// The longest request deadline in force (section 4.6): the
+    /// longest a release or one of its rules asks, or a route with no
+    /// application behind it states, never less than what a request
+    /// asking nothing has and never more than the node's cap, which is
     /// how long an edge that stops gives its requests to finish.
-    pub fn longest_deadline(&self, node: std::time::Duration) -> std::time::Duration {
-        self.hosts
+    pub fn longest_deadline(&self, node: &crate::Limits) -> std::time::Duration {
+        self.routes
             .iter()
-            .map(|host| host.limits)
-            .chain(self.routes.iter().flatten().map(|route| route.limits))
-            .filter_map(|limits| limits.request_deadline)
+            .flatten()
+            .filter_map(|route| route.limits.request_deadline)
             .chain(
                 self.app_pools()
                     .iter()
                     .flat_map(|pools| pools.deadlines().collect::<Vec<_>>()),
             )
-            .fold(node, std::time::Duration::max)
+            .fold(node.request_deadline, std::time::Duration::max)
+            .min(node.caps.request_deadline)
     }
 
     /// What the host and the route a client's request names set for it
@@ -2325,6 +2380,8 @@ impl Routing {
     pub fn site(&self, name: Option<&str>, path: &str, class: &str, listener: &str) -> Site<'_> {
         let node = Site {
             compression: &self.compression,
+            beneath: &self.compression,
+            route_compression: None,
             request_headers: [None, None],
             response_headers: [None, None],
         };
@@ -2349,6 +2406,8 @@ impl Routing {
                 .and_then(|route| route.compression.as_deref())
                 .or(host.compression.as_deref())
                 .unwrap_or(&self.compression),
+            beneath: host.compression.as_deref().unwrap_or(&self.compression),
+            route_compression: route.and_then(|route| route.compression_choice.as_ref()),
             request_headers: [
                 host.request_headers.as_deref(),
                 route.and_then(|route| route.request_headers.as_deref()),
@@ -2487,12 +2546,16 @@ impl Routing {
 
             return match selection {
                 Some(selection) => Decision::Serve {
-                    request_limits: selection.limits,
+                    request_limits: crate::Bounds {
+                        asked: selection.limits,
+                        app: selection.cap,
+                        ..Default::default()
+                    },
+                    upload: selection.rules.upload.clone(),
                     selection,
                     server_name: None,
                     cookies,
                     auth: None,
-                    upload: None,
                     limits: Vec::new(),
                     methods: None,
                     mode: None,
@@ -2594,9 +2657,24 @@ impl Routing {
                 )
             }
             .map(|selection| route.stripping(selection));
-            let served = fallback
-                .as_ref()
-                .map_or_else(crate::RequestLimits::default, |selection| selection.limits);
+
+            // Section 4.6: a fallback application asks, and the route
+            // caps it; a directory alone has the route's own values.
+
+            let request_limits = match &fallback {
+                Some(selection) => crate::Bounds {
+                    asked: selection.limits,
+                    route: route.limits,
+                    app: selection.cap,
+                    host: host.limits,
+                },
+                None => crate::Bounds {
+                    asked: route.limits,
+                    host: host.limits,
+                    ..Default::default()
+                },
+            };
+
             return Decision::Static {
                 route: Arc::clone(static_route),
                 prefix: route.path.clone(),
@@ -2608,7 +2686,7 @@ impl Routing {
                 }),
                 cookies,
                 auth: route.auth.clone(),
-                request_limits: route.limits.or(served).or(host.limits),
+                request_limits,
                 limits: host
                     .rate_limits
                     .iter()
@@ -2650,12 +2728,39 @@ impl Routing {
             Some(host.server_name.clone())
         };
 
+        // Section 4.11: the route's upload keys in place of the release's
+        // rule's, whole.
+
+        let upload = route
+            .upload
+            .clone()
+            .or_else(|| selection.rules.upload.clone());
+
+        // Section 4.6: an application asks and the route's limits cap
+        // it; nothing behind an upstream can ask, so there the route's
+        // limits are the values.
+
+        let request_limits = if route.upstream.is_some() {
+            crate::Bounds {
+                asked: route.limits,
+                host: host.limits,
+                ..Default::default()
+            }
+        } else {
+            crate::Bounds {
+                asked: selection.limits,
+                route: route.limits,
+                app: selection.cap,
+                host: host.limits,
+            }
+        };
+
         Decision::Serve {
             server_name,
             cookies,
             auth: route.auth.clone(),
-            upload: route.upload.clone(),
-            request_limits: route.limits.or(selection.limits).or(host.limits),
+            upload,
+            request_limits,
             selection,
             limits: host
                 .rate_limits
@@ -2761,6 +2866,8 @@ impl Routing {
                 grpc_web: Arc::default(),
                 static_path: None,
                 limits: crate::RequestLimits::default(),
+                cap: crate::RequestLimits::default(),
+                rules: crate::rules::Applied::default(),
                 detour: None,
                 stripped: String::new(),
                 scoped_out: false,
@@ -2841,7 +2948,6 @@ fn mounts_of(app: &pb::AppWorkers) -> Vec<MountPath> {
             accept_redirects_from: mount.accept_redirects_from.clone(),
             accel_redirect: mount.accel_redirect,
             cgi_local_redirect: mount.cgi_local_redirect,
-            limits: crate::RequestLimits::from_message(mount.limits.as_ref()),
         })
         .collect()
 }
@@ -2856,7 +2962,7 @@ fn groups_of(app: &pb::AppWorkers) -> Vec<GroupSockets> {
             hosts: group.hosts.clone(),
             methods: group.methods.clone(),
             sockets: paths(&group.sockets),
-            limits: crate::RequestLimits::from_message(group.limits.as_ref()),
+            queue_timeout: crate::RequestLimits::from_message(group.limits.as_ref()).queue_timeout,
         })
         .collect()
 }
@@ -3230,27 +3336,27 @@ mod tests {
             .unwrap();
         let plain = "127.0.0.1:8080";
 
-        // The route's limits are laid over its host's, and both over the
-        // node's.
+        // The route's and the host's limits are caps on what the
+        // application asks, the route's the more specific, and what is
+        // not asked is the built-in default under them.
 
-        let limits = select(&routing, Some("www.example.com"), "/", plain, false).request_limits();
-        assert_eq!(
-            limits,
-            crate::RequestLimits {
-                max_body_size: Some(4096),
-                queue_timeout: Some(std::time::Duration::from_secs(2)),
-                request_deadline: Some(std::time::Duration::from_secs(30)),
-                body_idle_timeout: None,
-                response_idle_timeout: None,
-            }
-        );
+        let bounds = select(&routing, Some("www.example.com"), "/", plain, false).request_limits();
+        assert_eq!(bounds.route.max_body_size, Some(4096));
+        assert_eq!(bounds.host.max_body_size, Some(1024));
+        assert!(bounds.asked.is_empty());
         let node = crate::Limits::default();
-        let in_force = limits.over(&node);
+        let in_force = bounds.resolve(&node);
         assert_eq!(in_force.max_body_size, 4096);
+        assert_eq!(in_force.capped.max_body_size, Some(crate::CapLevel::Route));
         assert_eq!(
             in_force.request_deadline,
             std::time::Duration::from_secs(30)
         );
+        assert_eq!(
+            in_force.capped.request_deadline,
+            Some(crate::CapLevel::Host)
+        );
+        assert_eq!(in_force.queue_timeout, std::time::Duration::from_secs(2));
         assert_eq!(in_force.body_idle_timeout, node.body_idle_timeout);
         assert_eq!(in_force.max_headers, node.max_headers);
         assert!(
@@ -3278,12 +3384,12 @@ mod tests {
             _ => panic!("not redirected"),
         }
 
-        // An edge that stops waits for the longest deadline any level
-        // sets.
+        // An edge that stops waits for the longest deadline a request
+        // may have: what one asking nothing has, since no release here
+        // asks for more.
 
         let second = std::time::Duration::from_secs(1);
-        assert_eq!(routing.longest_deadline(second), 30 * second);
-        assert_eq!(routing.longest_deadline(300 * second), 300 * second);
+        assert_eq!(routing.longest_deadline(&node), 60 * second);
 
         // A request's host is known by its configured name.
 

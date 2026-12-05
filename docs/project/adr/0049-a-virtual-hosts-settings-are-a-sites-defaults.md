@@ -102,3 +102,16 @@ Chosen option: the second.
 
 Sections 3.3, 4.3, 4.6, 4.7, 4.12 and 11.2, and appendix C. Issues
 #171, #155, #316 and #404.
+
+That a mount and a worker group take request limits is superseded by
+[ADR 0109](0109-a-requests-rule-says-what-some-requests-may-do.md): a
+release's requests rules set what some of its requests may do, a mount
+takes no limit, and a group takes `queue_timeout` alone.
+
+That each scope's limit is a plain override of the wider one, a host's
+standing in for an application that sets none and a route's replacing
+them all, is superseded by
+[ADR 0110](0110-the-application-asks-and-the-operator-caps.md): the
+application asks, and a host's, an application's, a route's and the
+node's `limits` are caps on what it asks. The rest of this record
+stands.

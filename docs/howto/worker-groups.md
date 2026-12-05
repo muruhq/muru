@@ -7,6 +7,11 @@ heavy ones) and isolation (a slow endpoint cannot take the capacity of a
 fast one). Without groups there is one group, `default`, which is the
 release's own settings.
 
+A group chooses the processes that serve a request. What the request
+may do, its largest body, its deadline and how its upload is received,
+is set in a [`[[tool.muru.requests]]` rule](request-settings.md), which
+selects requests the same way.
+
 Groups ship with the application in its `[tool.muru]` table, in
 `pyproject.toml` or `muru.toml`:
 
@@ -21,7 +26,7 @@ processes = 1
 threads = 50
 
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 processes = 6
 threads = 1
 ```
@@ -30,15 +35,17 @@ or in an applied file, under the release, where they replace the table's:
 
 ```toml
 [app.shop.release.r42.groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 processes = 6
 threads = 1
 ```
 
-`paths` are prefixes, matched on segment boundaries like routes (`/reports`
-covers `/reports` and `/reports/daily`, not `/reportsx`); a trailing `*`
-means the same thing and is accepted for readability. The most specific
-match across all groups wins, and everything unclaimed goes to the default
+`paths` are prefixes, matched on segment boundaries like routes:
+`/reports` covers `/reports` and `/reports/daily`, not `/reportsx`. A
+`*` stands for exactly one segment, so `/sites/*/deploys` covers
+`/sites/acme/deploys` and what lies under it, and `/reports/*` covers
+`/reports/daily` and not `/reports` itself. The most specific match
+across all groups wins, and everything unclaimed goes to the default
 group. A group's `processes`, `threads`, `sync_threads` and `concurrency`
 default to the release's own values. A group needs at least one path, or
 a `match`, and one process, cannot be named `default`, and takes a name of
@@ -55,12 +62,12 @@ host or method:
 
 ```toml
 [groups.uploads]
-paths = ["/files/*"]
+paths = ["/files"]
 match = { method = ["POST", "PUT"] }
 processes = 2
 
 [groups.partner]
-paths = ["/reports/*"]
+paths = ["/reports"]
 match = { host = ["partner.example.com"] }
 threads = 4
 
@@ -78,8 +85,9 @@ written once as a client class and the group names the class.
 A group asking more of a request comes before one asking less: a group
 with two lists is tried before a group with one, and a group with a list
 before a group with none, so a class's group still comes ahead of the
-groups for every class. Among groups asking as much, the longer path
-prefix wins. Two groups that ask the same of the same path are refused,
+groups for every class. Among groups asking as much, the path with more
+segments wins, and between two of a length the one with a literal
+segment where the other first has `*`. Two groups that ask the same of the same path are refused,
 since nothing could order them; two that ask different methods of the
 same path are the usual way to split reads from writes.
 
@@ -89,7 +97,7 @@ serving line, which describes the default group:
 ```
 muru: serving shop.wsgi:application on http://127.0.0.1:8080 with 2 workers of 8 threads
 muru: group hot serves /api/status, /api/ping with 1 worker of 50 threads
-muru: group reports serves /reports/* with 6 workers of 1 thread
+muru: group reports serves /reports with 6 workers of 1 thread
 ```
 
 ## Timeouts, memory and recycling per group
@@ -102,7 +110,7 @@ keeps short timeouts and is not recycled:
 
 ```toml
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 processes = 2
 threads = 1
 timeouts = { soft_timeout = "120s", hard_timeout = "300s" }
@@ -118,11 +126,13 @@ order](recycling.md#how-many-at-once-and-in-which-order): here each
 worker of the group stops before its replacement starts, so the group
 never holds a third large worker.
 
-A group's `timeouts` table also takes the request timeouts the edge
-enforces, `queue_timeout`, `request_deadline`, `body_idle_timeout` and
-`response_idle_timeout`, and the group takes `max_body_size`, for the
-requests its workers serve, as [timeouts](timeouts.md#with-the-application)
-describes.
+A group's `timeouts` table also takes `queue_timeout`, how long a
+request waits for one of the group's workers. The other request
+timeouts, `request_deadline`, `body_idle_timeout` and
+`response_idle_timeout`, and `max_body_size` are set in a
+[rule](request-settings.md) with the group's paths, as
+[timeouts](timeouts.md#what-the-application-asks) describes, and a group that
+sets one is refused.
 
 A group's `start_timeout` is how long each of its workers may take from
 its fork to being ready, and a release's start waits for the longest of
@@ -131,7 +141,7 @@ its own and those of its groups that are not optional, as
 
 ```toml
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 timeouts = { start_timeout = "10m" }
 ```
 
@@ -154,7 +164,7 @@ without:
 
 ```toml
 [groups.batch]
-paths = ["/batch/*"]
+paths = ["/batch"]
 optional = true
 processes = 1
 ```
@@ -185,7 +195,7 @@ slots of the others:
 
 ```toml
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 mounts = ["reports"]
 processes = 2
 ```

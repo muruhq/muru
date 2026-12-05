@@ -23,7 +23,7 @@ A page is one of:
 
 | Key | Meaning |
 | --- | --- |
-| `file` | a file sent as the body, with the content type its name implies. A release's own page may be relative to its source directory, and a host's, route's or overlay's page in a file given to `muructl apply` relative to that file's directory; in the daemon's own file the path is absolute. The file is read when the configuration is applied, so a change needs a new release or another apply |
+| `file` | a file sent as the body, with the content type its name implies. A release's own page may be relative to its source directory, and a host's, route's or overlay's page in a file given to `muructl apply` relative to that file's directory, as is a page in the daemon's own file. The file is read when the configuration is applied, so a change needs a new release or another apply |
 | `template` | a [template](#templates) the edge renders for each error; `content_type` sets its type (default `text/html; charset=utf-8`) |
 | `path` | a path of the application, which the edge asks for the page as an internal sub-request |
 

@@ -343,7 +343,7 @@
           "type": "string"
         },
         "file": {
-          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads; in the daemon's own file the path is absolute.",
+          "description": "A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included.",
           "type": "string"
         },
         "path": {
@@ -382,7 +382,7 @@
           "type": "string"
         },
         "secret_file": {
-          "description": "A file holding the key, instead of `secret`.",
+          "description": "A file holding the key, instead of `secret`. A relative path is taken from the file's directory.",
           "type": "string"
         },
         "types": {
@@ -448,11 +448,11 @@
     },
     "Limits": {
       "additionalProperties": false,
-      "description": "The `[limits]` table: sizes and durations as the configuration writes them.",
+      "description": "The `[limits]` table: sizes and durations as the configuration writes them. Its `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` are the node's caps on what an application may ask for a request: nothing served goes above them, and an application that asks nothing has the built-in default (10MB, 5s, 60s, 60s and 60s), lowered to the cap.",
       "properties": {
         "body_idle_timeout": {
-          "default": "60s",
-          "description": "Time a client may pause while sending a body.",
+          "default": "5m",
+          "description": "The longest an application may ask for a client to pause while sending a body.",
           "type": "string"
         },
         "header_read_timeout": {
@@ -475,8 +475,8 @@
           "type": "string"
         },
         "max_body_size": {
-          "default": "10MB",
-          "description": "Largest request body, for example 10MB.",
+          "default": "100MB",
+          "description": "The largest request body an application may ask for, for example 100MB.",
           "type": "string"
         },
         "max_connections": {
@@ -513,22 +513,27 @@
           "type": "integer"
         },
         "queue_timeout": {
-          "default": "5s",
-          "description": "Time a request may wait for a worker.",
+          "default": "30s",
+          "description": "The longest an application may ask for a request to wait for a worker.",
           "type": "string"
         },
         "request_deadline": {
-          "default": "300s",
-          "description": "Time a request may take to produce its response head.",
+          "default": "10m",
+          "description": "The longest an application may ask for a request to take to produce its response head.",
           "type": "string"
         },
         "response_idle_timeout": {
-          "default": "60s",
-          "description": "Time a worker may pause mid-response.",
+          "default": "5m",
+          "description": "The longest an application may ask for a worker to pause mid-response.",
           "type": "string"
         },
         "spool_quota": {
           "description": "What stored uploads may hold at once across every application; no limit without it.",
+          "type": "string"
+        },
+        "websocket_max_message_size": {
+          "default": "64MB",
+          "description": "The largest WebSocket message an application may ask for, for example 64MB.",
           "type": "string"
         }
       },
@@ -773,7 +778,7 @@
           "type": "string"
         },
         "secret_file": {
-          "description": "A file holding the key, in place of `secret`.",
+          "description": "A file holding the key, in place of `secret`. A relative path is taken from the file's directory.",
           "type": "string"
         }
       },
@@ -964,7 +969,7 @@
           "type": "string"
         },
         "path": {
-          "description": "For a file store, the directory; the daemon's secrets directory under the store's name otherwise.",
+          "description": "For a file store, the directory; the daemon's secrets directory under the store's name otherwise. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`secrets/NAME` in the state directory"
         },
@@ -1052,16 +1057,16 @@
           "description": "Whether a Python the node lacks is downloaded for a release that requests it."
         },
         "python_install_dir": {
-          "description": "Where managed interpreters go; a shared read-only directory for several daemons.",
+          "description": "Where managed interpreters go; a shared read-only directory for several daemons. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`python` in the state directory"
         },
         "uv": {
-          "description": "The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH).",
+          "description": "The uv to run, in place of the lookup order (`MURU_UV`, a uv beside muructl, uv on PATH). A relative path with a directory in it is taken from the file's directory; a name alone is looked up on PATH.",
           "type": "string"
         },
         "uv_config": {
-          "description": "A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies.",
+          "description": "A `uv.toml` passed to builds as their configuration file, for mirrors and TLS settings; the project's own `[tool.uv]` still applies. A relative path is taken from the file's directory.",
           "type": "string"
         },
         "uv_version": {
@@ -1069,7 +1074,7 @@
           "type": "string"
         },
         "wheel_dir": {
-          "description": "A local directory of wheels for the runtime library.",
+          "description": "A local directory of wheels for the runtime library. A relative path is taken from the file's directory.",
           "type": "string",
           "x-default": "`MURU_WHEEL_DIR`, when set"
         }

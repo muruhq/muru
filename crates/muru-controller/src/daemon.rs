@@ -610,6 +610,13 @@ pub enum Command {
         /// reset put back.
         done: oneshot::Sender<Result<(Vec<muru_edge::access::Override>, usize), String>>,
     },
+    /// Section 4.6: send the edge a snapshot, after a change to what an
+    /// application's requests may have that changes no release: the
+    /// caps of its `limits`.
+    Republish {
+        /// Answered once the snapshot is with the edge.
+        done: oneshot::Sender<Result<(), String>>,
+    },
     /// Section 4.12: serve the maintenance page for an application, or
     /// serve it as usual again.
     SetMaintenance {
@@ -3813,6 +3820,7 @@ fn request_limits_message(limits: &muru_config::RequestLimitSettings) -> Option<
         request_deadline: limits.request_deadline,
         body_idle_timeout: limits.body_idle_timeout,
         response_idle_timeout: limits.response_idle_timeout,
+        websocket_max_message_size: limits.websocket_max_message_size,
     }
     .to_message()
 }
@@ -4020,7 +4028,8 @@ pub fn proxy_message(proxy: &muru_config::Proxy) -> pb::Proxy {
 }
 
 /// The node-wide error pages and override as the snapshot carries them
-/// (section 4.12), checked; a page file must be an absolute path.
+/// (section 4.12), checked; a page file is absolute by now, a relative
+/// one having been taken from the file's directory (issue 1161).
 pub(crate) fn error_tables_message(
     pages: &std::collections::BTreeMap<String, muru_config::ErrorPage>,
     override_: Option<&muru_config::ErrorOverride>,
@@ -4215,7 +4224,7 @@ fn request_headers_message(table: &muru_config::RequestHeaders) -> pb::HeaderRul
 
 /// A `response_headers` table (section 4.7) as the snapshot carries it,
 /// a header added more than once with a field for each value.
-fn response_headers_message(table: &muru_config::ResponseHeaders) -> pb::HeaderRules {
+pub(crate) fn response_headers_message(table: &muru_config::ResponseHeaders) -> pb::HeaderRules {
     pb::HeaderRules {
         remove: table.remove.clone(),
         set: header_fields(&table.set),
@@ -4516,11 +4525,34 @@ impl Daemon {
                     .iter()
                     .filter(|pool| pool.app == app.name && pool.release == release.id)
                     .collect();
+
+                // Section 4.6: what a cap lowers of a release that has
+                // workers is part of its condition.
+
+                let mut message = release.message.clone();
+
+                if workers > 0 {
+                    let lowered = crate::caps::lowered_for(
+                        &self.store,
+                        &app.name,
+                        &release.spec,
+                        &self.info.limits.read().expect("limits poisoned"),
+                    );
+
+                    for line in lowered {
+                        if !message.is_empty() {
+                            message.push_str("; ");
+                        }
+
+                        message.push_str(&line);
+                    }
+                }
+
                 releases.push(ReleaseRow {
                     id: release.id.clone(),
                     state: release.state.as_str().to_owned(),
                     serving: app.current.as_deref() == Some(release.id.as_str()),
-                    message: release.message.clone(),
+                    message,
                     workers,
                     slots_busy: pools.iter().map(|pool| pool.busy as usize).sum(),
                     websockets: pools.iter().map(|pool| pool.websockets as usize).sum(),
@@ -5328,27 +5360,36 @@ impl Daemon {
     }
 
     /// How long an edge is given to finish its connections when it is
-    /// replaced: the request deadline, so a response in flight can
-    /// complete, and a little over. A virtual host or a route may set a
-    /// deadline of its own (section 4.6), so it is the longest of them.
+    /// replaced: the longest request deadline in force, so a response
+    /// in flight can complete, and a little over. That is the longest a
+    /// running release or one of its rules asks, or a route with no
+    /// application behind it states (section 4.6), never less than
+    /// what a request asking nothing has and never more than the
+    /// node's cap.
     fn drain_grace(&self) -> Duration {
-        let hosts = self
-            .store
-            .hosts()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(_, host)| host.timeouts);
         let routes = self
             .store
             .routes()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|route| route.timeouts);
-        let longest = hosts
-            .chain(routes)
-            .filter_map(|timeouts| timeouts.request_deadline)
-            .filter_map(|text| muru_config::parse_duration(&text).ok())
-            .fold(self.limits.request_deadline, Duration::max);
+            .filter_map(|route| route.limits?.request_deadline)
+            .filter_map(|text| muru_config::parse_duration(&text).ok());
+        let releases = self
+            .running
+            .keys()
+            .filter_map(|(app, id)| self.store.release(app, id).ok())
+            .flat_map(|release| {
+                crate::caps::asks(&release.spec)
+                    .into_iter()
+                    .filter_map(|ask| ask.asked[2])
+                    .collect::<Vec<_>>()
+            })
+            .map(Duration::from_millis);
+        let limits = &self.limits;
+        let longest = routes
+            .chain(releases)
+            .fold(limits.request_deadline, Duration::max)
+            .min(limits.caps.request_deadline);
 
         longest + Duration::from_secs(5)
     }
@@ -8626,6 +8667,13 @@ impl Daemon {
             Command::GetScaleStatus { app, id, done } => {
                 let _ = done.send(self.scale_status(&app, &id));
             }
+            Command::Republish { done } => {
+                let _ = done.send(
+                    self.push_snapshot()
+                        .await
+                        .map_err(|error| format!("{error:#}")),
+                );
+            }
             Command::SetMaintenance { app, on, done } => {
                 let _ = done.send(self.set_maintenance(&app, on).await);
             }
@@ -10966,8 +11014,8 @@ impl Daemon {
                     .filter(|app| !app.access_log.is_empty())
                     .map(|app| app.access_log.choice().to_message());
 
-                // Section 4.6: the limits the release, its groups and its
-                // mounts set on the requests they serve.
+                // Section 4.6: the limits the release and its rules set
+                // on the requests it serves, and its groups' queues.
 
                 let spec = self
                     .store
@@ -10980,6 +11028,14 @@ impl Daemon {
                         .and_then(|own| own.limits.message())
                 };
 
+                // The rules were checked when the release was made, so
+                // one that fails here leaves the release none.
+
+                let requests = spec
+                    .as_ref()
+                    .and_then(|spec| crate::requests::messages(&spec.requests).ok())
+                    .unwrap_or_default();
+
                 apps.push(pb::AppWorkers {
                     preview_secret: secrets
                         .get(&(name.clone(), id.clone()))
@@ -10988,6 +11044,13 @@ impl Daemon {
                     detour_paths: Vec::new(),
                     sticky: running.sticky_until.is_some(),
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
+
+                    requests,
+                    cap: self
+                        .store
+                        .app(name)
+                        .ok()
+                        .and_then(|app| app.settings.cap().message()),
                     app: name.clone(),
                     release: id.clone(),
                     serving: self.serving.get(name) == Some(id),
@@ -11046,7 +11109,6 @@ impl Daemon {
                                 .mounts
                                 .iter()
                                 .map(|mount| pb::Mount {
-                                    limits: mount.limits.message(),
                                     name: mount.name.clone(),
                                     path: mount.path.clone(),
                                     internal: mount.internal,
@@ -11146,12 +11208,9 @@ impl Daemon {
             // Sections 4.6 and 11.2: the host's limits on a request and
             // its access log choice, which were checked when applied.
 
-            let limits = muru_config::check_request_limits(
-                host.max_body_size.as_deref(),
-                host.timeouts.as_ref(),
-            )
-            .ok()
-            .and_then(|limits| request_limits_message(&limits));
+            let limits = muru_config::check_request_caps(host.limits.as_ref())
+                .ok()
+                .and_then(|limits| request_limits_message(&limits));
             let mut choice = AccessLogSpec::from_host(&host).choice();
             choice.format = host
                 .access_log_format
@@ -11231,12 +11290,9 @@ impl Daemon {
                     .compression
                     .as_ref()
                     .and_then(|table| compression_choice(table).ok()),
-                limits: muru_config::check_request_limits(
-                    route.max_body_size.as_deref(),
-                    route.timeouts.as_ref(),
-                )
-                .ok()
-                .and_then(|limits| request_limits_message(&limits)),
+                limits: muru_config::check_request_caps(route.limits.as_ref())
+                    .ok()
+                    .and_then(|limits| request_limits_message(&limits)),
                 traffic: self.route_traffic(&route, &included, &rollouts),
                 client_classes: route.classes().to_vec(),
                 strip_prefix: muru_config::stripped_part(route.strip_prefix.as_deref()).to_owned(),

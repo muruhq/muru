@@ -9,6 +9,140 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a41 (2026-12-05)
+
+### Added
+
+- Added uploads received by the edge under `muructl run` and `muructl serve`,
+  for the requests a `[[tool.muru.requests]]` rule declares with `upload`.
+  `muructl run` gained `--spool-quota`, 1GB by default as under serve, and
+  answers 507 past it. ([#1151](https://github.com/muruhq/muru/issues/1151))
+- Added `websocket_max_message_size`, the largest message a client may send on
+  a WebSocket, which was fixed at 1MB. A project asks for it in `[tool.muru]`
+  or in a `[[tool.muru.requests]]` rule, and the operator caps it in every
+  `limits` table, with `--websocket-max-message-size` on `muructl run` and
+  `muructl serve` and with `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE`. The default
+  stayed 1MB and the cap is 64MB where none is set. A message larger than 4MB
+  crossed the worker link in pieces. ([#1171](https://github.com/muruhq/muru/issues/1171))
+
+### Changed
+
+- Changed who sets a request's limits. The application's settings ask for
+  `max_body_size` and the four request timeouts, and every operator `limits`
+  table (the daemon's `[limits]`, a virtual host's, a route's, the new
+  `[app.NAME.limits]` and `muructl app set --limit`, `[serve.limits]` in the
+  serve file and `[run.limits]` in `muru.local.toml`) and the `--max-body-size`
+  and `--timeout` options became caps, which lower what is asked and never
+  supply a value. The defaults became 10MB, a 60s deadline (from 300s), a 5s
+  queue and 60s idle timeouts in every mode, under built-in caps of 100MB, 10m,
+  30s and 5m, so `muructl run` lost its 100MB body default. A host's and a
+  route's `max_body_size` and `timeouts` keys moved into `limits`, and the
+  project's serve table lost `max_body_size` and its request timeouts. A limit
+  the application asked for that a cap lowered was reported by `muructl run`,
+  `muructl serve` and `muructl deploy` with what raises the cap, and shown by
+  `--print-config`, `muructl release show`, `muructl deployment show
+  --effective` and the 413 and 504 pages. ([#1153](https://github.com/muruhq/muru/issues/1153))
+- Added `[[tool.muru.requests]]` rules, which set `max_body_size`, the request
+  timeouts, uploads, `compression` and `response_headers` for the requests a
+  rule covers by `paths`, `exact` and a `match` of method, host and client
+  class, under `muructl run`, `muructl serve` and the daemon. Rules are ranked
+  by match lists, then path length, then literal segments before `*`, and a
+  request takes each key from the first rule that sets it, then the release.
+  A `*` in a rule's or a worker group's path became exactly one segment, so
+  `/reports/*` no longer covers `/reports`. Mounts lost `max_body_size`, and
+  worker groups lost `max_body_size`, `request_deadline`, `body_idle_timeout`
+  and `response_idle_timeout`: a rule with the same paths sets them. ([#1154](https://github.com/muruhq/muru/issues/1154))
+- Changed the file `muructl serve --config` or `MURU_SERVE_CONFIG` names into
+  the operator's serve file, read over the project's settings and no longer in
+  place of them. It holds `[serve]`, `[places]`, `[vars]`, `[[static]]`,
+  `[[instrumentation]]`, `tracing`, `lazy_imports` and `import_report`, and
+  refuses anything else. A list combines with the layer beneath by what it
+  holds: `timeout` and `memory` by name, static entries by path prefix, the
+  serve file adds to `pass_env` and `access_log_exclude`, and `trusted_proxy`
+  and `services` are replaced. `[tool.muru.serve]` takes
+  `[[tool.muru.serve.static]]` entries in place of `static = ['PREFIX=DIR']`,
+  `muru.local.toml` takes `[[static]]`, and a static directory may be an
+  absolute path in the serve file, in `muru.local.toml` and on `--static` and
+  `MURU_SERVE_STATIC` of `muructl run` and `muructl serve`. The serve table
+  lost its `python` key: `--python` or `MURU_SERVE_PYTHON` names the
+  interpreter. A command run for the project reads the serve file only when
+  it takes serve's way, and `--config` is refused under the run's. ([#1158](https://github.com/muruhq/muru/issues/1158))
+- Changed what a place binding may hold, by where it is written. A relative
+  path is a directory in the project on every option and in every file of a
+  project, with no `..` in it: `muructl run --place NAME=DIR` no longer takes a
+  relative `DIR` from the directory the command runs in, and `muru.local.toml`
+  no longer takes one from its own directory. `--place`, `MURU_SERVE_PLACE_NAME`
+  and `muru.local.toml` take an absolute path for a directory elsewhere, and
+  `[tool.muru.serve.places]` no longer takes one, as `[tool.muru.run.places]`
+  never did. The daemon's own files are unchanged. ([#1159](https://github.com/muruhq/muru/issues/1159))
+- `run_dir` and `runtime_dir` are no longer keys of the serve table
+  (`[tool.muru.serve]`, and `[serve]` in `muru.toml` or a file `muructl serve
+  --config` names). A file with either is refused with a message naming what sets
+  it: `--run-dir`, `MURU_SERVE_RUN_DIR` or `MURU_RUN_DIR` for the run directory,
+  and `--runtime-dir` or `MURU_SERVE_RUNTIME_DIR` for the runtime directory.
+  `muructl serve --print-config` names the two directories, and what set each, in
+  the lines after its `[serve]` table. ([#1169](https://github.com/muruhq/muru/issues/1169))
+- `muructl run --print-config` and `muructl serve --print-config` show a relative
+  path the command reads for the project as the absolute path it resolves to:
+  `python` when it is a path, `env_file`, `tls_cert`, `tls_key`, `reload_dirs`,
+  `access_log_file`, `data_dir` and `static_dir`, and a relative `media_dir` or
+  `uploads_dir` in the data directory. `muructl deployment show --effective`
+  against a run or a serve shows the same paths. `muructl serve
+  --print-config` names the interpreter it would use and what named it, as
+  `muructl run --print-config` does. The `place` lines of the report
+  keep a place's reference beside its directory, as `(its default in
+  [tool.muru.places]; as media:reports)`. ([#1170](https://github.com/muruhq/muru/issues/1170))
+
+### Fixed
+
+- Fixed `muructl run`, `serve` and `check` given the project as a relative path
+  from another directory: the check did not find the project's own modules, the
+  environment build asked uv for a project under the project, and a file hint
+  root and a place value in `env` were relative. The project is now made
+  absolute as the command starts. ([#1156](https://github.com/muruhq/muru/issues/1156))
+- Fixed the path keys of the daemon's own file being taken from the directory
+  the daemon was started in: a secret store's `path`, the `secret_file` of an
+  event sink and of the overlay webhook, and `uv`, `uv_config`,
+  `python_install_dir` and `wheel_dir` in `[tools]`. A relative path is now
+  taken from the file's directory, and an error page's `file` may be relative
+  there too. ([#1161](https://github.com/muruhq/muru/issues/1161))
+- Fixed a relative `--run-dir` or `--runtime-dir` on `muructl serve`, and a
+  relative `--runtime-dir` on `muructl exec` and `muructl command`, which were
+  kept as typed and so named another directory for the host and the project's
+  commands, which run in the project. Both are now made absolute from the
+  directory the command runs in, as are the variables that stand for them. ([#1162](https://github.com/muruhq/muru/issues/1162))
+- Fixed a relative `MURU_UV`, which named one file when muructl asked uv for an
+  interpreter and another, under the project, when it built the environment. It
+  is now made absolute from the directory the command runs in. ([#1163](https://github.com/muruhq/muru/issues/1163))
+- Fixed a relative `HOME`, or a relative `XDG_STATE_HOME`, `XDG_CACHE_HOME`,
+  `XDG_CONFIG_HOME` or `XDG_RUNTIME_DIR`, giving the application relative data,
+  media, uploads and static directories. The default locations worked out from
+  those variables are now absolute, taken from the directory the command runs
+  in. ([#1164](https://github.com/muruhq/muru/issues/1164))
+- Fixed `muructl check --env-file`, and `--python` on `muructl deploy` and
+  `muructl render`, which took a relative path from the directory the command
+  ran in. They now take it from the project or the source, as the same flags
+  of the other commands do. ([#1165](https://github.com/muruhq/muru/issues/1165))
+- Fixed a `--python` value with no directory in it, such as `python3.13`,
+  being read as a path when a file of that name was in the directory the
+  command ran in. Such a value is now always a request, and a file at the top
+  of the project is written `./python3.13`. ([#1166](https://github.com/muruhq/muru/issues/1166))
+- Fixed `muructl serve` taking an empty `MURU_RUN_DIR` as its run directory,
+  which put its sockets in the directory the command ran in. An empty value
+  now means the default, as it does for the other location variables. ([#1167](https://github.com/muruhq/muru/issues/1167))
+- Fixed a WebSocket that the edge closes itself, for a message over the size
+  limit (1009), a protocol failure (1002) or text that is not UTF-8 (1007),
+  keeping its connection open until the client hung up or the idle timeout
+  passed. The edge now ends the connection as soon as the client has answered
+  with its own close frame. ([#1187](https://github.com/muruhq/muru/issues/1187))
+
+### Documentation
+
+- Added a reference page, Relative paths, that states what a relative path on a
+  muructl command line, in a variable or in a configuration file is relative
+  to, and named the base in the help of every option that takes a path. ([#1160](https://github.com/muruhq/muru/issues/1160))
+
+
 ## 0.1.0a40 (2026-12-03)
 
 ### Added

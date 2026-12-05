@@ -83,6 +83,10 @@ python = '{sys.executable}'
 processes = 1
 env = {{ PRECHECKS = '{prechecks}' }}
 
+[[app.uploads.release.r1.requests]]
+paths = ['/big']
+max_body_size = '20MB'
+
 [host.site]
 names = ['site.test']
 listeners = ['127.0.0.1:{daemon.port}']
@@ -113,7 +117,7 @@ host = 'site'
 path = '/big/'
 app = 'uploads'
 upload = 'raw'
-max_body_size = '20MB'
+limits = {{ max_body_size = '20MB' }}
 hash = []
 
 [[route]]
@@ -436,10 +440,10 @@ def test_the_spool_quota_is_507(site: Site) -> None:
     assert within.status == 200
 
 
-def test_a_route_may_raise_the_body_limit(site: Site) -> None:
+def test_a_rule_may_ask_for_a_larger_body_within_the_routes_cap(site: Site) -> None:
     content = b"y" * (11 * 1024 * 1024)
 
-    # Over the edge's own 10MB, refused from the declared length alone.
+    # Over the default 10MB, refused from the declared length alone.
 
     statuses, _ = exchange(
         site,

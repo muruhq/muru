@@ -296,14 +296,10 @@ pub struct MountSpec {
     /// The interface the mount's requests may be handed to (section 6.14).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<muru_config::Handoff>,
-    /// The mount's own limits on the requests it serves (section 4.6):
-    /// its largest body.
-    #[serde(default, skip_serializing_if = "ServedLimits::is_empty")]
-    pub limits: ServedLimits,
 }
 
-/// The limits a release, a worker group or a mount sets on the requests
-/// it serves (section 4.6), which the edge enforces: sizes in bytes and
+/// The limits a release sets on the requests it serves (section 4.6),
+/// and a worker group's queue_timeout, which the edge enforces: sizes in bytes and
 /// durations in milliseconds, each none where the level says nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServedLimits {
@@ -322,6 +318,9 @@ pub struct ServedLimits {
     /// How long a worker may pause mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_idle_timeout_ms: Option<u64>,
+    /// The largest WebSocket message a client may send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub websocket_max_message_size: Option<u64>,
 }
 
 impl ServedLimits {
@@ -342,6 +341,7 @@ impl ServedLimits {
             request_deadline_ms: millis(settings.request_deadline),
             body_idle_timeout_ms: millis(settings.body_idle_timeout),
             response_idle_timeout_ms: millis(settings.response_idle_timeout),
+            websocket_max_message_size: settings.websocket_max_message_size,
         }
     }
 
@@ -354,12 +354,19 @@ impl ServedLimits {
             request_deadline_ms: self.request_deadline_ms.unwrap_or(0),
             body_idle_timeout_ms: self.body_idle_timeout_ms.unwrap_or(0),
             response_idle_timeout_ms: self.response_idle_timeout_ms.unwrap_or(0),
+            websocket_max_message_size: self.websocket_max_message_size.unwrap_or(0),
         })
     }
 
     /// The largest body as a table writes it.
     pub fn max_body_size_text(&self) -> Option<String> {
         self.max_body_size.map(muru_config::format_size)
+    }
+
+    /// The largest WebSocket message as a table writes it.
+    pub fn websocket_size_text(&self) -> Option<String> {
+        self.websocket_max_message_size
+            .map(muru_config::format_size)
     }
 
     /// The request timeouts by the key a `timeouts` table gives each,
@@ -400,6 +407,10 @@ impl ServedLimits {
             .max_body_size_text()
             .map(|size| format!("max_body_size {size}"))
             .into_iter()
+            .chain(
+                self.websocket_size_text()
+                    .map(|size| format!("websocket_max_message_size {size}")),
+            )
             .collect();
         parts.extend(
             self.timeouts()
@@ -416,7 +427,8 @@ impl ServedLimits {
 pub struct GroupSpec {
     /// The group's name.
     pub name: String,
-    /// Path prefixes it serves, with an optional trailing `*`.
+    /// The path patterns it serves: prefixes in which `*` is one
+    /// segment.
     pub paths: Vec<String>,
     /// The named mounts its workers serve beside the default mount;
     /// every mount when empty (ADR 0033).
@@ -452,8 +464,9 @@ pub struct GroupSpec {
     /// 7.1).
     #[serde(default, skip_serializing_if = "GroupTimeouts::is_empty")]
     pub timeouts: GroupTimeouts,
-    /// The group's own limits on the requests it serves (section 4.6),
-    /// each the release's when absent.
+    /// How long a request may wait for one of the group's workers
+    /// (section 4.6), the release's when absent: the one limit on a
+    /// request that is a group's, since the queue is its own.
     #[serde(default, skip_serializing_if = "ServedLimits::is_empty")]
     pub limits: ServedLimits,
     /// The group's own memory policy, resolved over the release's; the
@@ -626,6 +639,11 @@ pub struct ReleaseSpec {
     /// before they existed.
     #[serde(default)]
     pub static_dirs: Vec<StaticSpec>,
+    /// The release's rules for some of its requests (section 4.6), as
+    /// its table has them, checked; none for a release recorded before
+    /// they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<muru_config::RequestRule>,
     /// Python logging defaults (section 11.4).
     #[serde(default)]
     pub logging: muru_config::PythonLogging,

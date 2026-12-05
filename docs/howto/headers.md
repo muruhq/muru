@@ -116,3 +116,22 @@ are applied, so it is always there. A development run adds
 
 `muructl host list` and `muructl route list` show what each host and
 route removes, sets and adds.
+
+## An application's own rules
+
+An application removes, sets and adds headers on the responses to some
+of its requests with `response_headers` in a
+[`[[tool.muru.requests]]` rule](request-settings.md) of its project,
+which takes `remove`, `set` and `add` as a host's table does:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/account"]
+response_headers = { set = { Cache-Control = "no-store" } }
+```
+
+The rule's table is applied first, then the host's and the route's, so
+the operator's route has the last word on a header both name. A rule
+applies under `muructl run` and `muructl serve` as well, where there
+are no hosts and routes, and to the project's own static files. A rule
+takes no `request_headers`.

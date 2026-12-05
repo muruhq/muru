@@ -77,7 +77,24 @@ pub struct AppSettings {
     /// (section 9.17, issue 1011), by the service's name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, muru_config::ServiceOverride>,
+    /// The operator's caps on what the application may ask for a
+    /// request (section 4.6, ADR 0110), by the key of a `limits` table:
+    /// `max_body_size` in bytes and the four timeouts in milliseconds.
+    /// Unlike the rest these are no release's settings: they bound the
+    /// releases that serve, from the next snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub limits: BTreeMap<String, u64>,
 }
+
+/// The keys of an application's `limits`, in the order they are shown.
+pub const LIMITS: [&str; 6] = [
+    "max_body_size",
+    "queue_timeout",
+    "request_deadline",
+    "body_idle_timeout",
+    "response_idle_timeout",
+    "websocket_max_message_size",
+];
 
 /// The host timeouts an application sets, by their key in a `timeouts`
 /// table, in the order they are shown.
@@ -192,10 +209,34 @@ impl AppSettings {
                         .map_err(|error| format!("service.{name}: {error}"))
                 })
                 .collect::<Result<_, _>>()?,
+            limits: message.limits.clone().into_iter().collect(),
         };
 
         settings.check()?;
         Ok(settings)
+    }
+
+    /// The caps as the edge is given them (section 4.6).
+    pub fn cap(&self) -> crate::model::ServedLimits {
+        let limit = |key: &str| self.limits.get(key).copied();
+
+        crate::model::ServedLimits {
+            max_body_size: limit("max_body_size"),
+            queue_timeout_ms: limit("queue_timeout"),
+            request_deadline_ms: limit("request_deadline"),
+            body_idle_timeout_ms: limit("body_idle_timeout"),
+            response_idle_timeout_ms: limit("response_idle_timeout"),
+            websocket_max_message_size: limit("websocket_max_message_size"),
+        }
+    }
+
+    /// A cap as a table writes it: a size, or a duration.
+    fn limit_text(key: &str, value: u64) -> String {
+        if key == "max_body_size" || key == "websocket_max_message_size" {
+            muru_config::format_size(value)
+        } else {
+            duration(value)
+        }
     }
 
     /// The settings as an admin message.
@@ -240,6 +281,7 @@ impl AppSettings {
                     )
                 })
                 .collect(),
+            limits: self.limits.clone().into_iter().collect(),
             notice: String::new(),
         }
     }
@@ -314,6 +356,23 @@ impl AppSettings {
             memory_hard_limit: optional_bytes(&memory.hard_limit, "memory.hard_limit")?,
             memory_check_interval_ms: optional_ms(&memory.check_interval, "memory.check_interval")?,
             services: table.service.clone(),
+            limits: {
+                let caps = muru_config::check_request_caps(table.limits.as_ref())?;
+                let ms = |value: Option<Duration>| value.map(|value| value.as_millis() as u64);
+
+                LIMITS
+                    .iter()
+                    .zip([
+                        caps.max_body_size,
+                        ms(caps.queue_timeout),
+                        ms(caps.request_deadline),
+                        ms(caps.body_idle_timeout),
+                        ms(caps.response_idle_timeout),
+                        caps.websocket_max_message_size,
+                    ])
+                    .filter_map(|(key, value)| Some(((*key).to_owned(), value?)))
+                    .collect()
+            },
         };
 
         settings.check()?;
@@ -355,6 +414,21 @@ impl AppSettings {
         };
         table.memory = (memory != muru_config::Memory::default()).then_some(memory);
         table.service = self.services.clone();
+
+        let limit = |key: &str| {
+            self.limits
+                .get(key)
+                .map(|value| Self::limit_text(key, *value))
+        };
+
+        table.limits = (!self.limits.is_empty()).then(|| muru_config::RequestCaps {
+            max_body_size: limit("max_body_size"),
+            queue_timeout: limit("queue_timeout"),
+            request_deadline: limit("request_deadline"),
+            body_idle_timeout: limit("body_idle_timeout"),
+            response_idle_timeout: limit("response_idle_timeout"),
+            websocket_max_message_size: limit("websocket_max_message_size"),
+        });
     }
 
     /// What can be refused before a release is deployed with them.
@@ -388,6 +462,19 @@ impl AppSettings {
 
         if let Some((key, _)) = zero.iter().find(|(_, value)| *value == Some(0)) {
             return Err(format!("{key} must be more than 0"));
+        }
+
+        for (key, value) in &self.limits {
+            if !LIMITS.contains(&key.as_str()) {
+                return Err(format!(
+                    "limits.{key} is not a cap: the limits are {}",
+                    LIMITS.join(", ")
+                ));
+            }
+
+            if *value == 0 {
+                return Err(format!("limits.{key} must be more than 0"));
+            }
         }
 
         if let (Some(soft), Some(hard)) = (self.memory_soft_limit, self.memory_hard_limit)
@@ -424,6 +511,8 @@ impl AppSettings {
 
         let mut timeouts_ms = self.timeouts_ms.clone();
         timeouts_ms.extend(over.timeouts_ms.clone());
+        let mut limits = self.limits.clone();
+        limits.extend(over.limits.clone());
 
         AppSettings {
             env: env.into_values().collect(),
@@ -456,6 +545,7 @@ impl AppSettings {
 
                 services
             },
+            limits,
         }
     }
 
@@ -516,6 +606,23 @@ impl AppSettings {
             return Ok(());
         }
 
+        if key == "limits" {
+            self.limits.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("limits.") {
+            if !LIMITS.contains(&name) {
+                return Err(format!(
+                    "{key} is not an application setting: the limits are {}",
+                    LIMITS.join(", ")
+                ));
+            }
+
+            self.limits.remove(name);
+            return Ok(());
+        }
+
         if let Some(name) = key.strip_prefix("timeouts.") {
             if !TIMEOUTS.contains(&name) {
                 return Err(format!(
@@ -545,8 +652,8 @@ impl AppSettings {
             "memory.check_interval" => self.memory_check_interval_ms = None,
             other => {
                 return Err(format!(
-                    "{other} is not an application setting: {}, timeouts.KEY, env.NAME, env, \
-                     service.NAME or service.NAME.KEY",
+                    "{other} is not an application setting: {}, timeouts.KEY, limits.KEY, \
+                     limits, env.NAME, env, service.NAME or service.NAME.KEY",
                     SCALARS.join(", ")
                 ));
             }
@@ -617,6 +724,12 @@ impl AppSettings {
         ] {
             if let Some(value) = value {
                 lines.push((key.to_owned(), value));
+            }
+        }
+
+        for key in LIMITS {
+            if let Some(value) = self.limits.get(key) {
+                lines.push((format!("limits.{key}"), Self::limit_text(key, *value)));
             }
         }
 

@@ -258,7 +258,12 @@ creates it, so they can be in place before its first release.
 `--processes`, `--threads`, `--sync-threads`, `--concurrency`,
 `--max-requests`, `--max-lifetime`, `--max-surge`, `--max-unavailable`,
 `--timeout NAME=DURATION` and `--memory KEY=VALUE`, and `--replace`
-removes the settings not given.
+removes the settings not given. `--limit KEY=VALUE` sets one of the
+application's [caps](timeouts.md#the-operators-caps) on what its
+releases ask for a request, such as `--limit max_body_size=200MB`, which
+is `[app.NAME.limits]` in an applied file. A cap holds for every release
+of the application from when it is set, the serving one included, and
+`muructl app unset shop limits.max_body_size` removes it.
 The entrypoint, interface, interpreter and the other settings that say
 what the code is stay with the source and the deploy, as do the tables.
 `muructl app unset` removes settings by key, and `muructl app show`
@@ -1153,7 +1158,10 @@ not.
 
 The configuration file is optional. Its `[[listener]]` entries name the
 addresses to serve, each with `tls = true` when the edge terminates TLS
-on it, and its `[limits]` table sets the body size limit and timeouts.
+on it, and its `[limits]` table sets the node's limits: its
+[caps](timeouts.md#the-operators-caps) on the body size and the
+timeouts an application may ask for a request, and the limits on
+connections.
 
 ## Running it
 

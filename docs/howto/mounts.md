@@ -180,11 +180,22 @@ When `muructl run` starts, a mount's line names what it has of its own:
 muru: mount ws serves /ws from chat.asgi:websocket_app with concurrency 500 of its own and up to 2000 open WebSockets
 ```
 
-A mount of either interface takes `max_body_size`, the largest body of
-a request it serves, in place of the release's, so an upload mount can
-accept large bodies while the rest of the application keeps a small
-limit. [Timeouts](timeouts.md#with-the-application) has the order the
-limits are taken in.
+A mount chooses the entrypoint that serves a request, and takes no
+limit on the request itself. The largest body, the deadline and how an
+upload is received are set in a
+[`[[tool.muru.requests]]` rule](request-settings.md) for the mount's
+path, so an upload mount accepts large bodies while the rest of the
+application keeps a small limit:
+
+```toml
+[mounts.files]
+path = "/files"
+entrypoint = "chat.files:application"
+
+[[requests]]
+paths = ["/files"]
+max_body_size = "500MB"
+```
 
 Mounts share one interpreter: two applications that rely on process-wide
 globals need separate releases.

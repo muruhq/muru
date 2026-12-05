@@ -257,8 +257,7 @@ A host carries settings for every route it has, written once:
 ```toml
 [host.api]
 names = ["api.example.com"]
-max_body_size = "1MB"
-timeouts = { request_deadline = "30s", queue_timeout = "2s" }
+limits = { max_body_size = "1MB", request_deadline = "30s", queue_timeout = "2s" }
 access_log = "errors"
 rate_limits = ["crawlers"]
 
@@ -273,14 +272,12 @@ app = "api"
 host = "api"
 path = "/import"
 app = "api"
-max_body_size = "200MB"
-timeouts = { request_deadline = "120s" }
+limits = { max_body_size = "200MB", request_deadline = "120s" }
 ```
 
 | Key | Sets for the host's requests | A route's own |
 | --- | --- | --- |
-| `max_body_size` | the largest request body | replaces it |
-| `timeouts` | `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md#under-the-daemon) describes | replaces it key by key |
+| `limits` | caps on `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md#the-operators-caps) describes | are the caps used, key by key |
 | `access_log`, `slow`, `access_log_exclude` | which requests the [access log](logging.md#what-the-daemons-access-log-writes) writes | |
 | `access_log_format`, `access_log_file` | the [format of the host's records and the file](logging.md#the-format-and-a-file-for-a-host) that takes them | |
 | `access_log_query` | what the host's records keep of the [query string](logging.md#the-query-string) | |
@@ -290,20 +287,22 @@ timeouts = { request_deadline = "120s" }
 | `rate_limits` | the [rate limits](client-classes.md) every request draws from | are drawn from as well |
 | `maintenance` | what the host's [maintenance mode](error-pages.md#a-whole-virtual-host) lets through | |
 
-A host's limits are a site's defaults: an application that [sets its
-own](timeouts.md#with-the-application) in its release keeps them, and a
-route replaces both. Here every request for `api.example.com` may carry
-1MB and take 30 seconds, except under `/import`, where the route allows 200MB and 120
-seconds and keeps the host's 2 second queue timeout. A key the host
-leaves out is the daemon's own: its `[limits]` and `[logs]` tables, or
-the default. `muructl host list` shows what each host sets, and
-`muructl deployment show --effective` lists every route's limits with the
-level each came from:
+A host's `limits` are caps on what its applications [ask for a
+request](timeouts.md#what-the-application-asks), and a route's own are
+the caps used for its requests. Here a request for `api.example.com`
+carries at most 1MB and takes at most 30 seconds, whatever its
+application asks. Under `/import` the application may have up to 200MB
+and 120 seconds where it asks for them, and its requests still wait at
+most the host's 2 seconds for a worker. A cap gives a request no more
+than its application asked for. A key the host leaves out is the
+daemon's own: its `[limits]` and `[logs]` tables, or the default.
+`muructl host list` shows what each host sets, and `muructl deployment
+show --effective` lists every route's limits with where each came from:
 
 ```
-#   route api /: max_body_size = 1MB (host api)
-#   route api /import: max_body_size = 200MB (the route)
-#   route api /import: timeouts.queue_timeout = 2s (host api)
+#   route api /: max_body_size = 1MB (default 10MB; lowered to the cap of host api's limits)
+#   route api /import: max_body_size = 10MB (default)
+#   route api /import: timeouts.queue_timeout = 2s (default 5s; lowered to the cap of host api's limits)
 ```
 
 ## The canonical name

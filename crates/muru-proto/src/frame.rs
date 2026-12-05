@@ -77,6 +77,11 @@ pub mod flag {
     /// hint (section 4.9): the edge serves the file with static-file
     /// behaviour rather than sending a range the application chose.
     pub const PATH_HINT: u8 = 0x04;
+    /// Set on a MESSAGE frame of a WebSocket that is a piece of a
+    /// message and not its last: the frames that follow, up to the
+    /// first without the flag, are the rest of it (section 5.6). A
+    /// message larger than one frame may be crosses the link this way.
+    pub const MORE: u8 = 0x04;
 }
 
 /// A decoded frame.
@@ -149,6 +154,51 @@ pub async fn write<W: AsyncWrite + Unpin>(
         put_header(&mut header, kind, flags, payload.len());
         writer.write_all(&header).await?;
         writer.write_all(&payload).await
+    }
+}
+
+/// The most of a WebSocket message one MESSAGE frame carries; a larger
+/// message crosses the link in pieces (section 5.6).
+pub const MESSAGE_PIECE: usize = 4 * 1024 * 1024;
+
+/// Write one WebSocket message as its MESSAGE frames: one frame, or for
+/// a message larger than a piece, frames with the MORE flag and a last
+/// one without it. `flags` are the message's own, on every frame.
+pub async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    flags: u8,
+    mut payload: Bytes,
+) -> io::Result<()> {
+    while payload.len() > MESSAGE_PIECE {
+        let piece = payload.split_to(MESSAGE_PIECE);
+        write(writer, kind::MESSAGE, flags | flag::MORE, piece).await?;
+    }
+
+    write(writer, kind::MESSAGE, flags, payload).await
+}
+
+/// The pieces of a WebSocket message that has not all arrived.
+#[derive(Debug, Default)]
+pub struct Pieces {
+    held: BytesMut,
+}
+
+impl Pieces {
+    /// Take one MESSAGE frame: the whole message when the frame ends
+    /// one, with the frame's flags less MORE, and nothing when more of
+    /// it is to come. A message of one frame is passed on as it is.
+    pub fn take(&mut self, frame: Frame) -> Option<(u8, Bytes)> {
+        if frame.flags & flag::MORE != 0 {
+            self.held.extend_from_slice(&frame.payload);
+            return None;
+        }
+
+        if self.held.is_empty() {
+            return Some((frame.flags, frame.payload));
+        }
+
+        self.held.extend_from_slice(&frame.payload);
+        Some((frame.flags, std::mem::take(&mut self.held).freeze()))
     }
 }
 
@@ -249,6 +299,45 @@ mod tests {
 
     use super::*;
     use crate::descriptors::FdReader;
+
+    #[tokio::test]
+    async fn a_message_larger_than_a_piece_crosses_in_frames_and_is_put_together() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let large: Bytes = (0..2 * MESSAGE_PIECE + 5)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<u8>>()
+            .into();
+        let sent = large.clone();
+
+        let writer = tokio::spawn(async move {
+            write_message(&mut client, flag::TEXT, Bytes::from_static(b"small"))
+                .await
+                .unwrap();
+            write_message(&mut client, 0, sent).await.unwrap();
+        });
+
+        let mut reader = BufReader::new(server);
+        let mut pieces = Pieces::default();
+        let mut frames = 0;
+        let mut messages = Vec::new();
+
+        while messages.len() < 2 {
+            let next = read(&mut reader).await.unwrap().unwrap();
+            assert_eq!(next.kind, kind::MESSAGE);
+            assert!(next.payload.len() <= MESSAGE_PIECE);
+            frames += 1;
+            messages.extend(pieces.take(next));
+        }
+
+        writer.await.unwrap();
+
+        // One frame for the small message and three for the large, the
+        // message's own flag kept and MORE taken off.
+
+        assert_eq!(frames, 4);
+        assert_eq!(messages[0], (flag::TEXT, Bytes::from_static(b"small")));
+        assert_eq!(messages[1], (0, large));
+    }
 
     #[tokio::test]
     async fn a_payload_read_whole_in_pieces_or_skipped_arrives_intact_and_a_short_one_fails() {

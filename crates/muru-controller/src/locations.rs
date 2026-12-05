@@ -595,15 +595,24 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// A directory the environment names, `HOME` or an `XDG_*` variable,
+/// as an absolute path (issue 1164): a relative one is taken from the
+/// directory the command runs in, here where the default locations are
+/// worked out, so that every location given out is absolute and the
+/// variables themselves, which are the user's, are left as they are.
+fn from_environment(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 fn home_or_cwd(home: Option<&std::path::Path>) -> PathBuf {
-    home.map(PathBuf::from)
+    home.map(|home| from_environment(home.to_path_buf()))
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 fn xdg(variable: &str, home: Option<&std::path::Path>, fallback: &str) -> PathBuf {
     env::var_os(variable)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .map(|value| from_environment(PathBuf::from(value)))
         .unwrap_or_else(|| home_or_cwd(home).join(fallback))
 }
 
@@ -750,7 +759,7 @@ fn default_run(mode: Mode) -> PathBuf {
             PathBuf::from(format!("/tmp/muru-{uid}"))
         }
         Mode::User => match env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
-            Some(dir) => PathBuf::from(dir).join("muru"),
+            Some(dir) => from_environment(PathBuf::from(dir)).join("muru"),
             None => {
                 // SAFETY: getuid has no preconditions and cannot fail.
 
@@ -780,6 +789,26 @@ fn default_cache(mode: Mode, home: Option<&std::path::Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_home_gives_absolute_default_locations() {
+        // Issue 1164: from the directory the command runs in.
+
+        let here = env::current_dir().expect("a working directory");
+        let home = std::path::Path::new("relhome");
+        assert_eq!(home_or_cwd(Some(home)), here.join("relhome"));
+        assert_eq!(
+            from_environment(PathBuf::from("rel/state")),
+            here.join("rel/state")
+        );
+
+        for mode in [Mode::User, Mode::System] {
+            assert!(default_config(mode, Some(home)).is_absolute());
+            assert!(default_state(mode, Some(home)).is_absolute());
+            assert!(default_logs(mode, Some(home)).is_absolute());
+            assert!(default_cache(mode, Some(home)).is_absolute());
+        }
+    }
 
     #[test]
     fn options_win_over_defaults() {
