@@ -62,7 +62,7 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 41560), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 41560), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 Deploy the project as the application `versions`:
@@ -73,10 +73,11 @@ muructl deploy versions .
 
 ```
 muru: release versions@r1 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -118,7 +119,7 @@ on 3.14t this time, and started the release's host and worker beside
 those of `r1`, which still answers every request:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -152,7 +153,7 @@ A held release can be reached on purpose with its preview header, which
 `muructl preview --header` prints:
 
 ```
-curl -H "$(muructl preview versions@r2 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview versions@r2 --header)" http://127.0.0.1:9080/
 ```
 
 ```
@@ -190,10 +191,11 @@ muructl rollout bluegreen versions@r2
 
 ```
 muru: release versions@r2 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -229,7 +231,7 @@ muru: rolled back to versions@r1 (ready)
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -262,6 +264,7 @@ muructl deploy versions .
 
 ```
 muru: release versions@r3 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 `muructl release show versions@r3` says where the request came from
@@ -285,8 +288,9 @@ muructl app remove versions --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

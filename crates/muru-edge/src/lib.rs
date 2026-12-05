@@ -2325,14 +2325,37 @@ async fn serve<I>(
                         link::Handled::Response(link::reject(&parts, &context, problem))
                     }
                     (None, routing::Decision::Misdirected) => {
+                        // Section 4.3: a loopback name no application
+                        // has is shown the names they do have.
+
+                        let asked = parts
+                            .uri
+                            .authority()
+                            .map(|authority| authority.as_str())
+                            .or_else(|| {
+                                parts
+                                    .headers
+                                    .get(http::header::HOST)
+                                    .and_then(|value| value.to_str().ok())
+                            })
+                            .and_then(|value| value.parse::<http::uri::Authority>().ok());
+                        let listing = routing.local_listing(
+                            local,
+                            host.as_deref(),
+                            context.scheme,
+                            asked.and_then(|authority| authority.port_u16()),
+                        );
+
                         link::Handled::Response(link::reject(
                             &parts,
                             &context,
-                            errors::Problem::new(
-                                StatusCode::MISDIRECTED_REQUEST,
-                                "misdirected",
-                                "No virtual host answers to that name on this listener.",
-                            ),
+                            listing.unwrap_or_else(|| {
+                                errors::Problem::new(
+                                    StatusCode::MISDIRECTED_REQUEST,
+                                    "misdirected",
+                                    "No virtual host answers to that name on this listener.",
+                                )
+                            }),
                         ))
                     }
                     (None, routing::Decision::NoHost) => link::Handled::Response(link::reject(

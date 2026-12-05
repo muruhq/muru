@@ -54,6 +54,22 @@ for group 0, under which OpenShift runs an arbitrary user ID. With a
 read-only root filesystem, a volume mounted there takes its place
 ([files it writes](#files-it-writes)).
 
+`muructl serve` never reads `muru.local.toml`, which holds one
+machine's settings for `muructl run`. `COPY . .` copies one that is in
+the checkout into the image, so list it in `.dockerignore`; `muructl
+serve` warns at start when the project has one:
+
+```
+muru: warning: /app/muru.local.toml is not read by muructl serve; it holds one machine's settings for muructl run, so keep it out of the image
+```
+
+Started outside a container, `muructl serve` warns that it is made for
+one, and runs:
+
+```
+muru: warning: muructl serve is not running in a container, which is what it is for; use muructl run for development and the daemon to serve on a machine
+```
+
 The two `muructl build` steps install from `uv.lock` without resolving
 anything:
 
@@ -222,7 +238,7 @@ muru: error: no runtime library for /app/.venv/bin/python (cp313): build the ima
 
 ## Settings
 
-Every setting is a flag. The same setting can come from four other
+Every setting is a flag. The same setting can come from five other
 places, each taking precedence over the one before:
 
 1. the project's `[tool.muru]` table, as for a deployment;
@@ -230,9 +246,12 @@ places, each taking precedence over the one before:
    `muru.toml`), whose keys are the flags in snake case, without
    `--chdir`, `--config`, `--print-config`, `--label`, `--python`,
    `--run-dir` and `--runtime-dir`;
-3. the [serve file](#the-serve-file) that `--config` or
-   `MURU_SERVE_CONFIG` names, when one is named;
-4. an environment variable per flag, `MURU_SERVE_` and the flag's name in
+3. [`muru.serve.toml`](#the-images-settings) in the project directory,
+   when there is one: the settings of the image;
+4. the [serve file](#the-serve-file) that `--config` or
+   `MURU_SERVE_CONFIG` names, when one is named: the settings of one
+   deployment;
+5. an environment variable per flag, `MURU_SERVE_` and the flag's name in
    upper snake case: `MURU_SERVE_LISTEN` for `--listen`,
    `MURU_SERVE_PROCESSES` for `--processes`.
 
@@ -258,7 +277,7 @@ below it in one of three ways:
 | --- | --- |
 | `timeout`, `memory` | By name. `MURU_SERVE_TIMEOUT=hard=60s` changes the `hard` timeout and keeps the others |
 | Static entries | By path prefix. An entry takes the place of the entry with the same prefix, or is added |
-| `pass_env`, `access_log_exclude` | The serve file adds to the project's list. A variable or a flag gives the whole list |
+| `pass_env`, `access_log_exclude` | `muru.serve.toml` and the serve file each add to the list below. A variable or a flag gives the whole list |
 | `trusted_proxy`, `services` | The list takes the place of the one below |
 
 `muructl serve --print-config` prints the settings it would use, each
@@ -300,8 +319,9 @@ after the table say which interpreter and directory each is and what
 named it. The version of Python a project needs is `python` in its
 `[tool.muru]` table.
 
-With a serve file, the report names it after the project's file, and
-names it as the source of each setting it sets. When a level above the
+With `muru.serve.toml` or a serve file, the report names each after the
+project's file, in the order they are read, and names it as the source
+of each setting it sets. When a level above the
 project's `[[tool.muru.static]]` gives a static entry, a line names
 each entry in force and where it was written:
 
@@ -363,8 +383,43 @@ application with no list to keep in step.
 `muructl command run` and `muructl exec` in the container run through
 `muructl serve` and start with what it gives the application. Run in
 an image `muructl build --deployment` made, with no serve up, they take
-the same settings as `muructl serve`, from the serve table, the serve file and the
-variables.
+the same settings as `muructl serve`, from the serve table,
+`muru.serve.toml`, the serve file and the variables.
+
+### The image's settings
+
+`muru.serve.toml` in the project directory holds the settings of the
+image: where its volumes are mounted, and what is true of every
+container started from it. It is committed beside the `Dockerfile`, and
+`muructl serve` reads it with no flag or variable:
+
+```toml
+# muru.serve.toml
+[serve]
+data_dir = "/data"
+processes = 4
+
+[places]
+datasets = "/datasets"
+
+[vars]
+queue = "shop"
+```
+
+It has the [serve file's](#the-serve-file) format, with every part that
+file has. It is read over the project's `[tool.muru.serve]` table and
+under the serve file a deployment names, so a deployment still changes
+one setting of the image with a mounted file, a variable or a flag. An
+absolute path in it is a path in the image; a relative one is taken
+from the project directory.
+
+The three files hold what three people know:
+
+| File | Holds | Paths |
+| --- | --- | --- |
+| `[tool.muru.serve]` in the project's file | What is true of the application in any image | In the project |
+| `muru.serve.toml` | The image's layout and defaults | In the project, or absolute |
+| The serve file `--config` names | One deployment's settings | In the project, or absolute |
 
 ### The serve file
 
@@ -401,7 +456,8 @@ cache = { max_age = "1y", immutable = true }
 muructl serve --config /etc/shop/serve.toml
 ```
 
-The file is read only when the flag or the variable names it. It holds:
+The file is read only when the flag or the variable names it, over
+`muru.serve.toml` when the project has one. It holds:
 
 | Part | Holds |
 | --- | --- |
@@ -957,8 +1013,10 @@ directory](data-directory.md). With none named, the application is given
 none: `MURU_DATA_DIR`, `MURU_MEDIA_DIR` and `MURU_UPLOADS_DIR` are not
 set.
 
-```dockerfile
-ENV MURU_SERVE_DATA_DIR=/data
+```toml
+# muru.serve.toml
+[serve]
+data_dir = "/data"
 ```
 
 ```
@@ -966,8 +1024,8 @@ docker volume create shop-data
 docker run -v shop-data:/data registry.example.com/shop
 ```
 
-`--data-dir`, `MURU_SERVE_DATA_DIR` or `data_dir` in the serve table
-names it, and a migration or another command run in the image with
+`data_dir` in [`muru.serve.toml`](#the-images-settings) or the serve
+table, `MURU_SERVE_DATA_DIR` or `--data-dir` names it, and a migration or another command run in the image with
 `muructl command run` is given the same one. `muructl serve` checks at
 start that the directory is there and can be written, and stops saying
 which volume to mount when it is not; it
@@ -1004,20 +1062,23 @@ filesystem. Its `static` line at start-up says `(not there)`, and a
 `static:` entry in it passes every request to the application.
 
 A directory the project declares as a [named place](places.md), such as
-a volume of data sets, is bound for the container by a
+a volume of data sets, is bound for the image in the `[places]` table of
+[`muru.serve.toml`](#the-images-settings), and for one container by a
 `MURU_SERVE_PLACE_NAME` variable or `--place NAME=DIR`, with the option
-over the variable. Either takes an absolute path, or a relative one,
+over the variable. Each takes an absolute path, or a relative one,
 which is a directory in the project. The `[tool.muru.serve.places]`
-table, beneath both, is committed with the project and binds a place to
-a directory in the project alone:
+table, beneath them all, binds a place to a directory in the project
+alone:
 
 ```toml
 [tool.muru.places]
 datasets = {}
 ```
 
-```dockerfile
-ENV MURU_SERVE_PLACE_DATASETS=/datasets
+```toml
+# muru.serve.toml
+[places]
+datasets = "/datasets"
 ```
 
 ```
@@ -1025,8 +1086,9 @@ docker run -v research:/datasets -v shop-data:/data registry.example.com/shop
 ```
 
 A [named value](environment.md#named-values) the project declares is
-set for the container the same way, by a `MURU_SERVE_VAR_NAME`
-variable, `--var NAME=VALUE` or the `[tool.muru.serve.vars]` table:
+set for the container the same way, by the `[vars]` table of
+`muru.serve.toml`, a `MURU_SERVE_VAR_NAME` variable, `--var NAME=VALUE`
+or the `[tool.muru.serve.vars]` table:
 
 ```toml
 [tool.muru.vars]

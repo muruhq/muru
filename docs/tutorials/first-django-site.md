@@ -153,6 +153,7 @@ DJANGO_SECRET_KEY=STORE:KEY`, so only its reference is stored.
 
 ```
 muru: release mysite@r1 is ready and serving
+muru: mysite is at http://mysite.localhost:9080/
 ```
 
 The entrypoint, the static entry and the gate came from `[tool.muru]`
@@ -168,7 +169,7 @@ RUN    COMMAND       RELEASE  TRIGGER              STARTED              STATE
 1      collectstatic r1       gate:before_fork     2026-11-02T10:11:09Z exited with status 0 after 412ms
 ```
  The admin is at
-http://127.0.0.1:8080/admin/ again, styled, and the access log shows the
+http://127.0.0.1:9080/admin/ again, styled, and the access log shows the
 difference between the two kinds of request:
 
 ```
@@ -214,8 +215,9 @@ muructl app remove mysite --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

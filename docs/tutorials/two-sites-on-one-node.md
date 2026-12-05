@@ -64,7 +64,7 @@ muructl daemon start --config node.toml
 ```
 
 ```
-muru: daemon started (pid 42791), serving on http://127.0.0.1:8080 and https://127.0.0.1:8443, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 42791), serving on http://127.0.0.1:9080 and https://127.0.0.1:9443, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 ## Certificates
@@ -128,9 +128,9 @@ muru: applied
 ## Visit the sites
 
 ```
-curl https://shop.localhost:8443/
-curl https://blog.localhost:8443/
-curl https://notes.localhost:8443/
+curl https://shop.localhost:9443/
+curl https://blog.localhost:9443/
+curl https://notes.localhost:9443/
 ```
 
 ```
@@ -152,18 +152,18 @@ Plain HTTP works for the blog and the notes, but the shop has
 `https_redirect = true`:
 
 ```
-curl -i http://shop.localhost:8080/cart
+curl -i http://shop.localhost:9080/cart
 ```
 
 ```
 HTTP/1.1 307 Temporary Redirect
-location: https://shop.localhost:8443/cart
+location: https://shop.localhost:9443/cart
 ```
 
 A request for a name no site claims reaches none of them:
 
 ```
-curl -i -H 'Host: other.example' http://127.0.0.1:8080/
+curl -i -H 'Host: other.example' http://127.0.0.1:9080/
 ```
 
 ```
@@ -175,7 +175,7 @@ HTTP/1.1 421 Misdirected Request
 Stop the notes server with Ctrl-C and ask again:
 
 ```
-curl -i http://notes.localhost:8080/
+curl -i http://notes.localhost:9080/
 ```
 
 ```
@@ -220,7 +220,7 @@ muructl daemon stop --shutdown
 
 The shop, its release, the three hosts, their routes and the upstream
 go. The next `muructl daemon start` without `--config` uses the default
-listener, plain HTTP on port 8080.
+listener, plain HTTP on port 9080.
 
 ## From here
 

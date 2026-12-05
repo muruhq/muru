@@ -40,6 +40,13 @@
           "type": "string",
           "x-default": "the user's primary group"
         },
+        "keep_releases": {
+          "description": "How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "the daemon's keep_releases, else every release is kept"
+        },
         "limits": {
           "$ref": "#/$defs/RequestCaps",
           "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
@@ -524,6 +531,19 @@
         "name"
       ],
       "type": "object"
+    },
+    "Certificate": {
+      "anyOf": [
+        {
+          "description": "`\"certs:NAME\"`: the entry `NAME` of the certificate store, both files of it.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HostTls",
+          "description": "A `{ certificate, key }` table of PEM files."
+        }
+      ],
+      "description": "A certificate to serve: an entry of the certificate store, written `\"certs:NAME\"`, or a chain and a key as PEM files."
     },
     "ClientClass": {
       "additionalProperties": false,
@@ -1221,8 +1241,8 @@
           "x-default": "`slow` in `[logs]`"
         },
         "tls": {
-          "$ref": "#/$defs/HostTls",
-          "description": "Its certificate and key, for TLS listeners."
+          "$ref": "#/$defs/Certificate",
+          "description": "Its certificate, for TLS listeners: `\"certs:NAME\"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files."
         },
         "use_canonical_name": {
           "default": false,
@@ -1277,7 +1297,7 @@
     },
     "HostTls": {
       "additionalProperties": false,
-      "description": "A virtual host's certificate chain and private key, as PEM files.",
+      "description": "A certificate chain and private key, as PEM files.",
       "properties": {
         "certificate": {
           "description": "The certificate chain, leaf first. A relative path is taken from the file's directory.",

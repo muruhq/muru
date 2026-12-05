@@ -187,7 +187,8 @@ impl Daemon {
             .expect("listeners poisoned")
             .clone();
         let name = (!request.name.is_empty()).then_some(request.name.as_str());
-        let candidates = crate::urls::for_app(&app, &routes, &hosts, &listeners, name);
+        let local = crate::local_names::of(&self.store, &self.info);
+        let candidates = crate::urls::for_app(&app, &routes, &hosts, &listeners, name, &local);
         let total = candidates.len();
 
         let chosen: Vec<crate::urls::Candidate> = if request.all {

@@ -65,16 +65,17 @@ muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bi
 
 ```
 muru: release legacy@r1 is ready and serving
+muru: legacy is at http://legacy.localhost:9080/
 ```
 
 `--server gunicorn` picks the profile that knows how gunicorn binds and
 how it is stopped. The daemon replaced `${server:bind}` with a Unix socket of the
 release's own, started gunicorn in the source directory, waited until it
 answered, and routed the application's requests to it through the edge
-on port 8080:
+on port 9080:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -111,7 +112,7 @@ workers. A `[tool.muru]` table in `pyproject.toml` with
 Start a loop of requests in a second terminal and leave it running:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; done
+while true; do curl -s http://127.0.0.1:9080/; done
 ```
 
 Then canary from gunicorn to Muru's workers, holding each step for 30
@@ -128,8 +129,8 @@ runs, either release can be asked for with its preview header, which
 `muructl preview --header` prints:
 
 ```
-curl -H "$(muructl preview legacy@r2 --header)" http://127.0.0.1:8080/
-curl -H "$(muructl preview legacy@r1 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview legacy@r2 --header)" http://127.0.0.1:9080/
+curl -H "$(muructl preview legacy@r1 --header)" http://127.0.0.1:9080/
 ```
 
 Follow it to the end:
@@ -176,8 +177,9 @@ muructl app remove legacy --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

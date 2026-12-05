@@ -138,6 +138,10 @@ releases to it, roll back, and serve a working copy through it.
   the same source on 3.13 and on the free-threaded 3.14t, side by side,
   with the traffic moved to the new one and rolled back.
 
+- [Developing locally with Muru](howto/local-development.md): the
+  recommended way to use Muru on your own machine: when to use `muructl
+  run`, the daemon and a detour, and how a project moves between them.
+
 - [The daemon](howto/daemon.md): starting it and deploying
   applications.
 

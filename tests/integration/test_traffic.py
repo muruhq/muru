@@ -273,7 +273,10 @@ def test_a_preview_needs_the_releases_secret(daemon: Daemon, tmp_path: Path) -> 
 
     def entry(*arguments: str) -> str:
         link = daemon.muructl("preview", "shop@r2", "--print", *arguments).stdout.strip()
-        assert link.startswith(f"http://shop.test:{daemon.port}/_muru/preview/"), link
+
+        # The application's automatic name is the one that resolves here.
+
+        assert link.startswith(f"http://shop.localhost:{daemon.port}/_muru/preview/"), link
         return link.split(f":{daemon.port}", 1)[1]
 
     link = entry("--any-name")

@@ -406,6 +406,26 @@ impl EdgeControl for Control {
                 listeners: host.listeners.clone(),
                 key,
                 default: host.default,
+                fallback: false,
+            });
+        }
+
+        // Section 4.3: a listener's own certificate, for a connection
+        // no host with a certificate claims.
+
+        for own in &snapshot.listener_certificates {
+            let refused = |error: anyhow::Error| {
+                Status::failed_precondition(format!("listener {}: {error:#}", own.listener))
+            };
+            let (chain, key) =
+                muru_edge::tls::parse_pem(&own.certificate_pem, &own.key_pem).map_err(refused)?;
+
+            certificates.push(muru_edge::tls::HostCertificate {
+                names: Vec::new(),
+                listeners: vec![own.listener.clone()],
+                key: muru_edge::tls::certified_key(chain, key).map_err(refused)?,
+                default: false,
+                fallback: true,
             });
         }
 

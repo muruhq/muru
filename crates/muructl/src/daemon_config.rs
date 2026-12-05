@@ -451,7 +451,7 @@ const TEMPLATE: &str = "\
 # setting with its default.
 
 # [[listener]]
-# address = \"127.0.0.1:8080\"
+# address = \"127.0.0.1:9080\"
 
 # [limits]
 # max_body_size = \"10MB\"

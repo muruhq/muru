@@ -90,6 +90,8 @@ The `[daemon]` table of the daemon's file: how the daemon itself runs.
 | `debug_exec` | boolean | `false` | Allow `muructl debug exec`, which runs code in a worker; off unless set. |
 | `detours` | boolean | `false` | Let `muructl detour run` put a development run behind this daemon's edge as a release of an application; off unless set, read when the daemon starts, and refused by a system daemon. |
 | `keep_command_runs` | integer | `20` | How many runs of each of an application's commands are kept, with their output, once they have ended; at least 1. |
+| `keep_releases` | integer | every release is kept | How many of an application's releases are kept beside the one that serves and the one a rollback restores, for every application that sets no `keep_releases` of its own. After a release takes all of an application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. Unset, nothing is removed. |
+| `local_names` | boolean | `true` | Whether a user daemon answers `APP.localhost` and `*.APP.localhost` for every application that serves, on each listener bound to a loopback address, as a host of that name with a route at `/` to the application would. A name a declared host claims goes to that host. The system daemon answers no such names. Read when the daemon starts. |
 | `pass_env` | array of strings |  | Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them. |
 | `services` | string | `"all"` | Which services this node runs: `all`, those of applied files and those its applications' projects declare; `node`, only those of applied files; or `none`. What is not run is refused when it is applied or deployed. `all`: The node's own and those its applications' projects declare. `node`: Only the node's own, from `[service.NAME]` in applied files. `none`: None. |
 | `user` | string | `"muru"` | The service user: whom a daemon that runs as root starts the edge, and the applications that name no user of their own, as. Never root. |
@@ -206,7 +208,7 @@ A listener, one of the `[[listener]]` entries, in the daemon's own file.
 | `h2c` | array of strings | every client | On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or private; every client when omitted, none when empty. The others are served HTTP/1.1. |
 | `limits` | table, {ref}`[listener.limits] <config-daemon-listener-limits>` |  | The listener's own limits on its connections and on reading a request's head, each replacing the `[limits]` value for the connections it accepts. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing. |
-| `tls` | boolean | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. |
+| `tls` | boolean or string or table, {ref}`[listener.tls] <config-daemon-listener-tls>` | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `"certs:NAME"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims. |
 
 (config-daemon-listener-limits)=
 ## `[listener.limits]`
@@ -224,6 +226,16 @@ A listener's `limits` table: the keys of `[limits]` that bound a connection and 
 | `max_header_bytes` | string | `max_header_bytes` in `[limits]` | Largest request head, for example 64KB. |
 | `max_headers` | integer | `max_headers` in `[limits]` | Most headers in a request. |
 | `max_requests_per_connection` | integer | `max_requests_per_connection` in `[limits]` | Requests served on one connection before it is closed; 0 for no limit. |
+
+(config-daemon-listener-tls)=
+## `[listener.tls]`
+
+A certificate chain and private key, as PEM files.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `certificate` | string | required | The certificate chain, leaf first. A relative path is taken from the file's directory. |
+| `key` | string | required | The private key. A relative path is taken from the file's directory. |
 
 (config-daemon-logging)=
 ## `[logging]`

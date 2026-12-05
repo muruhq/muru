@@ -59,6 +59,19 @@
       },
       "type": "object"
     },
+    "Certificate": {
+      "anyOf": [
+        {
+          "description": "`\"certs:NAME\"`: the entry `NAME` of the certificate store, both files of it.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HostTls",
+          "description": "A `{ certificate, key }` table of PEM files."
+        }
+      ],
+      "description": "A certificate to serve: an entry of the certificate store, written `\"certs:NAME\"`, or a chain and a key as PEM files."
+    },
     "ClientClass": {
       "additionalProperties": false,
       "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
@@ -280,6 +293,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "keep_releases": {
+          "description": "How many of an application's releases are kept beside the one that serves and the one a rollback restores, for every application that sets no `keep_releases` of its own. After a release takes all of an application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. Unset, nothing is removed.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "every release is kept"
+        },
+        "local_names": {
+          "default": true,
+          "description": "Whether a user daemon answers `APP.localhost` and `*.APP.localhost` for every application that serves, on each listener bound to a loopback address, as a host of that name with a route at `/` to the application would. A name a declared host claims goes to that host. The system daemon answers no such names. Read when the daemon starts.",
+          "type": "boolean"
+        },
         "pass_env": {
           "description": "Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them.",
           "items": {
@@ -432,6 +457,25 @@
         }
       ]
     },
+    "HostTls": {
+      "additionalProperties": false,
+      "description": "A certificate chain and private key, as PEM files.",
+      "properties": {
+        "certificate": {
+          "description": "The certificate chain, leaf first. A relative path is taken from the file's directory.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The private key. A relative path is taken from the file's directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "certificate",
+        "key"
+      ],
+      "type": "object"
+    },
     "Http2Limits": {
       "additionalProperties": false,
       "description": "The `[limits.http2]` table.",
@@ -564,9 +608,9 @@
           "description": "The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing."
         },
         "tls": {
+          "$ref": "#/$defs/ListenerTls",
           "default": false,
-          "description": "Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI.",
-          "type": "boolean"
+          "description": "Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `\"certs:NAME\"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims."
         }
       },
       "required": [
@@ -632,6 +676,19 @@
         }
       },
       "type": "object"
+    },
+    "ListenerTls": {
+      "anyOf": [
+        {
+          "description": "`true` or `false`.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/Certificate",
+          "description": "A certificate served where no host's is."
+        }
+      ],
+      "description": "A listener's `tls`: whether TLS is terminated on it, or a certificate of its own, which turns TLS on."
     },
     "LogLevel": {
       "description": "A Python logging level.",

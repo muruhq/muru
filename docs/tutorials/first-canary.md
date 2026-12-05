@@ -28,10 +28,11 @@ muructl deploy hello v1
 
 ```
 muru: release hello@r1 is ready and serving
+muru: hello is at http://hello.localhost:9080/
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -72,7 +73,7 @@ A canary is judged on requests, so the application needs some. In a
 second terminal, start a loop that asks for the page as fast as it can:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; done
+while true; do curl -s http://127.0.0.1:9080/; done
 ```
 
 Each `curl` is a new client to the daemon. The edge gives every client
@@ -174,7 +175,7 @@ that carries the release's `Muru-Preview` header goes to that release
 whatever share it has, and `muructl preview --header` prints the header:
 
 ```
-curl -H "$(muructl preview hello@r3 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview hello@r3 --header)" http://127.0.0.1:9080/
 ```
 
 ```
@@ -230,8 +231,9 @@ muructl app remove hello --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

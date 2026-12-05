@@ -187,13 +187,13 @@ pub fn serve_layers<T>(
     noun: Noun,
     project: &Path,
     table: T,
-    file: Option<(&Path, T)>,
+    files: Vec<(&Path, T)>,
     variables: T,
     flags: T,
 ) -> Vec<Layer<T>> {
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
 
-    let file = file.map(|(path, table)| {
+    let files = files.into_iter().map(|(path, table)| {
         (
             table,
             format!("[{}] in {}", noun.table(), path.display()),
@@ -207,7 +207,7 @@ pub fn serve_layers<T>(
         Paths::InProject(Committed::Serve),
     )]
     .into_iter()
-    .chain(file)
+    .chain(files)
     .chain([
         (variables, noun.serve_variable(), Paths::InProjectOrAbsolute),
         (flags, noun.flag().to_owned(), Paths::InProjectOrAbsolute),
@@ -342,7 +342,7 @@ pub fn run_given(
 pub fn serve_given(
     project: &Path,
     table: &Tables,
-    file: Option<(&Path, &Tables)>,
+    files: &[(PathBuf, Tables)],
     variables: &Tables,
     flags: &Tables,
 ) -> anyhow::Result<Given> {
@@ -353,7 +353,10 @@ pub fn serve_given(
             Noun::Places,
             project,
             &table.places,
-            file.map(|(path, tables)| (path, &tables.places)),
+            files
+                .iter()
+                .map(|(path, tables)| (path.as_path(), &tables.places))
+                .collect(),
             &variables.places,
             &flags.places,
         ),
@@ -361,7 +364,10 @@ pub fn serve_given(
             Noun::Vars,
             project,
             &table.vars,
-            file.map(|(path, tables)| (path, &tables.vars)),
+            files
+                .iter()
+                .map(|(path, tables)| (path.as_path(), &tables.vars))
+                .collect(),
             &variables.vars,
             &flags.vars,
         ),
@@ -1071,7 +1077,7 @@ mod tests {
         assert_eq!(variables, tables("/datasets", "variable"));
 
         let serve = |variables: &Tables, flags: &Tables| {
-            serve_given(project, &tables("table", "table"), None, variables, flags).unwrap()
+            serve_given(project, &tables("table", "table"), &[], variables, flags).unwrap()
         };
         assert_eq!(serve(&none, &none).vars["queue"].value, "table");
         assert_eq!(serve(&none, &none).places["datasets"].value, "/app/table");
@@ -1139,17 +1145,17 @@ mod tests {
             ),
             (
                 "[tool.muru.serve.places]",
-                Box::new(|path| serve_given(project, &of(path), None, &none, &none)),
+                Box::new(|path| serve_given(project, &of(path), &[], &none, &none)),
                 false,
             ),
             (
                 "MURU_SERVE_PLACE_NAME",
-                Box::new(|path| serve_given(project, &none, None, &of(path), &none)),
+                Box::new(|path| serve_given(project, &none, &[], &of(path), &none)),
                 true,
             ),
             (
                 "--place",
-                Box::new(|path| serve_given(project, &none, None, &none, &of(path))),
+                Box::new(|path| serve_given(project, &none, &[], &none, &of(path))),
                 true,
             ),
         ];
@@ -1190,7 +1196,7 @@ mod tests {
             )
         );
         assert!(
-            refused(serve_given(project, &of("/srv/out"), None, &none, &none)).ends_with(
+            refused(serve_given(project, &of("/srv/out"), &[], &none, &none)).ends_with(
                 "bind a directory elsewhere with MURU_SERVE_PLACE_REPORTS=DIR or --place \
                  reports=DIR"
             )

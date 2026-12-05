@@ -100,7 +100,7 @@ def service(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Service]:
         threads=2,
         chdir=None,
         args=["--https"],
-        env={"MURU_CACHE_DIR": str(cache), "CAROOT": str(base / "caroot")},
+        env={"MURU_STATE_DIR": str(cache), "CAROOT": str(base / "caroot")},
         https=True,
     )
 
@@ -137,7 +137,7 @@ def test_the_four_kinds_of_call_over_h2c(service: Service) -> None:
 
 
 def test_the_four_kinds_of_call_over_h2(service: Service) -> None:
-    certificate = (service.cache / "certs" / "dev.pem").read_bytes()
+    certificate = (service.cache / "certs" / "localhost.pem").read_bytes()
     credentials = grpc.ssl_channel_credentials(root_certificates=certificate)
     channel = grpc.secure_channel(
         f"127.0.0.1:{service.server.https_port}",

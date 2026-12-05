@@ -2095,11 +2095,10 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "clear_cache",
-            description: "Remove everything in a cache area that is not in use, which is re-created on demand; a runtime library is fetched again, which needs the network or a wheel directory. The development certificates stay unless certs is true. dry_run lists what would go; anything else is refused unless yes is true.",
+            description: "Remove everything in a cache area that is not in use, which is re-created on demand; a runtime library is fetched again, which needs the network or a wheel directory. dry_run lists what would go; anything else is refused unless yes is true.",
             changes: true,
             properties: json!({
                 "area": {"type": "string", "enum": ["user", "daemon"]},
-                "certs": {"type": "boolean", "description": "Also remove the development certificates"},
                 "dry_run": {"type": "boolean"},
                 "yes": {"type": "boolean", "description": "Confirm the removal; without it only dry_run succeeds"},
             }),
@@ -2113,11 +2112,7 @@ fn specs() -> Vec<Spec> {
                         .map(str::to_owned),
                 );
 
-                for (key, name) in [
-                    ("certs", "--certs"),
-                    ("dry_run", "--dry-run"),
-                    ("yes", "--yes"),
-                ] {
+                for (key, name) in [("dry_run", "--dry-run"), ("yes", "--yes")] {
                     if flag(arguments, key) {
                         command.push(name.to_owned());
                     }

@@ -1435,7 +1435,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muru-common"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "jiff",
  "libc",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "muru-config"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "jiff",
  "muru-common",
@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "muru-controller"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1478,6 +1478,7 @@ dependencies = [
  "muru-edge",
  "muru-proto",
  "muru-provision",
+ "rcgen",
  "regex",
  "ring",
  "rusqlite",
@@ -1486,18 +1487,20 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-stream",
  "toml",
  "tonic",
  "tower",
  "tracing",
+ "x509-parser",
  "zstd",
 ]
 
 [[package]]
 name = "muru-dashboard"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "askama",
@@ -1517,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "muru-edge"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -1563,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "muru-proto"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "bytes",
  "libc",
@@ -1579,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "muru-provision"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "bytes",
  "http",
@@ -1598,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "muru-py"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "bytes",
  "libc",
@@ -1614,15 +1617,15 @@ dependencies = [
 
 [[package]]
 name = "muru-supervisor"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 
 [[package]]
 name = "muru-testkit"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 
 [[package]]
 name = "muructl"
-version = "0.1.0-alpha.41"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1644,7 +1647,6 @@ dependencies = [
  "muru-edge",
  "muru-proto",
  "muru-provision",
- "rcgen",
  "ring",
  "rmcp",
  "rustls-pki-types",
@@ -1661,7 +1663,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "x509-parser",
 ]
 
 [[package]]

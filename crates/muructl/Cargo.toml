@@ -34,7 +34,6 @@ muru-dashboard = { workspace = true }
 muru-edge = { workspace = true }
 muru-proto = { workspace = true }
 muru-provision = { workspace = true }
-rcgen = { workspace = true }
 ring = { workspace = true }
 rmcp = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -51,7 +50,6 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-x509-parser = { workspace = true }
 
 [lints]
 workspace = true

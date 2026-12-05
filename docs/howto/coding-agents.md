@@ -87,7 +87,7 @@ Then the agent, through the tools:
    project directory). A deploy waits until the release is ready or
    failed, and returns the release.
 
-2. **Runs the tests** against the daemon's listener, `http://127.0.0.1:8080/`
+2. **Runs the tests** against the daemon's listener, `http://127.0.0.1:9080/`
    unless the daemon's configuration names others (`status` lists them).
 
 3. **Reads what happened** when a test fails: `events` for the release's

@@ -50,15 +50,15 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 77672), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 77672), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 The daemon is running in the background now, with an edge process that
-listens on port 8080. Nothing is deployed, so the edge answers every
+listens on port 9080. Nothing is deployed, so the edge answers every
 request with 503 and the reason `no_workers`:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 `muructl status` shows the daemon, its edge, where it keeps its state
@@ -72,6 +72,7 @@ muructl deploy hello v1
 
 ```
 muru: release hello@r1 is ready and serving
+muru: hello is at http://hello.localhost:9080/
 ```
 
 That created the application `hello` and its first release, `r1`, started
@@ -79,7 +80,7 @@ the release's host and worker, waited for the worker to be ready, and
 moved traffic to it:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -165,7 +166,7 @@ To see that the switch refuses nothing, keep requests going in another
 terminal while you deploy:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; sleep 0.1; done
+while true; do curl -s http://127.0.0.1:9080/; sleep 0.1; done
 ```
 
 ```
@@ -272,8 +273,9 @@ muructl app remove hello --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 Keep the `site` directory: [your first canary](first-canary.md) deploys
 its releases again.
 

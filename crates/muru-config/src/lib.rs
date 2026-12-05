@@ -2231,6 +2231,24 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 20))]
     pub keep_command_runs: Option<u32>,
+    /// How many of an application's releases are kept beside the one
+    /// that serves and the one a rollback restores, for every
+    /// application that sets no `keep_releases` of its own. After a
+    /// release takes all of an application's traffic the daemon removes
+    /// the older ones, as `muructl release prune --keep` does, with
+    /// their logs. Unset, nothing is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "every release is kept"))]
+    pub keep_releases: Option<u32>,
+    /// Whether a user daemon answers `APP.localhost` and
+    /// `*.APP.localhost` for every application that serves, on each
+    /// listener bound to a loopback address, as a host of that name
+    /// with a route at `/` to the application would. A name a declared
+    /// host claims goes to that host. The system daemon answers no such
+    /// names. Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub local_names: Option<bool>,
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how
@@ -2810,10 +2828,14 @@ pub struct Listener {
     /// The address, as IP:PORT.
     pub address: String,
     /// Whether TLS is terminated on it, with the certificates of the
-    /// virtual hosts it serves, chosen by SNI.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// virtual hosts it serves, chosen by SNI. In place of `true`, a
+    /// certificate of the listener's own, as `"certs:NAME"`, an entry
+    /// of the daemon's certificate store, or a `{ certificate, key }`
+    /// table of PEM files: TLS is on, and that certificate is served to
+    /// a connection no host with a certificate of its own claims.
+    #[serde(default, skip_serializing_if = "ListenerTls::is_off")]
     #[schemars(extend("default" = false))]
-    pub tls: bool,
+    pub tls: ListenerTls,
     /// Section 6.13: on a listener without TLS, the clients that may
     /// speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or
     /// private; every client when omitted, none when empty. The others
@@ -2949,9 +2971,11 @@ pub struct Host {
     /// The listener addresses it answers on; every listener when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listeners: Vec<String>,
-    /// Its certificate and key, for TLS listeners.
+    /// Its certificate, for TLS listeners: `"certs:NAME"`, the entry
+    /// `NAME` of the daemon's certificate store, or a `{ certificate,
+    /// key }` table of PEM files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls: Option<HostTls>,
+    pub tls: Option<Certificate>,
     /// The name the host is known by, for `use_canonical_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
@@ -3453,7 +3477,121 @@ pub fn check_request_limits(
     Ok(settings)
 }
 
-/// A virtual host's certificate chain and private key, as PEM files.
+/// The prefix of a reference to an entry of the certificate store.
+pub const CERTS_PREFIX: &str = "certs:";
+
+/// The name of the certificate store's entry that is the development
+/// certificate, which Muru issues itself.
+pub const MANAGED_CERTIFICATE: &str = "localhost";
+
+/// Whether `name` can name an entry of the certificate store: lowercase
+/// letters, digits, hyphens and dots, starting with a letter or digit,
+/// up to 63 characters, and not ending in `-key`, which is how an
+/// entry's key file is named.
+pub fn valid_certificate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+        })
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.ends_with("-key")
+}
+
+/// A certificate to serve (section 4.3): an entry of the certificate
+/// store, written `"certs:NAME"`, or a chain and a key as PEM files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Certificate {
+    /// `"certs:NAME"`: the entry `NAME` of the certificate store, both
+    /// files of it.
+    Store(String),
+    /// A `{ certificate, key }` table of PEM files.
+    Files(HostTls),
+}
+
+impl Certificate {
+    /// The store entry the certificate names, when it names one.
+    pub fn entry(&self) -> Option<&str> {
+        match self {
+            Certificate::Store(reference) => reference.strip_prefix(CERTS_PREFIX),
+            Certificate::Files(_) => None,
+        }
+    }
+
+    /// Whether it names the development certificate.
+    pub fn is_managed(&self) -> bool {
+        self.entry() == Some(MANAGED_CERTIFICATE)
+    }
+
+    /// The certificate as its file gives it: the reference, or the
+    /// chain's path.
+    pub fn shown(&self) -> &str {
+        match self {
+            Certificate::Store(reference) => reference,
+            Certificate::Files(files) => &files.certificate,
+        }
+    }
+
+    /// Why the value is not a certificate, if it is not.
+    pub fn check(&self) -> Result<(), String> {
+        match self {
+            Certificate::Files(_) => Ok(()),
+            Certificate::Store(reference) => match reference.strip_prefix(CERTS_PREFIX) {
+                Some(name) if valid_certificate_name(name) => Ok(()),
+                Some(name) => Err(format!(
+                    "{name:?} is not the name of a certificate: lowercase letters, digits, \
+                     hyphens and dots, not ending in -key"
+                )),
+                None => Err(format!(
+                    "tls = {reference:?} is not a certificate: \"certs:NAME\" names one in the \
+                     certificate store, and a {{ certificate, key }} table names PEM files"
+                )),
+            },
+        }
+    }
+}
+
+/// A listener's `tls` (appendix C): whether TLS is terminated on it, or
+/// a certificate of its own, which turns TLS on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ListenerTls {
+    /// `true` or `false`.
+    Flag(bool),
+    /// A certificate served where no host's is.
+    Certificate(Certificate),
+}
+
+impl Default for ListenerTls {
+    fn default() -> Self {
+        ListenerTls::Flag(false)
+    }
+}
+
+impl ListenerTls {
+    /// Whether TLS is terminated on the listener.
+    pub fn on(&self) -> bool {
+        !self.is_off()
+    }
+
+    /// Whether the listener is plain.
+    pub fn is_off(&self) -> bool {
+        matches!(self, ListenerTls::Flag(false))
+    }
+
+    /// The listener's own certificate, when it has one.
+    pub fn certificate(&self) -> Option<&Certificate> {
+        match self {
+            ListenerTls::Flag(_) => None,
+            ListenerTls::Certificate(certificate) => Some(certificate),
+        }
+    }
+}
+
+/// A certificate chain and private key, as PEM files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HostTls {
@@ -7267,6 +7405,14 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the source's, else 0"))]
     pub max_unavailable: Option<u32>,
+    /// How many of the application's releases are kept beside the one
+    /// that serves and the one a rollback restores. After a release
+    /// takes all of the application's traffic the daemon removes the
+    /// older ones, as `muructl release prune --keep` does, with their
+    /// logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the daemon's keep_releases, else every release is kept"))]
+    pub keep_releases: Option<u32>,
     /// The host's timeouts for every release, each over the source's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<HostTimeouts>,
@@ -7444,6 +7590,7 @@ impl App {
             max_lifetime,
             max_surge,
             max_unavailable,
+            keep_releases,
             timeouts,
             memory,
             service,
@@ -7472,6 +7619,7 @@ impl App {
             || max_lifetime.is_some()
             || max_surge.is_some()
             || max_unavailable.is_some()
+            || keep_releases.is_some()
             || timeouts.is_some()
             || memory.is_some()
             || !service.is_empty()
@@ -7506,6 +7654,7 @@ impl App {
             max_lifetime,
             max_surge,
             max_unavailable,
+            keep_releases,
             timeouts,
             memory,
             service,
@@ -7534,6 +7683,7 @@ impl App {
         self.max_lifetime = max_lifetime;
         self.max_surge = max_surge;
         self.max_unavailable = max_unavailable;
+        self.keep_releases = keep_releases;
         self.timeouts = timeouts;
         self.memory = memory;
         self.service = service;
@@ -8216,8 +8366,9 @@ pub struct RunSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "`8443`, or `auto` when `port` is"))]
     pub https_port: Option<RunPort>,
-    /// A certificate chain to serve, relative to the project. Not used
-    /// by a detour.
+    /// A certificate chain to serve, relative to the project, with
+    /// `tls_key`; or `"certs:NAME"`, an entry of the certificate store
+    /// in the user state directory, alone. Not used by a detour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_cert: Option<String>,
     /// Its private key, relative to the project. Not used by a detour.
@@ -8415,8 +8566,26 @@ impl RunSettings {
             }
         }
 
-        if self.tls_cert.is_some() != self.tls_key.is_some() {
-            return Err("tls_cert and tls_key go together".to_owned());
+        // A certificate of the store is named once, as certs:NAME, and
+        // holds both files.
+
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(certificate), key) if certificate.starts_with(CERTS_PREFIX) => {
+                Certificate::Store(certificate.clone())
+                    .check()
+                    .map_err(|error| format!("tls_cert: {error}"))?;
+
+                if key.is_some() {
+                    return Err(format!(
+                        "tls_key is not given with tls_cert = {certificate:?}, which holds \
+                         both files"
+                    ));
+                }
+            }
+            (certificate, key) if certificate.is_some() != key.is_some() => {
+                return Err("tls_cert and tls_key go together".to_owned());
+            }
+            _ => {}
         }
 
         check_access_log(self.access_log.as_deref(), self.slow.as_deref())?;
@@ -9432,10 +9601,12 @@ fn machine_static(document: &toml::Table) -> Result<Vec<StaticDir>, String> {
     Ok(entries)
 }
 
-/// What the file `muructl serve --config` or `MURU_SERVE_CONFIG` names
-/// holds (section 13.9, ADR 0108): the settings of whoever operates one
-/// deployment, laid over the project's own as muru.local.toml's are for
-/// `muructl run`. A key it does not set is the project's.
+/// What a serve file holds: muru.serve.toml in the project directory,
+/// the image's settings (ADR 0118), and the file `muructl serve
+/// --config` or `MURU_SERVE_CONFIG` names (section 13.9, ADR 0108), the
+/// settings of whoever operates one deployment, each laid over the
+/// project's own as muru.local.toml's are for `muructl run`. A key it
+/// does not set is the project's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeFile {
     /// The `[serve]` table, over the project's serve table.
@@ -9462,7 +9633,7 @@ pub struct ServeFile {
 }
 
 /// What the serve file is called in a message.
-const SERVE_FILE: &str = "the file muructl serve --config names";
+const SERVE_FILE: &str = "a serve file";
 
 /// The keys of the serve file's `[serve]` table that are refused, each
 /// with where what it would set is said (issue 1158). Those that find
@@ -9475,7 +9646,7 @@ const SERVE_FILE_REFUSED: [(&str, &str); 7] = [
     ),
     (
         "config",
-        "this file is the one --config or MURU_SERVE_CONFIG names",
+        "a serve file names no other; --config or MURU_SERVE_CONFIG names the deployment's",
     ),
     (
         "print_config",
@@ -10668,7 +10839,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let mut document = Document {
             listener: vec![Listener {
                 address: "127.0.0.1:8080".to_owned(),
-                tls: false,
+                tls: ListenerTls::Flag(false),
                 h2c: Some(vec!["loopback".to_owned()]),
                 limits: Some(ListenerLimits {
                     max_connections: Some(500),
@@ -10713,10 +10884,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     "shop.example.com".to_owned(),
                     "*.shop.example.com".to_owned(),
                 ],
-                tls: Some(HostTls {
+                tls: Some(Certificate::Files(HostTls {
                     certificate: "certs/shop.pem".to_owned(),
                     key: "certs/shop-key.pem".to_owned(),
-                }),
+                })),
                 https_redirect: true,
                 canonical: Some("shop.example.com".to_owned()),
                 canonical_redirect: true,
@@ -10820,6 +10991,84 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(text.contains("[[listener]]"), "{text}");
         let back: Document = toml::from_str(&text).unwrap();
         assert_eq!(back, document);
+    }
+
+    #[test]
+    fn a_certificate_is_a_store_entry_or_files() {
+        let document: Document = toml::from_str(
+            r#"
+            [[listener]]
+            address = "127.0.0.1:9080"
+
+            [[listener]]
+            address = "127.0.0.1:9443"
+            tls = "certs:localhost"
+
+            [[listener]]
+            address = "127.0.0.1:9444"
+            tls = true
+
+            [[listener]]
+            address = "127.0.0.1:9445"
+            tls = { certificate = "a.pem", key = "a-key.pem" }
+
+            [host.shop]
+            names = ["shop.test"]
+            tls = "certs:shop-test"
+
+            [host.blog]
+            tls = { certificate = "b.pem", key = "b-key.pem" }
+            "#,
+        )
+        .expect("parses");
+
+        let on: Vec<bool> = document.listener.iter().map(|one| one.tls.on()).collect();
+        assert_eq!(on, [false, true, true, true]);
+        assert!(
+            document.listener[1]
+                .tls
+                .certificate()
+                .is_some_and(Certificate::is_managed)
+        );
+        assert!(document.listener[2].tls.certificate().is_none());
+        assert_eq!(
+            document.listener[3]
+                .tls
+                .certificate()
+                .map(Certificate::shown),
+            Some("a.pem")
+        );
+
+        let shop = document.host["shop"].tls.as_ref().expect("a certificate");
+        assert_eq!(shop.entry(), Some("shop-test"));
+        assert_eq!(shop.shown(), "certs:shop-test");
+        assert!(shop.check().is_ok());
+        assert_eq!(
+            document.host["blog"]
+                .tls
+                .as_ref()
+                .and_then(Certificate::entry),
+            None
+        );
+
+        // The reference is written back as it was given.
+
+        let text = toml::to_string(&document).expect("writes");
+        assert!(text.contains("tls = \"certs:shop-test\""), "{text}");
+        assert!(text.contains("tls = \"certs:localhost\""), "{text}");
+
+        for wrong in [
+            "shop-test",
+            "certs:",
+            "certs:Shop",
+            "certs:../x",
+            "certs:shop-key",
+        ] {
+            assert!(
+                Certificate::Store(wrong.to_owned()).check().is_err(),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]

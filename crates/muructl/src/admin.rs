@@ -454,7 +454,7 @@ pub fn reached_instance() -> Option<&'static str> {
 /// nowhere else. Each refuses an instance that is not on this machine,
 /// through [`require_local`]; every other command goes through the admin
 /// API and works on any endpoint.
-pub const LOCAL_ONLY: [&str; 8] = [
+pub const LOCAL_ONLY: [&str; 9] = [
     "open",
     "instance prune",
     "instance list --orphans and --ports",
@@ -463,6 +463,7 @@ pub const LOCAL_ONLY: [&str; 8] = [
     "the logs commands on files",
     "cache",
     "secret",
+    "cert",
 ];
 
 /// Refuse a local-only command, one of [`LOCAL_ONLY`], for an instance
@@ -1399,7 +1400,7 @@ pub struct DaemonRunArgs {
     pub label: crate::instances::LabelArgs,
 
     /// Serve plain HTTP on this address alone, instead of the [[listener]]
-    /// entries of the configuration file (default 127.0.0.1:8080).
+    /// entries of the configuration file (default 127.0.0.1:9080).
     #[arg(long, value_name = "ADDRESS")]
     listen: Option<SocketAddr>,
 
@@ -5263,11 +5264,31 @@ fn parse_initial_processes(text: &str) -> Result<(Option<String>, u32), String> 
 /// What `deploy` takes.
 #[derive(Args)]
 pub struct DeployArgs {
-    /// The application name.
-    app: String,
+    /// The application name (default: the one the source directory's
+    /// project names: app in its [tool.muru] table, else `[project]
+    /// name` from its pyproject.toml, else the entrypoint's top-level
+    /// module). A directory given alone is the source.
+    app: Option<String>,
 
     /// The source directory (default: the current directory).
     source: Option<PathBuf>,
+
+    /// Read FILE in place of the muru.deploy.toml in the source
+    /// directory: the deployment the application belongs to and the
+    /// application's own table, its settings, env, places, vars, limits
+    /// and user.
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        conflicts_with = "no_file"
+    )]
+    file: Option<PathBuf>,
+
+    /// Read no muru.deploy.toml, for a deploy from a checkout whose file
+    /// is not the one wanted.
+    #[arg(long)]
+    no_file: bool,
 
     #[command(flatten)]
     settings: ReleaseArgs,
@@ -5346,17 +5367,99 @@ pub struct DeployArgs {
 }
 
 impl DeployArgs {
-    /// The application deployed.
-    pub fn app(&self) -> &str {
-        &self.app
+    /// The application deployed, when the command line names it.
+    pub fn app(&self) -> Option<&str> {
+        self.app
+            .as_deref()
+            .filter(|_| self.source.is_some() || !self.source_alone())
+    }
+
+    /// Whether the one argument given is the source directory: it is no
+    /// application name and is a directory.
+    fn source_alone(&self) -> bool {
+        self.source.is_none()
+            && self.app.as_deref().is_some_and(|given| {
+                !muru_controller::model::valid_name(given) && Path::new(given).is_dir()
+            })
     }
 
     /// The source directory, whose muru.local.toml says which instance the
     /// deploy goes to.
     pub fn source(&self) -> PathBuf {
+        if self.source_alone() {
+            return PathBuf::from(self.app.clone().unwrap_or_default());
+        }
+
         self.source
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    /// The application the deploy is of: the one named, else the one the
+    /// project in `source` names, as muructl run and muructl serve work
+    /// it out.
+    fn application(&self, source: &Path) -> anyhow::Result<String> {
+        if let Some(app) = self.app() {
+            return Ok(app.to_owned());
+        }
+
+        if let Some(app) = crate::project_name(source) {
+            return Ok(app);
+        }
+
+        let entrypoint = self.settings.entrypoint.clone().or_else(|| {
+            muru_config::load_project(source)
+                .ok()
+                .flatten()
+                .and_then(|(_, table)| table.entrypoint)
+        });
+
+        match entrypoint {
+            Some(entrypoint) => Ok(crate::app_name(source, &entrypoint)),
+            None => anyhow::bail!(
+                "no application is named, and the project in {} names none: give its name, as \
+                 in muructl deploy NAME, or set app in the project's [tool.muru] table",
+                source.display()
+            ),
+        }
+    }
+
+    /// The file the deploy reads beside the source, as text with its
+    /// paths made absolute from where the file is, and where it is: the
+    /// one -f names, else the source's muru.deploy.toml when there is
+    /// one, and none with --no-file.
+    fn deploy_file(&self, source: &Path) -> anyhow::Result<Option<(String, PathBuf)>> {
+        if self.no_file {
+            return Ok(None);
+        }
+
+        let path = match &self.file {
+            Some(path) => path.clone(),
+            None => {
+                let beside = source.join(muru_config::DEPLOY_FILE);
+
+                if !beside.is_file() {
+                    return Ok(None);
+                }
+
+                beside
+            }
+        };
+
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut document = muru_config::Document::parse(&text)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        let path = path.canonicalize().unwrap_or(path);
+        let base = path
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+        resolve_paths(&mut document, &base);
+
+        Ok(Some((
+            document.to_toml().context("writing the configuration")?,
+            path,
+        )))
     }
 }
 
@@ -5398,6 +5501,484 @@ fn parse_secret_setting(text: &str) -> Result<(String, String, String, bool), St
     }
 
     Ok((name.to_owned(), store.to_owned(), key.to_owned(), as_file))
+}
+
+/// The certificate subcommands: the certificate store of a daemon, or
+/// of the user when none runs.
+#[derive(Subcommand)]
+pub enum CertCommand {
+    /// List the store's certificates and those the daemon's hosts and
+    /// listeners serve, with their names, expiry and what uses them.
+    List {
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+
+        #[command(flatten)]
+        output: JsonArgs,
+    },
+
+    /// Show one certificate of the store: its names, issuer, chain,
+    /// validity, kind, files and what uses it.
+    Show {
+        /// The certificate, as certs:NAME names it.
+        name: String,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+
+        #[command(flatten)]
+        output: JsonArgs,
+    },
+
+    /// Issue a certificate into the store for the names given, by the
+    /// mkcert authority when there is one and self-signed otherwise.
+    Create {
+        /// The certificate, as certs:NAME will name it.
+        name: String,
+
+        /// A host name or address the certificate covers; may repeat.
+        #[arg(long = "name", value_name = "NAME", required = true)]
+        names: Vec<String>,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+
+    /// Copy a certificate and its key into the store. A certificate an
+    /// ACME client renews in place is better named by its own path,
+    /// since the copy goes stale when the original is renewed.
+    Add {
+        /// The certificate, as certs:NAME will name it.
+        name: String,
+
+        /// The certificate chain, PEM, leaf first.
+        #[arg(long, value_name = "FILE")]
+        certificate: PathBuf,
+
+        /// The private key, PEM.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+
+    /// Remove a certificate from the store. One a host or listener names
+    /// is kept; the development certificate, localhost, is issued again
+    /// when next needed.
+    Remove {
+        /// The certificate.
+        name: String,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+}
+
+/// How a certificate command reaches a store: through the daemon whose
+/// store it is, or the files when no daemon runs, with what the state
+/// store and the configuration file say names a certificate.
+enum CertWay {
+    Daemon(Box<muru_proto::admin::v1::admin_client::AdminClient<tonic::transport::Channel>>),
+    Files {
+        store: muru_controller::certs::Store,
+        uses: Vec<muru_controller::certs::Use>,
+        system: bool,
+    },
+}
+
+async fn cert_way(socket: &SocketArgs, files: &DaemonFileArgs) -> anyhow::Result<CertWay> {
+    let locations = daemon_locations(socket, files);
+    require_local("cert", locations.instance.as_deref())?;
+    let path = socket
+        .given_socket()
+        .unwrap_or_else(|| locations.admin_socket());
+
+    if !no_daemon(socket, &path) {
+        let client = client::connect(&client::Endpoint::unix(&path)).await?;
+        return Ok(CertWay::Daemon(Box::new(client)));
+    }
+
+    let store_path = locations.state_store();
+
+    let hosts = if store_path.is_file() {
+        muru_controller::store::Store::open_read_only(&store_path)
+            .with_context(|| format!("opening {}", store_path.display()))?
+            .hosts()?
+    } else {
+        Vec::new()
+    };
+
+    // A configuration file that cannot be read says nothing of the
+    // listeners; the daemon reports it when it starts.
+
+    let listeners = if locations.config.path.is_file() {
+        read_config(&locations.config.path)
+            .ok()
+            .and_then(|document| {
+                muru_controller::settings::listener_certificates_from(&document).ok()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(CertWay::Files {
+        store: muru_controller::certs::Store::in_state(&locations.state.path),
+        uses: muru_controller::certs::uses(&hosts, &listeners),
+        system: locations.mode == muru_controller::locations::Mode::System,
+    })
+}
+
+async fn cert_listing(way: &CertWay) -> anyhow::Result<pb::ListCertificatesResponse> {
+    match way {
+        CertWay::Daemon(client) => Ok((**client)
+            .clone()
+            .list_certificates(pb::ListCertificatesRequest {})
+            .await
+            .map_err(explain)?
+            .into_inner()),
+        CertWay::Files {
+            store,
+            uses,
+            system,
+        } => Ok(pb::ListCertificatesResponse {
+            directory: store.dir().display().to_string(),
+            certificates: store.list(uses, *system),
+        }),
+    }
+}
+
+/// A day, in UTC, as the certificate commands show an expiry.
+fn cert_day(unix: i64) -> String {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(unix).unwrap_or(0));
+    muru_common::log::full(time)[..10].to_owned()
+}
+
+/// When a certificate expires, marked when that is near or past.
+fn cert_expires(certificate: &pb::CertificateInfo) -> String {
+    if !certificate.error.is_empty() {
+        return "-".to_owned();
+    }
+
+    let day = cert_day(certificate.not_after_unix);
+
+    if certificate.expired {
+        format!("{day} (expired)")
+    } else if certificate.expiring {
+        format!("{day} (expires soon)")
+    } else {
+        day
+    }
+}
+
+/// Who issued a certificate, in a word or two.
+fn cert_issuer(certificate: &pb::CertificateInfo) -> String {
+    if certificate.self_signed {
+        return "self-signed".to_owned();
+    }
+
+    let part = |key: &str| {
+        certificate
+            .issuer
+            .split(", ")
+            .find_map(|part| part.strip_prefix(key))
+    };
+
+    part("CN=")
+        .or_else(|| part("O="))
+        .unwrap_or(&certificate.issuer)
+        .to_owned()
+}
+
+fn cert_list(answer: &pb::ListCertificatesResponse) {
+    println!("certificate store {}", answer.directory);
+
+    if answer.certificates.is_empty() {
+        println!("no certificates");
+        return;
+    }
+
+    let rows: Vec<[String; 6]> = answer
+        .certificates
+        .iter()
+        .map(|certificate| {
+            [
+                if certificate.name.is_empty() {
+                    certificate.certificate_file.clone()
+                } else {
+                    certificate.name.clone()
+                },
+                if certificate.error.is_empty() {
+                    or_dash(&certificate.names.join(",")).to_owned()
+                } else {
+                    format!("({})", certificate.error)
+                },
+                or_dash(&cert_issuer(certificate)).to_owned(),
+                cert_expires(certificate),
+                or_dash(&certificate.kind.clone()).to_owned(),
+                or_dash(&certificate.used_by.join(", ")).to_owned(),
+            ]
+        })
+        .collect();
+
+    let heads = ["NAME", "NAMES", "ISSUER", "EXPIRES", "KIND", "USED BY"];
+    let mut widths = heads.map(str::len);
+
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+
+    let line = |cells: &[String; 6]| {
+        let text: Vec<String> = cells
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        println!("{}", text.join("  ").trim_end());
+    };
+
+    line(&heads.map(str::to_owned));
+
+    for row in &rows {
+        line(row);
+    }
+}
+
+fn cert_show(certificate: &pb::CertificateInfo) {
+    println!("name         {}", certificate.name);
+    println!("kind         {}", certificate.kind);
+
+    if certificate.error.is_empty() {
+        println!("names        {}", certificate.names.join(", "));
+        println!("subject      {}", certificate.subject);
+
+        if certificate.self_signed {
+            println!("issuer       {} (self-signed)", certificate.issuer);
+        } else {
+            println!("issuer       {}", certificate.issuer);
+        }
+
+        for subject in &certificate.chain {
+            println!("chain        {subject}");
+        }
+
+        println!("valid from   {}", cert_day(certificate.not_before_unix));
+        println!("expires      {}", cert_expires(certificate));
+    } else {
+        println!("error        {}", certificate.error);
+    }
+
+    println!("certificate  {}", certificate.certificate_file);
+    println!("key          {}", certificate.key_file);
+    println!("used by      {}", or_dash(&certificate.used_by.join(", ")));
+}
+
+/// Issue or store an entry, through the daemon or in the files.
+async fn cert_put(
+    way: &CertWay,
+    request: pb::PutCertificateRequest,
+) -> anyhow::Result<pb::PutCertificateResponse> {
+    match way {
+        CertWay::Daemon(client) => Ok((**client)
+            .clone()
+            .put_certificate(request)
+            .await
+            .map_err(explain)?
+            .into_inner()),
+        CertWay::Files {
+            store,
+            uses,
+            system,
+        } => {
+            let authority = if request.certificate_pem.is_empty() {
+                Some(store.create(&request.name, &request.names)?)
+            } else {
+                store.add(&request.name, &request.certificate_pem, &request.key_pem)?;
+                None
+            };
+
+            Ok(pb::PutCertificateResponse {
+                certificate: store
+                    .list(uses, *system)
+                    .into_iter()
+                    .find(|listed| listed.name == request.name),
+                authority: match authority {
+                    Some(muru_controller::certs::Authority::Mkcert(root)) => {
+                        root.display().to_string()
+                    }
+                    _ => String::new(),
+                },
+                notes: Vec::new(),
+            })
+        }
+    }
+}
+
+/// Manage a certificate store.
+pub async fn cert(command: CertCommand) -> anyhow::Result<()> {
+    match command {
+        CertCommand::List {
+            socket,
+            files,
+            output,
+        } => {
+            let answer = cert_listing(&cert_way(&socket, &files).await?).await?;
+
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(());
+            }
+
+            cert_list(&answer);
+        }
+        CertCommand::Show {
+            name,
+            socket,
+            files,
+            output,
+        } => {
+            let answer = cert_listing(&cert_way(&socket, &files).await?).await?;
+
+            let Some(certificate) = answer
+                .certificates
+                .iter()
+                .find(|certificate| certificate.name == name)
+            else {
+                anyhow::bail!(
+                    "the certificate store {} has no certificate {name}",
+                    answer.directory
+                );
+            };
+
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(certificate)?);
+                return Ok(());
+            }
+
+            cert_show(certificate);
+        }
+        CertCommand::Create {
+            name,
+            names,
+            socket,
+            files,
+        } => {
+            let way = cert_way(&socket, &files).await?;
+
+            let answer = cert_put(
+                &way,
+                pb::PutCertificateRequest {
+                    name: name.clone(),
+                    names,
+                    ..pb::PutCertificateRequest::default()
+                },
+            )
+            .await?;
+
+            let covered = answer
+                .certificate
+                .as_ref()
+                .map(|certificate| certificate.names.join(", "))
+                .unwrap_or_default();
+
+            if answer.authority.is_empty() {
+                println!(
+                    "created {name} for {covered}, self-signed; browsers will warn until it is trusted"
+                );
+                println!(
+                    "for a trusted certificate install mkcert (https://mkcert.dev), run mkcert -install and create it again"
+                );
+            } else {
+                println!(
+                    "created {name} for {covered}, issued by the mkcert authority in {}",
+                    answer.authority
+                );
+            }
+
+            for note in &answer.notes {
+                println!("{note}");
+            }
+        }
+        CertCommand::Add {
+            name,
+            certificate,
+            key,
+            socket,
+            files,
+        } => {
+            let certificate_pem = std::fs::read_to_string(&certificate)
+                .with_context(|| format!("reading {}", certificate.display()))?;
+            let key_pem = std::fs::read_to_string(&key)
+                .with_context(|| format!("reading {}", key.display()))?;
+            let way = cert_way(&socket, &files).await?;
+
+            let answer = cert_put(
+                &way,
+                pb::PutCertificateRequest {
+                    name: name.clone(),
+                    certificate_pem,
+                    key_pem,
+                    ..pb::PutCertificateRequest::default()
+                },
+            )
+            .await?;
+
+            println!("added {name}, a copy of {}", certificate.display());
+
+            for note in &answer.notes {
+                println!("{note}");
+            }
+
+            eprintln!(
+                "muru: the copy does not follow the original: for a certificate an ACME client such as certbot renews in place, name its own files in tls = {{ certificate, key }}"
+            );
+        }
+        CertCommand::Remove {
+            name,
+            socket,
+            files,
+        } => {
+            match cert_way(&socket, &files).await? {
+                CertWay::Daemon(mut client) => {
+                    client
+                        .remove_certificate(pb::RemoveCertificateRequest { name: name.clone() })
+                        .await
+                        .map_err(explain)?;
+                }
+                CertWay::Files { store, uses, .. } => {
+                    if let Some(named) = muru_controller::certs::named_by(&uses, &name) {
+                        anyhow::bail!(
+                            "the certificate {name} is named by {named}; name another there first"
+                        );
+                    }
+
+                    store.remove(&name)?;
+                }
+            }
+
+            println!("removed {name}");
+        }
+    }
+
+    Ok(())
 }
 
 /// The secret subcommands (section 10.8): the file stores the daemon's
@@ -5684,6 +6265,8 @@ impl ReleaseArgs {
     /// gives them.
     pub(crate) fn request(self, app: &str, source: &str, python: String) -> pb::DeployRequest {
         pb::DeployRequest {
+            deploy_file: String::new(),
+            deploy_file_path: String::new(),
             metadata: std::collections::BTreeMap::new(),
             initial_processes: None,
             group_initial_processes: std::collections::BTreeMap::new(),
@@ -5806,12 +6389,22 @@ impl ReleaseArgs {
 
 /// Deploy a release, or with --dry-run report what deploying it would do.
 pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
-    let source = args
-        .source
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let source = args.source();
     let source = source
         .canonicalize()
         .with_context(|| format!("{} does not exist", source.display()))?;
+    let app = args.application(&source)?;
+
+    anyhow::ensure!(
+        muru_controller::model::valid_name(&app),
+        "{app:?} is not a valid application name: lowercase letters, digits and hyphens, up to \
+         63 characters"
+    );
+
+    // Issue 1200: the file beside the source, which states the
+    // application's own table.
+
+    let file = args.deploy_file(&source)?;
 
     if let Some(note) = crate::passed_over_note(&source) {
         eprintln!("muru: {note}");
@@ -5821,12 +6414,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
     // the one it names, which is said and allowed.
 
     if let Ok(Some((path, table))) = muru_config::load_project(&source)
-        && let Some(named) = table.app.filter(|named| *named != args.app)
+        && let Some(named) = table.app.filter(|named| *named != app)
     {
         eprintln!(
-            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {}",
-            path.display(),
-            args.app
+            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {app}",
+            path.display()
         );
     }
 
@@ -5880,9 +6472,17 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
             .iter()
             .filter_map(|(group, count)| group.clone().map(|group| (group, *count)))
             .collect(),
+        deploy_file: file
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .unwrap_or_default(),
+        deploy_file_path: file
+            .as_ref()
+            .map(|(_, path)| path.display().to_string())
+            .unwrap_or_default(),
         ..args
             .settings
-            .request(&args.app, &source.display().to_string(), python)
+            .request(&app, &source.display().to_string(), python)
     };
 
     if args.dry_run {
@@ -5940,6 +6540,22 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
                 .map(|origin| format!(", {origin}"))
                 .unwrap_or_default()
         );
+    }
+
+    // Where the application is now reached, as muructl open would
+    // choose: nothing when no route reaches it from here.
+
+    if release.serving
+        && !args.no_wait
+        && let Ok(answer) = client
+            .application_urls(pb::ApplicationUrlsRequest {
+                app: release.app.clone(),
+                name: String::new(),
+            })
+            .await
+        && let Some(address) = crate::open::address_here(answer.into_inner())
+    {
+        eprintln!("muru: {} is at {address}", release.app);
     }
 
     // A held release is there to be tried: say how, and with
@@ -6002,6 +6618,20 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
 
     if plan.new_app {
         println!("  the application {} would be created", plan.app);
+    }
+
+    // Issue 1200: the file the application's table is read from, and
+    // what it would change before the release is made.
+
+    if !plan.deploy_file.is_empty() {
+        println!(
+            "  the application's table is read from {}",
+            plan.deploy_file
+        );
+
+        for change in &plan.file_changes {
+            println!("    {change}");
+        }
     }
 
     for (key, value) in metadata_in_order(&plan.metadata) {
@@ -7416,7 +8046,7 @@ pub enum AppCommand {
 
     /// Remove release settings from the application, by key: processes,
     /// threads, sync_threads, concurrency, max_requests, max_lifetime,
-    /// max_surge, max_unavailable, timeouts.KEY, memory.KEY, env.NAME,
+    /// max_surge, max_unavailable, keep_releases, timeouts.KEY, memory.KEY, env.NAME,
     /// or env for every variable.
     Unset(Box<AppUnsetArgs>),
 
@@ -7475,6 +8105,14 @@ pub struct AppSetArgs {
     /// swapped (default 0).
     #[arg(long, value_name = "N")]
     max_unavailable: Option<u32>,
+
+    /// Releases kept beside the one that serves and the one a rollback
+    /// restores: after a release takes all the traffic the daemon
+    /// removes the older ones with their logs, as release prune --keep
+    /// does (default: the daemon's keep_releases, else every release is
+    /// kept).
+    #[arg(long, value_name = "N")]
+    keep_releases: Option<u32>,
 
     /// A host timeout as NAME=DURATION, as deploy --timeout takes it:
     /// soft, hard, hard_drain_grace, shutdown, websocket_drain_grace,
@@ -7582,6 +8220,7 @@ impl AppSetArgs {
                 .map(|lifetime| lifetime.as_millis() as u64),
             max_surge: self.max_surge,
             max_unavailable: self.max_unavailable,
+            keep_releases: self.keep_releases,
             soft_timeout_ms: timeout("soft"),
             hard_timeout_ms: timeout("hard"),
             hard_drain_grace_ms: timeout("hard_drain_grace"),
@@ -8978,6 +9617,13 @@ pub async fn host_list(
             });
         }
 
+        // Section 4.3: a name the daemon answers for an application
+        // with no file declaring it.
+
+        if host.automatic {
+            names.push_str(" [automatic]");
+        }
+
         // Section 4.12: the edge serves the host's maintenance page.
 
         if host.maintenance {
@@ -9236,6 +9882,12 @@ pub async fn route_list(
             }
 
             target = format!("{target} ({})", parts.join(", "));
+        }
+
+        // Section 4.3: the route of an application's automatic name.
+
+        if route.automatic {
+            target.push_str(" [automatic]");
         }
 
         // Section 4.5: the part of the path the application lives under.
@@ -11044,7 +11696,7 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
     }
 
     for host in document.host.values_mut() {
-        if let Some(tls) = &mut host.tls {
+        if let Some(muru_config::Certificate::Files(tls)) = &mut host.tls {
             tls.certificate = absolute(&tls.certificate);
             tls.key = absolute(&tls.key);
         }
@@ -13750,11 +14402,6 @@ pub struct CacheClearArgs {
     #[arg(value_enum)]
     area: CacheArea,
 
-    /// Also remove the development certificates, which a browser or the
-    /// system may trust.
-    #[arg(long)]
-    certs: bool,
-
     /// Only list what would be removed.
     #[arg(long)]
     dry_run: bool,
@@ -14011,7 +14658,17 @@ fn user_cache_clear(
 ) -> anyhow::Result<pb::RemoveCacheResponse> {
     use muru_controller::cache;
 
-    let mut answer = cache::plan_clear(user_cache_report(&args.files)?, args.certs, dry_run);
+    let mut report = user_cache_report(&args.files)?;
+
+    // The certificates an earlier Muru kept in the cache go with the
+    // rest; the certificate store is in the state directory.
+
+    if let Some(left) = cache::left_certs(&user_cache_dir(&args.files)?) {
+        report.total += left.size;
+        report.entries.push(left);
+    }
+
+    let mut answer = cache::plan_clear(report, dry_run);
 
     if !dry_run {
         cache::carry_out(&mut answer);
@@ -14897,7 +15554,10 @@ tls = { ca = "ca.pem" }
         );
 
         let host = &document.host["shop"];
-        let tls = host.tls.as_ref().unwrap();
+        let Some(muru_config::Certificate::Files(tls)) = &host.tls else {
+            panic!("the host's certificate is files");
+        };
+
         assert_eq!(
             (tls.certificate.as_str(), tls.key.as_str()),
             ("/base/tls/cert.pem", "/base/tls/key.pem")

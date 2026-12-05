@@ -28,7 +28,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | TrafficPolicy | /v1/routes/{route}/traffic | Get and Update only |
 | Upstream | /v1/upstreams/{upstream} | HTTP upstreams |
 | EdgePool | /v1/edge/pools/{pool} | listeners and processes |
-| Certificate | /v1/certificates/{cert} | stored certificates, ACME state later |
+| Certificate | /v1/certificates/{cert} | the entries of the certificate store and the certificates hosts and listeners name by their files; ACME state later |
 | EventSink | /v1/events/sinks/{sink} | webhook, OTLP, journald and file sinks |
 | Overlay | /v1/overlays/{overlay} | with state: inactive, active, advisory or latched |
 | ClientClass | /v1/client-classes/{class} | ordered rules |
@@ -70,6 +70,9 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PruneLogs | POST /v1/logs:prune | remove archives by count or age and, when asked, the logs and archives of releases and hosts that no longer exist, or list what would go |
 | TruncateLogs | POST /v1/logs:truncate | cut live logs to their newest bytes at a line boundary, or say what that would free; a running daemon holds the files against rotation while it does |
 | ListLogs | GET /v1/logs | each log with its size, archives and total, and whether its release or host still exists |
+| ListCertificates | GET /v1/certificates | the store's directory, its entries and the certificates hosts and listeners name by their files, each with its names, issuer, chain, validity, kind and what uses it |
+| PutCertificate | PUT /v1/certificates/{cert} | issue the entry for the names given, or store the chain and key given, checked to go together; `localhost` is refused; the edge is given the certificate when a host or listener names the entry |
+| RemoveCertificate | DELETE /v1/certificates/{cert} | remove the entry, refused while a host or listener names it |
 | ListCache | GET /v1/cache | what the daemon's re-creatable data takes and what uses each entry |
 | PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go |
 | ClearCache | POST /v1/cache:clear | remove everything in the daemon's re-creatable data that is not in use, or list it |

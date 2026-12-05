@@ -444,8 +444,10 @@ pub struct Plan {
 
 /// The refusal for making `app` serve while other applications do and no
 /// host is declared to choose between them (section 4.3), or none.
-pub fn second_app_refusal(store: &Store, app: &str) -> Option<String> {
-    if !store.hosts().unwrap_or_default().is_empty() {
+/// Where every listener answers the automatic names (`local_names`),
+/// each application is reached at its own and nothing is refused.
+pub fn second_app_refusal(store: &Store, app: &str, local_names: bool) -> Option<String> {
+    if local_names || !store.hosts().unwrap_or_default().is_empty() {
         return None;
     }
 
@@ -475,7 +477,11 @@ fn serving_apps(store: &Store) -> BTreeSet<String> {
 /// applications serving with no host declared and is what brings that
 /// about, whether by serving another application or removing the last
 /// host; one that leaves such a state as it found it is not refused.
-fn apply_no_host_refusal(store: &Store, changes: &[Change]) -> Option<String> {
+fn apply_no_host_refusal(store: &Store, changes: &[Change], local_names: bool) -> Option<String> {
+    if local_names {
+        return None;
+    }
+
     let before = serving_apps(store);
     let hosts_before: BTreeSet<String> = store
         .hosts()
@@ -557,6 +563,150 @@ fn no_host_refusal(apps: &BTreeSet<String>, added: Option<&str>) -> String {
     format!("{why}\n\n{}", example.join("\n"))
 }
 
+/// Why `muructl deploy` does not take the file beside the source as it
+/// is (issue 1200): the file may hold the `deployment` key and the table
+/// of the application being deployed, with no release of its own, and
+/// nothing else. Each line says what is refused and what to use.
+pub fn deploy_file_refusals(document: &Document, app: &str, file: &str) -> Vec<String> {
+    let mut refusals = Vec::new();
+
+    for table in document.daemon_tables() {
+        refusals.push(format!(
+            "{file}: {table} is part of the daemon's own configuration: put it in the daemon's \
+             configuration file and run muructl daemon reload"
+        ));
+    }
+
+    for (name, table) in &document.app {
+        if name != app {
+            refusals.push(format!(
+                "{file}: [app.{name}] is the table of another application than {app}, the one \
+                 being deployed: muructl deploy reads the table of its own application alone; \
+                 deploy {name} from its own project, or apply the file with muructl apply -f"
+            ));
+            continue;
+        }
+
+        if !table.release.is_empty() || table.serving.is_some() {
+            refusals.push(format!(
+                "{file}: [app.{name}] declares releases ({}): muructl deploy makes its own \
+                 release, and an apply of the file with --prune would remove every release a \
+                 deploy made, since the file does not declare them; apply the file with muructl \
+                 apply -f, or take the release tables out of it",
+                if table.release.is_empty() {
+                    "its serving key".to_owned()
+                } else {
+                    table
+                        .release
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+    }
+
+    let others = [
+        ("hosts ([host.NAME])", !document.host.is_empty()),
+        ("routes ([[route]])", !document.route.is_empty()),
+        ("upstreams ([upstream.NAME])", !document.upstream.is_empty()),
+        ("services ([service.NAME])", !document.service.is_empty()),
+        ("overlays ([overlay.NAME])", !document.overlay.is_empty()),
+        (
+            "client classes ([[client_class]])",
+            !document.client_class.is_empty(),
+        ),
+        (
+            "rate limits ([rate_limit.NAME])",
+            !document.rate_limit.is_empty(),
+        ),
+        (
+            "conditions ([condition.NAME])",
+            !document.condition.is_empty(),
+        ),
+    ];
+
+    for (what, _) in others.iter().filter(|(_, present)| *present) {
+        refusals.push(format!(
+            "{file}: {what} are not read by muructl deploy, which could not say when to remove \
+             them: apply the file with muructl apply -f, or keep them in a file of their own"
+        ));
+    }
+
+    refusals
+}
+
+/// The application's record as the changes of a plan would leave it
+/// (issue 1200), for a deploy's dry run to resolve the release against
+/// what its file binds and sets before anything is written.
+pub fn app_after(
+    stored: Option<crate::model::App>,
+    name: &str,
+    changes: &[Change],
+) -> crate::model::App {
+    let mut record = stored.unwrap_or_else(|| crate::model::App {
+        name: name.to_owned(),
+        current: None,
+        previous: None,
+        serving_origin: None,
+        created_unix_ms: 0,
+        resource_version: 0,
+        user: None,
+        group: None,
+        umask: None,
+        priority: 0,
+        access_log: crate::model::AccessLogSpec::default(),
+        data_dir: None,
+        media_dir: None,
+        uploads_dir: None,
+        places: BTreeMap::new(),
+        vars: BTreeMap::new(),
+        settings: crate::app_settings::AppSettings::default(),
+    });
+
+    for change in changes {
+        match &change.action {
+            Action::SetAppIdentity {
+                app,
+                user,
+                group,
+                umask,
+            } if app == name => {
+                record.user.clone_from(user);
+                record.group.clone_from(group);
+                record.umask.clone_from(umask);
+            }
+            Action::SetAppPriority { app, priority } if app == name => {
+                record.priority = *priority;
+            }
+            Action::SetAppData {
+                app,
+                data_dir,
+                media_dir,
+                uploads_dir,
+            } if app == name => {
+                record.data_dir.clone_from(data_dir);
+                record.media_dir.clone_from(media_dir);
+                record.uploads_dir.clone_from(uploads_dir);
+            }
+            Action::SetAppPlaces { app, places } if app == name => {
+                record.places.clone_from(places);
+            }
+            Action::SetAppVars { app, vars } if app == name => record.vars.clone_from(vars),
+            Action::SetAppAccessLog { app, access_log } if app == name => {
+                record.access_log = access_log.clone();
+            }
+            Action::SetAppSettings { app, settings } if app == name => {
+                record.settings = (**settings).clone();
+            }
+            _ => {}
+        }
+    }
+
+    record
+}
+
 /// Compare a document with desired state. Creates and deploys come
 /// first, application by application with releases in id order; hosts
 /// and routes follow, then the promotions `serving` asks for, so a split
@@ -601,6 +751,26 @@ pub fn plan_declared(
     hold: bool,
     defined: &Defined,
     provisioning: &crate::provision::Provisioning,
+) -> Plan {
+    plan_declared_with(store, declared, prune, hold, defined, provisioning, &[])
+}
+
+/// A release a deploy is about to make, which the plan of the file the
+/// deploy reads counts among the application's releases (issue 1200):
+/// the application, the release's id and what it runs.
+pub type Pending = (String, String, ReleaseSpec);
+
+/// [`plan_declared`] with the releases about to be made beside what the
+/// files declare: a place or a var a pending release declares may be
+/// bound, and one it needs must be.
+pub fn plan_declared_with(
+    store: &Store,
+    declared: &crate::deployments::Declared,
+    prune: crate::deployments::Prune,
+    hold: bool,
+    defined: &Defined,
+    provisioning: &crate::provision::Provisioning,
+    pending: &[Pending],
 ) -> Plan {
     let document = &declared.document;
     let mut plan = Plan {
@@ -694,6 +864,7 @@ pub fn plan_declared(
             services: defined.services,
             places: &defined.places,
             vars: &defined.vars,
+            pending,
         };
         promotions.extend(plan_app(
             store,
@@ -723,7 +894,7 @@ pub fn plan_declared(
         }
     }
 
-    plan_hosts(store, document, &defined.rate_limits, &mut plan);
+    plan_hosts(store, document, defined, &mut plan);
     plan_upstreams(store, document, &defined.places, &mut plan);
     plan_services(store, document, defined.services, &mut plan);
     plan_routes(store, document, defined, &mut plan);
@@ -742,7 +913,7 @@ pub fn plan_declared(
     let dangling = crate::references::left_naming_removed(store, declared, &plan);
     plan.errors.extend(dangling);
 
-    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes) {
+    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes, defined.local_names) {
         plan.errors.push(refusal);
     }
 
@@ -761,6 +932,8 @@ struct Applying<'a> {
     places: &'a BTreeMap<String, muru_config::places::Named>,
     /// The names of its machine-wide named values (issue 1042).
     vars: &'a BTreeSet<String>,
+    /// The releases a deploy is about to make (issue 1200).
+    pending: &'a [Pending],
 }
 
 /// Issue 1054: the releases of `app` that run and take a change to its
@@ -1159,7 +1332,14 @@ fn plan_app(
         .into_iter()
         .map(|release| (release.id, release.spec))
         .collect();
-    let releases: Vec<&(String, ReleaseSpec)> = kept.iter().chain(&deploys).collect();
+    let pending: Vec<(String, ReleaseSpec)> = applying
+        .pending
+        .iter()
+        .filter(|(app, _, _)| app == name)
+        .map(|(_, id, spec)| (id.clone(), spec.clone()))
+        .collect();
+    let releases: Vec<&(String, ReleaseSpec)> =
+        kept.iter().chain(&deploys).chain(&pending).collect();
     let specs: Vec<&ReleaseSpec> = releases.iter().map(|(_, spec)| spec).collect();
 
     // The same holds for a var the table sets (issue 1042), and the
@@ -1479,6 +1659,16 @@ pub struct Defined {
     pub places: BTreeMap<String, muru_config::places::Named>,
     /// The names of the machine-wide named values (issue 1042).
     pub vars: BTreeSet<String>,
+    /// Whether every listener answers the automatic names of a user
+    /// daemon (section 4.3), so several applications may serve with no
+    /// host declared.
+    pub local_names: bool,
+    /// The daemon's certificate store (section 4.3), whose entries a
+    /// host's `tls` may name.
+    pub certs: crate::certs::Store,
+    /// Whether the daemon is the system's, which does not issue the
+    /// development certificate.
+    pub system: bool,
 }
 
 /// The refusal of a release that declares services on a node that
@@ -1781,7 +1971,8 @@ fn plan_budget(document: &Document, defined: &Defined, plan: &mut Plan) {
 /// The changes the document's hosts imply (section 4.3): names are
 /// checked, duplicates refused and certificates read, so a bad host
 /// never reaches the edge.
-fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: &mut Plan) {
+fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut Plan) {
+    let rate_limits = &defined.rate_limits[..];
     let stored: BTreeMap<String, VirtualHost> =
         store.hosts().unwrap_or_default().into_iter().collect();
     let mut seen_names: BTreeMap<String, String> = BTreeMap::new();
@@ -1953,10 +2144,23 @@ fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: 
             defaults += 1;
         }
 
+        // A store entry is checked as files are; the development
+        // certificate is issued when the host is first served.
+
         if let Some(tls) = &host.tls {
-            let loaded =
-                muru_edge::tls::load_pem_files(Path::new(&tls.certificate), Path::new(&tls.key))
-                    .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key));
+            let loaded = defined
+                .certs
+                .files(tls, defined.system)
+                .map_err(anyhow::Error::msg)
+                .and_then(|(chain, key)| {
+                    if tls.is_managed() {
+                        return Ok(());
+                    }
+
+                    muru_edge::tls::load_pem_files(&chain, &key)
+                        .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key))
+                        .map(|_| ())
+                });
 
             if let Err(error) = loaded {
                 plan.errors.push(format!("host {name}: {error:#}"));
@@ -7363,6 +7567,8 @@ pub fn env_spec_from_table(
 /// A declared release as the deploy request it stands for.
 fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequest {
     pb::DeployRequest {
+        deploy_file: String::new(),
+        deploy_file_path: String::new(),
         initial_processes: None,
         group_initial_processes: BTreeMap::new(),
         metadata: table.metadata.clone(),

@@ -67,7 +67,7 @@ class Daemon:
     base: Path
     run_dir: Path
     log_path: Path
-    listeners: list[tuple[int, bool]]
+    listeners: list[tuple[int, bool | str]]
 
     @property
     def files_dir(self) -> Path:
@@ -472,11 +472,22 @@ def inherited() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name != "PYTHONDONTWRITEBYTECODE"}
 
 
+def listener_tls(tls: bool | str) -> str:
+    """A listener's `tls` line: none for a plain listener, `true`, or a
+    certificate of the listener's own as the file writes it, such as
+    `certs:localhost`."""
+
+    if isinstance(tls, str):
+        return f'tls = "{tls}"\n'
+
+    return "tls = true\n" if tls else ""
+
+
 def start_daemon(
     base: Path,
     run_dir: Path | None = None,
     port: int | None = None,
-    listeners: list[tuple[int, bool]] | None = None,
+    listeners: list[tuple[int, bool | str]] | None = None,
     config_extra: str = "",
     arguments: list[str] | None = None,
     env: dict[str, str] | None = None,
@@ -521,7 +532,7 @@ def start_daemon(
         port = listeners[0][0]
         config.write_text(
             "".join(
-                f"[[listener]]\naddress = '127.0.0.1:{port}'\n" + ("tls = true\n" if tls else "")
+                f"[[listener]]\naddress = '127.0.0.1:{port}'\n" + listener_tls(tls)
                 for port, tls in listeners
             )
             + config_extra

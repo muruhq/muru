@@ -67,7 +67,7 @@ def test_cache_list_through_a_daemon_and_without_one(tmp_path: Path) -> None:
     user = by_name(report["user"])
     assert user["1.0.0/cp313"]["kind"] == "runtime" and user["1.0.0/cp313"]["size"] > 0
     assert user["1.1.0/cp314t"]["tag"] == "cp314t"
-    assert user["certs"]["kind"] == "certs"
+    assert "certs" not in user, "certificates are not cache: an old directory is not listed"
     assert report["user"]["total"] > 0
     daemon_area = by_name(report["daemon"])
     assert daemon_area["uv-cache/alice"]["kind"] == "uv_cache"
@@ -128,8 +128,8 @@ def test_cache_list_through_a_daemon_and_without_one(tmp_path: Path) -> None:
         daemon.stop()
 
     # With no daemon the user cache and the daemon's files are worked on
-    # directly. A named version goes; a clear leaves the certificates
-    # unless named.
+    # directly. A named version goes; a clear takes the rest, with the
+    # certificates directory an earlier Muru left there.
 
     answer = json.loads(
         muructl("cache", "prune", "user", *where, "--version", "1.0.0", "--yes", "--json").stdout
@@ -142,13 +142,7 @@ def test_cache_list_through_a_daemon_and_without_one(tmp_path: Path) -> None:
     assert refused.returncode != 0 and "--yes" in refused.stderr
 
     answer = json.loads(muructl("cache", "clear", "user", *where, "--yes", "--json").stdout)
-    assert [item["name"] for item in answer["user"]["removed"]] == ["1.1.0/cp314t"]
-    assert (cache / "certs/dev.pem").exists(), "the certificates stay unless named"
-
-    answer = json.loads(
-        muructl("cache", "clear", "user", *where, "--certs", "--yes", "--json").stdout
-    )
-    assert [item["name"] for item in answer["user"]["removed"]] == ["certs"]
+    assert [item["name"] for item in answer["user"]["removed"]] == ["1.1.0/cp314t", "certs"]
     assert not (cache / "certs").exists()
 
     answer = json.loads(muructl("cache", "clear", "daemon", *where, "--yes", "--json").stdout)

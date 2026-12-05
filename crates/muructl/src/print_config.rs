@@ -552,10 +552,17 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    // A certificate of the store is written as it was given, and not
+    // as a file of the project.
+
     if let Some(certificate) = &serving.tls_cert {
+        let reference = certificate
+            .to_str()
+            .filter(|text| text.starts_with(muru_config::CERTS_PREFIX));
+
         rows.push(Row::new(
             "tls_cert",
-            path(certificate),
+            reference.map_or_else(|| path(certificate), str::to_owned),
             run(args.tls_cert.is_some(), "tls_cert"),
         ));
     }
@@ -949,9 +956,9 @@ pub struct Serve {
     pub set: std::collections::BTreeMap<&'static str, String>,
     /// What serve worked out, as sentences.
     pub trailer: Vec<String>,
-    /// The serve file, when one is named, which the report says is read
-    /// over the project's settings.
-    pub file: Option<std::path::PathBuf>,
+    /// The serve files read, each over the one before it, which the
+    /// report says are read over the project's settings.
+    pub files: Vec<std::path::PathBuf>,
 }
 
 /// `muructl serve --print-config`: the flags over the environment over
@@ -1105,10 +1112,11 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
         None => vec!["The project has no settings file.".to_owned()],
     };
 
-    if let Some(file) = &serve.file {
+    for (index, file) in serve.files.iter().enumerate() {
         notes.push(format!(
-            "The settings of {} are read over them.",
-            file.display()
+            "The settings of {} are read over {}.",
+            file.display(),
+            if index == 0 { "them" } else { "those" }
         ));
     }
 

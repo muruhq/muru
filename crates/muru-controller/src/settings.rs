@@ -44,6 +44,9 @@ pub struct NodeSettings {
     /// Section 4.7: the listeners with proxy settings of their own, with
     /// those settings.
     pub listener_proxies: Vec<pb::ListenerProxy>,
+    /// Section 4.3: the TLS listeners with a certificate of their own,
+    /// with that certificate as the file names it.
+    pub listener_certificates: Vec<(SocketAddr, muru_config::Certificate)>,
     /// Where the Prometheus exposition is served, or nowhere.
     pub metrics: Option<SocketAddr>,
     /// Where the dashboard and JSON gateway are served, or nowhere.
@@ -98,6 +101,13 @@ pub struct NodeSettings {
     /// `[daemon] keep_command_runs`: how many ended runs of each command
     /// are kept (issue 688).
     pub keep_command_runs: usize,
+    /// `[daemon] keep_releases`: how many releases of an application
+    /// that sets none of its own are kept beside the serving and
+    /// rollback ones (issue 1157); none when every release is kept.
+    pub keep_releases: Option<u32>,
+    /// `[daemon] local_names`: whether a user daemon answers
+    /// `APP.localhost` on its loopback listeners (issue 1198).
+    pub local_names: bool,
     /// The node's budget (section 7.4).
     pub budget: crate::budget::Budget,
     /// The `[tools]` table (section 8.4): uv and interpreter installs.
@@ -187,6 +197,7 @@ impl NodeSettings {
             ("[overlay_webhook]", format!("{:?}", self.overlay_webhook)),
             ("[daemon] user", format!("{:?}", self.service_user)),
             ("[daemon] detours", format!("{:?}", self.detours)),
+            ("[daemon] local_names", format!("{:?}", self.local_names)),
         ]
     }
 
@@ -259,6 +270,7 @@ impl NodeSettings {
             h2c: h2c_from(document)?,
             listener_limits: listener_limits_from(document)?,
             listener_proxies: listener_proxies_from(document)?,
+            listener_certificates: listener_certificates_from(document)?,
             metrics: metrics_from(document, overrides.metrics)?,
             dashboard: dashboard_from(document, overrides.dashboard)?,
             sinks: sinks_from(document)?,
@@ -290,6 +302,8 @@ impl NodeSettings {
             places: places_from(document, path)?,
             vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
+            keep_releases: daemon.and_then(|table| table.keep_releases),
+            local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
             budget,
             tools: document.tools.clone().unwrap_or_default(),
             proxy,
@@ -355,6 +369,15 @@ pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
         page.file.iter_mut().for_each(absolute);
     }
 
+    for listener in &mut document.listener {
+        if let muru_config::ListenerTls::Certificate(muru_config::Certificate::Files(files)) =
+            &mut listener.tls
+        {
+            absolute(&mut files.certificate);
+            absolute(&mut files.key);
+        }
+    }
+
     if let Some(tools) = &mut document.tools {
         if let Some(uv) = &mut tools.uv
             && Path::new(uv.as_str()).components().count() > 1
@@ -368,11 +391,16 @@ pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
     }
 }
 
-/// The listeners of the file, or plain HTTP on 127.0.0.1:8080.
+/// Where the daemon serves plain HTTP when its file names no listener. It
+/// is not `muructl run`'s 8080, so a user daemon and a development run can
+/// be up on one machine at once.
+pub const DEFAULT_LISTENER: &str = "127.0.0.1:9080";
+
+/// The listeners of the file, or plain HTTP on the default address.
 fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, bool)>, String> {
     if document.listener.is_empty() {
         return Ok(vec![(
-            "127.0.0.1:8080".parse().expect("a literal address"),
+            DEFAULT_LISTENER.parse().expect("a literal address"),
             false,
         )]);
     }
@@ -384,7 +412,7 @@ fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, b
             .address
             .parse()
             .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
-        listeners.push((address, listener.tls));
+        listeners.push((address, listener.tls.on()));
     }
 
     Ok(listeners)
@@ -476,7 +504,7 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
             continue;
         };
 
-        if listener.tls {
+        if listener.tls.on() {
             return Err(format!(
                 "listener {}: h2c is for a listener without TLS, where HTTP/2 is cleartext",
                 listener.address
@@ -492,6 +520,33 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
     }
 
     Ok(policies)
+}
+
+/// Section 4.3: each TLS listener's own certificate, its form checked.
+/// Whether a store entry is there is the daemon's to check, which knows
+/// its store.
+pub fn listener_certificates_from(
+    document: &muru_config::Document,
+) -> Result<Vec<(SocketAddr, muru_config::Certificate)>, String> {
+    let mut all = Vec::new();
+
+    for listener in &document.listener {
+        let Some(certificate) = listener.tls.certificate() else {
+            continue;
+        };
+
+        certificate
+            .check()
+            .map_err(|error| format!("listener {}: {error}", listener.address))?;
+
+        let address = listener
+            .address
+            .parse()
+            .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
+        all.push((address, certificate.clone()));
+    }
+
+    Ok(all)
 }
 
 /// Section 4.7: each listener's own `proxy` table as the snapshot carries
@@ -1019,7 +1074,7 @@ mod tests {
         let settings = settings("").unwrap();
         assert_eq!(
             settings.listeners,
-            vec![("127.0.0.1:8080".parse().unwrap(), false)]
+            vec![("127.0.0.1:9080".parse().unwrap(), false)]
         );
         assert_eq!(settings.limits.max_body_size, 10 * 1024 * 1024);
         assert_eq!(settings.access_log, muru_edge::access::Filter::default());
