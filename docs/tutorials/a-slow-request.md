@@ -50,8 +50,8 @@ seconds:
 ```
 muructl daemon start
 muructl deploy reports .
-curl -w '%{time_total}s\n' 'http://127.0.0.1:8080/report?months=1'
-curl -w '%{time_total}s\n' 'http://127.0.0.1:8080/report?months=3'
+curl -w '%{time_total}s\n' 'http://127.0.0.1:9080/report?months=1'
+curl -w '%{time_total}s\n' 'http://127.0.0.1:9080/report?months=3'
 ```
 
 ```
@@ -66,7 +66,7 @@ curl -w '%{time_total}s\n' 'http://127.0.0.1:8080/report?months=3'
 Ask for a year:
 
 ```
-curl -H 'Accept: application/json' 'http://127.0.0.1:8080/report?months=12'
+curl -H 'Accept: application/json' 'http://127.0.0.1:9080/report?months=12'
 ```
 
 Three seconds later:
@@ -118,7 +118,7 @@ timeout. Start one in the background and, while it runs, take the stacks
 of the release's workers:
 
 ```
-curl -s 'http://127.0.0.1:8080/report?months=6' &
+curl -s 'http://127.0.0.1:9080/report?months=6' &
 muructl debug stacks reports
 ```
 
@@ -148,7 +148,7 @@ A stack is one moment. A profile samples the stacks over a period and
 counts where they were. Keep reports coming in another terminal:
 
 ```
-while true; do curl -s 'http://127.0.0.1:8080/report?months=2' > /dev/null; done
+while true; do curl -s 'http://127.0.0.1:9080/report?months=2' > /dev/null; done
 ```
 
 and profile the release for ten seconds:

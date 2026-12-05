@@ -205,7 +205,7 @@ URL can carry: give it a `canonical` name, or pass one with `--name`.
 `--name NAME` builds the URL from that name, which must reach a host
 that routes the application, as the daemon picks hosts, so
 `muructl open shop --name alice.shop.test` opens
-`http://alice.shop.test:8080/` for a host named `*.shop.test`, or
+`http://alice.shop.test:9080/` for a host named `*.shop.test`, or
 chooses one tenant among several.
 
 The browser is the program `$BROWSER` names, then `open` on macOS, and

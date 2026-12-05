@@ -50,15 +50,15 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 77672), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 77672), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 The daemon is running in the background now, with an edge process that
-listens on port 8080. Nothing is deployed, so the edge answers every
+listens on port 9080. Nothing is deployed, so the edge answers every
 request with 503 and the reason `no_workers`:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 `muructl status` shows the daemon, its edge, where it keeps its state
@@ -79,7 +79,7 @@ the release's host and worker, waited for the worker to be ready, and
 moved traffic to it:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -165,7 +165,7 @@ To see that the switch refuses nothing, keep requests going in another
 terminal while you deploy:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; sleep 0.1; done
+while true; do curl -s http://127.0.0.1:9080/; sleep 0.1; done
 ```
 
 ```

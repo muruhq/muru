@@ -166,7 +166,7 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 23963), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 23963), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 If the daemon is already running, from an earlier tutorial, the `set`
@@ -224,14 +224,14 @@ A project's service is named with its application, `jobs/worker`. Queue
 two jobs again:
 
 ```
-curl -d 'hello world' http://127.0.0.1:8080/
-curl -d 'under the daemon' http://127.0.0.1:8080/
+curl -d 'hello world' http://127.0.0.1:9080/
+curl -d 'under the daemon' http://127.0.0.1:9080/
 ```
 
 and a few seconds later:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -280,9 +280,9 @@ Queue three jobs, wait a second so the worker has taken the first, and
 deploy:
 
 ```
-curl -d 'first job' http://127.0.0.1:8080/
-curl -d 'second job' http://127.0.0.1:8080/
-curl -d 'third job' http://127.0.0.1:8080/
+curl -d 'first job' http://127.0.0.1:9080/
+curl -d 'second job' http://127.0.0.1:9080/
+curl -d 'third job' http://127.0.0.1:9080/
 sleep 1
 muructl deploy jobs . --wait-services
 ```
@@ -297,7 +297,7 @@ muru: release jobs@r2 is ready and serving
 A few seconds later:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -345,9 +345,9 @@ switch = "start-first"
 Queue three more jobs and deploy again:
 
 ```
-curl -d 'fourth job' http://127.0.0.1:8080/
-curl -d 'fifth job' http://127.0.0.1:8080/
-curl -d 'sixth job' http://127.0.0.1:8080/
+curl -d 'fourth job' http://127.0.0.1:9080/
+curl -d 'fifth job' http://127.0.0.1:9080/
+curl -d 'sixth job' http://127.0.0.1:9080/
 sleep 1
 muructl deploy jobs . --wait-services
 ```
@@ -373,7 +373,7 @@ muructl service logs jobs/worker
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```

@@ -64,7 +64,7 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 94392), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 94392), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 If the daemon is already running, add `--restart` to the `daemon
@@ -82,7 +82,7 @@ muru: release welcome@r1 is ready and serving
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -126,7 +126,7 @@ muru: toolbar on: the edge inserts it into HTML pages, with each request's recor
 muru: dashboard on http://127.0.0.1:56653/
 ...
 muru: muructl commands run from /Users/you/welcome/work or /Users/you/welcome reach this run
-muru: opened http://localhost:8080/ in preview of welcome@dev-8224
+muru: opened http://localhost:9080/ in preview of welcome@dev-8224
 muru: watching /Users/you/welcome/work for changes to **/*.py
 ```
 
@@ -134,7 +134,7 @@ The daemon opened the detour as a release of `welcome` with the ID
 `dev-8224`, and the run serves it on a socket of its own, with no port.
 It takes previews only: the browser it opened followed a one-time entry
 link, which gave it a preview cookie and sent it on to
-`http://localhost:8080/`. That browser shows:
+`http://localhost:9080/`. That browser shows:
 
 ```
 Welcome
@@ -147,7 +147,7 @@ with the toolbar's badge in the bottom right corner, which says
 deployed. In another terminal, in `welcome`:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -175,7 +175,7 @@ Muru-Preview: dev-8224.fbb069e474d91c6193fb99cb96a28d61
 ```
 
 ```
-curl -H "$(muructl preview --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview --header)" http://127.0.0.1:9080/
 ```
 
 ```
@@ -225,7 +225,7 @@ muru.host[78955]: received SIGTERM, stopping
 
 The run counts its own releases, `r2` here; to the daemon and to the
 application it is still the detour `dev-8224`. Open
-http://localhost:8080/?name=Ada in the browser that is in preview:
+http://localhost:9080/?name=Ada in the browser that is in preview:
 
 ```
 Welcome, Ada
@@ -238,7 +238,7 @@ release serves, and nothing was deployed.
 
 ## A traceback
 
-Open http://localhost:8080/ again, with no name. The new code reads
+Open http://localhost:9080/ again, with no name. The new code reads
 `name` from the query string without checking it is there, so the
 request fails. The browser shows the run's error page, with the toolbar
 on it:

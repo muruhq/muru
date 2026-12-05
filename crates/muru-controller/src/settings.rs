@@ -368,11 +368,16 @@ pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
     }
 }
 
-/// The listeners of the file, or plain HTTP on 127.0.0.1:8080.
+/// Where the daemon serves plain HTTP when its file names no listener. It
+/// is not `muructl run`'s 8080, so a user daemon and a development run can
+/// be up on one machine at once.
+pub const DEFAULT_LISTENER: &str = "127.0.0.1:9080";
+
+/// The listeners of the file, or plain HTTP on the default address.
 fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, bool)>, String> {
     if document.listener.is_empty() {
         return Ok(vec![(
-            "127.0.0.1:8080".parse().expect("a literal address"),
+            DEFAULT_LISTENER.parse().expect("a literal address"),
             false,
         )]);
     }
@@ -1019,7 +1024,7 @@ mod tests {
         let settings = settings("").unwrap();
         assert_eq!(
             settings.listeners,
-            vec![("127.0.0.1:8080".parse().unwrap(), false)]
+            vec![("127.0.0.1:9080".parse().unwrap(), false)]
         );
         assert_eq!(settings.limits.max_body_size, 10 * 1024 * 1024);
         assert_eq!(settings.access_log, muru_edge::access::Filter::default());

@@ -1399,7 +1399,7 @@ pub struct DaemonRunArgs {
     pub label: crate::instances::LabelArgs,
 
     /// Serve plain HTTP on this address alone, instead of the [[listener]]
-    /// entries of the configuration file (default 127.0.0.1:8080).
+    /// entries of the configuration file (default 127.0.0.1:9080).
     #[arg(long, value_name = "ADDRESS")]
     listen: Option<SocketAddr>,
 

@@ -166,7 +166,7 @@ beside the development runs and other daemons on the machine:
 ```console
 $ muructl instance list
 NAME      KIND     STATE     PID    UPTIME  LISTEN                         DASHBOARD               WHERE
-user      daemon   running   4123   3d 2h   127.0.0.1:8080                 http://127.0.0.1:8081/  ~/.local/state/muru
+user      daemon   running   4123   3d 2h   127.0.0.1:9080                 http://127.0.0.1:8081/  ~/.local/state/muru
 dev       daemon   running   5120   2h 4m   127.0.0.1:9000                 http://127.0.0.1:9001/  instances/dev
 staging   daemon   stopped   -      -       127.0.0.1:9100 (configured)    -                       instances/staging
 ```

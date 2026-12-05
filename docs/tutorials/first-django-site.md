@@ -168,7 +168,7 @@ RUN    COMMAND       RELEASE  TRIGGER              STARTED              STATE
 1      collectstatic r1       gate:before_fork     2026-11-02T10:11:09Z exited with status 0 after 412ms
 ```
  The admin is at
-http://127.0.0.1:8080/admin/ again, styled, and the access log shows the
+http://127.0.0.1:9080/admin/ again, styled, and the access log shows the
 difference between the two kinds of request:
 
 ```

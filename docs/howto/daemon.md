@@ -15,7 +15,7 @@ muructl daemon start
 muructl deploy shop /srv/shop
 ```
 
-The daemon serves HTTP on 127.0.0.1:8080 unless its configuration file
+The daemon serves HTTP on 127.0.0.1:9080 unless its configuration file
 names listeners (see [virtual hosts and TLS](virtual-hosts.md)) or
 `--listen` says otherwise, answering 503 until a release is ready. The
 same file names the proxies to trust (see
@@ -978,7 +978,7 @@ one command brings up a daemon that serves:
 
 ```console
 $ muructl daemon start --apply deploy.d/
-muru: daemon started (pid 4301), serving on http://127.0.0.1:8080, log /home/me/.local/state/muru/log/daemon.log
+muru: daemon started (pid 4301), serving on http://127.0.0.1:9080, log /home/me/.local/state/muru/log/daemon.log
 muru: start apply of /home/me/deploy.d: 2 changes applied
 ```
 
@@ -1635,7 +1635,7 @@ HTTP requests.
 
 ### Listening and the admin socket
 
-The daemon listens on `127.0.0.1:8080` unless told otherwise, so in a
+The daemon listens on `127.0.0.1:9080` unless told otherwise, so in a
 container it takes `--listen 0.0.0.0:8080` or a `[[listener]]` entry.
 The admin socket is in the run directory, inside the container, so the
 commands that manage it run through `docker exec`, and only someone who
@@ -1735,7 +1735,7 @@ covers the command, development runs, the daemon and releases.
 
 The daemon reads one file of its own, which says how it runs: its
 listeners, limits, logs, metrics and the rest. It need not exist;
-without it the daemon serves HTTP on 127.0.0.1:8080 with the defaults.
+without it the daemon serves HTTP on 127.0.0.1:9080 with the defaults.
 What the daemon serves is not in it: an application, a host or a route
 there is refused, and goes in a file for [`muructl
 apply`](#declaring-applications-in-files).

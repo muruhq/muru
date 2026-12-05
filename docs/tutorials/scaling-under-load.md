@@ -180,7 +180,7 @@ and `muructl scale status busy` shows `0` workers. The host stays, with
 the application imported. Ask for the page:
 
 ```
-curl -w '%{time_total}s\n' http://127.0.0.1:8080/
+curl -w '%{time_total}s\n' http://127.0.0.1:9080/
 ```
 
 ```

@@ -136,7 +136,7 @@ muru: error: add-product input price: "4" does not match [0-9]+[.][0-9][0-9]
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -225,7 +225,7 @@ catalog@r1               retained            1 (1x4)          -                 
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```

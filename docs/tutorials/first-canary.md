@@ -31,7 +31,7 @@ muru: release hello@r1 is ready and serving
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -72,7 +72,7 @@ A canary is judged on requests, so the application needs some. In a
 second terminal, start a loop that asks for the page as fast as it can:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; done
+while true; do curl -s http://127.0.0.1:9080/; done
 ```
 
 Each `curl` is a new client to the daemon. The edge gives every client
@@ -174,7 +174,7 @@ that carries the release's `Muru-Preview` header goes to that release
 whatever share it has, and `muructl preview --header` prints the header:
 
 ```
-curl -H "$(muructl preview hello@r3 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview hello@r3 --header)" http://127.0.0.1:9080/
 ```
 
 ```

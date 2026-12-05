@@ -71,10 +71,10 @@ muru: release legacy@r1 is ready and serving
 how it is stopped. The daemon replaced `${server:bind}` with a Unix socket of the
 release's own, started gunicorn in the source directory, waited until it
 answered, and routed the application's requests to it through the edge
-on port 8080:
+on port 9080:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -111,7 +111,7 @@ workers. A `[tool.muru]` table in `pyproject.toml` with
 Start a loop of requests in a second terminal and leave it running:
 
 ```
-while true; do curl -s http://127.0.0.1:8080/; done
+while true; do curl -s http://127.0.0.1:9080/; done
 ```
 
 Then canary from gunicorn to Muru's workers, holding each step for 30
@@ -128,8 +128,8 @@ runs, either release can be asked for with its preview header, which
 `muructl preview --header` prints:
 
 ```
-curl -H "$(muructl preview legacy@r2 --header)" http://127.0.0.1:8080/
-curl -H "$(muructl preview legacy@r1 --header)" http://127.0.0.1:8080/
+curl -H "$(muructl preview legacy@r2 --header)" http://127.0.0.1:9080/
+curl -H "$(muructl preview legacy@r1 --header)" http://127.0.0.1:9080/
 ```
 
 Follow it to the end:
