@@ -11217,7 +11217,7 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
     }
 
     for host in document.host.values_mut() {
-        if let Some(tls) = &mut host.tls {
+        if let Some(muru_config::Certificate::Files(tls)) = &mut host.tls {
             tls.certificate = absolute(&tls.certificate);
             tls.key = absolute(&tls.key);
         }
@@ -15075,7 +15075,10 @@ tls = { ca = "ca.pem" }
         );
 
         let host = &document.host["shop"];
-        let tls = host.tls.as_ref().unwrap();
+        let Some(muru_config::Certificate::Files(tls)) = &host.tls else {
+            panic!("the host's certificate is files");
+        };
+
         assert_eq!(
             (tls.certificate.as_str(), tls.key.as_str()),
             ("/base/tls/cert.pem", "/base/tls/key.pem")

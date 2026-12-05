@@ -86,7 +86,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `services` | boolean | `true` | Start the project's services that start automatically beside the application. |
 | `slow` | string | `"1s"` | How long a request may take before `errors` shows it. |
 | `timestamps` | boolean | `false` | Whether every line on the terminal carries the full UTC time. |
-| `tls_cert` | string |  | A certificate chain to serve, relative to the project. Not used by a detour. |
+| `tls_cert` | string |  | A certificate chain to serve, relative to the project, with `tls_key`; or `"certs:NAME"`, an entry of the certificate store in the user state directory, alone. Not used by a detour. |
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |

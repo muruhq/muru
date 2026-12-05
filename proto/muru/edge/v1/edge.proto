@@ -70,6 +70,13 @@ message LogsReopened {
   string error = 1;                     // what could not be reopened, and why; empty when everything was
 }
 
+// A TLS listener's own certificate (section 4.3), as PEM text.
+message ListenerCertificate {
+  string listener = 1;                  // the listener's address, as Host.listeners names it
+  string certificate_pem = 2;           // the chain, leaf first
+  string key_pem = 3;
+}
+
 message Snapshot {
   uint64 version = 1;
   repeated string worker_sockets = 2;   // where requests go when no host is declared
@@ -93,6 +100,7 @@ message Snapshot {
   repeated ListenerLimits listener_limits = 20; // section 4.18: listeners' own limits, over the snapshot's; read only with limits
   repeated ListenerProxy listener_proxies = 21; // section 4.7: listeners' own trusted proxies, in place of proxy for their connections
   bool no_host = 22;                    // sections 4.3 and 4.5: several applications serve and no host chooses; every request is 421
+  repeated ListenerCertificate listener_certificates = 25; // section 4.3: listeners' own certificates, served to a connection no host with a certificate claims
   repeated string local_apps = 24;      // section 4.3: the applications a user daemon answers at APP.localhost with no host declared; a request for another loopback name on a loopback listener is shown their addresses
   bool previews = 23;                   // section 4.22: the edge is a daemon's, so /_muru/preview/ is its own, whether or not the daemon takes detours
 }

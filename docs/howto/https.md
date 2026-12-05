@@ -13,7 +13,9 @@ the project's run table, `https`, `https_only`, `https_port`, `hosts`,
 needs no flag; [settings for muructl run](run-settings.md) has the table.
 
 Under the daemon, certificates belong to virtual hosts and TLS listeners
-serve them by name: see [virtual hosts and TLS](virtual-hosts.md).
+serve them by name: see [virtual hosts and TLS](virtual-hosts.md). A user
+daemon serves the development certificate too: see [HTTPS under a user
+daemon](#https-under-a-user-daemon).
 
 ## Certificates
 
@@ -93,6 +95,43 @@ ahead of the application's own.
 those files instead, and implies `--https`. A relative path is taken from
 the project (`--chdir` or the directory given), not from where `muructl`
 runs.
+
+**A certificate of the store.** `--tls-cert certs:NAME` serves the entry
+`NAME` of the certificate store, the pair `NAME.pem` and `NAME-key.pem`
+in `certs/` of the user state directory. The entry holds both files, so
+`--tls-key` is not given with it. In the run table it is `tls_cert =
+"certs:NAME"`.
+
+## HTTPS under a user daemon
+
+A user daemon serves the same development certificate on a TLS listener
+that names it, in the daemon's file:
+
+```toml
+[[listener]]
+address = "127.0.0.1:9080"
+
+[[listener]]
+address = "127.0.0.1:9443"
+tls = "certs:localhost"
+```
+
+After `muructl daemon restart`, every application the daemon serves is
+reached over HTTPS at its own name, with no host declared:
+
+```console
+$ muructl deploy shop
+muru: release shop@r1 is ready and serving
+muru: shop is at https://shop.localhost:9443/
+```
+
+The daemon asks for `APP.localhost` and `*.APP.localhost` for each of
+its applications, so the one certificate covers a run of the project
+and the daemon's release of it alike, and the two share the
+application's name and its cookies. A deploy of an application the
+certificate does not yet cover issues it again with the new names.
+[Virtual hosts](virtual-hosts.md#tls) has the forms a listener's and a
+host's `tls` take.
 
 ## HTTPS only
 

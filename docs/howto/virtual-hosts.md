@@ -251,14 +251,53 @@ takes the `strip_prefix` of the route it lands on.
 
 ## TLS
 
-A host's `tls` table names its certificate chain (leaf first) and private
-key as PEM files; relative paths are taken from the file's directory. The
-daemon reads them when the host is applied, refuses the apply when they
-cannot be read or do not go together, and sends them to the edge with its
-routing snapshot, so no private key is read by the edge itself.
+A host's `tls` names its certificate, in one of two forms:
 
-A TLS listener presents the certificate of one of the hosts that answer
-on it, chosen in this order:
+```toml
+[host.shop]
+names = ["shop.example.com"]
+tls = { certificate = "certs/shop.pem", key = "certs/shop-key.pem" }
+
+[host.blog]
+names = ["blog.test"]
+tls = "certs:blog-test"
+```
+
+The table names the certificate chain (leaf first) and the private key
+as PEM files; relative paths are taken from the file's directory. It
+suits files kept anywhere, such as those an ACME client renews in
+place. `"certs:NAME"` names the entry `NAME` of the daemon's certificate
+store, the `certs` directory of its state directory, where the entry is
+the pair `NAME.pem` and `NAME-key.pem`.
+
+The daemon reads the certificate when the host is applied, refuses the
+apply when the files cannot be read or do not go together, or when the
+store has no such entry, and sends the certificate to the edge with its
+routing snapshot, so no private key is read by the edge itself.
+`muructl host list` and `muructl deployment export` give the `tls` as
+the file wrote it.
+
+### A listener's own certificate
+
+A listener's `tls` is `true`, or a certificate in either form, in the
+daemon's file:
+
+```toml
+[[listener]]
+address = "0.0.0.0:443"
+tls = "certs:node"
+```
+
+TLS is on, and the listener's certificate is served to a connection
+that no host with a certificate of its own claims: a client that
+connects by address, or one that asks for the name of a host with no
+`tls`. The daemon does not start, and a reload is refused, when the
+files cannot be read or the store has no such entry.
+
+### Which certificate a connection gets
+
+A TLS listener presents one certificate to each connection, chosen in
+this order among the hosts that answer on it:
 
 1. The host whose name the client asks for: exact, then wildcard.
 
@@ -268,11 +307,40 @@ on it, chosen in this order:
 
 3. The default host.
 
-4. The first host with a certificate.
+4. The listener's own certificate.
 
-A listener with no host that has a certificate refuses the handshake. A
-host without a `tls` table still answers on a TLS listener under
-another host's certificate when the client accepts it.
+5. The first host with a certificate.
+
+A listener with no certificate of its own and no host that has one
+refuses the handshake. A host without a `tls` still answers on a TLS
+listener under the certificate chosen, when the client accepts it.
+
+### The development certificate under a user daemon
+
+On a user daemon, `certs:localhost` names the development certificate
+that `muructl run --https` uses, and the daemon keeps it covering the
+[automatic names](#automatic-names) of every application it has:
+
+```toml
+[[listener]]
+address = "127.0.0.1:9080"
+
+[[listener]]
+address = "127.0.0.1:9443"
+tls = "certs:localhost"
+```
+
+```console
+$ muructl deploy shop ./shop
+muru: release shop@r1 is ready and serving
+muru: shop is at https://shop.localhost:9443/
+```
+
+The certificate is issued when it is first needed, and again when an
+application is added whose names it lacks; the edge is given the new
+one as it is a renewed one. [HTTPS in development](https.md) describes
+the certificate and how browsers come to trust it. The system daemon
+refuses `certs:localhost`.
 
 So a site reached by address, as `https://192.0.2.10/`, lists the
 address in its host's `names` and has a certificate that lists it too.
@@ -281,13 +349,16 @@ without a host naming it, the request goes to the default host, or is
 refused with 421. An IPv6 address is written in brackets, as
 `"[2001:db8::10]"`.
 
-A replaced certificate file is picked up by `muructl daemon reload` (or
-SIGHUP), by an apply of a file that declares the host, changed or not,
-and by anything else that sends the edge a snapshot, such as a deploy.
-The daemon reads every TLS host's files again, keeps each pair that is
+### Renewed certificates
+
+A replaced certificate file, or a replaced entry of the store, is picked
+up by `muructl daemon reload` (or SIGHUP), by an apply of a file that
+declares the host, changed or not, and by anything else that sends the
+edge a snapshot, such as a deploy. The daemon reads every TLS host's
+and listener's certificate again, keeps each pair that is
 whole and goes together, and sends the edge those that changed, which new
 connections get at once. A file that cannot be read, or a key that does
-not go with its certificate, leaves the host on the certificate it had,
+not go with its certificate, leaves the host or listener on the certificate it had,
 which the reload or apply says and a `certificate.unreadable` event
 records. So a renewal that runs a hook needs one command, certbot's
 deploy hook for one:

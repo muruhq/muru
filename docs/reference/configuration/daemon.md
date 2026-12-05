@@ -208,7 +208,7 @@ A listener, one of the `[[listener]]` entries, in the daemon's own file.
 | `h2c` | array of strings | every client | On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or private; every client when omitted, none when empty. The others are served HTTP/1.1. |
 | `limits` | table, {ref}`[listener.limits] <config-daemon-listener-limits>` |  | The listener's own limits on its connections and on reading a request's head, each replacing the `[limits]` value for the connections it accepts. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing. |
-| `tls` | boolean | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. |
+| `tls` | boolean or string or table, {ref}`[listener.tls] <config-daemon-listener-tls>` | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `"certs:NAME"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims. |
 
 (config-daemon-listener-limits)=
 ## `[listener.limits]`
@@ -226,6 +226,16 @@ A listener's `limits` table: the keys of `[limits]` that bound a connection and 
 | `max_header_bytes` | string | `max_header_bytes` in `[limits]` | Largest request head, for example 64KB. |
 | `max_headers` | integer | `max_headers` in `[limits]` | Most headers in a request. |
 | `max_requests_per_connection` | integer | `max_requests_per_connection` in `[limits]` | Requests served on one connection before it is closed; 0 for no limit. |
+
+(config-daemon-listener-tls)=
+## `[listener.tls]`
+
+A certificate chain and private key, as PEM files.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `certificate` | string | required | The certificate chain, leaf first. A relative path is taken from the file's directory. |
+| `key` | string | required | The private key. A relative path is taken from the file's directory. |
 
 (config-daemon-logging)=
 ## `[logging]`

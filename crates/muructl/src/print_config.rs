@@ -552,10 +552,17 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         ));
     }
 
+    // A certificate of the store is written as it was given, and not
+    // as a file of the project.
+
     if let Some(certificate) = &serving.tls_cert {
+        let reference = certificate
+            .to_str()
+            .filter(|text| text.starts_with(muru_config::CERTS_PREFIX));
+
         rows.push(Row::new(
             "tls_cert",
-            path(certificate),
+            reference.map_or_else(|| path(certificate), str::to_owned),
             run(args.tls_cert.is_some(), "tls_cert"),
         ));
     }

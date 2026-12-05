@@ -13,6 +13,7 @@ nor touched.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import ssl
@@ -200,6 +201,52 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
         assert f"muru: TLS certificate from {certificate(cache)}" in explicit.log()
     finally:
         explicit.stop()
+
+    # A certificate of the store is named once, as certs:NAME, and a key
+    # is refused with it.
+
+    shutil.copy(certificate(cache), cache / "certs" / "own.pem")
+    shutil.copy(cache / "certs" / "localhost-key.pem", cache / "certs" / "own-key.pem")
+    stored = support.start(
+        "plain_wsgi:application",
+        args=["--tls-cert", "certs:own"],
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
+        https=True,
+    )
+
+    try:
+        assert stored.request_tls("GET", "/", certificate(cache)).status == 200
+        assert "muru: TLS certificate from certs:own" in stored.log()
+    finally:
+        stored.stop()
+
+    muructl = support.muructl_path()
+    assert muructl is not None
+    own = [str(muructl), "run", "plain_wsgi:application", "--tls-cert", "certs:own"]
+    refused = subprocess.run(
+        [*own, "--tls-key", "own-key.pem", "--print-config"],
+        capture_output=True,
+        text=True,
+        cwd=support.FIXTURES,
+        env={**os.environ, "MURU_STATE_DIR": str(cache)},
+        timeout=60,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "--tls-key is not given with --tls-cert certs:own" in refused.stderr, refused.stderr
+
+    # The reference is printed as it was given.
+
+    printed = subprocess.run(
+        [*own, "--print-config"],
+        capture_output=True,
+        text=True,
+        cwd=support.FIXTURES,
+        env={**os.environ, "MURU_STATE_DIR": str(cache)},
+        timeout=60,
+        check=False,
+    )
+    assert 'tls_cert = "certs:own"' in printed.stdout, printed.stdout + printed.stderr
 
 
 def test_https_only_redirects_plain_http(cache: Path, no_authority: dict[str, str]) -> None:

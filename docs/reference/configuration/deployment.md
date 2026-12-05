@@ -612,7 +612,7 @@ A virtual host, the `[host.NAME]` table.
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the host's requests before anything is asked to serve them. A route's own are applied after them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the host's requests. A route's own are applied after them. |
 | `slow` | string | `slow` in `[logs]` | How slow a request is to be written under `access_log = "errors"`. |
-| `tls` | table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate and key, for TLS listeners. |
+| `tls` | string or table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate, for TLS listeners: `"certs:NAME"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files. |
 | `use_canonical_name` | boolean | `false` | Give the application the canonical name as SERVER_NAME rather than the name matched. |
 
 (config-deployment-host-name-compression)=
@@ -698,7 +698,7 @@ The same keys apply at `[route.response_headers]`, `[overlay.NAME.routes.NAME.re
 (config-deployment-host-name-tls)=
 ## `[host.NAME.tls]`
 
-A virtual host's certificate chain and private key, as PEM files.
+A certificate chain and private key, as PEM files.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

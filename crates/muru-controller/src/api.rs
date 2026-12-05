@@ -3407,7 +3407,10 @@ impl Admin for Service {
                     names: host.names,
                     listeners: host.listeners,
                     tls: host.tls.is_some(),
-                    certificate: host.tls.map(|tls| tls.certificate).unwrap_or_default(),
+                    certificate: host
+                        .tls
+                        .map(|tls| tls.shown().to_owned())
+                        .unwrap_or_default(),
                     canonical: host.canonical.unwrap_or_default(),
                     https_redirect: host.https_redirect,
                     use_canonical_name: host.use_canonical_name,
@@ -4825,10 +4828,10 @@ impl Service {
                     ));
                 }
 
-                for (host, why) in changes.kept {
+                for (subject, why) in changes.kept {
                     report
                         .warnings
-                        .push(format!("host {host} keeps its certificate: {why}"));
+                        .push(format!("{subject} keeps its certificate: {why}"));
                 }
             }
             Err(error) => report.warnings.push(error),

@@ -3092,6 +3092,7 @@ mod tests {
             worker_sockets: Vec::new(),
             no_host: false,
             local_apps: Vec::new(),
+            listener_certificates: Vec::new(),
             previews: false,
             default_app: String::new(),
             default_release: String::new(),

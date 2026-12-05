@@ -44,6 +44,9 @@ pub struct NodeSettings {
     /// Section 4.7: the listeners with proxy settings of their own, with
     /// those settings.
     pub listener_proxies: Vec<pb::ListenerProxy>,
+    /// Section 4.3: the TLS listeners with a certificate of their own,
+    /// with that certificate as the file names it.
+    pub listener_certificates: Vec<(SocketAddr, muru_config::Certificate)>,
     /// Where the Prometheus exposition is served, or nowhere.
     pub metrics: Option<SocketAddr>,
     /// Where the dashboard and JSON gateway are served, or nowhere.
@@ -267,6 +270,7 @@ impl NodeSettings {
             h2c: h2c_from(document)?,
             listener_limits: listener_limits_from(document)?,
             listener_proxies: listener_proxies_from(document)?,
+            listener_certificates: listener_certificates_from(document)?,
             metrics: metrics_from(document, overrides.metrics)?,
             dashboard: dashboard_from(document, overrides.dashboard)?,
             sinks: sinks_from(document)?,
@@ -365,6 +369,15 @@ pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
         page.file.iter_mut().for_each(absolute);
     }
 
+    for listener in &mut document.listener {
+        if let muru_config::ListenerTls::Certificate(muru_config::Certificate::Files(files)) =
+            &mut listener.tls
+        {
+            absolute(&mut files.certificate);
+            absolute(&mut files.key);
+        }
+    }
+
     if let Some(tools) = &mut document.tools {
         if let Some(uv) = &mut tools.uv
             && Path::new(uv.as_str()).components().count() > 1
@@ -399,7 +412,7 @@ fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, b
             .address
             .parse()
             .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
-        listeners.push((address, listener.tls));
+        listeners.push((address, listener.tls.on()));
     }
 
     Ok(listeners)
@@ -491,7 +504,7 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
             continue;
         };
 
-        if listener.tls {
+        if listener.tls.on() {
             return Err(format!(
                 "listener {}: h2c is for a listener without TLS, where HTTP/2 is cleartext",
                 listener.address
@@ -507,6 +520,33 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
     }
 
     Ok(policies)
+}
+
+/// Section 4.3: each TLS listener's own certificate, its form checked.
+/// Whether a store entry is there is the daemon's to check, which knows
+/// its store.
+fn listener_certificates_from(
+    document: &muru_config::Document,
+) -> Result<Vec<(SocketAddr, muru_config::Certificate)>, String> {
+    let mut all = Vec::new();
+
+    for listener in &document.listener {
+        let Some(certificate) = listener.tls.certificate() else {
+            continue;
+        };
+
+        certificate
+            .check()
+            .map_err(|error| format!("listener {}: {error}", listener.address))?;
+
+        let address = listener
+            .address
+            .parse()
+            .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
+        all.push((address, certificate.clone()));
+    }
+
+    Ok(all)
 }
 
 /// Section 4.7: each listener's own `proxy` table as the snapshot carries

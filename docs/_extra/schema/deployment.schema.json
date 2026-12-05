@@ -532,6 +532,19 @@
       ],
       "type": "object"
     },
+    "Certificate": {
+      "anyOf": [
+        {
+          "description": "`\"certs:NAME\"`: the entry `NAME` of the certificate store, both files of it.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HostTls",
+          "description": "A `{ certificate, key }` table of PEM files."
+        }
+      ],
+      "description": "A certificate to serve: an entry of the certificate store, written `\"certs:NAME\"`, or a chain and a key as PEM files."
+    },
     "ClientClass": {
       "additionalProperties": false,
       "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
@@ -1228,8 +1241,8 @@
           "x-default": "`slow` in `[logs]`"
         },
         "tls": {
-          "$ref": "#/$defs/HostTls",
-          "description": "Its certificate and key, for TLS listeners."
+          "$ref": "#/$defs/Certificate",
+          "description": "Its certificate, for TLS listeners: `\"certs:NAME\"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files."
         },
         "use_canonical_name": {
           "default": false,
@@ -1284,7 +1297,7 @@
     },
     "HostTls": {
       "additionalProperties": false,
-      "description": "A virtual host's certificate chain and private key, as PEM files.",
+      "description": "A certificate chain and private key, as PEM files.",
       "properties": {
         "certificate": {
           "description": "The certificate chain, leaf first. A relative path is taken from the file's directory.",

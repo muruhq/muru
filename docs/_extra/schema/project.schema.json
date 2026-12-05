@@ -1418,7 +1418,7 @@
           "type": "boolean"
         },
         "tls_cert": {
-          "description": "A certificate chain to serve, relative to the project. Not used by a detour.",
+          "description": "A certificate chain to serve, relative to the project, with `tls_key`; or `\"certs:NAME\"`, an entry of the certificate store in the user state directory, alone. Not used by a detour.",
           "type": "string"
         },
         "tls_key": {

@@ -59,6 +59,19 @@
       },
       "type": "object"
     },
+    "Certificate": {
+      "anyOf": [
+        {
+          "description": "`\"certs:NAME\"`: the entry `NAME` of the certificate store, both files of it.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HostTls",
+          "description": "A `{ certificate, key }` table of PEM files."
+        }
+      ],
+      "description": "A certificate to serve: an entry of the certificate store, written `\"certs:NAME\"`, or a chain and a key as PEM files."
+    },
     "ClientClass": {
       "additionalProperties": false,
       "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
@@ -444,6 +457,25 @@
         }
       ]
     },
+    "HostTls": {
+      "additionalProperties": false,
+      "description": "A certificate chain and private key, as PEM files.",
+      "properties": {
+        "certificate": {
+          "description": "The certificate chain, leaf first. A relative path is taken from the file's directory.",
+          "type": "string"
+        },
+        "key": {
+          "description": "The private key. A relative path is taken from the file's directory.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "certificate",
+        "key"
+      ],
+      "type": "object"
+    },
     "Http2Limits": {
       "additionalProperties": false,
       "description": "The `[limits.http2]` table.",
@@ -576,9 +608,9 @@
           "description": "The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing."
         },
         "tls": {
+          "$ref": "#/$defs/ListenerTls",
           "default": false,
-          "description": "Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI.",
-          "type": "boolean"
+          "description": "Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `\"certs:NAME\"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims."
         }
       },
       "required": [
@@ -644,6 +676,19 @@
         }
       },
       "type": "object"
+    },
+    "ListenerTls": {
+      "anyOf": [
+        {
+          "description": "`true` or `false`.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/Certificate",
+          "description": "A certificate served where no host's is."
+        }
+      ],
+      "description": "A listener's `tls`: whether TLS is terminated on it, or a certificate of its own, which turns TLS on."
     },
     "LogLevel": {
       "description": "A Python logging level.",

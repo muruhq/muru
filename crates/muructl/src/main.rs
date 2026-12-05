@@ -905,8 +905,10 @@ struct RunArgs {
     https_port: Option<Port>,
 
     /// Certificate chain to serve, PEM, instead of a development
-    /// certificate; a relative path is the project's. Implies --https.
-    #[arg(long, value_name = "FILE", requires = "tls_key")]
+    /// certificate, with --tls-key; a relative path is the project's.
+    /// Or certs:NAME, a certificate of the store in the user state
+    /// directory, alone. Implies --https.
+    #[arg(long, value_name = "FILE")]
     tls_cert: Option<PathBuf>,
 
     /// Private key for --tls-cert, PEM; a relative path is the project's.
@@ -2735,20 +2737,44 @@ impl Serving {
             anyhow::anyhow!("--access-log-query {query:?} is not keep, mask or drop")
         })?;
 
+        // A certificate of the store holds both files, so a key is not
+        // given with it, and one the settings give is for their own
+        // certificate and not the flag's.
+
+        let tls_cert = args
+            .tls_cert
+            .clone()
+            .or_else(|| settings.tls_cert.as_deref().map(PathBuf::from));
+        let entry = tls_cert.as_deref().and_then(store_certificate);
+
+        let tls_key = match (&args.tls_cert, entry) {
+            (Some(_), Some(_)) => args.tls_key.clone(),
+            _ => args
+                .tls_key
+                .clone()
+                .or_else(|| settings.tls_key.as_deref().map(PathBuf::from)),
+        };
+
+        match (&tls_cert, &tls_key, entry) {
+            (Some(certificate), Some(_), Some(_)) => anyhow::bail!(
+                "--tls-key is not given with --tls-cert {}, which holds both files",
+                certificate.display()
+            ),
+            (Some(_), None, None) => anyhow::bail!(
+                "--tls-cert needs --tls-key, unless it names a certificate of the store as \
+                 certs:NAME"
+            ),
+            _ => {}
+        }
+
         Ok(Self {
             port: port(args.port, &settings.port),
             https: !args.no_https && (args.https || settings.https == Some(true)),
             https_only: !args.no_https_only
                 && (args.https_only || settings.https_only == Some(true)),
             https_port: port(args.https_port, &settings.https_port),
-            tls_cert: args
-                .tls_cert
-                .clone()
-                .or_else(|| settings.tls_cert.as_deref().map(PathBuf::from)),
-            tls_key: args
-                .tls_key
-                .clone()
-                .or_else(|| settings.tls_key.as_deref().map(PathBuf::from)),
+            tls_cert,
+            tls_key,
             hosts: strings(&settings.hosts, &args.hosts),
             env_file: args
                 .env_file
@@ -3996,6 +4022,14 @@ fn stopping_line(policy: &muru_controller::shutdown::Policy) {
     );
 }
 
+/// The entry of the certificate store that `--tls-cert` or `tls_cert`
+/// names, when it is written `certs:NAME`.
+fn store_certificate(certificate: &Path) -> Option<&str> {
+    certificate
+        .to_str()
+        .and_then(|text| text.strip_prefix(muru_config::CERTS_PREFIX))
+}
+
 /// How TLS was set up: the listener configuration and, for a development
 /// certificate, where it came from.
 struct Tls {
@@ -4017,8 +4051,26 @@ fn tls(
         return Ok(None);
     }
 
+    let entry = serving.tls_cert.as_deref().and_then(store_certificate);
+
     let (chain, key, development) = match (&serving.tls_cert, &serving.tls_key) {
-        (Some(certificate), Some(key)) => {
+        // An entry of the certificate store, both files of it. The
+        // development certificate named this way is asked for as it is
+        // with no certificate named.
+        (Some(_), _) if entry.is_some_and(|entry| entry != muru_controller::certs::MANAGED) => {
+            let reference = muru_config::Certificate::Store(format!(
+                "{}{}",
+                muru_config::CERTS_PREFIX,
+                entry.unwrap_or_default()
+            ));
+            let (certificate, key) =
+                muru_controller::certs::Store::in_state(&muru_controller::locations::user_state())
+                    .files(&reference, false)
+                    .map_err(anyhow::Error::msg)?;
+            let (chain, key) = muru_edge::tls::load_pem_files(&certificate, &key)?;
+            (chain, key, None)
+        }
+        (Some(certificate), Some(key)) if entry.is_none() => {
             let (chain, key) =
                 muru_edge::tls::load_pem_files(&project.join(certificate), &project.join(key))?;
             (chain, key, None)

@@ -113,6 +113,9 @@ pub struct HostCertificate {
     pub key: Arc<CertifiedKey>,
     /// Whether the host is the default host.
     pub default: bool,
+    /// Whether this is no host's certificate but a listener's own,
+    /// served on the listeners named when no host's is chosen.
+    pub fallback: bool,
 }
 
 /// One host's certificate as the resolver keeps it, with the server
@@ -137,6 +140,8 @@ pub struct Certificates {
     exact: HashMap<String, usize>,
     wildcards: Vec<(String, usize)>,
     default: Option<usize>,
+    /// The listeners' own certificates.
+    fallbacks: Vec<usize>,
 }
 
 impl Certificates {
@@ -168,6 +173,10 @@ impl Certificates {
                 table.default = Some(index);
             }
 
+            if host.fallback {
+                table.fallbacks.push(index);
+            }
+
             let resolver = Arc::new(SingleCertAndKey::from(host.key));
 
             table.entries.push(Entry {
@@ -189,7 +198,8 @@ impl Certificates {
 /// daemon, from the hosts of the current snapshot, as routing chooses
 /// the host: among the hosts that answer on the connection's listener,
 /// by the name the client asks for (SNI), else by the address the
-/// connection arrived on, else the default host, else the first.
+/// connection arrived on, else the default host, else the listener's own
+/// certificate, else the first.
 #[derive(Default)]
 pub struct Resolver {
     table: RwLock<Certificates>,
@@ -229,7 +239,8 @@ impl Resolver {
 
 /// The entry for a connection: by name (exact, then the longest wildcard),
 /// else with no name by the local address, else the default host, else
-/// the first, each only among the hosts that answer on the listener.
+/// the listener's own certificate, else the first, each only among the
+/// hosts that answer on the listener.
 fn choose(
     table: &Certificates,
     server_name: Option<&str>,
@@ -269,6 +280,7 @@ fn choose(
     table
         .default
         .filter(answers)
+        .or_else(|| table.fallbacks.iter().copied().find(answers))
         .or_else(|| (0..table.entries.len()).find(answers))
 }
 
@@ -384,6 +396,7 @@ mod tests {
                 listeners: listeners.iter().map(|name| (*name).to_owned()).collect(),
                 key: certified_key(chain, key).unwrap(),
                 default,
+                fallback: false,
             }
         };
 
@@ -463,6 +476,26 @@ mod tests {
             Certificates::new(vec![host(&["inside.example.com"], &[second], false)]).unwrap();
         assert_eq!(choose(&table, Some("inside.example.com"), first, any), None);
         assert_eq!(choose(&Certificates::default(), None, first, any), None);
+
+        // A listener's own certificate is served on it where no host's
+        // is chosen: before the first host's, after a host that claims
+        // the name, and on no other listener.
+
+        let mut own = host(&[], &[first], false);
+        own.fallback = true;
+        let table = Certificates::new(vec![
+            host(&["shop.example.com"], &[], false),
+            own,
+            host(&["other.example.com"], &[second], true),
+        ])
+        .unwrap();
+        assert_eq!(
+            choose(&table, Some("shop.example.com"), first, any),
+            Some(0)
+        );
+        assert_eq!(choose(&table, Some("blog.localhost"), first, any), Some(1));
+        assert_eq!(choose(&table, None, first, any), Some(1));
+        assert_eq!(choose(&table, Some("blog.localhost"), second, any), Some(2));
 
         // The resolver hands out the chosen host's configuration, with the
         // listener's protocols.

@@ -27,7 +27,7 @@ use x509_parser::prelude::GeneralName;
 pub const DIR: &str = "certs";
 /// The entry that is the development certificate; the name is reserved
 /// for it.
-pub const MANAGED: &str = "localhost";
+pub const MANAGED: &str = muru_config::MANAGED_CERTIFICATE;
 /// How long an issued certificate is valid.
 const VALIDITY: time::Duration = time::Duration::days(365);
 /// A certificate with less than this left is replaced.
@@ -126,7 +126,7 @@ pub fn app_names(app: &str) -> [String; 2] {
 }
 
 /// A certificate store.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -150,6 +150,67 @@ impl Store {
             self.dir.join(format!("{name}.pem")),
             self.dir.join(format!("{name}-key.pem")),
         )
+    }
+
+    /// The files of a certificate as a configuration file names it: its
+    /// own, or those of the entry of this store it names. The
+    /// development certificate's are given whether or not it has been
+    /// issued, since it is issued on demand, and never to the system
+    /// daemon (`system`), which does not issue it.
+    pub fn files(
+        &self,
+        certificate: &muru_config::Certificate,
+        system: bool,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        certificate.check()?;
+
+        let name = match certificate {
+            muru_config::Certificate::Files(files) => {
+                return Ok((PathBuf::from(&files.certificate), PathBuf::from(&files.key)));
+            }
+            muru_config::Certificate::Store(_) => certificate.entry().unwrap_or_default(),
+        };
+
+        let (chain, key) = self.pair(name);
+
+        if name == MANAGED {
+            return if system {
+                Err(format!(
+                    "certs:{MANAGED} is the development certificate, which the system daemon \
+                     does not issue; name a certificate of the node's own"
+                ))
+            } else {
+                Ok((chain, key))
+            };
+        }
+
+        if !chain.is_file() || !key.is_file() {
+            return Err(format!(
+                "the certificate store {} has no certificate {name}",
+                self.dir.display()
+            ));
+        }
+
+        Ok((chain, key))
+    }
+
+    /// The certificate as PEM text, its chain and its key, checked to go
+    /// together.
+    pub fn read(
+        &self,
+        certificate: &muru_config::Certificate,
+        system: bool,
+    ) -> anyhow::Result<(String, String)> {
+        let (chain, key) = self
+            .files(certificate, system)
+            .map_err(anyhow::Error::msg)?;
+        let chain_pem = std::fs::read_to_string(&chain)
+            .with_context(|| format!("reading {}", chain.display()))?;
+        let key_pem =
+            std::fs::read_to_string(&key).with_context(|| format!("reading {}", key.display()))?;
+        let (parsed_chain, parsed_key) = muru_edge::tls::parse_pem(&chain_pem, &key_pem)?;
+        muru_edge::tls::certified_key(parsed_chain, parsed_key)?;
+        Ok((chain_pem, key_pem))
     }
 
     fn record_path(&self, name: &str) -> PathBuf {
@@ -562,6 +623,52 @@ mod tests {
         let again = asking(&store, &[], &Authority::SelfSigned, 0);
         assert!(again.reused);
         assert_eq!(again.names, ["localhost", "127.0.0.1", "::1"]);
+        remove(&store);
+    }
+
+    #[test]
+    fn a_reference_names_files_or_an_entry_that_is_there() {
+        let store = store("files");
+        let entry = |name: &str| muru_config::Certificate::Store(format!("certs:{name}"));
+
+        // The development certificate need not be there, and is never
+        // the system daemon's.
+
+        let (chain, key) = store
+            .files(&entry(MANAGED), false)
+            .expect("issued on demand");
+        assert_eq!(chain, store.dir().join("localhost.pem"));
+        assert_eq!(key, store.dir().join("localhost-key.pem"));
+        let refused = store.files(&entry(MANAGED), true).expect_err("refused");
+        assert!(
+            refused.contains("the system daemon does not issue"),
+            "{refused}"
+        );
+
+        // Any other entry is refused until both its files are there.
+
+        let missing = store
+            .files(&entry("shop-test"), false)
+            .expect_err("missing");
+        assert!(
+            missing.contains("has no certificate shop-test"),
+            "{missing}"
+        );
+        asking(&store, &[], &Authority::SelfSigned, 0);
+        let (chain, key) = store.pair(MANAGED);
+        std::fs::copy(chain, store.dir().join("shop-test.pem")).expect("copied");
+        std::fs::copy(key, store.dir().join("shop-test-key.pem")).expect("copied");
+        assert!(store.read(&entry("shop-test"), true).is_ok());
+        assert!(store.files(&entry("Shop"), false).is_err());
+
+        let files = muru_config::Certificate::Files(muru_config::HostTls {
+            certificate: "/etc/tls/a.pem".to_owned(),
+            key: "/etc/tls/a-key.pem".to_owned(),
+        });
+        assert_eq!(
+            store.files(&files, true).expect("as given").0,
+            PathBuf::from("/etc/tls/a.pem")
+        );
         remove(&store);
     }
 

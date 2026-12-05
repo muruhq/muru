@@ -894,7 +894,7 @@ pub fn plan_declared_with(
         }
     }
 
-    plan_hosts(store, document, &defined.rate_limits, &mut plan);
+    plan_hosts(store, document, defined, &mut plan);
     plan_upstreams(store, document, &defined.places, &mut plan);
     plan_services(store, document, defined.services, &mut plan);
     plan_routes(store, document, defined, &mut plan);
@@ -1663,6 +1663,12 @@ pub struct Defined {
     /// daemon (section 4.3), so several applications may serve with no
     /// host declared.
     pub local_names: bool,
+    /// The daemon's certificate store (section 4.3), whose entries a
+    /// host's `tls` may name.
+    pub certs: crate::certs::Store,
+    /// Whether the daemon is the system's, which does not issue the
+    /// development certificate.
+    pub system: bool,
 }
 
 /// The refusal of a release that declares services on a node that
@@ -1965,7 +1971,8 @@ fn plan_budget(document: &Document, defined: &Defined, plan: &mut Plan) {
 /// The changes the document's hosts imply (section 4.3): names are
 /// checked, duplicates refused and certificates read, so a bad host
 /// never reaches the edge.
-fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: &mut Plan) {
+fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut Plan) {
+    let rate_limits = &defined.rate_limits[..];
     let stored: BTreeMap<String, VirtualHost> =
         store.hosts().unwrap_or_default().into_iter().collect();
     let mut seen_names: BTreeMap<String, String> = BTreeMap::new();
@@ -2137,10 +2144,23 @@ fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: 
             defaults += 1;
         }
 
+        // A store entry is checked as files are; the development
+        // certificate is issued when the host is first served.
+
         if let Some(tls) = &host.tls {
-            let loaded =
-                muru_edge::tls::load_pem_files(Path::new(&tls.certificate), Path::new(&tls.key))
-                    .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key));
+            let loaded = defined
+                .certs
+                .files(tls, defined.system)
+                .map_err(anyhow::Error::msg)
+                .and_then(|(chain, key)| {
+                    if tls.is_managed() {
+                        return Ok(());
+                    }
+
+                    muru_edge::tls::load_pem_files(&chain, &key)
+                        .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key))
+                        .map(|_| ())
+                });
 
             if let Err(error) = loaded {
                 plan.errors.push(format!("host {name}: {error:#}"));
