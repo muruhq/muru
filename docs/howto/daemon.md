@@ -10,7 +10,8 @@ with a deployed application, from [rollouts](rollouts.md) to
 `muructl run` is for development. For an application that stays up, start
 the daemon once and deploy releases to it.
 [Developing locally with Muru](local-development.md) covers a user
-daemon on your own machine beside `muructl run`.
+daemon on your own machine beside `muructl run`, which holds finished
+work as [snapshots](local-development.md#deploying-a-snapshot).
 
 ```
 muructl daemon start
@@ -48,7 +49,10 @@ entrypoint, interface, interpreter, processes, threads, preload mode,
 timeouts, memory policy, environment and the rest a flag can set, read
 from the directory's `[tool.muru]` table unless a flag overrides them,
 exactly as `muructl run` reads them. Release ids are `r1`, `r2` and so
-on unless `--release` names one.
+on unless `--release` names one. The directory is read in place, unless
+the release is deployed as
+[a snapshot of the source](#a-snapshot-of-the-source), which runs from
+a copy.
 
 A release's settings come from its flags, then the [settings on its
 application](#settings-on-the-application), which the

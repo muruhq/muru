@@ -1,4 +1,0 @@
-[tool.muru]
-app = "welcome"
-entrypoint = "app:application"
-python = "../.venv/bin/python"

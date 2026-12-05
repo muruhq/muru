@@ -2,7 +2,9 @@
 
 `muructl source pack` writes the files of a project as one archive, for
 a deploy to a machine the project's directory is not on. `muructl source
-list` shows what would go in. Neither needs a daemon.
+list` shows what would go in. Neither needs a daemon. On the daemon's
+own machine, [`muructl deploy --snapshot`](local-development.md#deploying-a-snapshot)
+packs the same files and deploys the copy.
 
 ```console
 $ muructl source list

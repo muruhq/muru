@@ -12,9 +12,10 @@ Recipes for specific tasks, assuming you already know the basics. The
 - [Starlette and FastAPI](starlette-and-fastapi.md): serving either
   framework's ASGI application.
 - [Developing locally with Muru](local-development.md): the
-  recommended way to work on your own machine, with `muructl run`, a
-  user daemon and detours, the names and ports they use, certificates,
-  and which file each command reads.
+  recommended way to work on your own machine: `muructl run` and
+  detours for development, a user daemon that holds finished work as
+  snapshots, the names and ports they use, certificates, and which file
+  each command reads.
 - [Settings for muructl run](run-settings.md): every setting of a
   development run, from flags or the project's `[tool.muru]` table.
 - [Develop behind a local daemon with a detour](detours.md): a

@@ -131,16 +131,18 @@ releases to it, roll back, and serve a working copy through it.
   a first deploy, a release that fails and a rollback.
 
 - [Develop behind your local daemon](tutorials/developing-behind-a-daemon.md):
-  a working copy served through the daemon as a detour, changed, broken
-  and fixed, then closed.
+  a project deployed as a snapshot, its directory served through the
+  daemon as a detour, changed, broken and fixed, then deployed and
+  rolled back.
 
 - [Move to a new Python version](tutorials/a-new-python-version.md):
   the same source on 3.13 and on the free-threaded 3.14t, side by side,
   with the traffic moved to the new one and rolled back.
 
 - [Developing locally with Muru](howto/local-development.md): the
-  recommended way to use Muru on your own machine: when to use `muructl
-  run`, the daemon and a detour, and how a project moves between them.
+  recommended way to use Muru on your own machine: `muructl run` and a
+  detour for development, the daemon for finished work deployed as
+  snapshots, and how a project moves between them.
 
 - [The daemon](howto/daemon.md): starting it and deploying
   applications.

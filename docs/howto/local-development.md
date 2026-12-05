@@ -1,25 +1,31 @@
 # Developing locally with Muru
 
-This guide is the recommended way to use Muru on your own machine. It
-says which of Muru's ways of running an application fits which part of
-the work, what the applications are called and where they listen, how
-they get HTTPS, which file each command reads, and how a project moves
-from a development run to a daemon that keeps it running.
+This guide is the recommended way to use Muru on your own machine.
+Development is done with `muructl run`. A user daemon holds the work
+that is finished: each piece is deployed to it as a snapshot, a fixed
+copy that stays up while the next piece is written in the same
+directory. The guide says what each command is for, what the
+applications are called and where they listen, how they get HTTPS,
+which file each command reads, and how a project moves from a
+development run to a release on the daemon.
 
-## Three ways to run
+## Developing, and holding what is done
 
 | You want | Use | What you get |
 | --- | --- | --- |
 | To edit an application and see each change | `muructl run` | One application in your terminal, with reload on change, tracebacks, the toolbar and the dashboard |
-| To keep projects running while you work on something else | A user daemon and `muructl deploy` | Each project as an application of the daemon, under its hosts, routes and client classes, several side by side, each release kept until you deploy the next |
-| To work on a project in the place of its deployed release | `muructl detour run` | A development run, with reload and the toolbar, that the daemon routes to under its own hosts and routes; closing it puts the deployed release back |
+| To see the change you are making under the daemon's hosts, routes and client classes | `muructl detour run` | The same development run, which the daemon routes to in place of the deployed release; closing it puts the deployed release back |
+| To keep a finished piece of work running, to try it, show it and go back to it | A user daemon and `muructl deploy` with `snapshot = true` | A release made from a copy of the project as it was, with its environment built from the lock, which does not change while you go on editing |
+
+The daemon on your machine is used as a staging environment is. A
+deploy is made when a piece of work is ready, and goes through all
+that a release needs: its files are packed, its environment is built,
+its commands are run and its workers are started. The release then
+stays as it was deployed. Several projects are deployed side by side,
+each under its own name.
 
 `muructl serve` runs one application in a container and is not for
 development: see [containers](containers.md).
-
-A day's work usually uses the first two together. The project being
-edited is under `muructl run`, and the projects it talks to, or that
-you want to keep open in a browser, are deployed to the user daemon.
 
 ## Names and ports
 
@@ -141,28 +147,35 @@ from its directory:
 
 ```console
 $ muructl up
-$ muructl deploy
+$ muructl deploy --snapshot
+muru: snapshot of /Users/you/shop: 214 file(s), 3.1MB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80, stored
 muru: release shop@r1 is ready and serving
 muru: shop is at http://shop.localhost:9080/
 ```
 
 `muructl deploy` with no arguments deploys the project in the current
 directory, as the application it names. The release takes the
-application's settings from `[tool.muru]`. What `muructl run` takes
-from elsewhere does not carry over:
+application's settings from `[tool.muru]`. A snapshot needs a
+`uv.lock` in the project, which `uv lock` writes. What `muructl run`
+takes from elsewhere does not carry over:
 
 | Under `muructl run` | Under the daemon |
 | --- | --- |
 | The run table and `muru.local.toml` | Not read. The daemon's listeners, hosts and routes take the place of the ports, and a release has no reload or toolbar |
+| The project's `.venv` | Not used by a snapshot. The daemon builds the release's environment from `uv.lock` |
 | Places and values bound in `muru.local.toml` or the run table | Bound in the `[app.NAME.places]` and `[app.NAME.vars]` tables of `muru.deploy.toml`; one the project declares with no default must be bound there |
 | Variables from `.env` | Set in `[app.NAME.env]` of `muru.deploy.toml`, or with `muructl app set` |
 | Secrets | Named by reference in `[app.NAME.env]`, from a secret store the daemon's configuration file defines |
 | The data directory, `runs/NAME-HASH/data` in your user state directory | The application's own under the daemon, `data/APP` in the daemon's state directory. The data of your development runs is not in it |
 
-A `muru.deploy.toml` beside the project records the daemon's side:
+A `muru.deploy.toml` beside the project records the daemon's side, and
+`snapshot = true` in it makes every `muructl deploy` of the project a
+snapshot:
 
 ```toml
 # muru.deploy.toml
+snapshot = true
+
 [app.shop]
 processes = 2
 keep_releases = 3
@@ -174,42 +187,79 @@ SHOP_DEBUG = "1"
 datasets = "/Users/you/data/shop"
 ```
 
+A relative path in the file, such as `datasets = "data/shop"`, is taken
+from the file's directory, which is your working directory, and not
+from the release's copy. A path the project's own `[tool.muru]` gives,
+such as a place's default, is taken from the copy.
+
 `muructl deploy --dry-run` changes nothing, and prints each setting,
 variable, place and value the release would have with where it comes
-from, and why the deploy would be refused when it would be.
+from, what the snapshot would hold, and why the deploy would be refused
+when it would be.
 
-## Deploying from the working directory
+## Deploying a snapshot
 
 Every `muructl deploy` makes a new release and starts it beside the one
-serving, which keeps serving until the new one is ready. A release runs
-from its source directory in place: nothing is copied. Deploying your
-working directory therefore has these effects:
+serving, which keeps serving until the new one is ready. With
+`snapshot = true`, or `--snapshot`, the deploy packs the project's
+files and the daemon stores them, and the release runs from that copy:
 
-- **Code imported when the release starts changes at the next
-  deploy.** Edit, then `muructl deploy` again.
+- **The release does not change when the directory does.** Code,
+  templates and static files are read from the copy. Edit, then
+  `muructl deploy` again when the next piece of work is ready.
 
-- **Files read on demand change at once.** A template read for each
-  request, a static file, or a module first imported after you edited
-  it is read from the directory as it is now, by the release that is
-  serving.
+- **A rollback returns to the earlier code.** `muructl rollback` goes
+  back to the previous release, with its settings, its environment and
+  the files it was deployed with.
 
-- **A rollback restores the settings, not the files.** `muructl
-  rollback` goes back to the previous release, with its settings,
-  environment and worker counts. Both releases read the same directory,
-  so the code is the code that is there now.
+- **Files that have not changed are stored once.** A second deploy of
+  the same files makes a new release from the copy the daemon already
+  holds.
 
-- **`muructl restart` reads edited code only without preload.**
-  `muructl restart shop --all` replaces every worker of the serving
-  release. With the application preloaded, which is the default when
-  its import check passes, each new worker is forked from the release's
-  host, which imported the code when the release started, so the new
-  workers run the code as it was then. With `preload = "false"` each
-  new worker imports the application itself and runs the code as it is
-  now. `muructl deploy` picks up edited code in both cases.
+`muructl release list` shows `stored` and the start of the copy's
+digest as each release's source, and its commit in the `COMMIT` column,
+with `+` when the checkout had changes that were not committed when it
+was deployed.
 
-`muructl release list` shows each release's commit in its `COMMIT`
-column, with `+` when the checkout had changes that were not committed
-when it was deployed.
+A snapshot deploy checks the project as a release, away from your
+working directory:
+
+- **Everything the release needs is packed.** A snapshot holds what
+  [`muructl source pack`](source-archives.md#what-goes-in) packs, so
+  what `.gitignore` leaves out is not in it. Built assets are made by a
+  command when the release starts, or named in `include` of the
+  project's `[tool.muru.pack]` table. `muructl source list` shows what
+  goes in.
+
+- **The environment builds from `uv.lock`.** A package installed by
+  hand into `.venv` and missing from the lock is missing from the
+  release.
+
+- **Assets are built for the release.** A command with
+  `before_fork = true` runs once for each release before its workers
+  start; [Flask and Django](flask-and-django.md#django) has
+  `collectstatic` as one.
+
+- **Migrations are run with the release they belong to.**
+  `muructl deploy --hold` starts the release without giving it the
+  traffic, `muructl command run shop@r5 migrate` runs the command in
+  it, and `muructl rollout bluegreen shop@r5` moves the traffic.
+  [Database migrations](migrations.md#running-the-migration) has the
+  steps.
+
+- **Nothing writes into the source.** The copy is read-only. A
+  database or an upload directory beside the code fails at the first
+  write, and belongs in the [data directory](data-directory.md) or a
+  [place](places.md) bound outside the project.
+
+`muructl deploy --no-snapshot` deploys the directory in place for one
+deploy, and a project with no `snapshot` key is deployed that way. Such
+a release reads its files from the directory as they are at the time: a
+template or a static file changes as soon as it is edited, a rollback
+returns to the earlier settings and the present files, and
+`muructl restart shop --all` runs edited code when the application is
+not preloaded. [The daemon](daemon.md#a-snapshot-of-the-source) has
+both.
 
 ## A detour when you need more
 
@@ -224,25 +274,30 @@ $ muructl detour run --toolbar --open-preview
 ```
 
 The detour is a development run that the daemon routes to as a release
-of the application. It takes only the browsers you put in preview until
-you send it more, and the deployed release serves everyone else. The
-run reloads on change. Ctrl-C closes it, and every request goes back to
-the deployed release at once. The daemon still does the routing, TLS,
-compression and static files; the run uses its own data directory
-unless `--app-data` gives it the application's.
+of the application. It runs from your working directory, whatever the
+deployed release runs from, so the next piece of work is seen under the
+daemon's names while the last one stays deployed as its snapshot. It
+takes only the browsers you put in preview until you send it more, and
+the deployed release serves everyone else. The run reloads on change.
+Ctrl-C closes it, and every request goes back to the deployed release
+at once. The daemon still does the routing, TLS, compression and static
+files; the run uses its own data directory unless `--app-data` gives it
+the application's.
 [Develop behind a local daemon with a detour](detours.md) has the
 detail, and [the tutorial](../tutorials/developing-behind-a-daemon.md)
 walks through one.
 
 ## Keeping the disk in check
 
-Every deploy adds a release. A project deployed with its own `.venv`
-adds bytecode and a log for each. A project deployed from a `uv.lock`
-with no `.venv` also gets an environment built for each release, under
-`envs/APP/RELEASE` in the daemon's state directory.
+Every deploy adds a release. A snapshot release takes an environment,
+under `envs/APP/RELEASE` in the daemon's state directory, its bytecode,
+a log, and the copy of its source under `sources/APP`, which releases
+made from the same files share. `muructl source stored` lists the
+copies.
 
 Set `keep_releases` and the daemon removes old releases itself, with
 their environments and logs, after each new release takes the traffic.
+A stored copy goes with the last release made from it.
 In the user daemon's configuration file it holds for every project:
 
 ```toml
@@ -266,9 +321,10 @@ By hand:
 | Command | Does |
 | --- | --- |
 | `muructl release list shop` | Shows each release with the disk it takes |
-| `muructl release prune shop --keep 3` | Removes old releases with their environments |
+| `muructl release prune shop --keep 3` | Removes old releases with their environments, and each stored copy no release left uses |
+| `muructl source stored shop` | Shows the copies the daemon stores, their size and the releases made from each |
 | `muructl logs prune --orphaned` | Removes the logs of releases that are gone |
 | `muructl cache prune` | Removes runtime libraries of other versions and downloaded Pythons no release uses |
 
-None of them touches a source directory or a data directory.
+None of them touches your working directory or a data directory.
 [Disk space](disk-space.md) covers each.
