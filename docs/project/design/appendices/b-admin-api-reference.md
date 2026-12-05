@@ -48,7 +48,6 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | StoreSource | POST /v1/apps/{app}/sources | client-streaming: a header naming the application, the archive's digest and size, then the archive's bytes; answers with the stored source, or the one already held; with `check`, whether it is held and nothing more (section 8.9) |
 | ListStoredSources | GET /v1/sources | the stored sources, of one application or all, with what each takes on disk and the releases using it |
 | Rollback | POST /v1/apps/{app}:rollback | restore the previous traffic policy |
-| ReloadApp | POST /v1/apps/{app}:reload | new release from the same source |
 | CheckRelease | POST /v1/apps/{app}:check | validate in a throwaway host |
 | PauseRollout, ResumeRollout, PromoteRollout, AbortRollout | POST /v1/apps/{app}/rollouts/{rollout}:pause, :resume, :promote, :abort | rollout control |
 | DrainRelease | POST /v1/apps/{app}/releases/{release}:drain | drain with timeouts |

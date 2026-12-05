@@ -130,15 +130,16 @@ Muru cannot make two releases safe to run against shared state. The documentatio
 
 ## 9.8 Reload
 
-Reloading is off by default. Every reload creates a new release from the same source and drains the old one; there is never an in-place module reload.
+Every reload creates a new release from the same source and drains the old one; there is never an in-place module reload. What starts one goes by the mode:
 
-| Mode | Trigger | Use |
+| Where | A reload is | Default |
 | --- | --- | --- |
-| off | muructl reload APP, or a deploy | production |
-| touch | modification time of the entrypoint module or a trigger file | hosts updated in place |
-| watch | changes under watched directories | development |
+| `muructl run`, and a detour's run | a change under the watched directories | on; `--no-reload`, or `reload = false` in the run table, turns it off |
+| The daemon | a deploy: `muructl deploy` again makes a new release from the source and gives it the traffic | nothing is watched |
+| `muructl serve` | none: the image is the release | nothing is watched |
 
-- One watcher in the daemon or muructl run process (inotify or FSEvents), never per worker. `__pycache__`, `.git`, virtualenvs, `*.pyc`, `node_modules` and editor files are ignored, and `.gitignore` is honoured. A watched directory that the repository around it ignores as a whole (its ignore files from the repository's root down, and `.git/info/exclude`, match the directory or one above it), and that is no repository of its own, is walked with its own ignore files alone, as if it were one, and the run says so at start; a run whose watched directories hold no file matching the patterns says that too (issue 723).
+- **Under the daemon a deploy is the reload (issue 1203).** There is no `muructl reload` command and no call for one, and the daemon watches no file and no modification time: a new release is made when a deploy or an apply asks for it. `muructl deploy` with no arguments deploys the project in the current directory, with the settings its files give, which is what a reload command would do. `muructl restart APP --all` is not a reload: it replaces the workers of the same release, forked from a host that imported the application when the release started, so with the application preloaded edited code is not picked up, and with `preload = "false"` each new worker imports whatever the source directory holds then. A release deployed as a snapshot (section 9.18) runs the same code after a restart whatever the mode.
+- One watcher in the muructl run process (inotify or FSEvents), never per worker. `__pycache__`, `.git`, virtualenvs, `*.pyc`, `node_modules` and editor files are ignored, and `.gitignore` is honoured. A watched directory that the repository around it ignores as a whole (its ignore files from the repository's root down, and `.git/info/exclude`, match the directory or one above it), and that is no repository of its own, is walked with its own ignore files alone, as if it were one, and the run says so at start; a run whose watched directories hold no file matching the patterns says that too (issue 723).
 - Under muructl run, `**/*.py` is watched by default; --reload-include adds patterns to it and --reload-exclude takes files out, an exclude winning over an include, so a run that watches templates alone excludes `**/*.py` rather than losing it by naming a pattern. The project's pyproject.toml, uv.lock and .python-version are watched whatever the patterns say, since a change to them is a new release and, under build.when, a build before it (section 8.2). The start-up line names the directories and patterns in force.
 - Changes are debounced (default 300 ms). A release still starting when new changes arrive is abandoned and replaced. A failed import leaves the previous release serving and shows the error, naming the release that failed: the attempt keeps its number, as a failed deploy does under the daemon, so under muructl run the fix after a failed r3 is r4.
 - Polling is used when poll = true or when the inotify watch limit is reached, which is needed on some network file systems and macOS container bind mounts.

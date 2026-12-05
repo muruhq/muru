@@ -35,7 +35,7 @@ specification is maintained.
 | Containers | Host and workers in the container, daemon and edge outside; muructl is PID 1 with a built-in init and the host is a subreaper under it, so no tini (ADR 0035) |
 | Muru in an image | Built in when the image is built: muructl installed from the PyPI wheels with uv tool install, the runtime library fetched by the build stage for the image's interpreter; no static binary, no muructl image, no bundle injected at deployment and no official base images (ADR 0046) |
 | Error override | Off by default |
-| Reload | Off by default. Every reload is a new release |
+| Reload | Every reload is a new release. `muructl run` reloads on a change to a watched file; under the daemon a deploy is the reload, with no reload command and nothing watched (section 9.8, issue 1203) |
 | Licence | Apache-2.0 |
 | Order of interfaces | Prove the architecture with WSGI first (phases 0 and 1). ASGI, including lifespan and WebSockets, follows in phase 2 |
 | Repository and registry | github.com/muruhq/muru, with container images on ghcr.io/muruhq |
