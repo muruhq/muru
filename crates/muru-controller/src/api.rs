@@ -1026,7 +1026,11 @@ impl Admin for Service {
         };
 
         if !request.hold
-            && let Some(refusal) = config::second_app_refusal(store, &request.app)
+            && let Some(refusal) = config::second_app_refusal(
+                store,
+                &request.app,
+                crate::local_names::cover_of(&self.handle.info),
+            )
         {
             refusals.push(refusal);
         }
@@ -3352,8 +3356,9 @@ impl Admin for Service {
             .expect("listeners poisoned")
             .clone();
 
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
         let urls: Vec<pb::ApplicationUrl> =
-            crate::urls::for_app(&app, &routes, &hosts, &listeners, name)
+            crate::urls::for_app(&app, &routes, &hosts, &listeners, name, &local)
                 .into_iter()
                 .map(application_url)
                 .collect();
@@ -3380,10 +3385,19 @@ impl Admin for Service {
         let hosts = self.handle.store.hosts().map_err(internal)?;
         let maintenance = self.handle.store.host_maintenance().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
+
+        // Section 4.3: a user daemon's automatic names, after the
+        // declared hosts.
+
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let declared = hosts.len();
         Ok(Response::new(pb::ListHostsResponse {
             hosts: hosts
                 .into_iter()
-                .map(|(name, host)| pb::Host {
+                .chain(local.hosts)
+                .enumerate()
+                .map(|(index, (name, host))| pb::Host {
+                    automatic: index >= declared,
                     deployment: owner_of(&owners, Kind::Host, &name),
                     maintenance: maintenance.iter().any(|(host, _)| *host == name),
                     access_log_format: host.access_log_format.clone().unwrap_or_default(),
@@ -3536,10 +3550,15 @@ impl Admin for Service {
     ) -> Result<Response<pb::ListRoutesResponse>, Status> {
         let routes = self.handle.store.routes().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let declared = routes.len();
         Ok(Response::new(pb::ListRoutesResponse {
             routes: routes
                 .into_iter()
-                .map(|route| pb::Route {
+                .chain(local.routes)
+                .enumerate()
+                .map(|(index, route)| pb::Route {
+                    automatic: index >= declared,
                     deployment: owner_of(
                         &owners,
                         Kind::Route,

@@ -287,6 +287,11 @@
           "type": "integer",
           "x-default": "every release is kept"
         },
+        "local_names": {
+          "default": true,
+          "description": "Whether a user daemon answers `APP.localhost` and `*.APP.localhost` for every application that serves, on each listener bound to a loopback address, as a host of that name with a route at `/` to the application would. A name a declared host claims goes to that host. The system daemon answers no such names. Read when the daemon starts.",
+          "type": "boolean"
+        },
         "pass_env": {
           "description": "Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them.",
           "items": {

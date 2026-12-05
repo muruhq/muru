@@ -2240,6 +2240,15 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every release is kept"))]
     pub keep_releases: Option<u32>,
+    /// Whether a user daemon answers `APP.localhost` and
+    /// `*.APP.localhost` for every application that serves, on each
+    /// listener bound to a loopback address, as a host of that name
+    /// with a route at `/` to the application would. A name a declared
+    /// host claims goes to that host. The system daemon answers no such
+    /// names. Read when the daemon starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub local_names: Option<bool>,
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how

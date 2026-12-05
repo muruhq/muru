@@ -65,6 +65,7 @@ muructl deploy legacy . --server gunicorn -- .venv/bin/gunicorn --workers 2 --bi
 
 ```
 muru: release legacy@r1 is ready and serving
+muru: legacy is at http://legacy.localhost:9080/
 ```
 
 `--server gunicorn` picks the profile that knows how gunicorn binds and
@@ -176,8 +177,9 @@ muructl app remove legacy --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

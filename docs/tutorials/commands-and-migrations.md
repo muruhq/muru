@@ -164,6 +164,7 @@ muructl deploy catalog .
 
 ```
 muru: release catalog@r2 is ready and serving
+muru: catalog is at http://catalog.localhost:9080/
 ```
 
 The deploy waited for the gate. Every run is recorded, with what started
@@ -455,8 +456,9 @@ muructl app remove catalog --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

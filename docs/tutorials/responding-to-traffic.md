@@ -44,6 +44,7 @@ muructl deploy shop .
 
 ```
 muru: release shop@r1 is ready and serving
+muru: shop is at http://shop.localhost:9080/
 ```
 
 Conditions and overlays are declared in files that `muructl apply`

@@ -6063,6 +6063,22 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         );
     }
 
+    // Where the application is now reached, as muructl open would
+    // choose: nothing when no route reaches it from here.
+
+    if release.serving
+        && !args.no_wait
+        && let Ok(answer) = client
+            .application_urls(pb::ApplicationUrlsRequest {
+                app: release.app.clone(),
+                name: String::new(),
+            })
+            .await
+        && let Some(address) = crate::open::address_here(answer.into_inner())
+    {
+        eprintln!("muru: {} is at {address}", release.app);
+    }
+
     // A held release is there to be tried: say how, and with
     // --open-preview do it. The preview's secret is never printed here.
 
@@ -9122,6 +9138,13 @@ pub async fn host_list(
             });
         }
 
+        // Section 4.3: a name the daemon answers for an application
+        // with no file declaring it.
+
+        if host.automatic {
+            names.push_str(" [automatic]");
+        }
+
         // Section 4.12: the edge serves the host's maintenance page.
 
         if host.maintenance {
@@ -9380,6 +9403,12 @@ pub async fn route_list(
             }
 
             target = format!("{target} ({})", parts.join(", "));
+        }
+
+        // Section 4.3: the route of an application's automatic name.
+
+        if route.automatic {
+            target.push_str(" [automatic]");
         }
 
         // Section 4.5: the part of the path the application lives under.

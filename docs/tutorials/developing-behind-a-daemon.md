@@ -79,6 +79,7 @@ muructl deploy welcome v1
 
 ```
 muru: release welcome@r1 is ready and serving
+muru: welcome is at http://welcome.localhost:9080/
 ```
 
 ```
@@ -315,6 +316,7 @@ muructl deploy welcome work
 
 ```
 muru: release welcome@r2 is ready and serving
+muru: welcome is at http://welcome.localhost:9080/
 ```
 
 ## Clean up
@@ -327,8 +329,9 @@ muructl app remove welcome --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 Detours stay on in the daemon's configuration for the next time.
 
 ## From here

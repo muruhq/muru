@@ -138,10 +138,15 @@ app = "factory"
 
 @pytest.fixture
 def daemon(tmp_path: Path) -> Iterator[Daemon]:
-    """A daemon with a plain listener and a TLS listener."""
+    """A daemon with a plain listener and a TLS listener, which answers
+    only the hosts declared."""
 
     plain, secure = support.free_port(), support.free_port()
-    instance = start_daemon(tmp_path, listeners=[(plain, False), (secure, True)])
+    instance = start_daemon(
+        tmp_path,
+        listeners=[(plain, False), (secure, True)],
+        config_extra="\n[daemon]\nlocal_names = false\n",
+    )
 
     try:
         yield instance

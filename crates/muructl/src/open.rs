@@ -225,6 +225,13 @@ fn resolve(name: &str) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
+/// The address `muructl open` would open of those a daemon gives for
+/// an application, or none when none is reached from this machine.
+pub fn address_here(answer: pb::ApplicationUrlsResponse) -> Option<String> {
+    let (kept, _) = reachable_here(daemon_choices(answer), false);
+    kept.into_iter().next().map(|choice| choice.url)
+}
+
 /// The choices kept for this machine, as `reachable` keeps them, with
 /// the names resolved by the system's resolver.
 pub fn reachable_here(choices: Vec<Choice>, any_name: bool) -> (Vec<Choice>, Vec<String>) {

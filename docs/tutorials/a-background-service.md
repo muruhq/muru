@@ -209,6 +209,7 @@ muructl deploy jobs . --wait-services
 
 ```
 muru: release jobs@r1 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 ```
@@ -292,6 +293,7 @@ queued job 3
 queued job 4
 queued job 5
 muru: release jobs@r2 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 A few seconds later:
@@ -357,6 +359,7 @@ queued job 6
 queued job 7
 queued job 8
 muru: release jobs@r3 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 ```
@@ -414,8 +417,9 @@ muructl app remove jobs --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 The store and its key stay in the daemon's configuration and state for
 the next time.
 

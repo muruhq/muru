@@ -31,6 +31,7 @@ pub mod guard;
 pub mod host;
 pub mod instance;
 pub mod instance_memory;
+pub mod local_names;
 pub mod locations;
 pub mod log_files;
 pub mod logs;

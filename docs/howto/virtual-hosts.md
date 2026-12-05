@@ -91,8 +91,10 @@ The application sees the name the request matched with as `SERVER_NAME`
 `use_canonical_name` is true; `HTTP_HOST` is always what the client sent.
 
 With no host declared and one application serving, every request on
-every listener goes to it. An action that would make a second application
-serve while no host is declared is refused: `muructl deploy`, a traffic
+every listener goes to it. A user daemon that listens only on loopback
+addresses serves several applications with no host declared, each at its
+[automatic name](#automatic-names). Anywhere else, an action that would
+make a second application serve while no host is declared is refused: `muructl deploy`, a traffic
 switch or rollout to a held release, and `muructl apply`, whether its file
 adds a second serving application or removes the last host while several
 serve. The refusal shows a host and a route for each application, ready
@@ -126,6 +128,57 @@ daemon's store was changed by hand, every request is answered 421 with
 the reason `no_host` and a body that names no application, a
 `routing.no_host` event says so at warning level, and `muructl status`
 and `muructl daemon status` carry a line about it.
+
+## Automatic names
+
+A user daemon answers every application that serves at `APP.localhost`
+and at every name one label under it, `*.APP.localhost`, on each
+listener bound to a loopback address (`127.0.0.1` or `::1`). Browsers
+resolve every name ending in `.localhost` to this machine, so nothing is
+declared and nothing is added to the hosts file:
+
+```console
+$ muructl deploy shop ./shop
+muru: release shop@r1 is ready and serving
+muru: shop is at http://shop.localhost:9080/
+$ muructl deploy blog ./blog
+muru: release blog@r1 is ready and serving
+muru: blog is at http://blog.localhost:9080/
+```
+
+`muructl open APP` opens that address, and `muructl host list` and
+`muructl route list` show the names, marked as automatic:
+
+```console
+$ muructl host list
+HOST             TLS      LISTENERS  NAMES
+blog.localhost            127.0.0.1:9080 blog.localhost, *.blog.localhost [automatic]
+shop.localhost            127.0.0.1:9080 shop.localhost, *.shop.localhost [automatic]
+```
+
+With one application serving and no host declared, it also takes the
+requests for every other name, `localhost` and `127.0.0.1` among them.
+With several, a request for `localhost`, a name under it that no
+application has, or a loopback address is answered 404 with the reason
+`no_application` and a page that lists each application's address.
+
+A name a declared host claims, exactly or by a wildcard such as
+`*.localhost`, goes to that host, and a host declared as
+`[host."shop.localhost"]` replaces the automatic one. The automatic
+names stay beside declared hosts, so `shop.localhost` goes on answering
+after a file gives the application its public name.
+
+The names are answered only by a user daemon and only on loopback
+listeners. A listener on any other address answers the declared hosts
+alone, and the system daemon answers no automatic names. To turn them
+off, in the daemon's file:
+
+```toml
+[daemon]
+local_names = false
+```
+
+The key is read when the daemon starts.
 
 ## An application under a sub path
 

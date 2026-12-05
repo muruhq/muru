@@ -444,8 +444,10 @@ pub struct Plan {
 
 /// The refusal for making `app` serve while other applications do and no
 /// host is declared to choose between them (section 4.3), or none.
-pub fn second_app_refusal(store: &Store, app: &str) -> Option<String> {
-    if !store.hosts().unwrap_or_default().is_empty() {
+/// Where every listener answers the automatic names (`local_names`),
+/// each application is reached at its own and nothing is refused.
+pub fn second_app_refusal(store: &Store, app: &str, local_names: bool) -> Option<String> {
+    if local_names || !store.hosts().unwrap_or_default().is_empty() {
         return None;
     }
 
@@ -475,7 +477,11 @@ fn serving_apps(store: &Store) -> BTreeSet<String> {
 /// applications serving with no host declared and is what brings that
 /// about, whether by serving another application or removing the last
 /// host; one that leaves such a state as it found it is not refused.
-fn apply_no_host_refusal(store: &Store, changes: &[Change]) -> Option<String> {
+fn apply_no_host_refusal(store: &Store, changes: &[Change], local_names: bool) -> Option<String> {
+    if local_names {
+        return None;
+    }
+
     let before = serving_apps(store);
     let hosts_before: BTreeSet<String> = store
         .hosts()
@@ -907,7 +913,7 @@ pub fn plan_declared_with(
     let dangling = crate::references::left_naming_removed(store, declared, &plan);
     plan.errors.extend(dangling);
 
-    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes) {
+    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes, defined.local_names) {
         plan.errors.push(refusal);
     }
 
@@ -1653,6 +1659,10 @@ pub struct Defined {
     pub places: BTreeMap<String, muru_config::places::Named>,
     /// The names of the machine-wide named values (issue 1042).
     pub vars: BTreeSet<String>,
+    /// Whether every listener answers the automatic names of a user
+    /// daemon (section 4.3), so several applications may serve with no
+    /// host declared.
+    pub local_names: bool,
 }
 
 /// The refusal of a release that declares services on a node that

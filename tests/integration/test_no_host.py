@@ -1,16 +1,34 @@
-"""One application serves without hosts; a second is refused (specification section 4.3)."""
+"""One application serves without hosts; a second is refused where the
+daemon answers no automatic names, and on a user daemon's loopback
+listeners each is reached at APP.localhost (specification section 4.3)."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
+import pytest
 from support.daemon import FACTORY, SHOP, Daemon, start_daemon
-from support.daemon import daemon as daemon_fixture
 
-daemon = daemon_fixture
+# The daemon's file with the automatic names turned off.
+
+NO_NAMES = "\n[daemon]\nlocal_names = false\n"
+
+
+@pytest.fixture
+def daemon(tmp_path: Path) -> Iterator[Daemon]:
+    """A daemon that answers no automatic names."""
+
+    instance = start_daemon(tmp_path, config_extra=NO_NAMES)
+
+    try:
+        yield instance
+    finally:
+        instance.stop()
+
 
 HOSTS = (
     "[host.shop]\nnames = ['shop.test']\n\n[[route]]\nhost = 'shop'\napp = 'shop'\n\n"
@@ -82,7 +100,7 @@ def test_several_serving_without_hosts_is_answered_421(tmp_path: Path) -> None:
     # Hosts let both applications serve; a store changed by hand then
     # leaves no hosts, which a restart reads.
 
-    first = start_daemon(tmp_path)
+    first = start_daemon(tmp_path, config_extra=NO_NAMES)
 
     try:
         apply(first, tmp_path, HOSTS + release("shop") + release("other"))
@@ -94,7 +112,7 @@ def test_several_serving_without_hosts_is_answered_421(tmp_path: Path) -> None:
         store.execute("DELETE FROM routes")
         store.execute("DELETE FROM hosts")
 
-    second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port)
+    second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port, config_extra=NO_NAMES)
 
     try:
         answered = second.request("/", host="shop.test")
@@ -107,3 +125,59 @@ def test_several_serving_without_hosts_is_answered_421(tmp_path: Path) -> None:
         assert "other, shop serve with no hosts declared" in status, status
     finally:
         second.stop()
+
+
+def test_a_user_daemon_answers_each_application_at_its_own_name(tmp_path: Path) -> None:
+    daemon = start_daemon(tmp_path)
+    here = f"localhost:{daemon.port}"
+
+    try:
+        # One application takes every request, and its address is its
+        # own name.
+
+        first = deploy(daemon, "shop", SHOP)
+        assert f"muru: shop is at http://shop.localhost:{daemon.port}/" in first.stderr, first
+        assert daemon.request("/", host=here).status == 200
+        hosts = daemon.muructl("host", "list").stdout
+        assert "shop.localhost, *.shop.localhost [automatic]" in hosts, hosts
+
+        # A second is not refused: each answers at its name and under
+        # it, and a loopback name neither has is shown their addresses.
+
+        second = deploy(daemon, "blog", FACTORY)
+        assert f"muru: blog is at http://blog.localhost:{daemon.port}/" in second.stderr, second
+        assert daemon.request("/", host="shop.localhost").status == 200
+        assert daemon.request("/", host="api.blog.localhost").status == 200
+        assert daemon.request("/", host="shop.localhost").body != (
+            daemon.request("/", host="blog.localhost").body
+        )
+
+        listed = daemon.request("/", host=here)
+        assert listed.status == 404 and b"no_application" in listed.body, listed.body
+        assert f"shop: http://shop.localhost:{daemon.port}/".encode() in listed.body, listed.body
+        assert f"blog: http://blog.localhost:{daemon.port}/".encode() in listed.body, listed.body
+        assert daemon.request("/", host="shop.test").status == 421
+
+        routes = daemon.muructl("route", "list").stdout
+        assert any(
+            line.split() == ["blog.localhost", "/", "blog", "[automatic]"]
+            for line in routes.splitlines()
+        ), routes
+        assert "no hosts declared" not in daemon.muructl("status").stdout
+
+        # A declared host keeps the names it claims, and the automatic
+        # names stay beside it.
+
+        apply(
+            daemon,
+            tmp_path,
+            "[host.main]\nnames = ['shop.localhost', 'shop.test']\n\n"
+            "[[route]]\nhost = 'main'\napp = 'blog'\n",
+        )
+        assert daemon.request("/", host="shop.localhost").body == (
+            daemon.request("/", host="blog.localhost").body
+        )
+        assert daemon.request("/", host="api.shop.localhost").status == 200
+        assert daemon.request("/", host=here).status == 421
+    finally:
+        daemon.stop()

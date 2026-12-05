@@ -153,6 +153,7 @@ DJANGO_SECRET_KEY=STORE:KEY`, so only its reference is stored.
 
 ```
 muru: release mysite@r1 is ready and serving
+muru: mysite is at http://mysite.localhost:9080/
 ```
 
 The entrypoint, the static entry and the gate came from `[tool.muru]`
@@ -214,8 +215,9 @@ muructl app remove mysite --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

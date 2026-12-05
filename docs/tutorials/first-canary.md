@@ -28,6 +28,7 @@ muructl deploy hello v1
 
 ```
 muru: release hello@r1 is ready and serving
+muru: hello is at http://hello.localhost:9080/
 ```
 
 ```
@@ -230,8 +231,9 @@ muructl app remove hello --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

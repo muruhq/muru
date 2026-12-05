@@ -73,6 +73,7 @@ muructl deploy versions .
 
 ```
 muru: release versions@r1 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 ```
@@ -190,6 +191,7 @@ muructl rollout bluegreen versions@r2
 
 ```
 muru: release versions@r2 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 ```
@@ -262,6 +264,7 @@ muructl deploy versions .
 
 ```
 muru: release versions@r3 is ready and serving
+muru: versions is at http://versions.localhost:9080/
 ```
 
 `muructl release show versions@r3` says where the request came from
@@ -285,8 +288,9 @@ muructl app remove versions --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 
 ## From here
 

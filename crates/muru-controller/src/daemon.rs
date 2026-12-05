@@ -1212,6 +1212,9 @@ pub struct Info {
     /// that sets none of its own (issue 1157), as a reload may change
     /// it.
     pub keep_releases: std::sync::RwLock<Option<u32>>,
+    /// `[daemon] local_names`: whether a user daemon answers
+    /// `APP.localhost` on its loopback listeners (issue 1198).
+    pub local_names: bool,
     /// WebSockets open by application and release, from the edge's
     /// metrics as last sampled.
     pub websockets: std::sync::Mutex<HashMap<(String, String), u64>>,
@@ -2603,6 +2606,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
         vars: settings.vars.keys().cloned().collect(),
+        local_names: crate::local_names::cover(
+            locations.mode,
+            settings.local_names,
+            &settings.listeners,
+        ),
         ..client_rules.defined()
     };
 
@@ -2706,6 +2714,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
+        local_names: settings.local_names,
         interfaces: Interfaces::default(),
         websockets: std::sync::Mutex::new(HashMap::new()),
         process_figures: crate::processes::Live::default(),
@@ -4523,6 +4532,7 @@ impl Daemon {
             .read()
             .expect("listeners poisoned")
             .clone();
+        let local = crate::local_names::of(&self.store, &self.info);
 
         for app in self.store.apps().unwrap_or_default() {
             let mut releases = Vec::new();
@@ -4647,7 +4657,7 @@ impl Daemon {
                     .map(|(_, by)| by.clone())
                     .unwrap_or_default(),
                 releases,
-                urls: crate::urls::for_app(&app.name, &routes, &hosts, &listeners, None)
+                urls: crate::urls::for_app(&app.name, &routes, &hosts, &listeners, None, &local)
                     .into_iter()
                     .map(|candidate| candidate.url)
                     .collect(),
@@ -5033,6 +5043,7 @@ impl Daemon {
         defined.services = settings.services;
         defined.places = crate::places::shared_named(&settings.places);
         defined.vars = settings.vars.keys().cloned().collect();
+        defined.local_names = crate::local_names::cover_of(&self.info);
         let services_was = std::mem::replace(
             &mut *self.info.defined.write().expect("defined names poisoned"),
             defined,
@@ -9109,7 +9120,13 @@ impl Daemon {
     ) {
         // Section 4.3: refused before anything is started.
 
-        if !hold && let Some(refusal) = crate::config::second_app_refusal(&self.store, app) {
+        if !hold
+            && let Some(refusal) = crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            )
+        {
             let _ = created.send(Err(refusal.clone()));
             let _ = done.send(Err(refusal));
             return;
@@ -10978,7 +10995,28 @@ impl Daemon {
         // Section 9.10: the routes and the applications in maintenance
         // mode with the active overlays laid over them.
 
-        let (routes, maintained) = self.effective();
+        let (mut routes, maintained) = self.effective();
+
+        // Section 4.3: a user daemon's automatic names, as hosts and
+        // routes after the declared ones, with the detours over them.
+
+        let serves: BTreeSet<String> = self
+            .serving
+            .iter()
+            .filter(|(app, id)| self.running.contains_key(&((*app).clone(), (*id).clone())))
+            .map(|(app, _)| app.clone())
+            .collect();
+        let automatic = crate::local_names::of_serving(&serves, &self.store, &self.info);
+
+        if automatic.routed {
+            let takings = self.detour_takings();
+
+            for mut route in automatic.routes.clone() {
+                crate::detours::lay_over(&mut route, &takings);
+                routes.push(route);
+            }
+        }
+
         let rollouts: Vec<Rollout> = self
             .store
             .rollouts(None)
@@ -11205,8 +11243,11 @@ impl Daemon {
         // Section 4.3: with no host declared, the one application that
         // serves takes every request. Nothing is chosen between several,
         // and nothing is kept, so a restart cannot move the traffic.
+        // Where every listener answers the automatic names, several are
+        // each reached at their own.
 
-        let no_hosts = self.store.hosts().unwrap_or_default().is_empty();
+        let declared = self.store.hosts().unwrap_or_default();
+        let no_hosts = declared.is_empty() && !automatic.routed;
         let serving: BTreeSet<String> = apps
             .iter()
             .filter(|app| app.serving)
@@ -11228,7 +11269,13 @@ impl Daemon {
         self.refresh_certificates(false);
         let mut hosts = Vec::new();
 
-        for (name, host) in self.store.hosts().unwrap_or_default() {
+        let named = if automatic.routed {
+            automatic.hosts.clone()
+        } else {
+            Vec::new()
+        };
+
+        for (name, host) in declared.into_iter().chain(named) {
             let (certificate_pem, key_pem) =
                 self.certificates.get(&name).cloned().unwrap_or_default();
 
@@ -11418,6 +11465,11 @@ impl Daemon {
                 .map(muru_edge::access::Override::to_message)
                 .collect(),
             previews: true,
+            local_apps: if automatic.routed {
+                automatic.listed
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -12718,7 +12770,11 @@ impl Daemon {
                 return Err(format!("{app}@{id} already serves"));
             }
 
-            match crate::config::second_app_refusal(&self.store, app) {
+            match crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            ) {
                 Some(refusal) => Err(refusal),
                 None => Ok(()),
             }
@@ -15433,7 +15489,11 @@ impl Daemon {
                 return Err(format!("{app} has no previous release to roll back to"));
             };
 
-            if let Some(refusal) = crate::config::second_app_refusal(&self.store, app) {
+            if let Some(refusal) = crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            ) {
                 return Err(refusal);
             }
 

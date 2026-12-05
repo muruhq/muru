@@ -229,6 +229,43 @@ pub fn for_app(
     hosts: &[(String, Host)],
     listeners: &[(SocketAddr, bool)],
     name: Option<&str>,
+    local: &crate::local_names::Names,
+) -> Vec<Candidate> {
+    if local.hosts.is_empty() {
+        return declared(app, routes, hosts, listeners, name);
+    }
+
+    // Section 4.3: a user daemon's automatic names, after the declared
+    // hosts where the edge routes by them.
+
+    if local.routed {
+        let routes: Vec<Route> = routes.iter().chain(&local.routes).cloned().collect();
+        let hosts: Vec<(String, Host)> = hosts.iter().chain(&local.hosts).cloned().collect();
+        return declared(app, &routes, &hosts, listeners, name);
+    }
+
+    // The one application takes every request: its own name first,
+    // then each listener's address.
+
+    let mut found = declared(app, &local.routes, &local.hosts, listeners, name);
+
+    for candidate in declared(app, routes, hosts, listeners, name) {
+        if !found.iter().any(|known| known.url == candidate.url) {
+            found.push(candidate);
+        }
+    }
+
+    found
+}
+
+/// The URLs the declared hosts and routes give `app`, or with no host
+/// the listeners' addresses.
+fn declared(
+    app: &str,
+    routes: &[Route],
+    hosts: &[(String, Host)],
+    listeners: &[(SocketAddr, bool)],
+    name: Option<&str>,
 ) -> Vec<Candidate> {
     let mut found: Vec<(Rank, Candidate)> = Vec::new();
 
@@ -402,6 +439,10 @@ pub fn for_app(
 mod tests {
     use super::*;
 
+    fn none() -> crate::local_names::Names {
+        crate::local_names::Names::default()
+    }
+
     fn route(host: &str, path: &str, app: &str) -> Route {
         toml::from_str(&format!(
             "host = '{host}'\npath = '{path}'\napp = '{app}'\n"
@@ -431,7 +472,7 @@ mod tests {
             route("shop", "/", "blog"),
         ];
 
-        let urls: Vec<String> = for_app("shop", &routes, &hosts, &listeners, None)
+        let urls: Vec<String> = for_app("shop", &routes, &hosts, &listeners, None, &none())
             .into_iter()
             .map(|candidate| candidate.url)
             .collect();
@@ -462,14 +503,20 @@ mod tests {
             host("names = ['api.localhost']\nlisteners = ['127.0.0.1:9000']\n"),
         )];
 
-        let urls: Vec<String> =
-            for_app("api", &[route("api", "/", "api")], &hosts, &listeners, None)
-                .into_iter()
-                .map(|candidate| candidate.url)
-                .collect();
+        let urls: Vec<String> = for_app(
+            "api",
+            &[route("api", "/", "api")],
+            &hosts,
+            &listeners,
+            None,
+            &none(),
+        )
+        .into_iter()
+        .map(|candidate| candidate.url)
+        .collect();
         assert_eq!(urls, ["http://api.localhost:9000/"]);
 
-        let urls: Vec<String> = for_app("api", &[], &[], &listeners, None)
+        let urls: Vec<String> = for_app("api", &[], &[], &listeners, None, &none())
             .into_iter()
             .map(|candidate| candidate.url)
             .collect();
@@ -481,7 +528,7 @@ mod tests {
         let listeners: Vec<(SocketAddr, bool)> =
             vec![("127.0.0.1:49292".parse().expect("address"), false)];
         let urls = |routes: &[Route], hosts: &[(String, Host)], name: Option<&str>| {
-            for_app("echo", routes, hosts, &listeners, name)
+            for_app("echo", routes, hosts, &listeners, name, &none())
                 .into_iter()
                 .map(|candidate| candidate.url)
                 .collect::<Vec<String>>()
