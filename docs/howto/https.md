@@ -15,7 +15,9 @@ needs no flag; [settings for muructl run](run-settings.md) has the table.
 Under the daemon, certificates belong to virtual hosts and TLS listeners
 serve them by name: see [virtual hosts and TLS](virtual-hosts.md). A user
 daemon serves the development certificate too: see [HTTPS under a user
-daemon](#https-under-a-user-daemon).
+daemon](#https-under-a-user-daemon). [Developing locally with
+Muru](local-development.md) has the names, ports and certificates of a
+run and a user daemon together.
 
 ## Certificates
 

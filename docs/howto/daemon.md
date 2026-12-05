@@ -8,7 +8,9 @@ with a deployed application, from [rollouts](rollouts.md) to
 [scaling](scaling.md).
 
 `muructl run` is for development. For an application that stays up, start
-the daemon once and deploy releases to it:
+the daemon once and deploy releases to it.
+[Developing locally with Muru](local-development.md) covers a user
+daemon on your own machine beside `muructl run`.
 
 ```
 muructl daemon start

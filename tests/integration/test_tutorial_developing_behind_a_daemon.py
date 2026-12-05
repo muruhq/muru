@@ -14,6 +14,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -55,7 +56,10 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
     try:
         # Deploy the release.
 
-        daemon.deploy("welcome", site / "v1")
+        # The page names the directory alone: the application is the
+        # one its pyproject.toml names.
+
+        daemon.muructl("deploy", str(site / "v1"), "--python", sys.executable)
         assert "Served by welcome@r1" in page(daemon)
 
         # Open a detour of a copy from the project directory, with

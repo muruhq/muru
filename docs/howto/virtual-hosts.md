@@ -131,7 +131,8 @@ and `muructl daemon status` carry a line about it.
 
 ## Automatic names
 
-A user daemon answers every application that serves at `APP.localhost`
+[Developing locally with Muru](local-development.md) shows these names
+in use for a run and a user daemon together. A user daemon answers every application that serves at `APP.localhost`
 and at every name one label under it, `*.APP.localhost`, on each
 listener bound to a loopback address (`127.0.0.1` or `::1`). Browsers
 resolve every name ending in `.localhost` to this machine, so nothing is

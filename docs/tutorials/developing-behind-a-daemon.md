@@ -43,7 +43,7 @@ Save this as `v1/pyproject.toml`:
 ```
 
 `app` names the application the directory is a release of, which a
-command run from it takes when you name none.
+command given the directory, or run from it, takes when you name none.
 
 ## Turn detours on
 
@@ -73,8 +73,11 @@ releases keep serving.
 
 ## Deploy the release
 
+`muructl deploy` takes the directory, and deploys it as the application
+its `pyproject.toml` names:
+
 ```
-muructl deploy welcome v1
+muructl deploy v1
 ```
 
 ```
@@ -311,7 +314,7 @@ The change is still only in `work`. Deploying it is a release like any
 other:
 
 ```
-muructl deploy welcome work
+muructl deploy work
 ```
 
 ```
@@ -335,6 +338,10 @@ next tutorial starts from an empty daemon.
 Detours stay on in the daemon's configuration for the next time.
 
 ## From here
+
+- [Developing locally with Muru](../howto/local-development.md) puts
+  `muructl run`, a deploy to your daemon and a detour side by side, with
+  the names, ports and certificates they use and the files each reads.
 
 - [Develop behind a local daemon with a detour](../howto/detours.md)
   covers detours in full: sending a share of the real traffic to one,

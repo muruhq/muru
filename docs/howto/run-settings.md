@@ -5,7 +5,9 @@
 types every time, the port, `--https`, `--host`, the reload patterns, the
 access log, can live in the project too, in a table of their own, and a
 developer can keep a copy of that table beside the project for one
-machine alone.
+machine alone. [Developing locally with Muru](local-development.md)
+places `muructl run` beside the daemon and detours, with the files each
+reads.
 
 ## The run table
 
