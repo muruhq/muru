@@ -138,6 +138,13 @@ service Admin {
   // Remove log archives by count or age and, when asked, the logs of what no longer exists.
   rpc PruneLogs(PruneLogsRequest) returns (PruneLogsResponse);
 
+  // The certificates of the daemon's store and those its hosts and listeners serve.
+  rpc ListCertificates(ListCertificatesRequest) returns (ListCertificatesResponse);
+  // Issue a certificate into the store for the names given, or put a certificate and its key there.
+  rpc PutCertificate(PutCertificateRequest) returns (PutCertificateResponse);
+  // Remove a certificate from the store, refused while a host or listener names it.
+  rpc RemoveCertificate(RemoveCertificateRequest) returns (RemoveCertificateResponse);
+
   // The daemon's re-creatable data.
   rpc ListCache(ListCacheRequest) returns (ListCacheResponse);
   // Remove what is stale, or list what would go.
@@ -2157,6 +2164,53 @@ message PruneLogsResponse {
   repeated PrunedFile removed = 1;
   uint64 freed = 2;                 // the bytes freed, or that would be
   bool dry_run = 3;                 // nothing was changed
+}
+
+message ListCertificatesRequest {}
+
+// One certificate: an entry of the certificate store, or the files a host or listener names.
+message CertificateInfo {
+  string name = 1;                  // the store entry, as certs:NAME names it; empty for files outside the store
+  string certificate_file = 2;      // the chain, leaf first
+  string key_file = 3;
+  repeated string names = 4;        // the host names and addresses it covers
+  string issuer = 5;
+  bool self_signed = 6;             // it signed itself
+  string subject = 7;
+  repeated string chain = 8;        // the subject of each certificate after the first
+  int64 not_before_unix = 9;        // valid from, Unix seconds
+  int64 not_after_unix = 10;        // valid until, Unix seconds
+  string kind = 11;                 // managed, created or added for a store entry; files outside the store
+  repeated string used_by = 12;     // host NAME, listener ADDRESS, and muructl run for the development certificate
+  bool expiring = 13;               // within thirty days of its expiry, or past it
+  bool expired = 14;
+  string error = 15;                // why it could not be read
+}
+
+message ListCertificatesResponse {
+  string directory = 1;             // the store
+  repeated CertificateInfo certificates = 2;
+}
+
+message PutCertificateRequest {
+  string name = 1;                  // the store entry
+  repeated string names = 2;        // issue a certificate for these names
+  string certificate_pem = 3;       // or store this chain,
+  string key_pem = 4;               // with this key
+}
+
+message PutCertificateResponse {
+  CertificateInfo certificate = 1;
+  string authority = 2;             // for one issued: the directory of the mkcert authority that signed it; empty when it signed itself
+  repeated string notes = 3;        // what the edge was given
+}
+
+message RemoveCertificateRequest {
+  string name = 1;
+}
+
+message RemoveCertificateResponse {
+  string name = 1;
 }
 
 message ListCacheRequest {}

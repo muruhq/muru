@@ -40,6 +40,10 @@ certificate. It is issued again when a name is missing, when the
 authority changes, and within thirty days of its expiry, when it is
 issued for the names asked for in the last ninety days.
 
+`muructl cert list` shows the certificate with its names and its
+expiry, and `muructl cert create` issues a certificate for names other
+than these: [Managing certificates](certificates.md) has both.
+
 ## The address of a run
 
 A run is shown at its application's own name:

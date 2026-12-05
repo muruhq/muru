@@ -2320,6 +2320,103 @@ impl Admin for Service {
         Ok(Response::new(answer))
     }
 
+    async fn list_certificates(
+        &self,
+        _: Request<pb::ListCertificatesRequest>,
+    ) -> Result<Response<pb::ListCertificatesResponse>, Status> {
+        let (store, system, uses) = self.certificate_uses()?;
+
+        let answer = tokio::task::spawn_blocking(move || pb::ListCertificatesResponse {
+            directory: store.dir().display().to_string(),
+            certificates: store.list(&uses, system),
+        })
+        .await
+        .map_err(internal)?;
+
+        Ok(Response::new(answer))
+    }
+
+    async fn put_certificate(
+        &self,
+        request: Request<pb::PutCertificateRequest>,
+    ) -> Result<Response<pb::PutCertificateResponse>, Status> {
+        let request = request.into_inner();
+        let (store, system, uses) = self.certificate_uses()?;
+        let name = request.name.clone();
+
+        let authority = tokio::task::spawn_blocking(move || {
+            if request.certificate_pem.is_empty() && request.key_pem.is_empty() {
+                store.create(&request.name, &request.names).map(Some)
+            } else {
+                store
+                    .add(&request.name, &request.certificate_pem, &request.key_pem)
+                    .map(|()| None)
+            }
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+
+        // The edge is given a changed entry as it is a renewed one.
+
+        let mut notes = Vec::new();
+
+        if crate::certs::named_by(&uses, &name).is_some() {
+            let changes = self
+                .refresh_certificates()
+                .await
+                .map_err(Status::unavailable)?;
+
+            if let Some(error) = changes.refused {
+                notes.push(format!("the edge keeps the certificate it had: {error}"));
+            } else if !changes.renewed.is_empty() {
+                notes.push(format!(
+                    "the edge has the certificate of {}",
+                    changes.renewed.join(", ")
+                ));
+            }
+        }
+
+        let (store, _, _) = self.certificate_uses()?;
+
+        let certificate = store
+            .list(&uses, system)
+            .into_iter()
+            .find(|listed| listed.name == name);
+
+        Ok(Response::new(pb::PutCertificateResponse {
+            certificate,
+            authority: match authority {
+                Some(crate::certs::Authority::Mkcert(root)) => root.display().to_string(),
+                _ => String::new(),
+            },
+            notes,
+        }))
+    }
+
+    async fn remove_certificate(
+        &self,
+        request: Request<pb::RemoveCertificateRequest>,
+    ) -> Result<Response<pb::RemoveCertificateResponse>, Status> {
+        let name = request.into_inner().name;
+        let (store, _, uses) = self.certificate_uses()?;
+
+        if let Some(named) = crate::certs::named_by(&uses, &name) {
+            return Err(Status::failed_precondition(format!(
+                "the certificate {name} is named by {named}; name another there first"
+            )));
+        }
+
+        let removed = name.clone();
+
+        tokio::task::spawn_blocking(move || store.remove(&removed))
+            .await
+            .map_err(internal)?
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+
+        Ok(Response::new(pb::RemoveCertificateResponse { name }))
+    }
+
     async fn prune_cache(
         &self,
         request: Request<pb::PruneCacheRequest>,
@@ -5103,6 +5200,28 @@ impl Service {
 
         settle_freed(&mut answer);
         Ok(answer)
+    }
+
+    /// The daemon's certificate store, whether the daemon is the
+    /// system's, and what names a certificate.
+    fn certificate_uses(
+        &self,
+    ) -> Result<(crate::certs::Store, bool, Vec<crate::certs::Use>), Status> {
+        let hosts = self.handle.store.hosts().map_err(internal)?;
+        let info = &self.handle.info;
+
+        let (store, system) = {
+            let defined = info.defined.read().expect("defined poisoned");
+            (defined.certs.clone(), defined.system)
+        };
+
+        let listeners = info
+            .listener_certificates
+            .read()
+            .expect("listener certificates poisoned")
+            .clone();
+
+        Ok((store, system, crate::certs::uses(&hosts, &listeners)))
     }
 
     /// Push a snapshot with the hosts and routes as they now are.

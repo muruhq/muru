@@ -525,7 +525,7 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
 /// Section 4.3: each TLS listener's own certificate, its form checked.
 /// Whether a store entry is there is the daemon's to check, which knows
 /// its store.
-fn listener_certificates_from(
+pub fn listener_certificates_from(
     document: &muru_config::Document,
 ) -> Result<Vec<(SocketAddr, muru_config::Certificate)>, String> {
     let mut all = Vec::new();

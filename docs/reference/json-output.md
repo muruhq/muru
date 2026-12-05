@@ -119,6 +119,8 @@ $ muructl release show shop@r9 --json
 | `muructl deployment export` | The desired state as a JSON document rather than TOML |
 | `muructl deployment show` | `document` (TOML), with `--effective` also `attributions` and `layers`, and where it came from: `version`, `node`, `time_unix_ms`, `state_version` |
 | `muructl mcp skill status` | How the project's copy of the skill compares: `path`, `state` (`current`, `missing`, `out_of_date`, `edited` or `edited_out_of_date`), `edited`, `version` and `installed_version` |
+| `muructl cert list` | `directory`, the certificate store, and `certificates`, each with `name` (the store entry, empty for files a host or listener names outside the store), `certificate_file`, `key_file`, `names`, `issuer`, `self_signed`, `subject`, `chain` (the subject of each certificate after the first), `not_before_unix` and `not_after_unix` (Unix seconds), `kind` (`managed`, `created`, `added` or `files`), `used_by` (`host NAME`, `listener ADDRESS` and `muructl run`), `expiring` (within thirty days of its expiry, or past it), `expired` and `error` (why it could not be read) |
+| `muructl cert show` | One certificate, as `muructl cert list` gives it |
 | `muructl secret list` | `{"store": ..., "keys": [...]}`; values are never shown |
 | `muructl events` | `{"events": [...]}`, each with `sequence`, `time_unix_ms`, `type`, `subject`, `level`, `message`; with `--follow`, one event per line |
 | `muructl logs` | One line per log line: a release's output as `{"app", "release", "line"}`, the access log (`--access`) as the records it keeps, the edge's and the daemon's own logs (`--edge`, `--daemon`) as `{"app", "release", "line"}` with `app` and `release` empty |

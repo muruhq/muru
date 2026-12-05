@@ -277,6 +277,10 @@ routing snapshot, so no private key is read by the edge itself.
 `muructl host list` and `muructl deployment export` give the `tls` as
 the file wrote it.
 
+`muructl cert` creates, adds, lists and removes the store's entries,
+and `muructl cert list` shows every certificate the daemon serves with
+its expiry: see [Managing certificates](certificates.md).
+
 ### A listener's own certificate
 
 A listener's `tls` is `true`, or a certificate in either form, in the

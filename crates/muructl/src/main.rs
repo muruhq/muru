@@ -297,6 +297,13 @@ enum Command {
         command: admin::SecretCommand,
     },
 
+    /// Manage the certificate store: list what is served and when it
+    /// expires, and create, add and remove certificates named certs:NAME.
+    Cert {
+        #[command(subcommand)]
+        command: admin::CertCommand,
+    },
+
     /// Open the project's application, an application on a daemon, or an
     /// instance's dashboard in the browser on this machine.
     Open(Box<open::OpenArgs>),
@@ -1566,6 +1573,7 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Runtime { command } => runtime.block_on(provision::run(command)),
         Command::Secret { command } => runtime.block_on(admin::secret(command)),
+        Command::Cert { command } => runtime.block_on(admin::cert(command)),
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),
         Command::Render(args) => runtime.block_on(render::render(*args)),

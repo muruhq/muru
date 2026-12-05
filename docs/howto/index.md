@@ -20,6 +20,9 @@ Recipes for specific tasks, assuming you already know the basics. The
   environment Muru builds with uv, and the runtime library.
 - [HTTPS in development](https.md): HTTPS and HTTP/2 with a local
   certificate.
+- [Managing certificates](certificates.md): the certificate store,
+  what is served and when it expires, and certificates for names of
+  your own.
 - [Mounts](mounts.md): several WSGI and ASGI entrypoints in one release,
   by path.
 - [Handing requests between WSGI and ASGI](handoff.md): choosing the
@@ -188,6 +191,7 @@ run-settings
 detours
 interpreters
 https
+certificates
 mounts
 handoff
 grpc

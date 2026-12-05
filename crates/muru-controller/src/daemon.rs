@@ -1250,6 +1250,9 @@ pub struct Info {
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
+    /// Each TLS listener's own certificate, as a reload may change
+    /// them, for what `muructl cert` says uses a certificate.
+    pub listener_certificates: std::sync::RwLock<Vec<(SocketAddr, muru_config::Certificate)>>,
     /// WebSockets open by application and release, from the edge's
     /// metrics as last sampled.
     pub websockets: std::sync::Mutex<HashMap<(String, String), u64>>,
@@ -2771,6 +2774,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
         local_names: settings.local_names,
+        listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
         websockets: std::sync::Mutex::new(HashMap::new()),
         process_figures: crate::processes::Live::default(),
@@ -5075,6 +5079,11 @@ impl Daemon {
         self.listener_limits = settings.listener_limits;
         self.listener_proxies = settings.listener_proxies;
         self.listener_certificates = settings.listener_certificates;
+        *self
+            .info
+            .listener_certificates
+            .write()
+            .expect("listener certificates poisoned") = self.listener_certificates.clone();
         self.client_rules = settings.client_rules;
         self.clients = clients;
 

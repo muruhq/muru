@@ -6,15 +6,19 @@
 //! certificate, which Muru issues itself: by the local mkcert authority
 //! when there is one and self-signed otherwise, for `localhost`,
 //! `127.0.0.1`, `::1` and the names each user of the store asks for.
+//! The other entries are the user's (issue 1196): `created` ones, which
+//! Muru issued for the names given, and `added` ones, copied in, which
+//! Muru never rewrites.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use muru_proto::admin::v1 as pb;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
@@ -50,6 +54,10 @@ const LOCK_FILE: &str = ".lock";
 pub enum Kind {
     /// The development certificate, which Muru issues and reissues.
     Managed,
+    /// A certificate Muru issued once for the names it was given.
+    Created,
+    /// A certificate copied into the store, which Muru never rewrites.
+    Added,
 }
 
 impl Kind {
@@ -57,6 +65,8 @@ impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::Managed => "managed",
+            Kind::Created => "created",
+            Kind::Added => "added",
         }
     }
 }
@@ -223,9 +233,233 @@ impl Store {
     }
 
     /// The kind of the entry `name`, or none when the store has no such
-    /// entry.
+    /// entry. A pair of files put in the directory by hand has no
+    /// record, and counts as added.
     pub fn kind(&self, name: &str) -> Option<Kind> {
-        self.record(name).map(|record| record.kind)
+        let (chain, key) = self.pair(name);
+
+        if !chain.is_file() || !key.is_file() {
+            return None;
+        }
+
+        if name == MANAGED {
+            return Some(Kind::Managed);
+        }
+
+        Some(
+            self.record(name)
+                .map(|record| record.kind)
+                .filter(|kind| *kind != Kind::Managed)
+                .unwrap_or(Kind::Added),
+        )
+    }
+
+    /// The names of the store's entries, in order.
+    pub fn entries(&self) -> Vec<String> {
+        let Ok(read) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+
+        let mut names: Vec<String> = read
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter_map(|file| {
+                let name = file.strip_suffix(".pem")?;
+                (!name.ends_with("-key")).then(|| name.to_owned())
+            })
+            .filter(|name| self.kind(name).is_some())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Issue the entry `name` for the names given, by the mkcert
+    /// authority when there is one and self-signed otherwise. An entry
+    /// that was created is issued again; one that was added is left.
+    pub fn create(&self, name: &str, asked: &[String]) -> anyhow::Result<Authority> {
+        let authority = mkcert_root().map_or(Authority::SelfSigned, Authority::Mkcert);
+        self.create_by(name, asked, &authority)?;
+        Ok(authority)
+    }
+
+    fn create_by(&self, name: &str, asked: &[String], authority: &Authority) -> anyhow::Result<()> {
+        self.own_name(name)?;
+        anyhow::ensure!(
+            !asked.is_empty(),
+            "a certificate needs a name to cover: give --name"
+        );
+        let mut wanted = Vec::new();
+
+        for name in asked {
+            let name = host_name(name)?;
+
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
+        }
+
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        let _lock = self.lock()?;
+        anyhow::ensure!(
+            self.kind(name) != Some(Kind::Added),
+            "the certificate {name} was added, not created; remove it first"
+        );
+        let (certificate_pem, key_pem) = generate(&wanted, authority)?;
+        self.write(name, Kind::Created, &certificate_pem, &key_pem)
+    }
+
+    /// Copy a certificate and its key into the store as the entry
+    /// `name`, checked to go together. An entry that was added is
+    /// replaced; one that was created is left.
+    pub fn add(&self, name: &str, certificate_pem: &str, key_pem: &str) -> anyhow::Result<()> {
+        self.own_name(name)?;
+        let (chain, key) = muru_edge::tls::parse_pem(certificate_pem, key_pem)?;
+        muru_edge::tls::certified_key(chain, key)
+            .context("the certificate and the key do not go together")?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        let _lock = self.lock()?;
+        anyhow::ensure!(
+            self.kind(name) != Some(Kind::Created),
+            "the certificate {name} was created, not added; remove it first"
+        );
+        self.write(name, Kind::Added, certificate_pem, key_pem)
+    }
+
+    /// Remove the entry `name`. Whether anything names it is the
+    /// caller's to check.
+    pub fn remove(&self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            muru_config::valid_certificate_name(name) && self.kind(name).is_some(),
+            "the certificate store {} has no certificate {name}",
+            self.dir.display()
+        );
+        let _lock = self.lock()?;
+        let (certificate, key) = self.pair(name);
+
+        for path in [certificate, key, self.record_path(name)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// A name an entry of the user's may have.
+    fn own_name(&self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            muru_config::valid_certificate_name(name),
+            "{name:?} is not a certificate name: lower-case letters, digits, hyphens and dots, \
+             not ending -key"
+        );
+        anyhow::ensure!(
+            name != MANAGED,
+            "{MANAGED} is the development certificate, which Muru issues itself"
+        );
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        name: &str,
+        kind: Kind,
+        certificate_pem: &str,
+        key_pem: &str,
+    ) -> anyhow::Result<()> {
+        let (certificate, key) = self.pair(name);
+        muru_common::files::write_whole_with_mode(&key, key_pem, 0o600)
+            .with_context(|| format!("writing {}", key.display()))?;
+        muru_common::files::write_whole(&certificate, certificate_pem)
+            .with_context(|| format!("writing {}", certificate.display()))?;
+
+        self.write_record(
+            name,
+            &Record {
+                kind,
+                asked: BTreeMap::new(),
+            },
+        )
+    }
+
+    /// Every certificate there is to see: the store's entries, then the
+    /// files that `uses` name outside it, each with what uses it. The
+    /// development certificate of a user's store is also `muructl run`'s.
+    pub fn list(&self, uses: &[Use], system: bool) -> Vec<pb::CertificateInfo> {
+        let mut all = Vec::new();
+        let mut entries = self.entries();
+
+        // An entry that is named and not there is listed with why, as
+        // the development certificate is before it is first issued.
+
+        for used in uses {
+            if let Some(name) = used.certificate.entry()
+                && !entries.iter().any(|entry| entry == name)
+            {
+                entries.push(name.to_owned());
+            }
+        }
+
+        for name in entries {
+            let (certificate, key) = self.pair(&name);
+
+            let mut used_by: Vec<String> = uses
+                .iter()
+                .filter(|used| used.certificate.entry() == Some(name.as_str()))
+                .map(|used| used.subject.clone())
+                .collect();
+
+            if name == MANAGED && !system {
+                used_by.push("muructl run".to_owned());
+            }
+
+            let kind = self.kind(&name);
+            let mut info = described(&certificate);
+
+            if kind.is_none() {
+                info.error = if name == MANAGED {
+                    "not issued yet".to_owned()
+                } else {
+                    "not in the store".to_owned()
+                };
+            }
+
+            all.push(pb::CertificateInfo {
+                name,
+                key_file: key.display().to_string(),
+                kind: kind.map_or("", Kind::as_str).to_owned(),
+                used_by,
+                ..info
+            });
+        }
+
+        for used in uses {
+            let muru_config::Certificate::Files(files) = &used.certificate else {
+                continue;
+            };
+
+            if let Some(listed) = all.iter_mut().find(|listed: &&mut pb::CertificateInfo| {
+                listed.name.is_empty()
+                    && listed.certificate_file == files.certificate
+                    && listed.key_file == files.key
+            }) {
+                listed.used_by.push(used.subject.clone());
+                continue;
+            }
+
+            all.push(pb::CertificateInfo {
+                key_file: files.key.clone(),
+                kind: "files".to_owned(),
+                used_by: vec![used.subject.clone()],
+                ..described(Path::new(&files.certificate))
+            });
+        }
+
+        all
     }
 
     /// The development certificate for its own names and those `asked`
@@ -276,7 +510,7 @@ impl Store {
             && wanted.iter().all(|name| existing.names.contains(name))
         {
             if stale {
-                self.write_record(&record)?;
+                self.write_record(MANAGED, &record)?;
             }
 
             return Ok(Managed {
@@ -314,7 +548,7 @@ impl Store {
             .with_context(|| format!("writing {}", key.display()))?;
         muru_common::files::write_whole(&certificate, certificate_pem)
             .with_context(|| format!("writing {}", certificate.display()))?;
-        self.write_record(&record)?;
+        self.write_record(MANAGED, &record)?;
 
         Ok(Managed {
             certificate,
@@ -325,8 +559,8 @@ impl Store {
         })
     }
 
-    fn write_record(&self, record: &Record) -> anyhow::Result<()> {
-        let path = self.record_path(MANAGED);
+    fn write_record(&self, name: &str, record: &Record) -> anyhow::Result<()> {
+        let path = self.record_path(name);
         let text = toml::to_string(record).context("writing the certificate's record")?;
         muru_common::files::write_whole(&path, text)
             .with_context(|| format!("writing {}", path.display()))
@@ -432,18 +666,7 @@ fn names(asked: &[String]) -> anyhow::Result<Vec<String>> {
         .collect();
 
     for name in asked {
-        let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
-        anyhow::ensure!(!name.is_empty(), "a certificate needs a host name");
-        anyhow::ensure!(
-            name.parse::<IpAddr>().is_ok()
-                || name.split('.').all(|label| {
-                    !label.is_empty()
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'*')
-                }),
-            "{name:?} is not a host name or address"
-        );
+        let name = host_name(name)?;
 
         if !names.contains(&name) {
             names.push(name);
@@ -451,6 +674,149 @@ fn names(asked: &[String]) -> anyhow::Result<Vec<String>> {
     }
 
     Ok(names)
+}
+
+/// A name a certificate may cover, as it is written into one.
+fn host_name(name: &str) -> anyhow::Result<String> {
+    let name = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    anyhow::ensure!(!name.is_empty(), "a certificate needs a host name");
+    anyhow::ensure!(
+        name.parse::<IpAddr>().is_ok()
+            || name.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'*')
+            }),
+        "{name:?} is not a host name or address"
+    );
+    Ok(name)
+}
+
+/// Something that names a certificate: a host or a listener.
+#[derive(Debug, Clone)]
+pub struct Use {
+    /// What it is, as reports name it: `host NAME` or `listener ADDR`.
+    pub subject: String,
+    /// The certificate it names.
+    pub certificate: muru_config::Certificate,
+}
+
+/// What names a certificate among the hosts and the listeners.
+pub fn uses(
+    hosts: &[(String, muru_config::Host)],
+    listeners: &[(SocketAddr, muru_config::Certificate)],
+) -> Vec<Use> {
+    let of_hosts = hosts.iter().filter_map(|(name, host)| {
+        Some(Use {
+            subject: format!("host {name}"),
+            certificate: host.tls.clone()?,
+        })
+    });
+
+    let of_listeners = listeners.iter().map(|(address, certificate)| Use {
+        subject: format!("listener {address}"),
+        certificate: certificate.clone(),
+    });
+
+    of_hosts.chain(of_listeners).collect()
+}
+
+/// The uses that name the store entry `name`, as a sentence lists them.
+pub fn named_by(uses: &[Use], name: &str) -> Option<String> {
+    let subjects: Vec<&str> = uses
+        .iter()
+        .filter(|used| used.certificate.entry() == Some(name))
+        .map(|used| used.subject.as_str())
+        .collect();
+
+    match subjects.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [most @ .., last] => Some(format!("{} and {last}", most.join(", "))),
+    }
+}
+
+/// What the certificate file says of itself, with why when it cannot be
+/// read.
+fn described(certificate: &Path) -> pb::CertificateInfo {
+    let mut info = pb::CertificateInfo {
+        certificate_file: certificate.display().to_string(),
+        ..pb::CertificateInfo::default()
+    };
+
+    let pem = match std::fs::read(certificate) {
+        Ok(pem) => pem,
+        Err(error) => {
+            info.error = format!("reading {}: {error}", certificate.display());
+            return info;
+        }
+    };
+
+    let mut leaf = true;
+
+    for block in x509_parser::pem::Pem::iter_from_buffer(&pem) {
+        let parsed = block.map_err(|error| error.to_string()).and_then(|block| {
+            let cert = block.parse_x509().map_err(|error| error.to_string())?;
+
+            if !leaf {
+                info.chain.push(cert.subject().to_string());
+                return Ok(());
+            }
+
+            let validity = cert.validity();
+            let not_after = validity.not_after.timestamp();
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            info.names = covered(&cert);
+            info.subject = cert.subject().to_string();
+            info.issuer = cert.issuer().to_string();
+            info.self_signed = cert.issuer().as_raw() == cert.subject().as_raw();
+            info.not_before_unix = validity.not_before.timestamp();
+            info.not_after_unix = not_after;
+            info.expired = not_after <= now;
+            info.expiring = not_after - now < RENEW_BEFORE.whole_seconds();
+            Ok(())
+        });
+
+        if let Err(error) = parsed {
+            info.error = format!("{} is not a certificate: {error}", certificate.display());
+            return info;
+        }
+
+        leaf = false;
+    }
+
+    if leaf {
+        info.error = format!("{} holds no certificate", certificate.display());
+    }
+
+    info
+}
+
+/// The names and addresses a certificate covers.
+fn covered(cert: &x509_parser::certificate::X509Certificate<'_>) -> Vec<String> {
+    let Ok(Some(alternative)) = cert.subject_alternative_name() else {
+        return Vec::new();
+    };
+
+    alternative
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
+            GeneralName::IPAddress(bytes) => match bytes.len() {
+                4 => <[u8; 4]>::try_from(*bytes)
+                    .ok()
+                    .map(|octets| IpAddr::from(octets).to_string()),
+                16 => <[u8; 16]>::try_from(*bytes)
+                    .ok()
+                    .map(|octets| IpAddr::from(octets).to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// What the certificate there is.
@@ -472,26 +838,8 @@ fn inspect(certificate: &Path, key: &Path, authority: &Authority) -> Option<Exis
     let not_after =
         OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp()).ok()?;
 
-    let names: Vec<String> = cert
-        .subject_alternative_name()
-        .ok()??
-        .value
-        .general_names
-        .iter()
-        .filter_map(|name| match name {
-            GeneralName::DNSName(dns) => Some(dns.to_ascii_lowercase()),
-            GeneralName::IPAddress(bytes) => match bytes.len() {
-                4 => <[u8; 4]>::try_from(*bytes)
-                    .ok()
-                    .map(|octets| IpAddr::from(octets).to_string()),
-                16 => <[u8; 16]>::try_from(*bytes)
-                    .ok()
-                    .map(|octets| IpAddr::from(octets).to_string()),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    cert.subject_alternative_name().ok()??;
+    let names = covered(&cert);
 
     let signed_by_current = match authority {
         Authority::SelfSigned => cert.issuer().as_raw() == cert.subject().as_raw(),
@@ -669,6 +1017,103 @@ mod tests {
             store.files(&files, true).expect("as given").0,
             PathBuf::from("/etc/tls/a.pem")
         );
+        remove(&store);
+    }
+
+    #[test]
+    fn entries_are_created_added_listed_and_removed() {
+        let store = store("entries");
+        let none = Authority::SelfSigned;
+        let asked = ["Shop.test".to_owned(), "*.shop.test".to_owned()];
+
+        // The reserved name and a name with no names are refused.
+
+        assert!(store.create_by(MANAGED, &asked, &none).is_err());
+        assert!(store.create_by("shop-test", &[], &none).is_err());
+        assert!(store.create_by("Shop", &asked, &none).is_err());
+        store
+            .create_by("shop-test", &asked, &none)
+            .expect("created");
+        assert_eq!(store.kind("shop-test"), Some(Kind::Created));
+
+        // A pair is added when it goes together, never over a created
+        // entry, and a created entry is never issued over an added one.
+
+        let (chain, key) = store.pair("shop-test");
+        let chain_pem = std::fs::read_to_string(&chain).expect("chain");
+        let key_pem = std::fs::read_to_string(&key).expect("key");
+        assert!(store.add("shop-test", &chain_pem, &key_pem).is_err());
+        assert!(store.add(MANAGED, &chain_pem, &key_pem).is_err());
+        let (_, other_key) = generate(&asked, &none).expect("another");
+        assert!(store.add("copy", &chain_pem, &other_key).is_err());
+        store.add("copy", &chain_pem, &key_pem).expect("added");
+        store
+            .add("copy", &chain_pem, &key_pem)
+            .expect("added again");
+        assert_eq!(store.kind("copy"), Some(Kind::Added));
+        assert!(store.create_by("copy", &asked, &none).is_err());
+        asking(&store, &[], &none, 0);
+        assert_eq!(store.entries(), ["copy", "localhost", "shop-test"]);
+
+        // The list says what names each, with files outside the store
+        // and an entry that is named and not there.
+
+        let entry = |name: &str| muru_config::Certificate::Store(format!("certs:{name}"));
+        let host = |name: &str, certificate: muru_config::Certificate| {
+            let host = muru_config::Host {
+                tls: Some(certificate),
+                ..muru_config::Host::default()
+            };
+            (name.to_owned(), host)
+        };
+
+        let files = muru_config::Certificate::Files(muru_config::HostTls {
+            certificate: chain.display().to_string(),
+            key: key.display().to_string(),
+        });
+        let listener: SocketAddr = "127.0.0.1:8443".parse().expect("address");
+
+        let uses = uses(
+            &[
+                host("shop", entry("shop-test")),
+                host("gone", entry("missing")),
+                host("files", files),
+            ],
+            &[(listener, entry("shop-test"))],
+        );
+        let listed = store.list(&uses, false);
+
+        let row = |name: &str| {
+            listed
+                .iter()
+                .find(|listed| listed.name == name)
+                .expect("listed")
+        };
+        assert_eq!(row("shop-test").kind, "created");
+        assert_eq!(row("shop-test").names, ["shop.test", "*.shop.test"]);
+        assert!(row("shop-test").self_signed && !row("shop-test").expiring);
+        assert_eq!(
+            row("shop-test").used_by,
+            ["host shop", "listener 127.0.0.1:8443"]
+        );
+        assert_eq!(row("localhost").used_by, ["muructl run"]);
+        assert!(store.list(&uses, true)[1].used_by.is_empty());
+        assert_eq!(row("missing").error, "not in the store");
+        assert_eq!(row("").kind, "files");
+        assert_eq!(row("").used_by, ["host files"]);
+        assert_eq!(
+            named_by(&uses, "shop-test").as_deref(),
+            Some("host shop and listener 127.0.0.1:8443")
+        );
+        assert_eq!(named_by(&uses, "copy"), None);
+
+        // Removing takes the files and the record; the development
+        // certificate may go too.
+
+        store.remove("copy").expect("removed");
+        store.remove(MANAGED).expect("removed");
+        assert!(store.remove("copy").is_err());
+        assert_eq!(store.entries(), ["shop-test"]);
         remove(&store);
     }
 

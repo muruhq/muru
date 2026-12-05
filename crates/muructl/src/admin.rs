@@ -454,7 +454,7 @@ pub fn reached_instance() -> Option<&'static str> {
 /// nowhere else. Each refuses an instance that is not on this machine,
 /// through [`require_local`]; every other command goes through the admin
 /// API and works on any endpoint.
-pub const LOCAL_ONLY: [&str; 8] = [
+pub const LOCAL_ONLY: [&str; 9] = [
     "open",
     "instance prune",
     "instance list --orphans and --ports",
@@ -463,6 +463,7 @@ pub const LOCAL_ONLY: [&str; 8] = [
     "the logs commands on files",
     "cache",
     "secret",
+    "cert",
 ];
 
 /// Refuse a local-only command, one of [`LOCAL_ONLY`], for an instance
@@ -5500,6 +5501,484 @@ fn parse_secret_setting(text: &str) -> Result<(String, String, String, bool), St
     }
 
     Ok((name.to_owned(), store.to_owned(), key.to_owned(), as_file))
+}
+
+/// The certificate subcommands: the certificate store of a daemon, or
+/// of the user when none runs.
+#[derive(Subcommand)]
+pub enum CertCommand {
+    /// List the store's certificates and those the daemon's hosts and
+    /// listeners serve, with their names, expiry and what uses them.
+    List {
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+
+        #[command(flatten)]
+        output: JsonArgs,
+    },
+
+    /// Show one certificate of the store: its names, issuer, chain,
+    /// validity, kind, files and what uses it.
+    Show {
+        /// The certificate, as certs:NAME names it.
+        name: String,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+
+        #[command(flatten)]
+        output: JsonArgs,
+    },
+
+    /// Issue a certificate into the store for the names given, by the
+    /// mkcert authority when there is one and self-signed otherwise.
+    Create {
+        /// The certificate, as certs:NAME will name it.
+        name: String,
+
+        /// A host name or address the certificate covers; may repeat.
+        #[arg(long = "name", value_name = "NAME", required = true)]
+        names: Vec<String>,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+
+    /// Copy a certificate and its key into the store. A certificate an
+    /// ACME client renews in place is better named by its own path,
+    /// since the copy goes stale when the original is renewed.
+    Add {
+        /// The certificate, as certs:NAME will name it.
+        name: String,
+
+        /// The certificate chain, PEM, leaf first.
+        #[arg(long, value_name = "FILE")]
+        certificate: PathBuf,
+
+        /// The private key, PEM.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+
+    /// Remove a certificate from the store. One a host or listener names
+    /// is kept; the development certificate, localhost, is issued again
+    /// when next needed.
+    Remove {
+        /// The certificate.
+        name: String,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
+    },
+}
+
+/// How a certificate command reaches a store: through the daemon whose
+/// store it is, or the files when no daemon runs, with what the state
+/// store and the configuration file say names a certificate.
+enum CertWay {
+    Daemon(Box<muru_proto::admin::v1::admin_client::AdminClient<tonic::transport::Channel>>),
+    Files {
+        store: muru_controller::certs::Store,
+        uses: Vec<muru_controller::certs::Use>,
+        system: bool,
+    },
+}
+
+async fn cert_way(socket: &SocketArgs, files: &DaemonFileArgs) -> anyhow::Result<CertWay> {
+    let locations = daemon_locations(socket, files);
+    require_local("cert", locations.instance.as_deref())?;
+    let path = socket
+        .given_socket()
+        .unwrap_or_else(|| locations.admin_socket());
+
+    if !no_daemon(socket, &path) {
+        let client = client::connect(&client::Endpoint::unix(&path)).await?;
+        return Ok(CertWay::Daemon(Box::new(client)));
+    }
+
+    let store_path = locations.state_store();
+
+    let hosts = if store_path.is_file() {
+        muru_controller::store::Store::open_read_only(&store_path)
+            .with_context(|| format!("opening {}", store_path.display()))?
+            .hosts()?
+    } else {
+        Vec::new()
+    };
+
+    // A configuration file that cannot be read says nothing of the
+    // listeners; the daemon reports it when it starts.
+
+    let listeners = if locations.config.path.is_file() {
+        read_config(&locations.config.path)
+            .ok()
+            .and_then(|document| {
+                muru_controller::settings::listener_certificates_from(&document).ok()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(CertWay::Files {
+        store: muru_controller::certs::Store::in_state(&locations.state.path),
+        uses: muru_controller::certs::uses(&hosts, &listeners),
+        system: locations.mode == muru_controller::locations::Mode::System,
+    })
+}
+
+async fn cert_listing(way: &CertWay) -> anyhow::Result<pb::ListCertificatesResponse> {
+    match way {
+        CertWay::Daemon(client) => Ok((**client)
+            .clone()
+            .list_certificates(pb::ListCertificatesRequest {})
+            .await
+            .map_err(explain)?
+            .into_inner()),
+        CertWay::Files {
+            store,
+            uses,
+            system,
+        } => Ok(pb::ListCertificatesResponse {
+            directory: store.dir().display().to_string(),
+            certificates: store.list(uses, *system),
+        }),
+    }
+}
+
+/// A day, in UTC, as the certificate commands show an expiry.
+fn cert_day(unix: i64) -> String {
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(unix).unwrap_or(0));
+    muru_common::log::full(time)[..10].to_owned()
+}
+
+/// When a certificate expires, marked when that is near or past.
+fn cert_expires(certificate: &pb::CertificateInfo) -> String {
+    if !certificate.error.is_empty() {
+        return "-".to_owned();
+    }
+
+    let day = cert_day(certificate.not_after_unix);
+
+    if certificate.expired {
+        format!("{day} (expired)")
+    } else if certificate.expiring {
+        format!("{day} (expires soon)")
+    } else {
+        day
+    }
+}
+
+/// Who issued a certificate, in a word or two.
+fn cert_issuer(certificate: &pb::CertificateInfo) -> String {
+    if certificate.self_signed {
+        return "self-signed".to_owned();
+    }
+
+    let part = |key: &str| {
+        certificate
+            .issuer
+            .split(", ")
+            .find_map(|part| part.strip_prefix(key))
+    };
+
+    part("CN=")
+        .or_else(|| part("O="))
+        .unwrap_or(&certificate.issuer)
+        .to_owned()
+}
+
+fn cert_list(answer: &pb::ListCertificatesResponse) {
+    println!("certificate store {}", answer.directory);
+
+    if answer.certificates.is_empty() {
+        println!("no certificates");
+        return;
+    }
+
+    let rows: Vec<[String; 6]> = answer
+        .certificates
+        .iter()
+        .map(|certificate| {
+            [
+                if certificate.name.is_empty() {
+                    certificate.certificate_file.clone()
+                } else {
+                    certificate.name.clone()
+                },
+                if certificate.error.is_empty() {
+                    or_dash(&certificate.names.join(",")).to_owned()
+                } else {
+                    format!("({})", certificate.error)
+                },
+                or_dash(&cert_issuer(certificate)).to_owned(),
+                cert_expires(certificate),
+                or_dash(&certificate.kind.clone()).to_owned(),
+                or_dash(&certificate.used_by.join(", ")).to_owned(),
+            ]
+        })
+        .collect();
+
+    let heads = ["NAME", "NAMES", "ISSUER", "EXPIRES", "KIND", "USED BY"];
+    let mut widths = heads.map(str::len);
+
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+
+    let line = |cells: &[String; 6]| {
+        let text: Vec<String> = cells
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect();
+        println!("{}", text.join("  ").trim_end());
+    };
+
+    line(&heads.map(str::to_owned));
+
+    for row in &rows {
+        line(row);
+    }
+}
+
+fn cert_show(certificate: &pb::CertificateInfo) {
+    println!("name         {}", certificate.name);
+    println!("kind         {}", certificate.kind);
+
+    if certificate.error.is_empty() {
+        println!("names        {}", certificate.names.join(", "));
+        println!("subject      {}", certificate.subject);
+
+        if certificate.self_signed {
+            println!("issuer       {} (self-signed)", certificate.issuer);
+        } else {
+            println!("issuer       {}", certificate.issuer);
+        }
+
+        for subject in &certificate.chain {
+            println!("chain        {subject}");
+        }
+
+        println!("valid from   {}", cert_day(certificate.not_before_unix));
+        println!("expires      {}", cert_expires(certificate));
+    } else {
+        println!("error        {}", certificate.error);
+    }
+
+    println!("certificate  {}", certificate.certificate_file);
+    println!("key          {}", certificate.key_file);
+    println!("used by      {}", or_dash(&certificate.used_by.join(", ")));
+}
+
+/// Issue or store an entry, through the daemon or in the files.
+async fn cert_put(
+    way: &CertWay,
+    request: pb::PutCertificateRequest,
+) -> anyhow::Result<pb::PutCertificateResponse> {
+    match way {
+        CertWay::Daemon(client) => Ok((**client)
+            .clone()
+            .put_certificate(request)
+            .await
+            .map_err(explain)?
+            .into_inner()),
+        CertWay::Files {
+            store,
+            uses,
+            system,
+        } => {
+            let authority = if request.certificate_pem.is_empty() {
+                Some(store.create(&request.name, &request.names)?)
+            } else {
+                store.add(&request.name, &request.certificate_pem, &request.key_pem)?;
+                None
+            };
+
+            Ok(pb::PutCertificateResponse {
+                certificate: store
+                    .list(uses, *system)
+                    .into_iter()
+                    .find(|listed| listed.name == request.name),
+                authority: match authority {
+                    Some(muru_controller::certs::Authority::Mkcert(root)) => {
+                        root.display().to_string()
+                    }
+                    _ => String::new(),
+                },
+                notes: Vec::new(),
+            })
+        }
+    }
+}
+
+/// Manage a certificate store.
+pub async fn cert(command: CertCommand) -> anyhow::Result<()> {
+    match command {
+        CertCommand::List {
+            socket,
+            files,
+            output,
+        } => {
+            let answer = cert_listing(&cert_way(&socket, &files).await?).await?;
+
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+                return Ok(());
+            }
+
+            cert_list(&answer);
+        }
+        CertCommand::Show {
+            name,
+            socket,
+            files,
+            output,
+        } => {
+            let answer = cert_listing(&cert_way(&socket, &files).await?).await?;
+
+            let Some(certificate) = answer
+                .certificates
+                .iter()
+                .find(|certificate| certificate.name == name)
+            else {
+                anyhow::bail!(
+                    "the certificate store {} has no certificate {name}",
+                    answer.directory
+                );
+            };
+
+            if output.json {
+                println!("{}", serde_json::to_string_pretty(certificate)?);
+                return Ok(());
+            }
+
+            cert_show(certificate);
+        }
+        CertCommand::Create {
+            name,
+            names,
+            socket,
+            files,
+        } => {
+            let way = cert_way(&socket, &files).await?;
+
+            let answer = cert_put(
+                &way,
+                pb::PutCertificateRequest {
+                    name: name.clone(),
+                    names,
+                    ..pb::PutCertificateRequest::default()
+                },
+            )
+            .await?;
+
+            let covered = answer
+                .certificate
+                .as_ref()
+                .map(|certificate| certificate.names.join(", "))
+                .unwrap_or_default();
+
+            if answer.authority.is_empty() {
+                println!(
+                    "created {name} for {covered}, self-signed; browsers will warn until it is trusted"
+                );
+                println!(
+                    "for a trusted certificate install mkcert (https://mkcert.dev), run mkcert -install and create it again"
+                );
+            } else {
+                println!(
+                    "created {name} for {covered}, issued by the mkcert authority in {}",
+                    answer.authority
+                );
+            }
+
+            for note in &answer.notes {
+                println!("{note}");
+            }
+        }
+        CertCommand::Add {
+            name,
+            certificate,
+            key,
+            socket,
+            files,
+        } => {
+            let certificate_pem = std::fs::read_to_string(&certificate)
+                .with_context(|| format!("reading {}", certificate.display()))?;
+            let key_pem = std::fs::read_to_string(&key)
+                .with_context(|| format!("reading {}", key.display()))?;
+            let way = cert_way(&socket, &files).await?;
+
+            let answer = cert_put(
+                &way,
+                pb::PutCertificateRequest {
+                    name: name.clone(),
+                    certificate_pem,
+                    key_pem,
+                    ..pb::PutCertificateRequest::default()
+                },
+            )
+            .await?;
+
+            println!("added {name}, a copy of {}", certificate.display());
+
+            for note in &answer.notes {
+                println!("{note}");
+            }
+
+            eprintln!(
+                "muru: the copy does not follow the original: for a certificate an ACME client such as certbot renews in place, name its own files in tls = {{ certificate, key }}"
+            );
+        }
+        CertCommand::Remove {
+            name,
+            socket,
+            files,
+        } => {
+            match cert_way(&socket, &files).await? {
+                CertWay::Daemon(mut client) => {
+                    client
+                        .remove_certificate(pb::RemoveCertificateRequest { name: name.clone() })
+                        .await
+                        .map_err(explain)?;
+                }
+                CertWay::Files { store, uses, .. } => {
+                    if let Some(named) = muru_controller::certs::named_by(&uses, &name) {
+                        anyhow::bail!(
+                            "the certificate {name} is named by {named}; name another there first"
+                        );
+                    }
+
+                    store.remove(&name)?;
+                }
+            }
+
+            println!("removed {name}");
+        }
+    }
+
+    Ok(())
 }
 
 /// The secret subcommands (section 10.8): the file stores the daemon's
