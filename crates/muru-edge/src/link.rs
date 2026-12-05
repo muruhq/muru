@@ -1790,6 +1790,8 @@ pub(crate) fn failing<'a>(
     Failing {
         request_id: context.request_id,
         max_body_size: context.limits.max_body_size,
+        body_cap: context.limits.body_cap_note(),
+        deadline_cap: context.limits.deadline_cap_note(),
         negotiation: Negotiation::from_headers(&parts.headers, context.development),
         occasions: context.occasions,
         version: parts.version,
@@ -2000,6 +2002,8 @@ async fn handle_inner(
     let failing = Failing {
         request_id: context.request_id,
         max_body_size: limits.max_body_size,
+        body_cap: limits.body_cap_note(),
+        deadline_cap: limits.deadline_cap_note(),
         negotiation: Negotiation::from_headers(&parts.headers, context.development),
         occasions: context.occasions,
         version: parts.version,
@@ -2362,11 +2366,7 @@ async fn handle_inner(
 
                         back.give_reader(None);
                         back.abort_request();
-                        return failing.respond(Problem::new(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "deadline",
-                            "The application did not respond within the request deadline.",
-                        ));
+                        return failing.respond(failing.past_deadline("application"));
                     }
                 };
 
@@ -3064,6 +3064,10 @@ async fn read_drained(reader: &mut Reader) -> io::Result<Option<frame::Frame>> {
 pub(crate) struct Failing<'a> {
     request_id: &'a str,
     max_body_size: u64,
+    /// What the 413 and the 504 say of a cap that lowered the limit
+    /// (section 4.6); empty where none did.
+    body_cap: String,
+    deadline_cap: String,
     negotiation: Negotiation,
     /// What the run was told about the traceback page's seasonal themes.
     occasions: crate::occasions::Setting,
@@ -3140,13 +3144,26 @@ impl Failing<'_> {
         close_after(self.respond(problem), self.version)
     }
 
+    /// The 504 of a request past its deadline, naming a cap that
+    /// lowered it.
+    pub(crate) fn past_deadline(&self, what: &str) -> Problem {
+        Problem::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "deadline",
+            format!(
+                "The {what} did not respond within the request deadline.{}",
+                self.deadline_cap
+            ),
+        )
+    }
+
     pub(crate) fn too_large(&self) -> Response<ResponseBody> {
         self.close(Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "body_too_large",
             format!(
-                "The request body is larger than max_body_size allows ({} bytes).",
-                self.max_body_size
+                "The request body is larger than max_body_size allows ({} bytes).{}",
+                self.max_body_size, self.body_cap
             ),
         ))
     }

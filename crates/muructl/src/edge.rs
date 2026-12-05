@@ -160,6 +160,8 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             groups: Vec::new(),
             mounts: Vec::new(),
             static_dirs: Vec::new(),
+            requests: Vec::new(),
+            asked: muru_edge::RequestLimits::default(),
             accel_redirect: false,
             cgi_local_redirect: false,
             grpc_web_origins: Vec::new(),
@@ -261,9 +263,7 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
     // route's own included (section 4.6).
 
     if outcome.is_ok() {
-        let grace = routed
-            .current()
-            .longest_deadline(limits.current().request_deadline);
+        let grace = routed.current().longest_deadline(&limits.current());
         muru_common::muru_eprintln!("edge draining (pid {})", std::process::id());
 
         if !drainer.drain(grace).await {

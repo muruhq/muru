@@ -115,6 +115,9 @@ Recipes for specific tasks, assuming you already know the basics. The
 
 - [Worker groups](worker-groups.md): separate processes and threads for
   parts of an application.
+- [Settings for some requests](request-settings.md): body size,
+  timeouts, uploads, compression and headers by path, method, host or
+  client class.
 - [Scaling](scaling.md): workers added and drained with demand, and the
   node's budget.
 - [Timeouts](timeouts.md): what stops a request, or replaces a worker,
@@ -226,6 +229,7 @@ services
 compression
 connections
 worker-groups
+request-settings
 scaling
 timeouts
 recycling

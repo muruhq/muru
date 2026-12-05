@@ -22,7 +22,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[metrics]` | daemon file | the internal address `/metrics` is served on (`listen`), none by default |
 | `[dashboard]` | daemon file | the loopback address the dashboard and JSON gateway are served on (`listen`), none by default |
 | `[overlay_webhook]` | daemon file | the address of the overlays' signed webhook (`listen`) and its key (`secret` or `secret_file`), none by default |
-| `[limits]` | global, host, route, mount, group | request limits and timeouts |
+| `[limits]` | global, host, application, route | the caps on a request's limits and timeouts, and the node's connection limits |
 | `[logging.access]`, `[logging.apps]`, `[logging.python]` | global, application, release | sinks, formats, rotation, Python defaults |
 | `[shutdown]` | daemon file | what SIGTERM means (`on_sigterm`), the delay the edge keeps accepting for and the budget the whole shutdown fits (section 13.3) |
 | `[[events.sink]]` | daemon file | event sinks |
@@ -79,12 +79,15 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | memory.measure, soft_limit, soft_for, reclaim_first, hard_limit, check_interval, malloc_arena_max, allocator | group | uss, off, 2m, true, off, 5s, unset, system | 7.7 |
 | memory.soft_limit, soft_for, hard_limit | managed server release, service | off, 2m, off | 7.7, 9.9, 9.17 |
 | timeouts (soft_timeout, hard_timeout, hard_drain_grace, shutdown_timeout, websocket_drain_grace, exit_grace, loop_stall_timeout, gil_stall_timeout, start_timeout, idle_timeout) | release, group, except shutdown_timeout, websocket_drain_grace and exit_grace, which are the release's | off, off, 10s, 5s, 0s, 2s, 10s, 30s, 120s, 60s | 7.6 |
-| timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | host, release, group, route | 5s, 300s, 60s, 60s, from `[limits]` | 4.6 |
+| timeouts (queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout) | asked by a release and a requests rule; a group asks queue_timeout alone | 5s, 60s, 60s, 60s | 4.6 |
 | response.flush, coalesce_min_bytes, coalesce_max_delay, first_block | release, route | coalesce, 16KiB, 10ms, immediate | 5.4 |
-| max_body_size | `[limits]`, host, release, group, mount, route | 10MB | 4.6 |
+| max_body_size | asked by a release and a requests rule | 10MB | 4.6 |
+| websocket_max_message_size | asked by a release and a requests rule | 1MB | 4.18 |
+| limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout, websocket_max_message_size): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--websocket-max-message-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m, 64MB | 4.6 |
+| requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
 | buffer_body, chunked_body, buffer_response | route and wider | off, buffer, on | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |
-| upload, max_file_size, max_files, hash, precheck, spool_quota | route (spool_quota also in the daemon's [limits], for every application together) | off, unlimited, 100 (at most 500), [sha256], false, 10GB per application (none for the node) | 4.11 |
+| upload, max_file_size, max_files, hash, precheck, spool_quota | route, and all but spool_quota a requests rule (spool_quota also in the daemon's [limits], for every application together, and `--spool-quota` of serve and run, 1GB) | off, unlimited, 100 (at most 500), [sha256], false, 10GB per application (none for the node) | 4.11 |
 | static (directory or release_path), index, fallback, listing, case (strict by default), cache, follow_symlinks, stat_cache | route | none | 4.9 |
 | sendfile_roots (paths, or `media:` with an optional directory), sendfile_header | release, mount, upstream | the media part, none | 4.9 |
 | rate_limits | host, route | none | 4.15 |
@@ -106,25 +109,25 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | rotate (size, every, keep, compress, naming), reopen_on_rename | log sinks | daily, 14, zstd, built-in; reopen_on_rename true (checked every 5 s and at start, under the daemon) | 11.3 |
 | on_overflow, output_queue (every release's log relay, a managed server instance's too) | `[logs]` | drop_oldest, 1MB | 11.3 |
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
-| compression (enabled, encodings, min_size, types, level) | global, host, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
+| compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
 | decompress_requests | route | false | 4.17 |
 | max_connections, max_connections_per_client, keep_alive_timeout, keep_alive_timeout_proxy, max_requests_per_connection, `http2.*` | `[limits]`, a listener's `limits` | see 4.18 | 4.18 |
 | high_water, min_idle_timeout, overload_reserve, `websocket.*` | listener, mount | see 4.18 | 4.18 |
 | auth (app or upstream, path, timeout, copy_headers, cache) | route | none | 4.16 |
 | upstream (route target), fallback.upstream, traffic.split upstream:NAME | route | none | 4.13 |
 | addresses, protocol, tls (ca, server_name, verify), health (path, interval, timeout, unhealthy_after, healthy_after, eject_after, eject_for), trust_muru_headers, connect_timeout | upstream | required, http1, none, none (ejection after 3 failures for 30s), false, 5s | 4.13 |
-| request_headers (remove, set), response_headers (remove, set, add) | host, route, overlay route | none | 4.7 |
+| request_headers (remove, set), response_headers (remove, set, add) | host, route, overlay route; response_headers also a requests rule | none | 4.7 |
 | user, group, umask, limits | application | daemon's user, none | 10.9 |
 | data_dir, media_dir, uploads_dir | application | STATE/data/APP, media, uploads (relative ones in data_dir) | 13.8 |
 | data_dir | `[tool.muru.run]`, muru.local.toml `[run]` | runs/NAME-HASH/data in the user state location | 13.8 |
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
 | places.NAME: a default (a place reference or a relative path in the source), or { default, create, mode }, or {} for none | `[tool.muru.places]` | none; create no, mode as the umask leaves it | 4.9 |
-| places.NAME: a path or a place reference, or { path, create, mode }; a relative path is the project's with no `..`, and an absolute one is taken by muru.local.toml, `--place` and `MURU_SERVE_PLACE_NAME` but not by the run and serve tables; the daemon's files take any path, a relative one from the file's directory | `[tool.muru.run.places]`, muru.local.toml `[places]`, `--place`; `[tool.muru.serve.places]`, `MURU_SERVE_PLACE_NAME`, `--place`; `[app.NAME.places]`; the daemon's `[places]` | the declaration's default | 13.8 |
+| places.NAME: a path or a place reference, or { path, create, mode }; a relative path is the project's with no `..`, and an absolute one is taken by muru.local.toml, the serve file, `--place` and `MURU_SERVE_PLACE_NAME` but not by the run and serve tables; the daemon's files take any path, a relative one from the file's directory | `[tool.muru.run.places]`, muru.local.toml `[places]`, `--place`; `[tool.muru.serve.places]`, the serve file's `[places]`, `MURU_SERVE_PLACE_NAME`, `--place`; `[app.NAME.places]`; the daemon's `[places]` | the declaration's default | 13.8 |
 | env values with place = 'NAME' or 'NAME:SUBDIR' | wherever an env table is | none | 8.7 |
 | env values with template = 'TEXT', where `${place:NAME}`, `${env:NAME}` and `${var:NAME}` are replaced and `$$` is a `$` | wherever an env table is | none | 8.7.1 |
 | vars.NAME: a value, a template of `${place:NAME}`, `${var:NAME}` and `$$`, or { default }, or {} for none | `[tool.muru.vars]` | none | 8.7.3 |
-| vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
-| clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
+| vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, the serve file's `[vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
+| clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, the serve file's `[serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | bytecode | release | redirect | 8.2 |
 | commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |

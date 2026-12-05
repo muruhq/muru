@@ -46,6 +46,7 @@ mod serve_scaling;
 mod service;
 mod skill;
 mod source;
+mod statics;
 mod watch;
 
 use std::net::{IpAddr, SocketAddr};
@@ -95,12 +96,13 @@ enum Command {
 
     /// Run one application in a container: configured from the image and the environment, probes and metrics on an admin port, logs on standard output.
     #[command(
-        after_help = "Every setting can also come from the project's [tool.muru.serve] table, or \
-                      an environment variable named MURU_SERVE_ and the flag in upper snake case, \
-                      such as MURU_SERVE_PROCESSES; a flag wins over both, and --print-config \
-                      shows where each came from. --run-dir and --runtime-dir have the \
-                      variable and no key in the table. --config or MURU_SERVE_CONFIG names a project \
-                      settings file to read in place of the one beside the code."
+        after_help = "Every setting can also come from the project's [tool.muru.serve] table, the \
+                      file --config or MURU_SERVE_CONFIG names, or an environment variable named \
+                      MURU_SERVE_ and the flag in upper snake case, such as MURU_SERVE_PROCESSES. \
+                      The file is read over the project's settings, a variable wins over the \
+                      file and a flag over the variable, and --print-config shows where each \
+                      came from. --python, --run-dir and --runtime-dir have the variable and no \
+                      key in a table."
     )]
     Serve(Box<serve::ServeArgs>),
 
@@ -576,8 +578,10 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         release: String::new(),
         sockets: Vec::new(),
         groups: Vec::new(),
+        asked: muru_edge::RequestLimits::default(),
         mounts: Vec::new(),
         static_dirs: Vec::new(),
+        requests: Vec::new(),
         accel_redirect: false,
         cgi_local_redirect: false,
         grpc_web_origins: Vec::new(),
@@ -731,22 +735,36 @@ struct RunArgs {
     #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
     slow: Option<Duration>,
 
-    /// Largest request body accepted, for example 100MB or 512KB (KB, MB
-    /// and GB are powers of 1024). Development runs default to 100MB, and
-    /// 10MB with --allow-public.
+    /// The largest request body the application may ask for, for
+    /// example 1GB or 512KB (KB, MB and GB are powers of 1024): a cap,
+    /// 100MB by default, on the max_body_size of its settings and its
+    /// requests rules. A request has 10MB where the application asks
+    /// for nothing.
     #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
     max_body_size: Option<u64>,
 
-    /// Override a timeout as NAME=DURATION: queue (5s), deadline (300s),
-    /// header_read (30s), body_idle (60s), response_idle (60s),
-    /// keep_alive (20s) or keep_alive_proxy (75s) at the edge; soft
-    /// (off), hard (off), hard_drain_grace (10s), shutdown (5s),
-    /// websocket_drain_grace (0s), exit_grace (2s), loop_stall (10s),
-    /// gil_stall (30s) or start (120s) in the host, which interrupts a
-    /// request that runs past the soft timeout, replaces a worker whose
-    /// request runs past the hard timeout, whose event loop stalls past
-    /// loop_stall, or in which no thread has run Python for gil_stall,
-    /// and kills a worker that has not started within start. Repeatable.
+    /// The largest WebSocket message the application may ask for a
+    /// client to send, for example 256MB: a cap, 64MB by default, on
+    /// the websocket_max_message_size of its settings and its requests
+    /// rules. A socket takes messages of 1MB where the application
+    /// asks for nothing, and is closed with 1009 for a larger one.
+    #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
+    websocket_max_message_size: Option<u64>,
+
+    /// Set a timeout as NAME=DURATION. Four are caps on what the
+    /// application may ask for a request in its settings and its
+    /// requests rules, each with what a request has where nothing is
+    /// asked: queue (30s, and 5s), deadline (10m, and 60s), body_idle
+    /// (5m, and 60s) and response_idle (5m, and 60s). The others are
+    /// values: header_read (30s), keep_alive (20s) or keep_alive_proxy
+    /// (75s) at the edge; soft (off), hard (off), hard_drain_grace
+    /// (10s), shutdown (5s), websocket_drain_grace (0s), exit_grace
+    /// (2s), loop_stall (10s), gil_stall (30s) or start (120s) in the
+    /// host, which interrupts a request that runs past the soft
+    /// timeout, replaces a worker whose request runs past the hard
+    /// timeout, whose event loop stalls past loop_stall, or in which no
+    /// thread has run Python for gil_stall, and kills a worker that has
+    /// not started within start. Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION", value_parser = parse_timeout)]
     timeouts: Vec<(String, Duration)>,
 
@@ -764,6 +782,11 @@ struct RunArgs {
     /// no limit).
     #[arg(long, value_name = "N")]
     max_requests_per_connection: Option<u64>,
+
+    /// The most uploads the edge receives for the application may hold on
+    /// disk at once, for example 2GB (default 1GB).
+    #[arg(long, value_name = "SIZE", value_parser = muru_config::parse_size)]
+    spool_quota: Option<u64>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -926,11 +949,6 @@ struct RunArgs {
     #[arg(long)]
     print_config: bool,
 
-    /// The project settings file muructl serve was given, read in place
-    /// of the one beside the code (section 13.9).
-    #[arg(skip)]
-    settings_file: Option<PathBuf>,
-
     /// Set by `muructl detour run`, whose run has no listener of its own
     /// (section 13.12).
     #[arg(skip)]
@@ -943,10 +961,11 @@ struct RunArgs {
 
     /// A directory of the application's own files the edge serves under
     /// a path prefix, as PREFIX=DIR, with DIR source:SUBDIR or relative
-    /// for a directory in the project, static: or media:, over the
-    /// [[tool.muru.static]] entries by prefix. Repeatable.
-    #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = parse_static_setting)]
-    static_dirs: Vec<(String, String)>,
+    /// for a directory in the project, static:, media: or an absolute
+    /// path, over the [[static]] entries of muru.local.toml and the
+    /// project by prefix. Repeatable.
+    #[arg(long = "static", value_name = "PREFIX=DIR", value_parser = statics::parse_short)]
+    static_dirs: Vec<muru_config::StaticDir>,
 
     /// Start a new release when a watched source file changes: the
     /// default in development mode, so this turns it back on over a run
@@ -1943,11 +1962,7 @@ pub(crate) fn parse_timeout(text: &str) -> Result<(String, Duration), String> {
 pub(crate) fn apply_timeouts(limits: &mut muru_edge::Limits, timeouts: &[(String, Duration)]) {
     for (name, duration) in timeouts {
         match name.as_str() {
-            "queue" => limits.queue_timeout = *duration,
-            "deadline" => limits.request_deadline = *duration,
             "header_read" => limits.header_read_timeout = *duration,
-            "body_idle" => limits.body_idle_timeout = *duration,
-            "response_idle" => limits.response_idle_timeout = *duration,
             "keep_alive" => limits.keep_alive_timeout = *duration,
             "keep_alive_proxy" => limits.keep_alive_timeout_proxy = *duration,
             _ => {}
@@ -2203,6 +2218,22 @@ pub(crate) struct HostTimeouts {
     pub start: Duration,
 }
 
+/// How long a request may wait for one of a group's workers (section
+/// 4.6), when its `timeouts` table says: the one limit on a request that
+/// is a group's.
+fn group_queue_timeout(group: &muru_config::Group) -> Result<Option<Duration>, String> {
+    let timeouts = muru_config::RequestTimeouts {
+        queue_timeout: group
+            .timeouts
+            .as_ref()
+            .and_then(|timeouts| timeouts.queue_timeout.clone()),
+        ..Default::default()
+    };
+
+    muru_config::check_request_limits(None, Some(&timeouts), None)
+        .map(|settings| settings.queue_timeout)
+}
+
 /// The limits a table sets on the requests it serves (section 4.6), as
 /// the edge takes them.
 fn served_limits(settings: &muru_config::RequestLimitSettings) -> muru_edge::RequestLimits {
@@ -2212,6 +2243,7 @@ fn served_limits(settings: &muru_config::RequestLimitSettings) -> muru_edge::Req
         request_deadline: settings.request_deadline,
         body_idle_timeout: settings.body_idle_timeout,
         response_idle_timeout: settings.response_idle_timeout,
+        websocket_max_message_size: settings.websocket_max_message_size,
     }
 }
 
@@ -2380,27 +2412,157 @@ fn group_memory(
     }
 }
 
-/// Largest request body in development (section 13.1, ADR 0008).
-const DEVELOPMENT_MAX_BODY_SIZE: u64 = 100 * 1024 * 1024;
+/// The caps on what the application may ask for a request (section
+/// 4.6, ADR 0110), with where each was raised or lowered from the
+/// built-in cap: `[run.limits]` in muru.local.toml, and over it
+/// `--max-body-size` and the four request timeouts of `--timeout`,
+/// which under `muructl serve` carry the serve file's `[serve.limits]`
+/// and the variables too.
+pub(crate) fn request_caps(
+    args: &RunArgs,
+    resolved: &Resolved,
+) -> (
+    muru_edge::RequestValues,
+    [Option<&'static str>; muru_controller::caps::COUNT],
+) {
+    let mut caps = muru_edge::RequestValues::CAPS;
+    let mut from = [None; muru_controller::caps::COUNT];
+    let local = &resolved.serving.caps;
 
-/// The run's limits: the defaults, with the project table's own limits
-/// on a request over them (section 4.6), and the flags over those.
+    if let Some(size) = local.max_body_size {
+        caps.max_body_size = size;
+        from[0] = Some("[run.limits]");
+    }
+
+    for (index, value, field) in [
+        (1, local.queue_timeout, &mut caps.queue_timeout),
+        (2, local.request_deadline, &mut caps.request_deadline),
+        (3, local.body_idle_timeout, &mut caps.body_idle_timeout),
+        (
+            4,
+            local.response_idle_timeout,
+            &mut caps.response_idle_timeout,
+        ),
+    ] {
+        if let Some(duration) = value {
+            *field = duration;
+            from[index] = Some("[run.limits]");
+        }
+    }
+
+    if let Some(size) = local.websocket_max_message_size {
+        caps.websocket_max_message_size = size;
+        from[5] = Some("[run.limits]");
+    }
+
+    if let Some(size) = args.max_body_size {
+        caps.max_body_size = size;
+        from[0] = Some("--max-body-size");
+    }
+
+    if let Some(size) = args.websocket_max_message_size {
+        caps.websocket_max_message_size = size;
+        from[5] = Some("--websocket-max-message-size");
+    }
+
+    for (name, duration) in &args.timeouts {
+        let (index, field) = match name.as_str() {
+            "queue" => (1, &mut caps.queue_timeout),
+            "deadline" => (2, &mut caps.request_deadline),
+            "body_idle" => (3, &mut caps.body_idle_timeout),
+            "response_idle" => (4, &mut caps.response_idle_timeout),
+            _ => continue,
+        };
+
+        *field = *duration;
+        from[index] = Some("--timeout");
+    }
+
+    (caps, from)
+}
+
+/// How a run or a serve raises each of the five caps, as a message
+/// that says a request was lowered names it.
+pub(crate) fn cap_options(serve: bool) -> [String; muru_controller::caps::COUNT] {
+    let options = [
+        "--max-body-size",
+        "--timeout queue=",
+        "--timeout deadline=",
+        "--timeout body_idle=",
+        "--timeout response_idle=",
+        "--websocket-max-message-size",
+    ];
+    let keys = [
+        "max_body_size",
+        "queue_timeout",
+        "request_deadline",
+        "body_idle_timeout",
+        "response_idle_timeout",
+        "websocket_max_message_size",
+    ];
+
+    let table = if serve {
+        "[serve.limits] of the serve file"
+    } else {
+        "[run.limits] of muru.local.toml"
+    };
+
+    std::array::from_fn(|index| {
+        format!(
+            "raise it with {}, or {} in {table}",
+            options[index], keys[index]
+        )
+    })
+}
+
+/// What the project asks for a request that the run's or the serve's
+/// caps lower (section 4.6), one line each, for the start to report.
+pub(crate) fn lowered_requests(args: &RunArgs, resolved: &Resolved, serve: bool) -> Vec<String> {
+    use muru_controller::caps;
+
+    let (node, _) = request_caps(args, resolved);
+    let mut asks = vec![caps::Ask {
+        who: "the project".to_owned(),
+        asked: caps::stated(&muru_controller::model::ServedLimits::from_settings(
+            &resolved.served,
+        )),
+    }];
+
+    asks.extend(
+        muru_controller::requests::limits_of(&resolved.request_rules)
+            .into_iter()
+            .map(|(who, limits)| caps::Ask {
+                who,
+                asked: caps::stated(&limits),
+            }),
+    );
+    asks.extend(resolved.groups.iter().filter_map(|(name, group)| {
+        let queue = group_queue_timeout(group).ok().flatten()?;
+
+        Some(caps::Ask {
+            who: format!("group {name}"),
+            asked: [None, Some(queue.as_millis() as u64), None, None, None, None],
+        })
+    }));
+
+    caps::lowered(
+        &asks,
+        &[caps::Context {
+            node_names: cap_options(serve),
+            ..caps::Context::node(&node, "")
+        }],
+    )
+}
+
+/// The run's limits (section 4.6): the caps of its options and
+/// `[run.limits]` on what the application may ask, and the values of
+/// the limits that are the operator's alone. What the project asks goes
+/// to the edge with its release.
 fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
     let defaults = muru_edge::Limits::default();
-    let served = served_limits(&resolved.served).over(&defaults);
+    let (caps, _) = request_caps(args, resolved);
     let mut limits = muru_edge::Limits {
-        max_body_size: args
-            .max_body_size
-            .or(resolved.served.max_body_size)
-            .unwrap_or(if args.allow_public {
-                defaults.max_body_size
-            } else {
-                DEVELOPMENT_MAX_BODY_SIZE
-            }),
-        queue_timeout: served.queue_timeout,
-        request_deadline: served.request_deadline,
-        body_idle_timeout: served.body_idle_timeout,
-        response_idle_timeout: served.response_idle_timeout,
+        caps_are_options: true,
         max_connections: args.max_connections.unwrap_or(defaults.max_connections),
         max_connections_per_client: args
             .max_connections_per_client
@@ -2409,7 +2571,8 @@ fn limits(args: &RunArgs, resolved: &Resolved) -> muru_edge::Limits {
             .max_requests_per_connection
             .unwrap_or(defaults.max_requests_per_connection),
         ..defaults
-    };
+    }
+    .with_caps(caps);
     apply_timeouts(&mut limits, &args.timeouts);
     limits
 }
@@ -2490,6 +2653,9 @@ struct Serving {
     local: Option<PathBuf>,
     /// The application's data directory, when one is named (issue 849).
     data_dir: Option<PathBuf>,
+    /// The caps of `[run.limits]` in muru.local.toml on what the
+    /// application may ask for a request (section 4.6).
+    caps: muru_config::RequestLimitSettings,
     /// Whether the application's processes start from a clean
     /// environment, and what is let through to one (issue 1052).
     start: clean_env::Start,
@@ -2622,6 +2788,8 @@ impl Serving {
                 .data_dir
                 .clone()
                 .or_else(|| settings.data_dir.as_deref().map(PathBuf::from)),
+            caps: muru_config::check_request_caps(settings.limits.as_ref())
+                .map_err(|error| anyhow::anyhow!("[run] {error}"))?,
             start: clean_env::Start {
                 clean: !args.no_clean_env && (args.clean_env || settings.clean_env == Some(true)),
                 pass: strings(&settings.pass_env, &args.pass_env),
@@ -2715,6 +2883,11 @@ struct Resolved {
     /// The table's own limits on a request (section 4.6): its
     /// `max_body_size` and the request timeouts of its `timeouts`.
     served: muru_config::RequestLimitSettings,
+    /// The table's rules for some of its requests (section 4.6), as the
+    /// edge takes them.
+    requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// The same rules as the table has them, for `--print-config`.
+    request_rules: Vec<muru_config::RequestRule>,
     /// Section 4.10: the default mount's redirect settings from the table.
     accel_redirect: bool,
     cgi_local_redirect: bool,
@@ -2722,8 +2895,12 @@ struct Resolved {
     sendfile_roots: Vec<String>,
     sendfile_header: Option<String>,
     /// Section 4.9: the application's own directories of files, the
-    /// table's with the flags' over them by prefix.
-    static_dirs: Vec<muru_config::StaticDir>,
+    /// table's with the layers above laid over them by prefix, each with
+    /// where it was written (ADR 0108).
+    statics: statics::Laid,
+    /// The muru.local.toml, or under serve the serve file, whose
+    /// instrumentation modules come before the project's.
+    instrumentation_from_local: Option<PathBuf>,
     /// Section 4.12: the error pages and the override from the table.
     error_pages: std::collections::BTreeMap<String, muru_config::ErrorPage>,
     error_override: Option<muru_config::ErrorOverride>,
@@ -2779,7 +2956,6 @@ impl Resolved {
         std::mem::swap(&mut self.python, &mut running.python);
         std::mem::swap(&mut self.layers.run, &mut running.layers.run);
         std::mem::swap(&mut self.layers.local, &mut running.layers.local);
-        self.served = running.served;
         self
     }
 
@@ -2896,8 +3072,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let project = std::path::absolute(&project)
         .with_context(|| format!("finding the project {}", project.display()))?;
 
-    let (source, table) = match muru_config::load_settings(&project, args.settings_file.as_deref())?
-    {
+    let (source, table) = match muru_config::load_project(&project)? {
         Some((path, table)) => (Some(path), table),
         None => (None, muru_config::ToolMuru::default()),
     };
@@ -2934,6 +3109,11 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         })
         .unwrap_or_default();
 
+    let local_static = local_file
+        .as_ref()
+        .map(|(_, file)| file.static_dirs.clone())
+        .unwrap_or_default();
+
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
             Some((path, file)) => (
@@ -2954,6 +3134,29 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             ),
         };
     let (local_lazy, local_report) = local_imports;
+
+    // ADR 0108: under muructl serve the serve file stands where
+    // muru.local.toml does for a run, for the settings that take the
+    // place of the project's where the application is loaded.
+
+    let overlay = serve.and_then(|mode| mode.overlay.as_ref());
+
+    let (over, local_instrumentation, local_tracing, local_lazy, local_report) = match overlay {
+        Some(overlay) => (
+            Some(overlay.path.clone()),
+            overlay.instrumentation.clone(),
+            overlay.tracing.clone(),
+            overlay.lazy_imports,
+            overlay.import_report,
+        ),
+        None => (
+            local.clone(),
+            local_instrumentation,
+            local_tracing,
+            local_lazy,
+            local_report,
+        ),
+    };
 
     // Section 6.15: this machine's instrumentation modules come before the
     // project's, so a tool one developer adds measures the others too.
@@ -2979,7 +3182,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let tracing_from_local = (tracing_flag.is_none() && local_tracing.is_some())
-        .then(|| local.clone())
+        .then(|| over.clone())
         .flatten();
     let tracing = tracing_flag
         .or(local_tracing)
@@ -3004,7 +3207,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // then muru.local.toml's import_report, then the run tables
     // (muru.local.toml's over the project's), then the project's.
 
-    let lazy_imports_from_local = local_lazy.is_some().then(|| local.clone()).flatten();
+    let lazy_imports_from_local = local_lazy.is_some().then(|| over.clone()).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
 
     let import_report_flag = match (args.import_report, args.no_import_report) {
@@ -3014,7 +3217,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
-        .then(|| local.clone())
+        .then(|| over.clone())
         .flatten();
     let import_report = import_report_flag
         .or(local_report)
@@ -3141,22 +3344,38 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     muru_config::check_handoff(table.handoff, Some(interface))
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
-    // Section 4.9: the table's static directories, a flag replacing the
-    // entry with its prefix or adding one.
+    // Section 4.9 and ADR 0108: the table's static directories, with
+    // each layer above them laid by prefix, an entry in place of the one
+    // with its prefix or added. A run lays muru.local.toml's entries and
+    // then its options; serve lays what its own layers gave.
 
     muru_config::check_release_static(&table.static_dirs, &release_source)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
-    let mut static_dirs = table.static_dirs.clone();
 
-    for (prefix, directory) in &args.static_dirs {
-        let key = muru_edge::routing::group_prefix(prefix);
-        static_dirs.retain(|entry| muru_edge::routing::group_prefix(&entry.path) != key);
-        static_dirs.push(muru_config::StaticDir {
-            path: prefix.clone(),
-            dir: directory.clone(),
-            ..Default::default()
-        });
+    let mut statics = statics::Laid::of(
+        &table.static_dirs,
+        &print_config::table_name(source.as_deref(), "static"),
+        false,
+    );
+
+    match serve {
+        Some(mode) => statics.over(&mode.statics),
+        None => {
+            if let Some(local) = &serving.local {
+                statics.over(&statics::Laid::of(
+                    &local_static,
+                    &format!("[[static]] in {}", local.display()),
+                    true,
+                ));
+            }
+
+            for entry in &args.static_dirs {
+                statics.lay(entry.clone(), print_config::COMMAND_LINE, true);
+            }
+        }
     }
+
+    let static_dirs = statics.entries.clone();
 
     // Issues 849 and 850: the places the application is given, and what
     // it serves checked against them, as a deploy checks a release.
@@ -3206,27 +3425,30 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         },
     )?;
 
-    check_places(&places, &absolute, &table, &static_dirs)?;
+    check_places(&places, &absolute, &table, &statics)?;
 
-    // Section 4.6: the table's own limits on a request, and those of
-    // its groups and mounts.
+    // Section 4.6: the table's own limits on a request, those of its
+    // rules for some of its requests, and its groups' queues.
 
-    let served =
-        muru_config::check_served_limits(table.max_body_size.as_deref(), table.timeouts.as_ref())
-            .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let served = muru_config::check_served_limits(
+        table.max_body_size.as_deref(),
+        table.timeouts.as_ref(),
+        table.websocket_max_message_size.as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+
+    let requests = muru_controller::requests::messages(&table.requests)
+        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     for (name, group) in &table.groups {
-        muru_config::check_served_limits(group.max_body_size.as_deref(), group.timeouts.as_ref())
+        group_queue_timeout(group)
             .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
-    }
-
-    for (name, mount) in &table.mounts {
-        muru_config::check_request_limits(mount.max_body_size.as_deref(), None)
-            .map_err(|error| anyhow::anyhow!("[tool.muru.mounts.{name}] {error}"))?;
     }
 
     Ok(Resolved {
         served,
+        requests,
+        request_rules: table.requests.clone(),
         entrypoint,
         python: table.python.clone(),
         build: table.build.clone(),
@@ -3270,7 +3492,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         cgi_local_redirect: table.cgi_local_redirect.unwrap_or(false),
         sendfile_roots: table.sendfile_roots,
         sendfile_header: table.sendfile_header,
-        static_dirs,
+        statics,
+        instrumentation_from_local: over,
         error_pages: table.error_pages,
         error_override: table.error_override,
         logging: match table.logging {
@@ -3316,7 +3539,7 @@ fn check_places(
     places: &muru_controller::places::Places,
     project: &Path,
     table: &muru_config::ToolMuru,
-    static_dirs: &[muru_config::StaticDir],
+    statics: &statics::Laid,
 ) -> anyhow::Result<()> {
     if let Some(dirs) = &places.data {
         dirs.check().map_err(anyhow::Error::msg)?;
@@ -3366,8 +3589,9 @@ fn check_places(
         return Ok(());
     };
 
-    for entry in static_dirs {
-        let (dir, _) = places::static_directory(&entry.dir, project, places)
+    for entry in &statics.entries {
+        let machine = statics.machine(&entry.path);
+        let (dir, _) = places::static_directory(&entry.dir, machine, project, places)
             .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
         muru_config::places::check_served(&format!("static {}", entry.path), &dir, dirs)
             .map_err(anyhow::Error::msg)?;
@@ -3394,17 +3618,10 @@ fn group_sockets_from(
     announced
         .iter()
         .map(|(name, sockets)| muru_edge::routing::GroupSockets {
-            limits: groups
+            queue_timeout: groups
                 .get(name)
-                .and_then(|group| {
-                    muru_config::check_served_limits(
-                        group.max_body_size.as_deref(),
-                        group.timeouts.as_ref(),
-                    )
-                    .ok()
-                })
-                .map(|settings| served_limits(&settings))
-                .unwrap_or_default(),
+                .and_then(|group| group_queue_timeout(group).ok())
+                .flatten(),
             name: name.clone(),
             paths: groups
                 .get(name)
@@ -3597,16 +3814,21 @@ fn mount_serves(mount: &muru_config::Mount) -> String {
 /// be a directory.
 fn static_paths(resolved: &Resolved) -> anyhow::Result<Vec<muru_edge::routing::StaticPath>> {
     resolved
-        .static_dirs
+        .statics
+        .entries
         .iter()
         .map(|entry| {
             // Issues 849 and 850: a directory Muru provides may be empty
             // or missing until the application fills it, its requests
             // reaching the application meanwhile; any other must be there.
 
-            let (directory, within) =
-                places::static_directory(&entry.dir, &resolved.project, &resolved.places)
-                    .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
+            let (directory, within) = places::static_directory(
+                &entry.dir,
+                resolved.statics.machine(&entry.path),
+                &resolved.project,
+                &resolved.places,
+            )
+            .map_err(|error| anyhow::anyhow!("static {}: {error}", entry.path))?;
             anyhow::ensure!(
                 within.is_some() || directory.is_dir(),
                 "static {}: {} is not a directory",
@@ -3652,9 +3874,6 @@ fn mount_paths(resolved: &Resolved) -> Vec<muru_edge::routing::MountPath> {
         .mounts
         .iter()
         .map(|(name, mount)| muru_edge::routing::MountPath {
-            limits: muru_config::check_request_limits(mount.max_body_size.as_deref(), None)
-                .map(|settings| served_limits(&settings))
-                .unwrap_or_default(),
             name: name.clone(),
             path: mount.path.clone(),
             internal: mount.internal.unwrap_or(false),
@@ -3718,7 +3937,7 @@ async fn take_services(
     release: u32,
     places: &muru_controller::places::Places,
 ) {
-    let tables = run_services::declared(project, served.file.as_deref())
+    let tables = run_services::declared(project)
         .and_then(|declared| run_services::chosen(&declared, choice));
 
     let tables = match tables {
@@ -3743,7 +3962,6 @@ async fn take_services(
         pythonpath,
         env: served.env.clone(),
         base: served.base.clone(),
-        file: served.file.clone(),
         places: places.clone(),
     };
 
@@ -4797,48 +5015,20 @@ fn redirect_flags(resolved: &Resolved) -> muru_edge::routing::RedirectFlags {
 /// for a reload to name those a changed settings file changed (issue
 /// 783): the run table's, the interpreter and the limits on a request.
 fn restart_only(args: &RunArgs, resolved: &Resolved) -> Vec<(String, String)> {
-    let served = &resolved.served;
     let mut found = print_config::run_settings(args, resolved).section_values();
-
-    found.extend(
-        [
-            ("python", format!("{:?}", resolved.python)),
-            ("max_body_size", format!("{:?}", served.max_body_size)),
-            (
-                "timeouts.queue_timeout",
-                format!("{:?}", served.queue_timeout),
-            ),
-            (
-                "timeouts.request_deadline",
-                format!("{:?}", served.request_deadline),
-            ),
-            (
-                "timeouts.body_idle_timeout",
-                format!("{:?}", served.body_idle_timeout),
-            ),
-            (
-                "timeouts.response_idle_timeout",
-                format!("{:?}", served.response_idle_timeout),
-            ),
-        ]
-        .map(|(key, value)| (key.to_owned(), value)),
-    );
-
+    found.push(("python".to_owned(), format!("{:?}", resolved.python)));
     found
 }
 
 /// The project's settings files a run reads, for a reload to tell a
-/// change to one: the project file, muru.toml or pyproject.toml, the
-/// local file, and the file `--settings-file` names.
-fn settings_files(args: &RunArgs, project: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = muru_config::PROJECT_FILES
+/// change to one: the project file, muru.toml or pyproject.toml, and
+/// the local file.
+fn settings_files(project: &Path) -> Vec<PathBuf> {
+    muru_config::PROJECT_FILES
         .iter()
         .chain([&muru_config::LOCAL_FILE])
         .map(|name| project.join(name))
-        .collect();
-
-    files.extend(args.settings_file.clone());
-    files
+        .collect()
 }
 
 /// What a reload after a change to a settings file starts the next
@@ -4918,7 +5108,7 @@ fn restart_line(
         return None;
     }
 
-    let settings = settings_files(args, &next.project);
+    let settings = settings_files(&next.project);
     let files: Vec<String> = paths
         .iter()
         .filter(|path| is_settings_file(std::slice::from_ref(path), &settings))
@@ -5024,7 +5214,7 @@ async fn run_with(
     // socket gives a command that asks for the effective configuration.
 
     let settings = Arc::new(std::sync::RwLock::new(match serve_settings {
-        Some(serve) => print_config::serve_settings(&resolved, serve),
+        Some(serve) => print_config::serve_settings(&args, &resolved, serve),
         None => print_config::run_settings(&args, &resolved),
     }));
 
@@ -5063,10 +5253,17 @@ async fn run_with(
         muru_common::muru_println!("using [tool.muru] from {}", source.display());
     }
 
-    if args.settings_file.is_none()
-        && let Some(note) = passed_over_note(&resolved.project)
-    {
+    if let Some(note) = passed_over_note(&resolved.project) {
         muru_common::muru_println!("{note}");
+    }
+
+    // Section 4.6: a limit the project asks for that a cap lowers is
+    // said as the run starts, with what raises the cap.
+
+    let mut lowered = lowered_requests(&args, &resolved, serve.is_some());
+
+    for line in &lowered {
+        muru_common::muru_println!("warning: {line}");
     }
 
     // Every flag and setting is checked before anything is built or
@@ -5165,7 +5362,7 @@ async fn run_with(
             .map(|name| resolved.project.join(name))
             .collect();
 
-        for file in settings_files(&args, &resolved.project) {
+        for file in settings_files(&resolved.project) {
             if !files.contains(&file) {
                 files.push(file);
             }
@@ -5491,7 +5688,6 @@ async fn run_with(
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
         base: resolved.serving.start.base(),
-        file: args.settings_file.clone(),
     });
 
     // Section 9.17: the project's services, which this process
@@ -5644,13 +5840,26 @@ async fn run_with(
         (None, None) => muru_edge::proxy::Trust::loopback(),
     };
 
-    let spool = match &serve {
-        Some(mode) => Some(
-            muru_edge::uploads::Spool::new(mode.run_dir.join("spool"), Some(mode.spool_quota))
-                .with_context(|| format!("creating {}", mode.run_dir.join("spool").display()))?,
-        ),
-        None => None,
+    // Section 4.11 (issue 1151): where the edge stores the uploads a
+    // rule of the project has it receive. A serve spools in its run
+    // directory. A development run spools beside its hosts' regular
+    // files, in the user state location, which is on disk where its
+    // sockets' directory may be held in memory.
+
+    let spool_dir = match &serve {
+        Some(mode) => mode.run_dir.join("spool"),
+        None => files_dir.join("spool"),
     };
+
+    let spool_quota = match &serve {
+        Some(mode) => mode.spool_quota,
+        None => args.spool_quota.unwrap_or(serve::DEFAULT_SPOOL_QUOTA),
+    };
+
+    let spool = Some(
+        muru_edge::uploads::Spool::new(spool_dir.clone(), Some(spool_quota))
+            .with_context(|| format!("creating {}", spool_dir.display()))?,
+    );
 
     // Section 11.7: a development run keeps a record of each request,
     // for the dashboard and the admin socket as well as the edge.
@@ -5669,6 +5878,8 @@ async fn run_with(
         groups: group_sockets(&current, &resolved.groups),
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
+        requests: resolved.requests.clone(),
+        asked: served_limits(&resolved.served),
         accel_redirect: resolved.accel_redirect,
         cgi_local_redirect: resolved.cgi_local_redirect,
         grpc_web_origins: resolved.grpc_web_origins.clone(),
@@ -5823,8 +6034,7 @@ async fn run_with(
     // what is scheduled and runs none of it.
 
     if serve.is_none() {
-        let commands = project_commands::declared(&resolved.project, args.settings_file.as_deref())
-            .unwrap_or_default();
+        let commands = project_commands::declared(&resolved.project).unwrap_or_default();
 
         for command in commands {
             let Some(schedule) = &command.schedule else {
@@ -6222,7 +6432,7 @@ async fn run_with(
             services: Arc::clone(&services),
             places: resolved.places.clone(),
             named: resolved.listing(),
-            spool: serve.as_ref().map(|mode| mode.run_dir.join("spool")),
+            spool: Some(spool_dir.clone()),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {
@@ -6514,7 +6724,13 @@ async fn run_with(
                                 .with_errors(Arc::clone(&error_policy))
                                 .with_grpc_web(&resolved.grpc_web_origins)
                                 .with_static_dirs(static_paths.clone())
+                                .with_limits(served_limits(&resolved.served))
                                 .with_waking(&waiting)
+                        })
+                        .and_then(|pools| {
+                            pools
+                                .with_requests(&resolved.requests)
+                                .map_err(anyhow::Error::msg)
                         });
 
                         match connected {
@@ -6721,7 +6937,7 @@ async fn run_with(
                 // value from the start and is named; settings that cannot
                 // be used leave the current release serving.
 
-                if is_settings_file(&paths, &settings_files(&args, &resolved.project)) {
+                if is_settings_file(&paths, &settings_files(&resolved.project)) {
                     let next = match reread(&args, serve.as_ref(), &label, &release_name(release + 1), &spec, release_mounts.as_ref()).await {
                         Ok(next) => next,
                         Err(error) => {
@@ -6743,6 +6959,17 @@ async fn run_with(
                     mounts = mount_paths(&next.resolved);
                     redirect_flags = self::redirect_flags(&next.resolved);
                     resolved = next.resolved.keeping_restart_only(resolved);
+
+                    // Section 4.6: what a cap lowers is said again when a
+                    // reload changes it.
+
+                    let now = lowered_requests(&args, &resolved, serve.is_some());
+
+                    for line in now.iter().filter(|line| !lowered.contains(line)) {
+                        muru_common::muru_println!("warning: {line}");
+                    }
+
+                    lowered = now;
 
                     if serve.is_none() {
                         *settings.write().expect("settings poisoned") = print_config::run_settings(&args, &resolved);
@@ -6851,7 +7078,13 @@ async fn run_with(
                                     pools
                                         .with_errors(Arc::clone(&error_policy))
                                         .with_grpc_web(&resolved.grpc_web_origins)
-                                .with_static_dirs(static_paths.clone())
+                                        .with_static_dirs(static_paths.clone())
+                                        .with_limits(served_limits(&resolved.served))
+                                })
+                                .and_then(|pools| {
+                                    pools
+                                        .with_requests(&resolved.requests)
+                                        .map_err(anyhow::Error::msg)
                                 });
 
                                 match connected {

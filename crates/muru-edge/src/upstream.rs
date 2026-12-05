@@ -1509,11 +1509,7 @@ pub async fn handle(
             }
             Err(Failure::Timeout) => {
                 shared.failed(address);
-                return Handled::Response(failing.respond(Problem::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "deadline",
-                    "The upstream did not respond within the request deadline.",
-                )));
+                return Handled::Response(failing.respond(failing.past_deadline("upstream")));
             }
         }
     }

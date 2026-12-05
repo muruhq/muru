@@ -36,11 +36,20 @@ pub enum File {
     Project,
     /// muru.local.toml, a developer's own settings for `muructl run`.
     Local,
+    /// The file `muructl serve --config` names, an operator's settings
+    /// for one deployment.
+    Serve,
 }
 
 impl File {
     /// Every file, in the order the reference lists them.
-    pub const ALL: [File; 4] = [File::Daemon, File::Deployment, File::Project, File::Local];
+    pub const ALL: [File; 5] = [
+        File::Daemon,
+        File::Deployment,
+        File::Project,
+        File::Local,
+        File::Serve,
+    ];
 
     /// The name of the file's schema and page: `daemon` gives
     /// daemon.schema.json and daemon.md.
@@ -50,6 +59,7 @@ impl File {
             File::Deployment => "deployment",
             File::Project => "project",
             File::Local => "local",
+            File::Serve => "serve",
         }
     }
 
@@ -59,6 +69,7 @@ impl File {
             File::Deployment => "Applied files",
             File::Project => "The project's [tool.muru] table",
             File::Local => "muru.local.toml",
+            File::Serve => "The serve file",
         }
     }
 
@@ -66,7 +77,7 @@ impl File {
     fn root(self) -> &'static str {
         match self {
             File::Project => "tool.muru",
-            File::Daemon | File::Deployment | File::Local => "",
+            File::Daemon | File::Deployment | File::Local | File::Serve => "",
         }
     }
 
@@ -103,9 +114,7 @@ impl File {
                 "The keys an application ships with: the `[tool.muru]` table of its \
                  `pyproject.toml`, or the same keys at the top level of a `muru.toml` \
                  beside it. A project with both uses its `muru.toml`: the `[tool.muru]` \
-                 table is then not read, and the two are never merged. `muructl serve \
-                 --config FILE` reads FILE, in the form of a `muru.toml`, in place of \
-                 either. Every key is optional. A command line flag, or a release \
+                 table is then not read, and the two are never merged. Every key is optional. A command line flag, or a release \
                  declared to the daemon, takes precedence over the key."
             }
             File::Local => {
@@ -115,7 +124,25 @@ impl File {
                  project's. Its `[[instrumentation]]` entries come before the project's, \
                  and its `tracing`, `lazy_imports` and `import_report` take the place of the project's. \
                  Its `instance` names the instance the other muructl commands run in the \
-                 checkout reach."
+                 checkout reach. Its `[[static]]` entries each take the place of the project's \
+                 entry with the same path prefix, or are added to them."
+            }
+            File::Serve => {
+                "The settings of whoever operates one deployment, in the file `muructl serve \
+                 --config FILE` or `MURU_SERVE_CONFIG` names. It is read over the project's \
+                 own settings: a key it sets takes precedence over the project's, and a key \
+                 it leaves out is the project's. A `MURU_SERVE_*` variable takes precedence \
+                 over the file, and an option over the variable. Its `[serve]` table holds \
+                 the keys of `[tool.muru.serve]`. Its `[places]` and `[vars]` set the \
+                 project's named places and values by name, and its `[[static]]` entries \
+                 each take the place of the project's entry with the same path prefix, or \
+                 are added to them. Its `[[instrumentation]]` entries come before the \
+                 project's, and its `tracing`, `lazy_imports` and `import_report` take the \
+                 place of the project's. In the `[serve]` table `timeout` and `memory` are \
+                 merged with the project's by name, `pass_env` and `access_log_exclude` add \
+                 to the project's lists, and `trusted_proxy` and `services` take the place \
+                 of the project's. A relative path in the file is taken from the project. \
+                 Any other key is refused."
             }
         }
     }
@@ -160,6 +187,49 @@ struct LocalFile {
     /// is a place's absolute path, `${var:NAME}` another named value and
     /// `$$` a `$`.
     vars: Option<std::collections::BTreeMap<String, String>>,
+    /// Directories of files this machine's runs serve, each in place of
+    /// the project's entry with the same path prefix, or added to them.
+    /// A `dir` may be an absolute path.
+    #[serde(rename = "static")]
+    static_dirs: Option<Vec<crate::StaticDir>>,
+}
+
+/// The serve file as a schema sees it. The file is parsed by
+/// [`crate::parse_serve_file`], which takes the tables apart itself.
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "only its schema is used")]
+struct ServeFile {
+    /// How `muructl serve` runs the application in this deployment, over
+    /// `[tool.muru.serve]`.
+    serve: Option<crate::ServeSettings>,
+    /// Where the project's named places are in this deployment, by name,
+    /// over `[tool.muru.serve.places]`: an absolute path, a path relative
+    /// to the project or a place reference, or a table with `path`,
+    /// `create` and `mode`.
+    places: Option<std::collections::BTreeMap<String, crate::places::Binding>>,
+    /// The values of the project's named values in this deployment, by
+    /// name, over `[tool.muru.serve.vars]`: text in which
+    /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
+    /// named value and `$$` a `$`.
+    vars: Option<std::collections::BTreeMap<String, String>>,
+    /// Directories of files the edge serves in this deployment, each in
+    /// place of the project's entry with the same path prefix, or added
+    /// to them. A `dir` may be an absolute path.
+    #[serde(rename = "static")]
+    static_dirs: Option<Vec<crate::StaticDir>>,
+    /// Instrumentation modules for this deployment, before the project's
+    /// own.
+    instrumentation: Option<Vec<crate::Instrumentation>>,
+    /// Tracing with wrapture in this deployment, in place of the
+    /// project's `tracing`.
+    tracing: Option<crate::Tracing>,
+    /// Deferring imports with unwrapt in this deployment, in place of the
+    /// project's `lazy_imports`.
+    lazy_imports: Option<bool>,
+    /// The import report in this deployment, in place of the project's
+    /// `import_report`.
+    import_report: Option<bool>,
 }
 
 /// The `[build]` table of muru.local.toml.
@@ -253,6 +323,7 @@ pub fn json_schema(file: File) -> Value {
         File::Daemon | File::Deployment => generator.into_root_schema_for::<Document>(),
         File::Project => generator.into_root_schema_for::<ToolMuru>(),
         File::Local => generator.into_root_schema_for::<LocalFile>(),
+        File::Serve => generator.into_root_schema_for::<ServeFile>(),
     };
 
     let mut value = schema.to_value();
@@ -265,7 +336,9 @@ pub fn json_schema(file: File) -> Value {
         File::Deployment => keep_top_level(&mut value, &|key| {
             DEPLOYMENT_TABLES.contains(&key) || SHARED_TABLES.contains(&key)
         }),
-        File::Project | File::Local => {}
+        File::Project => drop_operator_caps(&mut value),
+        File::Local => {}
+        File::Serve => drop_serve_file_tables(&mut value),
     }
 
     drop_null(&mut value);
@@ -288,6 +361,39 @@ pub fn json_schema(file: File) -> Value {
     }
 
     value
+}
+
+/// A project's run and serve tables without `limits`, which is a table
+/// of muru.local.toml and of the serve file alone (ADR 0110): caps are
+/// the operator's.
+fn drop_operator_caps(schema: &mut Value) {
+    for table in ["RunSettings", "ServeSettings"] {
+        let properties = schema
+            .get_mut("$defs")
+            .and_then(|definitions| definitions.get_mut(table))
+            .and_then(|table| table.get_mut("properties"));
+
+        if let Some(Value::Object(properties)) = properties {
+            properties.remove("limits");
+        }
+    }
+
+    if let Some(Value::Object(definitions)) = schema.get_mut("$defs") {
+        definitions.remove("RequestCaps");
+    }
+}
+
+/// The serve file's `[serve]` table without the three keys that sit at
+/// the file's top level there, as `[places]`, `[vars]` and `[[static]]`.
+fn drop_serve_file_tables(schema: &mut Value) {
+    let properties = schema
+        .get_mut("$defs")
+        .and_then(|definitions| definitions.get_mut("ServeSettings"))
+        .and_then(|table| table.get_mut("properties"));
+
+    if let Some(Value::Object(properties)) = properties {
+        properties.retain(|key, _| !matches!(key.as_str(), "places" | "vars" | "static"));
+    }
 }
 
 /// The keys the file takes at its top level.

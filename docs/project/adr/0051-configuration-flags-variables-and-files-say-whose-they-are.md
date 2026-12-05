@@ -133,3 +133,10 @@ one project settings file wherever it lives.
 Specification sections 6.8, 10.4, 13.1, 13.8 and 13.9. Amends ADR 0044,
 whose layers included the file `MURU_SERVE_CONFIG` names as one of
 serve's keys. Issues #416, #408, #409 and #292.
+
+That `--config` on `muructl serve` and a project's commands names a
+project settings file read in place of the one beside the code is
+superseded by
+[ADR 0108](0108-the-serve-file-is-the-operators-laid-over-the-projects-settings.md):
+the file is the operator's, read over the project's settings. The rest
+of this record stands.

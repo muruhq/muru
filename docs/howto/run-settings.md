@@ -65,7 +65,10 @@ application and stay in `[tool.muru]`. `--bind` and `--allow-public` stay
 on the command line, so that serving beyond loopback is something typed
 each time; so do `--python` and `--chdir`, which describe the machine and
 the invocation, `--single` and the link flags, and `--max-body-size`,
-which has its production counterpart in the host limits.
+`--websocket-max-message-size` and the request timeouts of `--timeout`,
+which are [caps on what the
+application asks](timeouts.md#the-operators-caps) and no part of the
+project.
 
 The table applies whenever the project is found: as the argument, with
 `--chdir`, or in the current directory, with an entrypoint on the command
@@ -121,11 +124,26 @@ port = 9100
 dashboard = "off"
 ```
 
-Beside the `[run]` table it takes only the `when` key of `[build]`,
+Its `[run.limits]` table holds this machine's
+[caps](timeouts.md#the-operators-caps) on what the application asks for
+a request, beneath `--max-body-size`, `--websocket-max-message-size`
+and `--timeout`:
+
+```toml
+[run.limits]
+max_body_size = "2GB"
+request_deadline = "30m"
+```
+
+The project's own run table takes no `limits`. Beside the `[run]` table
+it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
 which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
 which takes the place of the project's, a [`[places]`](#named-places)
-table and a [`[vars]`](#named-values) table. Any other key is refused with a
+table, a [`[vars]`](#named-values) table and
+[`[[static]]`](static-files.md#one-machines-entries) entries, each in
+place of the project's static entry with the same path prefix or added
+to them. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -460,18 +478,17 @@ watched directories matches the patterns, the start-up line says that no
 change reloads the run.
 
 The settings files are watched whatever the patterns say:
-`pyproject.toml`, `muru.toml`, `muru.local.toml` and the file
-`--settings-file` names. A change to one reads the project's settings
+`pyproject.toml`, `muru.toml` and `muru.local.toml`. A change to one reads the project's settings
 again, and the new release starts with them: `preload_modules`,
 `import_report`, `lazy_imports`, `tracing`, `preload`, the hooks, the
-mounts and groups, the worker timeouts and the rest of what a release
+mounts and groups, the worker timeouts, the limits on a request and the
+[`requests` rules](request-settings.md), and the rest of what a release
 takes. Settings that are not usable, such as a file that does not parse,
 leave the current release serving, and the terminal says why.
 
 The run table's settings (the port, HTTPS, the dashboard, the reload
 patterns, the access log, the toolbar and the rest, apart from
-`tracing` and `import_report`), `python` and the limits on a request (`max_body_size` and the
-request timeouts) apply only as the run starts. A change to one of them is named on a line of its own,
+`tracing` and `import_report`, and with its `limits`) and `python` apply only as the run starts. A change to one of them is named on a line of its own,
 once, against the file it changed in, and the run keeps the value it
 started with until it is restarted:
 

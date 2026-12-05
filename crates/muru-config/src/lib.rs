@@ -516,7 +516,9 @@ pub fn format_duration(duration: Duration) -> String {
 /// A mount, the `[app.NAME.release.ID.mounts.NAME]` or
 /// `[tool.muru.mounts.NAME]` table (section 6.7): a path served by another
 /// entrypoint in the same workers. The release's own entrypoint is the
-/// default mount at /.
+/// default mount at /. What a mount's requests may do, their body size
+/// and deadlines, is set by a `[[tool.muru.requests]]` rule for its
+/// path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
@@ -579,11 +581,6 @@ pub struct Mount {
     /// 6.14); none when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Handoff>,
-    /// The largest body of a request the mount serves, for example 200MB
-    /// (section 4.6), which the edge enforces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the worker group's, else the release's"))]
-    pub max_body_size: Option<String>,
     /// Wrap the mount's application in wrapture's request middleware when
     /// tracing is on, so each request records as one tree. For an
     /// application no framework instrumentation records requests for.
@@ -936,12 +933,17 @@ pub fn check_mount_threads(
 /// A worker group, the `[app.NAME.release.ID.groups.NAME]` or
 /// `[tool.muru.groups.NAME]` table (section 7.1): the paths it serves
 /// and its own sizes. Paths not claimed by a group go to the default
-/// group, which is the release's own settings.
+/// group, which is the release's own settings. What a group's requests
+/// may do, their body size and deadlines, is set by a
+/// `[[tool.muru.requests]]` rule with the same `paths` and `match`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Group {
-    /// Path prefixes, with an optional trailing `*`; the most specific
-    /// match across all groups wins.
+    /// Path patterns: each a prefix on segment boundaries, in which `*`
+    /// stands for exactly one segment, so `/reports` covers `/reports`
+    /// and every path under it. Across all groups the path with more
+    /// segments wins, and between two of a length the one with a
+    /// literal segment where the other first has `*`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The named mounts (section 6.7) the group's workers serve, beside
@@ -981,15 +983,12 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling: Option<Scaling>,
     /// The group's own timeouts (section 7.6), each the release's when
-    /// absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace`
-    /// belong to the release.
+    /// absent: those about a worker, `soft_timeout`, `hard_timeout`,
+    /// `hard_drain_grace`, `start_timeout` and the stall timeouts, and
+    /// `queue_timeout`, how long a request waits for one of the group's
+    /// workers. No other key of the table is a group's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeouts: Option<Timeouts>,
-    /// The largest body of a request the group serves, for example 200MB
-    /// (section 4.6), which the edge enforces.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the release's"))]
-    pub max_body_size: Option<String>,
     /// The group's own memory policy (section 7.7), each key the
     /// release's when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1073,6 +1072,264 @@ pub fn check_group_timeouts(timeouts: Option<&Timeouts>) -> Result<(), String> {
 
     if timeouts.exit_grace.is_some() {
         return Err("timeouts.exit_grace applies to the whole release".to_owned());
+    }
+
+    // Issue 1154: the timeouts of a request are no keys of a group,
+    // whichever processes serve it; the queue is the group's own.
+
+    for (key, given) in [
+        ("request_deadline", timeouts.request_deadline.is_some()),
+        ("body_idle_timeout", timeouts.body_idle_timeout.is_some()),
+        (
+            "response_idle_timeout",
+            timeouts.response_idle_timeout.is_some(),
+        ),
+    ] {
+        if given {
+            return Err(format!("timeouts: unknown key {key}"));
+        }
+    }
+
+    Ok(())
+}
+
+/// A rule for some of a release's requests, one of the
+/// `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]`
+/// entries (section 4.6): which requests it is for, selected as a worker
+/// group selects its own, and what those requests may do. A request
+/// takes each key from the rule that ranks first among those that match
+/// it and set the key, then from the release's own table. A rule asking
+/// with more `match` lists ranks before one asking with fewer; among
+/// rules asking as much, the path with more segments does, and between
+/// two of a length the one with a literal segment where the other first
+/// has `*`. A rule without `paths` ranks as `/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestRule {
+    /// Path patterns, matched against the path the release sees: each a
+    /// prefix on segment boundaries, in which `*` stands for exactly one
+    /// segment, so `/reports` covers `/reports` and every path under it
+    /// and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when
+    /// absent, and then `match` is needed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// What the rule asks of a request beside its path: the client
+    /// classes (section 4.14), hosts and methods it takes, each list any
+    /// of its entries.
+    #[serde(rename = "match", default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<GroupMatch>,
+    /// Whether each of `paths` covers that path alone, and not the paths
+    /// under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub exact: Option<bool>,
+    /// The largest body of a request the rule covers, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send on a socket the
+    /// rule covers, for example 16MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the release's"))]
+    pub websocket_max_message_size: Option<String>,
+    /// The timeouts of a request the rule covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<RequestTimeouts>,
+    /// Have the edge receive the upload before the application is asked
+    /// (section 4.11): `multipart` for a form's files, or `raw` for a
+    /// body that is one file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload: Option<String>,
+    /// Ask the application with the request's headers alone before the
+    /// body is read. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub precheck: Option<bool>,
+    /// The largest file of an upload, for example 10MB, where that is
+    /// less than the body may be; a file is bounded by `max_body_size`
+    /// when absent. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_size: Option<String>,
+    /// The most files of one request. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 100))]
+    pub max_files: Option<u32>,
+    /// The digests computed while a file arrives: `sha256`, `sha384`,
+    /// `sha512` or `sha1`. Needs `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = ["sha256"]))]
+    pub hash: Option<Vec<String>>,
+    /// How the responses are compressed (section 4.17), each key over
+    /// the same key of the level beneath. It applies to the release's
+    /// own static files as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<Compression>,
+    /// Headers removed from, set on and added to the responses (section
+    /// 4.7). It applies to the release's own static files as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<ResponseHeaders>,
+}
+
+/// A rule's settings as numbers, as `check_request_rules` resolves them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestRuleSettings {
+    /// The path patterns, as written without a trailing slash.
+    pub paths: Vec<String>,
+    /// Each path covers that path alone.
+    pub exact: bool,
+    /// The client classes, hosts in lower case and methods in upper case
+    /// it takes.
+    pub matches: GroupMatch,
+    /// The limits it sets.
+    pub limits: RequestLimitSettings,
+    /// How uploads are received, when it says.
+    pub upload: Option<UploadSettings>,
+}
+
+/// Check the rules for some of a release's requests (section 4.6), and
+/// resolve what each selects and its limits and upload keys. A rule
+/// needs `paths` or `match`, its paths are patterns, it sets something,
+/// and no two rules ask the same of the same path, since nothing would
+/// rank them.
+pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSettings>, String> {
+    let mut resolved: Vec<RequestRuleSettings> = Vec::new();
+
+    for (index, rule) in rules.iter().enumerate() {
+        let named = if rule.paths.is_empty() {
+            format!("requests rule {}", index + 1)
+        } else {
+            format!("requests rule for {}", rule.paths.join(", "))
+        };
+        let fail = |error: String| format!("{named}: {error}");
+
+        if rule.paths.is_empty() && rule.matches.is_none() {
+            return Err(fail(
+                "a rule needs paths, match or both to say which requests it is for".to_owned(),
+            ));
+        }
+
+        check_group_match(rule.matches.as_ref()).map_err(fail)?;
+
+        if rule.exact == Some(true) && rule.paths.is_empty() {
+            return Err(fail("exact needs paths".to_owned()));
+        }
+
+        let mut paths = Vec::new();
+
+        for path in &rule.paths {
+            let pattern = muru_common::patterns::Pattern::parse(path)
+                .map_err(|error| fail(format!("paths: {error}")))?
+                .text();
+
+            if paths.contains(&pattern) {
+                return Err(fail(format!("paths names {pattern} twice")));
+            }
+
+            paths.push(pattern);
+        }
+
+        let limits = check_request_limits(
+            rule.max_body_size.as_deref(),
+            rule.timeouts.as_ref(),
+            rule.websocket_max_message_size.as_deref(),
+        )
+        .map_err(fail)?;
+
+        let upload = check_upload(&Route {
+            upload: rule.upload.clone(),
+            precheck: rule.precheck,
+            max_file_size: rule.max_file_size.clone(),
+            max_files: rule.max_files,
+            hash: rule.hash.clone(),
+            ..Default::default()
+        })
+        .map_err(fail)?;
+
+        if let Some(table) = &rule.response_headers {
+            check_response_headers(table).map_err(fail)?;
+        }
+
+        let sets = !limits.is_empty()
+            || upload.is_some()
+            || rule.compression.is_some()
+            || rule
+                .response_headers
+                .as_ref()
+                .is_some_and(|table| *table != ResponseHeaders::default());
+
+        if !sets {
+            return Err(fail("the rule sets nothing".to_owned()));
+        }
+
+        let matches = rule.matches.clone().unwrap_or_default();
+
+        let matches = GroupMatch {
+            client_class: matches.client_class,
+            host: matches
+                .host
+                .iter()
+                .map(|host| host.to_ascii_lowercase())
+                .collect(),
+            method: matches
+                .method
+                .iter()
+                .map(|method| method.to_ascii_uppercase())
+                .collect(),
+        };
+
+        let settings = RequestRuleSettings {
+            paths,
+            exact: rule.exact.unwrap_or(false),
+            matches,
+            limits,
+            upload,
+        };
+
+        // Two rules that ask the same of the same path could not be
+        // ranked. Lists that share no entry never take the same request.
+
+        let overlap = |mine: &[String], theirs: &[String]| {
+            (mine.is_empty() && theirs.is_empty())
+                || mine.iter().any(|value| theirs.contains(value))
+        };
+        let root = ["/".to_owned()];
+
+        let paths_of = |settings: &RequestRuleSettings| -> Vec<String> {
+            if settings.paths.is_empty() {
+                root.to_vec()
+            } else {
+                settings.paths.clone()
+            }
+        };
+
+        for other in &resolved {
+            let shared = paths_of(&settings)
+                .into_iter()
+                .find(|path| paths_of(other).contains(path));
+
+            if let Some(path) = shared
+                && settings.exact == other.exact
+                && overlap(&settings.matches.client_class, &other.matches.client_class)
+                && overlap(&settings.matches.host, &other.matches.host)
+                && overlap(&settings.matches.method, &other.matches.method)
+            {
+                return Err(fail(format!(
+                    "another rule asks the same of {path}; put their keys in one rule"
+                )));
+            }
+        }
+
+        resolved.push(settings);
+    }
+
+    Ok(resolved)
+}
+
+/// Check a worker group's `paths` (section 7.1): each a pattern, as a
+/// rule's are.
+pub fn check_group_paths(paths: &[String]) -> Result<(), String> {
+    for path in paths {
+        muru_common::patterns::Pattern::parse(path).map_err(|error| format!("paths: {error}"))?;
     }
 
     Ok(())
@@ -1239,6 +1496,12 @@ pub struct Release {
     /// directory under `muructl run`.
     #[serde(rename = "static", default, skip_serializing_if = "Vec::is_empty")]
     pub static_dirs: Vec<StaticDir>,
+    /// Rules for some of the release's requests (section 4.6): what
+    /// they may do, their body size, timeouts, uploads, compression and
+    /// response headers. The release's own keys are for every request
+    /// no rule covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -1270,8 +1533,14 @@ pub struct Release {
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's, else `max_body_size` in `[limits]`"))]
+    #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send to the release,
+    /// for example 16MB (section 4.18), which the edge enforces, closing
+    /// the socket with 1009 for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
@@ -2167,9 +2436,10 @@ impl Timeouts {
 pub fn check_served_limits(
     max_body_size: Option<&str>,
     timeouts: Option<&Timeouts>,
+    websocket_max_message_size: Option<&str>,
 ) -> Result<RequestLimitSettings, String> {
     let request = timeouts.map(Timeouts::request);
-    check_request_limits(max_body_size, request.as_ref())
+    check_request_limits(max_body_size, request.as_ref(), websocket_max_message_size)
 }
 
 /// The `[logging.python]` table (section 11.4): what loggers without
@@ -2410,14 +2680,25 @@ pub struct Events {
 }
 
 /// The `[limits]` table (appendix C): sizes and durations as the
-/// configuration writes them.
+/// configuration writes them. Its `max_body_size`, `queue_timeout`,
+/// `request_deadline`, `body_idle_timeout` and `response_idle_timeout`
+/// are the node's caps on what an application may ask for a request
+/// (section 4.6, ADR 0110): nothing served goes above them, and an
+/// application that asks nothing has the built-in default (10MB, 5s,
+/// 60s, 60s and 60s), lowered to the cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
-    /// Largest request body, for example 10MB.
+    /// The largest request body an application may ask for, for example
+    /// 100MB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "10MB"))]
+    #[schemars(extend("default" = "100MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message an application may ask for, for
+    /// example 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "64MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// Largest request head, for example 64KB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "64KB"))]
@@ -2430,21 +2711,25 @@ pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "30s"))]
     pub header_read_timeout: Option<String>,
-    /// Time a request may wait for a worker.
+    /// The longest an application may ask for a request to wait for a
+    /// worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "5s"))]
+    #[schemars(extend("default" = "30s"))]
     pub queue_timeout: Option<String>,
-    /// Time a request may take to produce its response head.
+    /// The longest an application may ask for a request to take to
+    /// produce its response head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "300s"))]
+    #[schemars(extend("default" = "10m"))]
     pub request_deadline: Option<String>,
-    /// Time a client may pause while sending a body.
+    /// The longest an application may ask for a client to pause while
+    /// sending a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "60s"))]
+    #[schemars(extend("default" = "5m"))]
     pub body_idle_timeout: Option<String>,
-    /// Time a worker may pause mid-response.
+    /// The longest an application may ask for a worker to pause
+    /// mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "60s"))]
+    #[schemars(extend("default" = "5m"))]
     pub response_idle_timeout: Option<String>,
     /// Open connections per listener (section 4.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2700,17 +2985,12 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
     pub canonical_redirect: bool,
-    /// The largest request body for the host's routes, for example 1MB,
-    /// replacing the daemon's `[limits]` value (section 4.6). A route's
-    /// own replaces it.
+    /// The most an application reached through the host may have for a
+    /// request (section 4.6): caps on what it asks, within the daemon's
+    /// `[limits]`. An application's own `limits` and a route's are used
+    /// in their place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`max_body_size` in `[limits]`"))]
-    pub max_body_size: Option<String>,
-    /// The timeouts of a request for the host's routes, each replacing
-    /// the daemon's `[limits]` value (section 4.6). A route's own
-    /// replace them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeouts: Option<RequestTimeouts>,
+    pub limits: Option<RequestCaps>,
     /// Which of the host's requests the access log writes: `on`,
     /// `errors` or `off`, replacing the `[logs]` table's (section 11.2).
     /// An application's own replaces it.
@@ -2951,28 +3231,110 @@ pub fn check_header_tables(
     Ok(())
 }
 
-/// The timeouts of one request (section 4.6), the `timeouts` table of a
-/// virtual host or a route. Each key replaces the same key of the level
-/// beneath, down to the daemon's `[limits]`.
+/// The timeouts of one request (section 4.6) that an application asks
+/// for, in the `timeouts` table of a requests rule. Each is lowered to
+/// the operator's cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestTimeouts {
     /// Time a request may wait for a worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`queue_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 5s"))]
     pub queue_timeout: Option<String>,
     /// Time a request may take to produce its response head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`request_deadline` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub request_deadline: Option<String>,
     /// Time a client may pause while sending a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`body_idle_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub body_idle_timeout: Option<String>,
     /// Time a worker may pause mid-response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`response_idle_timeout` in `[limits]`"))]
+    #[schemars(extend("x-default" = "the release's, else 60s"))]
     pub response_idle_timeout: Option<String>,
+}
+
+/// The operator's caps on the limits an application may ask for a
+/// request (section 4.6, ADR 0110): a `limits` table of a virtual host,
+/// an application or a route, `[serve.limits]` in the serve file and
+/// `[run.limits]` in muru.local.toml. A cap is the most an application
+/// may have: it lowers what the application asks, or the built-in
+/// default where it asks nothing, and never raises or supplies a value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestCaps {
+    /// The largest request body, for example 100MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 100MB"))]
+    pub max_body_size: Option<String>,
+    /// The longest a request may wait for a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 30s"))]
+    pub queue_timeout: Option<String>,
+    /// The longest a request may take to produce its response head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 10m"))]
+    pub request_deadline: Option<String>,
+    /// The longest a client may pause while sending a body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub body_idle_timeout: Option<String>,
+    /// The longest a worker may pause mid-response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 5m"))]
+    pub response_idle_timeout: Option<String>,
+    /// The largest WebSocket message a client may send, for example
+    /// 64MB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the wider cap, else 64MB"))]
+    pub websocket_max_message_size: Option<String>,
+}
+
+impl RequestCaps {
+    /// Whether the table sets nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The keys set, each with its value as written, in the order of
+    /// the table.
+    pub fn entries(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("max_body_size", &self.max_body_size),
+            ("queue_timeout", &self.queue_timeout),
+            ("request_deadline", &self.request_deadline),
+            ("body_idle_timeout", &self.body_idle_timeout),
+            ("response_idle_timeout", &self.response_idle_timeout),
+            (
+                "websocket_max_message_size",
+                &self.websocket_max_message_size,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.as_deref().map(|value| (key, value)))
+        .collect()
+    }
+}
+
+/// Check and parse a `limits` table of caps: a size of at least a byte
+/// and durations of more than nothing.
+pub fn check_request_caps(caps: Option<&RequestCaps>) -> Result<RequestLimitSettings, String> {
+    let Some(caps) = caps else {
+        return Ok(RequestLimitSettings::default());
+    };
+
+    check_request_limits(
+        caps.max_body_size.as_deref(),
+        Some(&RequestTimeouts {
+            queue_timeout: caps.queue_timeout.clone(),
+            request_deadline: caps.request_deadline.clone(),
+            body_idle_timeout: caps.body_idle_timeout.clone(),
+            response_idle_timeout: caps.response_idle_timeout.clone(),
+        }),
+        caps.websocket_max_message_size.as_deref(),
+    )
+    .map_err(|error| format!("limits: {}", error.trim_start_matches("timeouts.")))
 }
 
 /// The limits one level sets on a request (section 4.6), as numbers:
@@ -2990,6 +3352,8 @@ pub struct RequestLimitSettings {
     pub body_idle_timeout: Option<Duration>,
     /// Time a worker may pause mid-response.
     pub response_idle_timeout: Option<Duration>,
+    /// The largest WebSocket message a client may send, in bytes.
+    pub websocket_max_message_size: Option<u64>,
 }
 
 impl RequestLimitSettings {
@@ -2999,21 +3363,46 @@ impl RequestLimitSettings {
     }
 }
 
+/// The largest `websocket_max_message_size` there can be: what a
+/// worker's HELLO can declare (section 5.2).
+pub const MAX_WEBSOCKET_MESSAGE_SIZE: u64 = u32::MAX as u64;
+
 /// Check and parse the limits a level sets on a request: `max_body_size`
-/// of at least a byte, and timeouts of more than nothing.
+/// and `websocket_max_message_size` of at least a byte, and timeouts of
+/// more than nothing.
 pub fn check_request_limits(
     max_body_size: Option<&str>,
     timeouts: Option<&RequestTimeouts>,
+    websocket_max_message_size: Option<&str>,
 ) -> Result<RequestLimitSettings, String> {
     let mut settings = RequestLimitSettings::default();
+
+    if let Some(size) = websocket_max_message_size {
+        let bytes =
+            parse_size(size).map_err(|error| format!("websocket_max_message_size: {error}"))?;
+
+        if bytes == 0 {
+            return Err(
+                "websocket_max_message_size must be at least 1 byte; leave it out to say nothing"
+                    .to_owned(),
+            );
+        }
+
+        if bytes > MAX_WEBSOCKET_MESSAGE_SIZE {
+            return Err(format!(
+                "websocket_max_message_size must be less than 4GB, not {size}"
+            ));
+        }
+
+        settings.websocket_max_message_size = Some(bytes);
+    }
 
     if let Some(size) = max_body_size {
         let bytes = parse_size(size).map_err(|error| format!("max_body_size: {error}"))?;
 
         if bytes == 0 {
             return Err(
-                "max_body_size must be at least 1 byte; leave it out for the max_body_size of [limits]"
-                    .to_owned(),
+                "max_body_size must be at least 1 byte; leave it out to say nothing".to_owned(),
             );
         }
 
@@ -3166,17 +3555,15 @@ pub struct Route {
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
-    /// The largest request body, for example 1GB, replacing the host's,
-    /// or else the daemon's `[limits]` value, for the route (section
-    /// 4.6). On an upload route it bounds the body as received, files
-    /// included.
+    /// The most the route's application may have for a request (section
+    /// 4.6): caps on what it asks, in place of the application's and
+    /// the host's `limits` and within the daemon's `[limits]`. A cap
+    /// lowers what the application asks and never supplies a value. On
+    /// a route with no application behind it, an upstream's or a static
+    /// directory's, these are the values themselves, within the host's
+    /// and the daemon's caps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's `max_body_size`"))]
-    pub max_body_size: Option<String>,
-    /// The timeouts of the route's requests, each replacing the host's,
-    /// or else the daemon's `[limits]` value (section 4.6).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeouts: Option<RequestTimeouts>,
+    pub limits: Option<RequestCaps>,
     /// How the route's responses are compressed (section 4.17), each key
     /// replacing the host's, or else the daemon's `[compression]` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4559,7 +4946,7 @@ pub const DEFAULT_SPOOL_QUOTA: u64 = 10 * 1024 * 1024 * 1024;
 /// The upload keys other than `upload` need it, and `max_files` stays
 /// within what one request can pass to a worker.
 pub fn check_upload(route: &Route) -> Result<Option<UploadSettings>, String> {
-    check_request_limits(route.max_body_size.as_deref(), route.timeouts.as_ref())?;
+    check_request_caps(route.limits.as_ref())?;
 
     let Some(mode) = &route.upload else {
         let stray = [
@@ -5055,9 +5442,26 @@ pub fn check_release_static(entries: &[StaticDir], source: &std::path::Path) -> 
     check_static_from(entries, Some(source))
 }
 
+/// [`check_static`] for entries that are one machine's (issue 1158): a
+/// `--static` option or `MURU_SERVE_STATIC` of `muructl run` and `muructl
+/// serve`, or `[[static]]` in a muru.local.toml or a serve file. A `dir`
+/// may be an absolute path there, which a table committed with the
+/// project and a release may not have.
+pub fn check_machine_static(entries: &[StaticDir]) -> Result<(), String> {
+    check_static_with(entries, None, true)
+}
+
 fn check_static_from(
     entries: &[StaticDir],
     source: Option<&std::path::Path>,
+) -> Result<(), String> {
+    check_static_with(entries, source, false)
+}
+
+fn check_static_with(
+    entries: &[StaticDir],
+    source: Option<&std::path::Path>,
+    machine: bool,
 ) -> Result<(), String> {
     for (index, entry) in entries.iter().enumerate() {
         let label = format!("static {:?}", entry.path);
@@ -5076,7 +5480,12 @@ fn check_static_from(
             return Err(format!("{label}: dir names the directory served"));
         }
 
-        places::Place::parse_in(&entry.dir, source).map_err(|error| format!("{label}: {error}"))?;
+        if machine {
+            places::Place::parse_machine(&entry.dir)
+        } else {
+            places::Place::parse_in(&entry.dir, source)
+        }
+        .map_err(|error| format!("{label}: {error}"))?;
 
         if let Some(other) = entries[..index]
             .iter()
@@ -6765,6 +7174,13 @@ pub struct App {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
     pub priority: Option<i32>,
+    /// The most the application may have for a request (section 4.6):
+    /// caps on what its releases ask, in place of its virtual host's
+    /// `limits` and within the daemon's `[limits]`. A route's own are
+    /// used in their place. They apply to the releases that serve, with
+    /// no new release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RequestCaps>,
     /// Which of the application's requests the access log writes, over
     /// the `[logs]` table's choice: `on`, `errors` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7010,6 +7426,7 @@ impl App {
             group,
             umask,
             priority,
+            limits,
             access_log,
             access_log_exclude,
             slow,
@@ -7037,6 +7454,7 @@ impl App {
             || group.is_some()
             || umask.is_some()
             || priority.is_some()
+            || limits.is_some()
             || access_log.is_some()
             || !access_log_exclude.is_empty()
             || slow.is_some()
@@ -7070,6 +7488,7 @@ impl App {
             group,
             umask,
             priority,
+            limits,
             access_log,
             access_log_exclude,
             slow,
@@ -7097,6 +7516,7 @@ impl App {
         self.group = group;
         self.umask = umask;
         self.priority = priority;
+        self.limits = limits;
         self.access_log = access_log;
         self.access_log_exclude = access_log_exclude;
         self.slow = slow;
@@ -7713,6 +8133,11 @@ pub struct LocalFile {
     /// The `[vars]` table (issue 1042): the values of the project's
     /// named values on this machine, over the project's run table's.
     pub vars: BTreeMap<String, String>,
+    /// The `[[static]]` entries (issue 1158): directories of files this
+    /// machine's runs serve, each in place of the project's entry with
+    /// the same path prefix or added to them. A `dir` may be an absolute
+    /// path, since the file is one machine's.
+    pub static_dirs: Vec<StaticDir>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -7912,6 +8337,12 @@ pub struct RunSettings {
     /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
+    /// The most the application may have for a request on this machine
+    /// (section 4.6): caps on what it asks in its own table and its
+    /// requests rules, which `--max-body-size` and `--timeout` set for
+    /// one run. A table of muru.local.toml alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RequestCaps>,
 }
 
 impl RunSettings {
@@ -7968,11 +8399,14 @@ impl RunSettings {
                 .chain(&over.vars)
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
+            limits: over.limits.clone().or_else(|| self.limits.clone()),
         }
     }
 
     /// Check the values, as the flags they stand for are checked.
     pub fn check(&self) -> Result<(), String> {
+        check_request_caps(self.limits.as_ref())?;
+
         for (key, port) in [("port", &self.port), ("https_port", &self.https_port)] {
             if let Some(RunPort::Named(name)) = port
                 && !name.eq_ignore_ascii_case("auto")
@@ -8010,6 +8444,33 @@ pub const NO_RUNTIME_DIR_KEY: &str = "runtime_dir is not a key of the serve tabl
      directory is set with --runtime-dir or MURU_SERVE_RUNTIME_DIR where muructl serve is \
      started, and is otherwise the one the build record names";
 
+/// What a serve table with a `python` key is told (issue 1158).
+pub const NO_PYTHON_KEY: &str = "python is not a key of the serve table: the interpreter is set \
+     with --python or MURU_SERVE_PYTHON where muructl serve is started, and the version of \
+     Python the project needs is python in the project's own table";
+
+/// What a serve table with a `max_body_size` key is told (issue 1153).
+pub const NO_MAX_BODY_SIZE_KEY: &str = "max_body_size is not a key of the serve table: the \
+     application asks for a body size as max_body_size in its own table or in a requests rule, \
+     and the operator caps it as max_body_size in [serve.limits] of the file muructl serve \
+     --config names, with --max-body-size or with MURU_SERVE_MAX_BODY_SIZE";
+
+/// What a serve table with a `websocket_max_message_size` key is told
+/// (issue 1171).
+pub const NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY: &str = "websocket_max_message_size is not a key of      the serve table: the application asks for a WebSocket message size as      websocket_max_message_size in its own table or in a requests rule, and the operator caps      it as websocket_max_message_size in [serve.limits] of the file muructl serve --config      names, with --websocket-max-message-size or with MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE";
+
+fn no_websocket_max_message_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY))
+}
+
+fn no_max_body_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_MAX_BODY_SIZE_KEY))
+}
+
+fn no_python<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(NO_PYTHON_KEY))
+}
+
 fn no_run_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(NO_RUN_DIR_KEY))
 }
@@ -8019,10 +8480,11 @@ fn no_runtime_dir<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error
 }
 
 /// The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the
-/// file `muructl serve --config` names in its place): how `muructl serve`
-/// runs the application in a container (section 13.9). A key is a flag of the command in snake
-/// case, taking the flag's value; a list key takes the values the flag
-/// would be repeated with.
+/// file `muructl serve --config` names, which is laid over it): how
+/// `muructl serve` runs the application in a container (section 13.9,
+/// ADR 0108). A key is a flag of the command in snake case, taking the
+/// flag's value; a list key takes the values the flag would be repeated
+/// with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServeSettings {
@@ -8078,13 +8540,32 @@ pub struct ServeSettings {
     /// The module providing the lifecycle hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<String>,
-    /// Timeouts as NAME=DURATION, as `--timeout` takes them.
+    /// The workers' and the connections' timeouts as NAME=DURATION, as
+    /// `--timeout` takes them. The four timeouts of a request (`queue`,
+    /// `deadline`, `body_idle` and `response_idle`) are not set here:
+    /// the application asks for them in its own table, and the operator
+    /// caps them in `[serve.limits]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Vec<String>>,
-    /// The largest request body accepted.
+    /// Not a key (issue 1153): the application asks for a body size in
+    /// its own table, and the operator caps it.
+    #[serde(default, skip_serializing, deserialize_with = "no_max_body_size")]
+    #[schemars(skip)]
+    pub max_body_size: (),
+    /// Not a key (issue 1171): the application asks for a WebSocket
+    /// message size in its own table, and the operator caps it.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "no_websocket_max_message_size"
+    )]
+    #[schemars(skip)]
+    pub websocket_max_message_size: (),
+    /// The most the application may have for a request (section 4.6):
+    /// caps on what it asks in its own table and its requests rules. A
+    /// table of the serve file alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "10MB"))]
-    pub max_body_size: Option<String>,
+    pub limits: Option<RequestCaps>,
     /// Requests a worker serves before it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -8116,9 +8597,13 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0))]
     pub max_requests_per_connection: Option<u64>,
-    /// Directories of files as PREFIX=DIR.
-    #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
-    pub static_dirs: Option<Vec<String>>,
+    /// Directories of files the edge serves under `muructl serve`, as
+    /// entries with the keys of `[[tool.muru.static]]`, each in place of
+    /// the project's entry with the same path prefix, or added to them.
+    /// A key of the project's own serve table; in the file `muructl serve
+    /// --config` names the entries are `[[static]]`.
+    #[serde(default, rename = "static", skip_serializing_if = "Vec::is_empty")]
+    pub static_dirs: Vec<StaticDir>,
     /// Whether responses are compressed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
@@ -8148,12 +8633,12 @@ pub struct ServeSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = false))]
     pub timestamps: Option<bool>,
-    /// The interpreter: a path, or a request in uv's syntax. When absent,
-    /// `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`,
-    /// else the interpreter `muructl run` would find.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "found at start"))]
-    pub python: Option<String>,
+    /// Not a key (issue 1158): which interpreter one start uses is said
+    /// where it is started, as `muructl run` takes it. A file that has
+    /// it is told what sets it.
+    #[serde(default, skip_serializing, deserialize_with = "no_python")]
+    #[schemars(skip)]
+    pub python: (),
     /// Not a key (issue 1169): the run and runtime directories are where
     /// one process runs, not what the application is. A file that has
     /// either is told what sets it.
@@ -8395,6 +8880,12 @@ pub struct ToolMuru {
     /// directory under `muructl run`.
     #[serde(rename = "static", default, skip_serializing_if = "Vec::is_empty")]
     pub static_dirs: Vec<StaticDir>,
+    /// Rules for some of the release's requests (section 4.6): what
+    /// they may do, their body size, timeouts, uploads, compression and
+    /// response headers. The release's own keys are for every request
+    /// no rule covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<RequestRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -8424,8 +8915,14 @@ pub struct ToolMuru {
     /// The largest body of a request the release serves, for example
     /// 50MB (section 4.6), which the edge enforces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "the host's, else `max_body_size` in `[limits]`"))]
+    #[schemars(extend("default" = "10MB"))]
     pub max_body_size: Option<String>,
+    /// The largest WebSocket message a client may send to the release,
+    /// for example 16MB (section 4.18), which the edge enforces, closing
+    /// the socket with 1009 for more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1MB"))]
+    pub websocket_max_message_size: Option<String>,
     /// The memory policy for the workers (section 7.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
@@ -8728,47 +9225,6 @@ fn with_daemon_hint(message: String, text: &str) -> String {
     }
 }
 
-/// Read a project's settings from one named file, used in place of the
-/// file beside the code (section 13.9): a file named pyproject.toml for
-/// its `[tool.muru]` table, and any other as a muru.toml, the keys at its
-/// top level.
-pub fn load_project_file(path: &Path) -> Result<(PathBuf, ToolMuru), ProjectError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ProjectError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let invalid = |message: String| ProjectError::Invalid {
-        path: path.to_path_buf(),
-        message,
-    };
-
-    let table = if path
-        .file_name()
-        .is_some_and(|name| name == "pyproject.toml")
-    {
-        parse_pyproject(&text)
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("it has no [tool.muru] table".to_owned()))?
-    } else {
-        parse_muru_toml(&text).map_err(|message| invalid(with_daemon_hint(message, &text)))?
-    };
-
-    Ok((path.to_path_buf(), table))
-}
-
-/// A project's settings: from `file` when one is named, in place of
-/// whatever is beside the code, else from `dir` as [`load_project`]
-/// reads them.
-pub fn load_settings(
-    dir: &Path,
-    file: Option<&Path>,
-) -> Result<Option<(PathBuf, ToolMuru)>, ProjectError> {
-    match file {
-        Some(file) => load_project_file(file).map(Some),
-        None => load_project(dir),
-    }
-}
-
 /// The pyproject.toml whose `[tool.muru]` table is not read because the
 /// project has a muru.toml too, which is used in its place: the two are
 /// never merged.
@@ -8837,10 +9293,11 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "instance"
                 | "places"
                 | "vars"
+                | "static"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places] and [vars]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars] and [[static]]; the application's settings belong in {there}"
         ));
     }
 
@@ -8954,6 +9411,209 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         instance,
         places,
         vars,
+        static_dirs: machine_static(&document)?,
+    })
+}
+
+/// The `[[static]]` entries of a file that is one machine's, a
+/// muru.local.toml or the file `muructl serve --config` names (issue
+/// 1158): full entries, checked as the project's are, except that a
+/// `dir` may be an absolute path.
+fn machine_static(document: &toml::Table) -> Result<Vec<StaticDir>, String> {
+    let entries = match document.get("static") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<StaticDir>>()
+            .map_err(|error| format!("[[static]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_machine_static(&entries).map_err(|error| format!("[[static]] {error}"))?;
+    Ok(entries)
+}
+
+/// What the file `muructl serve --config` or `MURU_SERVE_CONFIG` names
+/// holds (section 13.9, ADR 0108): the settings of whoever operates one
+/// deployment, laid over the project's own as muru.local.toml's are for
+/// `muructl run`. A key it does not set is the project's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServeFile {
+    /// The `[serve]` table, over the project's serve table.
+    pub serve: ServeSettings,
+    /// The `[places]` table: where the project's named places are in
+    /// this deployment, over the project's serve table's.
+    pub places: BTreeMap<String, places::Binding>,
+    /// The `[vars]` table: the values of the project's named values in
+    /// this deployment, over the project's serve table's.
+    pub vars: BTreeMap<String, String>,
+    /// The `[[static]]` entries, each in place of the project's entry
+    /// with the same path prefix or added to them. A `dir` may be an
+    /// absolute path.
+    pub static_dirs: Vec<StaticDir>,
+    /// The `[[instrumentation]]` entries, which come before the
+    /// project's.
+    pub instrumentation: Vec<Instrumentation>,
+    /// `tracing`, in place of the project's.
+    pub tracing: Option<Tracing>,
+    /// `lazy_imports`, in place of the project's.
+    pub lazy_imports: Option<bool>,
+    /// `import_report`, in place of the project's.
+    pub import_report: Option<bool>,
+}
+
+/// What the serve file is called in a message.
+const SERVE_FILE: &str = "the file muructl serve --config names";
+
+/// The keys of the serve file's `[serve]` table that are refused, each
+/// with where what it would set is said (issue 1158). Those that find
+/// the files or act on one invocation are options, and the tables of
+/// names sit at the file's top level, as muru.local.toml has them.
+const SERVE_FILE_REFUSED: [(&str, &str); 7] = [
+    (
+        "chdir",
+        "the project is found before any file is read, with --chdir or MURU_SERVE_CHDIR",
+    ),
+    (
+        "config",
+        "this file is the one --config or MURU_SERVE_CONFIG names",
+    ),
+    (
+        "print_config",
+        "--print-config is given to the one command that is to print its settings",
+    ),
+    (
+        "label",
+        "a label belongs to one start, and is given with --label",
+    ),
+    (
+        "places",
+        "in this file the places of the deployment are bound in [places]",
+    ),
+    (
+        "vars",
+        "in this file the named values of the deployment are set in [vars]",
+    ),
+    ("static", "in this file the entries are [[static]]"),
+];
+
+/// Read the serve file at `path`.
+pub fn load_serve_file(path: &Path) -> Result<ServeFile, ProjectError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ProjectError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    parse_serve_file(&text).map_err(|message| ProjectError::Invalid {
+        path: path.to_path_buf(),
+        message,
+    })
+}
+
+/// Parse a serve file: the `[serve]` table, `[places]`, `[vars]`,
+/// `[[static]]`, `[[instrumentation]]`, `tracing`, `lazy_imports` and
+/// `import_report`. Anything else is refused, saying where it belongs.
+pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
+    let document: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
+
+    if document.contains_key("env") {
+        return Err(format!(
+            "env is not a key of {SERVE_FILE}: set a variable on the container, and name it in \
+             pass_env when clean_env is on"
+        ));
+    }
+
+    if let Some(key) = document.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "serve"
+                | "places"
+                | "vars"
+                | "static"
+                | "instrumentation"
+                | "tracing"
+                | "lazy_imports"
+                | "import_report"
+        )
+    }) {
+        return Err(format!(
+            "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
+             [vars], [[static]], [[instrumentation]], tracing, lazy_imports and import_report; \
+             the application's settings belong in the project's pyproject.toml or muru.toml"
+        ));
+    }
+
+    let serve = match document.get("serve") {
+        Some(toml::Value::Table(serve)) => {
+            if let Some((key, why)) = SERVE_FILE_REFUSED
+                .iter()
+                .find(|(key, _)| serve.contains_key(*key))
+            {
+                return Err(format!("[serve] {key} is not a key of {SERVE_FILE}: {why}"));
+            }
+
+            toml::Value::Table(serve.clone())
+                .try_into::<ServeSettings>()
+                .map_err(|error| format!("[serve] {error}"))?
+        }
+        Some(_) => return Err("[serve] is not a table".to_owned()),
+        None => ServeSettings::default(),
+    };
+
+    check_request_caps(serve.limits.as_ref()).map_err(|error| format!("[serve] {error}"))?;
+    check_serve_timeout_names(&serve, "the [serve] table")
+        .map_err(|error| format!("[serve] {error}"))?;
+
+    let places = match document.get("places") {
+        Some(places) => places
+            .clone()
+            .try_into::<BTreeMap<String, places::Binding>>()
+            .map_err(|error| format!("[places] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    let vars = match document.get("vars") {
+        Some(vars) => vars
+            .clone()
+            .try_into::<BTreeMap<String, String>>()
+            .map_err(|error| format!("[vars] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    let instrumentation = match document.get("instrumentation") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<Instrumentation>>()
+            .map_err(|error| format!("[[instrumentation]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_instrumentation(&instrumentation)?;
+
+    let tracing = match document.get("tracing") {
+        Some(tracing) => Some(
+            tracing
+                .clone()
+                .try_into::<Tracing>()
+                .map_err(|error| format!("tracing: {error}"))?,
+        ),
+        None => None,
+    };
+
+    let flag = |key: &str| match document.get(key) {
+        Some(toml::Value::Boolean(on)) => Ok(Some(*on)),
+        Some(_) => Err(format!("{key}: true or false")),
+        None => Ok(None),
+    };
+
+    Ok(ServeFile {
+        serve,
+        places,
+        vars,
+        static_dirs: machine_static(&document)?,
+        instrumentation,
+        tracing,
+        lazy_imports: flag("lazy_imports")?,
+        import_report: flag("import_report")?,
     })
 }
 
@@ -8973,13 +9633,76 @@ pub fn parse_muru_toml(text: &str) -> Result<ToolMuru, String> {
 /// A project's table with its `app` checked as an application name is
 /// (issue 1121).
 fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
-    match &table.app {
-        Some(app) if !valid_name(app) => Err(format!(
+    if let Some(app) = &table.app
+        && !valid_name(app)
+    {
+        return Err(format!(
             "app {app:?} is not a valid application name: lowercase letters, digits and \
              hyphens, up to 63 characters"
-        )),
-        _ => Ok(table),
+        ));
     }
+
+    // Section 4.6 (ADR 0110): caps are the operator's, and the tables
+    // committed with the project are the application's.
+
+    if table.run.as_ref().is_some_and(|run| run.limits.is_some()) {
+        return Err(format!(
+            "limits is not a table of the project's run table: caps on what the application \
+             asks are one machine's, set in [run.limits] of {LOCAL_FILE} or with \
+             --max-body-size and --timeout; the application asks in its own table and its \
+             requests rules"
+        ));
+    }
+
+    if let Some(serve) = &table.serve {
+        if serve.limits.is_some() {
+            return Err(
+                "limits is not a table of the project's serve table: caps on what the \
+                 application asks are the operator's, set in [serve.limits] of the file \
+                 muructl serve --config names, with --max-body-size and --timeout, or with \
+                 MURU_SERVE_MAX_BODY_SIZE and MURU_SERVE_TIMEOUT; the application asks in its \
+                 own table and its requests rules"
+                    .to_owned(),
+            );
+        }
+
+        check_serve_timeout_names(serve, "the project's serve table")?;
+    }
+
+    Ok(table)
+}
+
+/// The names `--timeout` takes for the four timeouts of a request that
+/// an application asks for and an operator caps (section 4.6), each
+/// with its key in a `limits` table.
+pub const REQUEST_TIMEOUT_NAMES: [(&str, &str); 4] = [
+    ("queue", "queue_timeout"),
+    ("deadline", "request_deadline"),
+    ("body_idle", "body_idle_timeout"),
+    ("response_idle", "response_idle_timeout"),
+];
+
+/// Refuse a request timeout in a serve table's `timeout` list: the
+/// application asks for one in its own table, and the operator caps it
+/// in `[serve.limits]`, with `--timeout` or with `MURU_SERVE_TIMEOUT`.
+fn check_serve_timeout_names(serve: &ServeSettings, table: &str) -> Result<(), String> {
+    for item in serve.timeout.iter().flatten() {
+        let name = item.split_once('=').map_or(item.as_str(), |(name, _)| name);
+
+        if let Some((name, key)) = REQUEST_TIMEOUT_NAMES
+            .iter()
+            .find(|(known, _)| *known == name.trim())
+        {
+            return Err(format!(
+                "timeout: {name} is not a timeout of {table}: the application asks for \
+                 {key} in the timeouts of its own table or of a requests rule, and the \
+                 operator caps it as {key} in [serve.limits] of the file muructl serve \
+                 --config names, with --timeout {name}= or with MURU_SERVE_TIMEOUT"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// The `[tool.muru]` table of a pyproject.toml, if it has one.
@@ -9739,9 +10462,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             ),
             ("upload = 'raw'\nhash = ['md5']", "hash: \"md5\""),
             ("upload = 'raw'\nmax_file_size = 'big'", "max_file_size:"),
-            ("max_body_size = 'lots'", "max_body_size:"),
+            ("limits = { max_body_size = 'lots' }", "max_body_size:"),
             (
-                "max_body_size = '0'",
+                "limits = { max_body_size = '0' }",
                 "max_body_size must be at least 1 byte",
             ),
         ] {
@@ -9790,10 +10513,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     #[test]
     fn a_levels_request_limits_are_parsed_and_must_be_more_than_nothing() {
         assert_eq!(
-            check_request_limits(None, None),
+            check_request_limits(None, None, None),
             Ok(RequestLimitSettings::default())
         );
-        assert!(check_request_limits(None, None).unwrap().is_empty());
+        assert!(check_request_limits(None, None, None).unwrap().is_empty());
 
         let timeouts = RequestTimeouts {
             queue_timeout: Some("2s".to_owned()),
@@ -9802,29 +10525,30 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             response_idle_timeout: Some("250ms".to_owned()),
         };
         assert_eq!(
-            check_request_limits(Some("1MB"), Some(&timeouts)),
+            check_request_limits(Some("1MB"), Some(&timeouts), Some("16MB")),
             Ok(RequestLimitSettings {
                 max_body_size: Some(1024 * 1024),
                 queue_timeout: Some(Duration::from_secs(2)),
                 request_deadline: Some(Duration::from_secs(30)),
                 body_idle_timeout: None,
                 response_idle_timeout: Some(Duration::from_millis(250)),
+                websocket_max_message_size: Some(16 * 1024 * 1024),
             })
         );
 
-        let error = check_request_limits(Some("0"), None).unwrap_err();
+        let error = check_request_limits(Some("0"), None, None).unwrap_err();
         assert!(
             error.starts_with("max_body_size must be at least 1 byte"),
             "{error}"
         );
-        let error = check_request_limits(Some("lots"), None).unwrap_err();
+        let error = check_request_limits(Some("lots"), None, None).unwrap_err();
         assert!(error.starts_with("max_body_size:"), "{error}");
 
         let zero = RequestTimeouts {
             request_deadline: Some("0s".to_owned()),
             ..RequestTimeouts::default()
         };
-        let error = check_request_limits(None, Some(&zero)).unwrap_err();
+        let error = check_request_limits(None, Some(&zero), None).unwrap_err();
         assert!(
             error.starts_with("timeouts.request_deadline must be more than 0"),
             "{error}"
@@ -9834,9 +10558,39 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             queue_timeout: Some("soon".to_owned()),
             ..RequestTimeouts::default()
         };
-        let error = check_request_limits(None, Some(&unreadable)).unwrap_err();
+        let error = check_request_limits(None, Some(&unreadable), None).unwrap_err();
         assert!(error.starts_with("timeouts.queue_timeout:"), "{error}");
         assert!(toml::from_str::<Host>("timeouts = { deadline = '1s' }").is_err());
+
+        // Issue 1171: a WebSocket message size is at least a byte and
+        // no more than a worker can declare.
+
+        for (size, message) in [
+            ("0", "websocket_max_message_size must be at least 1 byte"),
+            ("4GB", "websocket_max_message_size must be less than 4GB"),
+            ("big", "websocket_max_message_size:"),
+        ] {
+            let error = check_request_limits(None, None, Some(size)).unwrap_err();
+            assert!(error.starts_with(message), "{error}");
+        }
+
+        // It is a key of a rule, a release and a limits table, and of
+        // no mount, group or serve table.
+
+        assert!(
+            toml::from_str::<RequestRule>("paths = ['/a']\nwebsocket_max_message_size = '2MB'")
+                .is_ok()
+        );
+        assert!(toml::from_str::<RequestCaps>("websocket_max_message_size = '2MB'").is_ok());
+        assert!(toml::from_str::<Group>("websocket_max_message_size = '2MB'").is_err());
+        assert!(toml::from_str::<Mount>("websocket_max_message_size = '2MB'").is_err());
+        let refused = toml::from_str::<ServeSettings>("websocket_max_message_size = '2MB'");
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("websocket_max_message_size in [serve.limits]")
+        );
     }
 
     #[test]
@@ -9966,10 +10720,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                 https_redirect: true,
                 canonical: Some("shop.example.com".to_owned()),
                 canonical_redirect: true,
-                max_body_size: Some("1MB".to_owned()),
-                timeouts: Some(RequestTimeouts {
+                limits: Some(RequestCaps {
+                    max_body_size: Some("1MB".to_owned()),
                     request_deadline: Some("30s".to_owned()),
-                    ..RequestTimeouts::default()
+                    ..RequestCaps::default()
                 }),
                 access_log: Some("errors".to_owned()),
                 ..Host::default()
@@ -9999,10 +10753,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                 sticky: Some(true),
                 ..Traffic::default()
             }),
-            max_body_size: Some("1GB".to_owned()),
-            timeouts: Some(RequestTimeouts {
+            limits: Some(RequestCaps {
+                max_body_size: Some("1GB".to_owned()),
                 queue_timeout: Some("2s".to_owned()),
-                ..RequestTimeouts::default()
+                ..RequestCaps::default()
             }),
             compression: Some(Compression {
                 enabled: Some(false),
@@ -10049,9 +10803,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(text.contains("trusted = [\"10.0.0.0/8\"]"), "{text}");
         assert!(text.contains("max_connections = 500"), "{text}");
         assert!(text.contains("canonical_redirect = true"), "{text}");
-        assert!(text.contains("[host.shop.timeouts]"), "{text}");
+        assert!(text.contains("[host.shop.limits]"), "{text}");
         assert!(text.contains("request_deadline = \"30s\""), "{text}");
-        assert!(text.contains("[route.timeouts]"), "{text}");
+        assert!(text.contains("[route.limits]"), "{text}");
         assert!(text.contains("[route.compression]"), "{text}");
         assert!(text.contains("[route.request_headers]"), "{text}");
         assert!(text.contains("remove = [\"X-Debug\"]"), "{text}");
@@ -10798,41 +11552,118 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
-    fn a_named_file_is_read_in_place_of_the_projects() {
-        let dir = std::env::temp_dir().join(format!("muru-config-named-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("mounted")).unwrap();
-        std::fs::write(dir.join("muru.toml"), "entrypoint = 'in:project'\n").unwrap();
+    fn the_serve_table_has_no_python() {
+        // Issue 1158: the interpreter is an option and a variable only.
 
-        // Any name is read as a muru.toml, and pyproject.toml for its table.
+        let refused = toml::from_str::<ServeSettings>("python = '/app/.venv/bin/python'\n")
+            .expect_err("refused")
+            .to_string();
+        assert!(refused.contains(NO_PYTHON_KEY), "{refused}");
+    }
 
-        let settings = dir.join("mounted/settings.toml");
-        std::fs::write(
-            &settings,
-            "entrypoint = 'in:mount'\n[serve]\nprocesses = 3\n",
+    #[test]
+    fn the_serve_tables_static_entries_are_full_entries() {
+        let table: ServeSettings = toml::from_str(
+            "[[static]]\npath = '/assets/'\ndir = 'static:'\ncache = { max_age = '1y' }\n",
         )
-        .unwrap();
-        let (path, table) = load_settings(&dir, Some(&settings)).unwrap().unwrap();
-        assert_eq!(path, settings);
-        assert_eq!(table.entrypoint.as_deref(), Some("in:mount"));
-        assert!(table.serve.is_some());
+        .expect("valid");
+        assert_eq!(table.static_dirs.len(), 1);
+        assert_eq!(table.static_dirs[0].path, "/assets/");
+        assert!(table.static_dirs[0].cache.is_some());
 
-        let pyproject = dir.join("mounted/pyproject.toml");
-        std::fs::write(&pyproject, "[tool.muru]\nentrypoint = 'in:pyproject'\n").unwrap();
-        let (_, table) = load_project_file(&pyproject).unwrap();
-        assert_eq!(table.entrypoint.as_deref(), Some("in:pyproject"));
-        std::fs::write(&pyproject, "[project]\nname = 'x'\n").unwrap();
-        let error = load_project_file(&pyproject).unwrap_err().to_string();
-        assert!(error.ends_with("it has no [tool.muru] table"), "{error}");
+        // The short form is an option's and a variable's.
 
-        // With none named, the project's own is read.
+        assert!(toml::from_str::<ServeSettings>("static = ['/assets/=static:']\n").is_err());
+    }
 
-        let (_, table) = load_settings(&dir, None).unwrap().unwrap();
-        assert_eq!(table.entrypoint.as_deref(), Some("in:project"));
-        assert!(matches!(
-            load_settings(&dir, Some(&dir.join("missing.toml"))),
-            Err(ProjectError::Read { .. })
-        ));
-        std::fs::remove_dir_all(&dir).unwrap();
+    #[test]
+    fn a_serve_file_holds_the_operators_settings_and_no_others() {
+        // Issue 1158: the file is laid over the project's settings, so
+        // it holds what one deployment changes and nothing else.
+
+        let file = parse_serve_file(
+            "tracing = true\nlazy_imports = false\nimport_report = true\n\
+             [serve]\nprocesses = 3\ntimeout = ['hard=30s']\n\
+             [places]\nreports = '/srv/reports'\n\
+             [vars]\nqueue = 'shop'\n\
+             [[static]]\npath = '/assets/'\ndir = '/srv/assets'\nfallback = 'index.html'\n\
+             [[instrumentation]]\nmodule = 'timer'\n",
+        )
+        .expect("valid");
+
+        assert_eq!(file.serve.processes, Some(Count::Number(3)));
+        assert_eq!(file.serve.timeout, Some(vec!["hard=30s".to_owned()]));
+        assert_eq!(
+            file.places["reports"],
+            places::Binding::Path("/srv/reports".to_owned())
+        );
+        assert_eq!(file.vars["queue"], "shop");
+        assert_eq!(file.static_dirs[0].dir, "/srv/assets");
+        assert_eq!(file.static_dirs[0].fallback.as_deref(), Some("index.html"));
+        assert_eq!(file.instrumentation[0].module, "timer");
+        assert_eq!(file.tracing, Some(Tracing::Enabled(true)));
+        assert_eq!(file.lazy_imports, Some(false));
+        assert_eq!(file.import_report, Some(true));
+        assert_eq!(parse_serve_file("").unwrap(), ServeFile::default());
+
+        // Each key refused says where what it would set belongs.
+
+        for (text, said) in [
+            (
+                "entrypoint = 'shop:app'\n",
+                "the application's settings belong in",
+            ),
+            ("[mounts.api]\npath = '/api'\n", "mounts is not a key of"),
+            ("[env]\nA = 'b'\n", "set a variable on the container"),
+            ("[serve]\nchdir = '/app'\n", "--chdir or MURU_SERVE_CHDIR"),
+            (
+                "[serve]\nconfig = 'x.toml'\n",
+                "--config or MURU_SERVE_CONFIG",
+            ),
+            ("[serve]\nprint_config = true\n", "--print-config"),
+            ("[serve]\nlabel = 'a'\n", "--label"),
+            ("[serve]\nrun_dir = '/run/x'\n", NO_RUN_DIR_KEY),
+            ("[serve]\nruntime_dir = '/opt/x'\n", NO_RUNTIME_DIR_KEY),
+            ("[serve]\npython = '3.15t'\n", NO_PYTHON_KEY),
+            ("[serve.places]\na = 'b'\n", "bound in [places]"),
+            ("[serve.vars]\na = 'b'\n", "set in [vars]"),
+            (
+                "[[serve.static]]\npath = '/a/'\ndir = 'a'\n",
+                "the entries are [[static]]",
+            ),
+            (
+                "[[static]]\npath = '/'\ndir = 'a'\n",
+                "cannot be a static prefix",
+            ),
+        ] {
+            let refused = parse_serve_file(text).expect_err(text);
+            assert!(refused.contains(said), "{text}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_machines_static_entry_may_name_an_absolute_directory() {
+        // Issue 1158: muru.local.toml and the serve file are one
+        // machine's; a table committed with the project is not.
+
+        let entry = StaticDir {
+            path: "/assets/".to_owned(),
+            dir: "/srv/assets".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(check_machine_static(std::slice::from_ref(&entry)), Ok(()));
+        assert!(
+            check_static(std::slice::from_ref(&entry))
+                .unwrap_err()
+                .contains("is an absolute path")
+        );
+
+        let local = parse_local("[[static]]\npath = '/assets/'\ndir = '/srv/assets'\n", None)
+            .expect("valid");
+        assert_eq!(local.static_dirs, vec![entry]);
+
+        let refused = parse_local("[[static]]\npath = 'assets'\ndir = 'a'\n", None).unwrap_err();
+        assert!(refused.contains("must start with /"), "{refused}");
     }
 
     #[test]

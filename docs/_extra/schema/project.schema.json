@@ -292,6 +292,54 @@
       },
       "type": "object"
     },
+    "Compression": {
+      "additionalProperties": false,
+      "description": "The `[compression]` table: how the edge compresses responses. Every key is optional. A virtual host and a route take the same table, where a key left out is the level beneath's.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether responses are compressed at all.",
+          "type": "boolean"
+        },
+        "encodings": {
+          "default": [
+            "br",
+            "zstd",
+            "gzip"
+          ],
+          "description": "The encodings offered in preference order: br, zstd and gzip. An empty list is refused; `enabled = false` turns compression off.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "level": {
+          "default": "default",
+          "description": "How hard to compress: fast, default or best.",
+          "type": "string"
+        },
+        "min_size": {
+          "default": "1KB",
+          "description": "The smallest body worth compressing, for example 1KB; at least 1 byte.",
+          "type": "string"
+        },
+        "types": {
+          "default": [
+            "text/*",
+            "application/json",
+            "application/javascript",
+            "application/xml",
+            "image/svg+xml"
+          ],
+          "description": "The content types compressed: exact types or a family as text/*. An empty list is refused.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Count": {
       "anyOf": [
         {
@@ -475,7 +523,7 @@
     },
     "Group": {
       "additionalProperties": false,
-      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings.",
+      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.",
       "properties": {
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once.",
@@ -487,11 +535,6 @@
         "match": {
           "$ref": "#/$defs/GroupMatch",
           "description": "What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path."
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the group serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the release's"
         },
         "max_lifetime": {
           "description": "How long a worker of the group lives before it is replaced, for example 1h, with jitter.",
@@ -536,7 +579,7 @@
           "type": "boolean"
         },
         "paths": {
-          "description": "Path prefixes, with an optional trailing `*`; the most specific match across all groups wins.",
+          "description": "Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`.",
           "items": {
             "type": "string"
           },
@@ -569,7 +612,7 @@
         },
         "timeouts": {
           "$ref": "#/$defs/Timeouts",
-          "description": "The group's own timeouts, each the release's when absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to the release."
+          "description": "The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's."
         }
       },
       "type": "object"
@@ -616,6 +659,22 @@
           "type": "string"
         }
       ]
+    },
+    "HeaderValues": {
+      "anyOf": [
+        {
+          "description": "One value.",
+          "type": "string"
+        },
+        {
+          "description": "A value for each time the header is sent.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "One value of a header, or several for a header sent more than once."
     },
     "InputValue": {
       "additionalProperties": false,
@@ -824,7 +883,7 @@
     },
     "Mount": {
       "additionalProperties": false,
-      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /.",
+      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /. What a mount's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule for its path.",
       "properties": {
         "accel_redirect": {
           "description": "Treat an `X-Accel-Redirect` response header from the mount as an internal redirect.",
@@ -866,11 +925,6 @@
           "default": false,
           "description": "Reachable only through internal redirects: a client's request for its path is answered 404.",
           "type": "boolean"
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the mount serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the worker group's, else the release's"
         },
         "max_connections": {
           "description": "Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent.",
@@ -1012,6 +1066,136 @@
             "type": "string"
           },
           "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RequestRule": {
+      "additionalProperties": false,
+      "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
+      "properties": {
+        "compression": {
+          "$ref": "#/$defs/Compression",
+          "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "hash": {
+          "default": [
+            "sha256"
+          ],
+          "description": "The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries."
+        },
+        "max_body_size": {
+          "description": "The largest body of a request the rule covers, for example 100MB.",
+          "type": "string",
+          "x-default": "the release's"
+        },
+        "max_file_size": {
+          "description": "The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`.",
+          "type": "string"
+        },
+        "max_files": {
+          "default": 100,
+          "description": "The most files of one request. Needs `upload`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "description": "Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "precheck": {
+          "default": false,
+          "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
+          "type": "boolean"
+        },
+        "response_headers": {
+          "$ref": "#/$defs/ResponseHeaders",
+          "description": "Headers removed from, set on and added to the responses. It applies to the release's own static files as well."
+        },
+        "timeouts": {
+          "$ref": "#/$defs/RequestTimeouts",
+          "description": "The timeouts of a request the rule covers."
+        },
+        "upload": {
+          "description": "Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file.",
+          "type": "string"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send on a socket the rule covers, for example 16MB.",
+          "type": "string",
+          "x-default": "the release's"
+        }
+      },
+      "type": "object"
+    },
+    "RequestTimeouts": {
+      "additionalProperties": false,
+      "description": "The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "Time a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the release's, else 60s"
+        },
+        "queue_timeout": {
+          "description": "Time a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the release's, else 5s"
+        },
+        "request_deadline": {
+          "description": "Time a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the release's, else 60s"
+        },
+        "response_idle_timeout": {
+          "description": "Time a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the release's, else 60s"
+        }
+      },
+      "type": "object"
+    },
+    "ResponseHeaders": {
+      "additionalProperties": false,
+      "description": "What a virtual host or a route does to the headers of a response: the `response_headers` table. The names are removed first, then the headers set, then those added.",
+      "properties": {
+        "add": {
+          "additionalProperties": {
+            "$ref": "#/$defs/HeaderValues"
+          },
+          "description": "Headers added to the response beside any it has, by name: a value, or a list of values for a header sent more than once.",
+          "type": "object"
+        },
+        "remove": {
+          "description": "Headers removed from the response, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "set": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Headers set on the response, by name, each replacing any the response has.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -1422,7 +1606,7 @@
     },
     "ServeSettings": {
       "additionalProperties": false,
-      "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names in its place): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
+      "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
       "properties": {
         "access_log": {
           "default": "on",
@@ -1499,11 +1683,6 @@
         "log_format": {
           "default": "text",
           "description": "The lines on standard output: `text` (the default), or `json` for a log collector.",
-          "type": "string"
-        },
-        "max_body_size": {
-          "default": "10MB",
-          "description": "The largest request body accepted.",
           "type": "string"
         },
         "max_connections": {
@@ -1594,11 +1773,6 @@
           "default": "auto",
           "description": "Worker processes, or `auto` for the container's CPU limit, else the CPU count."
         },
-        "python": {
-          "description": "The interpreter: a path, or a request in uv's syntax. When absent, `/app/.venv` if there is no `VIRTUAL_ENV` and no project `.venv`, else the interpreter `muructl run` would find.",
-          "type": "string",
-          "x-default": "found at start"
-        },
         "services": {
           "description": "Which of the project's services run in the container: `all`, `none`, or their names.",
           "items": {
@@ -1628,9 +1802,9 @@
           "type": "string"
         },
         "static": {
-          "description": "Directories of files as PREFIX=DIR.",
+          "description": "Directories of files the edge serves under `muructl serve`, as entries with the keys of `[[tool.muru.static]]`, each in place of the project's entry with the same path prefix, or added to them. A key of the project's own serve table; in the file `muructl serve --config` names the entries are `[[static]]`.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/StaticDir"
           },
           "type": "array"
         },
@@ -1654,7 +1828,7 @@
           "type": "integer"
         },
         "timeout": {
-          "description": "Timeouts as NAME=DURATION, as `--timeout` takes them.",
+          "description": "The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`.",
           "items": {
             "type": "string"
           },
@@ -2193,9 +2367,9 @@
       "description": "What maintenance mode lets through."
     },
     "max_body_size": {
+      "default": "10MB",
       "description": "The largest body of a request the release serves, for example 50MB, which the edge enforces.",
-      "type": "string",
-      "x-default": "the host's, else `max_body_size` in `[limits]`"
+      "type": "string"
     },
     "max_lifetime": {
       "description": "How long a worker lives before it is replaced.",
@@ -2272,6 +2446,13 @@
       "description": "Serve gRPC server reflection for the registered services.",
       "type": "boolean"
     },
+    "requests": {
+      "description": "Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers.",
+      "items": {
+        "$ref": "#/$defs/RequestRule"
+      },
+      "type": "array"
+    },
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, which the daemon ignores."
@@ -2343,6 +2524,11 @@
       },
       "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
       "type": "object"
+    },
+    "websocket_max_message_size": {
+      "default": "1MB",
+      "description": "The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more.",
+      "type": "string"
     }
   },
   "title": "The project's [tool.muru] table",

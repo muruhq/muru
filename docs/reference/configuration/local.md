@@ -2,7 +2,7 @@
 
 # muru.local.toml
 
-A developer's own settings for `muructl run`, in `muru.local.toml` beside the project, which is not committed. Its `[run]` table holds the keys of `[tool.muru.run]` and takes precedence over them; lists add to the project's. Its `[[instrumentation]]` entries come before the project's, and its `tracing`, `lazy_imports` and `import_report` take the place of the project's. Its `instance` names the instance the other muructl commands run in the checkout reach.
+A developer's own settings for `muructl run`, in `muru.local.toml` beside the project, which is not committed. Its `[run]` table holds the keys of `[tool.muru.run]` and takes precedence over them; lists add to the project's. Its `[[instrumentation]]` entries come before the project's, and its `tracing`, `lazy_imports` and `import_report` take the place of the project's. Its `instance` names the instance the other muructl commands run in the checkout reach. Its `[[static]]` entries each take the place of the project's entry with the same path prefix, or are added to them.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/local.schema.json`.
 
@@ -18,6 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt for this machine's runs, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are on this machine, by name, over `[tool.muru.run.places]`: an absolute path, a path relative to this file's directory or a place reference, or a table with `path`, `create` and `mode`. |
 | `run` | table, {ref}`[run] <config-local-run>` |  | How `muructl run` serves the project, over `[tool.muru.run]`. |
+| `static` | array of tables, {ref}`[[static]] <config-local-static>` |  | Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for this machine's runs, in place of the project's `tracing`. |
 | `vars` | table of strings |  | The values of the project's named values on this machine, by name, over `[tool.muru.run.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
 
@@ -74,6 +75,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `https_only` | boolean | `false` | Serve HTTPS alone, HTTP redirecting to it. Not used by a detour. |
 | `https_port` | integer or string | `8443`, or `auto` when `port` is | The HTTPS port, or `auto`. Not used by a detour. |
 | `import_report` | boolean |  | Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's. |
+| `limits` | table, {ref}`[run.limits] <config-local-run-limits>` |  | The most the application may have for a request on this machine: caps on what it asks in its own table and its requests rules, which `--max-body-size` and `--timeout` set for one run. A table of muru.local.toml alone. |
 | `pass_env` | array of strings |  | Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are for every checkout's run, by name: a relative path in the project or a place reference, never an absolute path, or a table with `path`, `create` and `mode`. A key of the project's own run table; in muru.local.toml the table is `[places]`. |
 | `port` | integer or string | `8080` | The HTTP port, or `auto`. Not used by a detour. |
@@ -89,6 +91,46 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
 | `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
+
+(config-local-run-limits)=
+## `[run.limits]`
+
+The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `body_idle_timeout` | string | the wider cap, else 5m | The longest a client may pause while sending a body. |
+| `max_body_size` | string | the wider cap, else 100MB | The largest request body, for example 100MB. |
+| `queue_timeout` | string | the wider cap, else 30s | The longest a request may wait for a worker. |
+| `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
+| `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
+| `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
+
+(config-local-static)=
+## `[[static]]`
+
+A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cache` | table, {ref}`[static.cache] <config-local-static-cache>` |  | The cache headers files are sent with. |
+| `case` | string | `"strict"` | `strict` (the default), which matches names as they are on disk, or `insensitive`. |
+| `dir` | string | required | The directory: `source:` for the release's source directory, `static:` for the release's built static files or `media:` for the application's media part, each with an optional directory inside it after the colon; or a path, absolute, or relative to the source directory as `source:` is. |
+| `fallback` | string |  | The file served for paths with no file of their own, for a single-page application under the prefix. |
+| `index` | array of strings | `["index.html"]` | The files tried, in order, when a directory is requested. |
+| `path` | string | required | The path prefix, such as `/static/`; the longest wins, on segment boundaries, and `/` is not allowed, since every path would then be looked up as a file first. |
+| `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |
+
+(config-local-static-cache)=
+## `[static.cache]`
+
+A static route's cache headers.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `except` | array of strings |  | Files that get no-cache instead, by pattern on their path within the route. |
+| `immutable` | boolean | `false` | Whether files are marked immutable. |
+| `max_age` | string |  | How long clients may keep a file, for example 1y or 1h. |
 
 (config-local-tracing)=
 ## `[tracing]`

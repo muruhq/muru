@@ -329,7 +329,7 @@ pub struct RunState {
     /// The places and vars as `debug inspect` lists them (issue 1054),
     /// with the layer of the run each came from.
     pub named: muru_controller::places::Listing,
-    /// The upload spool, under `muructl serve`.
+    /// The upload spool.
     pub spool: Option<PathBuf>,
 }
 
@@ -635,9 +635,6 @@ pub struct Served {
     /// What the application's processes start from when the environment
     /// is clean (issue 1052); none when the run passes its own on.
     pub base: Option<Vec<(String, String)>>,
-    /// The project settings file muructl serve was given, read in place
-    /// of the one beside the code.
-    pub file: Option<PathBuf>,
 }
 
 impl Served {
@@ -680,7 +677,6 @@ impl RunState {
             pythonpath,
             env: self.served.env.clone(),
             base: self.served.base.clone(),
-            file: self.served.file.clone(),
             places: self.places.clone(),
         }
     }
@@ -2008,9 +2004,8 @@ impl Admin for Service {
         let release = state
             .target(&request.app, &request.release)
             .map_err(Status::not_found)?;
-        let commands =
-            crate::project_commands::declared(&state.project, state.served.file.as_deref())
-                .map_err(Status::failed_precondition)?;
+        let commands = crate::project_commands::declared(&state.project)
+            .map_err(Status::failed_precondition)?;
 
         Ok(Response::new(pb::ListCommandsResponse {
             app: state.app.clone(),

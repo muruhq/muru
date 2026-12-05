@@ -11,5 +11,6 @@ pub mod log;
 pub mod mounts;
 #[cfg(feature = "pages")]
 pub mod pages;
+pub mod patterns;
 pub mod title;
 pub mod worker;

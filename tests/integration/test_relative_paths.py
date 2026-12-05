@@ -257,9 +257,20 @@ def test_a_file_read_for_the_project_is_the_projects(project: Path, row: str, fo
     assert str(path / rest) in completed.stdout + completed.stderr, completed.stderr
 
 
+# The interpreter is an option and a variable, and no key of the serve
+# table (issue 1158).
+
+SERVE_SETTINGS = [
+    ("python", "flag"),
+    ("python", "variable"),
+    ("data_dir", "flag"),
+    ("data_dir", "variable"),
+    ("data_dir", "key"),
+]
+
+
 @pytest.mark.parametrize("form", FORMS)
-@pytest.mark.parametrize("how", ["flag", "variable", "key"])
-@pytest.mark.parametrize("name", ["python", "data_dir"])
+@pytest.mark.parametrize(("name", "how"), SERVE_SETTINGS)
 def test_a_serve_setting_that_is_the_projects_is_one_by_flag_variable_and_key(
     project: Path, name: str, how: str, form: str
 ) -> None:
@@ -334,8 +345,9 @@ def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: 
     assert "# The interpreter is Python " in served.stdout, served.stdout
     assert "(from MURU_SERVE_PYTHON)." in served.stdout, served.stdout
 
+    assert "python =" not in served.stdout, served.stdout
+
     for line in (
-        f'python = "{here / "venv" / "bin" / "python"}"',
         f'data_dir = "{here / "var"}"',
         f'media_dir = "{here / "var" / "m"}"',
         f'static_dir = "{here / "staticfiles"}"',
@@ -347,8 +359,8 @@ def test_print_config_shows_a_path_of_the_projects_as_the_absolute_one(project: 
         assert line in served.stdout, served.stdout
 
 
-@pytest.mark.parametrize("name", ["run_dir", "runtime_dir"])
-def test_the_serve_table_takes_no_run_or_runtime_directory(project: Path, name: str) -> None:
+@pytest.mark.parametrize("name", ["python", "run_dir", "runtime_dir"])
+def test_the_serve_table_takes_no_interpreter_or_location(project: Path, name: str) -> None:
     setting, variables = serve_setting(project, "key", name, "/somewhere")
     refused = run(project, "serve", "--chdir", "proj", "--print-config", *setting, env=variables)
 
@@ -362,16 +374,20 @@ def test_the_serve_table_takes_no_run_or_runtime_directory(project: Path, name: 
 def test_a_settings_file_and_a_build_target_are_taken_from_where_the_command_runs(
     project: Path,
 ) -> None:
-    # The file --config names is read from here, not from the project.
+    # The file --config names is read from here, not from the project,
+    # and a relative path in it is the project's.
 
     (project / "conf").mkdir()
-    (project / "conf" / "muru.toml").write_text('entrypoint = "hello:app"\n')
+    (project / "conf" / "serve.toml").write_text('[serve]\ndata_dir = "var"\n')
     shown = run(
-        project, "serve", "--chdir", "proj", "--config", "conf/muru.toml", "--python",
+        project, "serve", "--chdir", "proj", "--config", "conf/serve.toml", "--python",
         sys.executable, "--print-config",
     )  # fmt: skip
+    mounted = project / "conf" / "serve.toml"
     assert shown.returncode == 0, shown.stdout + shown.stderr
-    assert f"read from {project / 'conf' / 'muru.toml'}." in shown.stdout, shown.stdout
+    assert f"The settings of {mounted} are read over them." in shown.stdout, shown.stdout
+    assert f'data_dir = "{project / "proj" / "var"}"' in shown.stdout, shown.stdout
+    assert f"# [serve] in {mounted}" in shown.stdout, shown.stdout
 
     # A build: uv is a stand-in that says what it was given and where it
     # ran. It is named by a relative MURU_UV (issue 1163) and runs in the
@@ -417,12 +433,21 @@ def test_a_directory_of_the_release_is_in_the_source_or_a_place(project: Path) -
         ["render", "app", "proj", "--release", "r1"],
         ["run", "proj", "--print-config"],
     ):
-        for directory, why in (
-            ("../shared", "leaves the release's source"),
-            (absolute, "is an absolute path"),
-        ):
-            refused = run(project, *command, "--static", f"/x={directory}")
-            assert refused.returncode != 0 and why in refused.stderr, refused.stderr
+        refused = run(project, *command, "--static", "/x=../shared")
+        assert refused.returncode != 0, refused.stdout
+        assert "leaves the release's source" in refused.stderr, refused.stderr
+
+    # An absolute path is no part of a release, and is one machine's to
+    # name: a run's option takes it (issue 1158), and a release does not.
+
+    refused = run(project, "render", "app", "proj", "--release", "r1", "--static", f"/x={absolute}")
+    assert refused.returncode != 0 and "is an absolute path" in refused.stderr, refused.stderr
+    shown = run(
+        project, "run", "proj", "--python", sys.executable, "--print-config",
+        "--static", f"/x={absolute}",
+    )  # fmt: skip
+    assert shown.returncode == 0, shown.stderr
+    assert f"# static /x serves {absolute} (command line)." in shown.stdout, shown.stdout
 
     for root, why in (
         ("../shared", "leaves the release's source"),

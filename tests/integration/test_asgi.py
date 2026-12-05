@@ -92,7 +92,7 @@ def test_scope_contents(server: support.Server) -> None:
 
     assert data["thread"] == "muru-loop"
     assert data["extensions"]["muru"]["request_id"]
-    assert data["extensions"]["muru"]["max_body_size"] == 100 * 1024 * 1024
+    assert data["extensions"]["muru"]["max_body_size"] == 10 * 1024 * 1024
 
 
 def test_path_and_query_decoding(server: support.Server) -> None:

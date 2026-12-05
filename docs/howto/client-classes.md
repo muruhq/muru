@@ -153,6 +153,10 @@ processes = 1
 threads = 4
 ```
 
+A [`requests` rule](request-settings.md) of the release with the same
+`match` sets what the class's requests may do, such as a shorter
+deadline.
+
 `muructl apply` refuses a class that is not defined; `default` always
 is. `muructl route list` shows the classes a
 route is for, as `[for ai-crawler]`, and the releases its policy gives

@@ -222,22 +222,24 @@ muru: error: no runtime library for /app/.venv/bin/python (cp313): build the ima
 
 ## Settings
 
-Every setting is a flag. The same setting can come from three other
+Every setting is a flag. The same setting can come from four other
 places, each taking precedence over the one before:
 
 1. the project's `[tool.muru]` table, as for a deployment;
 2. its `[tool.muru.serve]` table (`[serve]` at the top level of a
    `muru.toml`), whose keys are the flags in snake case, without
-   `--chdir`, `--config`, `--run-dir` and `--runtime-dir`;
-3. an environment variable per flag, `MURU_SERVE_` and the flag's name in
+   `--chdir`, `--config`, `--print-config`, `--label`, `--python`,
+   `--run-dir` and `--runtime-dir`;
+3. the [serve file](#the-serve-file) that `--config` or
+   `MURU_SERVE_CONFIG` names, when one is named;
+4. an environment variable per flag, `MURU_SERVE_` and the flag's name in
    upper snake case: `MURU_SERVE_LISTEN` for `--listen`,
    `MURU_SERVE_PROCESSES` for `--processes`.
 
-A flag takes precedence over all of them. A list given at one level
-replaces the list below it, and an environment variable holds a list
-separated by commas. So an image sets its defaults in the project or in
-its command, and a deployment changes one setting with an environment
-variable:
+A flag takes precedence over all of them. An environment variable holds
+a list separated by commas. So an image sets its defaults in the project
+or in its command, and a deployment changes one setting with an
+environment variable:
 
 ```toml
 [tool.muru.serve]
@@ -248,6 +250,16 @@ access_log_exclude = ["/static/*"]
 ```
 docker run -e MURU_SERVE_PROCESSES=8 registry.example.com/shop
 ```
+
+A setting that is a list combines with the same setting of the level
+below it in one of three ways:
+
+| Setting | How a level combines with the one below |
+| --- | --- |
+| `timeout`, `memory` | By name. `MURU_SERVE_TIMEOUT=hard=60s` changes the `hard` timeout and keeps the others |
+| Static entries | By path prefix. An entry takes the place of the entry with the same prefix, or is added |
+| `pass_env`, `access_log_exclude` | The serve file adds to the project's list. A variable or a flag gives the whole list |
+| `trusted_proxy`, `services` | The list takes the place of the one below |
 
 `muructl serve --print-config` prints the settings it would use, each
 with where it came from, and exits. The output has the shape of the
@@ -276,15 +288,31 @@ access_log_exclude = ["/static/*"]      # [tool.muru.serve] in /app/pyproject.to
 The interpreter is found as a start would find it, and one serve could
 not use is refused here as the start would refuse it.
 
-A relative path serve reads for the project, such as `data_dir`,
-`static_dir` or a `python` path, is shown as the absolute path it names,
-and a relative `media_dir` or `uploads_dir` as the directory in the data
-directory.
+A relative path serve reads for the project, such as `data_dir` or
+`static_dir`, is shown as the absolute path it names, and a relative
+`media_dir` or `uploads_dir` as the directory in the data directory.
 
-The run and runtime directories are set where the container is
-started, with `--run-dir` and `--runtime-dir` or `MURU_SERVE_RUN_DIR`
-and `MURU_SERVE_RUNTIME_DIR`, and are not keys of the serve table. The
-lines after the table say which directory each is and what named it.
+The interpreter and the run and runtime directories are set where the
+container is started, with `--python`, `--run-dir` and `--runtime-dir`
+or `MURU_SERVE_PYTHON`, `MURU_SERVE_RUN_DIR` and
+`MURU_SERVE_RUNTIME_DIR`, and are not keys of the serve table. The lines
+after the table say which interpreter and directory each is and what
+named it. The version of Python a project needs is `python` in its
+`[tool.muru]` table.
+
+With a serve file, the report names it after the project's file, and
+names it as the source of each setting it sets. When a level above the
+project's `[[tool.muru.static]]` gives a static entry, a line names
+each entry in force and where it was written:
+
+```text
+# The project's settings are read from /app/pyproject.toml.
+# The settings of /etc/shop/serve.toml are read over them.
+...
+processes = 4                           # [serve] in /etc/shop/serve.toml
+...
+# static /assets/ serves /srv/assets ([[static]] in /etc/shop/serve.toml).
+```
 
 The `[run]` table is `muructl run`'s and is not read here, so a setting
 both commands have, such as `access_log` or `slow`, is set again under
@@ -335,52 +363,79 @@ application with no list to keep in step.
 `muructl command run` and `muructl exec` in the container run through
 `muructl serve` and start with what it gives the application. Run in
 an image `muructl build --deployment` made, with no serve up, they take
-the same settings as `muructl serve`, from the serve table and the
+the same settings as `muructl serve`, from the serve table, the serve file and the
 variables.
 
-### A settings file from outside the image
+### The serve file
 
-`--config FILE`, or `MURU_SERVE_CONFIG`, names a project settings file
-that is read in place of the `pyproject.toml` or `muru.toml` beside the
-code, which is then not read at all. A deployment mounts one to change
-the settings without building an image:
+`--config FILE`, or `MURU_SERVE_CONFIG`, names a file of the settings of
+one deployment. It is read over the project's settings: a key it sets
+takes precedence over the project's, and a key it leaves out is the
+project's. A deployment mounts one to change settings without building
+an image:
 
 ```toml
-# /etc/shop/muru.toml, mounted from a ConfigMap
-entrypoint = "shop.wsgi:application"
-
-[commands.migrate]
-run = ["python", "manage.py", "migrate", "--noinput"]
-
+# /etc/shop/serve.toml, mounted from a ConfigMap
 [serve]
 processes = 4
 trusted_proxy = ["10.0.0.0/8"]
+timeout = ["hard=60s"]
+
+[serve.limits]
+max_body_size = "500MB"
+request_deadline = "20m"
+
+[places]
+reports = "/srv/reports"
+
+[vars]
+queue = "shop-production"
+
+[[static]]
+path = "/assets/"
+dir = "/srv/assets"
+cache = { max_age = "1y", immutable = true }
 ```
 
 ```
-muructl serve --config /etc/shop/muru.toml
+muructl serve --config /etc/shop/serve.toml
 ```
 
-The file has the form of a `muru.toml`, with serve's settings under
-`[serve]`; a file named `pyproject.toml` is read for its `[tool.muru]`
-table. It holds everything the project's own file would, the entrypoint
-and the declared commands included, since the two are not merged.
-Relative paths in it, such as a static directory, are taken from the
-project directory. An environment variable or a flag still changes one
-setting over it.
+The file is read only when the flag or the variable names it. It holds:
+
+| Part | Holds |
+| --- | --- |
+| `[serve]` | The keys of `[tool.muru.serve]`, each over the project's |
+| `[serve.limits]` | The operator's [caps](timeouts.md#the-operators-caps) on what the application asks for a request: `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout`, `response_idle_timeout` and `websocket_max_message_size` |
+| `[places]`, `[vars]` | Where the project's [named places](places.md) are and what its [named values](environment.md#named-values) are, by name, over `[tool.muru.serve.places]` and `[tool.muru.serve.vars]`. A place may be an absolute path |
+| `[[static]]` | Static entries with every key of [`[[tool.muru.static]]`](static-files.md), each in place of the project's entry with the same path prefix, or added. A `dir` may be an absolute path |
+| `[[instrumentation]]` | [Instrumentation modules](instrumentation.md), which come before the project's |
+| `tracing`, `lazy_imports`, `import_report` | Each in place of the project's |
+
+Any other key is refused, with a message saying where it belongs. The
+application's own tables, such as mounts, worker groups and commands,
+stay in the project's file. A variable is set on the container, and
+named in `pass_env` when `clean_env` is on. `--chdir`, `--config`,
+`--print-config`, `--label`, `--python`, `--run-dir` and `--runtime-dir`
+are given as flags or variables.
+
+A relative path in the file is taken from the project directory. An
+environment variable or a flag still changes one setting over the file.
+The keys are listed in the [serve file
+reference](../reference/configuration/serve.md).
 
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `ENTRYPOINT` or `PATH` | the working directory | a `module:callable`, or the project directory |
 | `--chdir DIR` | | the directory to find the project in |
-| `--config FILE` | | a project settings file read in place of the one beside the code |
+| `--config FILE` | | the [serve file](#the-serve-file), read over the project's settings |
 | `--listen ADDRESS` | `0.0.0.0:8080` | where the application is served |
 | `--admin-listen ADDRESS` | `0.0.0.0:9090` | where the probes and metrics are served, or `off` |
 | `--admin-status` | off | serve `/status` on the admin port too |
 | `--min-ready N` | 1 | the workers ready in each required [group](#worker-groups-and-mounts) for `/readyz` to pass |
 | `--processes N` | 1 | worker processes in the default group; see [container limits](#container-limits) |
 | `--threads N` | 4 | threads per WSGI worker |
-| `--python PATH` | as above | the interpreter |
+| `--python PATH` | as above | the interpreter; no key in the serve table |
 | `--access-log WHAT` | `on` | `on`, `errors` (4xx and 5xx responses and requests slower than `--slow`) or `off` |
 | `--access-log-exclude PATTERN` | | paths left out of the access log, repeatable |
 | `--access-log-query WHAT` | `keep` | what the access log keeps of each [query string](logging.md#the-query-string): `keep`, `mask` or `drop` |
@@ -389,12 +444,15 @@ setting over it.
 | `--run-dir DIR` | `/run/muru` | where everything written at run time goes (also `MURU_RUN_DIR`); no key in the serve table |
 | `--runtime-dir DIR` | the build record's `runtime_dir`, else `/opt/muru` | where the image holds the runtime library; no key in the serve table |
 | `--spool-quota SIZE` | 1GB | the most request bodies spooled to disk at once |
+| `--max-body-size SIZE` | 100MB | the largest request body the application may ask for: a cap, also `MURU_SERVE_MAX_BODY_SIZE` and `max_body_size` in `[serve.limits]` |
+| `--websocket-max-message-size SIZE` | 64MB | the largest [WebSocket message](asgi.md#websockets) the application may ask for a client to send: a cap, also `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE` and `websocket_max_message_size` in `[serve.limits]` |
+| `--timeout NAME=DURATION` | | a timeout by name, repeatable, also `MURU_SERVE_TIMEOUT`: `queue`, `deadline`, `body_idle` and `response_idle` are caps on what the application asks, as the keys of `[serve.limits]` are, and the others are values |
 | `--shutdown-delay DURATION` | `0s` | how long the listener keeps accepting after SIGTERM; see [stopping](#stopping) |
 | `--shutdown-budget DURATION` | `8s` | how long the whole stop may take, the delay included |
 | `--trusted-proxy ADDRESS` | loopback peers' headers | a proxy whose forwarding headers are applied: an address, a CIDR range, or `loopback`, `private` or `unix`, repeatable; see [behind a proxy](behind-a-proxy.md) |
 
 `--interface`, `--factory`, `--sync-threads`, `--concurrency`,
-`--preload`, `--hooks`, `--timeout`, `--max-body-size`, `--max-requests`,
+`--preload`, `--hooks`, `--max-requests`,
 `--max-lifetime`, `--max-surge`, `--max-unavailable`, `--memory`, the
 connection limits, `--static` and `--no-compression` work as they do
 for [`muructl run`](run-settings.md).
@@ -666,7 +724,7 @@ and `muructl debug bundle`.
 A project's [worker groups](worker-groups.md) and [mounts](mounts.md)
 work under `muructl serve` as they do under `muructl run` and the
 daemon, from the `groups` and `mounts` tables of its `[tool.muru]`
-table, or of the file `--config` names:
+table:
 
 ```toml
 [mounts.reports]
@@ -674,10 +732,17 @@ path = "/reports"
 entrypoint = "shop.reports:application"
 
 [groups.reports]
-paths = ["/reports/*"]
+paths = ["/reports"]
 mounts = ["reports"]
 processes = 1
 ```
+
+Its [`requests` rules](request-settings.md) apply too: body sizes,
+timeouts, compression and response headers for some paths, and
+[uploads](uploads.md) the edge receives. An upload's files are stored
+in `spool/` under the run directory, within `--spool-quota`, and
+`upload.save()` puts one in the uploads part of the
+[data directory](#keeping-data).
 
 `--processes` sizes the default group. A named group's own `processes`, `threads`, `sync_threads` and
 `concurrency` size its workers, and a group that leaves one out takes

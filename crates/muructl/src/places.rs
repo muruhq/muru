@@ -176,31 +176,42 @@ pub fn run_layers<T>(
 
 /// The tables `muructl serve` lays over a project's declarations, each
 /// over the one before, the same for its places and its vars: the serve
-/// table's, the `MURU_SERVE_PLACE_NAME` or `MURU_SERVE_VAR_NAME`
-/// variables and the option. A relative path is the project's in all
-/// three, with no `..` (issue 1159). The serve table is committed with
-/// the project and so names directories in it alone; the variables and
-/// the option are set where the image's layout is written and may name
-/// an absolute path.
+/// table's, the serve file's when one is named (issue 1158), the
+/// `MURU_SERVE_PLACE_NAME` or `MURU_SERVE_VAR_NAME` variables and the
+/// option. A relative path is the project's in all four, with no `..`
+/// (issue 1159). The serve table is committed with the project and so
+/// names directories in it alone; the serve file, the variables and the
+/// option are set where the image's layout is written and may name an
+/// absolute path.
 pub fn serve_layers<T>(
     noun: Noun,
     project: &Path,
     table: T,
+    file: Option<(&Path, T)>,
     variables: T,
     flags: T,
 ) -> Vec<Layer<T>> {
     let project = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
 
-    [
+    let file = file.map(|(path, table)| {
         (
             table,
-            format!("[tool.muru.serve.{}]", noun.table()),
-            Paths::InProject(Committed::Serve),
-        ),
+            format!("[{}] in {}", noun.table(), path.display()),
+            Paths::InProjectOrAbsolute,
+        )
+    });
+
+    [(
+        table,
+        format!("[tool.muru.serve.{}]", noun.table()),
+        Paths::InProject(Committed::Serve),
+    )]
+    .into_iter()
+    .chain(file)
+    .chain([
         (variables, noun.serve_variable(), Paths::InProjectOrAbsolute),
         (flags, noun.flag().to_owned(), Paths::InProjectOrAbsolute),
-    ]
-    .into_iter()
+    ])
     .map(|(table, origin, paths)| Layer {
         table,
         base: project.clone(),
@@ -325,11 +336,13 @@ pub fn run_given(
 }
 
 /// What `muructl serve` gives the project's names: `table` is the serve
-/// table's, `variables` the environment's and `flags` the command
-/// line's, laid as `serve_layers` orders them.
+/// table's, `file` the serve file's with its path, `variables` the
+/// environment's and `flags` the command line's, laid as `serve_layers`
+/// orders them.
 pub fn serve_given(
     project: &Path,
     table: &Tables,
+    file: Option<(&Path, &Tables)>,
     variables: &Tables,
     flags: &Tables,
 ) -> anyhow::Result<Given> {
@@ -340,6 +353,7 @@ pub fn serve_given(
             Noun::Places,
             project,
             &table.places,
+            file.map(|(path, tables)| (path, &tables.places)),
             &variables.places,
             &flags.places,
         ),
@@ -347,6 +361,7 @@ pub fn serve_given(
             Noun::Vars,
             project,
             &table.vars,
+            file.map(|(path, tables)| (path, &tables.vars)),
             &variables.vars,
             &flags.vars,
         ),
@@ -834,13 +849,20 @@ pub fn lines(places: &Places) -> Vec<String> {
 
 /// A static entry's directory, resolved against the places: a relative
 /// path from the project, `media:` and `static:` from what they name,
-/// with which of the two it was.
+/// with which of the two it was. An entry that is one machine's own
+/// (issue 1158) may name an absolute path.
 pub fn static_directory(
     dir: &str,
+    machine: bool,
     project: &Path,
     places: &Places,
 ) -> anyhow::Result<(PathBuf, Option<Within>)> {
-    let place = Place::parse_in(dir, Some(project)).map_err(anyhow::Error::msg)?;
+    let place = if machine {
+        Place::parse_machine(dir)
+    } else {
+        Place::parse_in(dir, Some(project))
+    }
+    .map_err(anyhow::Error::msg)?;
     let resolved = place
         .resolve(project, &places.provided())
         .map_err(anyhow::Error::msg)?;
@@ -1049,7 +1071,7 @@ mod tests {
         assert_eq!(variables, tables("/datasets", "variable"));
 
         let serve = |variables: &Tables, flags: &Tables| {
-            serve_given(project, &tables("table", "table"), variables, flags).unwrap()
+            serve_given(project, &tables("table", "table"), None, variables, flags).unwrap()
         };
         assert_eq!(serve(&none, &none).vars["queue"].value, "table");
         assert_eq!(serve(&none, &none).places["datasets"].value, "/app/table");
@@ -1117,17 +1139,17 @@ mod tests {
             ),
             (
                 "[tool.muru.serve.places]",
-                Box::new(|path| serve_given(project, &of(path), &none, &none)),
+                Box::new(|path| serve_given(project, &of(path), None, &none, &none)),
                 false,
             ),
             (
                 "MURU_SERVE_PLACE_NAME",
-                Box::new(|path| serve_given(project, &none, &of(path), &none)),
+                Box::new(|path| serve_given(project, &none, None, &of(path), &none)),
                 true,
             ),
             (
                 "--place",
-                Box::new(|path| serve_given(project, &none, &none, &of(path))),
+                Box::new(|path| serve_given(project, &none, None, &none, &of(path))),
                 true,
             ),
         ];
@@ -1168,7 +1190,7 @@ mod tests {
             )
         );
         assert!(
-            refused(serve_given(project, &of("/srv/out"), &none, &none)).ends_with(
+            refused(serve_given(project, &of("/srv/out"), None, &none, &none)).ends_with(
                 "bind a directory elsewhere with MURU_SERVE_PLACE_REPORTS=DIR or --place \
                  reports=DIR"
             )

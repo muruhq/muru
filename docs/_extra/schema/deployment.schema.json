@@ -40,6 +40,10 @@
           "type": "string",
           "x-default": "the user's primary group"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
+        },
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced, for every release, over the source's.",
           "type": "string",
@@ -957,7 +961,7 @@
     },
     "Group": {
       "additionalProperties": false,
-      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings.",
+      "description": "A worker group, the `[app.NAME.release.ID.groups.NAME]` or `[tool.muru.groups.NAME]` table: the paths it serves and its own sizes. Paths not claimed by a group go to the default group, which is the release's own settings. What a group's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule with the same `paths` and `match`.",
       "properties": {
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once.",
@@ -969,11 +973,6 @@
         "match": {
           "$ref": "#/$defs/GroupMatch",
           "description": "What the group asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries; a group asking more comes before one asking less, and a group with lists and no `paths` takes every path."
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the group serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the release's"
         },
         "max_lifetime": {
           "description": "How long a worker of the group lives before it is replaced, for example 1h, with jitter.",
@@ -1018,7 +1017,7 @@
           "type": "boolean"
         },
         "paths": {
-          "description": "Path prefixes, with an optional trailing `*`; the most specific match across all groups wins.",
+          "description": "Path patterns: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it. Across all groups the path with more segments wins, and between two of a length the one with a literal segment where the other first has `*`.",
           "items": {
             "type": "string"
           },
@@ -1051,7 +1050,7 @@
         },
         "timeouts": {
           "$ref": "#/$defs/Timeouts",
-          "description": "The group's own timeouts, each the release's when absent; `shutdown_timeout`, `websocket_drain_grace` and `exit_grace` belong to the release."
+          "description": "The group's own timeouts, each the release's when absent: those about a worker, `soft_timeout`, `hard_timeout`, `hard_drain_grace`, `start_timeout` and the stall timeouts, and `queue_timeout`, how long a request waits for one of the group's workers. No other key of the table is a group's."
         }
       },
       "type": "object"
@@ -1179,6 +1178,10 @@
           "description": "Redirect plain HTTP requests to HTTPS.",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place."
+        },
         "listeners": {
           "description": "The listener addresses it answers on; every listener when empty.",
           "items": {
@@ -1189,11 +1192,6 @@
         "maintenance": {
           "$ref": "#/$defs/Maintenance",
           "description": "What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on."
-        },
-        "max_body_size": {
-          "description": "The largest request body for the host's routes, for example 1MB, replacing the daemon's `[limits]` value. A route's own replaces it.",
-          "type": "string",
-          "x-default": "`max_body_size` in `[limits]`"
         },
         "names": {
           "description": "The names it answers to: exact names, or `*.example.com` for one label. Compared case-insensitively, without a port or trailing dot.",
@@ -1221,10 +1219,6 @@
           "description": "How slow a request is to be written under `access_log = \"errors\"`.",
           "type": "string",
           "x-default": "`slow` in `[logs]`"
-        },
-        "timeouts": {
-          "$ref": "#/$defs/RequestTimeouts",
-          "description": "The timeouts of a request for the host's routes, each replacing the daemon's `[limits]` value. A route's own replace them."
         },
         "tls": {
           "$ref": "#/$defs/HostTls",
@@ -1555,7 +1549,7 @@
     },
     "Mount": {
       "additionalProperties": false,
-      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /.",
+      "description": "A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` table: a path served by another entrypoint in the same workers. The release's own entrypoint is the default mount at /. What a mount's requests may do, their body size and deadlines, is set by a `[[tool.muru.requests]]` rule for its path.",
       "properties": {
         "accel_redirect": {
           "description": "Treat an `X-Accel-Redirect` response header from the mount as an internal redirect.",
@@ -1597,11 +1591,6 @@
           "default": false,
           "description": "Reachable only through internal redirects: a client's request for its path is answered 404.",
           "type": "boolean"
-        },
-        "max_body_size": {
-          "description": "The largest body of a request the mount serves, for example 200MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the worker group's, else the release's"
         },
         "max_connections": {
           "description": "Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent.",
@@ -2103,9 +2092,9 @@
           "description": "What maintenance mode lets through."
         },
         "max_body_size": {
+          "default": "10MB",
           "description": "The largest body of a request the release serves, for example 50MB, which the edge enforces.",
-          "type": "string",
-          "x-default": "the host's, else `max_body_size` in `[limits]`"
+          "type": "string"
         },
         "max_lifetime": {
           "description": "How long a worker lives before it is replaced, for example 1h, with jitter; off when absent.",
@@ -2186,6 +2175,13 @@
           "description": "Serve gRPC server reflection for the services the release's gRPC mounts register (default false).",
           "type": "boolean"
         },
+        "requests": {
+          "description": "Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers.",
+          "items": {
+            "$ref": "#/$defs/RequestRule"
+          },
+          "type": "array"
+        },
         "restart": {
           "$ref": "#/$defs/Restart",
           "description": "What happens when an `http` release's instance exits."
@@ -2245,6 +2241,11 @@
         "timeouts": {
           "$ref": "#/$defs/Timeouts",
           "description": "The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces."
+        },
+        "websocket_max_message_size": {
+          "default": "1MB",
+          "description": "The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -2263,6 +2264,43 @@
           "type": "string"
         }
       ]
+    },
+    "RequestCaps": {
+      "additionalProperties": false,
+      "description": "The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "The longest a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "max_body_size": {
+          "description": "The largest request body, for example 100MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 100MB"
+        },
+        "queue_timeout": {
+          "description": "The longest a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the wider cap, else 30s"
+        },
+        "request_deadline": {
+          "description": "The longest a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the wider cap, else 10m"
+        },
+        "response_idle_timeout": {
+          "description": "The longest a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send, for example 64MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 64MB"
+        }
+      },
+      "type": "object"
     },
     "RequestHeaders": {
       "additionalProperties": false,
@@ -2285,29 +2323,104 @@
       },
       "type": "object"
     },
+    "RequestRule": {
+      "additionalProperties": false,
+      "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
+      "properties": {
+        "compression": {
+          "$ref": "#/$defs/Compression",
+          "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
+        },
+        "exact": {
+          "default": false,
+          "description": "Whether each of `paths` covers that path alone, and not the paths under it.",
+          "type": "boolean"
+        },
+        "hash": {
+          "default": [
+            "sha256"
+          ],
+          "description": "The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "match": {
+          "$ref": "#/$defs/GroupMatch",
+          "description": "What the rule asks of a request beside its path: the client classes, hosts and methods it takes, each list any of its entries."
+        },
+        "max_body_size": {
+          "description": "The largest body of a request the rule covers, for example 100MB.",
+          "type": "string",
+          "x-default": "the release's"
+        },
+        "max_file_size": {
+          "description": "The largest file of an upload, for example 10MB, where that is less than the body may be; a file is bounded by `max_body_size` when absent. Needs `upload`.",
+          "type": "string"
+        },
+        "max_files": {
+          "default": 100,
+          "description": "The most files of one request. Needs `upload`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paths": {
+          "description": "Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "precheck": {
+          "default": false,
+          "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
+          "type": "boolean"
+        },
+        "response_headers": {
+          "$ref": "#/$defs/ResponseHeaders",
+          "description": "Headers removed from, set on and added to the responses. It applies to the release's own static files as well."
+        },
+        "timeouts": {
+          "$ref": "#/$defs/RequestTimeouts",
+          "description": "The timeouts of a request the rule covers."
+        },
+        "upload": {
+          "description": "Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file.",
+          "type": "string"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send on a socket the rule covers, for example 16MB.",
+          "type": "string",
+          "x-default": "the release's"
+        }
+      },
+      "type": "object"
+    },
     "RequestTimeouts": {
       "additionalProperties": false,
-      "description": "The timeouts of one request, the `timeouts` table of a virtual host or a route. Each key replaces the same key of the level beneath, down to the daemon's `[limits]`.",
+      "description": "The timeouts of one request that an application asks for, in the `timeouts` table of a requests rule. Each is lowered to the operator's cap.",
       "properties": {
         "body_idle_timeout": {
           "description": "Time a client may pause while sending a body.",
           "type": "string",
-          "x-default": "`body_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "queue_timeout": {
           "description": "Time a request may wait for a worker.",
           "type": "string",
-          "x-default": "`queue_timeout` in `[limits]`"
+          "x-default": "the release's, else 5s"
         },
         "request_deadline": {
           "description": "Time a request may take to produce its response head.",
           "type": "string",
-          "x-default": "`request_deadline` in `[limits]`"
+          "x-default": "the release's, else 60s"
         },
         "response_idle_timeout": {
           "description": "Time a worker may pause mid-response.",
           "type": "string",
-          "x-default": "`response_idle_timeout` in `[limits]`"
+          "x-default": "the release's, else 60s"
         }
       },
       "type": "object"
@@ -2482,14 +2595,13 @@
           "description": "Reachable only through internal redirects: a client's request for the path is answered 404.",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the route's application may have for a request: caps on what it asks, in place of the application's and the host's `limits` and within the daemon's `[limits]`. A cap lowers what the application asks and never supplies a value. On a route with no application behind it, an upstream's or a static directory's, these are the values themselves, within the host's and the daemon's caps."
+        },
         "match": {
           "$ref": "#/$defs/ClientMatch",
           "description": "The client classes the route takes; every request without it. Among routes with the same path, one naming the request's class comes first."
-        },
-        "max_body_size": {
-          "description": "The largest request body, for example 1GB, replacing the host's, or else the daemon's `[limits]` value, for the route. On an upload route it bounds the body as received, files included.",
-          "type": "string",
-          "x-default": "the host's `max_body_size`"
         },
         "max_file_size": {
           "description": "The largest uploaded file, for example 512MB; no limit without it.",
@@ -2556,10 +2668,6 @@
         "strip_prefix": {
           "description": "The leading part of `path` that is where the application lives: `path` itself, or a leading part of it whole segments long, so `/sub` of `/sub/path` and never `/su`. An application's release gets it as SCRIPT_NAME, after a trusted X-Forwarded-Prefix and before a mount's path, and its mounts and worker groups are matched against the rest of the path. An upstream, a managed HTTP release or a detour is sent the rest of the path, with this part appended to X-Forwarded-Prefix. A static route takes it only with a fallback, which it applies to. Without it nothing is stripped.",
           "type": "string"
-        },
-        "timeouts": {
-          "$ref": "#/$defs/RequestTimeouts",
-          "description": "The timeouts of the route's requests, each replacing the host's, or else the daemon's `[limits]` value."
         },
         "traffic": {
           "$ref": "#/$defs/Traffic",

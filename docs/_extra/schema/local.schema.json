@@ -57,6 +57,29 @@
         }
       ]
     },
+    "CacheTable": {
+      "additionalProperties": false,
+      "description": "A static route's cache headers.",
+      "properties": {
+        "except": {
+          "description": "Files that get no-cache instead, by pattern on their path within the route.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "immutable": {
+          "default": false,
+          "description": "Whether files are marked immutable.",
+          "type": "boolean"
+        },
+        "max_age": {
+          "description": "How long clients may keep a file, for example 1y or 1h.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "Create": {
       "description": "Whether Muru makes a named place's directory when it is missing.",
       "oneOf": [
@@ -103,6 +126,43 @@
         "when": {
           "$ref": "#/$defs/BuildWhen",
           "description": "When the environment is built before the application starts."
+        }
+      },
+      "type": "object"
+    },
+    "RequestCaps": {
+      "additionalProperties": false,
+      "description": "The operator's caps on the limits an application may ask for a request: a `limits` table of a virtual host, an application or a route, `[serve.limits]` in the serve file and `[run.limits]` in muru.local.toml. A cap is the most an application may have: it lowers what the application asks, or the built-in default where it asks nothing, and never raises or supplies a value.",
+      "properties": {
+        "body_idle_timeout": {
+          "description": "The longest a client may pause while sending a body.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "max_body_size": {
+          "description": "The largest request body, for example 100MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 100MB"
+        },
+        "queue_timeout": {
+          "description": "The longest a request may wait for a worker.",
+          "type": "string",
+          "x-default": "the wider cap, else 30s"
+        },
+        "request_deadline": {
+          "description": "The longest a request may take to produce its response head.",
+          "type": "string",
+          "x-default": "the wider cap, else 10m"
+        },
+        "response_idle_timeout": {
+          "description": "The longest a worker may pause mid-response.",
+          "type": "string",
+          "x-default": "the wider cap, else 5m"
+        },
+        "websocket_max_message_size": {
+          "description": "The largest WebSocket message a client may send, for example 64MB.",
+          "type": "string",
+          "x-default": "the wider cap, else 64MB"
         }
       },
       "type": "object"
@@ -198,6 +258,10 @@
           "description": "Whether `muructl run` records the import report of each load, in place of the project's `import_report`. The daemon and `muructl serve` take the project's.",
           "type": "boolean"
         },
+        "limits": {
+          "$ref": "#/$defs/RequestCaps",
+          "description": "The most the application may have for a request on this machine: caps on what it asks in its own table and its requests rules, which `--max-body-size` and `--timeout` set for one run. A table of muru.local.toml alone."
+        },
         "pass_env": {
           "description": "Variables of the environment `muructl run` was started with that a clean environment lets through. Each is a name, or a name with a `*` suffix such as `AWS_*`. Applied only with `clean_env`.",
           "items": {
@@ -285,6 +349,53 @@
       },
       "type": "object"
     },
+    "StaticDir": {
+      "additionalProperties": false,
+      "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
+      "properties": {
+        "cache": {
+          "$ref": "#/$defs/CacheTable",
+          "description": "The cache headers files are sent with."
+        },
+        "case": {
+          "default": "strict",
+          "description": "`strict` (the default), which matches names as they are on disk, or `insensitive`.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "The directory: `source:` for the release's source directory, `static:` for the release's built static files or `media:` for the application's media part, each with an optional directory inside it after the colon; or a path, absolute, or relative to the source directory as `source:` is.",
+          "type": "string"
+        },
+        "fallback": {
+          "description": "The file served for paths with no file of their own, for a single-page application under the prefix.",
+          "type": "string"
+        },
+        "index": {
+          "default": [
+            "index.html"
+          ],
+          "description": "The files tried, in order, when a directory is requested.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "The path prefix, such as `/static/`; the longest wins, on segment boundaries, and `/` is not allowed, since every path would then be looked up as a file first.",
+          "type": "string"
+        },
+        "redirect_slash": {
+          "default": true,
+          "description": "Whether a directory asked for without a trailing slash is redirected to the slash form.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "dir"
+      ],
+      "type": "object"
+    },
     "Tracing": {
       "anyOf": [
         {
@@ -349,6 +460,13 @@
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, over `[tool.muru.run]`."
+    },
+    "static": {
+      "description": "Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path.",
+      "items": {
+        "$ref": "#/$defs/StaticDir"
+      },
+      "type": "array"
     },
     "tracing": {
       "$ref": "#/$defs/Tracing",

@@ -3,8 +3,8 @@
 //! and the environment, with nothing kept between starts.
 //!
 //! The command lays its settings in layers, the project's `[tool.muru]`
-//! table, its serve table, one environment variable per flag and the
-//! flags, and then serves through
+//! table, its serve table, the file `--config` names (ADR 0108), one
+//! environment variable per flag and the flags, and then serves through
 //! the same code as `muructl run`, with the production behaviours on and
 //! the container's own: one run directory, no installs, the admin port
 //! and one output stream.
@@ -28,7 +28,7 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 /// The admin port's address by default.
 const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:9090";
 /// The spool's quota by default: 1 GiB.
-const DEFAULT_SPOOL_QUOTA: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_SPOOL_QUOTA: u64 = 1024 * 1024 * 1024;
 /// The prefix of the environment variable for each flag.
 const ENV_PREFIX: &str = "MURU_SERVE_";
 /// The probes' socket in the run directory.
@@ -37,9 +37,10 @@ pub const PROBE_SOCKET: &str = "probe.sock";
 pub const ADMIN_SOCKET: &str = "admin.sock";
 
 /// The arguments of `muructl serve`. Every setting can also come from the
-/// project's serve table or an environment variable named `MURU_SERVE_`
-/// and the flag in upper snake case; the run and runtime directories
-/// have the variable and no key in the table (issue 1169).
+/// project's serve table, the file `--config` names or an environment
+/// variable named `MURU_SERVE_` and the flag in upper snake case; the
+/// interpreter and the run and runtime directories have the variable and
+/// no key in a table (issues 1158 and 1169).
 #[derive(Debug, Args)]
 pub struct ServeArgs {
     /// The application as module:callable, or the project directory whose
@@ -52,11 +53,12 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR")]
     chdir: Option<PathBuf>,
 
-    /// A project settings file used in place of the pyproject.toml or
-    /// muru.toml beside the code, such as one a deployment mounts: the
-    /// keys of a muru.toml, with serve's own under [serve] (also
-    /// MURU_SERVE_CONFIG). A relative path is taken from the directory
-    /// the command runs in.
+    /// A file of this deployment's settings, such as one it mounts, read
+    /// over the project's own: a [serve] table, [places], [vars],
+    /// [[static]], [[instrumentation]], tracing, lazy_imports and
+    /// import_report (also MURU_SERVE_CONFIG). A key it leaves out is the
+    /// project's. A relative path is taken from the directory the command
+    /// runs in, and a relative path in the file from the project.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
@@ -120,14 +122,26 @@ pub struct ServeArgs {
     #[arg(long, value_name = "MODULE")]
     hooks: Option<String>,
 
-    /// Override a timeout as NAME=DURATION, as muructl run takes it.
+    /// Set a timeout as NAME=DURATION, as muructl run takes it, over
+    /// the timeout of that name a variable or a file sets: queue,
+    /// deadline, body_idle and response_idle are caps on what the
+    /// application may ask for a request, and the others are values.
     /// Repeatable.
     #[arg(long = "timeout", value_name = "NAME=DURATION")]
     timeout: Vec<String>,
 
-    /// Largest request body accepted (default 10MB).
+    /// The largest request body the application may ask for (default
+    /// 100MB): a cap on the max_body_size of its settings and its
+    /// requests rules. A request has 10MB where it asks for nothing.
     #[arg(long, value_name = "SIZE")]
     max_body_size: Option<String>,
+
+    /// The largest WebSocket message the application may ask for a
+    /// client to send (default 64MB): a cap on the
+    /// websocket_max_message_size of its settings and its requests
+    /// rules. A socket takes 1MB where it asks for nothing.
+    #[arg(long, value_name = "SIZE")]
+    websocket_max_message_size: Option<String>,
 
     /// Replace a worker after this many requests, with jitter.
     #[arg(long, value_name = "N")]
@@ -147,8 +161,8 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N")]
     max_unavailable: Option<String>,
 
-    /// A memory setting as KEY=VALUE, as muructl run takes it.
-    /// Repeatable.
+    /// A memory setting as KEY=VALUE, as muructl run takes it, over the
+    /// setting of that key a variable or a file sets. Repeatable.
     #[arg(long = "memory", value_name = "KEY=VALUE")]
     memory: Vec<String>,
 
@@ -166,7 +180,9 @@ pub struct ServeArgs {
 
     /// A directory of the application's own files the edge serves under
     /// a path prefix, as PREFIX=DIR, with DIR source:SUBDIR or relative
-    /// for a directory in the project, static: or media:. Repeatable.
+    /// for a directory in the project, static:, media: or an absolute
+    /// path, in place of the entry with that prefix a variable or a file
+    /// has. Repeatable.
     #[arg(long = "static", value_name = "PREFIX=DIR")]
     static_dirs: Vec<String>,
 
@@ -205,7 +221,7 @@ pub struct ServeArgs {
 
     /// The interpreter; a relative path with a directory in it is the
     /// project's (default: VIRTUAL_ENV, the project's .venv, /app/.venv,
-    /// python3 on PATH).
+    /// python3 on PATH). Not a key of the serve table.
     #[arg(long, value_name = "PATH")]
     python: Option<String>,
 
@@ -245,16 +261,16 @@ pub struct ServeArgs {
     static_dir: Option<String>,
 
     /// Where one of the project's named places is in the container, as
-    /// NAME=DIR, over a MURU_SERVE_PLACE_NAME variable and the serve
-    /// table's places. DIR is an absolute path, or a relative one, which
+    /// NAME=DIR, over a MURU_SERVE_PLACE_NAME variable, the places of
+    /// the file --config names and the serve table's. DIR is an absolute path, or a relative one, which
     /// is a directory in the project with no .. in it, and NAME:SUBDIR
     /// names a directory in another place. Repeatable.
     #[arg(long = "place", value_name = "NAME=DIR", value_parser = crate::parse_place_setting)]
     places: Vec<(String, String)>,
 
     /// The value of one of the project's named values in the container,
-    /// as NAME=VALUE, over a MURU_SERVE_VAR_NAME variable and the serve
-    /// table's vars. Repeatable.
+    /// as NAME=VALUE, over a MURU_SERVE_VAR_NAME variable, the vars of
+    /// the file --config names and the serve table's. Repeatable.
     #[arg(long = "var", value_name = "NAME=VALUE", value_parser = crate::parse_var_setting)]
     vars: Vec<(String, String)>,
 
@@ -294,7 +310,8 @@ pub struct ServeArgs {
 
     /// A variable a clean environment lets through, by name, or a name
     /// with a * suffix such as 'AWS_*', in place of MURU_SERVE_PASS_ENV
-    /// and the serve table's pass_env. Repeatable.
+    /// and the pass_env of the serve table and the file --config names.
+    /// Repeatable.
     #[arg(long = "pass-env", value_name = "NAME")]
     pass_env: Vec<String>,
 
@@ -316,7 +333,7 @@ enum Kind {
 }
 
 /// Every setting, by its key: the flag in snake case. Those of
-/// `LOCATION_KEYS` are flags and variables only.
+/// `NOT_TABLE_KEYS` are flags and variables only.
 const KEYS: &[(&str, Kind)] = &[
     ("entrypoint", Kind::Text),
     ("listen", Kind::Text),
@@ -334,6 +351,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("name", Kind::Text),
     ("timeout", Kind::List),
     ("max_body_size", Kind::Text),
+    ("websocket_max_message_size", Kind::Text),
     ("max_requests", Kind::Text),
     ("max_lifetime", Kind::Text),
     ("max_surge", Kind::Text),
@@ -388,6 +406,37 @@ impl std::fmt::Display for Value {
 #[derive(Debug, Default)]
 struct Layered {
     values: BTreeMap<&'static str, (Value, String)>,
+    /// The static entries the layers give, over the project's own
+    /// `[[tool.muru.static]]`, by path prefix.
+    statics: crate::statics::Laid,
+}
+
+/// The list settings a layer merges with the layer beneath by name
+/// (ADR 0108): each item is NAME=VALUE, and an item takes the place of
+/// the one with its name alone.
+const BY_NAME_KEYS: &[&str] = &["timeout", "memory"];
+
+/// The list settings a file adds to the list of the file beneath, where
+/// a variable or an option gives the whole list.
+const ADDED_KEYS: &[&str] = &["pass_env", "access_log_exclude"];
+
+/// `under` with the items of `over` laid on it by name: an item of
+/// `over` takes the place of the item with its name, or is added.
+fn by_name(under: Vec<String>, over: Vec<String>) -> Vec<String> {
+    let name = |item: &str| {
+        item.split_once('=')
+            .map_or(item, |(name, _)| name)
+            .trim()
+            .to_owned()
+    };
+
+    let mut merged: Vec<String> = under
+        .into_iter()
+        .filter(|item| !over.iter().any(|other| name(other) == name(item)))
+        .collect();
+
+    merged.extend(over);
+    merged
 }
 
 impl Layered {
@@ -409,11 +458,66 @@ impl Layered {
         matches!(self.values.get(key), Some((Value::Flag(true), _)))
     }
 
-    /// Lay `layer` over what is there.
-    fn over(&mut self, layer: BTreeMap<&'static str, Value>, source: &str) {
+    /// Lay `layer` over what is there (ADR 0108). A value takes the
+    /// place of the one beneath, except that `timeout` and `memory` are
+    /// merged by name, a file's `pass_env` and `access_log_exclude` add
+    /// to those of the file beneath, and a static entry in the short
+    /// form takes the place of the entry with its prefix. A list made of
+    /// two layers names both.
+    fn lay(
+        &mut self,
+        layer: BTreeMap<&'static str, Value>,
+        source: &str,
+        file: bool,
+    ) -> anyhow::Result<()> {
         for (key, value) in layer {
-            self.values.insert(key, (value, source.to_owned()));
+            if key == "static" {
+                for item in match &value {
+                    Value::List(items) => items.as_slice(),
+                    _ => &[],
+                } {
+                    let entry = crate::statics::parse_short(item)
+                        .map_err(|error| anyhow::anyhow!("{source}: static {error}"))?;
+                    self.statics.lay(entry, source, true);
+                }
+
+                continue;
+            }
+
+            let merged = match (self.values.remove(key), value) {
+                (Some((Value::List(under), from)), Value::List(over))
+                    if BY_NAME_KEYS.contains(&key) =>
+                {
+                    let given = over.len();
+                    let merged = by_name(under, over);
+
+                    let source = if merged.len() > given {
+                        format!("{from}, {source}")
+                    } else {
+                        source.to_owned()
+                    };
+
+                    (Value::List(merged), source)
+                }
+                (Some((Value::List(mut under), from)), Value::List(over))
+                    if file && ADDED_KEYS.contains(&key) =>
+                {
+                    let source = if under.is_empty() {
+                        source.to_owned()
+                    } else {
+                        format!("{from}, {source}")
+                    };
+
+                    under.extend(over);
+                    (Value::List(under), source)
+                }
+                (_, value) => (value, source.to_owned()),
+            };
+
+            self.values.insert(key, merged);
         }
+
+        Ok(())
     }
 }
 
@@ -439,6 +543,10 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
     text("hooks", &args.hooks);
     text("name", &args.name);
     text("max_body_size", &args.max_body_size);
+    text(
+        "websocket_max_message_size",
+        &args.websocket_max_message_size,
+    );
     text("max_requests", &args.max_requests);
     text("max_lifetime", &args.max_lifetime);
     text("max_surge", &args.max_surge);
@@ -538,7 +646,8 @@ fn parse_flag(text: &str) -> Option<bool> {
     }
 }
 
-/// A serve table or settings file, as settings.
+/// A serve table, the project's or the serve file's, as settings. Its
+/// static entries, places and vars are laid apart, being tables.
 fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Value> {
     let mut layer = BTreeMap::new();
     let Ok(serde_json::Value::Object(object)) = serde_json::to_value(table) else {
@@ -554,7 +663,10 @@ fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Valu
             continue;
         }
 
-        let Some((key, _)) = KEYS.iter().find(|(key, _)| *key == name) else {
+        let Some((key, _)) = KEYS
+            .iter()
+            .find(|(key, _)| *key == name && *key != "static")
+        else {
             continue;
         };
 
@@ -597,8 +709,14 @@ pub struct Mode {
     /// the default: a setting, or the environment's build record.
     pub runtime_dir_from: Option<String>,
     /// What named the interpreter, when it was not the flag: the
-    /// variable, the serve table, or the image's environment.
+    /// variable or the image's environment.
     pub python_from: Option<String>,
+    /// The static entries serve's layers give, laid over the project's
+    /// own by path prefix (ADR 0108).
+    pub statics: crate::statics::Laid,
+    /// What the serve file sets in place of the project's settings,
+    /// when one is named.
+    pub overlay: Option<Overlay>,
     /// Lines as JSON objects.
     pub json: bool,
     /// The spool's quota in bytes, under the limits read at start.
@@ -615,13 +733,30 @@ pub struct Mode {
     /// The data and static directories named (issues 849 and 850).
     pub places: crate::places::ServeDirs,
     /// Where the project's named places are and what its vars are set
-    /// to (issues 1030 and 1042): the serve table's, the
-    /// `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables over
-    /// them, and `--place` and `--var` over both.
+    /// to (issues 1030 and 1042): the serve table's, the serve file's
+    /// over them, the `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME`
+    /// variables over those, and `--place` and `--var` over all three.
     pub given: crate::places::Given,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
+}
+
+/// The settings of the serve file that take the place of the project's
+/// own where the application is loaded (ADR 0108), as muru.local.toml's
+/// do for a development run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overlay {
+    /// The file.
+    pub path: PathBuf,
+    /// Its instrumentation modules, which come before the project's.
+    pub instrumentation: Vec<muru_config::Instrumentation>,
+    /// Its `tracing`.
+    pub tracing: Option<muru_config::Tracing>,
+    /// Its `lazy_imports`.
+    pub lazy_imports: Option<bool>,
+    /// Its `import_report`.
+    pub import_report: Option<bool>,
 }
 
 impl Mode {
@@ -725,7 +860,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                     0,
                     format!("The interpreter is {}.", mode.interpreter(&python)),
                 );
-                print!("{}", crate::print_config::for_serve(&resolved, settings));
+                print!(
+                    "{}",
+                    crate::print_config::for_serve(&run_args, &resolved, settings)
+                );
                 Ok(())
             })
         }
@@ -750,22 +888,44 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     result
 }
 
-/// The project settings file a flag or MURU_SERVE_CONFIG names, to use
-/// in place of the one beside the code (section 13.9). A relative path
-/// is taken from the directory the command runs in.
-pub fn settings_file(
-    flag: Option<&Path>,
-    read: &impl Fn(&str) -> Option<String>,
-) -> Option<PathBuf> {
+/// The file a flag or MURU_SERVE_CONFIG names, of one deployment's
+/// settings laid over the project's (section 13.9, ADR 0108). A relative
+/// path is taken from the directory the command runs in.
+pub fn serve_file(flag: Option<&Path>, read: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     flag.map(Path::to_path_buf)
-        .or_else(|| read("MURU_SERVE_CONFIG").map(PathBuf::from))
+        .or_else(|| {
+            read("MURU_SERVE_CONFIG")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
         .map(|path| std::path::absolute(&path).unwrap_or(path))
 }
 
-/// The settings every layer beneath the flags gives: the serve table of
-/// the project's settings, then the environment.
+/// The serve file a flag or the variable names, read.
+fn read_serve_file(
+    flag: Option<&Path>,
+    read: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<(PathBuf, muru_config::ServeFile)>> {
+    let Some(path) = serve_file(flag, read) else {
+        return Ok(None);
+    };
+
+    let file = muru_config::load_serve_file(&path)?;
+    Ok(Some((path, file)))
+}
+
+/// How a table of the serve file is named, as `[serve] in FILE`.
+fn in_serve_file(table: &str, file: &Path) -> String {
+    format!("{table} in {}", file.display())
+}
+
+/// The settings every layer beneath the flags gives (ADR 0108): the
+/// serve table of the project's settings, the serve file, then the
+/// environment.
 fn below_flags(
+    project: &Path,
     table: Option<&(PathBuf, muru_config::ToolMuru)>,
+    file: Option<&(PathBuf, muru_config::ServeFile)>,
     read: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Layered> {
     let mut layered = Layered::default();
@@ -773,31 +933,85 @@ fn below_flags(
     if let Some((path, tool)) = table
         && let Some(serve) = &tool.serve
     {
-        layered.over(
+        // The project's serve table is committed with it, so its static
+        // entries name directories in the project alone.
+
+        let source = crate::print_config::table_name(Some(path), "serve.static");
+        muru_config::check_release_static(&serve.static_dirs, project)
+            .map_err(|error| anyhow::anyhow!("{source}: {error}"))?;
+        layered.statics = crate::statics::Laid::of(&serve.static_dirs, &source, false);
+
+        layered.lay(
             from_table(serve),
             &crate::print_config::table_name(Some(path), "serve"),
-        );
+            true,
+        )?;
     }
 
-    // Each of the environment's settings is named by its variable.
+    if let Some((path, file)) = file {
+        layered.statics.over(&crate::statics::Laid::of(
+            &file.static_dirs,
+            &in_serve_file("[[static]]", path),
+            true,
+        ));
+        layered.lay(
+            from_table(&file.serve),
+            &in_serve_file("[serve]", path),
+            true,
+        )?;
 
-    for (key, value) in from_environment(read)? {
-        let variable = format!("{ENV_PREFIX}{}", key.to_ascii_uppercase());
-        layered.values.insert(key, (value, variable));
+        // Section 4.6: the operator's caps on what the application may
+        // ask, which the options and the variables that set a cap lie
+        // over: the two sizes, and the four request timeouts by the
+        // names --timeout gives them.
+
+        if let Some(limits) = &file.serve.limits {
+            let mut layer = BTreeMap::new();
+            let mut timeouts = Vec::new();
+
+            for (key, value) in limits.entries() {
+                match muru_config::REQUEST_TIMEOUT_NAMES
+                    .iter()
+                    .find(|(_, long)| *long == key)
+                {
+                    Some((name, _)) => timeouts.push(format!("{name}={value}")),
+                    None => {
+                        layer.insert(key, Value::Text(value.to_owned()));
+                    }
+                }
+            }
+
+            if !timeouts.is_empty() {
+                layer.insert("timeout", Value::List(timeouts));
+            }
+
+            layered.lay(layer, &in_serve_file("[serve.limits]", path), true)?;
+        }
     }
 
-    if !layered
-        .values
-        .get("run_dir")
-        .is_some_and(|(_, source)| source.starts_with(ENV_PREFIX))
-        && let Some(dir) = read("MURU_RUN_DIR").filter(|dir| !dir.is_empty())
-    {
-        layered
-            .values
-            .insert("run_dir", (Value::Text(dir), "MURU_RUN_DIR".to_owned()));
-    }
-
+    layered.lay_environment(read)?;
     Ok(layered)
+}
+
+impl Layered {
+    /// Lay the environment's settings, each named by its variable, with
+    /// the run directory `MURU_RUN_DIR` names when serve's own variable
+    /// names none.
+    fn lay_environment(&mut self, read: &impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
+        for (key, value) in from_environment(read)? {
+            let variable = format!("{ENV_PREFIX}{}", key.to_ascii_uppercase());
+            self.lay([(key, value)].into(), &variable, false)?;
+        }
+
+        if !self.values.contains_key("run_dir")
+            && let Some(dir) = read("MURU_RUN_DIR").filter(|dir| !dir.is_empty())
+        {
+            self.values
+                .insert("run_dir", (Value::Text(dir), "MURU_RUN_DIR".to_owned()));
+        }
+
+        Ok(())
+    }
 }
 
 /// Section 13.9: the interpreter the settings name, else the image
@@ -892,7 +1106,8 @@ fn absolute_directories(layered: &mut Layered) {
 /// What a command run for the project takes from where `serve` takes
 /// its settings (section 9.12), so a Job and a Deployment made from one
 /// image and environment find the same project, interpreter and runtime
-/// library.
+/// library. None of the three is a key of a file, so no file is read
+/// for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSettings {
     /// The project directory.
@@ -901,17 +1116,12 @@ pub struct CommandSettings {
     pub python: Option<String>,
     /// The image's runtime directory, when a setting names one.
     pub runtime_dir: Option<PathBuf>,
-    /// The project settings file named in place of the one beside the
-    /// code.
-    pub file: Option<PathBuf>,
-    /// What `muructl serve` would take for the places and the clean
-    /// environment, for a command that takes serve's way (issue 1105).
-    pub serve: ServeWay,
 }
 
 /// What `muructl serve` takes for an application's places and clean
-/// environment from its settings, the serve table and the `MURU_SERVE_`
-/// variables, for a command run on its own that takes its way.
+/// environment from its settings, the serve table, the serve file and
+/// the `MURU_SERVE_` variables, for a command run on its own that takes
+/// its way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeWay {
     /// The data and static directories named.
@@ -920,13 +1130,14 @@ pub struct ServeWay {
     pub clean_env: bool,
     /// What a clean environment lets through.
     pub pass_env: Vec<String>,
+    /// The serve file's `[places]` and `[vars]`, with its path, when one
+    /// is named.
+    pub file: Option<(PathBuf, crate::places::Tables)>,
 }
 
-/// The settings a command takes: each flag, else what `serve` would use,
-/// from the project settings file `serve` would read.
+/// The settings a command takes: each flag, else what `serve` would use.
 pub fn command_settings(
     chdir: Option<&Path>,
-    config: Option<&Path>,
     python: Option<&str>,
     runtime_dir: Option<&Path>,
     read: impl Fn(&str) -> Option<String>,
@@ -935,9 +1146,8 @@ pub fn command_settings(
         .map(Path::to_path_buf)
         .or_else(|| read("MURU_SERVE_CHDIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let file = settings_file(config, &read);
-    let table = muru_config::load_settings(&project, file.as_deref())?;
-    let mut layered = below_flags(table.as_ref(), &read)?;
+    let mut layered = Layered::default();
+    layered.lay_environment(&read)?;
     let mut flags = BTreeMap::new();
 
     if let Some(python) = python {
@@ -948,15 +1158,31 @@ pub fn command_settings(
         flags.insert("runtime_dir", Value::Text(dir.display().to_string()));
     }
 
-    layered.over(flags, "command line");
+    layered.lay(flags, "command line", false)?;
     absolute_directories(&mut layered);
 
-    // Issue 1105: serve's places and clean environment, as serve lays
-    // them beneath its flags, for a command that takes its way.
+    Ok(CommandSettings {
+        python: python_setting(&layered, &project, &read),
+        runtime_dir: layered.text("runtime_dir").map(PathBuf::from),
+        project,
+    })
+}
 
+/// Issue 1105: serve's places and clean environment, as serve lays them
+/// beneath its flags, for a command that takes its way: the project's
+/// serve table, the serve file `config` or `MURU_SERVE_CONFIG` names
+/// (issue 1158) and the variables.
+pub fn serve_way(
+    project: &Path,
+    table: Option<&(PathBuf, muru_config::ToolMuru)>,
+    config: Option<&Path>,
+    read: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<ServeWay> {
+    let file = read_serve_file(config, &read)?;
+    let layered = below_flags(project, table, file.as_ref(), &read)?;
     let text = |key: &str| layered.text(key).map(str::to_owned);
 
-    let serve = ServeWay {
+    Ok(ServeWay {
         places: crate::places::ServeDirs {
             data: text("data_dir"),
             media: text("media_dir"),
@@ -965,14 +1191,15 @@ pub fn command_settings(
         },
         clean_env: layered.flag("clean_env"),
         pass_env: layered.list("pass_env").to_vec(),
-    };
-
-    Ok(CommandSettings {
-        python: python_setting(&layered, &project, &read),
-        runtime_dir: layered.text("runtime_dir").map(PathBuf::from),
-        project,
-        file,
-        serve,
+        file: file.map(|(path, file)| {
+            (
+                path,
+                crate::places::Tables {
+                    places: file.places,
+                    vars: file.vars,
+                },
+            )
+        }),
     })
 }
 
@@ -997,10 +1224,10 @@ fn prepare(
         _ => chdir.clone().unwrap_or_else(|| PathBuf::from(".")),
     };
 
-    let file = settings_file(args.config.as_deref(), &read);
-    let table = muru_config::load_settings(&project, file.as_deref())?;
-    let mut layered = below_flags(table.as_ref(), &read)?;
-    layered.over(from_flags(args), "command line");
+    let table = muru_config::load_project(&project)?;
+    let file = read_serve_file(args.config.as_deref(), &read)?;
+    let mut layered = below_flags(&project, table.as_ref(), file.as_ref(), &read)?;
+    layered.lay(from_flags(args), "command line", false)?;
     with_build_record(&mut layered, &project, &read)?;
     absolute_directories(&mut layered);
 
@@ -1136,6 +1363,14 @@ fn prepare(
             uploads: layered.text("uploads_dir").map(str::to_owned),
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
+        statics: layered.statics.clone(),
+        overlay: file.as_ref().map(|(path, file)| Overlay {
+            path: path.clone(),
+            instrumentation: file.instrumentation.clone(),
+            tracing: file.tracing.clone(),
+            lazy_imports: file.lazy_imports,
+            import_report: file.import_report,
+        }),
         given: crate::places::serve_given(
             &project,
             &table
@@ -1146,6 +1381,18 @@ fn prepare(
                     vars: serve.vars.clone(),
                 })
                 .unwrap_or_default(),
+            file.as_ref()
+                .map(|(path, file)| {
+                    (
+                        path.as_path(),
+                        crate::places::Tables {
+                            places: file.places.clone(),
+                            vars: file.vars.clone(),
+                        },
+                    )
+                })
+                .as_ref()
+                .map(|(path, tables)| (*path, tables)),
             &crate::places::Tables::of_serve_variables(std::env::vars()),
             &crate::places::Tables::of_flags(&args.places, &args.vars),
         )?,
@@ -1205,6 +1452,7 @@ fn prepare(
         ("preload", "--preload"),
         ("hooks", "--hooks"),
         ("max_body_size", "--max-body-size"),
+        ("websocket_max_message_size", "--websocket-max-message-size"),
         ("max_requests", "--max-requests"),
         ("max_lifetime", "--max-lifetime"),
         ("max_surge", "--max-surge"),
@@ -1243,7 +1491,6 @@ fn prepare(
     for (key, flag) in [
         ("timeout", "--timeout"),
         ("memory", "--memory"),
-        ("static", "--static"),
         ("access_log_exclude", "--access-log-exclude"),
         ("pass_env", "--pass-env"),
     ] {
@@ -1274,17 +1521,16 @@ fn prepare(
         argv.extend(["--python".to_owned(), python]);
     }
 
-    let mut run_args = RunOnly::try_parse_from(&argv)
+    let run_args = RunOnly::try_parse_from(&argv)
         .map(|parsed| parsed.args)
         .map_err(|error| anyhow::anyhow!("{}", error.to_string().trim()))?;
-    run_args.settings_file = file;
     Ok((run_args, mode, layered))
 }
 
-/// The settings that say where this process runs (issue 1169): flags
-/// and variables, with no key in the serve table and no row in the table
-/// `--print-config` prints.
-const LOCATION_KEYS: &[&str] = &["run_dir", "runtime_dir"];
+/// The settings that say where this process runs and with which
+/// interpreter (issues 1158 and 1169): flags and variables, with no key
+/// in the serve table and no row in the table `--print-config` prints.
+const NOT_TABLE_KEYS: &[&str] = &["python", "run_dir", "runtime_dir"];
 
 /// The application's settings among serve's keys, which the report
 /// writes at the top level, where the project's file has them.
@@ -1344,7 +1590,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
     let mut rows = Vec::new();
 
     for (key, _) in KEYS {
-        if APPLICATION_KEYS.contains(key) || LOCATION_KEYS.contains(key) {
+        if APPLICATION_KEYS.contains(key) || NOT_TABLE_KEYS.contains(key) || *key == "static" {
             continue;
         }
 
@@ -1422,6 +1668,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
             })
             .collect(),
         trailer,
+        file: mode.overlay.as_ref().map(|overlay| overlay.path.clone()),
     }
 }
 
@@ -1686,7 +1933,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("a directory");
         std::fs::write(
             dir.path().join("muru.toml"),
-            "entrypoint = 'app:application'\n[serve]\npython = '/table/python'\n\
+            "entrypoint = 'app:application'\n[serve]\n\
              data_dir = '/table/data'\nclean_env = true\n\
              pass_env = ['TZ']\n",
         )
@@ -1702,10 +1949,10 @@ mod tests {
             _ => None,
         };
 
-        // The environment over the project's serve table, and a flag
-        // over both.
+        // The interpreter and the runtime directory are no keys of a
+        // file: the environment gives them, and a flag over it.
 
-        let settings = command_settings(None, None, None, None, environment).expect("settings");
+        let settings = command_settings(None, None, None, environment).expect("settings");
         assert_eq!(settings.project, dir.path());
         assert_eq!(settings.python.as_deref(), Some("/env/python"));
         assert_eq!(
@@ -1714,10 +1961,14 @@ mod tests {
         );
 
         // Issue 1105: serve's places and clean environment, from its
-        // table and its variables, for a command that takes its way.
+        // table and its variables, for a command that takes its way. A
+        // variable gives the whole of pass_env.
+
+        let table = muru_config::load_project(dir.path()).expect("valid");
+        let way = serve_way(dir.path(), table.as_ref(), None, environment).expect("serve's way");
 
         assert_eq!(
-            settings.serve,
+            way,
             ServeWay {
                 places: crate::places::ServeDirs {
                     data: Some("/table/data".to_owned()),
@@ -1726,12 +1977,32 @@ mod tests {
                 },
                 clean_env: true,
                 pass_env: vec!["TZ".to_owned(), "LANG".to_owned()],
+                file: None,
             }
         );
 
+        // Issue 1158: the serve file over the project's table, its
+        // pass_env added to the table's, and its places and vars kept
+        // with its path for the bindings.
+
+        let mounted = dir.path().join("serve.toml");
+        std::fs::write(
+            &mounted,
+            "[serve]\ndata_dir = '/file/data'\npass_env = ['AWS_*']\n\
+             [places]\nreports = '/srv/reports'\n",
+        )
+        .expect("the serve file");
+        let none = |_: &str| None;
+        let way = serve_way(dir.path(), table.as_ref(), Some(&mounted), none).expect("its way");
+        assert_eq!(way.places.data.as_deref(), Some("/file/data"));
+        assert_eq!(way.pass_env, ["TZ".to_owned(), "AWS_*".to_owned()]);
+        assert!(way.clean_env);
+        let (path, tables) = way.file.expect("the file's tables");
+        assert_eq!(path, mounted);
+        assert!(tables.places.contains_key("reports"));
+
         let flagged = command_settings(
             Some(dir.path()),
-            None,
             Some("/flag/python"),
             Some(Path::new("/flag/runtime")),
             environment,
@@ -1746,13 +2017,159 @@ mod tests {
         // Nothing set leaves both to be found as a run finds them.
 
         let bare = tempfile::tempdir().expect("a directory");
-        let unset = command_settings(Some(bare.path()), None, None, None, |name: &str| {
+        let unset = command_settings(Some(bare.path()), None, None, |name: &str| {
             (name == "VIRTUAL_ENV").then(|| "/venv".to_owned())
         })
         .expect("settings");
         assert_eq!(unset.python, None);
         assert_eq!(unset.runtime_dir, None);
-        assert_eq!(unset.serve, ServeWay::default());
+    }
+
+    #[test]
+    fn the_serve_file_is_laid_over_the_projects_settings() {
+        // Issue 1158: the project's file, the serve file, the variables,
+        // then the options, with the file named as the source of each
+        // value it sets.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            dir.path().join("muru.toml"),
+            "entrypoint = 'app:application'\n\
+             [[static]]\npath = '/assets/'\ndir = 'assets'\n\
+             [serve]\nthreads = 2\nmin_ready = 2\n\
+             timeout = ['hard=30s', 'start=20s']\nmemory = ['hard_limit=1GB']\n\
+             pass_env = ['TZ']\naccess_log_exclude = ['/healthz']\n\
+             trusted_proxy = ['10.0.0.1']\nservices = ['worker']\n\
+             [[serve.static]]\npath = '/docs/'\ndir = 'docs'\ncache = { max_age = '1h' }\n",
+        )
+        .expect("the project file");
+
+        let mounted = dir.path().join("mounted.toml");
+        std::fs::write(
+            &mounted,
+            "tracing = true\n\
+             [serve]\nthreads = 6\ntimeout = ['hard=60s']\nmemory = ['soft_limit=512MB']\n\
+             pass_env = ['AWS_*']\naccess_log_exclude = ['/metrics']\n\
+             trusted_proxy = ['10.0.0.2']\nservices = ['none']\n\
+             [[static]]\npath = '/docs'\ndir = '/srv/docs'\nfallback = 'index.html'\n\
+             [[static]]\npath = '/extra/'\ndir = 'extra'\n",
+        )
+        .expect("the serve file");
+
+        let project = dir.path().display().to_string();
+        let file = mounted.display().to_string();
+        let args = parse(&[&project, "--config", &file]);
+        let none = |_: &str| None;
+        let (_, mode, layered) = prepare(&args, None, none).expect("prepares");
+        let in_file = format!("[serve] in {file}");
+
+        // A key the file sets is the file's, and one it leaves out the
+        // project's.
+
+        assert_eq!(
+            layered.values["threads"],
+            (Value::Text("6".into()), in_file.clone())
+        );
+        assert!(layered.values["min_ready"].1.starts_with("[serve] in "));
+        assert!(layered.values["min_ready"].1.ends_with("muru.toml"));
+
+        // Timeouts and memory settings merge by name, lists of names
+        // add, and the proxies and the services are replaced.
+
+        assert_eq!(
+            layered.list("timeout"),
+            ["start=20s".to_owned(), "hard=60s".to_owned()]
+        );
+        assert!(
+            layered.values["timeout"]
+                .1
+                .ends_with(&format!(", {in_file}"))
+        );
+        assert_eq!(
+            layered.list("memory"),
+            ["hard_limit=1GB".to_owned(), "soft_limit=512MB".to_owned()]
+        );
+        assert_eq!(
+            layered.list("pass_env"),
+            ["TZ".to_owned(), "AWS_*".to_owned()]
+        );
+        assert_eq!(
+            layered.list("access_log_exclude"),
+            ["/healthz".to_owned(), "/metrics".to_owned()]
+        );
+        assert_eq!(layered.list("trusted_proxy"), ["10.0.0.2".to_owned()]);
+        assert_eq!(layered.values["trusted_proxy"].1, in_file);
+        assert_eq!(layered.list("services"), ["none".to_owned()]);
+
+        // Static entries go by prefix: the file's full entry takes the
+        // place of the serve table's, whole, and may be absolute.
+
+        let paths: Vec<&str> = mode
+            .statics
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths, ["/docs", "/extra/"]);
+        assert_eq!(mode.statics.entries[0].dir, "/srv/docs");
+        assert_eq!(mode.statics.entries[0].cache, None);
+        assert!(mode.statics.machine("/docs"));
+        assert_eq!(
+            mode.statics.source("/docs"),
+            format!("[[static]] in {file}")
+        );
+
+        // What takes the place of the project's where the application
+        // loads is kept with the file's path.
+
+        let overlay = mode.overlay.expect("the file's overlay");
+        assert_eq!(overlay.path, mounted);
+        assert_eq!(overlay.tracing, Some(muru_config::Tracing::Enabled(true)));
+
+        // A variable is over the file, and an option over the variable:
+        // each merges a timeout by name and a static entry by prefix,
+        // and gives the whole of a list of names.
+
+        let environment = |name: &str| match name {
+            "MURU_SERVE_CONFIG" => Some(file.clone()),
+            "MURU_SERVE_THREADS" => Some("9".to_owned()),
+            "MURU_SERVE_TIMEOUT" => Some("start=5s".to_owned()),
+            "MURU_SERVE_PASS_ENV" => Some("LANG".to_owned()),
+            "MURU_SERVE_STATIC" => Some("/extra/=/srv/extra".to_owned()),
+            _ => None,
+        };
+        let args = parse(&[&project, "--timeout", "queue=2s", "--static", "/docs/=docs"]);
+        let (_, mode, layered) = prepare(&args, None, environment).expect("prepares");
+
+        assert_eq!(layered.values["threads"].1, "MURU_SERVE_THREADS");
+        assert_eq!(
+            layered.list("timeout"),
+            [
+                "hard=60s".to_owned(),
+                "start=5s".to_owned(),
+                "queue=2s".to_owned()
+            ]
+        );
+        assert_eq!(layered.list("pass_env"), ["LANG".to_owned()]);
+        assert_eq!(mode.statics.source("/extra/"), "MURU_SERVE_STATIC");
+        assert_eq!(mode.statics.source("/docs/"), "command line");
+        assert_eq!(mode.statics.entries.len(), 2);
+        assert_eq!(mode.statics.entries[1].fallback, None);
+
+        // A file that is not there, or holds what is not its own, stops
+        // the start.
+
+        let missing = parse(&[&project, "--config", "/nowhere/serve.toml"]);
+        assert!(prepare(&missing, None, none).is_err());
+
+        std::fs::write(&mounted, "entrypoint = 'other:app'\n").expect("the serve file");
+        let refused = prepare(&parse(&[&project, "--config", &file]), None, none)
+            .err()
+            .expect("refused");
+        assert!(
+            format!("{refused:#}").contains("entrypoint is not a key of"),
+            "{refused:#}"
+        );
     }
 
     #[test]
@@ -1781,12 +2198,11 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("a directory");
         let variable = |name: &str| (name == "MURU_SERVE_RUNTIME_DIR").then(|| "env/rt".to_owned());
-        let named =
-            command_settings(Some(dir.path()), None, None, None, variable).expect("settings");
+        let named = command_settings(Some(dir.path()), None, None, variable).expect("settings");
         assert_eq!(named.runtime_dir, Some(here.join("env/rt")));
 
         let none = |_: &str| None;
-        let flagged = command_settings(Some(dir.path()), None, None, Some(Path::new("rt")), none)
+        let flagged = command_settings(Some(dir.path()), None, Some(Path::new("rt")), none)
             .expect("settings");
         assert_eq!(flagged.runtime_dir, Some(here.join("rt")));
     }

@@ -50,7 +50,7 @@ Every frame is a six byte header followed by its payload: a 32 bit little-endian
 | RECORD | 13 | worker to edge | WorkerRecord | The worker's part of a development run's request record, after the response's end, sent only when the request head asked for it (section 11.7) |
 | STOPPING | 14 | worker to edge | empty | The worker is stopping and takes no more requests on the connection, which it closes. A request the edge wrote on it that has had no frame of a response was not started (section 5.3) |
 
-Flags: END (0x01) on the last frame of a direction; TEXT (0x02) on a text MESSAGE; MORE (0x04) reserved for message fragments if max_message_size ever needs to be exceeded.
+Flags: END (0x01) on the last frame of a direction; TEXT (0x02) on a text MESSAGE; MORE (0x04) on a MESSAGE frame of a WebSocket that is a piece of a message and not its last (issue 1171): a message larger than 4 MiB crosses the link as frames of that size with MORE and a last one without it, the TEXT flag on each, since a frame's payload is bounded at 16 MiB and a message may be larger. The receiver puts the pieces together before anything sees the message. A gRPC message is always one frame.
 
 The messages, with the exact definitions in proto/muru/worker/v1/worker.proto:
 
@@ -132,7 +132,7 @@ Upgrades are accepted at the edge (HTTP/1.1 Upgrade and HTTP/2 extended CONNECT)
 
 - The REQUEST carries scope websocket. The application accepts with a RESPONSE of status 101, naming a subprotocol in the usual header, or declines with any other RESPONSE and body, which the edge sends to the client as the answer to the upgrade (the ASGI websocket.http.response extension).
 
-- After the accept, each MESSAGE frame is one whole message, text or binary by the TEXT flag, in either direction. Messages larger than max_message_size are rejected at the edge with close code 1009. Either side ends the socket with CLOSE carrying a code and reason; each side sends exactly one, and the connection is idle again once both have. Edge to worker, CLOSE is websocket.disconnect; worker to edge, it is the application closing. The edge sends 1001 on drain.
+- After the accept, each message is one MESSAGE frame, or the frames of its pieces (MORE, above), text or binary by the TEXT flag, in either direction. A message from the client larger than the socket's `websocket_max_message_size` (section 4.18) is rejected at the edge with close code 1009: the limit is the edge's to enforce for each path, so a worker's HELLO declares the largest max_message_size there is and takes whatever the edge lets through. Either side ends the socket with CLOSE carrying a code and reason; each side sends exactly one, and the connection is idle again once both have. Edge to worker, CLOSE is websocket.disconnect; worker to edge, it is the application closing. The edge sends 1001 on drain. When the edge ends a socket itself in the middle of what the client is sending (1009, 1002 for a protocol failure, 1007 for text that is not UTF-8), it reads away what still arrives, following the frames, and ends the connection once the client's own close frame has arrived, the client has hung up or response_idle_timeout has passed.
 
 - The edge owns the wire protocol: handshake, masking, fragment reassembly, ping and pong (section 4.18). The worker sees only whole messages.
 

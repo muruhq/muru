@@ -583,8 +583,8 @@ Where the command runs depends on what is running:
 | What | Where it is looked for, in order |
 | --- | --- |
 | The project | `--chdir`, `MURU_SERVE_CHDIR`, the current directory |
-| The project's settings | The file `--config` or `MURU_SERVE_CONFIG` names, as [`muructl serve` takes it](containers.md#a-settings-file-from-outside-the-image); else the `muru.toml` or `pyproject.toml` in the project |
-| The interpreter | `--python`, `MURU_SERVE_PYTHON`, `python` in the settings' serve table, `python` in the settings, the active virtual environment, the project's `.venv`, `/app/.venv`, `python3` on `PATH` |
+| The project's settings | The `muru.toml` or `pyproject.toml` in the project |
+| The interpreter | `--python`, `MURU_SERVE_PYTHON`, `python` in the settings, the active virtual environment, the project's `.venv`, `/app/.venv`, `python3` on `PATH` |
 | The runtime library | The interpreter's environment when it holds this version of `muru`; else the directory `--runtime-dir` or `MURU_SERVE_RUNTIME_DIR` names; else the directory the environment's [build record](#the-places-of-a-command-muructl-runs-itself) names; else `/opt/muru` when it holds one; else where `muructl run` keeps it |
 
 A Job and a Deployment made from one image, with the same environment
@@ -633,10 +633,12 @@ environment settings of one of two ways of running the project:
   writable, with its `media` and `uploads` parts made in it; the static
   directory `staticfiles` in the project, or the one
   `MURU_SERVE_STATIC_DIR` or `static_dir` names, which is never made;
-  the named places and vars of the serve table and the
+  the named places and vars of the serve table, the
+  [serve file](containers.md#the-serve-file) and the
   `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables; and the
-  serve table's `clean_env` and `pass_env`, with `MURU_SERVE_CLEAN_ENV`
-  and `MURU_SERVE_PASS_ENV` over them. A migration Job given the same
+  `clean_env` and `pass_env` of the serve table and the serve file,
+  with `MURU_SERVE_CLEAN_ENV` and `MURU_SERVE_PASS_ENV` over them. The
+  serve file is the one `--config` or `MURU_SERVE_CONFIG` names. A migration Job given the same
   variables or settings file as the serving containers writes where
   they read.
 

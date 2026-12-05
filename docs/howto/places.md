@@ -101,15 +101,16 @@ bindings from `[tool.muru.run.places]` and `muru.local.toml`.
 
 | Written in | May hold |
 | --- | --- |
-| `[tool.muru.serve.places]` in the project's file, or `[serve.places]` in the settings file `--config` or `MURU_SERVE_CONFIG` names | a directory in the project |
+| `[tool.muru.serve.places]` in the project's file | a directory in the project |
+| `[places]` in the [serve file](containers.md#the-serve-file) that `--config` or `MURU_SERVE_CONFIG` names | a directory in the project, or an absolute path |
 | `MURU_SERVE_PLACE_NAME`, the place's name in upper case | a directory in the project, or an absolute path |
 | `--place NAME=DIR`, which may be repeated | a directory in the project, or an absolute path |
 
 Each replaces the one above it. A relative path is taken from the
-project in all three and has no `..` in it. The serve table is
+project in all four and has no `..` in it. The serve table is
 committed with the project, so an absolute path there is refused. A
-volume is bound where the image's layout is written, with the variable
-or the option:
+volume is bound where the image's layout is written, with the serve
+file, the variable or the option:
 
 ```dockerfile
 ENV MURU_SERVE_PLACE_DATASETS=/datasets
@@ -253,9 +254,12 @@ sendfile_roots = ["reports:"]
 reports = "/srv/shop/reports"
 ```
 
-The same holds for `--sendfile-root` and `--static` on `muructl run`,
-`muructl serve` and `muructl deploy`, and for a release's table in a
-file `muructl apply` reads. An [upstream's](upstreams.md)
+The same holds for `--sendfile-root` on `muructl run`, `muructl serve`
+and `muructl deploy`, for `--static` on `muructl deploy`, and for a
+release's table in a file `muructl apply` reads. A static entry that
+[one machine writes](static-files.md#one-machines-entries), `--static`
+on `muructl run` and `muructl serve` among them, may name an absolute
+path. An [upstream's](upstreams.md)
 `sendfile_roots` are absolute paths, or name one of the daemon's
 machine-wide places.
 

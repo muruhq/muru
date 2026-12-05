@@ -57,6 +57,21 @@ table gives. Under `/exports` nothing is compressed. The settings are
 those of the route the client's request matched, and of the host alone
 for a response no route gives, such as a 404 for a path with no route.
 
+An application sets the same keys for some of its requests with
+`compression` in a [`[[tool.muru.requests]]` rule](request-settings.md)
+of its project, under `muructl run` and `muructl serve` as under the
+daemon:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/exports"]
+compression = { enabled = false }
+```
+
+A key the route sets is used, else the rule's, else the host's, else
+the daemon's table's. A rule also applies to the project's own static
+files.
+
 An application keeps one response uncompressed with the header
 `X-Muru-Compress: off`, which the edge removes before sending, or with
 `Cache-Control: no-transform`. Responses that mix secrets with input the

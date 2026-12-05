@@ -1,18 +1,13 @@
 # Timeouts
 
 Every timeout has a name, a default, and a response the client sees when
-it fires. Change one with `--timeout NAME=DURATION`, repeatable, where a
-duration is `250ms`, `2s` or a bare number of seconds:
-
-```
-muructl run app:application --timeout deadline=30s --timeout queue=2s
-```
+it fires:
 
 | Name | Default | Measured | When it fires |
 | --- | --- | --- | --- |
 | `header_read` | 30s | from the connection's first byte to a complete request head | the connection is closed |
 | `queue` | 5s | from arrival to a worker thread picking the request up | 503 `queue_full` with `Retry-After: 1`, or `cold_start_timeout` when the group had no worker and none started |
-| `deadline` | 300s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request |
+| `deadline` | 60s | from arrival to the response head | 504 `deadline`; the worker is told to abandon the request |
 | `body_idle` | 60s | between two chunks of a streamed request body | 408 `client_timeout` if no response has started |
 | `response_idle` | 60s | between two chunks of a streamed response | the response is cut off and the connection closed |
 | `keep_alive` | 20s | an idle keep-alive connection waiting for its next request | the connection is closed (see the [connections guide](connections.md)) |
@@ -24,55 +19,20 @@ load balancers and clients handle better than slow successes. `deadline`
 bounds the slowest acceptable request; the access log shows `app=` time per
 request, so the right value is the slowest legitimate one plus margin.
 
-## Under the daemon
+Timeouts are of two kinds. Those about a request say how long it may
+wait, run and pause: `queue_timeout`, `request_deadline`,
+`body_idle_timeout` and `response_idle_timeout`, with its largest body,
+`max_body_size`, and the largest message of a
+[WebSocket](asgi.md#websockets), `websocket_max_message_size`. The
+application asks for them and the operator caps
+what it may ask. Those about a connection and about a worker are set
+where they apply, and are the rest of this page.
 
-The daemon's configuration file sets the timeouts for the node in its
-`[limits]` table, where the first five are `header_read_timeout`,
-`queue_timeout`, `request_deadline`, `body_idle_timeout` and
-`response_idle_timeout`:
+## What the application asks
 
-```toml
-[limits]
-request_deadline = "60s"
-queue_timeout = "5s"
-```
-
-A [virtual host](virtual-hosts.md#settings-for-a-hosts-routes) and a
-route each take a `timeouts` table with the last four of those, for the
-requests they serve. A key set on the route is used, else the host's, else the
-`[limits]` table's, else the default, unless [the application sets its
-own](#with-the-application):
-
-```toml
-[host.api]
-names = ["api.example.com"]
-timeouts = { request_deadline = "30s", queue_timeout = "2s" }
-
-[[route]]
-host = "api"
-app = "api"
-
-[[route]]
-host = "api"
-path = "/reports"
-app = "api"
-timeouts = { request_deadline = "120s" }
-```
-
-A request for `/reports/monthly` has 120 seconds and waits at most 2
-seconds for a worker; every other request for the host has 30 seconds.
-The limits are those of the route the client's request matched: an
-[internal redirect](internal-redirects.md) to another route keeps them.
-`header_read_timeout` is read before the request names its host, so it
-is set for the node, or for a
-[listener](connections.md#a-listeners-own-limits). `muructl deployment show --effective` lists each
-route's timeouts with where each came from.
-
-## With the application
-
-An application can ship the same four timeouts, and its largest request
-body, in the `[tool.muru]` table of its project, or a release's table
-in an applied file. They are for the requests that release serves:
+An application sets the limits on a request in the `[tool.muru]` table
+of its project, for every request, and in
+[`[[tool.muru.requests]]` rules](request-settings.md) for some of them:
 
 ```toml
 [tool.muru]
@@ -80,50 +40,141 @@ entrypoint = "shop.wsgi:application"
 max_body_size = "5MB"
 timeouts = { request_deadline = "20s" }
 
-[tool.muru.groups.reports]
-paths = ["/reports/*"]
-timeouts = { request_deadline = "300s", queue_timeout = "30s" }
+[[tool.muru.requests]]
+paths = ["/reports"]
+timeouts = { request_deadline = "300s" }
 
-[tool.muru.mounts.uploads]
-path = "/uploads"
-entrypoint = "shop.uploads:application"
-max_body_size = "500MB"
+[[tool.muru.requests]]
+paths = ["/uploads"]
+max_body_size = "50MB"
+
+[tool.muru.groups.reports]
+paths = ["/reports"]
+processes = 2
+timeouts = { queue_timeout = "20s" }
 ```
 
 | Where | Keys | For |
 | --- | --- | --- |
-| the release's table | `max_body_size`, and `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` in `timeouts` | every request the release serves |
-| a [worker group](worker-groups.md) | the same | the requests the group's workers serve |
-| a [mount](mounts.md) | `max_body_size` | the requests the mount serves |
+| `[tool.muru]`, or a release's table in an applied file | `max_body_size`, and `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout` in `timeouts` | every request no rule covers |
+| a [`[[tool.muru.requests]]` rule](request-settings.md) | the same | the requests the rule covers |
+| a [worker group](worker-groups.md) | `queue_timeout` in `timeouts` | how long a request waits for one of the group's workers |
 
-A request's limit is the first of these that sets it:
+What a request asks for is the first of these that sets it:
 
-1. its route;
-2. the mount that serves it, then the worker group, then the release;
-3. its virtual host;
-4. the daemon's `[limits]` table;
-5. the default.
+1. the rules that cover it, in [their order of rank](request-settings.md#which-rule-wins);
+2. for `queue_timeout`, the worker group that serves it;
+3. the release;
+4. the default.
 
-Here a request under `/reports/` has 300 seconds wherever it is routed
-from, unless its route sets a deadline of its own, and a host's
-`request_deadline` applies only to applications that set none. So an
-application says what its own paths need, a host gives a site its
-defaults, and a route has the last word. `muructl deployment show
---effective` lists what each release, group and mount sets beside the
-routes:
+Here a request under `/reports` has 300 seconds wherever it is routed
+from and waits up to 20 seconds for one of the group's two workers, and
+every other request has 20 seconds. The keys are part of the release
+under `muructl run`, `muructl serve` and the daemon alike, and `muructl
+deploy` takes them from the source's table.
+
+## The operator's caps
+
+The operator sets the most an application may have. Each of these takes
+`max_body_size`, `queue_timeout`, `request_deadline`,
+`body_idle_timeout`, `response_idle_timeout` and
+`websocket_max_message_size`:
+
+| Where | Caps |
+| --- | --- |
+| `--max-body-size`, `--websocket-max-message-size` and `--timeout` on `muructl run` and `muructl serve` | the run |
+| `[run.limits]` in [`muru.local.toml`](run-settings.md#your-own-machine-murulocaltoml) | a `muructl run` on that machine |
+| `[serve.limits]` in the [serve file](containers.md#the-serve-file), `MURU_SERVE_MAX_BODY_SIZE`, `MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE` and `MURU_SERVE_TIMEOUT` | a `muructl serve` |
+| the daemon's `[limits]` table | every request of the node |
+| a [virtual host's](virtual-hosts.md#settings-for-a-hosts-routes) `limits` | the host's requests |
+| `[app.NAME.limits]`, or `muructl app set NAME --limit` | the application's requests |
+| a route's `limits` | the route's requests |
+
+`--timeout` names the four timeouts `queue`, `deadline`, `body_idle` and
+`response_idle`:
+
+```
+muructl run app:application --max-body-size 500MB --timeout deadline=30m
+```
+
+```toml
+[limits]
+max_body_size = "1GB"
+
+[host.api]
+names = ["api.example.com"]
+limits = { request_deadline = "30s", queue_timeout = "2s" }
+
+[app.shop.limits]
+max_body_size = "200MB"
+
+[[route]]
+host = "api"
+path = "/reports"
+app = "shop"
+limits = { request_deadline = "10m" }
+```
+
+Where nothing sets a cap it is 100MB for the body, 30 seconds for the
+queue, 10 minutes for the deadline, 5 minutes for each idle timeout and
+64MB for a WebSocket message.
+
+A request has what the application asks, or the default, lowered to the
+caps over it:
+
+1. the cap of the most specific of its route, its application and its
+   virtual host that states one;
+2. the node's cap: the daemon's `[limits]`, or the run's or the serve's
+   own.
+
+A cap never gives a request more than the application asked for. Here a
+request for `/reports/monthly` on `api.example.com` has the 300 seconds
+its rule asks for, under the route's 10 minutes, and every other request
+of the host has at most 30 seconds. `[app.shop.limits]` holds for every
+release of `shop` as soon as it is set, the serving one included.
+[Caps and defaults](../how-it-works/configuration.md#caps-and-defaults)
+has the cases one by one.
+
+A route to an [upstream](upstreams.md) or to static files has no
+application to ask, so its `limits` are the values its requests have,
+lowered to its host's and the node's caps.
+
+The limits are those of the route the client's request matched: an
+[internal redirect](internal-redirects.md) to another route keeps them.
+`header_read_timeout` is read before the request names its host, so it
+is set for the node, in the daemon's `[limits]` table or with `--timeout
+header_read=`, or for a
+[listener](connections.md#a-listeners-own-limits).
+
+## When a cap lowers what was asked
+
+A limit the application asked for and a cap lowered is reported, with
+the cap and what raises it. `muructl run` and `muructl serve` say it as
+they start, and `muructl deploy` as it deploys:
+
+```
+muru: warning: /uploads asks for max_body_size 500MB; lowered to the cap of 100MB (raise it with --max-body-size, or max_body_size in [run.limits] of muru.local.toml)
+```
+
+```
+muru: warning: the release asks for request_deadline 3600s; lowered to the cap of 600s (the daemon's [limits])
+```
+
+`muructl deploy --dry-run` and `muructl release show` list the same
+lines, `--print-config` lists the caps and what they lower, and
+`muructl deployment show --effective` lists every route's limits with
+where each came from:
 
 ```
 #   shop@r7: max_body_size = 5MB (the release)
-#   shop@r7 group reports: timeouts.request_deadline = 300s (the worker group)
-#   route shop /: timeouts.request_deadline = 20s (release shop@r7)
+#   shop@r7 requests /reports: timeouts.request_deadline = 300s (the requests rule)
+#   shop@r7 group reports: timeouts.queue_timeout = 20s (the worker group)
+#   route api /: timeouts.request_deadline = 20s (release shop@r7)
+#   route api /: timeouts.queue_timeout = 2s (default 5s; lowered to the cap of host api's limits)
 ```
 
-`muructl run` and `muructl serve` read the same keys from the project,
-beneath their own flags: `--max-body-size` and `--timeout deadline=30s`
-replace the table's values for the release, and a group's and a mount's
-own still apply to what they serve. `muructl deploy` takes them from the
-source's table, and they are part of the release, as its other settings
-are.
+A default that a cap lowers is not reported as a warning. The 413 and
+504 pages of a request a cap bounded name the cap.
 
 ## Past the deadline
 
@@ -137,7 +188,7 @@ worker, the request and where its thread was, when the worker answers
 for its stacks within a second:
 
 ```
-request.past_deadline: worker 0 (pid 41213): request 01J9Z3 GET /report is past its deadline, 300.0 s after the worker took it at report.py line 88 in totals, called from report.py line 40 in report; the client was answered 504 and the request goes on in the worker
+request.past_deadline: worker 0 (pid 41213): request 01J9Z3 GET /report is past its deadline, 60.0 s after the worker took it at report.py line 88 in totals, called from report.py line 40 in report; the client was answered 504 and the request goes on in the worker
 ```
 
 `muructl requests --list` no longer lists a request the client has been
@@ -260,7 +311,9 @@ start_timeout = "120s"
 A [worker group](worker-groups.md#timeouts-memory-and-recycling-per-group) can
 set the soft, hard, hard drain grace, loop stall, GIL stall and start
 timeouts for itself, so that a group of slow paths has long ones while
-the rest of the application keeps short ones.
+the rest of the application keeps short ones. A group sets no deadline:
+`request_deadline` and the idle timeouts are a request's, set in a
+[rule](request-settings.md) with the group's `paths`.
 
 Set the hard timeout above the edge's `deadline`, so that a slow request
 is answered 504 by the edge first and only a request that never returns
@@ -424,8 +477,8 @@ To replace a worker the watchdogs do not catch, such as one with a
 broken connection pool, see [restarting a worker](recycling.md#restarting-a-worker-by-hand).
 
 The body size limit is a limit rather than a timeout, but lives beside
-them: `--max-body-size 100MB` (the development default; 10 MB with
-`--allow-public`), with 413 `body_too_large` when it is passed. Under
-the daemon it is `max_body_size` in the `[limits]` table, on a virtual
-host and on a route, the route's replacing the host's and the host's
-the table's.
+them: `max_body_size`, 10MB unless the application asks for another,
+with 413 `body_too_large` when it is passed. The application asks for it
+in its `[tool.muru]` table and, for some of its paths, in a
+[rule](request-settings.md), and the operator [caps
+it](#the-operators-caps).

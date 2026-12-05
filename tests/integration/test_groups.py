@@ -341,7 +341,16 @@ def test_invalid_groups_are_refused(daemon: Daemon, tmp_path: Path) -> None:
             "[app.shop.release.r1.groups.cold]\npaths = ['/x/']\nmatch = { method = ['GET'] }\n",
             "worker groups cold and hot ask the same of /x",
         ),
-        ("[app.shop.release.r1.groups.hot]\npaths = ['x']\n", "does not start with /"),
+        ("[app.shop.release.r1.groups.hot]\npaths = ['x']\n", "is not a path from /"),
+        (
+            "[app.shop.release.r1.groups.hot]\npaths = ['/x/*.pdf']\n",
+            "a * stands for one whole segment",
+        ),
+        (
+            "[app.shop.release.r1.groups.hot]\npaths = ['/x']\n"
+            "timeouts = { request_deadline = '20s' }\n",
+            "worker group hot: timeouts: unknown key request_deadline",
+        ),
         ("[app.shop.release.r1.groups.hot]\npaths = ['/x']\nprocesses = 0\n", "has no processes"),
         (
             "[app.shop.release.r1.groups.hot]\npaths = ['/x']\n"
