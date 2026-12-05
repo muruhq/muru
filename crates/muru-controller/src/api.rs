@@ -901,6 +901,13 @@ impl Admin for Service {
         let request = request.into_inner();
         self.check_freeze(&request.app, "deploy", request.override_freeze)?;
 
+        if !request.planned_source.is_empty() {
+            return Err(Status::invalid_argument(
+                "planned_source is for the plan of a deploy: a deploy names the source the \
+                 daemon holds as stored_source",
+            ));
+        }
+
         let file = deploy_file(&request)
             .map_err(|refusals| Status::invalid_argument(refusals.join("\n")))?;
 
@@ -1063,10 +1070,41 @@ impl Admin for Service {
             }
         };
 
-        let spec = match self
+        // Issue 1206: the plan of a deploy that would store its source
+        // first is made from the directory the source would be packed
+        // from, and names the directory the release would run from.
+
+        let mut planned_source = None;
+
+        let resolved = self
             .resolve_deploy(&request, file.as_ref(), provisioning)
             .await?
-        {
+            .and_then(|mut spec| {
+                if request.planned_source.is_empty() {
+                    return Ok(spec);
+                }
+
+                let sources = self
+                    .sources()
+                    .map_err(|status| status.message().to_owned())?;
+                let tree = sources.tree(&request.app, &request.planned_source)?;
+                let held = sources.held(&request.app, &request.planned_source);
+
+                planned_source = Some(match &held {
+                    Some(held) => self.stored_source(held, false),
+                    None => pb::StoredSource {
+                        app: request.app.clone(),
+                        digest: request.planned_source.clone(),
+                        path: tree.display().to_string(),
+                        ..Default::default()
+                    },
+                });
+                spec.source = tree;
+                spec.stored = Some(request.planned_source.clone());
+                Ok(spec)
+            });
+
+        let spec = match resolved {
             Ok(spec) => Some(spec),
             Err(error) => {
                 refusals.push(if downloads && error.contains("uv python install") {
@@ -1154,6 +1192,8 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            planned_source,
+            source_notes: Vec::new(),
             deploy_file: file.map(|file| file.path).unwrap_or_default(),
             file_changes,
             lowered: spec

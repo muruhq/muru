@@ -942,6 +942,7 @@ message DeployRequest {
   string deploy_file = 69;                  // the muru.deploy.toml beside the source, as text with its paths made absolute (issue 1200): its deployment key and the application's own table, applied before the release is made; none when empty
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
+  string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -988,6 +989,8 @@ message DeployPlan {
   repeated string lowered = 20;     // each limit it asks for a request that a cap would lower, as a release's lowered
   string deploy_file = 21;          // the file the deploy would read the application's table from (issue 1200); empty with none
   repeated string file_changes = 22; // what that file would change of the application before the release is made, as an apply's plan words it
+  StoredSource planned_source = 23; // with planned_source: the source as it would be stored, held when the daemon holds it already; its caller fills what it packed
+  repeated string source_notes = 24; // what its caller found the packed source leaves out that the release names, each as a sentence (issue 1206)
 }
 
 // A command line a planned release would run (issue 1053): a managed

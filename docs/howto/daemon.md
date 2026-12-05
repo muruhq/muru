@@ -317,7 +317,7 @@ datasets = "/srv/data/shop"
 region = "eu"
 ```
 
-A deploy reads two things of it:
+A deploy reads two things of it for the daemon:
 
 - the `deployment` key, which names the
   [deployment](#deployments) the application belongs to (`default`
@@ -329,6 +329,9 @@ A deploy reads two things of it:
   `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
+
+A third key, `snapshot`, says whether the deploy is of
+[a snapshot of the source](#a-snapshot-of-the-source).
 
 The table is written to the application before the release is made, so
 the release starts with the places and values it binds. A release's
@@ -372,6 +375,96 @@ application's table, saying what to use:
 deploy from a checkout whose file is not the one wanted, such as a
 production deploy from a project whose file is for local use.
 `muructl apply` reads only the files `-f` names.
+
+### A snapshot of the source
+
+`muructl deploy` deploys the source directory in place: the release
+reads its code from that directory for as long as it runs.
+`muructl deploy --snapshot` deploys a copy instead. It packs the
+directory's files, the ones [`muructl source pack`](source-archives.md)
+packs, gives them to the daemon, which stores them in its state
+directory, and the release runs from the stored copy:
+
+```console
+$ muructl deploy --snapshot
+muru: snapshot of /home/me/shop: 214 file(s), 3.1MB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80, stored
+muru: release shop@r5 is ready and serving, commit 4f2a9c1e0b3d+ of main
+```
+
+The release holds the files as they were when it was deployed. Editing
+the directory afterwards changes nothing the release serves, and
+`muructl rollback` to a release deployed as a snapshot returns to that
+release's code as well as its settings.
+
+`snapshot = true` at the top of the
+[file beside the source](#the-file-beside-the-source) makes every
+deploy of the project a snapshot, and `--no-snapshot` deploys the
+directory in place for one deploy:
+
+```toml
+# muru.deploy.toml
+snapshot = true
+
+[app.shop]
+keep_releases = 3
+```
+
+`muructl apply` accepts a file with the key and does nothing with it.
+
+A snapshot holds no `.venv`. The daemon builds the release's
+environment from the snapshot's `uv.lock`, as
+[building the environment on the node](#building-the-environment-on-the-node)
+describes, so the release runs on the packages the lock names. A
+snapshot is refused for a source with no `uv.lock`, with
+`--build never`, and for a [managed server](managed-servers.md)
+release.
+
+The stored copy is read-only. A release keeps the files it writes in
+its [data directory](data-directory.md), and a command that builds
+files for the release writes them to its
+[static directory](static-files.md). `muructl command run` and
+`muructl exec` on the release run in the stored copy.
+
+What the project's `.gitignore` files leave out is not in a snapshot. A
+`[[static]]` entry whose directory is left out refuses the deploy, and
+a place whose default is left out is named in a warning. `include` in
+the project's [`[tool.muru.pack]` table](source-archives.md#what-goes-in)
+packs such a directory.
+
+A path the project's own settings give, a place's default or a
+`[[static]]` directory, is taken from the stored copy. A relative path
+in `muru.deploy.toml` is taken from that file's directory.
+
+`deploy --dry-run` packs the files and stores nothing. It says how many
+files the snapshot would hold, their size and digest, and where the
+release would run from:
+
+```console
+$ muructl deploy --snapshot --dry-run
+muru: plan (nothing changed): release shop@r6, shop.wsgi:application 4x8 from /home/me/.local/state/muru/sources/shop/9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+  a snapshot of /home/me/shop would be stored: 214 file(s), 3.1MB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+    the release would run from /home/me/.local/state/muru/sources/shop/9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+```
+
+Deploying files that have not changed stores nothing new: the daemon
+holds one copy for each set of files, which the releases made from it
+share, and each release has its own environment. `muructl release list`
+shows `stored` and the start of the digest as such a release's source,
+and `muructl release show` gives the digest, the number of files, their
+size, the directory they were packed from and the releases that share
+the copy:
+
+```console
+$ muructl release list shop
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r5                  ready      yes      4 (4x8)          4f2a9c1e0b3d+    17.1MB stored sha256:9f2c5c0f4a6d
+shop@r4                  retained            1 (4x8)          4f2a9c1e0b3d     17.1MB stored sha256:0b7e41c2d9aa
+```
+
+The daemon removes a stored copy with the last release made from it;
+[Disk space](disk-space.md#stored-sources) has the rules. A
+[detour](detours.md) of the application runs from its own directory,
+whatever the serving release runs from.
 
 ### What a release's environment holds
 

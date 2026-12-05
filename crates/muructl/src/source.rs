@@ -500,6 +500,147 @@ fn write_archive(root: &Path, files: &[Entry], out: impl Write) -> anyhow::Resul
     Ok((digesting.written, digest))
 }
 
+/// A project's source packed for a daemon's source store: the archive
+/// `muructl source pack` would write of it, in a temporary file that
+/// goes when this does.
+pub(crate) struct Snapshot {
+    /// The project's directory.
+    pub root: PathBuf,
+    /// The archive's SHA-256, as `sha256:` and 64 hexadecimal digits.
+    pub digest: String,
+    /// The archive's size in bytes.
+    pub size: u64,
+    /// The files it holds.
+    pub files: Vec<Entry>,
+    archive: tempfile::NamedTempFile,
+}
+
+/// How much of an archive one message of an upload carries.
+const CHUNK: usize = 1 << 20;
+
+impl Snapshot {
+    /// Pack the project in `root` by its own pack table, as `muructl
+    /// source pack` with no flags does.
+    pub fn pack(root: &Path) -> anyhow::Result<Self> {
+        let select = SelectArgs {
+            dir: Some(root.to_path_buf()),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            include_ignored: false,
+        };
+        let (root, rules) = rules(&select, None)?;
+        let files = select_files(&root, &rules)?;
+
+        anyhow::ensure!(
+            !files.is_empty(),
+            "{} holds no file to pack",
+            root.display()
+        );
+
+        let mut archive = tempfile::NamedTempFile::new().context("writing the archive")?;
+        let (size, digest) = write_archive(&root, &files, std::io::BufWriter::new(&mut archive))?;
+
+        Ok(Self {
+            root,
+            digest: format!("sha256:{digest}"),
+            size,
+            files,
+            archive,
+        })
+    }
+
+    /// What the files hold together, in bytes.
+    pub fn files_size(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
+    }
+
+    /// Whether the archive holds the file `relative`, or a file under
+    /// the directory it names.
+    pub fn holds(&self, relative: &Path) -> bool {
+        self.files
+            .iter()
+            .any(|file| Path::new(&file.path).starts_with(relative))
+    }
+
+    /// Have the daemon hold the source for `app`: asked first whether
+    /// it does, and sent the archive when it does not.
+    pub async fn store(
+        &self,
+        client: &mut pb::admin_client::AdminClient<tonic::transport::Channel>,
+        app: &str,
+    ) -> anyhow::Result<pb::StoredSource> {
+        use pb::store_source_request::Part;
+
+        let header = pb::StoreSourceHeader {
+            app: app.to_owned(),
+            digest: self.digest.clone(),
+            size: self.size,
+            packed_from: self.root.display().to_string(),
+            check: true,
+        };
+        let first = |header: pb::StoreSourceHeader| pb::StoreSourceRequest {
+            part: Some(Part::Header(header)),
+        };
+
+        let held = client
+            .store_source(tokio_stream::once(first(header.clone())))
+            .await
+            .map_err(crate::admin::explain)?
+            .into_inner();
+
+        if held.held {
+            return Ok(held);
+        }
+
+        // The archive is read as it is sent, a chunk to a message.
+
+        let mut file = self.archive.reopen().context("reading the archive")?;
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+
+        sender
+            .send(first(pb::StoreSourceHeader {
+                check: false,
+                ..header
+            }))
+            .await
+            .ok();
+
+        let reading = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            loop {
+                let mut chunk = vec![0; CHUNK];
+                let count = file.read(&mut chunk)?;
+
+                if count == 0 {
+                    return Ok(());
+                }
+
+                chunk.truncate(count);
+
+                let message = pb::StoreSourceRequest {
+                    part: Some(Part::Chunk(chunk)),
+                };
+
+                if sender.blocking_send(message).is_err() {
+                    return Ok(());
+                }
+            }
+        });
+
+        let stored = client
+            .store_source(tokio_stream::wrappers::ReceiverStream::new(receiver))
+            .await
+            .map_err(crate::admin::explain)?
+            .into_inner();
+
+        reading
+            .await
+            .context("reading the archive")?
+            .context("reading the archive")?;
+
+        Ok(stored)
+    }
+}
+
 /// `muructl source stored`.
 pub async fn stored(args: StoredArgs) -> anyhow::Result<()> {
     let mut client = client::connect(&args.socket.endpoint()?).await?;

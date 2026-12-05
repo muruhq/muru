@@ -20,6 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-deployment-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
 | `route` | array of tables, {ref}`[[route]] <config-deployment-route>` |  | Routes, in the order written. |
 | `service` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services by name: commands the daemon keeps running. |
+| `snapshot` | boolean | `false` | Whether `muructl deploy` deploys a snapshot of the source: the project's files packed as `muructl source pack` packs them and stored by the daemon, which the release runs from, in place of the source directory itself. `--snapshot` and `--no-snapshot` say so for one deploy. A key of the `muru.deploy.toml` that `muructl deploy` reads alone; `muructl apply` does nothing with it. |
 | `upstream` | table of tables, {ref}`[upstream.NAME] <config-deployment-upstream-name>` |  | HTTP upstreams by name. |
 
 (config-deployment-app-name)=

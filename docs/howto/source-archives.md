@@ -110,6 +110,10 @@ committed. It is empty outside a checkout and with `--no-git-metadata`.
 
 ## Sources the daemon stores
 
+[`muructl deploy --snapshot`](daemon.md#a-snapshot-of-the-source) packs
+a project as `muructl source pack` does and deploys the copy the daemon
+stores, with no archive written by hand.
+
 A daemon takes an archive through the `StoreSource` call of its
 [admin API](admin-api-client.md), unpacks it into its state directory
 and makes releases from that copy. The call's first message names the

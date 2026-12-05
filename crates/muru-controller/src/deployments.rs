@@ -199,6 +199,11 @@ pub fn fold(documents: Vec<Document>) -> Result<Declared, String> {
             .take()
             .unwrap_or_else(|| DEFAULT.to_owned());
 
+        // The key is muructl deploy's (issue 1206): an apply does
+        // nothing with it, and it is no part of desired state.
+
+        document.snapshot = None;
+
         if !crate::model::valid_name(&name) {
             return Err(format!(
                 "{name:?} is not a valid deployment name: lowercase letters, digits and hyphens, \

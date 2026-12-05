@@ -44,7 +44,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | GetConfigSchema | GET /v1/config:schema | JSON Schema |
 | GetEffectiveConfig | GET /v1/apps/{app}/releases/{release}:effective | merged settings with sources |
 | Deploy | POST /v1/apps/{app}:deploy | create a release and apply the default strategy |
-| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing |
+| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing; with `planned_source`, a digest, the plan of a snapshot not yet stored, made from the directory and reported under the stored tree's path (section 9.18) |
 | StoreSource | POST /v1/apps/{app}/sources | client-streaming: a header naming the application, the archive's digest and size, then the archive's bytes; answers with the stored source, or the one already held; with `check`, whether it is held and nothing more (section 8.9) |
 | ListStoredSources | GET /v1/sources | the stored sources, of one application or all, with what each takes on disk and the releases using it |
 | Rollback | POST /v1/apps/{app}:rollback | restore the previous traffic policy |

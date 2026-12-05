@@ -32,8 +32,9 @@ not counted, unless the daemon stores it.
 
 ## Stored sources
 
-A release may run from a copy of its source that the daemon stores,
-under `sources` in the state directory. `muructl release list` shows
+A release [deployed as a snapshot](daemon.md#a-snapshot-of-the-source)
+runs from a copy of its source that the daemon stores, under `sources`
+in the state directory. `muructl release list` shows
 `stored` and the start of the source's digest in the `SOURCE` column of
 such a release, and counts the copy in its `DISK`. Releases made from
 the same files share one copy.

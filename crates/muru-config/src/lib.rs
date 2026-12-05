@@ -7817,6 +7817,16 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "default"))]
     pub deployment: Option<String>,
+    /// Whether `muructl deploy` deploys a snapshot of the source: the
+    /// project's files packed as `muructl source pack` packs them and
+    /// stored by the daemon, which the release runs from, in place of
+    /// the source directory itself. `--snapshot` and `--no-snapshot`
+    /// say so for one deploy. A key of the `muru.deploy.toml` that
+    /// `muructl deploy` reads alone; `muructl apply` does nothing with
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub snapshot: Option<bool>,
     /// How the daemon itself runs (ADR 0026).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<Daemon>,
@@ -7939,6 +7949,7 @@ impl Document {
 
         let Self {
             deployment: _,
+            snapshot: _,
             daemon,
             tools,
             listener,
