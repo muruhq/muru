@@ -633,10 +633,11 @@ environment settings of one of two ways of running the project:
   writable, with its `media` and `uploads` parts made in it; the static
   directory `staticfiles` in the project, or the one
   `MURU_SERVE_STATIC_DIR` or `static_dir` names, which is never made;
-  the named places and vars of the serve table, the
+  the named places and vars of the serve table,
+  [`muru.serve.toml`](containers.md#the-images-settings), the
   [serve file](containers.md#the-serve-file) and the
   `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME` variables; and the
-  `clean_env` and `pass_env` of the serve table and the serve file,
+  `clean_env` and `pass_env` of the serve table, `muru.serve.toml` and the serve file,
   with `MURU_SERVE_CLEAN_ENV` and `MURU_SERVE_PASS_ENV` over them. The
   serve file is the one `--config` or `MURU_SERVE_CONFIG` names. A migration Job given the same
   variables or settings file as the serving containers writes where

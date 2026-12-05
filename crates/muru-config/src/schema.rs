@@ -131,11 +131,15 @@ impl File {
                  entry with the same path prefix, or are added to them."
             }
             File::Serve => {
-                "The settings of whoever operates one deployment, in the file `muructl serve \
-                 --config FILE` or `MURU_SERVE_CONFIG` names. It is read over the project's \
+                "The settings `muructl serve` reads from a file of their own. \
+                 `muru.serve.toml` in the project directory holds the settings of the \
+                 image, is committed with the project and is read with nothing naming it. \
+                 The file `muructl serve --config FILE` or `MURU_SERVE_CONFIG` names holds \
+                 the settings of whoever operates one deployment, and is read over it. Both \
+                 have this format. Each is read over the project's \
                  own settings: a key it sets takes precedence over the project's, and a key \
                  it leaves out is the project's. A `MURU_SERVE_*` variable takes precedence \
-                 over the file, and an option over the variable. Its `[serve]` table holds \
+                 over the files, and an option over the variable. Its `[serve]` table holds \
                  the keys of `[tool.muru.serve]`. Its `[places]` and `[vars]` set the \
                  project's named places and values by name, and its `[[static]]` entries \
                  each take the place of the project's entry with the same path prefix, or \

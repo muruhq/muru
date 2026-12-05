@@ -54,7 +54,8 @@ pub struct ServeArgs {
     chdir: Option<PathBuf>,
 
     /// A file of this deployment's settings, such as one it mounts, read
-    /// over the project's own: a [serve] table, [places], [vars],
+    /// over the project's own and over muru.serve.toml in the project
+    /// directory, the image's settings in the same format: a [serve] table, [places], [vars],
     /// [[static]], [[instrumentation]], tracing, lazy_imports and
     /// import_report (also MURU_SERVE_CONFIG). A key it leaves out is the
     /// project's. A relative path is taken from the directory the command
@@ -715,9 +716,11 @@ pub struct Mode {
     /// The static entries serve's layers give, laid over the project's
     /// own by path prefix (ADR 0108).
     pub statics: crate::statics::Laid,
-    /// What the serve file sets in place of the project's settings,
-    /// when one is named.
+    /// What the serve files set in place of the project's settings,
+    /// when one is read.
     pub overlay: Option<Overlay>,
+    /// The serve files read, each over the one before it.
+    pub files: Vec<PathBuf>,
     /// Lines as JSON objects.
     pub json: bool,
     /// The spool's quota in bytes, under the limits read at start.
@@ -748,16 +751,59 @@ pub struct Mode {
 /// do for a development run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overlay {
-    /// The file.
+    /// The uppermost file read.
     pub path: PathBuf,
-    /// Its instrumentation modules, which come before the project's.
+    /// The files' instrumentation modules, the uppermost file's first,
+    /// which come before the project's.
     pub instrumentation: Vec<muru_config::Instrumentation>,
-    /// Its `tracing`.
+    /// `tracing`, of the uppermost file that sets it.
     pub tracing: Option<muru_config::Tracing>,
-    /// Its `lazy_imports`.
+    /// The file that sets `tracing`.
+    pub tracing_from: Option<PathBuf>,
+    /// `lazy_imports`, of the uppermost file that sets it.
     pub lazy_imports: Option<bool>,
-    /// Its `import_report`.
+    /// The file that sets `lazy_imports`.
+    pub lazy_imports_from: Option<PathBuf>,
+    /// `import_report`, of the uppermost file that sets it.
     pub import_report: Option<bool>,
+    /// The file that sets `import_report`.
+    pub import_report_from: Option<PathBuf>,
+}
+
+impl Overlay {
+    /// What the serve files set between them, each file over the one
+    /// before it; none when no file is read.
+    fn of(files: &[(PathBuf, muru_config::ServeFile)]) -> Option<Overlay> {
+        let (path, _) = files.last()?;
+
+        let mut overlay = Overlay {
+            path: path.clone(),
+            ..Overlay::default()
+        };
+
+        for (path, file) in files.iter().rev() {
+            overlay
+                .instrumentation
+                .extend(file.instrumentation.iter().cloned());
+
+            if overlay.tracing.is_none() && file.tracing.is_some() {
+                overlay.tracing.clone_from(&file.tracing);
+                overlay.tracing_from = Some(path.clone());
+            }
+
+            if overlay.lazy_imports.is_none() && file.lazy_imports.is_some() {
+                overlay.lazy_imports = file.lazy_imports;
+                overlay.lazy_imports_from = Some(path.clone());
+            }
+
+            if overlay.import_report.is_none() && file.import_report.is_some() {
+                overlay.import_report = file.import_report;
+                overlay.import_report_from = Some(path.clone());
+            }
+        }
+
+        Some(overlay)
+    }
 }
 
 impl Mode {
@@ -902,17 +948,56 @@ pub fn serve_file(flag: Option<&Path>, read: &impl Fn(&str) -> Option<String>) -
         .map(|path| std::path::absolute(&path).unwrap_or(path))
 }
 
-/// The serve file a flag or the variable names, read.
-fn read_serve_file(
+/// The file of the image's settings, committed beside the project and
+/// read with no flag or variable (issue 1199).
+pub const PROJECT_SERVE_FILE: &str = "muru.serve.toml";
+
+/// The serve files, each read over the one before it: the project's
+/// `muru.serve.toml` when it has one, then the file a flag or the
+/// variable names.
+fn read_serve_files(
+    project: &Path,
     flag: Option<&Path>,
     read: &impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<Option<(PathBuf, muru_config::ServeFile)>> {
-    let Some(path) = serve_file(flag, read) else {
-        return Ok(None);
-    };
+) -> anyhow::Result<Vec<(PathBuf, muru_config::ServeFile)>> {
+    let committed = project.join(PROJECT_SERVE_FILE);
+    let committed = committed
+        .is_file()
+        .then(|| std::path::absolute(&committed).unwrap_or(committed));
+    let mut files = Vec::new();
 
-    let file = muru_config::load_serve_file(&path)?;
-    Ok(Some((path, file)))
+    for path in committed.into_iter().chain(serve_file(flag, read)) {
+        let file = muru_config::load_serve_file(&path)?;
+        files.push((path, file));
+    }
+
+    Ok(files)
+}
+
+/// The warnings of a start (issue 1199): a muru.local.toml in the
+/// project, which serve never reads and a `COPY .` may have carried into
+/// the image, and a start that is not in a container.
+fn start_warnings(project: &Path, in_container: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let local = project.join(muru_config::LOCAL_FILE);
+
+    if local.is_file() {
+        warnings.push(format!(
+            "warning: {} is not read by muructl serve; it holds one machine's settings for \
+             muructl run, so keep it out of the image",
+            local.display()
+        ));
+    }
+
+    if !in_container {
+        warnings.push(
+            "warning: muructl serve is not running in a container, which is what it is for; \
+             use muructl run for development and the daemon to serve on a machine"
+                .to_owned(),
+        );
+    }
+
+    warnings
 }
 
 /// How a table of the serve file is named, as `[serve] in FILE`.
@@ -926,7 +1011,7 @@ fn in_serve_file(table: &str, file: &Path) -> String {
 fn below_flags(
     project: &Path,
     table: Option<&(PathBuf, muru_config::ToolMuru)>,
-    file: Option<&(PathBuf, muru_config::ServeFile)>,
+    files: &[(PathBuf, muru_config::ServeFile)],
     read: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Layered> {
     let mut layered = Layered::default();
@@ -949,7 +1034,7 @@ fn below_flags(
         )?;
     }
 
-    if let Some((path, file)) = file {
+    for (path, file) in files {
         layered.statics.over(&crate::statics::Laid::of(
             &file.static_dirs,
             &in_serve_file("[[static]]", path),
@@ -1131,9 +1216,9 @@ pub struct ServeWay {
     pub clean_env: bool,
     /// What a clean environment lets through.
     pub pass_env: Vec<String>,
-    /// The serve file's `[places]` and `[vars]`, with its path, when one
-    /// is named.
-    pub file: Option<(PathBuf, crate::places::Tables)>,
+    /// Each serve file's `[places]` and `[vars]`, with its path, each
+    /// over the one before it.
+    pub files: Vec<(PathBuf, crate::places::Tables)>,
 }
 
 /// The settings a command takes: each flag, else what `serve` would use.
@@ -1179,8 +1264,8 @@ pub fn serve_way(
     config: Option<&Path>,
     read: impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<ServeWay> {
-    let file = read_serve_file(config, &read)?;
-    let layered = below_flags(project, table, file.as_ref(), &read)?;
+    let files = read_serve_files(project, config, &read)?;
+    let layered = below_flags(project, table, &files, &read)?;
     let text = |key: &str| layered.text(key).map(str::to_owned);
 
     Ok(ServeWay {
@@ -1192,15 +1277,18 @@ pub fn serve_way(
         },
         clean_env: layered.flag("clean_env"),
         pass_env: layered.list("pass_env").to_vec(),
-        file: file.map(|(path, file)| {
-            (
-                path,
-                crate::places::Tables {
-                    places: file.places,
-                    vars: file.vars,
-                },
-            )
-        }),
+        files: files
+            .into_iter()
+            .map(|(path, file)| {
+                (
+                    path,
+                    crate::places::Tables {
+                        places: file.places,
+                        vars: file.vars,
+                    },
+                )
+            })
+            .collect(),
     })
 }
 
@@ -1226,8 +1314,8 @@ fn prepare(
     };
 
     let table = muru_config::load_project(&project)?;
-    let file = read_serve_file(args.config.as_deref(), &read)?;
-    let mut layered = below_flags(&project, table.as_ref(), file.as_ref(), &read)?;
+    let files = read_serve_files(&project, args.config.as_deref(), &read)?;
+    let mut layered = below_flags(&project, table.as_ref(), &files, &read)?;
     layered.lay(from_flags(args), "command line", false)?;
     with_build_record(&mut layered, &project, &read)?;
     absolute_directories(&mut layered);
@@ -1295,6 +1383,11 @@ fn prepare(
     if let Some(limits) = limits {
         start_lines.push(format!("container limits: {}", limits.describe()));
     }
+
+    start_lines.extend(start_warnings(
+        &project,
+        muru_controller::diagnostics::facts::in_container(),
+    ));
 
     // Loopback peers' forwarding headers are applied unless proxies are
     // named. A named proxy gets the same header types, since serve has no
@@ -1365,13 +1458,8 @@ fn prepare(
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
         statics: layered.statics.clone(),
-        overlay: file.as_ref().map(|(path, file)| Overlay {
-            path: path.clone(),
-            instrumentation: file.instrumentation.clone(),
-            tracing: file.tracing.clone(),
-            lazy_imports: file.lazy_imports,
-            import_report: file.import_report,
-        }),
+        overlay: Overlay::of(&files),
+        files: files.iter().map(|(path, _)| path.clone()).collect(),
         given: crate::places::serve_given(
             &project,
             &table
@@ -1382,18 +1470,18 @@ fn prepare(
                     vars: serve.vars.clone(),
                 })
                 .unwrap_or_default(),
-            file.as_ref()
+            &files
+                .iter()
                 .map(|(path, file)| {
                     (
-                        path.as_path(),
+                        path.clone(),
                         crate::places::Tables {
                             places: file.places.clone(),
                             vars: file.vars.clone(),
                         },
                     )
                 })
-                .as_ref()
-                .map(|(path, tables)| (*path, tables)),
+                .collect::<Vec<_>>(),
             &crate::places::Tables::of_serve_variables(std::env::vars()),
             &crate::places::Tables::of_flags(&args.places, &args.vars),
         )?,
@@ -1669,7 +1757,7 @@ fn report(layered: &Layered, mode: &Mode) -> crate::print_config::Serve {
             })
             .collect(),
         trailer,
-        file: mode.overlay.as_ref().map(|overlay| overlay.path.clone()),
+        files: mode.files.clone(),
     }
 }
 
@@ -1978,7 +2066,7 @@ mod tests {
                 },
                 clean_env: true,
                 pass_env: vec!["TZ".to_owned(), "LANG".to_owned()],
-                file: None,
+                files: Vec::new(),
             }
         );
 
@@ -1998,8 +2086,8 @@ mod tests {
         assert_eq!(way.places.data.as_deref(), Some("/file/data"));
         assert_eq!(way.pass_env, ["TZ".to_owned(), "AWS_*".to_owned()]);
         assert!(way.clean_env);
-        let (path, tables) = way.file.expect("the file's tables");
-        assert_eq!(path, mounted);
+        let (path, tables) = way.files.first().expect("the file's tables");
+        assert_eq!(*path, mounted);
         assert!(tables.places.contains_key("reports"));
 
         let flagged = command_settings(
@@ -2024,6 +2112,92 @@ mod tests {
         .expect("settings");
         assert_eq!(unset.python, None);
         assert_eq!(unset.runtime_dir, None);
+    }
+
+    #[test]
+    fn the_projects_serve_file_lies_between_its_table_and_the_named_file() {
+        // Issue 1199: muru.serve.toml beside the project is read with
+        // nothing naming it, over the serve table and under the file
+        // --config names, and may name the image's absolute paths.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        std::fs::write(
+            dir.path().join("muru.toml"),
+            "entrypoint = 'app:application'\n\
+             [places]\ndatasets = {}\nreports = {}\n\
+             [serve]\nthreads = 2\nmin_ready = 2\npass_env = ['TZ']\n",
+        )
+        .expect("the project file");
+
+        let committed = dir.path().join(PROJECT_SERVE_FILE);
+        std::fs::write(
+            &committed,
+            "tracing = true\nlazy_imports = true\n\
+             [serve]\nthreads = 4\nprocesses = 3\ndata_dir = '/data'\npass_env = ['AWS_*']\n\
+             [places]\ndatasets = '/datasets'\nreports = '/reports'\n",
+        )
+        .expect("the project's serve file");
+
+        let project = dir.path().display().to_string();
+        let image = std::path::absolute(&committed).expect("absolute");
+        let in_image = format!("[serve] in {}", image.display());
+        let none = |_: &str| None;
+        let (_, mode, layered) = prepare(&parse(&[&project]), None, none).expect("prepares");
+        assert_eq!(
+            layered.values["threads"],
+            (Value::Text("4".into()), in_image.clone())
+        );
+        assert_eq!(layered.text("data_dir"), Some("/data"));
+        assert_eq!(layered.text("min_ready"), Some("2"));
+        assert_eq!(
+            layered.list("pass_env"),
+            ["TZ".to_owned(), "AWS_*".to_owned()]
+        );
+        assert_eq!(mode.files, std::slice::from_ref(&image));
+        assert_eq!(mode.given.places["datasets"].value, "/datasets");
+
+        // The named file is over it, key by key, and each of the
+        // settings the application loads with is named by its file.
+
+        let mounted = dir.path().join("mounted.toml");
+        std::fs::write(
+            &mounted,
+            "lazy_imports = false\n[serve]\nthreads = 6\n[places]\nreports = '/srv/reports'\n",
+        )
+        .expect("the named file");
+        let file = mounted.display().to_string();
+        let (_, mode, layered) =
+            prepare(&parse(&[&project, "--config", &file]), None, none).expect("prepares");
+        assert_eq!(layered.text("threads"), Some("6"));
+        assert_eq!(layered.values["processes"].1, in_image);
+        assert_eq!(mode.files, [image.clone(), mounted.clone()]);
+        assert_eq!(mode.given.places["datasets"].value, "/datasets");
+        assert_eq!(mode.given.places["reports"].value, "/srv/reports");
+        let overlay = mode.overlay.expect("the files' overlay");
+        assert_eq!(overlay.path, mounted);
+        assert_eq!(overlay.tracing_from, Some(image.clone()));
+        assert_eq!(overlay.lazy_imports, Some(false));
+        assert_eq!(overlay.lazy_imports_from, Some(mounted));
+
+        // A command that takes serve's way reads it too.
+
+        let table = muru_config::load_project(dir.path()).expect("the project");
+        let way = serve_way(dir.path(), table.as_ref(), None, none).expect("its way");
+        assert_eq!(way.places.data.as_deref(), Some("/data"));
+        assert_eq!(way.files.len(), 1);
+
+        // serve never reads muru.local.toml, and says so when the
+        // project has one; outside a container it says what it is for.
+
+        assert!(start_warnings(dir.path(), true).is_empty());
+        std::fs::write(dir.path().join("muru.local.toml"), "[run]\nthreads = 9\n")
+            .expect("the local file");
+        let warnings = start_warnings(dir.path(), false);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("muru.local.toml is not read by muructl serve"));
+        assert!(warnings[1].contains("is not running in a container"));
+        let (_, _, layered) = prepare(&parse(&[&project]), None, none).expect("prepares");
+        assert_eq!(layered.text("threads"), Some("4"));
     }
 
     #[test]

@@ -9601,10 +9601,12 @@ fn machine_static(document: &toml::Table) -> Result<Vec<StaticDir>, String> {
     Ok(entries)
 }
 
-/// What the file `muructl serve --config` or `MURU_SERVE_CONFIG` names
-/// holds (section 13.9, ADR 0108): the settings of whoever operates one
-/// deployment, laid over the project's own as muru.local.toml's are for
-/// `muructl run`. A key it does not set is the project's.
+/// What a serve file holds: muru.serve.toml in the project directory,
+/// the image's settings (ADR 0118), and the file `muructl serve
+/// --config` or `MURU_SERVE_CONFIG` names (section 13.9, ADR 0108), the
+/// settings of whoever operates one deployment, each laid over the
+/// project's own as muru.local.toml's are for `muructl run`. A key it
+/// does not set is the project's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeFile {
     /// The `[serve]` table, over the project's serve table.
@@ -9631,7 +9633,7 @@ pub struct ServeFile {
 }
 
 /// What the serve file is called in a message.
-const SERVE_FILE: &str = "the file muructl serve --config names";
+const SERVE_FILE: &str = "a serve file";
 
 /// The keys of the serve file's `[serve]` table that are refused, each
 /// with where what it would set is said (issue 1158). Those that find
@@ -9644,7 +9646,7 @@ const SERVE_FILE_REFUSED: [(&str, &str); 7] = [
     ),
     (
         "config",
-        "this file is the one --config or MURU_SERVE_CONFIG names",
+        "a serve file names no other; --config or MURU_SERVE_CONFIG names the deployment's",
     ),
     (
         "print_config",

@@ -96,11 +96,12 @@ enum Command {
 
     /// Run one application in a container: configured from the image and the environment, probes and metrics on an admin port, logs on standard output.
     #[command(
-        after_help = "Every setting can also come from the project's [tool.muru.serve] table, the \
-                      file --config or MURU_SERVE_CONFIG names, or an environment variable named \
+        after_help = "Every setting can also come from the project's [tool.muru.serve] table, \
+                      muru.serve.toml in the project directory, the file --config or \
+                      MURU_SERVE_CONFIG names, or an environment variable named \
                       MURU_SERVE_ and the flag in upper snake case, such as MURU_SERVE_PROCESSES. \
-                      The file is read over the project's settings, a variable wins over the \
-                      file and a flag over the variable, and --print-config shows where each \
+                      Each file is read over the one before it, a variable wins over the \
+                      files and a flag over the variable, and --print-config shows where each \
                       came from. --python, --run-dir and --runtime-dir have the variable and no \
                       key in a table."
     )]
@@ -3195,6 +3196,18 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         ),
     };
 
+    // Each of the three is named by the serve file that sets it, of the
+    // two there may be.
+
+    let (tracing_over, lazy_over, report_over) = match overlay {
+        Some(overlay) => (
+            overlay.tracing_from.clone(),
+            overlay.lazy_imports_from.clone(),
+            overlay.import_report_from.clone(),
+        ),
+        None => (over.clone(), over.clone(), over.clone()),
+    };
+
     // Section 6.15: this machine's instrumentation modules come before the
     // project's, so a tool one developer adds measures the others too.
 
@@ -3219,7 +3232,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let tracing_from_local = (tracing_flag.is_none() && local_tracing.is_some())
-        .then(|| over.clone())
+        .then_some(tracing_over)
         .flatten();
     let tracing = tracing_flag
         .or(local_tracing)
@@ -3244,7 +3257,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // then muru.local.toml's import_report, then the run tables
     // (muru.local.toml's over the project's), then the project's.
 
-    let lazy_imports_from_local = local_lazy.is_some().then(|| over.clone()).flatten();
+    let lazy_imports_from_local = local_lazy.is_some().then_some(lazy_over).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
 
     let import_report_flag = match (args.import_report, args.no_import_report) {
@@ -3254,7 +3267,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
-        .then(|| over.clone())
+        .then_some(report_over)
         .flatten();
     let import_report = import_report_flag
         .or(local_report)
