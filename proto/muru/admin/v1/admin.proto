@@ -925,6 +925,8 @@ message DeployRequest {
   LivenessSettings liveness = 67;           // the check made of each running instance of an http release; none when absent
   optional uint64 start_timeout_ms = 68;    // how long a start may take: the host loading the application, and each worker to its first report
   bool wait_services = 66;                  // with wait: answer once the release's services that start automatically are running, or with an error when one is not within its readiness timeout
+  string deploy_file = 69;                  // the muru.deploy.toml beside the source, as text with its paths made absolute (issue 1200): its deployment key and the application's own table, applied before the release is made; none when empty
+  string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -969,6 +971,8 @@ message DeployPlan {
   string named_error = 18;          // why its named places and vars cannot be resolved now, when they cannot
   repeated PlannedCommand commands = 19; // every command line it would run, as written and as a dry run resolves it (issue 1053)
   repeated string lowered = 20;     // each limit it asks for a request that a cap would lower, as a release's lowered
+  string deploy_file = 21;          // the file the deploy would read the application's table from (issue 1200); empty with none
+  repeated string file_changes = 22; // what that file would change of the application before the release is made, as an apply's plan words it
 }
 
 // A command line a planned release would run (issue 1053): a managed

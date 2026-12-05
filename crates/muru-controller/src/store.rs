@@ -786,15 +786,19 @@ impl Store {
         self.with(|connection| Writes { connection }.set_app_settings(name, settings))
     }
 
-    /// Whether applied files last wrote the application's settings, and
-    /// with `forget` no longer: a command is about to write them.
-    pub fn settings_applied(&self, name: &str, forget: bool) -> Result<bool, StoreError> {
+    /// What last wrote the application's settings in full, when files
+    /// did: `apply` for applied files, else the path of the file a deploy
+    /// read (issue 1200). With `forget` it is no longer remembered: a
+    /// command is about to write them.
+    pub fn settings_applied(&self, name: &str, forget: bool) -> Result<Option<String>, StoreError> {
         self.with(|connection| {
-            let applied: i64 = connection.query_row(
-                "SELECT COUNT(*) FROM ownership WHERE kind = 'settings' AND key = ?1",
-                [name],
-                |row| row.get(0),
-            )?;
+            let applied: Option<String> = connection
+                .query_row(
+                    "SELECT deployment FROM ownership WHERE kind = 'settings' AND key = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
 
             if forget {
                 connection.execute(
@@ -803,7 +807,21 @@ impl Store {
                 )?;
             }
 
-            Ok(applied > 0)
+            Ok(applied)
+        })
+    }
+
+    /// Remember that a deploy read the application's settings from the
+    /// file at `path`, which states them in full (issue 1200): muructl
+    /// app set then says that the next deploy takes its change away.
+    pub fn mark_settings_deployed(&self, name: &str, path: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO ownership (kind, key, deployment) VALUES ('settings', ?1, ?2) \
+                 ON CONFLICT(kind, key) DO UPDATE SET deployment = excluded.deployment",
+                params![name, path],
+            )?;
+            Ok(())
         })
     }
 
@@ -2597,7 +2615,7 @@ impl Writes<'_> {
     pub fn mark_settings_applied(&self, name: &str) -> Result<(), StoreError> {
         self.connection.execute(
             "INSERT INTO ownership (kind, key, deployment) VALUES ('settings', ?1, 'apply') \
-             ON CONFLICT(kind, key) DO NOTHING",
+             ON CONFLICT(kind, key) DO UPDATE SET deployment = excluded.deployment",
             params![name],
         )?;
         Ok(())

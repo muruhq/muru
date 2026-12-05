@@ -701,16 +701,21 @@ impl Admin for Service {
             .handle
             .store
             .settings_applied(&request.app, true)
-            .unwrap_or(false);
+            .unwrap_or(None);
 
-        let notice = if applied {
-            format!(
+        let notice = match applied.as_deref() {
+            Some("apply") => format!(
                 "applied files last wrote {}'s settings, and state them in full: their next \
                  apply removes what they do not carry",
                 request.app
-            )
-        } else {
-            String::new()
+            ),
+            Some(file) => format!(
+                "the last deploy of {app} read its settings from {file}, which states them in \
+                 full: the next deploy that reads the file removes what it does not carry; \
+                 put the setting in [app.{app}] there to keep it",
+                app = request.app
+            ),
+            None => String::new(),
         };
 
         Ok(Response::new(pb::AppSettings {
@@ -873,11 +878,23 @@ impl Admin for Service {
         let request = request.into_inner();
         self.check_freeze(&request.app, "deploy", request.override_freeze)?;
 
+        let file = deploy_file(&request)
+            .map_err(|refusals| Status::invalid_argument(refusals.join("\n")))?;
+
         let info = std::sync::Arc::clone(&self.handle.info);
         let spec = self
-            .resolve_deploy(&request, info.provisioning.clone())
+            .resolve_deploy(&request, file.as_ref(), info.provisioning.clone())
             .await?
             .map_err(Status::invalid_argument)?;
+
+        // Issue 1200: what the file states of the application is written
+        // first, so the release starts with the places and values it
+        // binds.
+
+        if let Some(file) = &file {
+            self.apply_deploy_file(&request, file, &spec).await?;
+        }
+
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         self.handle
@@ -1011,7 +1028,18 @@ impl Admin for Service {
         let downloads = provisioning.downloads_allowed();
         provisioning.isolation.no_downloads = true;
 
-        let spec = match self.resolve_deploy(&request, provisioning).await? {
+        let file = match deploy_file(&request) {
+            Ok(file) => file,
+            Err(found) => {
+                refusals.extend(found);
+                None
+            }
+        };
+
+        let spec = match self
+            .resolve_deploy(&request, file.as_ref(), provisioning)
+            .await?
+        {
             Ok(spec) => Some(spec),
             Err(error) => {
                 refusals.push(if downloads && error.contains("uv python install") {
@@ -1022,6 +1050,27 @@ impl Admin for Service {
                 None
             }
         };
+
+        // Issue 1200: what the file would change of the application, and
+        // the application as it would then be, which the rest of the plan
+        // is made against.
+
+        let mut file_changes = Vec::new();
+        let mut after = None;
+
+        if let (Some(file), Some(spec)) = (&file, &spec) {
+            let plan = self.plan_deploy_file(file, &request.app, &id, spec);
+
+            refusals.extend(
+                plan.errors
+                    .iter()
+                    .map(|error| format!("{}: {error}", file.path)),
+            );
+            file_changes = plan.changes.iter().map(change_line).collect();
+            after = Some(config::app_after(app.clone(), &request.app, &plan.changes));
+        }
+
+        let after = after.as_ref();
 
         // Section 13.6: whether the release's memory fits the node's
         // budget, with the retained releases making way.
@@ -1054,7 +1103,7 @@ impl Admin for Service {
 
         let listing = spec
             .as_ref()
-            .map(|spec| release_listing(&request.app, &id, spec, &self.handle))
+            .map(|spec| release_listing_of(&request.app, &id, spec, &self.handle, after))
             .unwrap_or_default();
 
         // Issue 1053: its command lines, as written and as far as a dry
@@ -1065,7 +1114,7 @@ impl Admin for Service {
 
         let commands = spec
             .as_ref()
-            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle))
+            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle, after))
             .unwrap_or_default();
 
         for command in &commands {
@@ -1078,6 +1127,8 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            deploy_file: file.map(|file| file.path).unwrap_or_default(),
+            file_changes,
             lowered: spec
                 .as_ref()
                 .map(|spec| {
@@ -1117,7 +1168,7 @@ impl Admin for Service {
                 .unwrap_or_default(),
             env: spec
                 .as_ref()
-                .map(|spec| planned_env(&request.app, &id, spec, &self.handle))
+                .map(|spec| planned_env(&request.app, &id, spec, &self.handle, after))
                 .unwrap_or_default(),
             builds: spec.as_ref().is_some_and(|spec| spec.build.builds),
             serving: app.and_then(|app| app.current).unwrap_or_default(),
@@ -1423,7 +1474,7 @@ impl Admin for Service {
         let app = self.handle.store.app(&request.app).map_err(not_found)?;
         let state = self.handle.info.locations.state.path.clone();
         let dirs = crate::places::app_data(&state, &app);
-        let expected = planned_identity(&app.name, &self.handle)
+        let expected = planned_identity(&app.name, &self.handle, None)
             .map_or_else(crate::host::Identity::current_uid, |identity| identity.uid);
 
         // Measuring walks the parts, so it goes on the blocking pool.
@@ -3868,6 +3919,73 @@ impl Admin for Service {
     }
 }
 
+/// The file a deploy reads beside its source (issue 1200): the
+/// deployment the application belongs to and the application's own
+/// table, which an apply of them alone would write.
+struct DeployFile {
+    /// What the file declares, as an apply takes it.
+    declared: crate::deployments::Declared,
+    /// The application's settings as the file states them, in full.
+    settings: crate::app_settings::AppSettings,
+    /// The file's name, the layer of what it sets.
+    label: String,
+    /// Where the file is.
+    path: String,
+}
+
+/// The file a deploy request carries, checked for what a deploy does not
+/// read; none when it carries no file, and the refusals when the file
+/// cannot be taken.
+fn deploy_file(request: &pb::DeployRequest) -> Result<Option<DeployFile>, Vec<String>> {
+    if request.deploy_file.is_empty() {
+        return Ok(None);
+    }
+
+    let path = if request.deploy_file_path.is_empty() {
+        muru_config::DEPLOY_FILE.to_owned()
+    } else {
+        request.deploy_file_path.clone()
+    };
+
+    let mut document = muru_config::Document::parse(&request.deploy_file)
+        .map_err(|error| vec![format!("{path}: {error}")])?;
+    let refusals = config::deploy_file_refusals(&document, &request.app, &path);
+
+    if !refusals.is_empty() {
+        return Err(refusals);
+    }
+
+    // The file states the application's table in full, so one that
+    // leaves the table out states an empty one.
+
+    let table = document.app.entry(request.app.clone()).or_default();
+    let settings = crate::app_settings::AppSettings::from_table(table)
+        .map_err(|error| vec![format!("{path}: [app.{}]: {error}", request.app)])?;
+    let declared = crate::deployments::fold(vec![document])
+        .map_err(|error| vec![format!("{path}: {error}")])?;
+
+    Ok(Some(DeployFile {
+        declared,
+        settings,
+        label: std::path::Path::new(&path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+        path,
+    }))
+}
+
+/// A planned change as one line, as a deploy's dry run lists what its
+/// file would change.
+fn change_line(change: &config::Change) -> String {
+    let subject = change.subject();
+
+    if change.detail.is_empty() {
+        format!("{} {subject}", change.action.name())
+    } else {
+        format!("{} {subject}: {}", change.action.name(), change.detail)
+    }
+}
+
 /// One key of a host's or a route's `limits` (section 4.6), as
 /// configured; empty where it is not set.
 fn cap_text(limits: Option<&muru_config::RequestCaps>, key: &str) -> String {
@@ -3939,14 +4057,25 @@ impl Service {
     async fn resolve_deploy(
         &self,
         request: &pb::DeployRequest,
+        file: Option<&DeployFile>,
         provisioning: crate::provision::Provisioning,
     ) -> Result<Result<ReleaseSpec, String>, Status> {
-        let settings = self
-            .handle
-            .store
-            .app(&request.app)
-            .map(|app| app.settings)
-            .unwrap_or_default();
+        // Issue 1200: a file the deploy reads states the application's
+        // settings in full, so they stand where the application's own
+        // would, and are named as the file's.
+
+        let (settings, layer) = match file {
+            Some(file) => (file.settings.clone(), file.label.clone()),
+            None => (
+                self.handle
+                    .store
+                    .app(&request.app)
+                    .map(|app| app.settings)
+                    .unwrap_or_default(),
+                crate::app_settings::LAYER.to_owned(),
+            ),
+        };
+
         let resolving = request.clone();
         let defined = self
             .handle
@@ -3957,11 +4086,12 @@ impl Service {
             .clone();
 
         tokio::task::spawn_blocking(move || {
-            let spec = crate::app_settings::resolve(
+            let spec = crate::app_settings::resolve_as(
                 &resolving,
                 &settings,
                 &config::Tables::default(),
                 &provisioning,
+                &layer,
             )?;
 
             // Issue 1009: a node may run no services of a project.
@@ -3972,6 +4102,118 @@ impl Service {
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    /// The plan of a deploy's file (issue 1200): what an apply of the
+    /// deployment key and the application's table would change, with the
+    /// release the deploy is about to make counted among the
+    /// application's, so that the file may bind a place the release
+    /// declares and must bind one it needs.
+    fn plan_deploy_file(&self, file: &DeployFile, app: &str, id: &str, spec: &ReleaseSpec) -> Plan {
+        let defined = self
+            .handle
+            .info
+            .defined
+            .read()
+            .expect("defined names poisoned")
+            .clone();
+
+        config::plan_declared_with(
+            &self.handle.store,
+            &file.declared,
+            crate::deployments::Prune::No,
+            false,
+            &defined,
+            &self.handle.info.provisioning,
+            &[(app.to_owned(), id.to_owned(), spec.clone())],
+        )
+    }
+
+    /// Write what a deploy's file states of its application before the
+    /// release is made (issue 1200), as an apply of it would, one apply
+    /// at a time. Refused with what the plan refuses.
+    async fn apply_deploy_file(
+        &self,
+        request: &pb::DeployRequest,
+        file: &DeployFile,
+        spec: &ReleaseSpec,
+    ) -> Result<(), Status> {
+        let applying = self.applying.clone().lock_owned().await;
+        let store = &self.handle.store;
+
+        let id = if request.release.is_empty() {
+            store.next_release_id(&request.app).map_err(internal)?
+        } else {
+            request.release.clone()
+        };
+
+        let plan = self.plan_deploy_file(file, &request.app, &id, spec);
+
+        if !plan.errors.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "{} is refused:\n{}",
+                file.path,
+                plan.errors.join("\n")
+            )));
+        }
+
+        // With nothing to change, the deployment is still recorded.
+
+        if plan.changes.is_empty() {
+            store.set_owners(&plan.owners).map_err(internal)?;
+        } else {
+            let mut report = report_message(&plan);
+            let service = Service {
+                handle: self.handle.clone(),
+                applying: self.applying.clone(),
+            };
+            let deploying = Deploying {
+                remove_data: false,
+                wait: true,
+                retain: crate::daemon::Retention {
+                    lasts: crate::daemon::RETENTION,
+                    workers: None,
+                    slot: true,
+                },
+            };
+
+            // In a task of its own, as an apply's is, so that a client
+            // that goes away does not leave it half written.
+
+            let task = tokio::spawn(async move {
+                let _applying = applying;
+                let mut prepared = Prepared::default();
+
+                if let Err(error) = service.record(&plan, &mut report, &mut prepared) {
+                    service.undo(&mut report, prepared, error).await;
+                    return report;
+                }
+
+                service
+                    .complete(&plan, &mut report, prepared, &deploying, false)
+                    .await;
+                report
+            });
+            let report = task.await.map_err(internal)?;
+
+            if !report.applied {
+                let mut why = report.errors.clone();
+
+                if !report.snapshot_error.is_empty() {
+                    why.push(report.snapshot_error.clone());
+                }
+
+                return Err(Status::failed_precondition(format!(
+                    "{} was not applied:\n{}",
+                    file.path,
+                    why.join("\n")
+                )));
+            }
+        }
+
+        store
+            .mark_settings_deployed(&request.app, &file.path)
+            .map_err(internal)
     }
 
     /// What the plan's deploys and promotions would do beyond starting
@@ -5260,8 +5502,9 @@ fn planned_env(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> Vec<pb::DeployEnv> {
-    let templates = planned_templates(app, id, spec, handle);
+    let templates = planned_templates(app, id, spec, handle, record);
 
     let mut planned: Vec<pb::DeployEnv> = spec
         .env
@@ -5299,7 +5542,7 @@ fn planned_env(
         .expect("pass_env poisoned")
         .clone();
     let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
-    let identity = planned_identity(app, handle);
+    let identity = planned_identity(app, handle, record);
     let mut passed: Vec<String> =
         crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity)
             .into_iter()
@@ -5336,15 +5579,16 @@ fn planned_templates(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> BTreeMap<String, Result<String, String>> {
     if spec.env.iter().all(|entry| entry.template.is_none()) {
         return BTreeMap::new();
     }
 
-    let identity = planned_identity(app, handle);
-    let places = crate::places::release_places(
+    let identity = planned_identity(app, handle, record);
+    let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -5406,15 +5650,16 @@ fn planned_commands(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> Vec<pb::PlannedCommand> {
     if spec.http.is_none() && spec.services.is_empty() && spec.commands.is_empty() {
         return Vec::new();
     }
 
-    let identity = planned_identity(app, handle);
-    let places = crate::places::release_places(
+    let identity = planned_identity(app, handle, record);
+    let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -5439,7 +5684,7 @@ fn planned_commands(
         .collect();
 
     env.extend(
-        planned_templates(app, id, spec, handle)
+        planned_templates(app, id, spec, handle, record)
             .into_iter()
             .filter_map(|(name, value)| value.ok().map(|value| (name, value))),
     );
@@ -5481,11 +5726,12 @@ fn planned_commands(
 /// Section 10.9: whom a release of the application would run as, as a
 /// start decides it, without the events a start raises. A user the
 /// system does not have is left to the start to report.
-fn planned_identity(app: &str, handle: &Handle) -> Option<crate::host::Identity> {
-    let named = handle
-        .store
-        .app(app)
-        .ok()
+fn planned_identity(
+    app: &str,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> Option<crate::host::Identity> {
+    let named = planned_record(app, handle, record)
         .and_then(|record| record.user.map(|user| (user, record.group)));
 
     match named {
@@ -5789,14 +6035,36 @@ fn release_listing(
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
 ) -> crate::places::Listing {
-    crate::places::release_listing(
+    release_listing_of(app, id, spec, handle, None)
+}
+
+/// [`release_listing`] against an application's record as a deploy's
+/// file would leave it (issue 1200), where one is given.
+fn release_listing_of(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> crate::places::Listing {
+    crate::places::release_listing_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
         spec,
     )
+}
+
+/// The application's record a plan is made against: the one given, which
+/// a deploy's file would leave, else the one the daemon has.
+fn planned_record(
+    app: &str,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> Option<crate::model::App> {
+    record.cloned().or_else(|| handle.store.app(app).ok())
 }
 
 fn release_message(release: Release, handle: &Handle) -> pb::Release {

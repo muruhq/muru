@@ -1243,7 +1243,10 @@ fn running(command: &Command) -> admin::Running {
     match command {
         Command::Deploy(args) => admin::Running {
             daemon_only: true,
-            change: Some(format!("deploying {}", args.app())),
+            change: Some(match args.app() {
+                Some(app) => format!("deploying {app}"),
+                None => "deploying the project's application".to_owned(),
+            }),
             project: Some(args.source()),
         },
         Command::Apply(_)
@@ -3887,9 +3890,10 @@ fn mount_paths(resolved: &Resolved) -> Vec<muru_edge::routing::MountPath> {
 }
 
 /// The application's name, as the edge labels it and the host names it
-/// for muru.context(): the project's `[project] name` when there is one,
-/// else the top-level module of its entrypoint, underscores as hyphens.
-fn app_name(project: &Path, entrypoint: &str) -> String {
+/// for muru.context(): the one the project names (`app` in its
+/// `[tool.muru]` table, else its `[project] name`), else the top-level
+/// module of its entrypoint, underscores as hyphens.
+pub(crate) fn app_name(project: &Path, entrypoint: &str) -> String {
     if let Some(name) = project_name(project) {
         return name;
     }

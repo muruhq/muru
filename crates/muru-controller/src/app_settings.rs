@@ -972,12 +972,24 @@ pub fn resolve(
     tables: &crate::config::Tables<'_>,
     provisioning: &crate::provision::Provisioning,
 ) -> Result<crate::model::ReleaseSpec, String> {
+    resolve_as(request, settings, tables, provisioning, LAYER)
+}
+
+/// [`resolve`] with the layer the settings are recorded as: the file a
+/// deploy read them from (issue 1200), where it read one.
+pub fn resolve_as(
+    request: &pb::DeployRequest,
+    settings: &AppSettings,
+    tables: &crate::config::Tables<'_>,
+    provisioning: &crate::provision::Provisioning,
+    layer: &str,
+) -> Result<crate::model::ReleaseSpec, String> {
     let mut request = request.clone();
     let given = settings.under(&mut request);
     let mut spec = crate::config::resolve_spec(&request, tables, provisioning)?;
 
     for key in given {
-        spec.layers.0.insert(key, LAYER.to_owned());
+        spec.layers.0.insert(key, layer.to_owned());
     }
 
     // Issue 1011: what the node changes of the release's services is laid
@@ -993,7 +1005,7 @@ pub fn resolve(
         for key in settings.apply(table) {
             spec.layers
                 .0
-                .insert(format!("services.{name}.{key}"), LAYER.to_owned());
+                .insert(format!("services.{name}.{key}"), layer.to_owned());
         }
 
         muru_config::check_project_service(table)

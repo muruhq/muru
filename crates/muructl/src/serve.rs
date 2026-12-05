@@ -84,8 +84,9 @@ pub struct ServeArgs {
     min_ready: Option<String>,
 
     /// The application's name, in metrics, logs and the commands
-    /// (default: `[project] name` from pyproject.toml, else the
-    /// entrypoint's top-level module).
+    /// (default: app in the project's [tool.muru] table, else
+    /// `[project] name` from pyproject.toml, else the entrypoint's
+    /// top-level module).
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
 

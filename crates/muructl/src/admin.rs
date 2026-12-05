@@ -5263,11 +5263,31 @@ fn parse_initial_processes(text: &str) -> Result<(Option<String>, u32), String> 
 /// What `deploy` takes.
 #[derive(Args)]
 pub struct DeployArgs {
-    /// The application name.
-    app: String,
+    /// The application name (default: the one the source directory's
+    /// project names: app in its [tool.muru] table, else `[project]
+    /// name` from its pyproject.toml, else the entrypoint's top-level
+    /// module). A directory given alone is the source.
+    app: Option<String>,
 
     /// The source directory (default: the current directory).
     source: Option<PathBuf>,
+
+    /// Read FILE in place of the muru.deploy.toml in the source
+    /// directory: the deployment the application belongs to and the
+    /// application's own table, its settings, env, places, vars, limits
+    /// and user.
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "FILE",
+        conflicts_with = "no_file"
+    )]
+    file: Option<PathBuf>,
+
+    /// Read no muru.deploy.toml, for a deploy from a checkout whose file
+    /// is not the one wanted.
+    #[arg(long)]
+    no_file: bool,
 
     #[command(flatten)]
     settings: ReleaseArgs,
@@ -5346,17 +5366,99 @@ pub struct DeployArgs {
 }
 
 impl DeployArgs {
-    /// The application deployed.
-    pub fn app(&self) -> &str {
-        &self.app
+    /// The application deployed, when the command line names it.
+    pub fn app(&self) -> Option<&str> {
+        self.app
+            .as_deref()
+            .filter(|_| self.source.is_some() || !self.source_alone())
+    }
+
+    /// Whether the one argument given is the source directory: it is no
+    /// application name and is a directory.
+    fn source_alone(&self) -> bool {
+        self.source.is_none()
+            && self.app.as_deref().is_some_and(|given| {
+                !muru_controller::model::valid_name(given) && Path::new(given).is_dir()
+            })
     }
 
     /// The source directory, whose muru.local.toml says which instance the
     /// deploy goes to.
     pub fn source(&self) -> PathBuf {
+        if self.source_alone() {
+            return PathBuf::from(self.app.clone().unwrap_or_default());
+        }
+
         self.source
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    /// The application the deploy is of: the one named, else the one the
+    /// project in `source` names, as muructl run and muructl serve work
+    /// it out.
+    fn application(&self, source: &Path) -> anyhow::Result<String> {
+        if let Some(app) = self.app() {
+            return Ok(app.to_owned());
+        }
+
+        if let Some(app) = crate::project_name(source) {
+            return Ok(app);
+        }
+
+        let entrypoint = self.settings.entrypoint.clone().or_else(|| {
+            muru_config::load_project(source)
+                .ok()
+                .flatten()
+                .and_then(|(_, table)| table.entrypoint)
+        });
+
+        match entrypoint {
+            Some(entrypoint) => Ok(crate::app_name(source, &entrypoint)),
+            None => anyhow::bail!(
+                "no application is named, and the project in {} names none: give its name, as \
+                 in muructl deploy NAME, or set app in the project's [tool.muru] table",
+                source.display()
+            ),
+        }
+    }
+
+    /// The file the deploy reads beside the source, as text with its
+    /// paths made absolute from where the file is, and where it is: the
+    /// one -f names, else the source's muru.deploy.toml when there is
+    /// one, and none with --no-file.
+    fn deploy_file(&self, source: &Path) -> anyhow::Result<Option<(String, PathBuf)>> {
+        if self.no_file {
+            return Ok(None);
+        }
+
+        let path = match &self.file {
+            Some(path) => path.clone(),
+            None => {
+                let beside = source.join(muru_config::DEPLOY_FILE);
+
+                if !beside.is_file() {
+                    return Ok(None);
+                }
+
+                beside
+            }
+        };
+
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut document = muru_config::Document::parse(&text)
+            .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+        let path = path.canonicalize().unwrap_or(path);
+        let base = path
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+        resolve_paths(&mut document, &base);
+
+        Ok(Some((
+            document.to_toml().context("writing the configuration")?,
+            path,
+        )))
     }
 }
 
@@ -5684,6 +5786,8 @@ impl ReleaseArgs {
     /// gives them.
     pub(crate) fn request(self, app: &str, source: &str, python: String) -> pb::DeployRequest {
         pb::DeployRequest {
+            deploy_file: String::new(),
+            deploy_file_path: String::new(),
             metadata: std::collections::BTreeMap::new(),
             initial_processes: None,
             group_initial_processes: std::collections::BTreeMap::new(),
@@ -5806,12 +5910,22 @@ impl ReleaseArgs {
 
 /// Deploy a release, or with --dry-run report what deploying it would do.
 pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
-    let source = args
-        .source
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let source = args.source();
     let source = source
         .canonicalize()
         .with_context(|| format!("{} does not exist", source.display()))?;
+    let app = args.application(&source)?;
+
+    anyhow::ensure!(
+        muru_controller::model::valid_name(&app),
+        "{app:?} is not a valid application name: lowercase letters, digits and hyphens, up to \
+         63 characters"
+    );
+
+    // Issue 1200: the file beside the source, which states the
+    // application's own table.
+
+    let file = args.deploy_file(&source)?;
 
     if let Some(note) = crate::passed_over_note(&source) {
         eprintln!("muru: {note}");
@@ -5821,12 +5935,11 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
     // the one it names, which is said and allowed.
 
     if let Ok(Some((path, table))) = muru_config::load_project(&source)
-        && let Some(named) = table.app.filter(|named| *named != args.app)
+        && let Some(named) = table.app.filter(|named| *named != app)
     {
         eprintln!(
-            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {}",
-            path.display(),
-            args.app
+            "muru: {} names the application {named} (app in [tool.muru]); deploying it as {app}",
+            path.display()
         );
     }
 
@@ -5880,9 +5993,17 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
             .iter()
             .filter_map(|(group, count)| group.clone().map(|group| (group, *count)))
             .collect(),
+        deploy_file: file
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .unwrap_or_default(),
+        deploy_file_path: file
+            .as_ref()
+            .map(|(_, path)| path.display().to_string())
+            .unwrap_or_default(),
         ..args
             .settings
-            .request(&args.app, &source.display().to_string(), python)
+            .request(&app, &source.display().to_string(), python)
     };
 
     if args.dry_run {
@@ -6002,6 +6123,20 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
 
     if plan.new_app {
         println!("  the application {} would be created", plan.app);
+    }
+
+    // Issue 1200: the file the application's table is read from, and
+    // what it would change before the release is made.
+
+    if !plan.deploy_file.is_empty() {
+        println!(
+            "  the application's table is read from {}",
+            plan.deploy_file
+        );
+
+        for change in &plan.file_changes {
+            println!("    {change}");
+        }
     }
 
     for (key, value) in metadata_in_order(&plan.metadata) {

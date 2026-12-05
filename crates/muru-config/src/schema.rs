@@ -102,7 +102,10 @@ impl File {
                  services and overlays, with the client classes, rate limits and conditions that \
                  belong to them. A file of this kind kept beside a project's code is \
                  named `muru.deploy.toml`, since `muru.toml` there is the project's \
-                 settings, which have other keys. A table of the daemon's own \
+                 settings, which have other keys. `muructl deploy` reads a file of that \
+                 name in its source directory: the `deployment` key and the `[app.NAME]` \
+                 table of the application it deploys, and it refuses one that holds a \
+                 release table, another application's table, hosts or routes. A table of the daemon's own \
                  configuration here, such as `[[listener]]` or `[limits]`, is refused. \
                  A client class, rate limit or condition may not have the name of one \
                  the daemon's own file defines. A relative path is taken from the \
