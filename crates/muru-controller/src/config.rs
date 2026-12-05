@@ -7911,8 +7911,14 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         factory: spec.factory.map(|_| true),
         factory_phase: spec.factory,
         python: Some(spec.python.display().to_string()),
-        build: None,
-        bytecode: None,
+        build: Some(muru_config::Build {
+            when: Some(spec.build.when),
+            extras: spec.build.extras.clone(),
+            groups: spec.build.groups.clone(),
+            source_builds: Some(spec.build.source_builds),
+            compile_bytecode: Some(spec.build.compile_bytecode),
+        }),
+        bytecode: Some(spec.bytecode.mode),
         processes: Some(spec.processes as usize),
         threads: Some(spec.threads as usize),
         sync_threads: Some(spec.sync_threads as usize),
@@ -9734,6 +9740,26 @@ mod tests {
         assert!(same.errors.is_empty(), "{:?}", same.errors);
         assert!(same.changes.is_empty(), "{:?}", same.changes);
         assert_eq!(same.unchanged, 1);
+
+        // An export writes the build keys the release was made with, so
+        // the exported file applies with nothing to change (issue 1208).
+
+        store.set_app_releases("shop", Some("r1"), None).unwrap();
+        let exported = export(&store, Some("shop")).unwrap();
+        let build = exported.app["shop"].release["r1"].build.as_ref().unwrap();
+        assert_eq!(build.source_builds, Some(false));
+        assert_eq!(build.compile_bytecode, Some(true));
+
+        let again = plan(
+            &store,
+            &exported,
+            false,
+            false,
+            &Defined::default(),
+            &crate::provision::Provisioning::off(),
+        );
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
 
         let changed = planned(&release(""));
         assert_eq!(changed.errors.len(), 1, "{:?}", changed.errors);
