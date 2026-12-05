@@ -17,11 +17,50 @@ serve them by name: see [virtual hosts and TLS](virtual-hosts.md).
 
 ## Certificates
 
-With no certificate given, muructl makes one for `localhost`, `127.0.0.1`
-and `::1`, and keeps it in your user cache directory (`~/.cache/muru` on
-Linux, `~/Library/Caches/muru` on macOS, or `MURU_CACHE_DIR`) as
-`certs/dev.pem` and `certs/dev-key.pem`. It is reused until it is within
-thirty days of expiry, the names change, or the authority changes.
+With no certificate given, muructl issues one development certificate
+and keeps it in the certificate store, `certs/` in your user state
+directory (`~/.local/state/muru` on Linux, `~/Library/Application
+Support/muru` on macOS, or `MURU_STATE_DIR`), as `localhost.pem` and
+`localhost-key.pem`. The certificate is not cache: a browser or the
+system may trust it, and no `muructl cache` command removes it.
+
+It covers `localhost`, `127.0.0.1` and `::1`, and for each application
+that is run its own name and every name one label under it:
+`shop.localhost` and `*.shop.localhost` for an application named
+`shop`. The application's name is the one the run is labelled with:
+`app` in the project's `[tool.muru]` table, else the project's name,
+else the entrypoint's top-level module.
+
+The one certificate is shared by every run. A run of another project
+adds its names to it, and no run reissues it while it carries the names
+that run asks for, so two projects never replace each other's
+certificate. It is issued again when a name is missing, when the
+authority changes, and within thirty days of its expiry, when it is
+issued for the names asked for in the last ninety days.
+
+## The address of a run
+
+A run is shown at its application's own name:
+
+```
+muru: shop is at https://shop.localhost:8443/
+```
+
+`--open` and `muructl open` open that address, and `muructl open --list`
+lists `localhost` beside it. Browsers resolve every name ending in
+`.localhost` to this machine with no `/etc/hosts` entry, and they keep
+cookies by host name and not by port. At `shop.localhost` a project has
+cookies of its own, where every project served at `localhost` shares
+one set, so that a session or CSRF cookie of one is sent to the next. A
+run and a daemon that serve the same application share its name and so
+its cookies.
+
+`https://alice.shop.localhost:8443/` reaches the run too, under the
+same certificate, for an application that serves a site for each
+subdomain. No certificate covers `*.localhost`: browsers do not reliably
+accept a wildcard directly under `localhost`.
+
+## Trusting the certificate
 
 **Trusted, with mkcert.** If [mkcert](https://github.com/FiloSottile/mkcert)
 is installed and `mkcert -install` has been run, the certificate is issued
@@ -29,7 +68,7 @@ by its local authority and browsers and curl trust it with no warning. The
 terminal says so:
 
 ```
-muru: certificate for localhost, 127.0.0.1, ::1 issued by the mkcert authority in /Users/you/Library/Application Support/mkcert (created, /Users/you/Library/Caches/muru/certs/dev.pem)
+muru: certificate for localhost, 127.0.0.1, ::1, shop.localhost, *.shop.localhost issued by the mkcert authority in /Users/you/Library/Application Support/mkcert (created, /Users/you/Library/Application Support/muru/certs/localhost.pem)
 ```
 
 muructl finds the authority through `CAROOT` in the environment, then
@@ -39,15 +78,16 @@ muructl finds the authority through `CAROOT` in the environment, then
 browser warns until it is trusted; the terminal says how:
 
 ```
-muru: self-signed certificate for localhost, 127.0.0.1, ::1 (created, ...); browsers will warn until it is trusted
+muru: self-signed certificate for localhost, 127.0.0.1, ::1, shop.localhost, *.shop.localhost (created, ...); browsers will warn until it is trusted
 muru: for a trusted certificate install mkcert (https://mkcert.dev), run mkcert -install and start again
 ```
 
-For curl, `--cacert ~/.cache/muru/certs/dev.pem` trusts it directly.
+For curl, `--cacert ~/.local/state/muru/certs/localhost.pem` trusts it
+directly.
 
-**Extra names.** `--host shop.localhost` adds a name; repeat it for more.
-Names ending in `.localhost` resolve to loopback in browsers without any
-`/etc/hosts` entry, which is handy for testing subdomains and cookies.
+**Extra names.** `--host api.test` adds a name to the certificate;
+repeat it for more. The first `--host` name is the one shown and opened,
+ahead of the application's own.
 
 **Your own certificate.** `--tls-cert cert.pem --tls-key key.pem` serves
 those files instead, and implies `--https`. A relative path is taken from

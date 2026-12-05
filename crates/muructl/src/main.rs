@@ -4000,13 +4000,19 @@ fn stopping_line(policy: &muru_controller::shutdown::Policy) {
 /// certificate, where it came from.
 struct Tls {
     https: muru_edge::Https,
-    development: Option<devcert::DevCertificate>,
+    development: Option<muru_controller::certs::Managed>,
 }
 
 /// The HTTPS listener for --https, --https-only or --tls-cert (section 13.1).
 /// A relative certificate or key path is the project's, as --chdir makes
-/// every other path.
-fn tls(args: &RunArgs, serving: &Serving, project: &Path) -> anyhow::Result<Option<Tls>> {
+/// every other path. With no certificate named, the development
+/// certificate is asked to carry the names of the application `app`.
+fn tls(
+    args: &RunArgs,
+    serving: &Serving,
+    project: &Path,
+    app: &str,
+) -> anyhow::Result<Option<Tls>> {
     if !serving.tls() {
         return Ok(None);
     }
@@ -4018,7 +4024,7 @@ fn tls(args: &RunArgs, serving: &Serving, project: &Path) -> anyhow::Result<Opti
             (chain, key, None)
         }
         _ => {
-            let certificate = devcert::obtain(&devcert::cache_dir()?, &serving.hosts)?;
+            let certificate = devcert::obtain(app, &serving.hosts)?;
             let (chain, key) =
                 muru_edge::tls::load_pem_files(&certificate.certificate, &certificate.key)?;
             (chain, key, Some(certificate))
@@ -5270,14 +5276,26 @@ async fn run_with(
         muru_common::muru_println!("warning: {line}");
     }
 
+    // The application's name, as the edge labels it and muru.context()
+    // reports it, so a command the log names works as it is.
+
+    let label = match &args.name {
+        Some(name) if muru_config::valid_name(name) => name.clone(),
+        Some(name) => anyhow::bail!(
+            "{name:?} is not a valid application name: lowercase letters, digits and hyphens, up \
+             to 63 characters"
+        ),
+        None => app_name(&resolved.project, &resolved.entrypoint),
+    };
+
     // Every flag and setting is checked before anything is built or
     // provisioned, so a mistake in one is reported as itself rather than
     // as whatever provisioning met first, such as a runtime library that
     // cannot be fetched while offline. Certificates are sorted out here
-    // too, so a bad --tls-cert or an unwritable cache fails with nothing
-    // to clean up.
+    // too, so a bad --tls-cert or an unwritable certificate store fails
+    // with nothing to clean up.
 
-    let tls = tls(&args, &resolved.serving, &resolved.project)?;
+    let tls = tls(&args, &resolved.serving, &resolved.project, &label)?;
 
     let access_log_file = resolved
         .serving
@@ -5297,18 +5315,6 @@ async fn run_with(
     let timeouts = worker_timeouts(&args.timeouts, resolved.timeouts.as_ref())?;
     let requests_budget = timeouts.shutdown + timeouts.websocket_drain_grace;
     let stop_budget = requests_budget + timeouts.exit_grace;
-
-    // The application's name, as the edge labels it and muru.context()
-    // reports it, so a command the log names works as it is.
-
-    let label = match &args.name {
-        Some(name) if muru_config::valid_name(name) => name.clone(),
-        Some(name) => anyhow::bail!(
-            "{name:?} is not a valid application name: lowercase letters, digits and hyphens, up \
-             to 63 characters"
-        ),
-        None => app_name(&resolved.project, &resolved.entrypoint),
-    };
 
     // Section 2.1: the process says what it serves, as `muru run APP` or
     // `muru serve APP`.
@@ -6354,6 +6360,20 @@ async fn run_with(
         if let Some(directory) = &library.pythonpath {
             registration.note_runtime(directory);
         }
+    }
+
+    // The address to open: the application's own name on a loopback
+    // listener, which keeps this project's cookies from the next one's.
+
+    if serve.is_none()
+        && detour_held.is_none()
+        && let Some(choice) = registration
+            .as_ref()
+            .and_then(run_admin::Registration::record)
+            .and_then(|record| open::record_choices(&record).into_iter().next())
+            .filter(|choice| choice.name.ends_with(".localhost"))
+    {
+        muru_common::muru_println!("{label} is at {}", choice.url);
     }
 
     // Section 13.8: commands run from the project directory, or from

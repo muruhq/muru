@@ -174,6 +174,10 @@ fn plan(locations: &Locations, data: bool, logs: bool) -> (Vec<Item>, Vec<Item>)
             "the daemon's configuration file",
         ),
         (state.join("secrets"), "the file secret stores"),
+        (
+            state.join(muru_controller::certs::DIR),
+            "the certificate store",
+        ),
         (state.join("instance-id"), "the instance's identity"),
     ] {
         if path.exists() {

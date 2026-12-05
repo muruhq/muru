@@ -13923,11 +13923,6 @@ pub struct CacheClearArgs {
     #[arg(value_enum)]
     area: CacheArea,
 
-    /// Also remove the development certificates, which a browser or the
-    /// system may trust.
-    #[arg(long)]
-    certs: bool,
-
     /// Only list what would be removed.
     #[arg(long)]
     dry_run: bool,
@@ -14184,7 +14179,17 @@ fn user_cache_clear(
 ) -> anyhow::Result<pb::RemoveCacheResponse> {
     use muru_controller::cache;
 
-    let mut answer = cache::plan_clear(user_cache_report(&args.files)?, args.certs, dry_run);
+    let mut report = user_cache_report(&args.files)?;
+
+    // The certificates an earlier Muru kept in the cache go with the
+    // rest; the certificate store is in the state directory.
+
+    if let Some(left) = cache::left_certs(&user_cache_dir(&args.files)?) {
+        report.total += left.size;
+        report.entries.push(left);
+    }
+
+    let mut answer = cache::plan_clear(report, dry_run);
 
     if !dry_run {
         cache::carry_out(&mut answer);

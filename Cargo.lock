@@ -1478,6 +1478,7 @@ dependencies = [
  "muru-edge",
  "muru-proto",
  "muru-provision",
+ "rcgen",
  "regex",
  "ring",
  "rusqlite",
@@ -1486,12 +1487,14 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-stream",
  "toml",
  "tonic",
  "tower",
  "tracing",
+ "x509-parser",
  "zstd",
 ]
 
@@ -1644,7 +1647,6 @@ dependencies = [
  "muru-edge",
  "muru-proto",
  "muru-provision",
- "rcgen",
  "ring",
  "rmcp",
  "rustls-pki-types",
@@ -1661,7 +1663,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "x509-parser",
 ]
 
 [[package]]

@@ -183,7 +183,6 @@ $ muructl cache list
 USER CACHE in /home/me/.cache/muru
   1.0.0/cp313                                 4.7MB  in use by the development run of shop
   1.0.0/cp314t                                4.7MB
-  certs                                       4.0KB
   total 9.4MB
 DAEMON DATA in /home/me/.local/state/muru
   1.0.0/cp313                                 4.7MB  in use by the release shop@r5
@@ -220,9 +219,9 @@ own included. Muru never prunes on its own.
 `muructl cache clear user` or `muructl cache clear daemon` removes
 everything in the area, and says that it is re-created on demand and that
 a runtime library is fetched again, which needs the network or a wheel
-directory (`MURU_WHEEL_DIR`, or `tools.wheel_dir`). The development
-certificates stay unless `--certs` names them, since a browser or the
-system may trust them.
+directory (`MURU_WHEEL_DIR`, or `tools.wheel_dir`). Certificates are
+not cache: the [certificate store](https.md#certificates) is in the
+state directory, and neither command touches it.
 
 Both commands ask first, with `--yes` and `--dry-run` as for releases.
 What is in use is left and reported: a runtime library in use by a running

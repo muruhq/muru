@@ -1223,6 +1223,7 @@ which nothing cleans. With a release whose number is 142:
     └── h/142/                           one release's host
         ├── host.toml                    the host, for the next daemon to take over
         ├── relay.toml                   its log relay
+        ├── certs/                       the certificate store
         └── secrets/                     secrets delivered as files
 ```
 

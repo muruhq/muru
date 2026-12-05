@@ -137,7 +137,7 @@ $ muructl release show shop@r9 --json
 | `muructl app remove` | As `muructl release prune` prints it, with `why` of `application` and an empty `kept`, and `data_dir` (the application's data directory), `data_removed` (whether it was removed, with `--data`) and `data_kept` (its parts outside it, which are kept) |
 | `muructl app set` | The application's release settings once changed, as `muructl app show` prints them |
 | `muructl app unset` | The same |
-| `muructl cache list` | `user` and `daemon`, the areas asked for, each with `directory`, `total` and `entries`, each with `kind` (`runtime`, `certs`, `uv_cache` or `python`), `name`, `path`, `version` and `tag` of a runtime library, `size` (bytes) and `in_use`, what uses it |
+| `muructl cache list` | `user` and `daemon`, the areas asked for, each with `directory`, `total` and `entries`, each with `kind` (`runtime`, `uv_cache` or `python`), `name`, `path`, `version` and `tag` of a runtime library, `size` (bytes) and `in_use`, what uses it |
 | `muructl cache clear` | As `muructl cache prune` prints it |
 | `muructl cache prune` | `user` and `daemon`, the areas worked on, each with `directory`, `freed` (bytes), `dry_run`, `removed` and `left` (what stayed because it is in use), each as `muructl cache list` gives them, with `freed` and `error` when it could not be removed |
 | `muructl logs prune` | `freed` (bytes), `dry_run` and `removed`, each with `name`, `size`, `why` (`keep`, `older_than` or `orphaned`) and `error` when it could not be removed |

@@ -11,6 +11,7 @@ pub mod budget;
 pub mod cache;
 pub mod caps;
 pub mod catalogue;
+pub mod certs;
 pub mod cgroup;
 pub mod client;
 pub mod clients;

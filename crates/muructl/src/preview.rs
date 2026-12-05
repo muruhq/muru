@@ -204,6 +204,7 @@ fn reachable_links(
             route: String::new(),
             host: String::new(),
             why: link.address.clone(),
+            given: false,
         })
         .collect();
     let (kept, left_out) = crate::open::reachable_here(choices, any_name);

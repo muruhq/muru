@@ -89,12 +89,17 @@ fn children(root: &Path, name: &str, kind: &str) -> Vec<pb::CacheEntry> {
         .collect()
 }
 
-/// What the user cache holds: the runtime library by version and tag and
-/// the development certificates.
+/// What the user cache holds: the runtime library by version and tag.
 pub fn user_entries(root: &Path) -> Vec<pb::CacheEntry> {
-    let mut entries = runtime_entries(root);
-    entries.extend(whole(root, "certs", CERTS));
-    entries
+    runtime_entries(root)
+}
+
+/// The `certs` directory an earlier Muru left in the user cache, where
+/// it kept its development certificate (issue 1194). It is not listed,
+/// and a clear removes it with the rest: the certificate store is in
+/// the state directory.
+pub fn left_certs(root: &Path) -> Option<pb::CacheEntry> {
+    whole(root, "certs", CERTS)
 }
 
 /// What a daemon's state directory holds that can be re-created: the
@@ -339,19 +344,9 @@ pub fn plan_prune(
     )
 }
 
-/// What a clear removes of a report: everything, except the development
-/// certificates unless `certs`, since a browser or system may trust them.
-pub fn plan_clear(
-    report: pb::ListCacheResponse,
-    certs: bool,
-    dry_run: bool,
-) -> pb::RemoveCacheResponse {
-    choose(
-        &report.directory,
-        report.entries,
-        |item| item.kind != CERTS || certs,
-        dry_run,
-    )
+/// What a clear removes of a report: everything.
+pub fn plan_clear(report: pb::ListCacheResponse, dry_run: bool) -> pb::RemoveCacheResponse {
+    choose(&report.directory, report.entries, |_| true, dry_run)
 }
 
 /// Remove what the plan says, filling in why anything could not be, and
@@ -423,7 +418,7 @@ pub fn clear_state(
     releases: &[Release],
     dry_run: bool,
 ) -> pb::RemoveCacheResponse {
-    let mut answer = plan_clear(state_report(locations, releases), false, dry_run);
+    let mut answer = plan_clear(state_report(locations, releases), dry_run);
 
     if !dry_run {
         carry_out(&mut answer);
@@ -522,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_takes_everything_but_certificates_unless_named_and_leaves_what_is_in_use() {
+    fn clear_takes_everything_and_leaves_what_is_in_use() {
         let entries = vec![
             runtime("1.0.0", "cp313", ""),
             runtime("1.0.0", "cp314", "the development run of shop"),
@@ -530,15 +525,12 @@ mod tests {
             other(UV_CACHE, "uv-cache/a", ""),
         ];
 
-        let answer = plan_clear(report_of(entries.clone()), false, true);
-        assert_eq!(named(&answer.removed), ["1.0.0/cp313", "uv-cache/a"]);
-        assert_eq!(named(&answer.left), ["1.0.0/cp314"]);
-
-        let answer = plan_clear(report_of(entries), true, true);
+        let answer = plan_clear(report_of(entries), true);
         assert_eq!(
             named(&answer.removed),
             ["1.0.0/cp313", "certs", "uv-cache/a"]
         );
+        assert_eq!(named(&answer.left), ["1.0.0/cp314"]);
     }
 
     #[test]
@@ -621,10 +613,13 @@ mod tests {
 
         let entries = user_entries(root);
         let names: Vec<&str> = entries.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, ["0.1.0a15/cp313", "0.1.0a16/cp315t", "certs"]);
+        assert_eq!(names, ["0.1.0a15/cp313", "0.1.0a16/cp315t"]);
         assert_eq!(entries[0].version, "0.1.0a15");
         assert_eq!(entries[1].tag, "cp315t");
-        assert_eq!(entries[2].kind, CERTS);
+        assert_eq!(
+            left_certs(root).map(|left| left.kind).as_deref(),
+            Some(CERTS)
+        );
 
         let answer = report(root, entries);
         assert!(answer.total > 0);
