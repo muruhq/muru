@@ -5533,10 +5533,21 @@ impl SnapshotSource {
             }
 
             anyhow::bail!(
-                "{} has no {}, and a snapshot's environment is built from one: run uv lock there and deploy again; {IN_PLACE}",
-                source.display(),
-                lock.display()
+                "{}; {IN_PLACE}",
+                muru_provision::build::missing_lock(
+                    source,
+                    muru_provision::build::LockFor::Snapshot
+                )
             );
+        }
+
+        // Issue 1214: a lock that installs nothing is refused before
+        // anything is stored, as the build would refuse it.
+
+        if let Some(empty) =
+            muru_provision::build::empty_lock(source, muru_provision::build::LockFor::Snapshot)
+        {
+            anyhow::bail!("{empty}; {IN_PLACE}");
         }
 
         // What the project names of its own directory that the archive

@@ -97,8 +97,34 @@ muru: Installed 14 packages in 120ms
 ```
 
 So a fresh clone followed by `muructl run` works. Muru installs from the
-lock and never resolves; a project without a lock is told to run
-`uv lock`. Building needs `pyproject.toml`, `uv.lock` and uv.
+lock and never resolves; a project without a lock is told how to make
+one. Building needs `pyproject.toml`, `uv.lock` and uv.
+
+uv locks the dependencies that the `[project]` table of `pyproject.toml`
+declares. A project that lists its dependencies elsewhere is brought to
+a lock first, and the files it ends with, `pyproject.toml` and
+`uv.lock`, are committed:
+
+- A project with a `requirements.txt` and no `pyproject.toml`:
+
+  ```
+  uv init --bare
+  uv add -r requirements.txt
+  ```
+
+  `uv init --bare` writes a `pyproject.toml` with an empty `[project]`
+  table, and `uv add` puts each requirement in it and writes the lock.
+  A project with neither file names its dependencies to `uv add`
+  instead.
+
+- A project managed by Poetry, whose `pyproject.toml` has a
+  `[tool.poetry]` table and no `[project]` table: uv reads nothing of
+  Poetry's table, so the dependencies are declared in `[project]` before
+  `uv lock` is run.
+
+A `pyproject.toml` with neither a `[project]` table nor a
+`[tool.uv.workspace]` table gives a lock that installs nothing, so Muru
+refuses to build from it, wherever it builds, and says what to declare.
 
 An environment that exists is used as it is, however stale, so an
 experiment you installed by hand is never undone by a server start. When

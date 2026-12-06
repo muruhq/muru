@@ -427,9 +427,8 @@ pub async fn build(args: BuildArgs) -> anyhow::Result<()> {
 
     if muru_provision::build::lock_file(&project).is_none() {
         anyhow::bail!(
-            "{} has no uv.lock; Muru installs from a lock and never resolves, so run uv lock and \
-             commit the file",
-            project.display()
+            "{}",
+            muru_provision::build::missing_lock(&project, muru_provision::build::LockFor::Build)
         );
     }
 

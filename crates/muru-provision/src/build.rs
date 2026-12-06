@@ -53,14 +53,167 @@ pub enum BuildError {
         /// The last line uv printed.
         last: String,
     },
-    /// There is no lock to install from.
-    #[error(
-        "{project} has no {LOCK_FILE}; Muru installs from a lock and never resolves, so run `uv lock` and commit the file"
-    )]
+    /// There is no lock to install from; the message says how to make
+    /// one from what the project has.
+    #[error("{message}")]
     NoLock {
         /// The project.
         project: PathBuf,
+        /// What `missing_lock` says.
+        message: String,
     },
+    /// The lock can only be empty, since the manifest declares nothing
+    /// uv installs.
+    #[error("{message}")]
+    EmptyLock {
+        /// The project.
+        project: PathBuf,
+        /// What `empty_lock` says.
+        message: String,
+    },
+}
+
+/// What a project's `pyproject.toml` gives uv to lock (issue 1214).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manifest {
+    /// There is none; `requirements` says whether a `requirements.txt`
+    /// is there instead.
+    Missing {
+        /// A `requirements.txt` is in the project.
+        requirements: bool,
+    },
+    /// It has neither a `[project]` table nor a `[tool.uv.workspace]`
+    /// one, so a lock made from it installs nothing; `poetry` says
+    /// whether it has Poetry's `[tool.poetry]` table.
+    Undeclared {
+        /// A `[tool.poetry]` table is there.
+        poetry: bool,
+    },
+    /// It declares a project or a workspace, or cannot be read, which
+    /// uv reports itself.
+    Declared,
+}
+
+impl Manifest {
+    /// What the project's `pyproject.toml` declares.
+    pub fn of(project: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(project.join("pyproject.toml")) else {
+            return Self::Missing {
+                requirements: project.join("requirements.txt").is_file(),
+            };
+        };
+        let Ok(table) = text.parse::<toml::Table>() else {
+            return Self::Declared;
+        };
+
+        let tool = |name: &str| {
+            table
+                .get("tool")
+                .and_then(toml::Value::as_table)
+                .and_then(|tool| tool.get(name))
+                .and_then(toml::Value::as_table)
+        };
+        let workspace = tool("uv").is_some_and(|uv| uv.contains_key("workspace"));
+
+        if table.contains_key("project") || workspace {
+            return Self::Declared;
+        }
+
+        Self::Undeclared {
+            poetry: tool("poetry").is_some(),
+        }
+    }
+}
+
+/// What a missing or empty lock is explained for, which says how the
+/// message ends: a build, after which the files are committed, or a
+/// deploy of a snapshot, which is made again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFor {
+    /// `muructl run`, `muructl build` or the daemon's build.
+    Build,
+    /// `muructl deploy --snapshot`, whose caller adds how to deploy in
+    /// place instead.
+    Snapshot,
+}
+
+/// Issue 1214: why a project has no lock, and the uv commands that make
+/// one from what it has: `uv init --bare` and `uv add` for a project
+/// with no `pyproject.toml`, from its `requirements.txt` when it has one;
+/// the dependencies declared in `[project]` first for a manifest without
+/// that table, such as Poetry's; else `uv lock`.
+pub fn missing_lock(project: &Path, purpose: LockFor) -> String {
+    let manifest = Manifest::of(project);
+
+    let (cause, steps) = match manifest {
+        Manifest::Missing { requirements } => (
+            " and no pyproject.toml".to_owned(),
+            if requirements {
+                "run `uv init --bare`, then `uv add -r requirements.txt`"
+            } else {
+                "run `uv init --bare`, then `uv add` with the project's dependencies"
+            },
+        ),
+        Manifest::Undeclared { poetry } => (
+            format!(", and its pyproject.toml {}", undeclared(poetry)),
+            DECLARE,
+        ),
+        Manifest::Declared => (String::new(), "run `uv lock`"),
+    };
+
+    let ending = ending(manifest, purpose);
+
+    match purpose {
+        LockFor::Build => format!(
+            "{} has no {LOCK_FILE}{cause}; Muru installs from a lock and never resolves, so {steps}{ending}",
+            project.display()
+        ),
+        LockFor::Snapshot => format!(
+            "{} has no {LOCK_FILE}{cause}, and a snapshot's environment is built from a lock: {steps}{ending}",
+            project.display()
+        ),
+    }
+}
+
+/// Issue 1214: why a lock can only be empty, when the project's
+/// `pyproject.toml` declares neither a project nor a workspace, which is
+/// a build refused rather than an environment with nothing in it.
+pub fn empty_lock(project: &Path, purpose: LockFor) -> Option<String> {
+    let manifest = Manifest::of(project);
+
+    let Manifest::Undeclared { poetry } = manifest else {
+        return None;
+    };
+
+    Some(format!(
+        "the {LOCK_FILE} of {} installs nothing, since its pyproject.toml {}: {DECLARE}{}",
+        project.display(),
+        undeclared(poetry),
+        ending(manifest, purpose)
+    ))
+}
+
+/// What a manifest without a project table should do.
+const DECLARE: &str = "declare the dependencies in [project], then run `uv lock`";
+
+/// What a manifest without a project table lacks.
+fn undeclared(poetry: bool) -> &'static str {
+    if poetry {
+        "has no [project] table, whose dependencies are what uv installs, and uv reads nothing \
+         of Poetry's [tool.poetry]"
+    } else {
+        "has no [project] table, whose dependencies are what uv installs"
+    }
+}
+
+/// How a message ends: the files to commit after a build, or the
+/// deploy to make again.
+fn ending(manifest: Manifest, purpose: LockFor) -> &'static str {
+    match (purpose, manifest) {
+        (LockFor::Build, Manifest::Declared) => " and commit the file",
+        (LockFor::Build, _) => ", then commit pyproject.toml and uv.lock",
+        (LockFor::Snapshot, _) => " there and deploy again",
+    }
 }
 
 impl Build {
@@ -186,6 +339,18 @@ impl Build {
         if !self.project.join(LOCK_FILE).is_file() {
             return Err(BuildError::NoLock {
                 project: self.project.clone(),
+                message: missing_lock(&self.project, LockFor::Build),
+            });
+        }
+
+        // Issue 1214: a lock made from a manifest that declares nothing
+        // would build an empty environment, which fails only when the
+        // application imports.
+
+        if let Some(message) = empty_lock(&self.project, LockFor::Build) {
+            return Err(BuildError::EmptyLock {
+                project: self.project.clone(),
+                message,
             });
         }
 
@@ -533,14 +698,148 @@ mod tests {
             source_builds: false,
             compile_bytecode: false,
         };
+        std::fs::write(dir.path().join("pyproject.toml"), "[project]\nname = 'x'\n").unwrap();
         let error = build
             .run(&uv, &Isolation::default(), &mut |_| {})
             .unwrap_err();
 
         assert!(matches!(error, BuildError::NoLock { .. }));
-        assert!(error.to_string().contains("run `uv lock`"));
+        assert!(
+            error
+                .to_string()
+                .contains("so run `uv lock` and commit the file")
+        );
         assert_eq!(lock_file(dir.path()), None);
         assert!(!lock_behind_manifest(dir.path()));
+
+        // Issue 1214: a lock from a manifest that declares nothing is
+        // refused, since it would build an empty environment.
+
+        std::fs::write(dir.path().join(LOCK_FILE), "version = 1\n").unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.poetry]\nname = 'x'\n",
+        )
+        .unwrap();
+        let error = build
+            .run(&uv, &Isolation::default(), &mut |_| {})
+            .unwrap_err();
+
+        assert!(matches!(error, BuildError::EmptyLock { .. }));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the uv.lock of {} installs nothing, since its pyproject.toml has no [project] \
+                 table, whose dependencies are what uv installs, and uv reads nothing of Poetry's \
+                 [tool.poetry]: declare the dependencies in [project], then run `uv lock`, then \
+                 commit pyproject.toml and uv.lock",
+                dir.path().display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_lock_is_explained_by_what_the_project_has() {
+        // Issue 1214: the commands named are ones that work for the
+        // project in front of the user.
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let shown = project.display();
+        let manifest = project.join("pyproject.toml");
+        let said = |purpose: LockFor| missing_lock(project, purpose);
+
+        // No pyproject.toml: uv init --bare makes one, and uv add fills
+        // it, from requirements.txt when there is one.
+
+        assert_eq!(
+            Manifest::of(project),
+            Manifest::Missing {
+                requirements: false
+            }
+        );
+        assert_eq!(
+            said(LockFor::Build),
+            format!(
+                "{shown} has no uv.lock and no pyproject.toml; Muru installs from a lock and never \
+                 resolves, so run `uv init --bare`, then `uv add` with the project's dependencies, \
+                 then commit pyproject.toml and uv.lock"
+            )
+        );
+
+        std::fs::write(project.join("requirements.txt"), "flask\n").unwrap();
+        assert_eq!(
+            said(LockFor::Build),
+            format!(
+                "{shown} has no uv.lock and no pyproject.toml; Muru installs from a lock and never \
+                 resolves, so run `uv init --bare`, then `uv add -r requirements.txt`, then commit \
+                 pyproject.toml and uv.lock"
+            )
+        );
+        assert_eq!(
+            said(LockFor::Snapshot),
+            format!(
+                "{shown} has no uv.lock and no pyproject.toml, and a snapshot's environment is \
+                 built from a lock: run `uv init --bare`, then `uv add -r requirements.txt` there \
+                 and deploy again"
+            )
+        );
+
+        // A manifest with no [project] table: the dependencies are
+        // declared there first, with Poetry named when it is Poetry's.
+
+        std::fs::write(&manifest, "[tool.poetry]\nname = 'x'\n").unwrap();
+        assert_eq!(Manifest::of(project), Manifest::Undeclared { poetry: true });
+        assert_eq!(
+            said(LockFor::Build),
+            format!(
+                "{shown} has no uv.lock, and its pyproject.toml has no [project] table, whose \
+                 dependencies are what uv installs, and uv reads nothing of Poetry's \
+                 [tool.poetry]; Muru installs from a lock and never resolves, so declare the \
+                 dependencies in [project], then run `uv lock`, then commit pyproject.toml and \
+                 uv.lock"
+            )
+        );
+
+        std::fs::write(&manifest, "[tool.black]\nline-length = 99\n").unwrap();
+        assert_eq!(
+            said(LockFor::Snapshot),
+            format!(
+                "{shown} has no uv.lock, and its pyproject.toml has no [project] table, whose \
+                 dependencies are what uv installs, and a snapshot's environment is built from a \
+                 lock: declare the dependencies in [project], then run `uv lock` there and deploy \
+                 again"
+            )
+        );
+        assert!(empty_lock(project, LockFor::Build).is_some());
+
+        // A project or a workspace: uv lock, and no lock of theirs is
+        // empty.
+
+        for declared in [
+            "[project]\nname = 'x'\n",
+            "[tool.uv.workspace]\nmembers = ['packages/*']\n",
+            "not toml [",
+        ] {
+            std::fs::write(&manifest, declared).unwrap();
+            assert_eq!(Manifest::of(project), Manifest::Declared, "{declared}");
+            assert_eq!(empty_lock(project, LockFor::Build), None, "{declared}");
+        }
+
+        assert_eq!(
+            said(LockFor::Build),
+            format!(
+                "{shown} has no uv.lock; Muru installs from a lock and never resolves, so run \
+                 `uv lock` and commit the file"
+            )
+        );
+        assert_eq!(
+            said(LockFor::Snapshot),
+            format!(
+                "{shown} has no uv.lock, and a snapshot's environment is built from a lock: run \
+                 `uv lock` there and deploy again"
+            )
+        );
     }
 
     #[test]
