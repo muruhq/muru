@@ -166,7 +166,7 @@ muructl daemon start
 ```
 
 ```
-muru: daemon started (pid 23963), serving on http://127.0.0.1:8080, log /Users/you/Library/Logs/muru/daemon.log
+muru: daemon started (pid 23963), serving on http://127.0.0.1:9080, log /Users/you/Library/Logs/muru/daemon.log
 ```
 
 If the daemon is already running, from an earlier tutorial, the `set`
@@ -209,6 +209,7 @@ muructl deploy jobs . --wait-services
 
 ```
 muru: release jobs@r1 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 ```
@@ -224,14 +225,14 @@ A project's service is named with its application, `jobs/worker`. Queue
 two jobs again:
 
 ```
-curl -d 'hello world' http://127.0.0.1:8080/
-curl -d 'under the daemon' http://127.0.0.1:8080/
+curl -d 'hello world' http://127.0.0.1:9080/
+curl -d 'under the daemon' http://127.0.0.1:9080/
 ```
 
 and a few seconds later:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -280,9 +281,9 @@ Queue three jobs, wait a second so the worker has taken the first, and
 deploy:
 
 ```
-curl -d 'first job' http://127.0.0.1:8080/
-curl -d 'second job' http://127.0.0.1:8080/
-curl -d 'third job' http://127.0.0.1:8080/
+curl -d 'first job' http://127.0.0.1:9080/
+curl -d 'second job' http://127.0.0.1:9080/
+curl -d 'third job' http://127.0.0.1:9080/
 sleep 1
 muructl deploy jobs . --wait-services
 ```
@@ -292,12 +293,13 @@ queued job 3
 queued job 4
 queued job 5
 muru: release jobs@r2 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 A few seconds later:
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -345,9 +347,9 @@ switch = "start-first"
 Queue three more jobs and deploy again:
 
 ```
-curl -d 'fourth job' http://127.0.0.1:8080/
-curl -d 'fifth job' http://127.0.0.1:8080/
-curl -d 'sixth job' http://127.0.0.1:8080/
+curl -d 'fourth job' http://127.0.0.1:9080/
+curl -d 'fifth job' http://127.0.0.1:9080/
+curl -d 'sixth job' http://127.0.0.1:9080/
 sleep 1
 muructl deploy jobs . --wait-services
 ```
@@ -357,6 +359,7 @@ queued job 6
 queued job 7
 queued job 8
 muru: release jobs@r3 is ready and serving
+muru: jobs is at http://jobs.localhost:9080/
 ```
 
 ```
@@ -373,7 +376,7 @@ muructl service logs jobs/worker
 ```
 
 ```
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:9080/
 ```
 
 ```
@@ -414,8 +417,9 @@ muructl app remove jobs --data --yes
 muructl daemon stop --shutdown
 ```
 
-With no hosts declared, the daemon serves one application and refuses
-to deploy a second, so the next tutorial starts from an empty daemon.
+The tutorials reach their application at `localhost:9080`, which the
+daemon gives to an application only while it is the one serving, so the
+next tutorial starts from an empty daemon.
 The store and its key stay in the daemon's configuration and state for
 the next time.
 

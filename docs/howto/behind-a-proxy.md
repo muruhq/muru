@@ -81,6 +81,14 @@ pages, the `X-Request-ID` response header and the application's
 From any other peer, or when it is not well formed, the edge makes its
 own.
 
+**The path prefix.** `X-Forwarded-Prefix` is the leading part of the
+path the client asked for, so it is percent-decoded as the path is:
+`/p%20x` gives `SCRIPT_NAME=/p x`, and the ASGI `path` begins with
+`root_path`. A prefix with an encoded slash (`%2F`), a backslash, an
+encoded NUL, a `%` that begins no escape or a `.` or `..` segment is not
+applied. ASGI's `raw_path` has the prefix in front of it as the proxy
+sent it.
+
 **HTTPS.** A request forwarded with `X-Forwarded-Proto: https` counts as
 secure: a virtual host that asks for HTTPS does not redirect it, and the
 application sees `https`.

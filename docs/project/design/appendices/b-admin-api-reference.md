@@ -28,7 +28,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | TrafficPolicy | /v1/routes/{route}/traffic | Get and Update only |
 | Upstream | /v1/upstreams/{upstream} | HTTP upstreams |
 | EdgePool | /v1/edge/pools/{pool} | listeners and processes |
-| Certificate | /v1/certificates/{cert} | stored certificates, ACME state later |
+| Certificate | /v1/certificates/{cert} | the entries of the certificate store and the certificates hosts and listeners name by their files; ACME state later |
 | EventSink | /v1/events/sinks/{sink} | webhook, OTLP, journald and file sinks |
 | Overlay | /v1/overlays/{overlay} | with state: inactive, active, advisory or latched |
 | ClientClass | /v1/client-classes/{class} | ordered rules |
@@ -44,9 +44,10 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | GetConfigSchema | GET /v1/config:schema | JSON Schema |
 | GetEffectiveConfig | GET /v1/apps/{app}/releases/{release}:effective | merged settings with sources |
 | Deploy | POST /v1/apps/{app}:deploy | create a release and apply the default strategy |
-| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing |
+| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing; with `planned_source`, a digest, the plan of a snapshot not yet stored, made from the directory and reported under the stored tree's path (section 9.18) |
+| StoreSource | POST /v1/apps/{app}/sources | client-streaming: a header naming the application, the archive's digest and size, then the archive's bytes; answers with the stored source, or the one already held; with `check`, whether it is held and nothing more (section 8.9) |
+| ListStoredSources | GET /v1/sources | the stored sources, of one application or all, with what each takes on disk and the releases using it |
 | Rollback | POST /v1/apps/{app}:rollback | restore the previous traffic policy |
-| ReloadApp | POST /v1/apps/{app}:reload | new release from the same source |
 | CheckRelease | POST /v1/apps/{app}:check | validate in a throwaway host |
 | PauseRollout, ResumeRollout, PromoteRollout, AbortRollout | POST /v1/apps/{app}/rollouts/{rollout}:pause, :resume, :promote, :abort | rollout control |
 | DrainRelease | POST /v1/apps/{app}/releases/{release}:drain | drain with timeouts |
@@ -70,6 +71,9 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PruneLogs | POST /v1/logs:prune | remove archives by count or age and, when asked, the logs and archives of releases and hosts that no longer exist, or list what would go |
 | TruncateLogs | POST /v1/logs:truncate | cut live logs to their newest bytes at a line boundary, or say what that would free; a running daemon holds the files against rotation while it does |
 | ListLogs | GET /v1/logs | each log with its size, archives and total, and whether its release or host still exists |
+| ListCertificates | GET /v1/certificates | the store's directory, its entries and the certificates hosts and listeners name by their files, each with its names, issuer, chain, validity, kind and what uses it |
+| PutCertificate | PUT /v1/certificates/{cert} | issue the entry for the names given, or store the chain and key given, checked to go together; `localhost` is refused; the edge is given the certificate when a host or listener names the entry |
+| RemoveCertificate | DELETE /v1/certificates/{cert} | remove the entry, refused while a host or listener names it |
 | ListCache | GET /v1/cache | what the daemon's re-creatable data takes and what uses each entry |
 | PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go |
 | ClearCache | POST /v1/cache:clear | remove everything in the daemon's re-creatable data that is not in use, or list it |

@@ -9,11 +9,13 @@ precisely than the status, appears in the access log line as
 
 | Status | Reason | When |
 | --- | --- | --- |
+| 400 | `bad_path` | The request's path has an encoded slash (`%2F`), a backslash, an encoded NUL (`%00`) or a `%` that begins no escape (see [how paths are written and matched](../howto/virtual-hosts.md#how-paths-are-written-and-matched)) |
 | 400 | `malformed` | The request body could not be read: a broken chunked encoding, or the connection failed mid-body |
 | 400 | `upload_malformed` | An [upload route](../howto/uploads.md) received a multipart form it could not parse |
 | 401, 403, 3xx | `auth_denied` | The route's [authentication handler](../howto/auth-subrequests.md) refused or redirected the request; the response is the handler's own, unless a page for `401:auth_denied` or `403:auth_denied` is configured |
 | 404 | `no_route` | The virtual host has no route for the path, or an internal redirect named a route that does not list the redirecting application in `accept_redirects_from` (see the [internal redirects guide](../howto/internal-redirects.md)) |
 | 404 | `not_found` | A [static route](../howto/static-files.md) has no file for the path and nothing to fall back to |
+| 404 | `no_application` | The request named `localhost`, a name under it or a loopback address, and each application the daemon serves is at its own [automatic name](../howto/virtual-hosts.md#automatic-names); the page lists their addresses |
 | 404 | `sendfile_missing` | The file an application named in a [file hint](../howto/file-hints.md#by-path) is not there |
 | 404 | `internal_only` | The route or mount is reachable only through an internal redirect (see the [internal redirects guide](../howto/internal-redirects.md)) |
 | 408 | `client_timeout` | The client paused for longer than the body idle timeout while sending a body |
@@ -25,6 +27,7 @@ precisely than the status, appears in the access log line as
 | 429 | `rate_limited` | A [rate limit](../howto/client-classes.md) of the host or route refused the request, with `Retry-After`, and the RateLimit fields when the limit sends them |
 | 500 | `app_error` | The application raised, or called `start_response` with `exc_info` after output had started. Development mode includes the traceback |
 | 500 | `sendfile_refused` | The application named a file in a [file hint](../howto/file-hints.md#by-path) outside the mount's `sendfile_roots` |
+| 500 | `bad_redirect` | The application redirected internally to a target whose path a request's could not be, as for `bad_path` |
 | 500 | `redirect_loop` | The application redirected internally more than 5 times for one request |
 | 502 | `upstream_failed` | No address of the [HTTP upstream](../howto/upstreams.md) could be reached, or the one that took the request did not answer it, or a WebSocket upgrade was asked of an HTTP/2 upstream |
 | 502 | `worker_crashed` | The worker's connection ended before a response head, or it sent something invalid |

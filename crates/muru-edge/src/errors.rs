@@ -63,6 +63,9 @@ pub struct Problem {
     /// Headers kept from the response the page replaces (section 4.12):
     /// Retry-After, WWW-Authenticate and Allow.
     pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Addresses the built-in page lists under the description, each
+    /// with what it is the address of (section 4.3).
+    pub links: Box<[(String, String)]>,
 }
 
 impl Problem {
@@ -75,6 +78,7 @@ impl Problem {
             detail: None,
             retry_after: None,
             headers: Vec::new(),
+            links: Box::default(),
         }
     }
 }
@@ -643,6 +647,10 @@ fn text(problem: &Problem, title: &str, request_id: &str, detail: Option<&str>) 
         problem.description
     );
 
+    for (name, url) in &problem.links {
+        body.push_str(&format!("{name}: {url}\n"));
+    }
+
     if let Some(detail) = detail {
         body.push('\n');
         body.push_str(detail);
@@ -664,6 +672,21 @@ fn json(problem: &Problem, title: &str, request_id: &str, detail: Option<&str>) 
         json_string(problem.reason),
         json_string(request_id)
     );
+
+    if !problem.links.is_empty() {
+        let links: Vec<String> = problem
+            .links
+            .iter()
+            .map(|(name, url)| {
+                format!(
+                    "{{\"name\":{},\"url\":{}}}",
+                    json_string(name),
+                    json_string(url)
+                )
+            })
+            .collect();
+        body.push_str(&format!(",\"links\":[{}]", links.join(",")));
+    }
 
     if let Some(detail) = detail {
         body.push_str(",\"traceback\":");
@@ -718,11 +741,29 @@ fn html(
         "<main>"
     };
 
+    let links = if problem.links.is_empty() {
+        String::new()
+    } else {
+        let items: String = problem
+            .links
+            .iter()
+            .map(|(name, url)| {
+                format!(
+                    "<li>{}: <a href=\"{}\">{}</a></li>\n",
+                    escape(name),
+                    escape(url),
+                    escape(url)
+                )
+            })
+            .collect();
+        format!("<ul>\n{items}</ul>\n")
+    };
+
     let mut body = format!(
         "<!doctype html>\n<html lang=\"en\"{marker}>\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{status} {title}</title>\n{styles}</head>\n<body>\n{main}\n\
-         <h1><span>{status}</span>{}</h1>\n<p>{}</p>\n\
+         <h1><span>{status}</span>{}</h1>\n<p>{}</p>\n{links}\
          <dl><dt>Reason</dt><dd>{}</dd><dt>Request id</dt><dd>{}</dd></dl>\n",
         escape(title),
         escape(&problem.description),

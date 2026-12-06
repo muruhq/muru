@@ -133,7 +133,7 @@ releases, as during a database outage, does not. Give the URL of
 a listener the edge serves the application's route on:
 
 ```console
-$ muructl rollout canary shop@r2 --probe http://127.0.0.1:8080/health --probe http://127.0.0.1:8080/cart
+$ muructl rollout canary shop@r2 --probe http://127.0.0.1:9080/health --probe http://127.0.0.1:9080/cart
 ```
 
 Probe requests count as requests of their release, as any other request

@@ -27,6 +27,7 @@ pub async fn serve(
     socket: PathBuf,
     handle: Handle,
     shutdown: oneshot::Receiver<()>,
+    mut retained: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
     // Unix socket paths are limited to about a hundred bytes, which a
     // deep runtime directory can exceed (section 13.8 keeps the defaults
@@ -41,10 +42,32 @@ pub async fn serve(
         )
     })?;
     let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
-    let service = AdminServer::new(Service {
+    let service = Service {
         handle,
         applying: Arc::default(),
+    };
+
+    // Issue 1157: the daemon names an application when one of its
+    // releases has taken all its traffic, and its keep_releases is
+    // applied here, one application at a time, as a prune by hand is.
+
+    let retention = Service {
+        handle: service.handle.clone(),
+        applying: service.applying.clone(),
+    };
+
+    tokio::spawn(async move {
+        // Issue 865: what the source store holds that nothing uses is
+        // looked at once, as the daemon starts.
+
+        retention.settle_sources_at_start().await;
+
+        while let Some(app) = retained.recv().await {
+            retention.apply_retention(&app).await;
+        }
     });
+
+    let service = AdminServer::new(service);
 
     // The server stops taking connections when told and finishes the
     // responses in flight, so the answer to a Shutdown call is flushed
@@ -701,16 +724,21 @@ impl Admin for Service {
             .handle
             .store
             .settings_applied(&request.app, true)
-            .unwrap_or(false);
+            .unwrap_or(None);
 
-        let notice = if applied {
-            format!(
+        let notice = match applied.as_deref() {
+            Some("apply") => format!(
                 "applied files last wrote {}'s settings, and state them in full: their next \
                  apply removes what they do not carry",
                 request.app
-            )
-        } else {
-            String::new()
+            ),
+            Some(file) => format!(
+                "the last deploy of {app} read its settings from {file}, which states them in \
+                 full: the next deploy that reads the file removes what it does not carry; \
+                 put the setting in [app.{app}] there to keep it",
+                app = request.app
+            ),
+            None => String::new(),
         };
 
         Ok(Response::new(pb::AppSettings {
@@ -873,11 +901,30 @@ impl Admin for Service {
         let request = request.into_inner();
         self.check_freeze(&request.app, "deploy", request.override_freeze)?;
 
+        if !request.planned_source.is_empty() {
+            return Err(Status::invalid_argument(
+                "planned_source is for the plan of a deploy: a deploy names the source the \
+                 daemon holds as stored_source",
+            ));
+        }
+
+        let file = deploy_file(&request)
+            .map_err(|refusals| Status::invalid_argument(refusals.join("\n")))?;
+
         let info = std::sync::Arc::clone(&self.handle.info);
         let spec = self
-            .resolve_deploy(&request, info.provisioning.clone())
+            .resolve_deploy(&request, file.as_ref(), info.provisioning.clone())
             .await?
             .map_err(Status::invalid_argument)?;
+
+        // Issue 1200: what the file states of the application is written
+        // first, so the release starts with the places and values it
+        // binds.
+
+        if let Some(file) = &file {
+            self.apply_deploy_file(&request, file, &spec).await?;
+        }
+
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         self.handle
@@ -991,7 +1038,11 @@ impl Admin for Service {
         };
 
         if !request.hold
-            && let Some(refusal) = config::second_app_refusal(store, &request.app)
+            && let Some(refusal) = config::second_app_refusal(
+                store,
+                &request.app,
+                crate::local_names::cover_of(&self.handle.info),
+            )
         {
             refusals.push(refusal);
         }
@@ -1011,7 +1062,49 @@ impl Admin for Service {
         let downloads = provisioning.downloads_allowed();
         provisioning.isolation.no_downloads = true;
 
-        let spec = match self.resolve_deploy(&request, provisioning).await? {
+        let file = match deploy_file(&request) {
+            Ok(file) => file,
+            Err(found) => {
+                refusals.extend(found);
+                None
+            }
+        };
+
+        // Issue 1206: the plan of a deploy that would store its source
+        // first is made from the directory the source would be packed
+        // from, and names the directory the release would run from.
+
+        let mut planned_source = None;
+
+        let resolved = self
+            .resolve_deploy(&request, file.as_ref(), provisioning)
+            .await?
+            .and_then(|mut spec| {
+                if request.planned_source.is_empty() {
+                    return Ok(spec);
+                }
+
+                let sources = self
+                    .sources()
+                    .map_err(|status| status.message().to_owned())?;
+                let tree = sources.tree(&request.app, &request.planned_source)?;
+                let held = sources.held(&request.app, &request.planned_source);
+
+                planned_source = Some(match &held {
+                    Some(held) => self.stored_source(held, false),
+                    None => pb::StoredSource {
+                        app: request.app.clone(),
+                        digest: request.planned_source.clone(),
+                        path: tree.display().to_string(),
+                        ..Default::default()
+                    },
+                });
+                spec.source = tree;
+                spec.stored = Some(request.planned_source.clone());
+                Ok(spec)
+            });
+
+        let spec = match resolved {
             Ok(spec) => Some(spec),
             Err(error) => {
                 refusals.push(if downloads && error.contains("uv python install") {
@@ -1022,6 +1115,27 @@ impl Admin for Service {
                 None
             }
         };
+
+        // Issue 1200: what the file would change of the application, and
+        // the application as it would then be, which the rest of the plan
+        // is made against.
+
+        let mut file_changes = Vec::new();
+        let mut after = None;
+
+        if let (Some(file), Some(spec)) = (&file, &spec) {
+            let plan = self.plan_deploy_file(file, &request.app, &id, spec);
+
+            refusals.extend(
+                plan.errors
+                    .iter()
+                    .map(|error| format!("{}: {error}", file.path)),
+            );
+            file_changes = plan.changes.iter().map(change_line).collect();
+            after = Some(config::app_after(app.clone(), &request.app, &plan.changes));
+        }
+
+        let after = after.as_ref();
 
         // Section 13.6: whether the release's memory fits the node's
         // budget, with the retained releases making way.
@@ -1054,7 +1168,7 @@ impl Admin for Service {
 
         let listing = spec
             .as_ref()
-            .map(|spec| release_listing(&request.app, &id, spec, &self.handle))
+            .map(|spec| release_listing_of(&request.app, &id, spec, &self.handle, after))
             .unwrap_or_default();
 
         // Issue 1053: its command lines, as written and as far as a dry
@@ -1065,7 +1179,7 @@ impl Admin for Service {
 
         let commands = spec
             .as_ref()
-            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle))
+            .map(|spec| planned_commands(&request.app, &id, spec, &self.handle, after))
             .unwrap_or_default();
 
         for command in &commands {
@@ -1078,6 +1192,10 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            planned_source,
+            source_notes: Vec::new(),
+            deploy_file: file.map(|file| file.path).unwrap_or_default(),
+            file_changes,
             lowered: spec
                 .as_ref()
                 .map(|spec| {
@@ -1117,7 +1235,7 @@ impl Admin for Service {
                 .unwrap_or_default(),
             env: spec
                 .as_ref()
-                .map(|spec| planned_env(&request.app, &id, spec, &self.handle))
+                .map(|spec| planned_env(&request.app, &id, spec, &self.handle, after))
                 .unwrap_or_default(),
             builds: spec.as_ref().is_some_and(|spec| spec.build.builds),
             serving: app.and_then(|app| app.current).unwrap_or_default(),
@@ -1180,6 +1298,21 @@ impl Admin for Service {
                     let total = measure.total();
                     release.disk_bytes = total.used;
                     release.disk_freed_bytes = total.freed;
+
+                    // Section 8.8: the stored source it runs from is
+                    // part of what it takes, and of what removing it
+                    // gives back when no other release runs from it.
+
+                    if let Some(source) = &mut release.stored_source {
+                        let disk = crate::disk::measure(std::path::Path::new(&source.path))
+                            .map_or(0, |disk| disk.used);
+                        source.disk_bytes = disk;
+                        release.disk_bytes += disk;
+
+                        if source.releases.len() <= 1 {
+                            release.disk_freed_bytes += disk;
+                        }
+                    }
                 }
 
                 releases
@@ -1369,6 +1502,32 @@ impl Admin for Service {
                 .join("; ");
         }
 
+        // Section 8.8: every source the daemon held for it goes, those
+        // no release ever ran from among them.
+
+        if let Ok(sources) = self.sources() {
+            let name = app.name.clone();
+            let held = sources.of(&name);
+
+            let removed = tokio::task::spawn_blocking(move || sources.remove_app(&name))
+                .await
+                .map_err(internal)?;
+
+            match removed {
+                Ok(()) => {
+                    for stored in held {
+                        self.handle.events.emit(
+                            "source.removed",
+                            &app.name,
+                            "notice",
+                            &format!("{}: its application was removed", stored.record.digest),
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!("{error}"),
+            }
+        }
+
         // Issue 688: the output of the application's command runs goes
         // with it, and then its log directory when that is left empty.
 
@@ -1423,7 +1582,7 @@ impl Admin for Service {
         let app = self.handle.store.app(&request.app).map_err(not_found)?;
         let state = self.handle.info.locations.state.path.clone();
         let dirs = crate::places::app_data(&state, &app);
-        let expected = planned_identity(&app.name, &self.handle)
+        let expected = planned_identity(&app.name, &self.handle, None)
             .map_or_else(crate::host::Identity::current_uid, |identity| identity.uid);
 
         // Measuring walks the parts, so it goes on the blocking pool.
@@ -2232,6 +2391,159 @@ impl Admin for Service {
         Ok(Response::new(answer))
     }
 
+    async fn store_source(
+        &self,
+        request: Request<tonic::Streaming<pb::StoreSourceRequest>>,
+    ) -> Result<Response<pb::StoredSource>, Status> {
+        use pb::store_source_request::Part;
+
+        let mut stream = request.into_inner();
+
+        let Some(Part::Header(header)) = stream.message().await?.and_then(|first| first.part)
+        else {
+            return Err(Status::invalid_argument(
+                "the first message of a source's upload names it: the application, the \
+                 archive's digest and its size",
+            ));
+        };
+
+        if !crate::model::valid_name(&header.app) {
+            return Err(Status::invalid_argument(format!(
+                "{:?} is not a valid application name: lowercase letters, digits and hyphens, up to 63 characters",
+                header.app
+            )));
+        }
+
+        let sources = self.sources()?;
+        crate::sources::digest_hex(&header.digest).map_err(Status::invalid_argument)?;
+
+        // A source the daemon holds is not stored again, and one that
+        // is only asked after is not stored at all.
+
+        if let Some(held) = sources.held(&header.app, &header.digest) {
+            sources.touch(&held);
+            return Ok(Response::new(self.stored_source(&held, false)));
+        }
+
+        if header.check {
+            return Ok(Response::new(pb::StoredSource {
+                app: header.app,
+                digest: header.digest,
+                ..Default::default()
+            }));
+        }
+
+        let limit = self
+            .handle
+            .info
+            .max_source_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let refused = |refusal: crate::sources::Refusal| match refusal {
+            crate::sources::Refusal::Invalid(why) => Status::invalid_argument(why),
+            crate::sources::Refusal::TooLarge(why) => Status::resource_exhausted(why),
+            crate::sources::Refusal::Failed(why) => Status::internal(why),
+        };
+
+        // The archive is written, and then unpacked, off the async
+        // workers. An upload that ends early, by a refusal or because
+        // its caller went away, drops what it wrote.
+
+        let mut incoming = {
+            let (app, digest) = (header.app.clone(), header.digest.clone());
+
+            tokio::task::spawn_blocking(move || sources.begin(&app, &digest, header.size, limit))
+                .await
+                .map_err(internal)?
+                .map_err(refused)?
+        };
+
+        while let Some(message) = stream.message().await? {
+            let Some(Part::Chunk(chunk)) = message.part else {
+                return Err(Status::invalid_argument(
+                    "a source's upload has one header, its first message",
+                ));
+            };
+
+            incoming = tokio::task::spawn_blocking(move || {
+                incoming.write(&chunk)?;
+                Ok(incoming)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(refused)?;
+        }
+
+        let packed_from = header.packed_from.clone();
+        let (stored, new) = tokio::task::spawn_blocking(move || incoming.finish(&packed_from))
+            .await
+            .map_err(internal)?
+            .map_err(refused)?;
+
+        if new {
+            self.handle.events.emit(
+                "source.stored",
+                &stored.app,
+                "info",
+                &format!(
+                    "{}: {} file(s), {}{}",
+                    stored.record.digest,
+                    stored.record.files,
+                    muru_config::format_size_approx(stored.record.bytes),
+                    if stored.record.packed_from.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", packed from {}", stored.record.packed_from)
+                    }
+                ),
+            );
+        }
+
+        Ok(Response::new(self.stored_source(&stored, new)))
+    }
+
+    async fn list_stored_sources(
+        &self,
+        request: Request<pb::ListStoredSourcesRequest>,
+    ) -> Result<Response<pb::ListStoredSourcesResponse>, Status> {
+        let request = request.into_inner();
+        let sources = self.sources()?;
+
+        let apps = if request.app.is_empty() {
+            sources.apps()
+        } else {
+            vec![request.app]
+        };
+
+        let mut listed: Vec<pb::StoredSource> = apps
+            .iter()
+            .flat_map(|app| sources.of(app))
+            .map(|stored| self.stored_source(&stored, false))
+            .collect();
+
+        // Walking the trees is done off the async workers.
+
+        let listed = tokio::task::spawn_blocking(move || {
+            for source in &mut listed {
+                source.disk_bytes = crate::disk::measure(std::path::Path::new(&source.path))
+                    .map_or(0, |disk| disk.used);
+            }
+
+            listed
+        })
+        .await
+        .map_err(internal)?;
+
+        Ok(Response::new(pb::ListStoredSourcesResponse {
+            sources: listed,
+            directory: sources.root().display().to_string(),
+            max_size: self
+                .handle
+                .info
+                .max_source_size
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }))
+    }
+
     async fn list_cache(
         &self,
         _: Request<pb::ListCacheRequest>,
@@ -2245,6 +2557,103 @@ impl Admin for Service {
                 .map_err(internal)?;
 
         Ok(Response::new(answer))
+    }
+
+    async fn list_certificates(
+        &self,
+        _: Request<pb::ListCertificatesRequest>,
+    ) -> Result<Response<pb::ListCertificatesResponse>, Status> {
+        let (store, system, uses) = self.certificate_uses()?;
+
+        let answer = tokio::task::spawn_blocking(move || pb::ListCertificatesResponse {
+            directory: store.dir().display().to_string(),
+            certificates: store.list(&uses, system),
+        })
+        .await
+        .map_err(internal)?;
+
+        Ok(Response::new(answer))
+    }
+
+    async fn put_certificate(
+        &self,
+        request: Request<pb::PutCertificateRequest>,
+    ) -> Result<Response<pb::PutCertificateResponse>, Status> {
+        let request = request.into_inner();
+        let (store, system, uses) = self.certificate_uses()?;
+        let name = request.name.clone();
+
+        let authority = tokio::task::spawn_blocking(move || {
+            if request.certificate_pem.is_empty() && request.key_pem.is_empty() {
+                store.create(&request.name, &request.names).map(Some)
+            } else {
+                store
+                    .add(&request.name, &request.certificate_pem, &request.key_pem)
+                    .map(|()| None)
+            }
+        })
+        .await
+        .map_err(internal)?
+        .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+
+        // The edge is given a changed entry as it is a renewed one.
+
+        let mut notes = Vec::new();
+
+        if crate::certs::named_by(&uses, &name).is_some() {
+            let changes = self
+                .refresh_certificates()
+                .await
+                .map_err(Status::unavailable)?;
+
+            if let Some(error) = changes.refused {
+                notes.push(format!("the edge keeps the certificate it had: {error}"));
+            } else if !changes.renewed.is_empty() {
+                notes.push(format!(
+                    "the edge has the certificate of {}",
+                    changes.renewed.join(", ")
+                ));
+            }
+        }
+
+        let (store, _, _) = self.certificate_uses()?;
+
+        let certificate = store
+            .list(&uses, system)
+            .into_iter()
+            .find(|listed| listed.name == name);
+
+        Ok(Response::new(pb::PutCertificateResponse {
+            certificate,
+            authority: match authority {
+                Some(crate::certs::Authority::Mkcert(root)) => root.display().to_string(),
+                _ => String::new(),
+            },
+            notes,
+        }))
+    }
+
+    async fn remove_certificate(
+        &self,
+        request: Request<pb::RemoveCertificateRequest>,
+    ) -> Result<Response<pb::RemoveCertificateResponse>, Status> {
+        let name = request.into_inner().name;
+        let (store, _, uses) = self.certificate_uses()?;
+
+        if let Some(named) = crate::certs::named_by(&uses, &name) {
+            return Err(Status::failed_precondition(format!(
+                "the certificate {name} is named by {named}; name another there first"
+            )));
+        }
+
+        let removed = name.clone();
+
+        tokio::task::spawn_blocking(move || store.remove(&removed))
+            .await
+            .map_err(internal)?
+            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+
+        Ok(Response::new(pb::RemoveCertificateResponse { name }))
     }
 
     async fn prune_cache(
@@ -3283,8 +3692,9 @@ impl Admin for Service {
             .expect("listeners poisoned")
             .clone();
 
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
         let urls: Vec<pb::ApplicationUrl> =
-            crate::urls::for_app(&app, &routes, &hosts, &listeners, name)
+            crate::urls::for_app(&app, &routes, &hosts, &listeners, name, &local)
                 .into_iter()
                 .map(application_url)
                 .collect();
@@ -3311,10 +3721,19 @@ impl Admin for Service {
         let hosts = self.handle.store.hosts().map_err(internal)?;
         let maintenance = self.handle.store.host_maintenance().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
+
+        // Section 4.3: a user daemon's automatic names, after the
+        // declared hosts.
+
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let declared = hosts.len();
         Ok(Response::new(pb::ListHostsResponse {
             hosts: hosts
                 .into_iter()
-                .map(|(name, host)| pb::Host {
+                .chain(local.hosts)
+                .enumerate()
+                .map(|(index, (name, host))| pb::Host {
+                    automatic: index >= declared,
                     deployment: owner_of(&owners, Kind::Host, &name),
                     maintenance: maintenance.iter().any(|(host, _)| *host == name),
                     access_log_format: host.access_log_format.clone().unwrap_or_default(),
@@ -3324,7 +3743,10 @@ impl Admin for Service {
                     names: host.names,
                     listeners: host.listeners,
                     tls: host.tls.is_some(),
-                    certificate: host.tls.map(|tls| tls.certificate).unwrap_or_default(),
+                    certificate: host
+                        .tls
+                        .map(|tls| tls.shown().to_owned())
+                        .unwrap_or_default(),
                     canonical: host.canonical.unwrap_or_default(),
                     https_redirect: host.https_redirect,
                     use_canonical_name: host.use_canonical_name,
@@ -3467,10 +3889,15 @@ impl Admin for Service {
     ) -> Result<Response<pb::ListRoutesResponse>, Status> {
         let routes = self.handle.store.routes().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
+        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let declared = routes.len();
         Ok(Response::new(pb::ListRoutesResponse {
             routes: routes
                 .into_iter()
-                .map(|route| pb::Route {
+                .chain(local.routes)
+                .enumerate()
+                .map(|(index, route)| pb::Route {
+                    automatic: index >= declared,
                     deployment: owner_of(
                         &owners,
                         Kind::Route,
@@ -3849,6 +4276,16 @@ impl Admin for Service {
             );
             layers.extend(config::route_layers(&self.handle.store, &document, &limits));
             layers.extend(named_layers(&document, &self.handle));
+
+            // Issue 1157: the releases kept of each application, with
+            // where the number is set.
+
+            for name in document.app.keys() {
+                if let Some((keep, layer)) = self.keep_releases(name) {
+                    layers.push(format!("{name}: keep_releases = {keep} ({layer})"));
+                }
+            }
+
             (attributions, layers)
         } else {
             (Vec::new(), Vec::new())
@@ -3865,6 +4302,73 @@ impl Admin for Service {
             attributions,
             layers,
         }))
+    }
+}
+
+/// The file a deploy reads beside its source (issue 1200): the
+/// deployment the application belongs to and the application's own
+/// table, which an apply of them alone would write.
+struct DeployFile {
+    /// What the file declares, as an apply takes it.
+    declared: crate::deployments::Declared,
+    /// The application's settings as the file states them, in full.
+    settings: crate::app_settings::AppSettings,
+    /// The file's name, the layer of what it sets.
+    label: String,
+    /// Where the file is.
+    path: String,
+}
+
+/// The file a deploy request carries, checked for what a deploy does not
+/// read; none when it carries no file, and the refusals when the file
+/// cannot be taken.
+fn deploy_file(request: &pb::DeployRequest) -> Result<Option<DeployFile>, Vec<String>> {
+    if request.deploy_file.is_empty() {
+        return Ok(None);
+    }
+
+    let path = if request.deploy_file_path.is_empty() {
+        muru_config::DEPLOY_FILE.to_owned()
+    } else {
+        request.deploy_file_path.clone()
+    };
+
+    let mut document = muru_config::Document::parse(&request.deploy_file)
+        .map_err(|error| vec![format!("{path}: {error}")])?;
+    let refusals = config::deploy_file_refusals(&document, &request.app, &path);
+
+    if !refusals.is_empty() {
+        return Err(refusals);
+    }
+
+    // The file states the application's table in full, so one that
+    // leaves the table out states an empty one.
+
+    let table = document.app.entry(request.app.clone()).or_default();
+    let settings = crate::app_settings::AppSettings::from_table(table)
+        .map_err(|error| vec![format!("{path}: [app.{}]: {error}", request.app)])?;
+    let declared = crate::deployments::fold(vec![document])
+        .map_err(|error| vec![format!("{path}: {error}")])?;
+
+    Ok(Some(DeployFile {
+        declared,
+        settings,
+        label: std::path::Path::new(&path)
+            .file_name()
+            .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+        path,
+    }))
+}
+
+/// A planned change as one line, as a deploy's dry run lists what its
+/// file would change.
+fn change_line(change: &config::Change) -> String {
+    let subject = change.subject();
+
+    if change.detail.is_empty() {
+        format!("{} {subject}", change.action.name())
+    } else {
+        format!("{} {subject}: {}", change.action.name(), change.detail)
     }
 }
 
@@ -3939,14 +4443,25 @@ impl Service {
     async fn resolve_deploy(
         &self,
         request: &pb::DeployRequest,
+        file: Option<&DeployFile>,
         provisioning: crate::provision::Provisioning,
     ) -> Result<Result<ReleaseSpec, String>, Status> {
-        let settings = self
-            .handle
-            .store
-            .app(&request.app)
-            .map(|app| app.settings)
-            .unwrap_or_default();
+        // Issue 1200: a file the deploy reads states the application's
+        // settings in full, so they stand where the application's own
+        // would, and are named as the file's.
+
+        let (settings, layer) = match file {
+            Some(file) => (file.settings.clone(), file.label.clone()),
+            None => (
+                self.handle
+                    .store
+                    .app(&request.app)
+                    .map(|app| app.settings)
+                    .unwrap_or_default(),
+                crate::app_settings::LAYER.to_owned(),
+            ),
+        };
+
         let resolving = request.clone();
         let defined = self
             .handle
@@ -3957,11 +4472,12 @@ impl Service {
             .clone();
 
         tokio::task::spawn_blocking(move || {
-            let spec = crate::app_settings::resolve(
+            let spec = crate::app_settings::resolve_as(
                 &resolving,
                 &settings,
                 &config::Tables::default(),
                 &provisioning,
+                &layer,
             )?;
 
             // Issue 1009: a node may run no services of a project.
@@ -3972,6 +4488,252 @@ impl Service {
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    /// The plan of a deploy's file (issue 1200): what an apply of the
+    /// deployment key and the application's table would change, with the
+    /// release the deploy is about to make counted among the
+    /// application's, so that the file may bind a place the release
+    /// declares and must bind one it needs.
+    fn plan_deploy_file(&self, file: &DeployFile, app: &str, id: &str, spec: &ReleaseSpec) -> Plan {
+        let defined = self
+            .handle
+            .info
+            .defined
+            .read()
+            .expect("defined names poisoned")
+            .clone();
+
+        config::plan_declared_with(
+            &self.handle.store,
+            &file.declared,
+            crate::deployments::Prune::No,
+            false,
+            &defined,
+            &self.handle.info.provisioning,
+            &[(app.to_owned(), id.to_owned(), spec.clone())],
+        )
+    }
+
+    /// Write what a deploy's file states of its application before the
+    /// release is made (issue 1200), as an apply of it would, one apply
+    /// at a time. Refused with what the plan refuses.
+    async fn apply_deploy_file(
+        &self,
+        request: &pb::DeployRequest,
+        file: &DeployFile,
+        spec: &ReleaseSpec,
+    ) -> Result<(), Status> {
+        let applying = self.applying.clone().lock_owned().await;
+        let store = &self.handle.store;
+
+        let id = if request.release.is_empty() {
+            store.next_release_id(&request.app).map_err(internal)?
+        } else {
+            request.release.clone()
+        };
+
+        let plan = self.plan_deploy_file(file, &request.app, &id, spec);
+
+        if !plan.errors.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "{} is refused:\n{}",
+                file.path,
+                plan.errors.join("\n")
+            )));
+        }
+
+        // With nothing to change, the deployment is still recorded.
+
+        if plan.changes.is_empty() {
+            store.set_owners(&plan.owners).map_err(internal)?;
+        } else {
+            let mut report = report_message(&plan);
+            let service = Service {
+                handle: self.handle.clone(),
+                applying: self.applying.clone(),
+            };
+            let deploying = Deploying {
+                remove_data: false,
+                wait: true,
+                retain: crate::daemon::Retention {
+                    lasts: crate::daemon::RETENTION,
+                    workers: None,
+                    slot: true,
+                },
+            };
+
+            // In a task of its own, as an apply's is, so that a client
+            // that goes away does not leave it half written.
+
+            let task = tokio::spawn(async move {
+                let _applying = applying;
+                let mut prepared = Prepared::default();
+
+                if let Err(error) = service.record(&plan, &mut report, &mut prepared) {
+                    service.undo(&mut report, prepared, error).await;
+                    return report;
+                }
+
+                service
+                    .complete(&plan, &mut report, prepared, &deploying, false)
+                    .await;
+                report
+            });
+            let report = task.await.map_err(internal)?;
+
+            if !report.applied {
+                let mut why = report.errors.clone();
+
+                if !report.snapshot_error.is_empty() {
+                    why.push(report.snapshot_error.clone());
+                }
+
+                return Err(Status::failed_precondition(format!(
+                    "{} was not applied:\n{}",
+                    file.path,
+                    why.join("\n")
+                )));
+            }
+        }
+
+        store
+            .mark_settings_deployed(&request.app, &file.path)
+            .map_err(internal)
+    }
+
+    /// The releases kept of an application beside the serving and
+    /// rollback ones (issue 1157), with where the number is set: its own
+    /// `keep_releases`, else the daemon's; none when every release is
+    /// kept.
+    fn keep_releases(&self, app: &str) -> Option<(u32, &'static str)> {
+        let own = self
+            .handle
+            .store
+            .app(app)
+            .ok()
+            .and_then(|record| record.settings.keep_releases);
+
+        own.map(|keep| (keep, crate::app_settings::LAYER))
+            .or_else(|| {
+                self.handle
+                    .info
+                    .keep_releases
+                    .read()
+                    .expect("retention poisoned")
+                    .map(|keep| (keep, "daemon configuration"))
+            })
+    }
+
+    /// Issue 1157: prune the application to its `keep_releases`, as
+    /// `muructl release prune --keep` would, and the logs of the
+    /// releases that are gone with them. What was removed is an event
+    /// with the bytes given back, and a prune that fails is a warning
+    /// event and nothing more.
+    async fn apply_retention(&self, app: &str) {
+        let Some((keep, _)) = self.keep_releases(app) else {
+            return;
+        };
+
+        let pruned = Admin::prune_releases(
+            self,
+            Request::new(pb::PruneReleasesRequest {
+                app: app.to_owned(),
+                keep,
+                force: false,
+                keep_logs: false,
+                dry_run: false,
+            }),
+        )
+        .await
+        .map(Response::into_inner);
+
+        let answer = match pruned {
+            Ok(answer) => answer,
+            Err(status) => {
+                self.handle.events.emit(
+                    "release.retention_failed",
+                    app,
+                    "warning",
+                    &format!(
+                        "keep_releases = {keep} was not applied: {}",
+                        status.message()
+                    ),
+                );
+                return;
+            }
+        };
+
+        let removed: Vec<&str> = answer
+            .removed
+            .iter()
+            .filter(|release| release.error.is_empty())
+            .map(|release| release.id.as_str())
+            .collect();
+        let failed: Vec<String> = answer
+            .removed
+            .iter()
+            .filter(|release| !release.error.is_empty())
+            .map(|release| format!("{}: {}", release.id, release.error))
+            .collect();
+
+        if !failed.is_empty() {
+            self.handle.events.emit(
+                "release.retention_failed",
+                app,
+                "warning",
+                &format!(
+                    "keep_releases = {keep} could not remove {}",
+                    failed.join("; ")
+                ),
+            );
+        }
+
+        if removed.is_empty() {
+            return;
+        }
+
+        // The logs of releases that are gone, these and any removed
+        // before, with their archives.
+
+        let logs = Admin::prune_logs(
+            self,
+            Request::new(pb::PruneLogsRequest {
+                keep: None,
+                older_than_s: 0,
+                orphaned: true,
+                dry_run: false,
+            }),
+        )
+        .await
+        .map(Response::into_inner);
+
+        let logs_freed = match logs {
+            Ok(logs) => logs.freed,
+            Err(status) => {
+                self.handle.events.emit(
+                    "release.retention_failed",
+                    app,
+                    "warning",
+                    &format!(
+                        "the logs of releases that are gone were not removed: {}",
+                        status.message()
+                    ),
+                );
+                0
+            }
+        };
+
+        self.handle.events.emit(
+            "release.retention",
+            app,
+            "notice",
+            &format!(
+                "keep_releases = {keep}: removed {}, freeing {}",
+                removed.join(", "),
+                muru_config::format_size_approx(answer.freed + logs_freed)
+            ),
+        );
     }
 
     /// What the plan's deploys and promotions would do beyond starting
@@ -4402,10 +5164,10 @@ impl Service {
                     ));
                 }
 
-                for (host, why) in changes.kept {
+                for (subject, why) in changes.kept {
                     report
                         .warnings
-                        .push(format!("host {host} keeps its certificate: {why}"));
+                        .push(format!("{subject} keeps its certificate: {why}"));
                 }
             }
             Err(error) => report.warnings.push(error),
@@ -4512,6 +5274,13 @@ impl Service {
             .release(app, id)
             .is_ok_and(|release| release.state.is_running());
 
+        let stored = self
+            .handle
+            .store
+            .release(app, id)
+            .ok()
+            .and_then(|release| release.spec.stored);
+
         let mut outcome = "removed";
 
         if running {
@@ -4539,6 +5308,13 @@ impl Service {
 
         for failure in self.remove_files(app, id, keep_logs).await {
             tracing::warn!("removing a file of {app}@{id} failed: {failure}");
+        }
+
+        // Section 8.8: the stored source it ran from goes with it when
+        // no other release runs from it.
+
+        for failure in self.settle_sources(app, stored.into_iter().collect()).await {
+            tracing::warn!("removing the source of {app}@{id} failed: {failure}");
         }
 
         Ok(outcome.to_owned())
@@ -4604,8 +5380,17 @@ impl Service {
             .map(|item| (item.app.clone(), item.id.clone()))
             .collect();
 
+        // Section 8.8: a stored source goes with the last release that
+        // runs from it, and is counted with that release.
+
+        let sources: Vec<Option<PathBuf>> = self
+            .sources_freed(planned)
+            .into_iter()
+            .map(|freed| freed.map(|(tree, _)| tree))
+            .collect();
+
         let (each, together) = tokio::task::spawn_blocking(move || {
-            removal::measure_releases(&locations, &keys, keep_logs)
+            removal::measure_releases(&locations, &keys, &sources, keep_logs)
         })
         .await
         .map_err(internal)?;
@@ -4647,7 +5432,10 @@ impl Service {
             return Ok(answer);
         }
 
-        for (item, message) in planned.iter().zip(answer.removed.iter_mut()) {
+        let freed = self.sources_freed(&planned);
+        let apps: BTreeSet<&str> = planned.iter().map(|item| item.app.as_str()).collect();
+
+        for ((item, message), freed) in planned.iter().zip(answer.removed.iter_mut()).zip(freed) {
             let (done_tx, done_rx) = oneshot::channel();
             self.handle
                 .commands
@@ -4671,12 +5459,193 @@ impl Service {
                 item.why.event_message(),
             );
 
-            let failures = self.remove_files(&item.app, &item.id, keep_logs).await;
+            let mut failures = self.remove_files(&item.app, &item.id, keep_logs).await;
+
+            if let Some((_, digest)) = freed {
+                failures.extend(self.settle_sources(&item.app, vec![digest]).await);
+            }
+
             message.error = failures.join("; ");
+        }
+
+        // Section 8.8: after each prune, the sources no release has
+        // used within an hour go too.
+
+        for app in apps {
+            for failure in self.settle_sources(app, Vec::new()).await {
+                tracing::warn!("removing an unused source of {app} failed: {failure}");
+            }
         }
 
         settle_freed(&mut answer);
         Ok(answer)
+    }
+
+    /// The daemon's source store (section 8.8).
+    fn sources(&self) -> Result<crate::sources::Sources, Status> {
+        self.handle
+            .info
+            .provisioning
+            .sources
+            .clone()
+            .ok_or_else(|| Status::unimplemented("there is no source store here"))
+    }
+
+    /// A stored source as the API gives it, with the releases that run
+    /// from it and without what it takes on disk, which a caller that
+    /// wants it measures.
+    fn stored_source(&self, stored: &crate::sources::Stored, new: bool) -> pb::StoredSource {
+        stored_source_message(&self.handle.store, stored, new)
+    }
+
+    /// The stored sources the planned removals would leave with no
+    /// release (section 8.8), each beside the last of the planned
+    /// releases that uses it, which is the one it is counted with and
+    /// removed after: the directory, and the digest.
+    fn sources_freed(&self, planned: &[Planned]) -> Vec<Option<(PathBuf, String)>> {
+        let mut freed = vec![None; planned.len()];
+
+        let Ok(sources) = self.sources() else {
+            return freed;
+        };
+
+        let mut apps: Vec<&str> = planned.iter().map(|item| item.app.as_str()).collect();
+        apps.sort_unstable();
+        apps.dedup();
+
+        for app in apps {
+            let releases = self.handle.store.releases(Some(app)).unwrap_or_default();
+            let going = |id: &str| planned.iter().any(|item| item.app == app && item.id == id);
+
+            let staying: BTreeSet<&str> = releases
+                .iter()
+                .filter(|release| !going(&release.id))
+                .filter_map(|release| release.spec.stored.as_deref())
+                .collect();
+
+            // A later planned release that uses the same source takes
+            // it from an earlier one.
+
+            let mut last: BTreeMap<&str, usize> = BTreeMap::new();
+
+            for (index, item) in planned.iter().enumerate() {
+                let stored = releases
+                    .iter()
+                    .find(|release| item.app == app && release.id == item.id)
+                    .and_then(|release| release.spec.stored.as_deref());
+
+                if let Some(digest) = stored.filter(|digest| !staying.contains(digest)) {
+                    last.insert(digest, index);
+                }
+            }
+
+            for (digest, index) in last {
+                if let Ok(tree) = sources.tree(app, digest) {
+                    freed[index] = Some((tree, digest.to_owned()));
+                }
+            }
+        }
+
+        freed
+    }
+
+    /// Remove the stored sources of `app` that no release names
+    /// (section 8.8): those in `released`, which releases just removed
+    /// ran from, at once, and any other once it has gone unused for an
+    /// hour. Each is a `source.removed` event with what it gave back.
+    /// What could not be removed is given, for the caller to report.
+    async fn settle_sources(&self, app: &str, released: Vec<String>) -> Vec<String> {
+        let Ok(sources) = self.sources() else {
+            return Vec::new();
+        };
+
+        let named: Vec<String> = self
+            .handle
+            .store
+            .releases(Some(app))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|release| release.spec.stored)
+            .collect();
+        let app = app.to_owned();
+        let events = self.handle.events.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let held = sources.of(&app);
+            let unused =
+                crate::sources::unused(&held, &named, &released, std::time::SystemTime::now());
+            let mut failures = Vec::new();
+
+            for stored in unused {
+                let digest = &stored.record.digest;
+
+                match sources.remove(&app, digest) {
+                    Ok(bytes) => events.emit(
+                        "source.removed",
+                        &app,
+                        "notice",
+                        &format!(
+                            "{digest}, freeing {}: {}",
+                            muru_config::format_size_approx(bytes),
+                            if released.contains(digest) {
+                                "the last release that ran from it was removed"
+                            } else {
+                                "no release used it within an hour of its upload"
+                            }
+                        ),
+                    ),
+                    Err(error) => failures.push(error),
+                }
+            }
+
+            failures
+        })
+        .await
+        .unwrap_or_else(|error| vec![error.to_string()])
+    }
+
+    /// At start, when no upload can be under way: remove what uploads
+    /// that never finished left, and the sources no release has used
+    /// within an hour.
+    async fn settle_sources_at_start(&self) {
+        let Ok(sources) = self.sources() else {
+            return;
+        };
+
+        let apps = tokio::task::spawn_blocking(move || {
+            sources.clear_incoming();
+            sources.apps()
+        })
+        .await
+        .unwrap_or_default();
+
+        for app in apps {
+            for failure in self.settle_sources(&app, Vec::new()).await {
+                tracing::warn!("removing an unused source of {app} failed: {failure}");
+            }
+        }
+    }
+
+    /// The daemon's certificate store, whether the daemon is the
+    /// system's, and what names a certificate.
+    fn certificate_uses(
+        &self,
+    ) -> Result<(crate::certs::Store, bool, Vec<crate::certs::Use>), Status> {
+        let hosts = self.handle.store.hosts().map_err(internal)?;
+        let info = &self.handle.info;
+
+        let (store, system) = {
+            let defined = info.defined.read().expect("defined poisoned");
+            (defined.certs.clone(), defined.system)
+        };
+
+        let listeners = info
+            .listener_certificates
+            .read()
+            .expect("listener certificates poisoned")
+            .clone();
+
+        Ok((store, system, crate::certs::uses(&hosts, &listeners)))
     }
 
     /// Push a snapshot with the hosts and routes as they now are.
@@ -4689,6 +5658,38 @@ impl Service {
             .map_err(|_| STOPPING.to_owned())?;
 
         done_rx.await.map_err(|_| STOPPING.to_owned())
+    }
+}
+
+/// A stored source as the API gives it: its record, and the releases
+/// of its application that run from it.
+fn stored_source_message(
+    store: &crate::store::Store,
+    stored: &crate::sources::Stored,
+    new: bool,
+) -> pb::StoredSource {
+    let mut releases: Vec<String> = store
+        .releases(Some(&stored.app))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| release.spec.stored.as_deref() == Some(stored.record.digest.as_str()))
+        .map(|release| release.id)
+        .collect();
+    releases.sort_by_key(|id| config::release_order(id));
+
+    pb::StoredSource {
+        app: stored.app.clone(),
+        digest: stored.record.digest.clone(),
+        held: true,
+        stored: new,
+        archive_bytes: stored.record.archive_bytes,
+        files: stored.record.files,
+        bytes: stored.record.bytes,
+        disk_bytes: 0,
+        stored_unix_ms: stored.record.stored_unix_ms,
+        packed_from: stored.record.packed_from.clone(),
+        path: stored.path.display().to_string(),
+        releases,
     }
 }
 
@@ -5260,8 +6261,9 @@ fn planned_env(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> Vec<pb::DeployEnv> {
-    let templates = planned_templates(app, id, spec, handle);
+    let templates = planned_templates(app, id, spec, handle, record);
 
     let mut planned: Vec<pb::DeployEnv> = spec
         .env
@@ -5299,7 +6301,7 @@ fn planned_env(
         .expect("pass_env poisoned")
         .clone();
     let bytecode = spec.http.is_none().then(|| spec.bytecode.effective());
-    let identity = planned_identity(app, handle);
+    let identity = planned_identity(app, handle, record);
     let mut passed: Vec<String> =
         crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity)
             .into_iter()
@@ -5336,15 +6338,16 @@ fn planned_templates(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> BTreeMap<String, Result<String, String>> {
     if spec.env.iter().all(|entry| entry.template.is_none()) {
         return BTreeMap::new();
     }
 
-    let identity = planned_identity(app, handle);
-    let places = crate::places::release_places(
+    let identity = planned_identity(app, handle, record);
+    let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -5406,15 +6409,16 @@ fn planned_commands(
     id: &str,
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
+    record: Option<&crate::model::App>,
 ) -> Vec<pb::PlannedCommand> {
     if spec.http.is_none() && spec.services.is_empty() && spec.commands.is_empty() {
         return Vec::new();
     }
 
-    let identity = planned_identity(app, handle);
-    let places = crate::places::release_places(
+    let identity = planned_identity(app, handle, record);
+    let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -5439,7 +6443,7 @@ fn planned_commands(
         .collect();
 
     env.extend(
-        planned_templates(app, id, spec, handle)
+        planned_templates(app, id, spec, handle, record)
             .into_iter()
             .filter_map(|(name, value)| value.ok().map(|value| (name, value))),
     );
@@ -5481,11 +6485,12 @@ fn planned_commands(
 /// Section 10.9: whom a release of the application would run as, as a
 /// start decides it, without the events a start raises. A user the
 /// system does not have is left to the start to report.
-fn planned_identity(app: &str, handle: &Handle) -> Option<crate::host::Identity> {
-    let named = handle
-        .store
-        .app(app)
-        .ok()
+fn planned_identity(
+    app: &str,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> Option<crate::host::Identity> {
+    let named = planned_record(app, handle, record)
         .and_then(|record| record.user.map(|user| (user, record.group)));
 
     match named {
@@ -5789,14 +6794,36 @@ fn release_listing(
     spec: &crate::model::ReleaseSpec,
     handle: &Handle,
 ) -> crate::places::Listing {
-    crate::places::release_listing(
+    release_listing_of(app, id, spec, handle, None)
+}
+
+/// [`release_listing`] against an application's record as a deploy's
+/// file would leave it (issue 1200), where one is given.
+fn release_listing_of(
+    app: &str,
+    id: &str,
+    spec: &crate::model::ReleaseSpec,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> crate::places::Listing {
+    crate::places::release_listing_of(
         &handle.info.locations.state.path,
-        &handle.store,
+        planned_record(app, handle, record),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
         spec,
     )
+}
+
+/// The application's record a plan is made against: the one given, which
+/// a deploy's file would leave, else the one the daemon has.
+fn planned_record(
+    app: &str,
+    handle: &Handle,
+    record: Option<&crate::model::App>,
+) -> Option<crate::model::App> {
+    record.cloned().or_else(|| handle.store.app(app).ok())
 }
 
 fn release_message(release: Release, handle: &Handle) -> pb::Release {
@@ -5934,7 +6961,17 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         &handle.info.limits.read().expect("limits poisoned"),
     );
 
+    // Section 8.8: the stored source it runs from, when it is one the
+    // store still holds.
+
+    let stored_source = release.spec.stored.as_deref().and_then(|digest| {
+        let sources = handle.info.provisioning.sources.as_ref()?;
+        let stored = sources.held(&release.app, digest)?;
+        Some(stored_source_message(&handle.store, &stored, false))
+    });
+
     pb::Release {
+        stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,
         max_unavailable,

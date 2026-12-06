@@ -199,7 +199,9 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
                 &context.places,
                 &|variable| {
                     format!(
-                        "the command {}: env.{variable} is a secret reference, which a daemon                          resolves; here the variable is given in the environment muructl is                          started with",
+                        "the command {}: env.{variable} is a secret reference, which a daemon \
+                         resolves; here the variable is given in the environment muructl is \
+                         started with",
                         command.name
                     )
                 },
@@ -647,10 +649,7 @@ fn as_serve(
                 vars: serve.vars.clone(),
             })
             .unwrap_or_default(),
-        serve
-            .file
-            .as_ref()
-            .map(|(path, tables)| (path.as_path(), tables)),
+        &serve.files,
         &crate::places::Tables::of_serve_variables(std::env::vars()),
         &crate::places::Tables::default(),
     )?;
@@ -977,7 +976,7 @@ mod tests {
             },
             clean_env: true,
             pass_env: vec!["TZ".to_owned()],
-            file: None,
+            files: Vec::new(),
         };
         let (places, base) = as_serve(dir.path(), &table, &named).expect("serve's way");
         assert_eq!(places.data.unwrap().data, volume.path());

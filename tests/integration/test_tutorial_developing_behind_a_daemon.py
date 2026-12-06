@@ -1,11 +1,12 @@
 """The steps of the detour tutorial, with the tutorial's own code.
 
-docs/tutorials/developing-behind-a-daemon.md includes the release under
-docs/tutorials/code/detour/v1 and the two edits beside it, and this test
-takes the page's steps with them: a deploy, a detour of a copy opened
-and previewed from the project directory, the edit and its reload, the
-traceback, the fix and Ctrl-C, so a change that breaks one fails here
-rather than for a reader.
+docs/tutorials/developing-behind-a-daemon.md includes the project under
+docs/tutorials/code/detour and the two edits beside it, and this test
+takes the page's steps with them: a deploy as a snapshot, a detour of
+the same directory opened and previewed, the edit and its reload while
+the deployed release stays as it was, the traceback, the fix and
+Ctrl-C, a second deploy and a rollback to the first release's code, so
+a change that breaks one fails here rather than for a reader.
 """
 
 from __future__ import annotations
@@ -14,11 +15,14 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
+import pytest
+from support import provisioning as prov
 from support import server as support
-from support.daemon import Daemon, start_daemon, tutorial_site
+from support.daemon import Daemon, start_daemon
 
 CODE = support.ROOT / "docs" / "tutorials" / "code" / "detour"
 
@@ -47,35 +51,66 @@ def wait_for(log: Path, text: str, process: subprocess.Popen[bytes]) -> None:
 
 
 def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
-    site = tutorial_site(tmp_path, CODE)
+    if not prov.uv_available():
+        pytest.skip("uv is needed to lock and build")
+
+    # The project as the page makes it: its files, and a lock. The
+    # network is off limits, so the runtime library comes from a wheel
+    # directory, for the daemon's build and for the detour's.
+
+    site = tmp_path / "welcome"
+    site.mkdir()
+
+    for name in ["app.py", "pyproject.toml", "muru.deploy.toml"]:
+        shutil.copy(CODE / name, site / name)
+
+    subprocess.run(
+        ["uv", "lock", "--offline", "--project", str(site)], check=True, capture_output=True
+    )
+    wheels = prov.build_wheel(tmp_path, prov.muructl_version())
+    offline = {"MURU_OFFLINE": "1", "UV_NO_GROUP": "", "UV_NO_PROGRESS": "1"}
     (tmp_path / "daemon").mkdir()
-    daemon = start_daemon(tmp_path / "daemon", config_extra="[daemon]\ndetours = true\n")
+    daemon = start_daemon(
+        tmp_path / "daemon",
+        config_extra=(
+            f"\n[daemon]\ndetours = true\n\n[tools]\noffline = true\nwheel_dir = '{wheels}'\n"
+        ),
+        env=offline,
+    )
     detour = None
 
-    try:
-        # Deploy the release.
+    def deploy() -> str:
+        """`muructl deploy` in the project, and what it said of the
+        snapshot."""
 
-        daemon.deploy("welcome", site / "v1")
+        return daemon.muructl("deploy", "--python", sys.executable, cwd=site).stderr
+
+    try:
+        # Deploy a snapshot: the page names nothing, since the project
+        # is the current directory and its file asks for the snapshot.
+
+        said = deploy()
+        assert "4 file(s)" in said and ", stored" in said, said
         assert "Served by welcome@r1" in page(daemon)
 
-        # Open a detour of a copy from the project directory, with
-        # --chdir, as the page does, with its files in the daemon's run
-        # directory, as a user's run beside a user daemon has them, so
-        # commands from the project directory find both. The project's
-        # pyproject.toml is the one uv init --bare writes; the checkout's
-        # app names the application, so the command names none.
+        # Open a detour of the same directory, with its files in the
+        # daemon's run directory, as a user's run beside a user daemon
+        # has them, so commands from the project directory find both.
 
-        (site / "pyproject.toml").write_text('[project]\nname = "welcome"\nversion = "0.1.0"\n')
-        work = site / "work"
-        shutil.copytree(site / "v1", work)
-        here = {**os.environ, "MURU_RUN_DIR": str(daemon.run_dir)}
+        here = {
+            **os.environ,
+            **offline,
+            "MURU_RUN_DIR": str(daemon.run_dir),
+            "MURU_WHEEL_DIR": str(wheels),
+            "MURU_CACHE_DIR": str(tmp_path / "cache"),
+        }
         muructl = support.muructl_path()
         assert muructl is not None
         log = tmp_path / "detour.out"
 
         with log.open("wb") as output:
             detour = subprocess.Popen(
-                [str(muructl), "detour", "run", "--chdir", "work", "--toolbar"],
+                [str(muructl), "detour", "run", "--toolbar", "--python", sys.executable],
                 cwd=site,
                 env=here,
                 stdout=output,
@@ -104,12 +139,15 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
         assert 'data-detour="preview"' in previewed
         assert "Served by welcome@r1" in page(daemon)
 
-        # The edit reloads the run, and the detour keeps its release.
+        # The edit reloads the run, and the detour keeps its release. The
+        # deployed release runs its copy, which the edit did not touch.
 
-        shutil.copy(CODE / "named.py", work / "app.py")
+        shutil.copy(CODE / "named.py", site / "app.py")
         wait_for(log, "switched to release r2", detour)
         named = page(daemon, "/?name=Ada", **preview)
         assert "Welcome, Ada" in named and f"Served by welcome@{release}" in named
+        unchanged = page(daemon, "/?name=Ada")
+        assert "<h1>Welcome</h1>" in unchanged and "Served by welcome@r1" in unchanged
 
         # With no name the run's traceback reaches the client; the fix
         # reloads again.
@@ -117,7 +155,7 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
         failed = daemon.request("/", headers={**preview, "Accept": "text/html"})
         assert failed.status == 500
         assert b"KeyError" in failed.body
-        shutil.copy(CODE / "fixed.py", work / "app.py")
+        shutil.copy(CODE / "fixed.py", site / "app.py")
         wait_for(log, "switched to release r3", detour)
         assert "Welcome, visitor" in page(daemon, **preview)
 
@@ -128,6 +166,21 @@ def test_the_developing_behind_a_daemon_tutorial(tmp_path: Path) -> None:
         assert detour.wait(timeout=30) == 0, log.read_text(errors="replace")
         assert "Served by welcome@r1" in page(daemon, **preview)
         assert "no detours are open" in daemon.muructl("detour", "list").stdout
+
+        # The change is deployed as a second snapshot, of the same four
+        # files, and a rollback returns to the first release's code.
+
+        said = deploy()
+        assert "4 file(s)" in said and ", stored" in said, said
+        deployed = page(daemon, "/?name=Ada")
+        assert "Welcome, Ada" in deployed and "Served by welcome@r2" in deployed
+
+        listed = daemon.muructl("release", "list", "welcome").stdout
+        assert listed.count("stored sha256:") == 2, listed
+
+        daemon.muructl("rollback", "welcome")
+        back = page(daemon, "/?name=Ada")
+        assert "<h1>Welcome</h1>" in back and "Served by welcome@r1" in back
     finally:
         if detour is not None and detour.poll() is None:
             detour.kill()

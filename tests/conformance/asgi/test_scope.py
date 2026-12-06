@@ -28,10 +28,10 @@ def test_type_and_versions(server: Server) -> None:
 
 
 def test_path_is_decoded_and_raw_path_is_not(server: Server) -> None:
-    report = scope(server, "/scope%2Fsub%20dir?q=a%20b&x=%C3%A9")
+    report = scope(server, "/scope/s%75b%20dir?q=a%20b&x=%C3%A9")
 
     assert report["path"] == "/scope/sub dir"
-    assert report["raw_path"] == "/scope%2Fsub%20dir"
+    assert report["raw_path"] == "/scope/s%75b%20dir"
     assert report["query_string"] == "q=a%20b&x=%C3%A9"
     assert report["root_path"] == ""
 

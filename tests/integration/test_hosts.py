@@ -138,10 +138,15 @@ app = "factory"
 
 @pytest.fixture
 def daemon(tmp_path: Path) -> Iterator[Daemon]:
-    """A daemon with a plain listener and a TLS listener."""
+    """A daemon with a plain listener and a TLS listener, which answers
+    only the hosts declared."""
 
     plain, secure = support.free_port(), support.free_port()
-    instance = start_daemon(tmp_path, listeners=[(plain, False), (secure, True)])
+    instance = start_daemon(
+        tmp_path,
+        listeners=[(plain, False), (secure, True)],
+        config_extra="\n[daemon]\nlocal_names = false\n",
+    )
 
     try:
         yield instance
@@ -560,3 +565,145 @@ def test_a_restarted_daemon_serves_on_the_listeners_its_file_names(tmp_path: Pat
     finally:
         if first.process.poll() is None:
             first.stop()
+
+
+def test_a_certificate_is_named_as_an_entry_of_the_store(tmp_path: Path) -> None:
+    """Issue 1195: a listener's and a host's `tls` name entries of the
+    daemon's certificate store. A user daemon's listener naming
+    `certs:localhost` serves the development certificate, which carries
+    each application's automatic names, so HTTPS works with no host
+    declared."""
+
+    plain, secure = support.free_port(), support.free_port()
+    caroot = tmp_path / "caroot"
+    caroot.mkdir()
+    daemon = start_daemon(
+        tmp_path,
+        listeners=[(plain, False), (secure, "certs:localhost")],
+        env={"CAROOT": str(caroot)},
+    )
+    store = tmp_path / "state" / "certs"
+    issued = store / "localhost.pem"
+
+    try:
+        # One application and nothing declared: its own name is covered,
+        # and so is a name under it.
+
+        daemon.deploy("shop", SHOP)
+
+        for name in ("shop.localhost", "api.shop.localhost", "localhost"):
+            answered = daemon.request("/", host=name, port=secure, cafile=issued)
+            assert answered.status == 200, name
+
+        opened = daemon.muructl("open", "shop", "--print").stdout.strip()
+        assert opened == f"https://shop.localhost:{secure}/", opened
+
+        # A second application's names are added, and the edge is given
+        # the certificate that carries them.
+
+        daemon.deploy("blog", FACTORY)
+        assert daemon.request("/", host="blog.localhost", port=secure, cafile=issued).status == 200
+        assert daemon.request("/", host="shop.localhost", port=secure, cafile=issued).status == 200
+        assert "certificate.issued" in daemon.events()
+
+        # A host names an entry too, and its certificate is served for
+        # its names in place of the listener's.
+
+        cert, _ = certificate(store, "shop-test", "shop.test")
+        config = tmp_path / "hosts.toml"
+        config.write_text(
+            '[host.shop]\nnames = ["shop.test"]\ntls = "certs:shop-test"\n\n'
+            '[[route]]\nhost = "shop"\napp = "shop"\n'
+        )
+        assert apply(daemon, config).returncode == 0
+        assert daemon.request("/", host="shop.test", port=secure, cafile=cert).status == 200
+        assert daemon.request("/", host="blog.localhost", port=secure, cafile=issued).status == 200
+
+        # The reference is shown and exported as it was given.
+
+        listed = json.loads(daemon.muructl("host", "list", "--json").stdout)["hosts"]
+        assert {host["name"]: host.get("certificate") for host in listed}["shop"] == (
+            "certs:shop-test"
+        )
+        assert 'tls = "certs:shop-test"' in daemon.muructl("deployment", "export").stdout
+
+        # An entry that is not there is refused, as a missing file is.
+
+        config.write_text('[host.shop]\nnames = ["shop.test"]\ntls = "certs:missing"\n')
+        refused = apply(daemon, config)
+        assert refused.returncode == 1, refused.stdout
+        assert "has no certificate missing" in refused.stdout, refused.stdout
+
+        # Issue 1196: muructl cert works on the daemon's store. The list
+        # says what each certificate is and what names it; a pair put
+        # in the directory by hand counts as added.
+
+        def listed_certificates() -> dict[str, dict[str, Any]]:
+            answer = json.loads(daemon.muructl("cert", "list", "--json").stdout)
+            assert answer["directory"] == str(store)
+            return {entry["name"]: entry for entry in answer["certificates"]}
+
+        entries = listed_certificates()
+        assert entries["localhost"]["kind"] == "managed"
+        assert entries["localhost"]["used_by"] == [f"listener 127.0.0.1:{secure}", "muructl run"]
+        assert "blog.localhost" in entries["localhost"]["names"]
+        assert entries["shop-test"]["kind"] == "added"
+        assert entries["shop-test"]["used_by"] == ["host shop"]
+
+        refused = daemon.muructl("cert", "remove", "shop-test", check=False)
+        assert refused.returncode == 1
+        assert "is named by host shop" in refused.stderr, refused.stderr
+        reserved = daemon.muructl("cert", "create", "localhost", "--name", "a.test", check=False)
+        assert reserved.returncode == 1
+
+        # An entry is created, named by a host, and created again with
+        # another name, which the edge is given as a renewed certificate.
+
+        created = daemon.muructl("cert", "create", "blog-test", "--name", "blog.test")
+        assert created.returncode == 0, created.stderr
+        assert "self-signed" in created.stdout, created.stdout
+        config.write_text(
+            '[host.blog]\nnames = ["blog.test", "www.blog.test"]\ntls = "certs:blog-test"\n\n'
+            '[[route]]\nhost = "blog"\napp = "blog"\n'
+        )
+        assert apply(daemon, config).returncode == 0
+        again = daemon.muructl(
+            "cert", "create", "blog-test", "--name", "blog.test", "--name", "www.blog.test"
+        )
+        assert again.returncode == 0, again.stderr
+        assert "the edge has the certificate of blog" in again.stdout, again.stdout
+        blog = store / "blog-test.pem"
+        assert daemon.request("/", host="www.blog.test", port=secure, cafile=blog).status == 200
+
+        shown = daemon.muructl("cert", "show", "blog-test").stdout
+        assert "kind         created" in shown, shown
+        assert "used by      host blog" in shown, shown
+
+        # A created entry is not added over, and one nothing names goes.
+
+        over = daemon.muructl(
+            "cert",
+            "add",
+            "blog-test",
+            "--certificate",
+            str(blog),
+            "--key",
+            str(store / "blog-test-key.pem"),
+            check=False,
+        )
+        assert over.returncode == 1, over.stdout
+        added = daemon.muructl(
+            "cert",
+            "add",
+            "copy",
+            "--certificate",
+            str(blog),
+            "--key",
+            str(store / "blog-test-key.pem"),
+        )
+        assert added.returncode == 0, added.stderr
+        assert listed_certificates()["copy"]["kind"] == "added"
+        assert daemon.muructl("cert", "remove", "copy").returncode == 0
+        assert "copy" not in listed_certificates()
+    finally:
+        daemon.stop()

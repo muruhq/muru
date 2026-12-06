@@ -123,11 +123,18 @@ pub struct Choice {
     pub host: String,
     /// How it was chosen.
     pub why: String,
+    /// A name a run was given with `--host`, which stays ahead of the
+    /// `.localhost` names.
+    #[serde(skip)]
+    pub given: bool,
 }
 
 /// A run's or a serve's URLs from its record: https first when it has a
-/// TLS listener, each under its `--host` names and then `localhost`, or
-/// the address, for a loopback or wildcard bind.
+/// TLS listener, each under its `--host` names, then its application's
+/// own name, `APP.localhost`, and then `localhost` for a loopback or
+/// wildcard bind, or the address for any other. Cookies are kept by
+/// host name and not by port, so the application's own name keeps one
+/// project's from the next.
 pub fn record_choices(record: &Record) -> Vec<Choice> {
     let mut listeners: Vec<&registry::Listener> = record.listeners.iter().collect();
     listeners.sort_by_key(|listener| !listener.tls);
@@ -143,18 +150,30 @@ pub fn record_choices(record: &Record) -> Vec<Choice> {
         };
 
         let scheme = if listener.tls { "https" } else { "http" };
-        let mut names: Vec<(String, String)> = record
+        let mut names: Vec<(String, String, bool)> = record
             .names
             .iter()
-            .map(|name| (name.clone(), format!("the run's --host name {name}")))
+            .map(|name| (name.clone(), format!("the run's --host name {name}"), true))
             .collect();
+        let address = muru_controller::urls::address_name(bound);
+
+        if let Some(app) = record.app.as_deref().filter(|_| address == "localhost") {
+            let own = format!("{app}.localhost");
+
+            if !record.names.contains(&own) {
+                names.push((own, format!("the application's name, {app}"), false));
+            }
+        }
+
         names.push((
-            muru_controller::urls::address_name(bound),
+            address,
             format!("the {} listener {bound}", listener.name),
+            false,
         ));
 
-        for (name, why) in names {
+        for (name, why, given) in names {
             choices.push(Choice {
+                given,
                 url: muru_controller::urls::url(scheme, &name, bound.port(), "/"),
                 scheme: scheme.to_owned(),
                 name,
@@ -182,6 +201,7 @@ fn daemon_choices(answer: pb::ApplicationUrlsResponse) -> Vec<Choice> {
             route: url.route,
             host: url.host,
             why: url.why,
+            given: false,
         })
         .collect()
 }
@@ -225,6 +245,13 @@ fn resolve(name: &str) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
+/// The address `muructl open` would open of those a daemon gives for
+/// an application, or none when none is reached from this machine.
+pub fn address_here(answer: pb::ApplicationUrlsResponse) -> Option<String> {
+    let (kept, _) = reachable_here(daemon_choices(answer), false);
+    kept.into_iter().next().map(|choice| choice.url)
+}
+
 /// The choices kept for this machine, as `reachable` keeps them, with
 /// the names resolved by the system's resolver.
 pub fn reachable_here(choices: Vec<Choice>, any_name: bool) -> (Vec<Choice>, Vec<String>) {
@@ -232,7 +259,7 @@ pub fn reachable_here(choices: Vec<Choice>, any_name: bool) -> (Vec<Choice>, Vec
 }
 
 /// The choices kept for this machine, with the names left out and why;
-/// `.localhost` names first.
+/// a run's `--host` names and `.localhost` names first.
 pub fn reachable(
     choices: Vec<Choice>,
     any_name: bool,
@@ -257,7 +284,7 @@ pub fn reachable(
         }
     }
 
-    kept.sort_by_key(|choice| !choice.name.ends_with(".localhost"));
+    kept.sort_by_key(|choice| !choice.given && !choice.name.ends_with(".localhost"));
     (kept, left)
 }
 
@@ -705,6 +732,28 @@ mod tests {
 
         let ipv6 = record_choices(&run(&[], &[("[2001:db8::1]:8080", false)]));
         assert_eq!(ipv6[0].url, "http://[2001:db8::1]:8080/");
+
+        // The application's own name comes after a --host name and
+        // before localhost, and stays there among those kept; an
+        // address others reach has no such name.
+
+        let mut named = run(&["here.test"], &[("127.0.0.1:8080", false)]);
+        named.app = Some("shop".to_owned());
+        let (kept, _) = reachable(record_choices(&named), true, &|_| Vec::new());
+        let urls: Vec<&str> = kept.iter().map(|choice| choice.url.as_str()).collect();
+
+        assert_eq!(
+            urls,
+            [
+                "http://here.test:8080/",
+                "http://shop.localhost:8080/",
+                "http://localhost:8080/",
+            ]
+        );
+
+        let mut elsewhere = run(&[], &[("192.0.2.1:8080", false)]);
+        elsewhere.app = Some("shop".to_owned());
+        assert_eq!(record_choices(&elsewhere).len(), 1);
     }
 
     #[test]
@@ -724,6 +773,7 @@ mod tests {
             route: String::new(),
             host: String::new(),
             why: String::new(),
+            given: false,
         };
 
         let (kept, left) = reachable(

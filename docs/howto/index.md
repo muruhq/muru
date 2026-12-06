@@ -11,6 +11,11 @@ Recipes for specific tasks, assuming you already know the basics. The
   and the event loop.
 - [Starlette and FastAPI](starlette-and-fastapi.md): serving either
   framework's ASGI application.
+- [Developing locally with Muru](local-development.md): the
+  recommended way to work on your own machine: `muructl run` and
+  detours for development, a user daemon that holds finished work as
+  snapshots, the names and ports they use, certificates, and which file
+  each command reads.
 - [Settings for muructl run](run-settings.md): every setting of a
   development run, from flags or the project's `[tool.muru]` table.
 - [Develop behind a local daemon with a detour](detours.md): a
@@ -20,6 +25,9 @@ Recipes for specific tasks, assuming you already know the basics. The
   environment Muru builds with uv, and the runtime library.
 - [HTTPS in development](https.md): HTTPS and HTTP/2 with a local
   certificate.
+- [Managing certificates](certificates.md): the certificate store,
+  what is served and when it expires, and certificates for names of
+  your own.
 - [Mounts](mounts.md): several WSGI and ASGI entrypoints in one release,
   by path.
 - [Handing requests between WSGI and ASGI](handoff.md): choosing the
@@ -184,10 +192,12 @@ Recipes for specific tasks, assuming you already know the basics. The
 flask-and-django
 asgi
 starlette-and-fastapi
+local-development
 run-settings
 detours
 interpreters
 https
+certificates
 mounts
 handoff
 grpc

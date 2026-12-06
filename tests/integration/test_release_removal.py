@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -248,5 +249,56 @@ def test_app_remove_drains_and_goes_only_once_no_route_sends_traffic(tmp_path: P
         assert "shop@r1" in events and "shop@r2" in events and "release.removed" in events
 
         assert daemon.muructl("app", "remove", "shop", "--yes", check=False).returncode != 0
+    finally:
+        daemon.stop()
+
+
+def kept_ids(daemon: Daemon) -> list[str]:
+    """The ids of shop's releases, oldest first."""
+
+    return sorted(row["release"].split("@")[1] for row in daemon.releases("shop"))
+
+
+def wait_for_kept(daemon: Daemon, expected: list[str]) -> None:
+    """Wait until shop has exactly the releases `expected`."""
+
+    deadline = time.monotonic() + 30
+
+    while kept_ids(daemon) != expected:
+        assert time.monotonic() < deadline, (kept_ids(daemon), daemon.muructl("events").stdout)
+        time.sleep(0.2)
+
+
+def test_the_daemon_keeps_a_set_number_of_releases(tmp_path: Path) -> None:
+    # Issue 1157: the node's keep_releases is applied after a release
+    # takes the traffic, and an application's own stands over it.
+
+    daemon = start_daemon(tmp_path, config_extra="[daemon]\nkeep_releases = 1\n")
+    logs = tmp_path / "logs" / "apps" / "shop"
+
+    try:
+        for _ in range(4):
+            daemon.deploy("shop", SHOP, "--processes", "1", "--retain", "0")
+
+        # r4 serves and r3 is what a rollback restores; one more is kept.
+
+        wait_for_kept(daemon, ["r2", "r3", "r4"])
+        assert not (logs / "r1.log").exists(), "a pruned release's log goes with it"
+
+        events = daemon.muructl("events").stdout
+        assert "release.retention" in events, events
+        assert "keep_releases = 1: removed r1, freeing" in events, events
+
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "shop: keep_releases = 1 (daemon configuration)" in effective, effective
+
+        # The application's own number, set as its other settings are.
+
+        daemon.muructl("app", "set", "shop", "--keep-releases", "0")
+        daemon.deploy("shop", SHOP, "--processes", "1", "--retain", "0")
+        wait_for_kept(daemon, ["r4", "r5"])
+
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "shop: keep_releases = 0 (the application)" in effective, effective
     finally:
         daemon.stop()

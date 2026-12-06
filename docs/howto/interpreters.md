@@ -86,9 +86,8 @@ as `uv`, is looked up on `PATH`.
 
 `muructl run` is a build, then a serve. A project with a `uv.lock` and no
 `.venv` is built on the first run, with `uv sync --frozen` into its own
-`.venv`, asking for the build with the GIL when the project's
-`.python-version` names a version alone, and uv's lines show on the
-terminal:
+`.venv`, asking for the build with the GIL when the project's request
+names a version alone, and uv's lines show on the terminal:
 
 ```
 muru: no environment for this project, building .venv with uv sync --frozen --python 3.13+gil
@@ -97,8 +96,45 @@ muru: Installed 14 packages in 120ms
 ```
 
 So a fresh clone followed by `muructl run` works. Muru installs from the
-lock and never resolves; a project without a lock is told to run
-`uv lock`. Building needs `pyproject.toml`, `uv.lock` and uv.
+lock and never resolves; a project without a lock is told how to make
+one. Building needs `pyproject.toml`, `uv.lock` and uv.
+
+Every build chooses its Python the same way: `muructl run`'s,
+`muructl build`, the build on a change while running, and the daemon's
+for a release of workers or a managed server. It takes `--python`, else
+`python` in `[tool.muru]`, else `.python-version`, else
+`requires-python`, and a request that names no build gets the build with
+the GIL, so a project that asks for nothing free-threaded is never built
+on a free-threaded Python because it is the newest on the machine.
+`requires-python` chooses only for an environment that is made: a
+`.venv` that meets it is kept, whatever newer Python the machine has,
+and one that does not is made again on the Python it asks for.
+
+uv locks the dependencies that the `[project]` table of `pyproject.toml`
+declares. A project that lists its dependencies elsewhere is brought to
+a lock first, and the files it ends with, `pyproject.toml` and
+`uv.lock`, are committed:
+
+- A project with a `requirements.txt` and no `pyproject.toml`:
+
+  ```
+  uv init --bare
+  uv add -r requirements.txt
+  ```
+
+  `uv init --bare` writes a `pyproject.toml` with an empty `[project]`
+  table, and `uv add` puts each requirement in it and writes the lock.
+  A project with neither file names its dependencies to `uv add`
+  instead.
+
+- A project managed by Poetry, whose `pyproject.toml` has a
+  `[tool.poetry]` table and no `[project]` table: uv reads nothing of
+  Poetry's table, so the dependencies are declared in `[project]` before
+  `uv lock` is run.
+
+A `pyproject.toml` with neither a `[project]` table nor a
+`[tool.uv.workspace]` table gives a lock that installs nothing, so Muru
+refuses to build from it, wherever it builds, and says what to declare.
 
 An environment that exists is used as it is, however stale, so an
 experiment you installed by hand is never undone by a server start. When

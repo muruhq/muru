@@ -48,6 +48,7 @@ pub mod link;
 pub mod metrics;
 pub mod occasions;
 pub mod panels;
+pub mod paths;
 pub mod preview;
 pub mod proxy;
 pub mod ratelimit;
@@ -1747,6 +1748,13 @@ async fn serve<I>(
             let routing = shared.pools.current();
             let (mut parts, body) = request.into_parts();
 
+            // Section 4.5: the path is compared decoded, so it is brought
+            // to its canonical spelling before anything looks at it, and
+            // one that decoding would change the segments of is refused
+            // once the request has a record to be refused in.
+
+            let mut refused = paths::arrive(&mut parts).err().map(paths::refused);
+
             // Section 4.21: the daemon's edge tells a detour's run how each
             // request reached it, in a header only it sets. The header is
             // taken off before anything looks at the request, and believed
@@ -2023,6 +2031,10 @@ async fn serve<I>(
                     connection_request: arrival.position,
                     detour: None,
                 };
+
+                if let Some(problem) = refused.take() {
+                    break link::reject(&parts, &context, problem);
+                }
 
                 // Section 4.15: a client's own request draws from the
                 // host's and the route's rate limits, then meets the
@@ -2325,14 +2337,37 @@ async fn serve<I>(
                         link::Handled::Response(link::reject(&parts, &context, problem))
                     }
                     (None, routing::Decision::Misdirected) => {
+                        // Section 4.3: a loopback name no application
+                        // has is shown the names they do have.
+
+                        let asked = parts
+                            .uri
+                            .authority()
+                            .map(|authority| authority.as_str())
+                            .or_else(|| {
+                                parts
+                                    .headers
+                                    .get(http::header::HOST)
+                                    .and_then(|value| value.to_str().ok())
+                            })
+                            .and_then(|value| value.parse::<http::uri::Authority>().ok());
+                        let listing = routing.local_listing(
+                            local,
+                            host.as_deref(),
+                            context.scheme,
+                            asked.and_then(|authority| authority.port_u16()),
+                        );
+
                         link::Handled::Response(link::reject(
                             &parts,
                             &context,
-                            errors::Problem::new(
-                                StatusCode::MISDIRECTED_REQUEST,
-                                "misdirected",
-                                "No virtual host answers to that name on this listener.",
-                            ),
+                            listing.unwrap_or_else(|| {
+                                errors::Problem::new(
+                                    StatusCode::MISDIRECTED_REQUEST,
+                                    "misdirected",
+                                    "No virtual host answers to that name on this listener.",
+                                )
+                            }),
                         ))
                     }
                     (None, routing::Decision::NoHost) => link::Handled::Response(link::reject(
@@ -2511,10 +2546,10 @@ async fn serve<I>(
                                     parts.method = Method::GET;
                                 }
 
-                                parts.uri = handler
-                                    .path
-                                    .parse()
-                                    .unwrap_or_else(|_| Uri::from_static("/"));
+                                if paths::retarget(&mut parts, &handler.path).is_err() {
+                                    parts.uri = Uri::from_static("/");
+                                }
+
                                 parts.headers.remove(EXPECT);
                                 parts.headers.remove(CONTENT_LENGTH);
                                 parts.headers.remove(http::header::CONTENT_TYPE);
@@ -2581,10 +2616,14 @@ async fn serve<I>(
                     parts.method = Method::GET;
                 }
 
-                parts.uri = redirect
-                    .target
-                    .parse()
-                    .unwrap_or_else(|_| Uri::from_static("/"));
+                // Section 4.5: the target is routed as a client's path
+                // is, decoded, and one that cannot be is refused when the
+                // sub-request comes round.
+
+                if paths::retarget(&mut parts, &redirect.target).is_err() {
+                    refused = Some(paths::redirect_refused());
+                }
+
                 parts.headers.remove(EXPECT);
 
                 if preserve {
@@ -2993,17 +3032,26 @@ pub(crate) fn request_head(
     // PATH_INFO (ASGI root_path and path) come out as the client sent
     // them; the mount's path joins it as SCRIPT_NAME (section 6.7).
 
+    let received = paths::received(parts);
+
     let raw_path = match &context.prefix {
-        Some(prefix) => Bytes::from(format!("{prefix}{}", parts.uri.path())),
-        None => Bytes::copy_from_slice(parts.uri.path().as_bytes()),
+        Some(prefix) => Bytes::from(format!("{prefix}{received}")),
+        None => Bytes::copy_from_slice(received.as_bytes()),
     };
 
     // Section 4.5: what the route strips is the application's mount
-    // point, between the proxy's prefix and the mount's path.
+    // point, between the proxy's prefix and the mount's path. The three
+    // are in the canonical spelling, whose decoded bytes are the leading
+    // part of the decoded path, and the worker decodes them as it does
+    // the path.
+
+    let prefix = context.prefix.as_deref().unwrap_or_default();
 
     let script_name = format!(
         "{}{}{}",
-        context.prefix.as_deref().unwrap_or_default(),
+        muru_common::paths::canonical(prefix)
+            .as_deref()
+            .unwrap_or(prefix),
         context.stripped,
         context.mount_path
     );

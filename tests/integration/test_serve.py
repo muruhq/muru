@@ -608,8 +608,28 @@ def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path
     stopped = run("serve", "--chdir", str(project), "--config", str(settings), "--print-config")
     said = stopped.stdout + stopped.stderr
     assert stopped.returncode != 0, said
-    assert "entrypoint is not a key of the file muructl serve --config names" in said, said
+    assert "entrypoint is not a key of a serve file" in said, said
     assert "belong in the project's pyproject.toml or muru.toml" in said, said
+
+    # Issue 1199: muru.serve.toml beside the project is the image's,
+    # read with nothing naming it, by serve and by a command that takes
+    # its way; the named file is read over it, and serve says that it
+    # does not read the muru.local.toml it finds.
+
+    image = project / "muru.serve.toml"
+    image.write_text(f"[serve]\nprocesses = 3\nthreads = 5\n\n[places]\nreports = '{mounted}'\n")
+    alone = run("command", "run", "where", "--as", "serve", *where, MURU_RUN_DIR=str(empty))
+    assert (alone.returncode, alone.stdout) == (0, f"{mounted}\n"), alone.stderr
+
+    settings.write_text(f"[serve]\nthreads = 7\n\n[places]\nreports = '{outside}'\n")
+    printed = run("serve", "--chdir", str(project), "--config", str(settings), "--print-config")
+    assert printed.returncode == 0, printed.stderr
+    report = printed.stdout
+    assert f"# The settings of {image} are read over them." in report, report
+    assert f"# The settings of {settings} are read over those." in report, report
+    assert f"# [serve] in {image}" in report, report
+    assert f"# [serve] in {settings}" in report, report
+    assert "muru.local.toml is not read by muructl serve" in report, report
 
 
 def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:

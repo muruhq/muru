@@ -2,7 +2,7 @@
 
 # Applied files
 
-The keys of the files `muructl apply` reads, which say what the daemon serves: applications and their releases, hosts, routes, upstreams, services and overlays, with the client classes, rate limits and conditions that belong to them. A file of this kind kept beside a project's code is named `muru.deploy.toml`, since `muru.toml` there is the project's settings, which have other keys. A table of the daemon's own configuration here, such as `[[listener]]` or `[limits]`, is refused. A client class, rate limit or condition may not have the name of one the daemon's own file defines. A relative path is taken from the file's directory, except a release's own static directories and error pages, which are taken from its source directory; apply sends the daemon the absolute paths.
+The keys of the files `muructl apply` reads, which say what the daemon serves: applications and their releases, hosts, routes, upstreams, services and overlays, with the client classes, rate limits and conditions that belong to them. A file of this kind kept beside a project's code is named `muru.deploy.toml`, since `muru.toml` there is the project's settings, which have other keys. `muructl deploy` reads a file of that name in its source directory: the `deployment` key and the `[app.NAME]` table of the application it deploys, and it refuses one that holds a release table, another application's table, hosts or routes. A table of the daemon's own configuration here, such as `[[listener]]` or `[limits]`, is refused. A client class, rate limit or condition may not have the name of one the daemon's own file defines. A relative path is taken from the file's directory, except a release's own static directories and error pages, which are taken from its source directory; apply sends the daemon the absolute paths.
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/deployment.schema.json`.
 
@@ -20,6 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-deployment-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
 | `route` | array of tables, {ref}`[[route]] <config-deployment-route>` |  | Routes, in the order written. |
 | `service` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services by name: commands the daemon keeps running. |
+| `snapshot` | boolean | `false` | Whether `muructl deploy` deploys a snapshot of the source: the project's files packed as `muructl source pack` packs them and stored by the daemon, which the release runs from, in place of the source directory itself. `--snapshot` and `--no-snapshot` say so for one deploy. A key of the `muru.deploy.toml` that `muructl deploy` reads alone; `muructl apply` does nothing with it. |
 | `upstream` | table of tables, {ref}`[upstream.NAME] <config-deployment-upstream-name>` |  | HTTP upstreams by name. |
 
 (config-deployment-app-name)=
@@ -35,6 +36,7 @@ An application's table and its releases.
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
 | `group` | string | the user's primary group | The group, else the user's primary group. |
+| `keep_releases` | integer | the daemon's keep_releases, else every release is kept | How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. |
 | `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release. |
 | `max_lifetime` | string | the source's, else never | How long a worker lives before it is replaced, for every release, over the source's. |
 | `max_requests` | integer | the source's, else never | Requests a worker serves before it is replaced, for every release, over the source's. |
@@ -212,7 +214,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the release's `source`, and `media:SUBDIR` from the media part. |
 | `services` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves, in place of the source's own. |
-| `source` | string |  | The source directory. A relative path is taken from the file's directory. Required by `muructl apply` for a `workers` release. |
+| `source` | string or table, {ref}`[app.NAME.release.ID.source] <config-deployment-app-name-release-id-source>` |  | The source: a directory, where a relative path is taken from the file's directory, or `{ stored = "sha256:..." }`, a source the daemon holds for the application, by its digest. Required by `muructl apply` for a `workers` release. |
 | `static` | array of tables, {ref}`[[app.NAME.release.ID.static]] <config-deployment-app-name-release-id-static>` |  | The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`. |
 | `stop_signal` | string | the profile's, `TERM` | The signal that stops an `http` release's instance gracefully: TERM, INT, QUIT, HUP, USR1, USR2 or WINCH. Required by the generic profile; the other profiles know their server's. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
@@ -461,6 +463,15 @@ The same keys apply at `[app.NAME.release.ID.groups.NAME.scaling]`.
 | `scale_out_window` | string | `"5s"` | How long a scale-out condition must hold. |
 | `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. |
 
+(config-deployment-app-name-release-id-source)=
+## `[app.NAME.release.ID.source]`
+
+A source the daemon holds for the application.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `stored` | string | required | Its digest, as `sha256:` and 64 hexadecimal digits: what `muructl source pack` reports of the archive it was stored from. |
+
 (config-deployment-app-name-release-id-static)=
 ## `[[app.NAME.release.ID.static]]`
 
@@ -611,7 +622,7 @@ A virtual host, the `[host.NAME]` table.
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the host's requests before anything is asked to serve them. A route's own are applied after them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the host's requests. A route's own are applied after them. |
 | `slow` | string | `slow` in `[logs]` | How slow a request is to be written under `access_log = "errors"`. |
-| `tls` | table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate and key, for TLS listeners. |
+| `tls` | string or table, {ref}`[host.NAME.tls] <config-deployment-host-name-tls>` |  | Its certificate, for TLS listeners: `"certs:NAME"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files. |
 | `use_canonical_name` | boolean | `false` | Give the application the canonical name as SERVER_NAME rather than the name matched. |
 
 (config-deployment-host-name-compression)=
@@ -697,7 +708,7 @@ The same keys apply at `[route.response_headers]`, `[overlay.NAME.routes.NAME.re
 (config-deployment-host-name-tls)=
 ## `[host.NAME.tls]`
 
-A virtual host's certificate chain and private key, as PEM files.
+A certificate chain and private key, as PEM files.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -881,7 +892,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
 | `mode` | string |  | The site mode passed to the application as muru.mode, for example read-only. |
 | `name` | string |  | A name for the route, unique among routes, by which overlays change it. |
-| `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. |
+| `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to the route's requests, after the host's. |
 | `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |

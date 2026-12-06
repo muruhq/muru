@@ -8,7 +8,7 @@ refused, with its line.
 | File | Where it is | Page |
 | --- | --- | --- |
 | The daemon's configuration | `/etc/muru/muru.toml` for the system daemon; for a user's, `~/.config/muru/muru.toml` on Linux or `~/Library/Application Support/muru/muru.toml` on macOS (see [the daemon](../../howto/daemon.md)) | [The daemon's configuration](daemon.md) |
-| Applied files | Any file `muructl apply` is given; `muru.deploy.toml` when it is kept beside a project's code | [Applied files](deployment.md) |
+| Applied files | Any file `muructl apply` is given; `muru.deploy.toml` when it is kept beside a project's code, where `muructl deploy` reads the application's own table of it | [Applied files](deployment.md) |
 | The project's settings | `[tool.muru]` in the project's `pyproject.toml`, or the same keys at the top of a `muru.toml` beside it | [Project](project.md) |
 | A developer's own settings | `muru.local.toml` beside the project | [muru.local.toml](local.md) |
 | One deployment's settings | The file `muructl serve --config` or `MURU_SERVE_CONFIG` names | [The serve file](serve.md) |

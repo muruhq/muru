@@ -444,8 +444,10 @@ pub struct Plan {
 
 /// The refusal for making `app` serve while other applications do and no
 /// host is declared to choose between them (section 4.3), or none.
-pub fn second_app_refusal(store: &Store, app: &str) -> Option<String> {
-    if !store.hosts().unwrap_or_default().is_empty() {
+/// Where every listener answers the automatic names (`local_names`),
+/// each application is reached at its own and nothing is refused.
+pub fn second_app_refusal(store: &Store, app: &str, local_names: bool) -> Option<String> {
+    if local_names || !store.hosts().unwrap_or_default().is_empty() {
         return None;
     }
 
@@ -475,7 +477,11 @@ fn serving_apps(store: &Store) -> BTreeSet<String> {
 /// applications serving with no host declared and is what brings that
 /// about, whether by serving another application or removing the last
 /// host; one that leaves such a state as it found it is not refused.
-fn apply_no_host_refusal(store: &Store, changes: &[Change]) -> Option<String> {
+fn apply_no_host_refusal(store: &Store, changes: &[Change], local_names: bool) -> Option<String> {
+    if local_names {
+        return None;
+    }
+
     let before = serving_apps(store);
     let hosts_before: BTreeSet<String> = store
         .hosts()
@@ -557,6 +563,150 @@ fn no_host_refusal(apps: &BTreeSet<String>, added: Option<&str>) -> String {
     format!("{why}\n\n{}", example.join("\n"))
 }
 
+/// Why `muructl deploy` does not take the file beside the source as it
+/// is (issue 1200): the file may hold the `deployment` key and the table
+/// of the application being deployed, with no release of its own, and
+/// nothing else. Each line says what is refused and what to use.
+pub fn deploy_file_refusals(document: &Document, app: &str, file: &str) -> Vec<String> {
+    let mut refusals = Vec::new();
+
+    for table in document.daemon_tables() {
+        refusals.push(format!(
+            "{file}: {table} is part of the daemon's own configuration: put it in the daemon's \
+             configuration file and run muructl daemon reload"
+        ));
+    }
+
+    for (name, table) in &document.app {
+        if name != app {
+            refusals.push(format!(
+                "{file}: [app.{name}] is the table of another application than {app}, the one \
+                 being deployed: muructl deploy reads the table of its own application alone; \
+                 deploy {name} from its own project, or apply the file with muructl apply -f"
+            ));
+            continue;
+        }
+
+        if !table.release.is_empty() || table.serving.is_some() {
+            refusals.push(format!(
+                "{file}: [app.{name}] declares releases ({}): muructl deploy makes its own \
+                 release, and an apply of the file with --prune would remove every release a \
+                 deploy made, since the file does not declare them; apply the file with muructl \
+                 apply -f, or take the release tables out of it",
+                if table.release.is_empty() {
+                    "its serving key".to_owned()
+                } else {
+                    table
+                        .release
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+    }
+
+    let others = [
+        ("hosts ([host.NAME])", !document.host.is_empty()),
+        ("routes ([[route]])", !document.route.is_empty()),
+        ("upstreams ([upstream.NAME])", !document.upstream.is_empty()),
+        ("services ([service.NAME])", !document.service.is_empty()),
+        ("overlays ([overlay.NAME])", !document.overlay.is_empty()),
+        (
+            "client classes ([[client_class]])",
+            !document.client_class.is_empty(),
+        ),
+        (
+            "rate limits ([rate_limit.NAME])",
+            !document.rate_limit.is_empty(),
+        ),
+        (
+            "conditions ([condition.NAME])",
+            !document.condition.is_empty(),
+        ),
+    ];
+
+    for (what, _) in others.iter().filter(|(_, present)| *present) {
+        refusals.push(format!(
+            "{file}: {what} are not read by muructl deploy, which could not say when to remove \
+             them: apply the file with muructl apply -f, or keep them in a file of their own"
+        ));
+    }
+
+    refusals
+}
+
+/// The application's record as the changes of a plan would leave it
+/// (issue 1200), for a deploy's dry run to resolve the release against
+/// what its file binds and sets before anything is written.
+pub fn app_after(
+    stored: Option<crate::model::App>,
+    name: &str,
+    changes: &[Change],
+) -> crate::model::App {
+    let mut record = stored.unwrap_or_else(|| crate::model::App {
+        name: name.to_owned(),
+        current: None,
+        previous: None,
+        serving_origin: None,
+        created_unix_ms: 0,
+        resource_version: 0,
+        user: None,
+        group: None,
+        umask: None,
+        priority: 0,
+        access_log: crate::model::AccessLogSpec::default(),
+        data_dir: None,
+        media_dir: None,
+        uploads_dir: None,
+        places: BTreeMap::new(),
+        vars: BTreeMap::new(),
+        settings: crate::app_settings::AppSettings::default(),
+    });
+
+    for change in changes {
+        match &change.action {
+            Action::SetAppIdentity {
+                app,
+                user,
+                group,
+                umask,
+            } if app == name => {
+                record.user.clone_from(user);
+                record.group.clone_from(group);
+                record.umask.clone_from(umask);
+            }
+            Action::SetAppPriority { app, priority } if app == name => {
+                record.priority = *priority;
+            }
+            Action::SetAppData {
+                app,
+                data_dir,
+                media_dir,
+                uploads_dir,
+            } if app == name => {
+                record.data_dir.clone_from(data_dir);
+                record.media_dir.clone_from(media_dir);
+                record.uploads_dir.clone_from(uploads_dir);
+            }
+            Action::SetAppPlaces { app, places } if app == name => {
+                record.places.clone_from(places);
+            }
+            Action::SetAppVars { app, vars } if app == name => record.vars.clone_from(vars),
+            Action::SetAppAccessLog { app, access_log } if app == name => {
+                record.access_log = access_log.clone();
+            }
+            Action::SetAppSettings { app, settings } if app == name => {
+                record.settings = (**settings).clone();
+            }
+            _ => {}
+        }
+    }
+
+    record
+}
+
 /// Compare a document with desired state. Creates and deploys come
 /// first, application by application with releases in id order; hosts
 /// and routes follow, then the promotions `serving` asks for, so a split
@@ -601,6 +751,26 @@ pub fn plan_declared(
     hold: bool,
     defined: &Defined,
     provisioning: &crate::provision::Provisioning,
+) -> Plan {
+    plan_declared_with(store, declared, prune, hold, defined, provisioning, &[])
+}
+
+/// A release a deploy is about to make, which the plan of the file the
+/// deploy reads counts among the application's releases (issue 1200):
+/// the application, the release's id and what it runs.
+pub type Pending = (String, String, ReleaseSpec);
+
+/// [`plan_declared`] with the releases about to be made beside what the
+/// files declare: a place or a var a pending release declares may be
+/// bound, and one it needs must be.
+pub fn plan_declared_with(
+    store: &Store,
+    declared: &crate::deployments::Declared,
+    prune: crate::deployments::Prune,
+    hold: bool,
+    defined: &Defined,
+    provisioning: &crate::provision::Provisioning,
+    pending: &[Pending],
 ) -> Plan {
     let document = &declared.document;
     let mut plan = Plan {
@@ -694,6 +864,7 @@ pub fn plan_declared(
             services: defined.services,
             places: &defined.places,
             vars: &defined.vars,
+            pending,
         };
         promotions.extend(plan_app(
             store,
@@ -723,7 +894,7 @@ pub fn plan_declared(
         }
     }
 
-    plan_hosts(store, document, &defined.rate_limits, &mut plan);
+    plan_hosts(store, document, defined, &mut plan);
     plan_upstreams(store, document, &defined.places, &mut plan);
     plan_services(store, document, defined.services, &mut plan);
     plan_routes(store, document, defined, &mut plan);
@@ -742,7 +913,7 @@ pub fn plan_declared(
     let dangling = crate::references::left_naming_removed(store, declared, &plan);
     plan.errors.extend(dangling);
 
-    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes) {
+    if let Some(refusal) = apply_no_host_refusal(store, &plan.changes, defined.local_names) {
         plan.errors.push(refusal);
     }
 
@@ -761,6 +932,8 @@ struct Applying<'a> {
     places: &'a BTreeMap<String, muru_config::places::Named>,
     /// The names of its machine-wide named values (issue 1042).
     vars: &'a BTreeSet<String>,
+    /// The releases a deploy is about to make (issue 1200).
+    pending: &'a [Pending],
 }
 
 /// Issue 1054: the releases of `app` that run and take a change to its
@@ -1118,7 +1291,16 @@ fn plan_app(
         // Section 9.9: a managed HTTP release runs its command in cwd,
         // which stands in for the source directory.
 
-        let Some(source) = table.cwd.as_ref().or(table.source.as_ref()) else {
+        // Section 8.8: a source the daemon holds stands for the
+        // directory, which the resolution finds in the store.
+
+        let directory = table
+            .cwd
+            .as_deref()
+            .or_else(|| table.source.as_ref().and_then(muru_config::Source::dir));
+        let stored = table.source.as_ref().and_then(muru_config::Source::stored);
+
+        let Some(source) = directory.or(stored.map(|_| "")) else {
             plan.errors
                 .push(format!("{name}@{id} has no source directory"));
             continue;
@@ -1159,7 +1341,14 @@ fn plan_app(
         .into_iter()
         .map(|release| (release.id, release.spec))
         .collect();
-    let releases: Vec<&(String, ReleaseSpec)> = kept.iter().chain(&deploys).collect();
+    let pending: Vec<(String, ReleaseSpec)> = applying
+        .pending
+        .iter()
+        .filter(|(app, _, _)| app == name)
+        .map(|(_, id, spec)| (id.clone(), spec.clone()))
+        .collect();
+    let releases: Vec<&(String, ReleaseSpec)> =
+        kept.iter().chain(&deploys).chain(&pending).collect();
     let specs: Vec<&ReleaseSpec> = releases.iter().map(|(_, spec)| spec).collect();
 
     // The same holds for a var the table sets (issue 1042), and the
@@ -1479,6 +1668,16 @@ pub struct Defined {
     pub places: BTreeMap<String, muru_config::places::Named>,
     /// The names of the machine-wide named values (issue 1042).
     pub vars: BTreeSet<String>,
+    /// Whether every listener answers the automatic names of a user
+    /// daemon (section 4.3), so several applications may serve with no
+    /// host declared.
+    pub local_names: bool,
+    /// The daemon's certificate store (section 4.3), whose entries a
+    /// host's `tls` may name.
+    pub certs: crate::certs::Store,
+    /// Whether the daemon is the system's, which does not issue the
+    /// development certificate.
+    pub system: bool,
 }
 
 /// The refusal of a release that declares services on a node that
@@ -1781,7 +1980,8 @@ fn plan_budget(document: &Document, defined: &Defined, plan: &mut Plan) {
 /// The changes the document's hosts imply (section 4.3): names are
 /// checked, duplicates refused and certificates read, so a bad host
 /// never reaches the edge.
-fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: &mut Plan) {
+fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut Plan) {
+    let rate_limits = &defined.rate_limits[..];
     let stored: BTreeMap<String, VirtualHost> =
         store.hosts().unwrap_or_default().into_iter().collect();
     let mut seen_names: BTreeMap<String, String> = BTreeMap::new();
@@ -1953,10 +2153,23 @@ fn plan_hosts(store: &Store, document: &Document, rate_limits: &[String], plan: 
             defaults += 1;
         }
 
+        // A store entry is checked as files are; the development
+        // certificate is issued when the host is first served.
+
         if let Some(tls) = &host.tls {
-            let loaded =
-                muru_edge::tls::load_pem_files(Path::new(&tls.certificate), Path::new(&tls.key))
-                    .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key));
+            let loaded = defined
+                .certs
+                .files(tls, defined.system)
+                .map_err(anyhow::Error::msg)
+                .and_then(|(chain, key)| {
+                    if tls.is_managed() {
+                        return Ok(());
+                    }
+
+                    muru_edge::tls::load_pem_files(&chain, &key)
+                        .and_then(|(chain, key)| muru_edge::tls::certified_key(chain, key))
+                        .map(|_| ())
+                });
 
             if let Err(error) = loaded {
                 plan.errors.push(format!("host {name}: {error:#}"));
@@ -2057,6 +2270,14 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
         if !route.path.starts_with('/') {
             plan.errors.push(format!(
                 "route {} {}: the path must start with /",
+                route.host, route.path
+            ));
+            valid = false;
+        }
+
+        if let Err(error) = muru_common::paths::check_text(&route.path) {
+            plan.errors.push(format!(
+                "route {} {}: the path {error}",
                 route.host, route.path
             ));
             valid = false;
@@ -4055,6 +4276,11 @@ pub fn check_groups_and_mounts(
             ));
         }
 
+        for path in &group.paths {
+            muru_common::paths::check_text(path)
+                .map_err(|error| format!("worker group {name}: {error}"))?;
+        }
+
         if group.processes == Some(0) {
             return Err(format!("worker group {name} has no processes"));
         }
@@ -4121,6 +4347,9 @@ pub fn check_groups_and_mounts(
                 mount.path
             ));
         }
+
+        muru_common::paths::check_text(&mount.path)
+            .map_err(|error| format!("mount {name}: {error}"))?;
 
         if mount.entrypoint.is_empty() || !mount.entrypoint.contains(':') {
             return Err(format!(
@@ -4413,9 +4642,41 @@ pub fn resolve_spec(
 ) -> Result<ReleaseSpec, String> {
     let metadata = muru_config::check_metadata(&request.metadata)?;
 
+    // Section 8.8: a source the daemon holds is resolved as the
+    // directory it was unpacked into, and the release records its digest.
+
+    if request.stored_source.is_empty() {
+        return Ok(ReleaseSpec {
+            metadata,
+            ..resolve_settings(request, tables, provisioning)?
+        });
+    }
+
+    if !request.source.is_empty() {
+        return Err(format!(
+            "a release is given a source directory or a stored source, not both: {} and {}",
+            request.source, request.stored_source
+        ));
+    }
+
+    let Some(sources) = &provisioning.sources else {
+        return Err(format!(
+            "there is no source store here to hold {}: a stored source is a daemon's",
+            request.stored_source
+        ));
+    };
+
+    let stored = sources.named(&request.app, &request.stored_source)?;
+    let resolving = pb::DeployRequest {
+        source: stored.path.display().to_string(),
+        stored_source: String::new(),
+        ..request.clone()
+    };
+
     Ok(ReleaseSpec {
         metadata,
-        ..resolve_settings(request, tables, provisioning)?
+        stored: Some(stored.record.digest),
+        ..resolve_settings(&resolving, tables, provisioning)?
     })
 }
 
@@ -4446,13 +4707,13 @@ fn resolve_settings(
 
     // Section 9.9: the request's keys checked against its kind; a
     // managed HTTP release has a command instead of an entrypoint and
-    // takes nothing from a [tool.muru] table.
+    // takes nothing from a [tool.muru] table but its build table.
 
     let kind_table = kind_table_from(request)?;
     muru_config::check_release_kind(&kind_table)?;
 
     if kind_table.kind == Some(muru_config::ReleaseKind::Http) {
-        return resolve_http_spec(request, &kind_table, source, tables);
+        return resolve_http_spec(request, &kind_table, source, tables, provisioning);
     }
 
     let table = muru_config::load_project(&source)
@@ -5114,6 +5375,7 @@ fn resolve_settings(
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        stored: None,
         places: table.places.clone(),
         vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
@@ -5616,7 +5878,9 @@ fn resolve_build(
 
     if builds && provisioning.active && provisioning.uv.is_none() {
         return Err(format!(
-            "{} has a uv.lock and no .venv, so the release needs an environment built, and uv was              not found (tools.uv, MURU_UV, beside muructl, PATH); install uv, or deploy a source              with its environment built",
+            "{} has a uv.lock and no .venv, so the release needs an environment built, and uv was \
+             not found (tools.uv, MURU_UV, beside muructl, PATH); install uv, or deploy a source \
+             with its environment built",
             source.display()
         ));
     }
@@ -5690,25 +5954,31 @@ fn resolve_interpreter(
         isolation: &provisioning.isolation,
     };
 
-    // A request the node cannot satisfy is installed when downloads are
-    // allowed (section 8.1), then resolved again; otherwise it fails
-    // naming the install command.
+    let resolved = installing(provisioning, || muru_provision::resolve(&inputs))?;
+    let interpreter = crate::model::Interpreter::from_resolved(&resolved);
+    Ok((resolved.python, Some(interpreter)))
+}
 
-    let resolved = match muru_provision::resolve(&inputs) {
-        Ok(resolved) => resolved,
+/// Section 8.1: run `attempt`, a resolution, and when it fails on a
+/// request the node cannot satisfy, install the request where downloads
+/// are allowed and run it again; otherwise it fails naming the install
+/// command.
+fn installing<T>(
+    provisioning: &crate::provision::Provisioning,
+    attempt: impl Fn() -> Result<T, muru_provision::ResolveError>,
+) -> Result<T, String> {
+    match attempt() {
+        Ok(found) => Ok(found),
         Err(muru_provision::ResolveError::NotFound { request, .. })
             if provisioning.downloads_allowed() && provisioning.uv.is_some() =>
         {
             let uv = provisioning.uv.as_ref().expect("uv is present");
             uv.python_install(&request, &provisioning.isolation)
                 .map_err(|error| format!("installing Python {request}: {error}"))?;
-            muru_provision::resolve(&inputs).map_err(|error| error.to_string())?
+            attempt().map_err(|error| error.to_string())
         }
-        Err(error) => return Err(error.to_string()),
-    };
-
-    let interpreter = crate::model::Interpreter::from_resolved(&resolved);
-    Ok((resolved.python, Some(interpreter)))
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Section 3.3: where each of a release's settings comes from, by the
@@ -6736,7 +7006,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         restart,
         liveness,
         stop_signal: (!request.stop_signal.is_empty()).then(|| request.stop_signal.clone()),
-        source: Some(request.source.clone()),
+        source: Some(request.source.clone().into()),
         entrypoint: request.entrypoint.clone(),
         interface: parse_optional(&request.interface)?,
         reflection: request.reflection,
@@ -6824,13 +7094,15 @@ pub(crate) fn format_ms(ms: u64) -> String {
 
 /// Section 9.9: a managed HTTP release's spec from a request already
 /// checked against its kind: the command, the server, how it binds and
-/// is probed, the environment and the error tables, with the worker
-/// settings left at their defaults, unused.
+/// is probed, its environment built or found, the environment variables
+/// and the error tables, with the worker settings left at their
+/// defaults, unused.
 fn resolve_http_spec(
     request: &pb::DeployRequest,
     table: &muru_config::Release,
     source: PathBuf,
     tables: &Tables<'_>,
+    provisioning: &crate::provision::Provisioning,
 ) -> Result<ReleaseSpec, String> {
     let readiness_timeout_ms = request
         .readiness_timeout_ms
@@ -6890,12 +7162,18 @@ fn resolve_http_spec(
     let requests = tables.requests.unwrap_or_default().to_vec();
     crate::requests::messages(&requests)?;
 
+    // Issue 1215: the server runs on an environment as a release of
+    // workers does, chosen from the build table and the source alone.
+
+    let (python, build) = server_interpreter(request, &source, provisioning)?;
+
     // A managed server's release reads no project table, so it declares
     // no places: those it names are bound by its application's table or
     // are the daemon's machine-wide ones (issue 1030).
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        stored: None,
         requests,
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
@@ -6906,7 +7184,7 @@ fn resolve_http_spec(
         source,
         entrypoint: String::new(),
         interface: muru_config::Interface::Auto,
-        python: PathBuf::new(),
+        python,
         processes: 0,
         initial_processes: None,
         threads: 0,
@@ -6981,11 +7259,57 @@ fn resolve_http_spec(
             layers
         }),
         interpreter: None,
-        build: crate::model::BuildSpec::default(),
+        build,
         bytecode: crate::model::BytecodeSpec::default(),
         commands: Vec::new(),
         services: resolve_services(tables.services.unwrap_or(&BTreeMap::new()))?,
     })
+}
+
+/// Issue 1215: a managed HTTP server's interpreter and build, chosen as
+/// a release of workers' are but stopping at an environment: the
+/// source's .venv, or one built from its uv.lock when the build settings
+/// say so (by default when there is a lock and no .venv), else none. The
+/// build settings are the flags' or a declared release's over the
+/// project's `[tool.muru.build]` table, as for workers. A built
+/// environment is built on the Python a release of workers' would be
+/// (issue 1218), from the source's `.python-version` or
+/// `requires-python`, with the build with the GIL asked for when the
+/// request names no build, installed where downloads are allowed, else
+/// `python3` on PATH; a server takes no `--python` or `python` key. It
+/// is not probed, since no Muru workers run on it. With no environment
+/// the path is left empty, since the server brings its own command.
+fn server_interpreter(
+    request: &pb::DeployRequest,
+    source: &Path,
+    provisioning: &crate::provision::Provisioning,
+) -> Result<(PathBuf, crate::model::BuildSpec), String> {
+    let table = muru_config::load_project(source)
+        .map_err(|error| error.to_string())?
+        .map(|(_, table)| table)
+        .unwrap_or_default();
+    let build = resolve_build(request, &table, source, provisioning)?;
+    let venv = source.join(".venv").join("bin").join("python");
+
+    let python = if build.builds && provisioning.active {
+        let inputs = muru_provision::Inputs {
+            mode: muru_provision::Mode::Daemon,
+            flag: None,
+            table: None,
+            project: source,
+            always: true,
+            uv: provisioning.uv.as_ref(),
+            isolation: &provisioning.isolation,
+        };
+
+        installing(provisioning, || muru_provision::locate(&inputs))?.0
+    } else if !build.builds && venv.is_file() {
+        venv
+    } else {
+        PathBuf::new()
+    };
+
+    Ok((python, build))
 }
 
 /// Sections 7.2 and 7.4: check a release's scaling tables, its own and
@@ -7363,11 +7687,21 @@ pub fn env_spec_from_table(
 /// A declared release as the deploy request it stands for.
 fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequest {
     pb::DeployRequest {
+        deploy_file: String::new(),
+        deploy_file_path: String::new(),
         initial_processes: None,
         group_initial_processes: BTreeMap::new(),
         metadata: table.metadata.clone(),
         app: app.to_owned(),
         source: source.to_owned(),
+        planned_source: String::new(),
+        stored_source: table
+            .source
+            .as_ref()
+            .and_then(muru_config::Source::stored)
+            .filter(|_| source.is_empty())
+            .unwrap_or_default()
+            .to_owned(),
         override_freeze: false,
         static_dirs: Vec::new(),
         retain_workers: None,
@@ -7579,6 +7913,17 @@ fn duration_field(text: Option<&String>) -> Option<u64> {
         .map(|duration| duration.as_millis() as u64)
 }
 
+/// A recorded spec's source as a table names it: the stored source it
+/// runs from, by its digest, else its directory.
+fn source_of(spec: &ReleaseSpec) -> Option<muru_config::Source> {
+    Some(match &spec.stored {
+        Some(digest) => muru_config::Source::Stored(muru_config::StoredSource {
+            stored: digest.clone(),
+        }),
+        None => spec.source.display().to_string().into(),
+    })
+}
+
 /// A recorded spec as the table that declares it, every key written so
 /// the file means the same thing without the source's [tool.muru].
 fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
@@ -7590,7 +7935,11 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             kind: Some(muru_config::ReleaseKind::Http),
             profile: Some(http.profile),
             command: http.command.clone(),
-            cwd: Some(spec.source.display().to_string()),
+            cwd: spec
+                .stored
+                .is_none()
+                .then(|| spec.source.display().to_string()),
+            source: source_of(spec).filter(|_| spec.stored.is_some()),
             bind: Some(http.bind),
             instances: Some(http.instances),
             readiness: Some(muru_config::Readiness {
@@ -7631,7 +7980,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         instances: None,
         readiness: None,
         stop_signal: None,
-        source: Some(spec.source.display().to_string()),
+        source: source_of(spec),
         entrypoint: spec.entrypoint.clone(),
         interface: Some(spec.interface),
         reflection: spec.reflection.then_some(true),
@@ -7640,8 +7989,14 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         factory: spec.factory.map(|_| true),
         factory_phase: spec.factory,
         python: Some(spec.python.display().to_string()),
-        build: None,
-        bytecode: None,
+        build: Some(muru_config::Build {
+            when: Some(spec.build.when),
+            extras: spec.build.extras.clone(),
+            groups: spec.build.groups.clone(),
+            source_builds: Some(spec.build.source_builds),
+            compile_bytecode: Some(spec.build.compile_bytecode),
+        }),
+        bytecode: Some(spec.bytecode.mode),
         processes: Some(spec.processes as usize),
         threads: Some(spec.threads as usize),
         sync_threads: Some(spec.sync_threads as usize),
@@ -8530,7 +8885,7 @@ fn describe_mounts(mounts: &[MountSpec]) -> String {
 }
 
 /// Generated ids in numeric order (r2 before r10), then any other id.
-fn release_order(id: &str) -> (u8, u64, String) {
+pub(crate) fn release_order(id: &str) -> (u8, u64, String) {
     match id
         .strip_prefix('r')
         .and_then(|rest| rest.parse::<u64>().ok())
@@ -9463,6 +9818,26 @@ mod tests {
         assert!(same.errors.is_empty(), "{:?}", same.errors);
         assert!(same.changes.is_empty(), "{:?}", same.changes);
         assert_eq!(same.unchanged, 1);
+
+        // An export writes the build keys the release was made with, so
+        // the exported file applies with nothing to change (issue 1208).
+
+        store.set_app_releases("shop", Some("r1"), None).unwrap();
+        let exported = export(&store, Some("shop")).unwrap();
+        let build = exported.app["shop"].release["r1"].build.as_ref().unwrap();
+        assert_eq!(build.source_builds, Some(false));
+        assert_eq!(build.compile_bytecode, Some(true));
+
+        let again = plan(
+            &store,
+            &exported,
+            false,
+            false,
+            &Defined::default(),
+            &crate::provision::Provisioning::off(),
+        );
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
 
         let changed = planned(&release(""));
         assert_eq!(changed.errors.len(), 1, "{:?}", changed.errors);
@@ -11283,5 +11658,139 @@ inputs.pw = { secret = true }
                 resolve_env_specs(&table, "[tool.muru.env]", &entries, "--env").unwrap_err();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn a_managed_server_runs_on_the_sources_venv_a_built_environment_or_none() {
+        // Issue 1215: a managed server's interpreter is chosen as a
+        // release of workers' is, stopping at an environment.
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("pyproject.toml"),
+            "[project]\nname = 'legacy'\nversion = '0'\n\n[tool.muru.build]\nextras = ['postgres']\n",
+        )
+        .unwrap();
+        let resolve = |build_when: &str| {
+            resolve_spec(
+                &pb::DeployRequest {
+                    app: "legacy".to_owned(),
+                    source: source.path().display().to_string(),
+                    kind: "http".to_owned(),
+                    profile: "gunicorn".to_owned(),
+                    command: vec!["gunicorn".to_owned(), "legacy.wsgi".to_owned()],
+                    build_when: build_when.to_owned(),
+                    build_extras: vec!["redis".to_owned()],
+                    ..Default::default()
+                },
+                &Tables::default(),
+                &crate::provision::Provisioning::off(),
+            )
+            .unwrap()
+        };
+
+        // Neither a lock nor a .venv: no interpreter, as before.
+
+        let spec = resolve("");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(!spec.build.builds);
+
+        // A lock and no .venv: an environment built from the lock, with
+        // the project's build table and the flags beside it; with
+        // provisioning off no interpreter is chosen for it here.
+
+        std::fs::write(source.path().join("uv.lock"), "version = 1\n").unwrap();
+        let spec = resolve("");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(spec.build.builds);
+        assert_eq!(spec.build.when, muru_config::BuildWhen::Auto);
+        assert_eq!(spec.build.extras, ["postgres", "redis"]);
+        assert!(!resolve("never").build.builds);
+
+        // The source's .venv, which a build that always builds passes
+        // over.
+
+        let bin = source.path().join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("python"), "").unwrap();
+        let spec = resolve("");
+        assert_eq!(
+            spec.python,
+            source
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".venv/bin/python")
+        );
+        assert!(!spec.build.builds);
+
+        let spec = resolve("always");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(spec.build.builds);
+    }
+
+    #[test]
+    fn a_managed_servers_environment_is_built_on_the_build_with_the_gil() {
+        // Issue 1218: the Python a managed server's environment is built
+        // on is the one a release of workers' would be, the build with
+        // the GIL for requires-python, where it was left to uv.
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("legacy");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("pyproject.toml"),
+            "[project]\nname = 'legacy'\nversion = '0'\nrequires-python = '>=3.12'\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("uv.lock"), "version = 1\n").unwrap();
+
+        // A uv that finds a Python for `>=3.12+gil` alone, written by a
+        // shell rather than by this process, so that no descriptor of a
+        // test open on it for writing makes running it fail with ETXTBSY
+        // (issue 1139).
+
+        let fake = dir.path().join("uv");
+        let script = "#!/bin/sh\ncase \"$*\" in\n*'python find >=3.12+gil '*) echo /opt/python3.15/bin/python3.15;;\n\
+             *'python find'*) echo 'error: No interpreter found' >&2; exit 2;;\nesac\n";
+
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && /bin/chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&fake)
+            .arg(script)
+            .status()
+            .unwrap();
+
+        assert!(
+            written.success(),
+            "writing the fake uv at {}",
+            fake.display()
+        );
+
+        let provisioning = crate::provision::Provisioning {
+            uv: muru_provision::Uv::find(Some(&fake)),
+            active: true,
+            ..crate::provision::Provisioning::off()
+        };
+        let spec = resolve_spec(
+            &pb::DeployRequest {
+                app: "legacy".to_owned(),
+                source: source.display().to_string(),
+                kind: "http".to_owned(),
+                profile: "gunicorn".to_owned(),
+                command: vec!["gunicorn".to_owned(), "legacy.wsgi".to_owned()],
+                ..Default::default()
+            },
+            &Tables::default(),
+            &provisioning,
+        )
+        .unwrap();
+
+        assert!(spec.build.builds);
+        assert_eq!(spec.python, PathBuf::from("/opt/python3.15/bin/python3.15"));
     }
 }

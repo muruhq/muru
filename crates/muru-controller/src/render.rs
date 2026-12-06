@@ -247,38 +247,7 @@ fn workers(
         writer.unset.push("python");
     }
 
-    // The build table: the mode as one setting, the extras and groups
-    // the request adds beside the table's.
-
-    let settings = table.build.unwrap_or_default();
-    let when = writer.one(
-        "build.when",
-        parsed(&request.build_when),
-        settings.when,
-        Some(spec.build.when),
-    );
-    let mut list = |key: &str, table: &[String], request: &[String]| {
-        if !table.is_empty() || !request.is_empty() {
-            writer.origins.insert(
-                key.to_owned(),
-                Origin {
-                    source: !table.is_empty(),
-                    flags: !request.is_empty(),
-                },
-            );
-        }
-
-        beside(table, request)
-    };
-    let extras = list("build.extras", &settings.extras, &request.build_extras);
-    let groups = list("build.groups", &settings.groups, &request.build_groups);
-    let build = muru_config::Build {
-        when,
-        extras,
-        groups,
-        source_builds: writer.given("build.source_builds", None, settings.source_builds),
-        compile_bytecode: writer.given("build.compile_bytecode", None, settings.compile_bytecode),
-    };
+    let build = build_table(request, table.build.unwrap_or_default(), spec, writer);
 
     // The release's own directories of files, the request's over the
     // table's by path prefix.
@@ -481,7 +450,7 @@ fn workers(
         instances: None,
         readiness: None,
         stop_signal: None,
-        source: Some(source.to_owned()),
+        source: Some(source.into()),
         entrypoint,
         interface: writer.one(
             "interface",
@@ -495,7 +464,7 @@ fn workers(
         factory,
         factory_phase,
         python,
-        build: (build != muru_config::Build::default()).then_some(build),
+        build,
         bytecode: writer.one(
             "bytecode",
             parsed(&request.bytecode),
@@ -598,8 +567,49 @@ fn workers(
     }
 }
 
+/// The build table: the mode as one setting, the extras and groups the
+/// request adds beside the source's, none when it would be empty.
+fn build_table(
+    request: &pb::DeployRequest,
+    settings: muru_config::Build,
+    spec: &ReleaseSpec,
+    writer: &mut Writer,
+) -> Option<muru_config::Build> {
+    let when = writer.one(
+        "build.when",
+        parsed(&request.build_when),
+        settings.when,
+        Some(spec.build.when),
+    );
+    let mut list = |key: &str, table: &[String], request: &[String]| {
+        if !table.is_empty() || !request.is_empty() {
+            writer.origins.insert(
+                key.to_owned(),
+                Origin {
+                    source: !table.is_empty(),
+                    flags: !request.is_empty(),
+                },
+            );
+        }
+
+        beside(table, request)
+    };
+    let extras = list("build.extras", &settings.extras, &request.build_extras);
+    let groups = list("build.groups", &settings.groups, &request.build_groups);
+    let build = muru_config::Build {
+        when,
+        extras,
+        groups,
+        source_builds: writer.given("build.source_builds", None, settings.source_builds),
+        compile_bytecode: writer.given("build.compile_bytecode", None, settings.compile_bytecode),
+    };
+
+    (build != muru_config::Build::default()).then_some(build)
+}
+
 /// A release that runs an HTTP server of a profile (section 9.9), which
-/// takes its settings from the request alone.
+/// takes its settings from the request alone but for the build table,
+/// the source's as for workers (issue 1215).
 fn managed(
     request: &pb::DeployRequest,
     source: &str,
@@ -709,6 +719,12 @@ fn managed(
         env.insert(name, value);
     }
 
+    let settings = muru_config::load_project(&spec.source)
+        .map_err(|error| error.to_string())?
+        .and_then(|(_, table)| table.build)
+        .unwrap_or_default();
+    let build = build_table(request, settings, spec, writer);
+
     Ok(ReleaseTable {
         kind: Some(muru_config::ReleaseKind::Http),
         profile: given.profile,
@@ -728,6 +744,7 @@ fn managed(
         env,
         sendfile_roots: given.sendfile_roots,
         sendfile_header: given.sendfile_header,
+        build,
         ..ReleaseTable::default()
     })
 }
@@ -959,7 +976,7 @@ run = ['python', 'manage.py', 'migrate']
         let rendered = render(&flags(directory.path()), "releases/42", false).unwrap();
         let table = &rendered.table;
 
-        assert_eq!(table.source.as_deref(), Some("releases/42"));
+        assert_eq!(table.source, Some("releases/42".into()));
         assert_eq!(table.processes, Some(4));
         assert_eq!(table.threads, Some(6));
         assert_eq!(table.sync_threads, None);
@@ -1039,7 +1056,7 @@ run = ['python', 'manage.py', 'migrate']
         assert_eq!(
             plain.table,
             ReleaseTable {
-                source: Some(".".to_owned()),
+                source: Some(".".into()),
                 entrypoint: "app:application".to_owned(),
                 ..ReleaseTable::default()
             }

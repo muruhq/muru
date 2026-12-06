@@ -287,15 +287,31 @@ pub(crate) mod tests {
     /// with `${0%/*}`, where `dirname` would have gone missing and left the
     /// file at the root.
     pub(crate) fn fake_uv(dir: &Path, answer: Option<&str>) -> PathBuf {
-        let path = dir.join("uv");
-
         let find = match answer {
-            Some(answer) => format!("echo '{answer}'"),
-            None => "echo 'error: No interpreter found for Python 3.99 in virtual environments, managed installations, or search path' >&2; exit 2".to_owned(),
+            Some(answer) => format!("*python\\ find*) echo '{answer}';;\n"),
+            None => String::new(),
         };
 
+        write_fake_uv(dir, &find)
+    }
+
+    /// A fake uv, as `fake_uv`, that finds `answer` for `request` alone,
+    /// as `python find REQUEST` is given it, and nothing for any other.
+    pub(crate) fn fake_uv_for(dir: &Path, request: &str, answer: &str) -> PathBuf {
+        write_fake_uv(
+            dir,
+            &format!("*'python find {request} '*) echo '{answer}';;\n"),
+        )
+    }
+
+    /// Write the script of a fake uv into `dir` with `find`, case arms
+    /// for `python find` that answer before the arm that finds nothing.
+    fn write_fake_uv(dir: &Path, find: &str) -> PathBuf {
+        let path = dir.join("uv");
+        let none = "echo 'error: No interpreter found for Python 3.99 in virtual environments, managed installations, or search path' >&2; exit 2";
+
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\ncase \"$*\" in\n*--version*) echo 'uv 0.9.9';;\n*python\\ find*) {find};;\n*) echo \"unexpected $*\" >&2; exit 1;;\nesac\n"
+            "#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\ncase \"$*\" in\n*--version*) echo 'uv 0.9.9';;\n{find}*python\\ find*) {none};;\n*) echo \"unexpected $*\" >&2; exit 1;;\nesac\n"
         );
 
         let written = Command::new("/bin/sh")

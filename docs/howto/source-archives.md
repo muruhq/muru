@@ -2,7 +2,9 @@
 
 `muructl source pack` writes the files of a project as one archive, for
 a deploy to a machine the project's directory is not on. `muructl source
-list` shows what would go in. Neither needs a daemon.
+list` shows what would go in. Neither needs a daemon. On the daemon's
+own machine, [`muructl deploy --snapshot`](local-development.md#deploying-a-snapshot)
+packs the same files and deploys the copy.
 
 ```console
 $ muructl source list
@@ -106,3 +108,41 @@ committed. It is empty outside a checkout and with `--no-git-metadata`.
 
 `muructl source list --json` prints each file with its `size`, its
 `mode` and, for a symbolic link, the `link` it holds.
+
+
+## Sources the daemon stores
+
+[`muructl deploy --snapshot`](daemon.md#a-snapshot-of-the-source) packs
+a project as `muructl source pack` does and deploys the copy the daemon
+stores, with no archive written by hand.
+
+A daemon takes an archive through the `StoreSource` call of its
+[admin API](admin-api-client.md), unpacks it into its state directory
+and makes releases from that copy. The call's first message names the
+application, the archive's digest and its size, and the messages after
+it carry the archive's bytes. The daemon checks the digest before it
+unpacks anything, and answers with the stored source. A deploy then
+names the source by its digest, in `stored_source`, where it would name
+a directory in `source`.
+
+The copy is read-only, for the release as for everyone else. A release
+keeps the files it writes in its [data directory](data-directory.md).
+
+An archive whose digest the daemon already holds for the application
+is not stored again, so an upload may be repeated. The daemon refuses
+an archive that is compressed, that is larger than its
+[`max_source_size`](disk-space.md#stored-sources), or that holds an
+absolute path, a path with `..`, a link that leads out of the tree, or
+anything that is not a file, a directory or a symbolic link. A refused
+archive leaves nothing behind.
+
+In a file given to `muructl apply`, a release names a stored source
+with a table in place of the directory:
+
+```toml
+[app.shop.release.r7]
+source = { stored = "sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80" }
+```
+
+`muructl source stored` lists the sources a daemon holds, and
+[Disk space](disk-space.md#stored-sources) says when they are removed.

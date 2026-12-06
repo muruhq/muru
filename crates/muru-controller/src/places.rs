@@ -804,8 +804,20 @@ pub fn release_places(
     spec: &ReleaseSpec,
     owner: Option<u32>,
 ) -> Places {
-    let record = store.app(app).ok();
+    release_places_of(state, store.app(app).ok(), shared, app, id, spec, owner)
+}
 
+/// [`release_places`] for an application's record as given: the one the
+/// daemon has, or the one a deploy's file would leave (issue 1200).
+pub fn release_places_of(
+    state: &Path,
+    record: Option<crate::model::App>,
+    shared: &Shared,
+    app: &str,
+    id: &str,
+    spec: &ReleaseSpec,
+    owner: Option<u32>,
+) -> Places {
     let places = Places {
         data: record.as_ref().map(|record| app_data(state, record)),
         static_dir: Some(static_dir(state, app, id)),
@@ -1030,8 +1042,19 @@ pub fn release_listing(
     id: &str,
     spec: &ReleaseSpec,
 ) -> Listing {
-    let places = release_places(state, store, shared, app, id, spec, None);
-    let record = store.app(app).ok();
+    release_listing_of(state, store.app(app).ok(), shared, app, id, spec)
+}
+
+/// [`release_listing`] for an application's record as given.
+pub fn release_listing_of(
+    state: &Path,
+    record: Option<crate::model::App>,
+    shared: &Shared,
+    app: &str,
+    id: &str,
+    spec: &ReleaseSpec,
+) -> Listing {
+    let places = release_places_of(state, record.clone(), shared, app, id, spec, None);
     let bound = record
         .as_ref()
         .and_then(|record| app_bindings(record).ok())

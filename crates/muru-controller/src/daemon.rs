@@ -391,14 +391,49 @@ pub const RENAME_CHECK: Duration = Duration::from_secs(5);
 /// 4.2).
 #[derive(Debug, Clone, Default)]
 pub struct CertificateChanges {
-    /// Hosts whose certificate or key changed, which the edge is given.
+    /// The hosts, by name, and the listeners, as `listener ADDRESS`,
+    /// whose certificate or key changed, which the edge is given.
     pub renewed: Vec<String>,
-    /// Hosts kept on the certificate they had, with why the files were
-    /// refused.
+    /// Those kept on the certificate they had, as `host NAME` or
+    /// `listener ADDRESS`, with why the files were refused.
     pub kept: Vec<(String, String)>,
     /// Why the edge did not take the renewed certificates, when it did
     /// not.
     pub refused: Option<String>,
+}
+
+/// Section 4.3: why a listener's own certificate cannot be served, if
+/// one cannot: a store entry that is not there, files that cannot be
+/// read or do not go together, or the development certificate named on
+/// the system daemon. The development certificate is issued on demand,
+/// so it need not be there.
+fn check_listener_certificates(
+    listeners: &[(SocketAddr, muru_config::Certificate)],
+    certs: &crate::certs::Store,
+    system: bool,
+) -> Result<(), String> {
+    for (address, certificate) in listeners {
+        let checked = if certificate.is_managed() {
+            certs.files(certificate, system).map(|_| ())
+        } else {
+            certs
+                .read(certificate, system)
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"))
+        };
+
+        checked.map_err(|error| format!("listener {address}: tls: {error}"))?;
+    }
+
+    Ok(())
+}
+
+/// Whose a certificate is.
+enum Holder {
+    /// A virtual host's, by the host's name.
+    Host(String),
+    /// A listener's own, by its address.
+    Listener(SocketAddr),
 }
 
 /// What a reload did (section 13.3).
@@ -1208,6 +1243,19 @@ pub struct Info {
     /// release's own (`[logging.python]`, section 11.4), as a reload may
     /// change them.
     pub python_logging: std::sync::RwLock<muru_config::PythonLogging>,
+    /// `[daemon] keep_releases`, the releases kept of an application
+    /// that sets none of its own (issue 1157), as a reload may change
+    /// it.
+    pub keep_releases: std::sync::RwLock<Option<u32>>,
+    /// `[daemon] max_source_size`, the largest source archive stored
+    /// (issue 865), in bytes, as a reload may change it.
+    pub max_source_size: std::sync::atomic::AtomicU64,
+    /// `[daemon] local_names`: whether a user daemon answers
+    /// `APP.localhost` on its loopback listeners (issue 1198).
+    pub local_names: bool,
+    /// Each TLS listener's own certificate, as a reload may change
+    /// them, for what `muructl cert` says uses a certificate.
+    pub listener_certificates: std::sync::RwLock<Vec<(SocketAddr, muru_config::Certificate)>>,
     /// WebSockets open by application and release, from the edge's
     /// metrics as last sampled.
     pub websockets: std::sync::Mutex<HashMap<(String, String), u64>>,
@@ -1722,8 +1770,9 @@ impl Running {
 /// Issue 693: a stage of a release's start a task reports to the loop.
 pub enum StartStage {
     /// The environment is built and the runtime library provided: the
-    /// interpreter and the library, or why not and the event to raise.
-    Built(Result<(PathBuf, muru_provision::Provided), (String, &'static str)>),
+    /// interpreter and the library, none for a managed server (issue
+    /// 1215), or why not and the event to raise.
+    Built(Result<(PathBuf, Option<muru_provision::Provided>), (String, &'static str)>),
     /// The host has preloaded, passed its gates and has its workers
     /// listening; or why not, the host stopped and the failure recorded.
     Host(Result<HostProcess, String>),
@@ -1924,7 +1973,8 @@ impl StartContext {
 
         let Some(uv) = self.info.provisioning.uv.clone() else {
             return Err(
-                "the release needs an environment built and uv was not found; install uv, or                  deploy a source with its environment built"
+                "the release needs an environment built and uv was not found; install uv, or \
+                 deploy a source with its environment built"
                     .to_owned(),
             );
         };
@@ -1958,10 +2008,15 @@ impl StartContext {
             }
         }
 
+        // The interpreter was chosen when the release was made, for a
+        // managed server as for workers (issue 1218); a spec without one,
+        // made with provisioning off, leaves it to uv.
+
         let isolation = self.info.provisioning.build_isolation(cache);
         let build = muru_provision::Build {
             project: spec.source.clone(),
-            python: Some(spec.python.display().to_string()),
+            python: (!spec.python.as_os_str().is_empty())
+                .then(|| spec.python.display().to_string()),
             deployment: true,
             deps_only: false,
             target: Some(environment.clone()),
@@ -2306,6 +2361,10 @@ struct Daemon {
     /// command's it keeps.
     runs: crate::runs::Runs,
     keep_command_runs: usize,
+    /// Where an application is named once one of its releases has taken
+    /// all its traffic, or has stopped, for its `keep_releases` to be
+    /// applied (issue 1157).
+    retention: mpsc::UnboundedSender<String>,
     /// The listeners' h2c policies, for every snapshot (section 6.13).
     h2c: Vec<pb::H2cPolicy>,
     /// The listeners' own limits, for every snapshot (section 4.18).
@@ -2332,6 +2391,16 @@ struct Daemon {
     /// as PEM text, by host, for the snapshots; read again on reload and
     /// apply, and kept when the files are wrong.
     certificates: HashMap<String, (String, String)>,
+    /// The daemon's certificate store (section 4.3).
+    certs: crate::certs::Store,
+    /// The TLS listeners with a certificate of their own, as the file
+    /// names it, which a reload may change.
+    listener_certificates: Vec<(SocketAddr, muru_config::Certificate)>,
+    /// Each such listener's last good certificate and key, PEM.
+    listener_pairs: BTreeMap<SocketAddr, (String, String)>,
+    /// The names the development certificate was last asked to carry
+    /// for the daemon's applications, when it is served.
+    local_names_asked: Option<Vec<String>>,
     /// Section 7.4: the node's budget, and the schedule windows already
     /// checked against it, by overlay and start.
     /// The `[daemon.budget]` table as the file sets it; `budget()` is
@@ -2586,6 +2655,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
+
+    // Section 4.3: the certificate store, and the listeners' own
+    // certificates, which name files or entries of it.
+
+    let certs = crate::certs::Store::in_state(&locations.state.path);
+    let system = locations.mode == crate::locations::Mode::System;
+    check_listener_certificates(&settings.listener_certificates, &certs, system)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", locations.config.path.display()))?;
+
     let defined = crate::config::Defined {
         budget: crate::budget::View {
             budget: settings.budget,
@@ -2595,6 +2673,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         services: settings.services,
         places: crate::places::shared_named(&settings.places),
         vars: settings.vars.keys().cloned().collect(),
+        local_names: crate::local_names::cover(
+            locations.mode,
+            settings.local_names,
+            &settings.listeners,
+        ),
+        certs: certs.clone(),
+        system,
         ..client_rules.defined()
     };
 
@@ -2697,6 +2782,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         dashboard_sessions: dashboard_sessions.clone(),
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
+        keep_releases: std::sync::RwLock::new(settings.keep_releases),
+        max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
+        local_names: settings.local_names,
+        listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
         websockets: std::sync::Mutex::new(HashMap::new()),
         process_figures: crate::processes::Live::default(),
@@ -2820,7 +2909,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
     }
 
-    let api = match crate::api::serve(socket.clone(), handle, api_stopped).await {
+    let (retention, retained) = mpsc::unbounded_channel();
+
+    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained).await {
         Ok(api) => api,
         Err(error) => {
             remove_pid_file(&locations);
@@ -2914,6 +3005,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         detours_checked: Instant::now(),
         runs: runs.clone(),
         keep_command_runs: settings.keep_command_runs,
+        retention,
         h2c: settings.h2c.clone(),
         listener_limits: settings.listener_limits.clone(),
         listener_proxies: settings.listener_proxies.clone(),
@@ -2924,6 +3016,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         read_at_start,
         sinks,
         certificates: HashMap::new(),
+        certs,
+        listener_certificates: settings.listener_certificates.clone(),
+        listener_pairs: BTreeMap::new(),
+        local_names_asked: None,
         budget_table: settings.budget,
         budget_checked: BTreeSet::new(),
         history,
@@ -4251,15 +4347,6 @@ fn header_fields(headers: &BTreeMap<String, String>) -> Vec<pb::HeaderField> {
         .collect()
 }
 
-/// A host's certificate chain and key as PEM text, for the snapshot.
-fn read_pem_pair(certificate: &str, key: &str) -> anyhow::Result<(String, String)> {
-    let chain =
-        std::fs::read_to_string(certificate).with_context(|| format!("reading {certificate}"))?;
-    let key = std::fs::read_to_string(key).with_context(|| format!("reading {key}"))?;
-
-    Ok((chain, key))
-}
-
 /// Read a record a previous daemon wrote, if there is one it can decode.
 fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -4511,6 +4598,7 @@ impl Daemon {
             .read()
             .expect("listeners poisoned")
             .clone();
+        let local = crate::local_names::of(&self.store, &self.info);
 
         for app in self.store.apps().unwrap_or_default() {
             let mut releases = Vec::new();
@@ -4635,7 +4723,7 @@ impl Daemon {
                     .map(|(_, by)| by.clone())
                     .unwrap_or_default(),
                 releases,
-                urls: crate::urls::for_app(&app.name, &routes, &hosts, &listeners, None)
+                urls: crate::urls::for_app(&app.name, &routes, &hosts, &listeners, None, &local)
                     .into_iter()
                     .map(|candidate| candidate.url)
                     .collect(),
@@ -4929,6 +5017,11 @@ impl Daemon {
             &self.overrides,
         )?;
         let clients = settings.client_rules.policies(&self.store)?;
+        check_listener_certificates(
+            &settings.listener_certificates,
+            &self.certs,
+            self.locations.mode == crate::locations::Mode::System,
+        )?;
         let listeners = self.bind_listeners(&settings.listeners)?;
         let mut report = crate::reload::Report::new(&path);
 
@@ -4972,6 +5065,10 @@ impl Daemon {
                 "[[listener]] proxy",
                 settings.listener_proxies != self.listener_proxies,
             ),
+            (
+                "[[listener]] tls",
+                settings.listener_certificates != self.listener_certificates,
+            ),
             ("[logs] access_log", settings.access_log != self.access_log),
         ] {
             if changed {
@@ -4992,6 +5089,12 @@ impl Daemon {
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;
         self.listener_proxies = settings.listener_proxies;
+        self.listener_certificates = settings.listener_certificates;
+        *self
+            .info
+            .listener_certificates
+            .write()
+            .expect("listener certificates poisoned") = self.listener_certificates.clone();
         self.client_rules = settings.client_rules;
         self.clients = clients;
 
@@ -5021,6 +5124,9 @@ impl Daemon {
         defined.services = settings.services;
         defined.places = crate::places::shared_named(&settings.places);
         defined.vars = settings.vars.keys().cloned().collect();
+        defined.local_names = crate::local_names::cover_of(&self.info);
+        defined.certs = self.certs.clone();
+        defined.system = self.locations.mode == crate::locations::Mode::System;
         let services_was = std::mem::replace(
             &mut *self.info.defined.write().expect("defined names poisoned"),
             defined,
@@ -5073,6 +5179,33 @@ impl Daemon {
             report.changed("[daemon] keep_command_runs", "as each run ends");
         } else {
             report.unchanged("[daemon] keep_command_runs");
+        }
+
+        // Issue 1157: the node's retention, read at each prune.
+
+        let kept = *self.info.keep_releases.read().expect("retention poisoned");
+
+        if kept != settings.keep_releases {
+            *self.info.keep_releases.write().expect("retention poisoned") = settings.keep_releases;
+            report.changed(
+                "[daemon] keep_releases",
+                "when a release next takes an application's traffic",
+            );
+        } else {
+            report.unchanged("[daemon] keep_releases");
+        }
+
+        // Issue 865: the largest source taken, read at each upload.
+
+        let largest = self.info.max_source_size.swap(
+            settings.max_source_size,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        if largest != settings.max_source_size {
+            report.changed("[daemon] max_source_size", "at the next source stored");
+        } else {
+            report.unchanged("[daemon] max_source_size");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.
@@ -5212,8 +5345,8 @@ impl Daemon {
             snapshot = true;
         }
 
-        for (host, why) in certificates.kept {
-            report.kept(&format!("host {host} keeps its certificate"), &why);
+        for (subject, why) in certificates.kept {
+            report.kept(&format!("{subject} keeps its certificate"), &why);
         }
 
         if snapshot && let Err(error) = self.push_snapshot().await {
@@ -5241,65 +5374,166 @@ impl Daemon {
         report.outcome().map(|message| Reloaded { message, stale })
     }
 
-    /// Section 4.2: read the certificate and key files of the applied
-    /// TLS hosts again, every host or only those not read yet, and keep
-    /// each pair that is whole and goes together, for the snapshots. A
-    /// host whose files cannot be read, or do not go together, keeps its
-    /// last good pair, named in a `certificate.unreadable` event; a host
-    /// that never had one serves without TLS until the files are right.
+    /// Section 4.2: read the certificates of the applied TLS hosts and of
+    /// the listeners with one of their own again, every one or only
+    /// those not read yet, and keep each pair that is whole and goes
+    /// together, for the snapshots. A certificate names PEM files or an
+    /// entry of the certificate store (section 4.3). One that cannot be
+    /// read, or whose files do not go together, leaves its host or
+    /// listener on the last good pair, named in a
+    /// `certificate.unreadable` event; a host that never had one serves
+    /// without TLS until the files are right.
     fn refresh_certificates(&mut self, every: bool) -> CertificateChanges {
         let mut changes = CertificateChanges::default();
         let hosts = self.store.hosts().unwrap_or_default();
+        let system = self.locations.mode == crate::locations::Mode::System;
+        let reissued = self.ask_for_local_names(&hosts, every);
         self.certificates.retain(|name, _| {
             hosts
                 .iter()
                 .any(|(host, spec)| host == name && spec.tls.is_some())
         });
+        self.listener_pairs.retain(|address, _| {
+            self.listener_certificates
+                .iter()
+                .any(|(listener, _)| listener == address)
+        });
+
+        // Each certificate to read: whose it is, as the reports name it,
+        // and whether a pair is already held for it.
+
+        let mut wanted = Vec::new();
 
         for (name, host) in hosts {
-            let Some(tls) = &host.tls else {
-                continue;
-            };
+            if let Some(tls) = host.tls {
+                let held = self.certificates.get(&name).cloned();
+                wanted.push((Holder::Host(name), tls, held));
+            }
+        }
 
-            if !every && self.certificates.contains_key(&name) {
+        for (address, certificate) in &self.listener_certificates {
+            let held = self.listener_pairs.get(address).cloned();
+            wanted.push((Holder::Listener(*address), certificate.clone(), held));
+        }
+
+        for (holder, certificate, held) in wanted {
+            if !every && held.is_some() && !(reissued && certificate.is_managed()) {
                 continue;
             }
 
-            let read = read_pem_pair(&tls.certificate, &tls.key).and_then(|(chain, key)| {
-                let (parsed_chain, parsed_key) = muru_edge::tls::parse_pem(&chain, &key)?;
-                muru_edge::tls::certified_key(parsed_chain, parsed_key)?;
-                Ok((chain, key))
-            });
+            let subject = match &holder {
+                Holder::Host(name) => format!("host {name}"),
+                Holder::Listener(address) => format!("listener {address}"),
+            };
 
-            match read {
+            match self.certs.read(&certificate, system) {
                 Ok(pair) => {
-                    if self.certificates.get(&name) != Some(&pair)
-                        && self.certificates.insert(name.clone(), pair).is_some()
-                    {
-                        changes.renewed.push(name);
+                    if held.as_ref() == Some(&pair) {
+                        continue;
+                    }
+
+                    let renewed = match holder {
+                        Holder::Host(name) => {
+                            self.certificates.insert(name.clone(), pair);
+                            name
+                        }
+                        Holder::Listener(address) => {
+                            self.listener_pairs.insert(address, pair);
+                            subject
+                        }
+                    };
+
+                    if held.is_some() {
+                        changes.renewed.push(renewed);
                     }
                 }
                 Err(error) => {
-                    let kept = self.certificates.contains_key(&name);
                     self.events.emit(
                         "certificate.unreadable",
-                        &format!("host {name}"),
+                        &subject,
                         "error",
                         &format!(
                             "{error:#}; {}",
-                            if kept {
-                                "the host keeps the certificate it had"
-                            } else {
-                                "the host serves without TLS until the files are right"
+                            match (&holder, held.is_some()) {
+                                (Holder::Host(_), true) => "the host keeps the certificate it had",
+                                (Holder::Host(_), false) =>
+                                    "the host serves without TLS until the files are right",
+                                (Holder::Listener(_), true) =>
+                                    "the listener keeps the certificate it had",
+                                (Holder::Listener(_), false) =>
+                                    "the listener serves only its hosts' certificates until \
+                                     the files are right",
                             }
                         ),
                     );
-                    changes.kept.push((name, format!("{error:#}")));
+                    changes.kept.push((subject, format!("{error:#}")));
                 }
             }
         }
 
         changes
+    }
+
+    /// Section 4.3: where a host or a listener of a user daemon serves
+    /// the development certificate, ask the store for the names of
+    /// every application the daemon has, so that each is covered at its
+    /// automatic names. The store issues the certificate again only
+    /// when a name is missing from it, and is asked only when the names
+    /// have changed, or with `every`. Whether it was issued again, for
+    /// the pairs read from it to be read again.
+    fn ask_for_local_names(&mut self, hosts: &[(String, muru_config::Host)], every: bool) -> bool {
+        let served = hosts
+            .iter()
+            .filter_map(|(_, host)| host.tls.as_ref())
+            .chain(self.listener_certificates.iter().map(|(_, own)| own))
+            .any(muru_config::Certificate::is_managed);
+
+        if !served || self.locations.mode != crate::locations::Mode::User {
+            self.local_names_asked = None;
+            return false;
+        }
+
+        let asked: Vec<String> = self
+            .store
+            .apps()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|app| crate::certs::app_names(&app.name))
+            .collect();
+
+        if !every && self.local_names_asked.as_ref() == Some(&asked) {
+            return false;
+        }
+
+        match self.certs.managed(&asked) {
+            Ok(managed) => {
+                self.local_names_asked = Some(asked);
+
+                if !managed.reused {
+                    self.events.emit(
+                        "certificate.issued",
+                        "daemon",
+                        "info",
+                        &format!(
+                            "the development certificate was issued for {} ({})",
+                            managed.names.join(", "),
+                            managed.certificate.display()
+                        ),
+                    );
+                }
+
+                !managed.reused
+            }
+            Err(error) => {
+                self.events.emit(
+                    "certificate.unreadable",
+                    "daemon",
+                    "error",
+                    &format!("the development certificate could not be issued: {error:#}"),
+                );
+                false
+            }
+        }
     }
 
     /// Section 13.3: the sockets for a changed set of listeners, bound
@@ -9083,7 +9317,13 @@ impl Daemon {
     ) {
         // Section 4.3: refused before anything is started.
 
-        if !hold && let Some(refusal) = crate::config::second_app_refusal(&self.store, app) {
+        if !hold
+            && let Some(refusal) = crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            )
+        {
             let _ = created.send(Err(refusal.clone()));
             let _ = done.send(Err(refusal));
             return;
@@ -9180,6 +9420,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, &release.id)
             .map_err(|error| error.to_string())
@@ -9390,7 +9631,7 @@ impl Daemon {
 
         if spec.http.is_some() {
             return Err(format!(
-                "{subject} runs an HTTP server rather than workers, so it has no interpreter to run a command with"
+                "{subject} runs an HTTP server rather than workers, and a command runs on a release of workers"
             ));
         }
 
@@ -9698,9 +9939,10 @@ impl Daemon {
         }
 
         // Section 9.9: a managed HTTP release runs its server's
-        // instances instead of a host.
+        // instances instead of a host, at once when it has no environment
+        // to build, else once the task below has built it (issue 1215).
 
-        if let Some(http) = spec.http.clone() {
+        if let Some(http) = spec.http.clone().filter(|_| !spec.build.builds) {
             let env = match self.server_environment(env, app, id, spec, identity) {
                 Ok(env) => env,
                 Err(message) => {
@@ -9735,11 +9977,19 @@ impl Daemon {
                         .build_environment(&key_app, &key_id, &building, identity)
                         .await
                         .map_err(|message| (message, "release.build_failed"))?;
+
+                    // A managed server runs no Muru workers, so it is given
+                    // no runtime library.
+
+                    if building.spec.http.is_some() {
+                        return Ok((python, None));
+                    }
+
                     let library = context
                         .runtime_library(&python)
                         .await
                         .map_err(|message| (message, "release.failed"))?;
-                    Ok((python, library))
+                    Ok((python, Some(library)))
                 } => built,
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {
                     Err(("its start was cancelled".to_owned(), "release.failed"))
@@ -10319,8 +10569,55 @@ impl Daemon {
         Ok(())
     }
 
+    /// Issue 1215: the second stage of a managed server's start, once its
+    /// environment is built: the instances' environment, with the built
+    /// interpreter first on PATH, and the instances started.
+    fn continue_servers(&mut self, app: &str, id: &str) -> Result<(), String> {
+        let Some(prep) = self
+            .starting
+            .get_mut(&(app.to_owned(), id.to_owned()))
+            .and_then(|starting| starting.prep.take())
+        else {
+            return Err("its start was cancelled".to_owned());
+        };
+
+        let StartPrep {
+            release,
+            env,
+            identity,
+            dirs,
+            secrets,
+            started,
+            ..
+        } = prep;
+        let subject = format!("{app}@{id}");
+        let http = release
+            .spec
+            .http
+            .clone()
+            .expect("a managed server's start has its server");
+
+        let outcome = self
+            .server_environment(env, app, id, &release.spec, identity)
+            .and_then(|env| {
+                self.start_servers(
+                    app, id, &release, &http, env, identity, &dirs, secrets, started,
+                )
+            });
+
+        if let Err(message) = &outcome {
+            self.set_state(&release, ReleaseState::Failed, message);
+            self.events
+                .emit("release.failed", &subject, "error", message);
+        }
+
+        outcome
+    }
+
     /// Section 9.9: start a managed HTTP release's instances and wait
     /// for their readiness probes, then route to them as an upstream.
+    /// A start that built the release's environment first carries on in
+    /// the entry it began, with what was waiting on it.
     #[allow(clippy::too_many_arguments)]
     fn start_servers(
         &mut self,
@@ -10424,24 +10721,35 @@ impl Daemon {
                 .await;
         });
 
-        self.starting.insert(
-            (app.to_owned(), id.to_owned()),
-            Starting {
-                prep: Some(StartPrep {
-                    release: release.clone(),
-                    env: Vec::new(),
-                    identity,
-                    dirs: dirs.clone(),
-                    secrets,
-                    started,
-                    library: None,
-                }),
-                cancel,
-                cancelled: None,
-                reserved: 0,
-                waiters: Vec::new(),
-            },
-        );
+        let prep = StartPrep {
+            release: release.clone(),
+            env: Vec::new(),
+            identity,
+            dirs: dirs.clone(),
+            secrets,
+            started,
+            library: None,
+        };
+
+        match self.starting.get_mut(&(app.to_owned(), id.to_owned())) {
+            Some(starting) => {
+                starting.prep = Some(prep);
+                starting.cancel = cancel;
+            }
+            None => {
+                self.starting.insert(
+                    (app.to_owned(), id.to_owned()),
+                    Starting {
+                        prep: Some(prep),
+                        cancel,
+                        cancelled: None,
+                        reserved: 0,
+                        waiters: Vec::new(),
+                    },
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -10724,12 +11032,16 @@ impl Daemon {
         }
 
         let outcome = match stage {
-            StartStage::Built(Ok((python, library))) => {
+            StartStage::Built(Ok((python, Some(library)))) => {
                 match self.continue_start(app, id, python, library).await {
                     Ok(()) => return,
                     Err(error) => Err(error),
                 }
             }
+            StartStage::Built(Ok((_, None))) => match self.continue_servers(app, id) {
+                Ok(()) => return,
+                Err(error) => Err(error),
+            },
             StartStage::Built(Err((message, kind))) => {
                 if let Ok(release) = self.store.release(app, id) {
                     self.set_state(&release, ReleaseState::Failed, &message);
@@ -10951,7 +11263,28 @@ impl Daemon {
         // Section 9.10: the routes and the applications in maintenance
         // mode with the active overlays laid over them.
 
-        let (routes, maintained) = self.effective();
+        let (mut routes, maintained) = self.effective();
+
+        // Section 4.3: a user daemon's automatic names, as hosts and
+        // routes after the declared ones, with the detours over them.
+
+        let serves: BTreeSet<String> = self
+            .serving
+            .iter()
+            .filter(|(app, id)| self.running.contains_key(&((*app).clone(), (*id).clone())))
+            .map(|(app, _)| app.clone())
+            .collect();
+        let automatic = crate::local_names::of_serving(&serves, &self.store, &self.info);
+
+        if automatic.routed {
+            let takings = self.detour_takings();
+
+            for mut route in automatic.routes.clone() {
+                crate::detours::lay_over(&mut route, &takings);
+                routes.push(route);
+            }
+        }
+
         let rollouts: Vec<Rollout> = self
             .store
             .rollouts(None)
@@ -11178,8 +11511,11 @@ impl Daemon {
         // Section 4.3: with no host declared, the one application that
         // serves takes every request. Nothing is chosen between several,
         // and nothing is kept, so a restart cannot move the traffic.
+        // Where every listener answers the automatic names, several are
+        // each reached at their own.
 
-        let no_hosts = self.store.hosts().unwrap_or_default().is_empty();
+        let declared = self.store.hosts().unwrap_or_default();
+        let no_hosts = declared.is_empty() && !automatic.routed;
         let serving: BTreeSet<String> = apps
             .iter()
             .filter(|app| app.serving)
@@ -11201,7 +11537,13 @@ impl Daemon {
         self.refresh_certificates(false);
         let mut hosts = Vec::new();
 
-        for (name, host) in self.store.hosts().unwrap_or_default() {
+        let named = if automatic.routed {
+            automatic.hosts.clone()
+        } else {
+            Vec::new()
+        };
+
+        for (name, host) in declared.into_iter().chain(named) {
             let (certificate_pem, key_pem) =
                 self.certificates.get(&name).cloned().unwrap_or_default();
 
@@ -11391,6 +11733,22 @@ impl Daemon {
                 .map(muru_edge::access::Override::to_message)
                 .collect(),
             previews: true,
+            listener_certificates: self
+                .listener_pairs
+                .iter()
+                .map(
+                    |(address, (certificate_pem, key_pem))| pb::ListenerCertificate {
+                        listener: address.to_string(),
+                        certificate_pem: certificate_pem.clone(),
+                        key_pem: key_pem.clone(),
+                    },
+                )
+                .collect(),
+            local_apps: if automatic.routed {
+                automatic.listed
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -11681,6 +12039,21 @@ impl Daemon {
     /// Issue 699: a release's processes have stopped, or outlasted the
     /// wait for them: forget its run directory, record it stopped, and
     /// carry out what was waiting on the stop.
+    /// Issue 1157: have the application's `keep_releases` applied, now
+    /// that one of its releases has taken all its traffic or has
+    /// stopped. The prune itself is the API's, as `muructl release
+    /// prune` is; an application with no release serving is left alone.
+    fn retain_releases(&self, app: &str) {
+        let serves = self
+            .store
+            .app(app)
+            .is_ok_and(|record| record.current.is_some());
+
+        if serves {
+            let _ = self.retention.send(app.to_owned());
+        }
+    }
+
     async fn stopped(&mut self, app: &str, id: &str, why: &str, timed_out: bool) {
         let subject = format!("{app}@{id}");
         let Some(stop) = self.stops.remove(&(app.to_owned(), id.to_owned())) else {
@@ -11700,6 +12073,11 @@ impl Daemon {
             };
             self.events
                 .emit("release.stopped", &subject, "info", detail);
+
+            // Issue 1157: a release that was still stopping when the
+            // traffic moved can go now.
+
+            self.retain_releases(app);
         }
 
         for then in stop.waiters {
@@ -12671,7 +13049,11 @@ impl Daemon {
                 return Err(format!("{app}@{id} already serves"));
             }
 
-            match crate::config::second_app_refusal(&self.store, app) {
+            match crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            ) {
                 Some(refusal) => Err(refusal),
                 None => Ok(()),
             }
@@ -12811,6 +13193,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, id)
             .map_err(|error| error.to_string())
@@ -13086,6 +13469,7 @@ impl Daemon {
         committed.snapshot_error = self.push_snapshot().await.err();
 
         for (app, id, previous) in committed.promoted.clone() {
+            self.retain_releases(&app);
             let subject = format!("{app}@{id}");
             self.mark_ready(&app, &id, "");
 
@@ -15384,7 +15768,11 @@ impl Daemon {
                 return Err(format!("{app} has no previous release to roll back to"));
             };
 
-            if let Some(refusal) = crate::config::second_app_refusal(&self.store, app) {
+            if let Some(refusal) = crate::config::second_app_refusal(
+                &self.store,
+                app,
+                crate::local_names::cover_of(&self.info),
+            ) {
                 return Err(refusal);
             }
 
@@ -15454,6 +15842,7 @@ impl Daemon {
         }
 
         self.services_follow_current().await;
+        self.retain_releases(app);
         self.store
             .release(app, &previous)
             .map_err(|error| error.to_string())
@@ -15861,8 +16250,6 @@ impl Daemon {
         crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity)
     }
 
-    /// A managed server's whole environment: its release's variables over
-    /// the clean base, with the release's interpreter first on PATH.
     /// How a managed server's instances' log relays are started, from
     /// this program, with their events under the release.
     fn server_relays(&self, subject: &str) -> Result<crate::servers::Relays, String> {
@@ -15875,6 +16262,11 @@ impl Daemon {
         })
     }
 
+    /// A managed server's whole environment: its release's variables over
+    /// the clean base, with the release's interpreter first on PATH and
+    /// VIRTUAL_ENV naming its environment, when it has one (issue 1215):
+    /// the environment built for the release, once it is, or the
+    /// source's .venv. With none, PATH is the base's.
     fn server_environment(
         &self,
         env: Vec<(String, String)>,
@@ -15886,11 +16278,19 @@ impl Daemon {
         let base = self.daemon_base(None, identity);
         let places = self.places(app, id, spec, identity);
 
+        let python = if spec.build.builds {
+            crate::provision::Provisioning::environment_dir(&self.locations.state.path, app, id)
+                .join("bin")
+                .join("python")
+        } else {
+            spec.python.clone()
+        };
+
         crate::commands::resolved_environment(
             env,
             &spec.env,
             &crate::commands::Interpreter {
-                python: &spec.python,
+                python: &python,
                 runtime: None,
                 pycache: None,
                 bytecode: None,

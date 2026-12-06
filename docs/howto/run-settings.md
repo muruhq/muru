@@ -5,7 +5,9 @@
 types every time, the port, `--https`, `--host`, the reload patterns, the
 access log, can live in the project too, in a table of their own, and a
 developer can keep a copy of that table beside the project for one
-machine alone.
+machine alone. [Developing locally with Muru](local-development.md)
+places `muructl run` beside the daemon and detours, with the files each
+reads.
 
 ## The run table
 
@@ -205,7 +207,7 @@ URL can carry: give it a `canonical` name, or pass one with `--name`.
 `--name NAME` builds the URL from that name, which must reach a host
 that routes the application, as the daemon picks hosts, so
 `muructl open shop --name alice.shop.test` opens
-`http://alice.shop.test:8080/` for a host named `*.shop.test`, or
+`http://alice.shop.test:9080/` for a host named `*.shop.test`, or
 chooses one tenant among several.
 
 The browser is the program `$BROWSER` names, then `open` on macOS, and

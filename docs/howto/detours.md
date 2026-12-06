@@ -14,6 +14,15 @@ Traffic takes the detour only while the run is there. When it ends, by
 Ctrl-C or because the process exits, the daemon removes the release and
 every request goes back to the serving release at once.
 
+A detour runs from your working directory whatever the serving release
+runs from. Over a release deployed as
+[a snapshot](local-development.md#deploying-a-snapshot), the next piece
+of work is served from the directory while the deployed copy stays as
+it was.
+
+[Developing locally with Muru](local-development.md) says when a
+detour fits, beside `muructl run` and a deploy to the daemon.
+
 ## Turning detours on
 
 Detours are off by default. A user daemon takes them with `detours =

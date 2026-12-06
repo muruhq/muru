@@ -14,7 +14,7 @@ cleanly.
 ```console
 $ muructl instance list
 NAME       KIND     STATE     PID    UPTIME  LISTEN                       DASHBOARD               WHERE
-user       daemon   running   4123   3d 2h   127.0.0.1:8080               http://127.0.0.1:8081/  ~/Library/Application Support/muru
+user       daemon   running   4123   3d 2h   127.0.0.1:9080               http://127.0.0.1:8081/  ~/Library/Application Support/muru
 run:8000   run      running   6001   14m     127.0.0.1:8000               http://127.0.0.1:8001/  ~/src/shop (shop)
 7f3a9c2e   daemon   detached  -      -       127.0.0.1:8200               -                       /tmp/scratch/state
 run:8123   run      stale     -      -       127.0.0.1:8123               -                       ~/src/blog (blog)
@@ -210,7 +210,7 @@ running or detached instance accounts for:
 ```console
 $ muructl instance list --orphans
 NAME       KIND     STATE     PID    UPTIME  LISTEN           DASHBOARD               WHERE
-user       daemon   running   4123   3d 2h   127.0.0.1:8080   http://127.0.0.1:8081/  ~/Library/Application Support/muru
+user       daemon   running   4123   3d 2h   127.0.0.1:9080   http://127.0.0.1:8081/  ~/Library/Application Support/muru
 
 PID     ROLE     USER   UPTIME   PPID   INSTANCE   TITLE
 61234   host     me     2h 4m    1      run:8123   muru host blog@r1 (run:8123)

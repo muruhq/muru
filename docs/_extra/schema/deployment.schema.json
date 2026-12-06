@@ -40,6 +40,13 @@
           "type": "string",
           "x-default": "the user's primary group"
         },
+        "keep_releases": {
+          "description": "How many of the application's releases are kept beside the one that serves and the one a rollback restores. After a release takes all of the application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-default": "the daemon's keep_releases, else every release is kept"
+        },
         "limits": {
           "$ref": "#/$defs/RequestCaps",
           "description": "The most the application may have for a request: caps on what its releases ask, in place of its virtual host's `limits` and within the daemon's `[limits]`. A route's own are used in their place. They apply to the releases that serve, with no new release."
@@ -524,6 +531,19 @@
         "name"
       ],
       "type": "object"
+    },
+    "Certificate": {
+      "anyOf": [
+        {
+          "description": "`\"certs:NAME\"`: the entry `NAME` of the certificate store, both files of it.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/HostTls",
+          "description": "A `{ certificate, key }` table of PEM files."
+        }
+      ],
+      "description": "A certificate to serve: an entry of the certificate store, written `\"certs:NAME\"`, or a chain and a key as PEM files."
     },
     "ClientClass": {
       "additionalProperties": false,
@@ -1221,8 +1241,8 @@
           "x-default": "`slow` in `[logs]`"
         },
         "tls": {
-          "$ref": "#/$defs/HostTls",
-          "description": "Its certificate and key, for TLS listeners."
+          "$ref": "#/$defs/Certificate",
+          "description": "Its certificate, for TLS listeners: `\"certs:NAME\"`, the entry `NAME` of the daemon's certificate store, or a `{ certificate, key }` table of PEM files."
         },
         "use_canonical_name": {
           "default": false,
@@ -1277,7 +1297,7 @@
     },
     "HostTls": {
       "additionalProperties": false,
-      "description": "A virtual host's certificate chain and private key, as PEM files.",
+      "description": "A certificate chain and private key, as PEM files.",
       "properties": {
         "certificate": {
           "description": "The certificate chain, leaf first. A relative path is taken from the file's directory.",
@@ -2209,8 +2229,8 @@
           "type": "object"
         },
         "source": {
-          "description": "The source directory. A relative path is taken from the file's directory. Required by `muructl apply` for a `workers` release.",
-          "type": "string"
+          "$ref": "#/$defs/Source",
+          "description": "The source: a directory, where a relative path is taken from the file's directory, or `{ stored = \"sha256:...\" }`, a source the daemon holds for the application, by its digest. Required by `muructl apply` for a `workers` release."
         },
         "static": {
           "description": "The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`.",
@@ -2628,7 +2648,7 @@
         },
         "path": {
           "default": "/",
-          "description": "The path prefix, `/` for everything. The longest prefix wins.",
+          "description": "The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path.",
           "type": "string"
         },
         "precheck": {
@@ -3232,6 +3252,19 @@
         }
       ]
     },
+    "Source": {
+      "anyOf": [
+        {
+          "description": "A directory on the node.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/StoredSource",
+          "description": "A source in the daemon's source store."
+        }
+      ],
+      "description": "A release's `source`: the directory it runs from, or a source the daemon holds, uploaded to it before the release is made."
+    },
     "StaticDir": {
       "additionalProperties": false,
       "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
@@ -3276,6 +3309,20 @@
       "required": [
         "path",
         "dir"
+      ],
+      "type": "object"
+    },
+    "StoredSource": {
+      "additionalProperties": false,
+      "description": "A source the daemon holds for the application.",
+      "properties": {
+        "stored": {
+          "description": "Its digest, as `sha256:` and 64 hexadecimal digits: what `muructl source pack` reports of the archive it was stored from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stored"
       ],
       "type": "object"
     },
@@ -3630,6 +3677,11 @@
       },
       "description": "Services by name: commands the daemon keeps running.",
       "type": "object"
+    },
+    "snapshot": {
+      "default": false,
+      "description": "Whether `muructl deploy` deploys a snapshot of the source: the project's files packed as `muructl source pack` packs them and stored by the daemon, which the release runs from, in place of the source directory itself. `--snapshot` and `--no-snapshot` say so for one deploy. A key of the `muru.deploy.toml` that `muructl deploy` reads alone; `muructl apply` does nothing with it.",
+      "type": "boolean"
     },
     "upstream": {
       "additionalProperties": {

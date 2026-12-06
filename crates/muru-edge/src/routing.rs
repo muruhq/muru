@@ -19,7 +19,7 @@ use std::sync::Arc;
 use http::HeaderMap;
 use muru_proto::edge::v1 as pb;
 
-use crate::errors::{Chain, ErrorPolicy};
+use crate::errors::{Chain, ErrorPolicy, Problem};
 use crate::link::LinkPool;
 use crate::proxy::{Network, Trust};
 use crate::upstream::Upstream;
@@ -1510,6 +1510,9 @@ pub struct Routing {
     default_app: Option<String>,
     /// Several applications serve and no host chooses between them.
     no_host: bool,
+    /// Section 4.3: the applications a user daemon answers at their
+    /// automatic names with no host declared.
+    local_apps: Vec<String>,
     /// Section 6.13: the listeners that limit cleartext HTTP/2 to some
     /// clients.
     h2c: HashMap<SocketAddr, crate::proxy::Networks>,
@@ -1699,6 +1702,7 @@ impl Routing {
             default_policy: None,
             default_app: None,
             no_host: false,
+            local_apps: Vec::new(),
             h2c: HashMap::new(),
             listener_trust: HashMap::new(),
             sites_vary: false,
@@ -1713,6 +1717,10 @@ impl Routing {
         snapshot: &pb::Snapshot,
         previous: Option<&Routing>,
     ) -> anyhow::Result<Self> {
+        // Section 4.5: paths are compared decoded, so the snapshot's are
+        // brought to the spelling a request's path is given on arrival.
+
+        let snapshot = &crate::paths::compared(snapshot);
         let mut apps: HashMap<String, AppReleases> = HashMap::new();
         let mut upstreams: HashMap<String, Arc<Upstream>> = HashMap::new();
         let mut carried: HashSet<String> = HashSet::new();
@@ -1998,6 +2006,7 @@ impl Routing {
             default_policy,
             default_app: default_name,
             no_host: snapshot.no_host,
+            local_apps: snapshot.local_apps.clone(),
             h2c,
             listener_trust,
             sites_vary: false,
@@ -2258,6 +2267,51 @@ impl Routing {
             .collect();
         servers.sort_by(|left, right| left.name().cmp(right.name()));
         servers
+    }
+
+    /// Section 4.3: what a request no host answers is told when it came
+    /// to a loopback listener under a loopback name (`localhost`, a name
+    /// under it, or a loopback address) and the applications here each
+    /// have an automatic name: their addresses, under the scheme and
+    /// port the request used.
+    pub fn local_listing(
+        &self,
+        listener: SocketAddr,
+        name: Option<&str>,
+        scheme: &str,
+        port: Option<u16>,
+    ) -> Option<Problem> {
+        let name = name?
+            .parse::<http::uri::Authority>()
+            .ok()?
+            .host()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+
+        let loopback = name == "localhost"
+            || name.ends_with(".localhost")
+            || name
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+
+        if self.local_apps.is_empty() || !listener.ip().is_loopback() || !loopback {
+            return None;
+        }
+
+        let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+        let mut problem = Problem::new(
+            http::StatusCode::NOT_FOUND,
+            "no_application",
+            "No application is at this name. Each application here is at its own:",
+        );
+        problem.links = self
+            .local_apps
+            .iter()
+            .map(|app| (app.clone(), format!("{scheme}://{app}.localhost{port}/")))
+            .collect();
+        Some(problem)
     }
 
     /// Whether the edge is a daemon's, which makes the preview paths its
@@ -3041,6 +3095,8 @@ mod tests {
             listener_proxies: Vec::new(),
             worker_sockets: Vec::new(),
             no_host: false,
+            local_apps: Vec::new(),
+            listener_certificates: Vec::new(),
             previews: false,
             default_app: String::new(),
             default_release: String::new(),

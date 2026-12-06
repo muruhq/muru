@@ -469,7 +469,8 @@ app = "echo"
 
     assert "[maintenance]" in daemon.muructl("host", "list").stdout
     listed = json.loads(daemon.muructl("host", "list", "--json").stdout)["hosts"]
-    assert {host["name"]: host.get("maintenance", False) for host in listed} == {
+    declared = [host for host in listed if not host.get("automatic")]
+    assert {host["name"]: host.get("maintenance", False) for host in declared} == {
         "other": False,
         "shop": True,
     }

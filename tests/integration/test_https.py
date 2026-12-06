@@ -2,14 +2,18 @@
 
 `muructl run --https` serves TLS next to plain HTTP with a certificate it
 makes itself: issued by the local mkcert authority when one is installed,
-self-signed otherwise. The tests point MURU_CACHE_DIR at a fresh directory
-and CAROOT at an empty one, which forces the self-signed path, so a
-developer's own mkcert authority is neither used nor touched.
+self-signed otherwise, and kept as the entry `localhost` of the certificate
+store in the user state directory. It carries the application's own names
+beside `localhost` and the `--host` names. The tests point MURU_STATE_DIR
+at a fresh directory and CAROOT at an empty one, which forces the
+self-signed path, so a developer's own mkcert authority is neither used
+nor touched.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import ssl
@@ -21,6 +25,10 @@ import pytest
 from support import server as support
 
 CURL = shutil.which("curl")
+
+# The name the fixture project's application is given.
+
+APP = "plain-wsgi"
 
 
 @pytest.fixture(scope="module")
@@ -40,7 +48,7 @@ def server(cache: Path, no_authority: dict[str, str]) -> Iterator[support.Server
     instance = support.start(
         "plain_wsgi:application",
         args=["--https", "--host", "shop.localhost"],
-        env={"MURU_CACHE_DIR": str(cache), **no_authority},
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
     )
 
@@ -51,7 +59,7 @@ def server(cache: Path, no_authority: dict[str, str]) -> Iterator[support.Server
 
 
 def certificate(cache: Path) -> Path:
-    return cache / "certs" / "dev.pem"
+    return cache / "certs" / "localhost.pem"
 
 
 def environ_over_tls(server: support.Server, cafile: Path, hostname: str) -> dict[str, object]:
@@ -93,7 +101,12 @@ def test_plain_http_is_still_served(server: support.Server) -> None:
 def test_certificate_covers_the_default_and_extra_names(
     server: support.Server, cache: Path
 ) -> None:
-    for hostname in ("localhost", "127.0.0.1", "shop.localhost"):
+    # The --host name, and the application's own name and every name
+    # one label under it, with no flag.
+
+    names = ("localhost", "127.0.0.1", "shop.localhost", f"{APP}.localhost", f"api.{APP}.localhost")
+
+    for hostname in names:
         environ = environ_over_tls(server, certificate(cache), hostname)
         expected_sni = "" if hostname == "127.0.0.1" else hostname
         assert environ["muru.tls"]["server_name"] == expected_sni, hostname  # type: ignore[index]
@@ -107,10 +120,14 @@ def test_an_unlisted_name_fails_verification(server: support.Server, cache: Path
 def test_self_signed_certificate_is_announced_with_advice(server: support.Server) -> None:
     log = server.log()
     assert (
-        "muru: self-signed certificate for localhost, 127.0.0.1, ::1, shop.localhost (created"
-        in log
+        "muru: self-signed certificate for localhost, 127.0.0.1, ::1, shop.localhost, "
+        f"{APP}.localhost, *.{APP}.localhost (created" in log
     )
     assert "install mkcert" in log
+
+    # The address shown is the first --host name's, over HTTPS.
+
+    assert re.search(rf"muru: {APP} is at https://shop\.localhost:\d+/\n", log), log
 
 
 @pytest.mark.skipif(CURL is None, reason="curl is needed")
@@ -151,13 +168,17 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
     again = support.start(
         "plain_wsgi:application",
         args=["--https"],
-        env={"MURU_CACHE_DIR": str(cache), **no_authority},
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
     )
 
     try:
         assert again.request_tls("GET", "/", certificate(cache)).status == 200
         assert "(reused, " in again.log()
+
+        # With no --host name the application's own is the one shown.
+
+        assert re.search(rf"muru: {APP} is at https://{APP}\.localhost:\d+/\n", again.log())
     finally:
         again.stop()
 
@@ -169,9 +190,9 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
             "--tls-cert",
             str(certificate(cache)),
             "--tls-key",
-            str(cache / "certs" / "dev-key.pem"),
+            str(cache / "certs" / "localhost-key.pem"),
         ],
-        env={"MURU_CACHE_DIR": str(cache), **no_authority},
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
     )
 
@@ -181,12 +202,58 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
     finally:
         explicit.stop()
 
+    # A certificate of the store is named once, as certs:NAME, and a key
+    # is refused with it.
+
+    shutil.copy(certificate(cache), cache / "certs" / "own.pem")
+    shutil.copy(cache / "certs" / "localhost-key.pem", cache / "certs" / "own-key.pem")
+    stored = support.start(
+        "plain_wsgi:application",
+        args=["--tls-cert", "certs:own"],
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
+        https=True,
+    )
+
+    try:
+        assert stored.request_tls("GET", "/", certificate(cache)).status == 200
+        assert "muru: TLS certificate from certs:own" in stored.log()
+    finally:
+        stored.stop()
+
+    muructl = support.muructl_path()
+    assert muructl is not None
+    own = [str(muructl), "run", "plain_wsgi:application", "--tls-cert", "certs:own"]
+    refused = subprocess.run(
+        [*own, "--tls-key", "own-key.pem", "--print-config"],
+        capture_output=True,
+        text=True,
+        cwd=support.FIXTURES,
+        env={**os.environ, "MURU_STATE_DIR": str(cache)},
+        timeout=60,
+        check=False,
+    )
+    assert refused.returncode != 0
+    assert "--tls-key is not given with --tls-cert certs:own" in refused.stderr, refused.stderr
+
+    # The reference is printed as it was given.
+
+    printed = subprocess.run(
+        [*own, "--print-config"],
+        capture_output=True,
+        text=True,
+        cwd=support.FIXTURES,
+        env={**os.environ, "MURU_STATE_DIR": str(cache)},
+        timeout=60,
+        check=False,
+    )
+    assert 'tls_cert = "certs:own"' in printed.stdout, printed.stdout + printed.stderr
+
 
 def test_https_only_redirects_plain_http(cache: Path, no_authority: dict[str, str]) -> None:
     instance = support.start(
         "plain_wsgi:application",
         args=["--https-only"],
-        env={"MURU_CACHE_DIR": str(cache), **no_authority},
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
     )
 
@@ -222,7 +289,7 @@ def test_mkcert_authority_issues_the_certificate(tmp_path: Path) -> None:
     instance = support.start(
         "plain_wsgi:application",
         args=["--https"],
-        env={"MURU_CACHE_DIR": str(tmp_path), "CAROOT": str(root)},
+        env={"MURU_STATE_DIR": str(tmp_path), "CAROOT": str(root)},
         https=True,
     )
 
@@ -242,8 +309,8 @@ def test_certificate_paths_are_relative_to_the_project(
 
     project = tmp_path / "site"
     (project / "certs").mkdir(parents=True)
-    shutil.copy(certificate(cache), project / "certs" / "dev.pem")
-    shutil.copy(cache / "certs" / "dev-key.pem", project / "certs" / "dev-key.pem")
+    shutil.copy(certificate(cache), project / "certs" / "localhost.pem")
+    shutil.copy(cache / "certs" / "localhost-key.pem", project / "certs" / "localhost-key.pem")
     (project / "app.py").write_text(
         "def application(environ, start_response):\n"
         '    start_response("200 OK", [("Content-Type", "text/plain")])\n'
@@ -252,8 +319,8 @@ def test_certificate_paths_are_relative_to_the_project(
     relative = support.start(
         "app:application",
         chdir=project,
-        args=["--tls-cert", "certs/dev.pem", "--tls-key", "certs/dev-key.pem"],
-        env={"MURU_CACHE_DIR": str(cache), **no_authority},
+        args=["--tls-cert", "certs/localhost.pem", "--tls-key", "certs/localhost-key.pem"],
+        env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
     )
 

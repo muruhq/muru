@@ -13,10 +13,10 @@ Muru fills them and what it adds.
 | `http_version` | `1.0`, `1.1` or `2`, the client's protocol |
 | `method` | The request method (`http` scopes only) |
 | `scheme` | `http` or `https`; `ws` or `wss` on a `websocket` scope |
-| `path` | The request path, percent-decoded, including `root_path` |
-| `raw_path` | The path as received, bytes, still encoded |
+| `path` | The request path, percent-decoded and then decoded as UTF-8, including `root_path`. Bytes that are not UTF-8 become U+FFFD |
+| `raw_path` | The path as the client spelled it, bytes, still encoded. Behind a [trusted proxy](../howto/behind-a-proxy.md) that stripped a prefix, the prefix is in front of it as the proxy sent it, so `raw_path` decodes to `path` |
 | `query_string` | The query string, bytes, still encoded |
-| `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped joined with the [mount's](../howto/mounts.md) path, empty when there is neither |
+| `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, decoded as `path` is, which begins with it. Empty when there is none of them |
 | `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) is buffered by the edge, which adds a `content-length` pair for it |
 | `client` | `(address, port)` of the client |
 | `server` | `(address, port)` of the listener |

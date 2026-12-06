@@ -96,11 +96,12 @@ enum Command {
 
     /// Run one application in a container: configured from the image and the environment, probes and metrics on an admin port, logs on standard output.
     #[command(
-        after_help = "Every setting can also come from the project's [tool.muru.serve] table, the \
-                      file --config or MURU_SERVE_CONFIG names, or an environment variable named \
+        after_help = "Every setting can also come from the project's [tool.muru.serve] table, \
+                      muru.serve.toml in the project directory, the file --config or \
+                      MURU_SERVE_CONFIG names, or an environment variable named \
                       MURU_SERVE_ and the flag in upper snake case, such as MURU_SERVE_PROCESSES. \
-                      The file is read over the project's settings, a variable wins over the \
-                      file and a flag over the variable, and --print-config shows where each \
+                      Each file is read over the one before it, a variable wins over the \
+                      files and a flag over the variable, and --print-config shows where each \
                       came from. --python, --run-dir and --runtime-dir have the variable and no \
                       key in a table."
     )]
@@ -124,7 +125,7 @@ enum Command {
         command: project::ProjectCommand,
     },
 
-    /// The files of a project's source, and the archive of them a daemon elsewhere is sent.
+    /// The files of a project's source, the archive of them a daemon is sent, and the sources a daemon holds.
     Source {
         #[command(subcommand)]
         command: source::SourceCommand,
@@ -295,6 +296,13 @@ enum Command {
     Secret {
         #[command(subcommand)]
         command: admin::SecretCommand,
+    },
+
+    /// Manage the certificate store: list what is served and when it
+    /// expires, and create, add and remove certificates named certs:NAME.
+    Cert {
+        #[command(subcommand)]
+        command: admin::CertCommand,
     },
 
     /// Open the project's application, an application on a daemon, or an
@@ -905,8 +913,10 @@ struct RunArgs {
     https_port: Option<Port>,
 
     /// Certificate chain to serve, PEM, instead of a development
-    /// certificate; a relative path is the project's. Implies --https.
-    #[arg(long, value_name = "FILE", requires = "tls_key")]
+    /// certificate, with --tls-key; a relative path is the project's.
+    /// Or certs:NAME, a certificate of the store in the user state
+    /// directory, alone. Implies --https.
+    #[arg(long, value_name = "FILE")]
     tls_cert: Option<PathBuf>,
 
     /// Private key for --tls-cert, PEM; a relative path is the project's.
@@ -1243,7 +1253,10 @@ fn running(command: &Command) -> admin::Running {
     match command {
         Command::Deploy(args) => admin::Running {
             daemon_only: true,
-            change: Some(format!("deploying {}", args.app())),
+            change: Some(match args.app() {
+                Some(app) => format!("deploying {app}"),
+                None => "deploying the project's application".to_owned(),
+            }),
             project: Some(args.source()),
         },
         Command::Apply(_)
@@ -1561,6 +1574,7 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Runtime { command } => runtime.block_on(provision::run(command)),
         Command::Secret { command } => runtime.block_on(admin::secret(command)),
+        Command::Cert { command } => runtime.block_on(admin::cert(command)),
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),
         Command::Render(args) => runtime.block_on(render::render(*args)),
@@ -1574,6 +1588,9 @@ fn main() -> anyhow::Result<()> {
         Command::Source {
             command: source::SourceCommand::Pack(args),
         } => runtime.block_on(source::pack(args)),
+        Command::Source {
+            command: source::SourceCommand::Stored(args),
+        } => runtime.block_on(source::stored(args)),
         Command::App { command } => runtime.block_on(async move {
             match command {
                 admin::AppCommand::List {
@@ -2732,20 +2749,44 @@ impl Serving {
             anyhow::anyhow!("--access-log-query {query:?} is not keep, mask or drop")
         })?;
 
+        // A certificate of the store holds both files, so a key is not
+        // given with it, and one the settings give is for their own
+        // certificate and not the flag's.
+
+        let tls_cert = args
+            .tls_cert
+            .clone()
+            .or_else(|| settings.tls_cert.as_deref().map(PathBuf::from));
+        let entry = tls_cert.as_deref().and_then(store_certificate);
+
+        let tls_key = match (&args.tls_cert, entry) {
+            (Some(_), Some(_)) => args.tls_key.clone(),
+            _ => args
+                .tls_key
+                .clone()
+                .or_else(|| settings.tls_key.as_deref().map(PathBuf::from)),
+        };
+
+        match (&tls_cert, &tls_key, entry) {
+            (Some(certificate), Some(_), Some(_)) => anyhow::bail!(
+                "--tls-key is not given with --tls-cert {}, which holds both files",
+                certificate.display()
+            ),
+            (Some(_), None, None) => anyhow::bail!(
+                "--tls-cert needs --tls-key, unless it names a certificate of the store as \
+                 certs:NAME"
+            ),
+            _ => {}
+        }
+
         Ok(Self {
             port: port(args.port, &settings.port),
             https: !args.no_https && (args.https || settings.https == Some(true)),
             https_only: !args.no_https_only
                 && (args.https_only || settings.https_only == Some(true)),
             https_port: port(args.https_port, &settings.https_port),
-            tls_cert: args
-                .tls_cert
-                .clone()
-                .or_else(|| settings.tls_cert.as_deref().map(PathBuf::from)),
-            tls_key: args
-                .tls_key
-                .clone()
-                .or_else(|| settings.tls_key.as_deref().map(PathBuf::from)),
+            tls_cert,
+            tls_key,
             hosts: strings(&settings.hosts, &args.hosts),
             env_file: args
                 .env_file
@@ -3158,6 +3199,18 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         ),
     };
 
+    // Each of the three is named by the serve file that sets it, of the
+    // two there may be.
+
+    let (tracing_over, lazy_over, report_over) = match overlay {
+        Some(overlay) => (
+            overlay.tracing_from.clone(),
+            overlay.lazy_imports_from.clone(),
+            overlay.import_report_from.clone(),
+        ),
+        None => (over.clone(), over.clone(), over.clone()),
+    };
+
     // Section 6.15: this machine's instrumentation modules come before the
     // project's, so a tool one developer adds measures the others too.
 
@@ -3182,7 +3235,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let tracing_from_local = (tracing_flag.is_none() && local_tracing.is_some())
-        .then(|| over.clone())
+        .then_some(tracing_over)
         .flatten();
     let tracing = tracing_flag
         .or(local_tracing)
@@ -3207,7 +3260,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     // then muru.local.toml's import_report, then the run tables
     // (muru.local.toml's over the project's), then the project's.
 
-    let lazy_imports_from_local = local_lazy.is_some().then(|| over.clone()).flatten();
+    let lazy_imports_from_local = local_lazy.is_some().then_some(lazy_over).flatten();
     let lazy_imports = local_lazy.or(table.lazy_imports);
 
     let import_report_flag = match (args.import_report, args.no_import_report) {
@@ -3217,7 +3270,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     };
 
     let import_report_from_local = (import_report_flag.is_none() && local_report.is_some())
-        .then(|| over.clone())
+        .then_some(report_over)
         .flatten();
     let import_report = import_report_flag
         .or(local_report)
@@ -3887,9 +3940,10 @@ fn mount_paths(resolved: &Resolved) -> Vec<muru_edge::routing::MountPath> {
 }
 
 /// The application's name, as the edge labels it and the host names it
-/// for muru.context(): the project's `[project] name` when there is one,
-/// else the top-level module of its entrypoint, underscores as hyphens.
-fn app_name(project: &Path, entrypoint: &str) -> String {
+/// for muru.context(): the one the project names (`app` in its
+/// `[tool.muru]` table, else its `[project] name`), else the top-level
+/// module of its entrypoint, underscores as hyphens.
+pub(crate) fn app_name(project: &Path, entrypoint: &str) -> String {
     if let Some(name) = project_name(project) {
         return name;
     }
@@ -3992,29 +4046,61 @@ fn stopping_line(policy: &muru_controller::shutdown::Policy) {
     );
 }
 
+/// The entry of the certificate store that `--tls-cert` or `tls_cert`
+/// names, when it is written `certs:NAME`.
+fn store_certificate(certificate: &Path) -> Option<&str> {
+    certificate
+        .to_str()
+        .and_then(|text| text.strip_prefix(muru_config::CERTS_PREFIX))
+}
+
 /// How TLS was set up: the listener configuration and, for a development
 /// certificate, where it came from.
 struct Tls {
     https: muru_edge::Https,
-    development: Option<devcert::DevCertificate>,
+    development: Option<muru_controller::certs::Managed>,
 }
 
 /// The HTTPS listener for --https, --https-only or --tls-cert (section 13.1).
 /// A relative certificate or key path is the project's, as --chdir makes
-/// every other path.
-fn tls(args: &RunArgs, serving: &Serving, project: &Path) -> anyhow::Result<Option<Tls>> {
+/// every other path. With no certificate named, the development
+/// certificate is asked to carry the names of the application `app`.
+fn tls(
+    args: &RunArgs,
+    serving: &Serving,
+    project: &Path,
+    app: &str,
+) -> anyhow::Result<Option<Tls>> {
     if !serving.tls() {
         return Ok(None);
     }
 
+    let entry = serving.tls_cert.as_deref().and_then(store_certificate);
+
     let (chain, key, development) = match (&serving.tls_cert, &serving.tls_key) {
-        (Some(certificate), Some(key)) => {
+        // An entry of the certificate store, both files of it. The
+        // development certificate named this way is asked for as it is
+        // with no certificate named.
+        (Some(_), _) if entry.is_some_and(|entry| entry != muru_controller::certs::MANAGED) => {
+            let reference = muru_config::Certificate::Store(format!(
+                "{}{}",
+                muru_config::CERTS_PREFIX,
+                entry.unwrap_or_default()
+            ));
+            let (certificate, key) =
+                muru_controller::certs::Store::in_state(&muru_controller::locations::user_state())
+                    .files(&reference, false)
+                    .map_err(anyhow::Error::msg)?;
+            let (chain, key) = muru_edge::tls::load_pem_files(&certificate, &key)?;
+            (chain, key, None)
+        }
+        (Some(certificate), Some(key)) if entry.is_none() => {
             let (chain, key) =
                 muru_edge::tls::load_pem_files(&project.join(certificate), &project.join(key))?;
             (chain, key, None)
         }
         _ => {
-            let certificate = devcert::obtain(&devcert::cache_dir()?, &serving.hosts)?;
+            let certificate = devcert::obtain(app, &serving.hosts)?;
             let (chain, key) =
                 muru_edge::tls::load_pem_files(&certificate.certificate, &certificate.key)?;
             (chain, key, Some(certificate))
@@ -5266,14 +5352,26 @@ async fn run_with(
         muru_common::muru_println!("warning: {line}");
     }
 
+    // The application's name, as the edge labels it and muru.context()
+    // reports it, so a command the log names works as it is.
+
+    let label = match &args.name {
+        Some(name) if muru_config::valid_name(name) => name.clone(),
+        Some(name) => anyhow::bail!(
+            "{name:?} is not a valid application name: lowercase letters, digits and hyphens, up \
+             to 63 characters"
+        ),
+        None => app_name(&resolved.project, &resolved.entrypoint),
+    };
+
     // Every flag and setting is checked before anything is built or
     // provisioned, so a mistake in one is reported as itself rather than
     // as whatever provisioning met first, such as a runtime library that
     // cannot be fetched while offline. Certificates are sorted out here
-    // too, so a bad --tls-cert or an unwritable cache fails with nothing
-    // to clean up.
+    // too, so a bad --tls-cert or an unwritable certificate store fails
+    // with nothing to clean up.
 
-    let tls = tls(&args, &resolved.serving, &resolved.project)?;
+    let tls = tls(&args, &resolved.serving, &resolved.project, &label)?;
 
     let access_log_file = resolved
         .serving
@@ -5293,18 +5391,6 @@ async fn run_with(
     let timeouts = worker_timeouts(&args.timeouts, resolved.timeouts.as_ref())?;
     let requests_budget = timeouts.shutdown + timeouts.websocket_drain_grace;
     let stop_budget = requests_budget + timeouts.exit_grace;
-
-    // The application's name, as the edge labels it and muru.context()
-    // reports it, so a command the log names works as it is.
-
-    let label = match &args.name {
-        Some(name) if muru_config::valid_name(name) => name.clone(),
-        Some(name) => anyhow::bail!(
-            "{name:?} is not a valid application name: lowercase letters, digits and hyphens, up \
-             to 63 characters"
-        ),
-        None => app_name(&resolved.project, &resolved.entrypoint),
-    };
 
     // Section 2.1: the process says what it serves, as `muru run APP` or
     // `muru serve APP`.
@@ -6350,6 +6436,20 @@ async fn run_with(
         if let Some(directory) = &library.pythonpath {
             registration.note_runtime(directory);
         }
+    }
+
+    // The address to open: the application's own name on a loopback
+    // listener, which keeps this project's cookies from the next one's.
+
+    if serve.is_none()
+        && detour_held.is_none()
+        && let Some(choice) = registration
+            .as_ref()
+            .and_then(run_admin::Registration::record)
+            .and_then(|record| open::record_choices(&record).into_iter().next())
+            .filter(|choice| choice.name.ends_with(".localhost"))
+    {
+        muru_common::muru_println!("{label} is at {}", choice.url);
     }
 
     // Section 13.8: commands run from the project directory, or from

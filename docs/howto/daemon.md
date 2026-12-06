@@ -8,14 +8,17 @@ with a deployed application, from [rollouts](rollouts.md) to
 [scaling](scaling.md).
 
 `muructl run` is for development. For an application that stays up, start
-the daemon once and deploy releases to it:
+the daemon once and deploy releases to it.
+[Developing locally with Muru](local-development.md) covers a user
+daemon on your own machine beside `muructl run`, which holds finished
+work as [snapshots](local-development.md#deploying-a-snapshot).
 
 ```
 muructl daemon start
 muructl deploy shop /srv/shop
 ```
 
-The daemon serves HTTP on 127.0.0.1:8080 unless its configuration file
+The daemon serves HTTP on 127.0.0.1:9080 unless its configuration file
 names listeners (see [virtual hosts and TLS](virtual-hosts.md)) or
 `--listen` says otherwise, answering 503 until a release is ready. The
 same file names the proxies to trust (see
@@ -27,7 +30,13 @@ the previous one. Requests in flight on the previous release finish
 first. No request is refused during the switch.
 
 A release reaches the daemon in one of two ways. `muructl deploy` makes
-one now, from a source directory and the flags given. Where a record of
+one now, from a source directory and the flags given. With no
+application named, it deploys the application the project in the source
+directory names, as `muructl run` works it out: `app` in the
+`[tool.muru]` table, else `[project] name` in `pyproject.toml`, else the
+entrypoint's top-level module. So `muructl deploy` alone, in a project's
+directory, deploys that project, and `muructl deploy ../blog` deploys
+the one in another directory. Where a record of
 each release is kept in version control, `muructl render` writes the
 release as a file from the same flags, and `muructl apply` makes the
 daemon match the file, as [declaring applications in
@@ -40,11 +49,15 @@ entrypoint, interface, interpreter, processes, threads, preload mode,
 timeouts, memory policy, environment and the rest a flag can set, read
 from the directory's `[tool.muru]` table unless a flag overrides them,
 exactly as `muructl run` reads them. Release ids are `r1`, `r2` and so
-on unless `--release` names one.
+on unless `--release` names one. The directory is read in place, unless
+the release is deployed as
+[a snapshot of the source](#a-snapshot-of-the-source), which runs from
+a copy.
 
 A release's settings come from its flags, then the [settings on its
-application](#settings-on-the-application), then the source's
-`[tool.muru]` table, then the defaults. Nothing comes from the release
+application](#settings-on-the-application), which the
+[file beside the source](#the-file-beside-the-source) states when there
+is one, then the source's `[tool.muru]` table, then the defaults. Nothing comes from the release
 before it, so a `--timeout soft=3s` or `--env DEBUG=1` given for one
 deploy applies to that release alone, and after a rollback the next
 deploy is what its own flags, the application and the source say. The
@@ -257,6 +270,8 @@ creates it, so they can be in place before its first release.
 `muructl app set` takes the deploy flags for the variables and secrets,
 `--processes`, `--threads`, `--sync-threads`, `--concurrency`,
 `--max-requests`, `--max-lifetime`, `--max-surge`, `--max-unavailable`,
+`--keep-releases` (how many old releases the daemon keeps, see
+[disk space](disk-space.md#keeping-a-set-number-of-releases)),
 `--timeout NAME=DURATION` and `--memory KEY=VALUE`, and `--replace`
 removes the settings not given. `--limit KEY=VALUE` sets one of the
 application's [caps](timeouts.md#the-operators-caps) on what its
@@ -281,6 +296,180 @@ The same settings go on an application's table in a file given to
 files](#declaring-applications-in-files)), and `muructl deployment export`
 writes them there.
 
+### The file beside the source
+
+`muructl deploy` reads a `muru.deploy.toml` in the source directory when
+there is one. The file records, beside the project, what `muructl app
+set` would be typed for and what no flag can say:
+
+```toml
+# muru.deploy.toml, beside the project's pyproject.toml
+deployment = "shop"
+
+[app.shop]
+processes = 4
+keep_releases = 5
+
+[app.shop.env]
+SHOP_DATABASE = "postgres://db/shop"
+STRIPE_KEY = { secret = "vault:stripe" }
+
+[app.shop.places]
+datasets = "/srv/data/shop"
+
+[app.shop.vars]
+region = "eu"
+```
+
+A deploy reads two things of it for the daemon:
+
+- the `deployment` key, which names the
+  [deployment](#deployments) the application belongs to (`default`
+  without one), under the rules an apply has: an application another
+  deployment owns is refused;
+
+- the `[app.NAME]` table of the application being deployed: the
+  settings `muructl app set` takes, `env` with its secret references,
+  `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  [application's table](#declaring-applications-in-files). A relative
+  path is taken from the file's directory.
+
+A third key, `snapshot`, says whether the deploy is of
+[a snapshot of the source](#a-snapshot-of-the-source).
+
+The table is written to the application before the release is made, so
+the release starts with the places and values it binds. A release's
+settings then come from the deploy's flags, the file's table, the
+source's `[tool.muru]` and the defaults, in that order.
+
+The file states the application's table in full, as an applied file
+does. A setting `muructl app set` made that the file leaves out is
+removed at the next deploy that reads the file, and `muructl app set`
+says so on an application whose last deploy read one. On an application
+a named deployment owns, `muructl app set` is refused: change the file
+and deploy.
+
+`deploy --dry-run` names the file, lists what it would change of the
+application, and gives the file as the layer of each setting it sets:
+
+```console
+$ muructl deploy --dry-run
+muru: plan (nothing changed): release shop@r4, shop.wsgi:application 4x8 from /srv/shop
+  the application's table is read from /srv/shop/muru.deploy.toml
+    set-places shop: datasets at /srv/data/shop
+  processes = 4                         (muru.deploy.toml)
+  env SHOP_DATABASE (muru.deploy.toml)
+```
+
+`muructl release show` and `muructl deployment show --effective` name
+the file as the layer in the same way.
+
+A deploy makes its own release and cannot say when a host or a route
+should be removed, so it refuses a file that holds more than its own
+application's table, saying what to use:
+
+| In the file | Refused because | Use |
+| --- | --- | --- |
+| A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
+| A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
+| Hosts, routes, upstreams, services, overlays, client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+
+`muructl deploy -f FILE` reads FILE in place of the source's
+`muru.deploy.toml`, and `muructl deploy --no-file` reads none, for a
+deploy from a checkout whose file is not the one wanted, such as a
+production deploy from a project whose file is for local use.
+`muructl apply` reads only the files `-f` names.
+
+### A snapshot of the source
+
+`muructl deploy` deploys the source directory in place: the release
+reads its code from that directory for as long as it runs.
+`muructl deploy --snapshot` deploys a copy instead. It packs the
+directory's files, the ones [`muructl source pack`](source-archives.md)
+packs, gives them to the daemon, which stores them in its state
+directory, and the release runs from the stored copy:
+
+```console
+$ muructl deploy --snapshot
+muru: snapshot of /home/me/shop: 214 file(s), 3.1MB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80, stored
+muru: release shop@r5 is ready and serving, commit 4f2a9c1e0b3d+ of main
+```
+
+The release holds the files as they were when it was deployed. Editing
+the directory afterwards changes nothing the release serves, and
+`muructl rollback` to a release deployed as a snapshot returns to that
+release's code as well as its settings.
+
+`snapshot = true` at the top of the
+[file beside the source](#the-file-beside-the-source) makes every
+deploy of the project a snapshot, and `--no-snapshot` deploys the
+directory in place for one deploy:
+
+```toml
+# muru.deploy.toml
+snapshot = true
+
+[app.shop]
+keep_releases = 3
+```
+
+`muructl apply` accepts a file with the key and does nothing with it.
+
+A snapshot holds no `.venv`. The daemon builds the release's
+environment from the snapshot's `uv.lock`, as
+[building the environment on the node](#building-the-environment-on-the-node)
+describes, so the release runs on the packages the lock names. A
+snapshot is refused for a source with no `uv.lock` and with
+`--build never`. A [managed server](managed-servers.md#the-servers-environment)
+release runs its command on the environment built from the lock.
+
+The stored copy is read-only. A release keeps the files it writes in
+its [data directory](data-directory.md), and a command that builds
+files for the release writes them to its
+[static directory](static-files.md). `muructl command run` and
+`muructl exec` on the release run in the stored copy.
+
+What the project's `.gitignore` files leave out is not in a snapshot. A
+`[[static]]` entry whose directory is left out refuses the deploy, and
+a place whose default is left out is named in a warning. `include` in
+the project's [`[tool.muru.pack]` table](source-archives.md#what-goes-in)
+packs such a directory.
+
+A path the project's own settings give, a place's default or a
+`[[static]]` directory, is taken from the stored copy. A relative path
+in `muru.deploy.toml` is taken from that file's directory.
+
+`deploy --dry-run` packs the files and stores nothing. It says how many
+files the snapshot would hold, their size and digest, and where the
+release would run from:
+
+```console
+$ muructl deploy --snapshot --dry-run
+muru: plan (nothing changed): release shop@r6, shop.wsgi:application 4x8 from /home/me/.local/state/muru/sources/shop/9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+  a snapshot of /home/me/shop would be stored: 214 file(s), 3.1MB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+    the release would run from /home/me/.local/state/muru/sources/shop/9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80
+```
+
+Deploying files that have not changed stores nothing new: the daemon
+holds one copy for each set of files, which the releases made from it
+share, and each release has its own environment. `muructl release list`
+shows `stored` and the start of the digest as such a release's source,
+and `muructl release show` gives the digest, the number of files, their
+size, the directory they were packed from and the releases that share
+the copy:
+
+```console
+$ muructl release list shop
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+shop@r5                  ready      yes      4 (4x8)          4f2a9c1e0b3d+    17.1MB stored sha256:9f2c5c0f4a6d
+shop@r4                  retained            1 (4x8)          4f2a9c1e0b3d     17.1MB stored sha256:0b7e41c2d9aa
+```
+
+The daemon removes a stored copy with the last release made from it;
+[Disk space](disk-space.md#stored-sources) has the rules. A
+[detour](detours.md) of the application runs from its own directory,
+whatever the serving release runs from.
+
 ### What a release's environment holds
 
 A release's host, workers, commands and managed servers start from a
@@ -288,7 +477,10 @@ clean environment, whoever started the daemon and from wherever:
 
 1. What Muru sets: the `MURU_` variables, the interpreter's directory first
    on `PATH`, `VIRTUAL_ENV`, `PYTHONPATH` with the runtime library first,
-   and the bytecode settings.
+   and the bytecode settings. A managed server gets the interpreter's
+   directory and `VIRTUAL_ENV` when it runs on an
+   [environment](managed-servers.md#the-servers-environment), and no
+   runtime library or bytecode settings.
 
 2. A small base taken from the daemon's own environment when set there:
    `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`.
@@ -458,6 +650,10 @@ A file kept beside a project's code like this is named
 `muru.deploy.toml`. `muru.toml` there is the project's settings file,
 which has other keys, and a file in this format saved under that name is
 refused as one. Anywhere else, the file's name is yours to choose.
+`muructl deploy` reads a file of that name in the source directory, when
+it holds the application's table and no release (see
+[the file beside the source](#the-file-beside-the-source)); a file that
+declares releases is for `muructl apply`.
 
 ### Writing a release's table
 
@@ -978,7 +1174,7 @@ one command brings up a daemon that serves:
 
 ```console
 $ muructl daemon start --apply deploy.d/
-muru: daemon started (pid 4301), serving on http://127.0.0.1:8080, log /home/me/.local/state/muru/log/daemon.log
+muru: daemon started (pid 4301), serving on http://127.0.0.1:9080, log /home/me/.local/state/muru/log/daemon.log
 muru: start apply of /home/me/deploy.d: 2 changes applied
 ```
 
@@ -1030,7 +1226,10 @@ project's extras and groups, into the state directory under
 `building` state meanwhile, uv's lines go to the release log tagged
 `[build]`, each with the full UTC time in front as every line of the
 file has, and a failed build fails the release with uv's last line. A
-source with its own `.venv` is used as it is, as before.
+source with its own `.venv` is used as it is. A
+[managed server](managed-servers.md#the-servers-environment) release
+gets an environment by the same rules and settings, and its command
+runs on it.
 
 ```
 muructl deploy shop /srv/shop                        # builds when the source has a lock and no .venv
@@ -1129,6 +1328,7 @@ which nothing cleans. With a release whose number is 142:
     └── h/142/                           one release's host
         ├── host.toml                    the host, for the next daemon to take over
         ├── relay.toml                   its log relay
+        ├── certs/                       the certificate store
         └── secrets/                     secrets delivered as files
 ```
 
@@ -1635,7 +1835,7 @@ HTTP requests.
 
 ### Listening and the admin socket
 
-The daemon listens on `127.0.0.1:8080` unless told otherwise, so in a
+The daemon listens on `127.0.0.1:9080` unless told otherwise, so in a
 container it takes `--listen 0.0.0.0:8080` or a `[[listener]]` entry.
 The admin socket is in the run directory, inside the container, so the
 commands that manage it run through `docker exec`, and only someone who
@@ -1735,7 +1935,7 @@ covers the command, development runs, the daemon and releases.
 
 The daemon reads one file of its own, which says how it runs: its
 listeners, limits, logs, metrics and the rest. It need not exist;
-without it the daemon serves HTTP on 127.0.0.1:8080 with the defaults.
+without it the daemon serves HTTP on 127.0.0.1:9080 with the defaults.
 What the daemon serves is not in it: an application, a host or a route
 there is refused, and goes in a file for [`muructl
 apply`](#declaring-applications-in-files).

@@ -23,7 +23,7 @@ Every host answers on every listener unless its `listeners` key names
 some. A TLS listener has no certificate of its own: it serves the
 certificates of the virtual hosts that answer on it, chosen as [TLS](#tls)
 describes. Without any listener, the daemon serves plain HTTP on
-127.0.0.1:8080, and `muructl daemon run --listen` serves plain HTTP on one
+127.0.0.1:9080, and `muructl daemon run --listen` serves plain HTTP on one
 address alone.
 
 ## Hosts and routes
@@ -91,8 +91,10 @@ The application sees the name the request matched with as `SERVER_NAME`
 `use_canonical_name` is true; `HTTP_HOST` is always what the client sent.
 
 With no host declared and one application serving, every request on
-every listener goes to it. An action that would make a second application
-serve while no host is declared is refused: `muructl deploy`, a traffic
+every listener goes to it. A user daemon that listens only on loopback
+addresses serves several applications with no host declared, each at its
+[automatic name](#automatic-names). Anywhere else, an action that would
+make a second application serve while no host is declared is refused: `muructl deploy`, a traffic
 switch or rollout to a held release, and `muructl apply`, whether its file
 adds a second serving application or removes the last host while several
 serve. The refusal shows a host and a route for each application, ready
@@ -126,6 +128,58 @@ daemon's store was changed by hand, every request is answered 421 with
 the reason `no_host` and a body that names no application, a
 `routing.no_host` event says so at warning level, and `muructl status`
 and `muructl daemon status` carry a line about it.
+
+## Automatic names
+
+[Developing locally with Muru](local-development.md) shows these names
+in use for a run and a user daemon together. A user daemon answers every application that serves at `APP.localhost`
+and at every name one label under it, `*.APP.localhost`, on each
+listener bound to a loopback address (`127.0.0.1` or `::1`). Browsers
+resolve every name ending in `.localhost` to this machine, so nothing is
+declared and nothing is added to the hosts file:
+
+```console
+$ muructl deploy shop ./shop
+muru: release shop@r1 is ready and serving
+muru: shop is at http://shop.localhost:9080/
+$ muructl deploy blog ./blog
+muru: release blog@r1 is ready and serving
+muru: blog is at http://blog.localhost:9080/
+```
+
+`muructl open APP` opens that address, and `muructl host list` and
+`muructl route list` show the names, marked as automatic:
+
+```console
+$ muructl host list
+HOST             TLS      LISTENERS  NAMES
+blog.localhost            127.0.0.1:9080 blog.localhost, *.blog.localhost [automatic]
+shop.localhost            127.0.0.1:9080 shop.localhost, *.shop.localhost [automatic]
+```
+
+With one application serving and no host declared, it also takes the
+requests for every other name, `localhost` and `127.0.0.1` among them.
+With several, a request for `localhost`, a name under it that no
+application has, or a loopback address is answered 404 with the reason
+`no_application` and a page that lists each application's address.
+
+A name a declared host claims, exactly or by a wildcard such as
+`*.localhost`, goes to that host, and a host declared as
+`[host."shop.localhost"]` replaces the automatic one. The automatic
+names stay beside declared hosts, so `shop.localhost` goes on answering
+after a file gives the application its public name.
+
+The names are answered only by a user daemon and only on loopback
+listeners. A listener on any other address answers the declared hosts
+alone, and the system daemon answers no automatic names. To turn them
+off, in the daemon's file:
+
+```toml
+[daemon]
+local_names = false
+```
+
+The key is read when the daemon starts.
 
 ## An application under a sub path
 
@@ -196,16 +250,110 @@ takes the `strip_prefix` of the route it lands on.
 `muructl apply --dry-run` shows the key in the route's line and
 `muructl route list` as `[strip_prefix /app]`.
 
+## How paths are written and matched
+
+A path in the configuration is text, written as it reads, in the UTF-8
+the file is in:
+
+```toml
+[[route]]
+host = "shop"
+path = "/café"
+app = "shop"
+strip_prefix = "/café"
+```
+
+A request's path is percent-decoded before it is matched, so the route
+takes every spelling of the path a client can send, and the application
+gets the path decoded:
+
+| Request | WSGI | ASGI |
+| --- | --- | --- |
+| `/caf%C3%A9/menu` | `SCRIPT_NAME=/cafÃ©`, `PATH_INFO=/menu` | `root_path=/café`, `path=/café/menu` |
+| `/caf%c3%a9/menu` | the same | the same, with `raw_path` as sent |
+| `/c%61f%C3%A9/menu` | the same | the same, with `raw_path` as sent |
+
+WSGI's values are the decoded bytes as a Latin-1 string, as PEP 3333
+asks, which a framework turns into text; ASGI's are decoded as UTF-8.
+The same holds for every path in the configuration: a
+[mount's](mounts.md), a [worker group's](worker-groups.md), a
+[request rule's](request-settings.md), a static directory's and a
+maintenance exemption's.
+
+- A `%` in a configuration path is refused, with the text to write:
+
+  ```console
+  $ muructl apply -f muru.deploy.toml
+  muru: plan
+    route shop /caf%C3%A9: the path /caf%C3%A9: a path is written as text, not percent-encoded; write it decoded, /café
+  ```
+
+- Paths are compared byte for byte once decoded, so the two Unicode
+  forms of an accented character, composed (NFC) and decomposed (NFD),
+  are different paths. Browsers send the composed form, so write paths
+  in it.
+
+- A request whose path has an encoded slash (`%2F`), a backslash (as
+  itself or `%5C`), an encoded NUL (`%00`) or a `%` that begins no
+  escape is answered 400 with the reason `bad_path`, whatever it would
+  have reached.
+
+- An [upstream](upstreams.md), a [managed server](managed-servers.md)
+  and a [detour](detours.md) are sent the path as the client spelled it.
+
 ## TLS
 
-A host's `tls` table names its certificate chain (leaf first) and private
-key as PEM files; relative paths are taken from the file's directory. The
-daemon reads them when the host is applied, refuses the apply when they
-cannot be read or do not go together, and sends them to the edge with its
-routing snapshot, so no private key is read by the edge itself.
+A host's `tls` names its certificate, in one of two forms:
 
-A TLS listener presents the certificate of one of the hosts that answer
-on it, chosen in this order:
+```toml
+[host.shop]
+names = ["shop.example.com"]
+tls = { certificate = "certs/shop.pem", key = "certs/shop-key.pem" }
+
+[host.blog]
+names = ["blog.test"]
+tls = "certs:blog-test"
+```
+
+The table names the certificate chain (leaf first) and the private key
+as PEM files; relative paths are taken from the file's directory. It
+suits files kept anywhere, such as those an ACME client renews in
+place. `"certs:NAME"` names the entry `NAME` of the daemon's certificate
+store, the `certs` directory of its state directory, where the entry is
+the pair `NAME.pem` and `NAME-key.pem`.
+
+The daemon reads the certificate when the host is applied, refuses the
+apply when the files cannot be read or do not go together, or when the
+store has no such entry, and sends the certificate to the edge with its
+routing snapshot, so no private key is read by the edge itself.
+`muructl host list` and `muructl deployment export` give the `tls` as
+the file wrote it.
+
+`muructl cert` creates, adds, lists and removes the store's entries,
+and `muructl cert list` shows every certificate the daemon serves with
+its expiry: see [Managing certificates](certificates.md).
+
+### A listener's own certificate
+
+A listener's `tls` is `true`, or a certificate in either form, in the
+daemon's file:
+
+```toml
+[[listener]]
+address = "0.0.0.0:443"
+tls = "certs:node"
+```
+
+TLS is on, and the listener's certificate is served to a connection
+that no host with a certificate of its own claims: a client that
+connects by address, or one that asks for the name of a host with no
+`tls`. The daemon does not start, and a reload is refused, when the
+files cannot be read or the store has no such entry.
+
+### Which certificate a connection gets
+
+A TLS listener presents one certificate to each connection, chosen in
+this order among the hosts that answer on it:
 
 1. The host whose name the client asks for: exact, then wildcard.
 
@@ -215,11 +363,40 @@ on it, chosen in this order:
 
 3. The default host.
 
-4. The first host with a certificate.
+4. The listener's own certificate.
 
-A listener with no host that has a certificate refuses the handshake. A
-host without a `tls` table still answers on a TLS listener under
-another host's certificate when the client accepts it.
+5. The first host with a certificate.
+
+A listener with no certificate of its own and no host that has one
+refuses the handshake. A host without a `tls` still answers on a TLS
+listener under the certificate chosen, when the client accepts it.
+
+### The development certificate under a user daemon
+
+On a user daemon, `certs:localhost` names the development certificate
+that `muructl run --https` uses, and the daemon keeps it covering the
+[automatic names](#automatic-names) of every application it has:
+
+```toml
+[[listener]]
+address = "127.0.0.1:9080"
+
+[[listener]]
+address = "127.0.0.1:9443"
+tls = "certs:localhost"
+```
+
+```console
+$ muructl deploy shop ./shop
+muru: release shop@r1 is ready and serving
+muru: shop is at https://shop.localhost:9443/
+```
+
+The certificate is issued when it is first needed, and again when an
+application is added whose names it lacks; the edge is given the new
+one as it is a renewed one. [HTTPS in development](https.md) describes
+the certificate and how browsers come to trust it. The system daemon
+refuses `certs:localhost`.
 
 So a site reached by address, as `https://192.0.2.10/`, lists the
 address in its host's `names` and has a certificate that lists it too.
@@ -228,13 +405,16 @@ without a host naming it, the request goes to the default host, or is
 refused with 421. An IPv6 address is written in brackets, as
 `"[2001:db8::10]"`.
 
-A replaced certificate file is picked up by `muructl daemon reload` (or
-SIGHUP), by an apply of a file that declares the host, changed or not,
-and by anything else that sends the edge a snapshot, such as a deploy.
-The daemon reads every TLS host's files again, keeps each pair that is
+### Renewed certificates
+
+A replaced certificate file, or a replaced entry of the store, is picked
+up by `muructl daemon reload` (or SIGHUP), by an apply of a file that
+declares the host, changed or not, and by anything else that sends the
+edge a snapshot, such as a deploy. The daemon reads every TLS host's
+and listener's certificate again, keeps each pair that is
 whole and goes together, and sends the edge those that changed, which new
 connections get at once. A file that cannot be read, or a key that does
-not go with its certificate, leaves the host on the certificate it had,
+not go with its certificate, leaves the host or listener on the certificate it had,
 which the reload or apply says and a `certificate.unreadable` event
 records. So a renewal that runs a hook needs one command, certbot's
 deploy hook for one:

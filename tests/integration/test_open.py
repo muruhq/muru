@@ -75,13 +75,18 @@ def test_open_finds_a_runs_url_and_signs_in_to_a_daemons_dashboard(tmp_path: Pat
     )
 
     try:
-        assert wait_for_lines(opened, 1) == [f"https://localhost:{run.https_port}/"]
+        # The application's own name is the one opened and printed, and
+        # localhost is still listed.
+
+        own = f"https://plain-wsgi.localhost:{run.https_port}/"
+        assert wait_for_lines(opened, 1) == [own]
 
         printed = open_("--print")
-        assert printed.stdout.strip() == f"https://localhost:{run.https_port}/", printed.stderr
+        assert printed.stdout.strip() == own, printed.stderr
         assert open_("--http", "--print", "/admin/").stdout.strip() == (
-            f"http://localhost:{run.port}/admin/"
+            f"http://plain-wsgi.localhost:{run.port}/admin/"
         )
+        assert f"https://localhost:{run.https_port}/" in open_("--list").stdout
 
         # The run's dashboard needs no sign-in.
 
@@ -103,7 +108,7 @@ def test_open_finds_a_runs_url_and_signs_in_to_a_daemons_dashboard(tmp_path: Pat
         daemon.deploy("shop", SHOP)
         socket = ["--socket", str(daemon.run_dir / "admin.sock")]
         listed = open_("shop", "--print", *socket)
-        assert listed.stdout.strip() == f"http://localhost:{daemon.port}/", listed.stderr
+        assert listed.stdout.strip() == f"http://shop.localhost:{daemon.port}/", listed.stderr
 
         assert open_("--dashboard", *socket).returncode == 0
         link = wait_for_lines(opened, 3)[2]
@@ -116,7 +121,7 @@ def test_open_finds_a_runs_url_and_signs_in_to_a_daemons_dashboard(tmp_path: Pat
 
         # The node page lists where the application is reached.
 
-        assert f"<code>http://localhost:{daemon.port}/</code>" in front.read().decode()
+        assert f"<code>http://shop.localhost:{daemon.port}/</code>" in front.read().decode()
         assert get(link).status == 403, "the link is used once"
     finally:
         daemon.stop()

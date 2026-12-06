@@ -2546,6 +2546,11 @@ impl Admin for Service {
         rollback(pb::RollbackRequest) -> pb::Release, "muructl rollback";
         drain_release(pb::DrainReleaseRequest) -> pb::Release, "muructl drain";
         list_cache(pb::ListCacheRequest) -> pb::ListCacheResponse, "muructl cache";
+        store_source(tonic::Streaming<pb::StoreSourceRequest>) -> pb::StoredSource, "muructl deploy --snapshot";
+        list_stored_sources(pb::ListStoredSourcesRequest) -> pb::ListStoredSourcesResponse, "muructl source stored";
+        list_certificates(pb::ListCertificatesRequest) -> pb::ListCertificatesResponse, "muructl cert";
+        put_certificate(pb::PutCertificateRequest) -> pb::PutCertificateResponse, "muructl cert";
+        remove_certificate(pb::RemoveCertificateRequest) -> pb::RemoveCertificateResponse, "muructl cert remove";
         prune_cache(pb::PruneCacheRequest) -> pb::RemoveCacheResponse, "muructl cache prune";
         clear_cache(pb::ClearCacheRequest) -> pb::RemoveCacheResponse, "muructl cache clear";
         prune_releases(pb::PruneReleasesRequest) -> pb::RemoveReleasesResponse, "muructl release prune";
