@@ -856,11 +856,15 @@ fn build_environ<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let environ = PyDict::new(py);
     environ.set_item(intern!(py, "REQUEST_METHOD"), &head.method)?;
+
+    // PEP 3333 and RFC 3875: SCRIPT_NAME and PATH_INFO are the decoded
+    // path in two parts, its bytes as a Latin-1 string. The edge sends
+    // the script name percent-encoded, as it does the path.
+
     let path = latin1(&percent_decode(&head.raw_path));
-    let path_info = path
-        .strip_prefix(head.script_name.as_str())
-        .unwrap_or(&path);
-    environ.set_item(intern!(py, "SCRIPT_NAME"), &head.script_name)?;
+    let script_name = latin1(&percent_decode(head.script_name.as_bytes()));
+    let path_info = path.strip_prefix(script_name.as_str()).unwrap_or(&path);
+    environ.set_item(intern!(py, "SCRIPT_NAME"), &script_name)?;
     environ.set_item(intern!(py, "PATH_INFO"), path_info)?;
     environ.set_item(intern!(py, "QUERY_STRING"), latin1(&head.query))?;
 

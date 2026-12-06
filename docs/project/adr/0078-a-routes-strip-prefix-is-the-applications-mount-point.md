@@ -116,3 +116,8 @@ the route moves.
 
 Issue 910, and issue 906, which corrected section 4.9's examples with
 it; sections 4.5, 4.13, 6.7 and appendix D.
+
+ADR 0121 changes one point of this record: a request path with an
+encoded slash is refused before routing, where this record let it
+through with the boundary unmoved, and the stripped part reaches
+`SCRIPT_NAME` decoded.

@@ -77,6 +77,10 @@ mount's path is relative to the stripped part instead: with
 `strip_prefix = "/app"`, the mount at `/sub` serves `/app/sub/...` with
 `SCRIPT_NAME=/app/sub`.
 
+A mount's path is written as text and matched against the request's
+decoded path, as [every path in the configuration](virtual-hosts.md#how-paths-are-written-and-matched)
+is.
+
 A worker with any ASGI mount runs one event loop, and every ASGI
 application on it, the default mount's or a named one's, has its own
 lifespan: each is started before the worker is ready and shut down when

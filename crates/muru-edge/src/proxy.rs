@@ -482,13 +482,20 @@ fn host(text: &str) -> Option<String> {
     valid.then(|| text.to_owned())
 }
 
-/// A prefix as a path: starting with a slash, with no trailing one.
+/// A prefix as a path: starting with a slash, with no trailing one. It
+/// is a leading part of the path the client asked for, so it is one a
+/// request's path may be (section 4.5), with no encoded slash, backslash
+/// or NUL, and it has no `.` or `..` segment, which would make
+/// `SCRIPT_NAME` name somewhere other than it says. The proxy's spelling
+/// is kept.
 fn prefix(text: &str) -> Option<String> {
     let text = text.trim().trim_end_matches('/');
     let valid = text.starts_with('/')
         && text
             .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'?' && byte != b'#');
+            .all(|byte| byte.is_ascii_graphic() && byte != b'?' && byte != b'#')
+        && muru_common::paths::canonical(text)
+            .is_ok_and(|path| !path.split('/').any(|segment| matches!(segment, "." | "..")));
     valid.then(|| text.to_owned())
 }
 

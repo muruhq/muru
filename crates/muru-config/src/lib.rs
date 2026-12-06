@@ -1217,6 +1217,9 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
         let mut paths = Vec::new();
 
         for path in &rule.paths {
+            muru_common::paths::check_text(path)
+                .map_err(|error| fail(format!("paths: {error}")))?;
+
             let pattern = muru_common::patterns::Pattern::parse(path)
                 .map_err(|error| fail(format!("paths: {error}")))?
                 .text();
@@ -1329,6 +1332,7 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
 /// rule's are.
 pub fn check_group_paths(paths: &[String]) -> Result<(), String> {
     for path in paths {
+        muru_common::paths::check_text(path).map_err(|error| format!("paths: {error}"))?;
         muru_common::patterns::Pattern::parse(path).map_err(|error| format!("paths: {error}"))?;
     }
 
@@ -3672,7 +3676,9 @@ pub struct Route {
     pub name: Option<String>,
     /// The virtual host.
     pub host: String,
-    /// The path prefix, `/` for everything. The longest prefix wins.
+    /// The path prefix, `/` for everything. The longest prefix wins. It is
+    /// written as text, such as `/café`, and matched against the request's
+    /// decoded path.
     #[serde(default = "root_path")]
     #[schemars(extend("default" = "/"))]
     pub path: String,
@@ -3880,6 +3886,8 @@ pub fn check_strip_prefix(route: &Route) -> Result<(), String> {
     if !prefix.starts_with('/') {
         return Err(format!("strip_prefix {prefix} must start with /"));
     }
+
+    muru_common::paths::check_text(prefix).map_err(|error| format!("strip_prefix {error}"))?;
 
     let stripped = stripped_part(Some(prefix));
     let path = route.path.trim_end_matches('/');
@@ -5666,6 +5674,8 @@ fn check_static_with(
             return Err(format!("{label}: the path must start with /"));
         }
 
+        muru_common::paths::check_text(&entry.path).map_err(|error| format!("static {error}"))?;
+
         if entry.path.trim_end_matches('/').is_empty() {
             return Err(format!(
                 "{label}: / cannot be a static prefix; name the directory's own prefix, such as /static/"
@@ -5859,6 +5869,11 @@ pub fn check_error_pages(
             return Err(format!("error_pages: {key}: path must start with /"));
         }
 
+        if let Some(path) = &page.path {
+            muru_common::paths::check_text(path.split('?').next().unwrap_or(path))
+                .map_err(|error| format!("error_pages: {key}: path {error}"))?;
+        }
+
         if let Some(file) = &page.file
             && !relative_files
             && !file.starts_with('/')
@@ -5934,6 +5949,9 @@ pub fn check_auth(table: &Auth) -> Result<(), String> {
         return Err(format!("auth: path {:?} must start with /", table.path));
     }
 
+    muru_common::paths::check_text(table.path.split('?').next().unwrap_or(&table.path))
+        .map_err(|error| format!("auth: path {error}"))?;
+
     if let Some(text) = &table.timeout
         && let Err(error) = parse_duration(text)
     {
@@ -5994,6 +6012,11 @@ pub fn check_maintenance(table: &Maintenance) -> Result<(), String> {
         return Err(format!(
             "maintenance: exempt_paths: {path:?} must start with /"
         ));
+    }
+
+    for path in &table.exempt_paths {
+        muru_common::paths::check_text(path)
+            .map_err(|error| format!("maintenance: exempt_paths: {error}"))?;
     }
 
     for address in &table.exempt_addresses {

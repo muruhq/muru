@@ -892,7 +892,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
 | `mode` | string |  | The site mode passed to the application as muru.mode, for example read-only. |
 | `name` | string |  | A name for the route, unique among routes, by which overlays change it. |
-| `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. |
+| `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to the route's requests, after the host's. |
 | `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |

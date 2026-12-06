@@ -13,7 +13,7 @@ specification is maintained.
 
 | Key | Value |
 | --- | --- |
-| REQUEST_METHOD, SCRIPT_NAME, PATH_INFO, QUERY_STRING | from the request; SCRIPT_NAME is the trusted prefix, then the part the route strips (`strip_prefix`, section 4.5), then the mount path |
+| REQUEST_METHOD, SCRIPT_NAME, PATH_INFO, QUERY_STRING | from the request; SCRIPT_NAME is the trusted prefix, then the part the route strips (`strip_prefix`, section 4.5), then the mount path, and PATH_INFO the rest of the path. Both are percent-decoded, their bytes as a Latin-1 string (PEP 3333), so together they are the decoded path |
 | CONTENT_TYPE, CONTENT_LENGTH | from headers; CONTENT_LENGTH also set for buffered chunked bodies |
 | SERVER_NAME, SERVER_PORT, SERVER_PROTOCOL | matched or canonical host name, resolved port, client protocol (HTTP/1.1, HTTP/2, HTTP/3) |
 | REMOTE_ADDR, REMOTE_PORT | resolved client; REMOTE_PORT only when known |
@@ -43,7 +43,7 @@ specification is maintained.
 
 ## D.2 ASGI scope
 
-Standard ASGI 3.0 keys (type, asgi, http_version, method, scheme, path, raw_path, query_string, root_path, headers, client, server, state), with root_path set to the trusted prefix plus the mount path. Muru values are under scope['extensions']['muru'] with the same names as the muru.* environ keys, plus asgi_to_wsgi, the handoff object of section 6.14, on http scopes; its handoff() raises muru.HandoffNotEnabled unless the mount has handoff = 'wsgi'. Supported extensions: http.response.pathsend and http.response.zerocopysend (file hints), and tls.
+Standard ASGI 3.0 keys (type, asgi, http_version, method, scheme, path, raw_path, query_string, root_path, headers, client, server, state), with root_path set to the trusted prefix, then the part the route strips (`strip_prefix`, section 4.5), then the mount path, as SCRIPT_NAME is. path and root_path are percent-decoded and then decoded as UTF-8, a byte sequence that is not UTF-8 becoming U+FFFD, and path begins with root_path. raw_path is the path as the client spelled it, still encoded, with a trusted prefix in front of it in the proxy's spelling, so that it decodes to path; it is not the bytes the edge received when a proxy stripped a prefix (issue 1190). Muru values are under scope['extensions']['muru'] with the same names as the muru.* environ keys, plus asgi_to_wsgi, the handoff object of section 6.14, on http scopes; its handoff() raises muru.HandoffNotEnabled unless the mount has handoff = 'wsgi'. Supported extensions: http.response.pathsend and http.response.zerocopysend (file hints), and tls.
 
 ## D.3 Environment variables set by Muru
 

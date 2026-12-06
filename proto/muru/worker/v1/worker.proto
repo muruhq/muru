@@ -76,7 +76,7 @@ message RequestHead {
   Peer proxy = 10;                  // original peer when behind trusted proxies
   TlsInfo tls = 11;
   string mount = 12;
-  string script_name = 13;
+  string script_name = 13;          // the leading part of the path that is the application's mount point, percent-encoded as raw_path is; SCRIPT_NAME and root_path are it decoded
   string route = 14;
   string release = 15;
   uint64 deadline_unix_ms = 16;
