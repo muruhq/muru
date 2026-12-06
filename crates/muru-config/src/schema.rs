@@ -251,8 +251,9 @@ struct LocalBuild {
 /// The top-level keys of a document that say what the daemon serves, and
 /// belong to applied files alone (ADR 0079). Every other key but the
 /// shared ones is the daemon's own.
-pub const DEPLOYMENT_TABLES: [&str; 7] = [
+pub const DEPLOYMENT_TABLES: [&str; 8] = [
     "deployment",
+    "snapshot",
     "app",
     "host",
     "route",

@@ -57,6 +57,11 @@ pub async fn serve(
     };
 
     tokio::spawn(async move {
+        // Issue 865: what the source store holds that nothing uses is
+        // looked at once, as the daemon starts.
+
+        retention.settle_sources_at_start().await;
+
         while let Some(app) = retained.recv().await {
             retention.apply_retention(&app).await;
         }
@@ -896,6 +901,13 @@ impl Admin for Service {
         let request = request.into_inner();
         self.check_freeze(&request.app, "deploy", request.override_freeze)?;
 
+        if !request.planned_source.is_empty() {
+            return Err(Status::invalid_argument(
+                "planned_source is for the plan of a deploy: a deploy names the source the \
+                 daemon holds as stored_source",
+            ));
+        }
+
         let file = deploy_file(&request)
             .map_err(|refusals| Status::invalid_argument(refusals.join("\n")))?;
 
@@ -1058,10 +1070,41 @@ impl Admin for Service {
             }
         };
 
-        let spec = match self
+        // Issue 1206: the plan of a deploy that would store its source
+        // first is made from the directory the source would be packed
+        // from, and names the directory the release would run from.
+
+        let mut planned_source = None;
+
+        let resolved = self
             .resolve_deploy(&request, file.as_ref(), provisioning)
             .await?
-        {
+            .and_then(|mut spec| {
+                if request.planned_source.is_empty() {
+                    return Ok(spec);
+                }
+
+                let sources = self
+                    .sources()
+                    .map_err(|status| status.message().to_owned())?;
+                let tree = sources.tree(&request.app, &request.planned_source)?;
+                let held = sources.held(&request.app, &request.planned_source);
+
+                planned_source = Some(match &held {
+                    Some(held) => self.stored_source(held, false),
+                    None => pb::StoredSource {
+                        app: request.app.clone(),
+                        digest: request.planned_source.clone(),
+                        path: tree.display().to_string(),
+                        ..Default::default()
+                    },
+                });
+                spec.source = tree;
+                spec.stored = Some(request.planned_source.clone());
+                Ok(spec)
+            });
+
+        let spec = match resolved {
             Ok(spec) => Some(spec),
             Err(error) => {
                 refusals.push(if downloads && error.contains("uv python install") {
@@ -1149,6 +1192,8 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            planned_source,
+            source_notes: Vec::new(),
             deploy_file: file.map(|file| file.path).unwrap_or_default(),
             file_changes,
             lowered: spec
@@ -1253,6 +1298,21 @@ impl Admin for Service {
                     let total = measure.total();
                     release.disk_bytes = total.used;
                     release.disk_freed_bytes = total.freed;
+
+                    // Section 8.8: the stored source it runs from is
+                    // part of what it takes, and of what removing it
+                    // gives back when no other release runs from it.
+
+                    if let Some(source) = &mut release.stored_source {
+                        let disk = crate::disk::measure(std::path::Path::new(&source.path))
+                            .map_or(0, |disk| disk.used);
+                        source.disk_bytes = disk;
+                        release.disk_bytes += disk;
+
+                        if source.releases.len() <= 1 {
+                            release.disk_freed_bytes += disk;
+                        }
+                    }
                 }
 
                 releases
@@ -1440,6 +1500,32 @@ impl Admin for Service {
                 .remove_files(&item.app, &item.id, false)
                 .await
                 .join("; ");
+        }
+
+        // Section 8.8: every source the daemon held for it goes, those
+        // no release ever ran from among them.
+
+        if let Ok(sources) = self.sources() {
+            let name = app.name.clone();
+            let held = sources.of(&name);
+
+            let removed = tokio::task::spawn_blocking(move || sources.remove_app(&name))
+                .await
+                .map_err(internal)?;
+
+            match removed {
+                Ok(()) => {
+                    for stored in held {
+                        self.handle.events.emit(
+                            "source.removed",
+                            &app.name,
+                            "notice",
+                            &format!("{}: its application was removed", stored.record.digest),
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!("{error}"),
+            }
         }
 
         // Issue 688: the output of the application's command runs goes
@@ -2303,6 +2389,159 @@ impl Admin for Service {
         }
 
         Ok(Response::new(answer))
+    }
+
+    async fn store_source(
+        &self,
+        request: Request<tonic::Streaming<pb::StoreSourceRequest>>,
+    ) -> Result<Response<pb::StoredSource>, Status> {
+        use pb::store_source_request::Part;
+
+        let mut stream = request.into_inner();
+
+        let Some(Part::Header(header)) = stream.message().await?.and_then(|first| first.part)
+        else {
+            return Err(Status::invalid_argument(
+                "the first message of a source's upload names it: the application, the \
+                 archive's digest and its size",
+            ));
+        };
+
+        if !crate::model::valid_name(&header.app) {
+            return Err(Status::invalid_argument(format!(
+                "{:?} is not a valid application name: lowercase letters, digits and hyphens, up to 63 characters",
+                header.app
+            )));
+        }
+
+        let sources = self.sources()?;
+        crate::sources::digest_hex(&header.digest).map_err(Status::invalid_argument)?;
+
+        // A source the daemon holds is not stored again, and one that
+        // is only asked after is not stored at all.
+
+        if let Some(held) = sources.held(&header.app, &header.digest) {
+            sources.touch(&held);
+            return Ok(Response::new(self.stored_source(&held, false)));
+        }
+
+        if header.check {
+            return Ok(Response::new(pb::StoredSource {
+                app: header.app,
+                digest: header.digest,
+                ..Default::default()
+            }));
+        }
+
+        let limit = self
+            .handle
+            .info
+            .max_source_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let refused = |refusal: crate::sources::Refusal| match refusal {
+            crate::sources::Refusal::Invalid(why) => Status::invalid_argument(why),
+            crate::sources::Refusal::TooLarge(why) => Status::resource_exhausted(why),
+            crate::sources::Refusal::Failed(why) => Status::internal(why),
+        };
+
+        // The archive is written, and then unpacked, off the async
+        // workers. An upload that ends early, by a refusal or because
+        // its caller went away, drops what it wrote.
+
+        let mut incoming = {
+            let (app, digest) = (header.app.clone(), header.digest.clone());
+
+            tokio::task::spawn_blocking(move || sources.begin(&app, &digest, header.size, limit))
+                .await
+                .map_err(internal)?
+                .map_err(refused)?
+        };
+
+        while let Some(message) = stream.message().await? {
+            let Some(Part::Chunk(chunk)) = message.part else {
+                return Err(Status::invalid_argument(
+                    "a source's upload has one header, its first message",
+                ));
+            };
+
+            incoming = tokio::task::spawn_blocking(move || {
+                incoming.write(&chunk)?;
+                Ok(incoming)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(refused)?;
+        }
+
+        let packed_from = header.packed_from.clone();
+        let (stored, new) = tokio::task::spawn_blocking(move || incoming.finish(&packed_from))
+            .await
+            .map_err(internal)?
+            .map_err(refused)?;
+
+        if new {
+            self.handle.events.emit(
+                "source.stored",
+                &stored.app,
+                "info",
+                &format!(
+                    "{}: {} file(s), {}{}",
+                    stored.record.digest,
+                    stored.record.files,
+                    muru_config::format_size_approx(stored.record.bytes),
+                    if stored.record.packed_from.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", packed from {}", stored.record.packed_from)
+                    }
+                ),
+            );
+        }
+
+        Ok(Response::new(self.stored_source(&stored, new)))
+    }
+
+    async fn list_stored_sources(
+        &self,
+        request: Request<pb::ListStoredSourcesRequest>,
+    ) -> Result<Response<pb::ListStoredSourcesResponse>, Status> {
+        let request = request.into_inner();
+        let sources = self.sources()?;
+
+        let apps = if request.app.is_empty() {
+            sources.apps()
+        } else {
+            vec![request.app]
+        };
+
+        let mut listed: Vec<pb::StoredSource> = apps
+            .iter()
+            .flat_map(|app| sources.of(app))
+            .map(|stored| self.stored_source(&stored, false))
+            .collect();
+
+        // Walking the trees is done off the async workers.
+
+        let listed = tokio::task::spawn_blocking(move || {
+            for source in &mut listed {
+                source.disk_bytes = crate::disk::measure(std::path::Path::new(&source.path))
+                    .map_or(0, |disk| disk.used);
+            }
+
+            listed
+        })
+        .await
+        .map_err(internal)?;
+
+        Ok(Response::new(pb::ListStoredSourcesResponse {
+            sources: listed,
+            directory: sources.root().display().to_string(),
+            max_size: self
+                .handle
+                .info
+                .max_source_size
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }))
     }
 
     async fn list_cache(
@@ -5035,6 +5274,13 @@ impl Service {
             .release(app, id)
             .is_ok_and(|release| release.state.is_running());
 
+        let stored = self
+            .handle
+            .store
+            .release(app, id)
+            .ok()
+            .and_then(|release| release.spec.stored);
+
         let mut outcome = "removed";
 
         if running {
@@ -5062,6 +5308,13 @@ impl Service {
 
         for failure in self.remove_files(app, id, keep_logs).await {
             tracing::warn!("removing a file of {app}@{id} failed: {failure}");
+        }
+
+        // Section 8.8: the stored source it ran from goes with it when
+        // no other release runs from it.
+
+        for failure in self.settle_sources(app, stored.into_iter().collect()).await {
+            tracing::warn!("removing the source of {app}@{id} failed: {failure}");
         }
 
         Ok(outcome.to_owned())
@@ -5127,8 +5380,17 @@ impl Service {
             .map(|item| (item.app.clone(), item.id.clone()))
             .collect();
 
+        // Section 8.8: a stored source goes with the last release that
+        // runs from it, and is counted with that release.
+
+        let sources: Vec<Option<PathBuf>> = self
+            .sources_freed(planned)
+            .into_iter()
+            .map(|freed| freed.map(|(tree, _)| tree))
+            .collect();
+
         let (each, together) = tokio::task::spawn_blocking(move || {
-            removal::measure_releases(&locations, &keys, keep_logs)
+            removal::measure_releases(&locations, &keys, &sources, keep_logs)
         })
         .await
         .map_err(internal)?;
@@ -5170,7 +5432,10 @@ impl Service {
             return Ok(answer);
         }
 
-        for (item, message) in planned.iter().zip(answer.removed.iter_mut()) {
+        let freed = self.sources_freed(&planned);
+        let apps: BTreeSet<&str> = planned.iter().map(|item| item.app.as_str()).collect();
+
+        for ((item, message), freed) in planned.iter().zip(answer.removed.iter_mut()).zip(freed) {
             let (done_tx, done_rx) = oneshot::channel();
             self.handle
                 .commands
@@ -5194,12 +5459,171 @@ impl Service {
                 item.why.event_message(),
             );
 
-            let failures = self.remove_files(&item.app, &item.id, keep_logs).await;
+            let mut failures = self.remove_files(&item.app, &item.id, keep_logs).await;
+
+            if let Some((_, digest)) = freed {
+                failures.extend(self.settle_sources(&item.app, vec![digest]).await);
+            }
+
             message.error = failures.join("; ");
+        }
+
+        // Section 8.8: after each prune, the sources no release has
+        // used within an hour go too.
+
+        for app in apps {
+            for failure in self.settle_sources(app, Vec::new()).await {
+                tracing::warn!("removing an unused source of {app} failed: {failure}");
+            }
         }
 
         settle_freed(&mut answer);
         Ok(answer)
+    }
+
+    /// The daemon's source store (section 8.8).
+    fn sources(&self) -> Result<crate::sources::Sources, Status> {
+        self.handle
+            .info
+            .provisioning
+            .sources
+            .clone()
+            .ok_or_else(|| Status::unimplemented("there is no source store here"))
+    }
+
+    /// A stored source as the API gives it, with the releases that run
+    /// from it and without what it takes on disk, which a caller that
+    /// wants it measures.
+    fn stored_source(&self, stored: &crate::sources::Stored, new: bool) -> pb::StoredSource {
+        stored_source_message(&self.handle.store, stored, new)
+    }
+
+    /// The stored sources the planned removals would leave with no
+    /// release (section 8.8), each beside the last of the planned
+    /// releases that uses it, which is the one it is counted with and
+    /// removed after: the directory, and the digest.
+    fn sources_freed(&self, planned: &[Planned]) -> Vec<Option<(PathBuf, String)>> {
+        let mut freed = vec![None; planned.len()];
+
+        let Ok(sources) = self.sources() else {
+            return freed;
+        };
+
+        let mut apps: Vec<&str> = planned.iter().map(|item| item.app.as_str()).collect();
+        apps.sort_unstable();
+        apps.dedup();
+
+        for app in apps {
+            let releases = self.handle.store.releases(Some(app)).unwrap_or_default();
+            let going = |id: &str| planned.iter().any(|item| item.app == app && item.id == id);
+
+            let staying: BTreeSet<&str> = releases
+                .iter()
+                .filter(|release| !going(&release.id))
+                .filter_map(|release| release.spec.stored.as_deref())
+                .collect();
+
+            // A later planned release that uses the same source takes
+            // it from an earlier one.
+
+            let mut last: BTreeMap<&str, usize> = BTreeMap::new();
+
+            for (index, item) in planned.iter().enumerate() {
+                let stored = releases
+                    .iter()
+                    .find(|release| item.app == app && release.id == item.id)
+                    .and_then(|release| release.spec.stored.as_deref());
+
+                if let Some(digest) = stored.filter(|digest| !staying.contains(digest)) {
+                    last.insert(digest, index);
+                }
+            }
+
+            for (digest, index) in last {
+                if let Ok(tree) = sources.tree(app, digest) {
+                    freed[index] = Some((tree, digest.to_owned()));
+                }
+            }
+        }
+
+        freed
+    }
+
+    /// Remove the stored sources of `app` that no release names
+    /// (section 8.8): those in `released`, which releases just removed
+    /// ran from, at once, and any other once it has gone unused for an
+    /// hour. Each is a `source.removed` event with what it gave back.
+    /// What could not be removed is given, for the caller to report.
+    async fn settle_sources(&self, app: &str, released: Vec<String>) -> Vec<String> {
+        let Ok(sources) = self.sources() else {
+            return Vec::new();
+        };
+
+        let named: Vec<String> = self
+            .handle
+            .store
+            .releases(Some(app))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|release| release.spec.stored)
+            .collect();
+        let app = app.to_owned();
+        let events = self.handle.events.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let held = sources.of(&app);
+            let unused =
+                crate::sources::unused(&held, &named, &released, std::time::SystemTime::now());
+            let mut failures = Vec::new();
+
+            for stored in unused {
+                let digest = &stored.record.digest;
+
+                match sources.remove(&app, digest) {
+                    Ok(bytes) => events.emit(
+                        "source.removed",
+                        &app,
+                        "notice",
+                        &format!(
+                            "{digest}, freeing {}: {}",
+                            muru_config::format_size_approx(bytes),
+                            if released.contains(digest) {
+                                "the last release that ran from it was removed"
+                            } else {
+                                "no release used it within an hour of its upload"
+                            }
+                        ),
+                    ),
+                    Err(error) => failures.push(error),
+                }
+            }
+
+            failures
+        })
+        .await
+        .unwrap_or_else(|error| vec![error.to_string()])
+    }
+
+    /// At start, when no upload can be under way: remove what uploads
+    /// that never finished left, and the sources no release has used
+    /// within an hour.
+    async fn settle_sources_at_start(&self) {
+        let Ok(sources) = self.sources() else {
+            return;
+        };
+
+        let apps = tokio::task::spawn_blocking(move || {
+            sources.clear_incoming();
+            sources.apps()
+        })
+        .await
+        .unwrap_or_default();
+
+        for app in apps {
+            for failure in self.settle_sources(&app, Vec::new()).await {
+                tracing::warn!("removing an unused source of {app} failed: {failure}");
+            }
+        }
     }
 
     /// The daemon's certificate store, whether the daemon is the
@@ -5234,6 +5658,38 @@ impl Service {
             .map_err(|_| STOPPING.to_owned())?;
 
         done_rx.await.map_err(|_| STOPPING.to_owned())
+    }
+}
+
+/// A stored source as the API gives it: its record, and the releases
+/// of its application that run from it.
+fn stored_source_message(
+    store: &crate::store::Store,
+    stored: &crate::sources::Stored,
+    new: bool,
+) -> pb::StoredSource {
+    let mut releases: Vec<String> = store
+        .releases(Some(&stored.app))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|release| release.spec.stored.as_deref() == Some(stored.record.digest.as_str()))
+        .map(|release| release.id)
+        .collect();
+    releases.sort_by_key(|id| config::release_order(id));
+
+    pb::StoredSource {
+        app: stored.app.clone(),
+        digest: stored.record.digest.clone(),
+        held: true,
+        stored: new,
+        archive_bytes: stored.record.archive_bytes,
+        files: stored.record.files,
+        bytes: stored.record.bytes,
+        disk_bytes: 0,
+        stored_unix_ms: stored.record.stored_unix_ms,
+        packed_from: stored.record.packed_from.clone(),
+        path: stored.path.display().to_string(),
+        releases,
     }
 }
 
@@ -6505,7 +6961,17 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         &handle.info.limits.read().expect("limits poisoned"),
     );
 
+    // Section 8.8: the stored source it runs from, when it is one the
+    // store still holds.
+
+    let stored_source = release.spec.stored.as_deref().and_then(|digest| {
+        let sources = handle.info.provisioning.sources.as_ref()?;
+        let stored = sources.held(&release.app, digest)?;
+        Some(stored_source_message(&handle.store, &stored, false))
+    });
+
     pb::Release {
+        stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,
         max_unavailable,

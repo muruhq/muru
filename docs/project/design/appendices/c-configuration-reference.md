@@ -70,6 +70,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | h2c (the clients that may speak HTTP/2 in cleartext) | listener | every client | 6.13 |
 | grpc_web_origins (CORS for gRPC-Web) | release | none | 6.13 |
 | budget.workers, budget.memory, budget.cpu | `[daemon]` | off | 7.4 |
+| max_source_size (the largest source archive the daemon stores, and the largest tree one unpacks to) | `[daemon]` | 1GB | 8.9 |
 | on_sigterm, delay, budget | `[shutdown]` | shutdown when the daemon is a container's main process and detach otherwise, 0s, 8s | 13.3 |
 | min_workers = 0 (scale to zero), host_idle_timeout | group; host_idle_timeout in the release's own scaling table | none, off | 7.4 |
 | priority (the order in which the node's budget admits scale-ups, highest first) | application | 0 | 7.4 |
@@ -154,7 +155,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | Category | Types (prefix dev.muru.) |
 | --- | --- |
 | Configuration | config.applied, config.apply_failed, route.changed, traffic_policy.changed, maintenance.changed, access_log.changed, access_log.reverted |
-| Releases | release.created, release.building, release.built, release.build_failed, release.loaded, release.state_changed, release.removed, release.retention, release.retention_failed, rollout.started, rollout.step, rollout.capacity, rollout.gate_failed, rollout.completed, rollout.rolled_back, deploy.freeze_overridden, release.idle, release.woken |
+| Releases | release.created, release.building, release.built, release.build_failed, release.loaded, release.state_changed, release.removed, release.retention, release.retention_failed, source.stored, source.removed, rollout.started, rollout.step, rollout.capacity, rollout.gate_failed, rollout.completed, rollout.rolled_back, deploy.freeze_overridden, release.idle, release.woken |
 | Processes | host.started, host.exited, worker.started, worker.ready, worker.exited, worker.oom_killed, worker.recycled, worker.timeout_killed, worker.loop_stalled, worker.gil_stalled, worker.restarted, worker.swap_waiting, restart.started, restart.finished, host.events_dropped, server.started, server.ready, server.exited, server.failed, server.crash_looping, server.gave_up, server.unresponsive, server.memory_stopped, service.started, service.ready, service.exited, service.failed, service.not_ready, service.unresponsive, service.memory_stopped, service.crash_looping, service.gave_up, service.daemonised, service.stopped, service.killed, service.restart_stopped, service.adopted, service.changed, service.user_is_root, service.user_not_applied |
 | Capacity | scaling.decision, scaling.denied_by_budget, churn_budget.exhausted, schedule.activated, schedule.expired, schedule.end_refused, schedule.over_budget |
 | Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.issued, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronised, clock.synchronised |

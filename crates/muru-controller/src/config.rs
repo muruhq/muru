@@ -1291,7 +1291,16 @@ fn plan_app(
         // Section 9.9: a managed HTTP release runs its command in cwd,
         // which stands in for the source directory.
 
-        let Some(source) = table.cwd.as_ref().or(table.source.as_ref()) else {
+        // Section 8.8: a source the daemon holds stands for the
+        // directory, which the resolution finds in the store.
+
+        let directory = table
+            .cwd
+            .as_deref()
+            .or_else(|| table.source.as_ref().and_then(muru_config::Source::dir));
+        let stored = table.source.as_ref().and_then(muru_config::Source::stored);
+
+        let Some(source) = directory.or(stored.map(|_| "")) else {
             plan.errors
                 .push(format!("{name}@{id} has no source directory"));
             continue;
@@ -4617,9 +4626,41 @@ pub fn resolve_spec(
 ) -> Result<ReleaseSpec, String> {
     let metadata = muru_config::check_metadata(&request.metadata)?;
 
+    // Section 8.8: a source the daemon holds is resolved as the
+    // directory it was unpacked into, and the release records its digest.
+
+    if request.stored_source.is_empty() {
+        return Ok(ReleaseSpec {
+            metadata,
+            ..resolve_settings(request, tables, provisioning)?
+        });
+    }
+
+    if !request.source.is_empty() {
+        return Err(format!(
+            "a release is given a source directory or a stored source, not both: {} and {}",
+            request.source, request.stored_source
+        ));
+    }
+
+    let Some(sources) = &provisioning.sources else {
+        return Err(format!(
+            "there is no source store here to hold {}: a stored source is a daemon's",
+            request.stored_source
+        ));
+    };
+
+    let stored = sources.named(&request.app, &request.stored_source)?;
+    let resolving = pb::DeployRequest {
+        source: stored.path.display().to_string(),
+        stored_source: String::new(),
+        ..request.clone()
+    };
+
     Ok(ReleaseSpec {
         metadata,
-        ..resolve_settings(request, tables, provisioning)?
+        stored: Some(stored.record.digest),
+        ..resolve_settings(&resolving, tables, provisioning)?
     })
 }
 
@@ -5318,6 +5359,7 @@ fn resolve_settings(
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        stored: None,
         places: table.places.clone(),
         vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
@@ -6940,7 +6982,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
         restart,
         liveness,
         stop_signal: (!request.stop_signal.is_empty()).then(|| request.stop_signal.clone()),
-        source: Some(request.source.clone()),
+        source: Some(request.source.clone().into()),
         entrypoint: request.entrypoint.clone(),
         interface: parse_optional(&request.interface)?,
         reflection: request.reflection,
@@ -7100,6 +7142,7 @@ fn resolve_http_spec(
 
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
+        stored: None,
         requests,
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
@@ -7574,6 +7617,14 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         metadata: table.metadata.clone(),
         app: app.to_owned(),
         source: source.to_owned(),
+        planned_source: String::new(),
+        stored_source: table
+            .source
+            .as_ref()
+            .and_then(muru_config::Source::stored)
+            .filter(|_| source.is_empty())
+            .unwrap_or_default()
+            .to_owned(),
         override_freeze: false,
         static_dirs: Vec::new(),
         retain_workers: None,
@@ -7785,6 +7836,17 @@ fn duration_field(text: Option<&String>) -> Option<u64> {
         .map(|duration| duration.as_millis() as u64)
 }
 
+/// A recorded spec's source as a table names it: the stored source it
+/// runs from, by its digest, else its directory.
+fn source_of(spec: &ReleaseSpec) -> Option<muru_config::Source> {
+    Some(match &spec.stored {
+        Some(digest) => muru_config::Source::Stored(muru_config::StoredSource {
+            stored: digest.clone(),
+        }),
+        None => spec.source.display().to_string().into(),
+    })
+}
+
 /// A recorded spec as the table that declares it, every key written so
 /// the file means the same thing without the source's [tool.muru].
 fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
@@ -7796,7 +7858,11 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             kind: Some(muru_config::ReleaseKind::Http),
             profile: Some(http.profile),
             command: http.command.clone(),
-            cwd: Some(spec.source.display().to_string()),
+            cwd: spec
+                .stored
+                .is_none()
+                .then(|| spec.source.display().to_string()),
+            source: source_of(spec).filter(|_| spec.stored.is_some()),
             bind: Some(http.bind),
             instances: Some(http.instances),
             readiness: Some(muru_config::Readiness {
@@ -7837,7 +7903,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         instances: None,
         readiness: None,
         stop_signal: None,
-        source: Some(spec.source.display().to_string()),
+        source: source_of(spec),
         entrypoint: spec.entrypoint.clone(),
         interface: Some(spec.interface),
         reflection: spec.reflection.then_some(true),
@@ -7846,8 +7912,14 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
         factory: spec.factory.map(|_| true),
         factory_phase: spec.factory,
         python: Some(spec.python.display().to_string()),
-        build: None,
-        bytecode: None,
+        build: Some(muru_config::Build {
+            when: Some(spec.build.when),
+            extras: spec.build.extras.clone(),
+            groups: spec.build.groups.clone(),
+            source_builds: Some(spec.build.source_builds),
+            compile_bytecode: Some(spec.build.compile_bytecode),
+        }),
+        bytecode: Some(spec.bytecode.mode),
         processes: Some(spec.processes as usize),
         threads: Some(spec.threads as usize),
         sync_threads: Some(spec.sync_threads as usize),
@@ -8736,7 +8808,7 @@ fn describe_mounts(mounts: &[MountSpec]) -> String {
 }
 
 /// Generated ids in numeric order (r2 before r10), then any other id.
-fn release_order(id: &str) -> (u8, u64, String) {
+pub(crate) fn release_order(id: &str) -> (u8, u64, String) {
     match id
         .strip_prefix('r')
         .and_then(|rest| rest.parse::<u64>().ok())
@@ -9669,6 +9741,26 @@ mod tests {
         assert!(same.errors.is_empty(), "{:?}", same.errors);
         assert!(same.changes.is_empty(), "{:?}", same.changes);
         assert_eq!(same.unchanged, 1);
+
+        // An export writes the build keys the release was made with, so
+        // the exported file applies with nothing to change (issue 1208).
+
+        store.set_app_releases("shop", Some("r1"), None).unwrap();
+        let exported = export(&store, Some("shop")).unwrap();
+        let build = exported.app["shop"].release["r1"].build.as_ref().unwrap();
+        assert_eq!(build.source_builds, Some(false));
+        assert_eq!(build.compile_bytecode, Some(true));
+
+        let again = plan(
+            &store,
+            &exported,
+            false,
+            false,
+            &Defined::default(),
+            &crate::provision::Provisioning::off(),
+        );
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert!(again.changes.is_empty(), "{:?}", again.changes);
 
         let changed = planned(&release(""));
         assert_eq!(changed.errors.len(), 1, "{:?}", changed.errors);

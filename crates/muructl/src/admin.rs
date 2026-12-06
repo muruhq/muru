@@ -5290,6 +5290,19 @@ pub struct DeployArgs {
     #[arg(long)]
     no_file: bool,
 
+    /// Deploy a snapshot of the source: its files are packed as muructl
+    /// source pack packs them and stored by the daemon, and the release
+    /// runs from that copy, in an environment built from uv.lock. The
+    /// release does not change when the source directory does, and a
+    /// rollback to it returns to its code.
+    #[arg(long, conflicts_with = "no_snapshot")]
+    snapshot: bool,
+
+    /// Deploy the source directory in place, although the
+    /// muru.deploy.toml the deploy reads says snapshot = true.
+    #[arg(long)]
+    no_snapshot: bool,
+
     #[command(flatten)]
     settings: ReleaseArgs,
 
@@ -5428,7 +5441,7 @@ impl DeployArgs {
     /// paths made absolute from where the file is, and where it is: the
     /// one -f names, else the source's muru.deploy.toml when there is
     /// one, and none with --no-file.
-    fn deploy_file(&self, source: &Path) -> anyhow::Result<Option<(String, PathBuf)>> {
+    fn deploy_file(&self, source: &Path) -> anyhow::Result<Option<DeployFile>> {
         if self.no_file {
             return Ok(None);
         }
@@ -5456,10 +5469,145 @@ impl DeployArgs {
             .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         resolve_paths(&mut document, &base);
 
-        Ok(Some((
-            document.to_toml().context("writing the configuration")?,
+        Ok(Some(DeployFile {
+            snapshot: document.snapshot,
+            text: document.to_toml().context("writing the configuration")?,
             path,
-        )))
+        }))
+    }
+}
+
+/// The muru.deploy.toml a deploy reads.
+struct DeployFile {
+    /// The file as text, with its paths made absolute from where it is.
+    text: String,
+    /// Where it is.
+    path: PathBuf,
+    /// Its `snapshot` key.
+    snapshot: Option<bool>,
+}
+
+/// The source of a deploy as a snapshot (issue 1206): the project
+/// packed, with what the release names that the archive does not hold.
+struct SnapshotSource {
+    packed: crate::source::Snapshot,
+    /// Why the release could not be made from it.
+    refusals: Vec<String>,
+    /// What the release names that it does not hold.
+    notes: Vec<String>,
+}
+
+impl SnapshotSource {
+    /// Pack the source for a deploy with these settings, refusing what
+    /// a snapshot cannot be: a release with no environment built for
+    /// it.
+    fn pack(source: &Path, settings: &ReleaseArgs) -> anyhow::Result<Self> {
+        const IN_PLACE: &str = "--no-snapshot deploys the directory in place";
+
+        anyhow::ensure!(
+            settings.server.is_none(),
+            "a managed HTTP release has no environment built for it, so a snapshot of its source would hold no server to run; {IN_PLACE}"
+        );
+
+        let table = muru_config::load_project(source)?
+            .map(|(_, table)| table)
+            .unwrap_or_default();
+        let never = muru_config::BuildWhen::Never;
+
+        anyhow::ensure!(
+            settings.build.as_deref() != Some(never.as_str()),
+            "--build never leaves a snapshot with no environment: a snapshot holds no .venv, and its environment is built from uv.lock; {IN_PLACE}"
+        );
+        anyhow::ensure!(
+            settings.build.is_some()
+                || table.build.as_ref().and_then(|build| build.when) != Some(never),
+            "when = \"never\" in the project's [tool.muru.build] table leaves a snapshot with no environment: a snapshot holds no .venv, and its environment is built from uv.lock; {IN_PLACE}"
+        );
+
+        let packed = crate::source::Snapshot::pack(source)?;
+        let lock = Path::new(muru_provision::build::LOCK_FILE);
+
+        if !packed.holds(lock) {
+            if source.join(lock).is_file() {
+                anyhow::bail!(
+                    "{} is not among the files packed, and a snapshot's environment is built from it: name it in include of the project's [tool.muru.pack] table, or commit it; {IN_PLACE}",
+                    lock.display()
+                );
+            }
+
+            anyhow::bail!(
+                "{} has no {}, and a snapshot's environment is built from one: run uv lock there and deploy again; {IN_PLACE}",
+                source.display(),
+                lock.display()
+            );
+        }
+
+        // What the project names of its own directory that the archive
+        // does not hold. A [[static]] entry's directory must be in the
+        // source, so the deploy would be refused; a place's default may
+        // yet be bound elsewhere.
+
+        let statics = table.static_dirs.iter().map(|entry| {
+            (
+                format!("the [[static]] entry for {}", entry.path),
+                entry.dir.as_str(),
+                true,
+            )
+        });
+        let places = table.places.iter().filter_map(|(name, declaration)| {
+            Some((format!("the place {name}"), declaration.default()?, false))
+        });
+        let mut refusals = Vec::new();
+        let mut notes = Vec::new();
+
+        for (what, written, needed) in statics.chain(places) {
+            let inside = match muru_config::places::reference(written) {
+                Some(("source", inside)) => inside,
+                Some(_) => continue,
+                None => written,
+            };
+
+            let relative = Path::new(inside);
+
+            if relative.is_absolute()
+                || inside.is_empty()
+                || packed.holds(relative)
+                || !source.join(relative).is_dir()
+            {
+                continue;
+            }
+
+            let found = format!(
+                "{what} names {inside}, which is in {} and not in the snapshot, since the \
+                 project's .gitignore files leave it out: name it in include of the project's \
+                 [tool.muru.pack] table",
+                source.display()
+            );
+
+            if needed {
+                refusals.push(format!(
+                    "{found}, or serve what a command builds at release time from static:"
+                ));
+            } else {
+                notes.push(format!("{found}, or bind the place for this application"));
+            }
+        }
+
+        Ok(Self {
+            packed,
+            refusals,
+            notes,
+        })
+    }
+
+    /// What was packed, as one line.
+    fn describe(&self) -> String {
+        format!(
+            "{} file(s), {}, {}",
+            self.packed.files.len(),
+            human_size(self.packed.files_size()),
+            self.packed.digest
+        )
     }
 }
 
@@ -6272,6 +6420,8 @@ impl ReleaseArgs {
             group_initial_processes: std::collections::BTreeMap::new(),
             app: app.to_owned(),
             source: source.to_owned(),
+            stored_source: String::new(),
+            planned_source: String::new(),
             kind: self.server.map(|_| "http".to_owned()).unwrap_or_default(),
             profile: self
                 .server
@@ -6452,7 +6602,26 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         .map(|path| absolute_interpreter(path, Some(&source)))
         .unwrap_or_default();
 
-    let request = pb::DeployRequest {
+    // Issue 1206: a snapshot is packed here, as muructl source pack
+    // packs the project, before anything is asked of the daemon.
+
+    let snapshot = if args.snapshot {
+        true
+    } else if args.no_snapshot {
+        false
+    } else {
+        file.as_ref()
+            .and_then(|file| file.snapshot)
+            .unwrap_or(false)
+    };
+
+    let snapshot = if snapshot {
+        Some(SnapshotSource::pack(&source, &args.settings)?)
+    } else {
+        None
+    };
+
+    let mut request = pb::DeployRequest {
         metadata,
         release: args.release.unwrap_or_default(),
         wait: !args.no_wait,
@@ -6474,23 +6643,47 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
             .collect(),
         deploy_file: file
             .as_ref()
-            .map(|(text, _)| text.clone())
+            .map(|file| file.text.clone())
             .unwrap_or_default(),
         deploy_file_path: file
             .as_ref()
-            .map(|(_, path)| path.display().to_string())
+            .map(|file| file.path.display().to_string())
             .unwrap_or_default(),
         ..args
             .settings
             .request(&app, &source.display().to_string(), python)
     };
 
+    // A snapshot's environment is always built for the release.
+
+    if snapshot.is_some() {
+        request.build_when = muru_config::BuildWhen::Always.as_str().to_owned();
+    }
+
     if args.dry_run {
-        let plan = client
+        // Nothing is stored: the plan is made from the directory, and
+        // told the digest the source would be stored under.
+
+        if let Some(snapshot) = &snapshot {
+            request.planned_source = snapshot.packed.digest.clone();
+        }
+
+        let mut plan = client
             .plan_deploy(request)
             .await
             .map_err(explain)?
             .into_inner();
+
+        if let Some(snapshot) = &snapshot {
+            let planned = plan.planned_source.get_or_insert_with(Default::default);
+            planned.digest = snapshot.packed.digest.clone();
+            planned.archive_bytes = snapshot.packed.size;
+            planned.files = snapshot.packed.files.len() as u64;
+            planned.bytes = snapshot.packed.files_size();
+            planned.packed_from = source.display().to_string();
+            plan.source_notes = snapshot.notes.clone();
+            plan.refusals.extend(snapshot.refusals.iter().cloned());
+        }
 
         if args.output.json {
             print_answer(&plan)?;
@@ -6499,6 +6692,40 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         }
 
         return Ok(i32::from(!plan.refusals.is_empty()));
+    }
+
+    // The daemon is given the snapshot, which it holds already when the
+    // files are those of an earlier deploy, and the release is deployed
+    // from what it holds.
+
+    if let Some(snapshot) = &snapshot {
+        anyhow::ensure!(
+            snapshot.refusals.is_empty(),
+            "{}",
+            snapshot.refusals.join("\n")
+        );
+
+        for note in &snapshot.notes {
+            eprintln!("muru: warning: {note}");
+        }
+
+        let stored = snapshot.packed.store(&mut client, &app).await?;
+
+        if !args.output.json {
+            eprintln!(
+                "muru: snapshot of {}: {}, {}",
+                source.display(),
+                snapshot.describe(),
+                if stored.stored {
+                    "stored"
+                } else {
+                    "which the daemon holds already"
+                }
+            );
+        }
+
+        request.source = String::new();
+        request.stored_source = stored.digest;
     }
 
     let release = client.deploy(request).await.map_err(explain)?.into_inner();
@@ -6631,6 +6858,28 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
 
         for change in &plan.file_changes {
             println!("    {change}");
+        }
+    }
+
+    // Issue 1206: the snapshot the release would run from.
+
+    if let Some(planned) = &plan.planned_source {
+        println!(
+            "  a snapshot of {} would be {}: {} file(s), {}, {}",
+            planned.packed_from,
+            if planned.held {
+                "the one the daemon holds already"
+            } else {
+                "stored"
+            },
+            planned.files,
+            human_size(planned.bytes),
+            planned.digest
+        );
+        println!("    the release would run from {}", planned.path);
+
+        for note in &plan.source_notes {
+            println!("    {note}");
         }
     }
 
@@ -10121,6 +10370,15 @@ pub async fn release_list(
     Ok(())
 }
 
+/// A release's SOURCE cell: its directory, or `stored` and the
+/// shortened digest of the source the daemon holds that it runs from.
+fn source_column(release: &pb::Release) -> String {
+    match &release.stored_source {
+        Some(stored) => format!("stored {}", crate::source::short_digest(&stored.digest)),
+        None => release.source.clone(),
+    }
+}
+
 /// The lines of `muructl release list`: each column as wide as its
 /// widest value, a detour's WORKERS cell included, and no narrower than
 /// it always was.
@@ -10135,7 +10393,7 @@ fn release_table(releases: &[pb::Release]) -> Vec<String> {
                 workers_column(release),
                 commit_column(&release.metadata),
                 human_size(release.disk_bytes),
-                release.source.clone(),
+                source_column(release),
             ]
         })
         .collect();
@@ -10631,6 +10889,36 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
     }
 
     lines.push(("source".to_owned(), release.source.clone()));
+
+    // Section 8.8: the source the daemon holds that it runs from.
+
+    if let Some(stored) = &release.stored_source {
+        lines.push((
+            "stored".to_owned(),
+            format!(
+                "{}, {} file(s), {}, on {}",
+                stored.digest,
+                stored.files,
+                human_size(stored.bytes),
+                format_time(stored.stored_unix_ms)
+            ),
+        ));
+
+        if !stored.packed_from.is_empty() {
+            lines.push(("packed from".to_owned(), stored.packed_from.clone()));
+        }
+
+        let others: Vec<&str> = stored
+            .releases
+            .iter()
+            .map(String::as_str)
+            .filter(|id| *id != release.id)
+            .collect();
+
+        if !others.is_empty() {
+            lines.push(("shared with".to_owned(), others.join(", ")));
+        }
+    }
 
     // Section 9.14: every key of its metadata, the well-known ones first.
 
@@ -11166,7 +11454,22 @@ pub struct ApplyArgs {
 /// changed or everything applied, 2 for a dry run with changes planned
 /// and 1 for errors.
 pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
-    let documents = load_documents(&args.file)?;
+    let (documents, snapshots) = load_documents_noting(&args.file)?;
+
+    // Issue 1206: the snapshot key is muructl deploy's. A file with it
+    // is applied as any other, and a dry run says so.
+
+    if args.dry_run && !args.json {
+        for (file, snapshot) in &snapshots {
+            eprintln!(
+                "muru: {}: snapshot = {snapshot} is read by muructl deploy alone and changes \
+                 nothing here: an apply deploys the releases the file declares, each from the \
+                 source it names",
+                file.display()
+            );
+        }
+    }
+
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let report = client
         .apply_config(pb::ApplyConfigRequest {
@@ -11682,7 +11985,13 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
         }
 
         for release in app.release.values_mut() {
-            resolve(&mut release.source);
+            // A source the daemon holds is named by its digest, which is
+            // no path.
+
+            if let Some(muru_config::Source::Dir(source)) = &mut release.source {
+                *source = absolute(source);
+            }
+
             resolve(&mut release.cwd);
 
             if let Some(python) = &release.python {
@@ -11764,10 +12073,20 @@ fn resolve_route_overlay(route: &mut muru_config::RouteOverlay, absolute: &dyn F
     }
 }
 
+/// The files that have the `snapshot` key, each with what it says.
+type SnapshotKeys = Vec<(PathBuf, bool)>;
+
 /// The files `-f` names, read as one document: each file as it is, and
 /// of a directory its .toml files in name order.
 fn load_documents(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+    load_documents_noting(paths).map(|(documents, _)| documents)
+}
+
+/// [`load_documents`], with each file that has the `snapshot` key and
+/// what it says, which only `muructl deploy` reads (issue 1206).
+fn load_documents_noting(paths: &[PathBuf]) -> anyhow::Result<(Vec<String>, SnapshotKeys)> {
     let mut files = Vec::new();
+    let mut snapshots = Vec::new();
 
     for path in paths {
         if !path.is_dir() {
@@ -11826,6 +12145,10 @@ fn load_documents(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
         let mut parsed = muru_config::Document::parse(&text)
             .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
 
+        if let Some(snapshot) = parsed.snapshot.take() {
+            snapshots.push((file.clone(), snapshot));
+        }
+
         // The daemon's own tables are no part of what an apply changes
         // (issue 862). They are refused here, by file, since folding the
         // files into one document keeps only some of them for the daemon
@@ -11869,10 +12192,12 @@ fn load_documents(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
             .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
     }
 
-    deployments
+    let documents = deployments
         .into_values()
         .map(|document| document.to_toml().context("writing the configuration"))
-        .collect()
+        .collect::<anyhow::Result<Vec<String>>>()?;
+
+    Ok((documents, snapshots))
 }
 
 /// How far `--prune` reaches: the deployments the files name, which is
@@ -15535,7 +15860,7 @@ tls = { ca = "ca.pem" }
         super::resolve_paths(&mut document, std::path::Path::new("/base"));
 
         let release = &document.app["shop"].release["r1"];
-        assert_eq!(release.source.as_deref(), Some("/base/src"));
+        assert_eq!(release.source, Some("/base/src".into()));
         assert_eq!(release.cwd.as_deref(), Some("/base/run"));
         assert_eq!(release.python.as_deref(), Some("/base/.venv/bin/python"));
 

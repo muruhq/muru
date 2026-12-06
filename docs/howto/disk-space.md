@@ -28,7 +28,42 @@ and log archives,
 with each hard-linked file counted once. With `--json`, `disk_freed_bytes`
 says what removing the release would give back, which is less when uv's
 cache also holds its environment's files. A release's source directory is
-not counted.
+not counted, unless the daemon stores it.
+
+## Stored sources
+
+A release [deployed as a snapshot](daemon.md#a-snapshot-of-the-source)
+runs from a copy of its source that the daemon stores, under `sources`
+in the state directory. `muructl release list` shows
+`stored` and the start of the source's digest in the `SOURCE` column of
+such a release, and counts the copy in its `DISK`. Releases made from
+the same files share one copy.
+
+`muructl source stored` lists what the daemon holds, for one application
+or for all:
+
+```console
+$ muructl source stored shop
+APP   DIGEST               FILES  SIZE    STORED                RELEASES
+shop  sha256:9f2c5c0f4a6d  214    3.1MB   2026-12-06 09:12 UTC  shop@r4, shop@r5
+shop  sha256:0b7e41c2d9aa  212    3.1MB   2026-12-05 17:40 UTC  shop@r3
+total 6.2MB in /home/me/.local/state/muru/sources
+```
+
+A stored source is removed with the last release made from it, by any
+of the ways a release is removed below, and what it took is part of
+what that removal frees. One that no release was made from is removed
+by the daemon an hour after it was stored. No command removes a stored
+source on its own.
+
+The daemon refuses to store an archive larger than `max_source_size`,
+or one whose files come to more than that. The limit is 1GB unless the
+`[daemon]` table sets it, and `muructl daemon reload` reads a change:
+
+```toml
+[daemon]
+max_source_size = "4GB"
+```
 
 ## Keeping a set number of releases
 
@@ -112,8 +147,9 @@ good, take it out of the files and apply them with `--prune`.
 
 With the release go its environment, its bytecode, its static directory
 and its log and log archives. `--keep-logs` leaves the log and archives.
-A release's source directory is never touched, nor is the application's
-data directory.
+A [stored source](#stored-sources) goes with the last release made from
+it. A source directory that the daemon does not store is never touched,
+nor is the application's data directory.
 
 ## Removing one release
 
@@ -146,7 +182,8 @@ muru: error: shop@r3 cannot be removed: applied files declare it, so the next ap
 
 `muructl app remove` removes a whole application: it drains whatever is
 running and removes every release, with its environment, bytecode,
-static directory and logs, and the output of its command runs. It keeps
+static directory and logs, the output of its command runs, and the
+sources the daemon stores for it. It keeps
 the application's data directory and says where it is; `--data` removes
 that too, with every database and file the releases shared:
 

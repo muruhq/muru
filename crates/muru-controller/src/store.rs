@@ -2872,6 +2872,7 @@ pub(crate) mod tests {
             vars: std::collections::BTreeMap::new(),
             limits: crate::model::ServedLimits::default(),
             source: PathBuf::from("/srv/shop"),
+            stored: None,
             entrypoint: "shop.wsgi:application".to_owned(),
             interface: Interface::Auto,
             python: PathBuf::from("/srv/shop/.venv/bin/python"),

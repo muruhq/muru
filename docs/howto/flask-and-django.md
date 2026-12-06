@@ -102,7 +102,11 @@ timeout = '5m'
 ```
 
 Under the daemon the `collectstatic` command runs once for each release,
-before its workers fork, so each release serves its own assets. In
+before its workers fork, so each release serves its own assets. A
+release deployed as
+[a snapshot](local-development.md#deploying-a-snapshot) builds them
+this way, since its copy of the source is read-only and holds no built
+files. In
 development, add Django's static file patterns to the URLs, which serve
 them while `DEBUG = True` from each application's own `static`
 directory, with no `collectstatic`, and add nothing otherwise:

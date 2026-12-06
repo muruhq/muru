@@ -1389,10 +1389,12 @@ pub struct Release {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the profile's, `TERM`"))]
     pub stop_signal: Option<String>,
-    /// The source directory. A relative path is taken from the file's
-    /// directory. Required by `muructl apply` for a `workers` release.
+    /// The source: a directory, where a relative path is taken from
+    /// the file's directory, or `{ stored = "sha256:..." }`, a source
+    /// the daemon holds for the application, by its digest. Required by
+    /// `muructl apply` for a `workers` release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub source: Option<Source>,
     /// The application as module:callable, else from the source's
     /// `[tool.muru]` table.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1879,6 +1881,56 @@ pub struct Memory {
     pub check_interval: Option<String>,
 }
 
+/// A release's `source` (section 8.9): the directory it runs from, or a
+/// source the daemon holds, uploaded to it before the release is made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Source {
+    /// A directory on the node.
+    Dir(String),
+    /// A source in the daemon's source store.
+    Stored(StoredSource),
+}
+
+/// A source the daemon holds for the application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StoredSource {
+    /// Its digest, as `sha256:` and 64 hexadecimal digits: what
+    /// `muructl source pack` reports of the archive it was stored from.
+    pub stored: String,
+}
+
+impl Source {
+    /// The directory, when the source is one.
+    pub fn dir(&self) -> Option<&str> {
+        match self {
+            Source::Dir(dir) => Some(dir),
+            Source::Stored(_) => None,
+        }
+    }
+
+    /// The digest, when the source is one the daemon holds.
+    pub fn stored(&self) -> Option<&str> {
+        match self {
+            Source::Dir(_) => None,
+            Source::Stored(stored) => Some(&stored.stored),
+        }
+    }
+}
+
+impl From<String> for Source {
+    fn from(dir: String) -> Self {
+        Source::Dir(dir)
+    }
+}
+
+impl From<&str> for Source {
+    fn from(dir: &str) -> Self {
+        Source::Dir(dir.to_owned())
+    }
+}
+
 /// A value in an `[env]` table (sections 8.7 and 10.8): the text
 /// itself, a reference to a secret in a store, delivered as the variable
 /// or, with `as = 'file'`, as a file whose path is in `NAME_FILE`, the
@@ -2240,6 +2292,12 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every release is kept"))]
     pub keep_releases: Option<u32>,
+    /// The largest source archive the daemon stores, and the most one
+    /// may unpack to, as a size such as `500MB` or `2GB`. A source
+    /// larger than this is refused as it arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "1GB"))]
+    pub max_source_size: Option<String>,
     /// Whether a user daemon answers `APP.localhost` and
     /// `*.APP.localhost` for every application that serves, on each
     /// listener bound to a loopback address, as a host of that name
@@ -7759,6 +7817,16 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "default"))]
     pub deployment: Option<String>,
+    /// Whether `muructl deploy` deploys a snapshot of the source: the
+    /// project's files packed as `muructl source pack` packs them and
+    /// stored by the daemon, which the release runs from, in place of
+    /// the source directory itself. `--snapshot` and `--no-snapshot`
+    /// say so for one deploy. A key of the `muru.deploy.toml` that
+    /// `muructl deploy` reads alone; `muructl apply` does nothing with
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub snapshot: Option<bool>,
     /// How the daemon itself runs (ADR 0026).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<Daemon>,
@@ -7881,6 +7949,7 @@ impl Document {
 
         let Self {
             deployment: _,
+            snapshot: _,
             daemon,
             tools,
             listener,
@@ -10862,7 +10931,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                 release: BTreeMap::from([(
                     "r1".to_owned(),
                     Release {
-                        source: Some("/srv/shop".to_owned()),
+                        source: Some("/srv/shop".into()),
                         entrypoint: "shop.wsgi:application".to_owned(),
                         processes: Some(2),
                         preload: Some(Preload::Auto),

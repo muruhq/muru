@@ -19,6 +19,10 @@ pub struct Provisioning {
     /// Whether interpreters are resolved and probed. Off for pure
     /// resolution, as in tests, where a request is left as it is.
     pub active: bool,
+    /// The daemon's source store (section 8.8), where a release that
+    /// names a stored source finds its directory; none where there is
+    /// no store, as for a development run.
+    pub sources: Option<crate::sources::Sources>,
 }
 
 impl Provisioning {
@@ -30,6 +34,7 @@ impl Provisioning {
             isolation: Isolation::default(),
             tools: muru_config::Tools::default(),
             active: false,
+            sources: None,
         }
     }
 
@@ -58,6 +63,7 @@ impl Provisioning {
             isolation,
             tools: tools.clone(),
             active: true,
+            sources: Some(crate::sources::Sources::new(state_dir)),
         }
     }
 

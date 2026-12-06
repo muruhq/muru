@@ -20,6 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `rate_limit` | table of tables, {ref}`[rate_limit.NAME] <config-deployment-rate-limit-name>` |  | Rate limits by name, from the daemon's own file or an applied one. |
 | `route` | array of tables, {ref}`[[route]] <config-deployment-route>` |  | Routes, in the order written. |
 | `service` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services by name: commands the daemon keeps running. |
+| `snapshot` | boolean | `false` | Whether `muructl deploy` deploys a snapshot of the source: the project's files packed as `muructl source pack` packs them and stored by the daemon, which the release runs from, in place of the source directory itself. `--snapshot` and `--no-snapshot` say so for one deploy. A key of the `muru.deploy.toml` that `muructl deploy` reads alone; `muructl apply` does nothing with it. |
 | `upstream` | table of tables, {ref}`[upstream.NAME] <config-deployment-upstream-name>` |  | HTTP upstreams by name. |
 
 (config-deployment-app-name)=
@@ -213,7 +214,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the release's `source`, and `media:SUBDIR` from the media part. |
 | `services` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves, in place of the source's own. |
-| `source` | string |  | The source directory. A relative path is taken from the file's directory. Required by `muructl apply` for a `workers` release. |
+| `source` | string or table, {ref}`[app.NAME.release.ID.source] <config-deployment-app-name-release-id-source>` |  | The source: a directory, where a relative path is taken from the file's directory, or `{ stored = "sha256:..." }`, a source the daemon holds for the application, by its digest. Required by `muructl apply` for a `workers` release. |
 | `static` | array of tables, {ref}`[[app.NAME.release.ID.static]] <config-deployment-app-name-release-id-static>` |  | The application's own static directories, served by the edge from the release's source, which is the project directory under `muructl run`. |
 | `stop_signal` | string | the profile's, `TERM` | The signal that stops an `http` release's instance gracefully: TERM, INT, QUIT, HUP, USR1, USR2 or WINCH. Required by the generic profile; the other profiles know their server's. |
 | `sync_threads` | integer | `8` | Threads for synchronous code called from an ASGI application. |
@@ -461,6 +462,15 @@ The same keys apply at `[app.NAME.release.ID.groups.NAME.scaling]`.
 | `scale_in_window` | string | `"10m"` | How long every scale-in condition must hold. |
 | `scale_out_window` | string | `"5s"` | How long a scale-out condition must hold. |
 | `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. |
+
+(config-deployment-app-name-release-id-source)=
+## `[app.NAME.release.ID.source]`
+
+A source the daemon holds for the application.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `stored` | string | required | Its digest, as `sha256:` and 64 hexadecimal digits: what `muructl source pack` reports of the archive it was stored from. |
 
 (config-deployment-app-name-release-id-static)=
 ## `[[app.NAME.release.ID.static]]`

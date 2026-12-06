@@ -53,6 +53,11 @@ muructl command run shop@r8 migrate
 muructl rollout bluegreen shop@r8
 ```
 
+The command runs in the release's source. For a release deployed as
+[a snapshot](local-development.md#deploying-a-snapshot) that is the
+stored copy, so the migration files are the ones the release was
+deployed with.
+
 The held release starts with no traffic, so its workers are up before
 the schema changes and nothing reaches them until it is promoted. For a
 [canary](rollouts.md), start the rollout after the migration in the same

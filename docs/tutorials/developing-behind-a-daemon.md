@@ -1,49 +1,65 @@
 # Develop behind your local daemon
 
-A detour serves your working copy of an application through a daemon on
-your own machine, as a release of that application. Requests reach it
-through the daemon's edge, its port, host names and routes, while the
-code runs in a development run in your terminal, with reload on change,
-the toolbar and tracebacks. Only the browsers you choose see the
-detour; every other request goes to the release you deployed.
+A daemon on your own machine holds the work you have finished. Each
+piece is deployed to it as a snapshot: a copy of the project as it was,
+which the release runs from, so the release stays the same while you go
+on editing. A detour then serves your working directory through the
+same daemon, as a release of the application. Requests reach it through
+the daemon's edge, its port, host names and routes, while the code runs
+in a development run in your terminal, with reload on change, the
+toolbar and tracebacks. Only the browsers you choose see the detour;
+every other request goes to the release you deployed.
 
 In about fifteen minutes you will turn detours on, deploy an
-application, open a detour to a copy of it, change the copy and see the
-change through the daemon, read a traceback, and close the detour.
+application as a snapshot, open a detour of its directory, change the
+code and see the change through the daemon while the deployed release
+stays as it was, read a traceback, close the detour, deploy the change,
+and roll back to the first release's code.
 
 This tutorial assumes you have done [Deploy with the daemon and roll
-back](deploy-and-roll-back.md). It runs the daemon as your own user, as
-that one does.
+back](deploy-and-roll-back.md), and that you have uv, which Muru uses
+to build environments. It runs the daemon as your own user, as that
+tutorial does.
 
-## A project with a release
-
-As in the deploy tutorial, a release is a source directory, here `v1`,
-sharing the project's virtualenv:
+## A project with a lock
 
 ```
 mkdir welcome && cd welcome
 uv init --bare
-uv venv
-mkdir v1
 ```
 
-Save this as `v1/app.py`:
+Save this as `app.py`:
 
-```{literalinclude} code/detour/v1/app.py
+```{literalinclude} code/detour/app.py
 :language: python
 ```
 
 The page says which release served it, from `muru.context()`, so you
 can tell the deployed release from the detour.
 
-Save this as `v1/pyproject.toml`:
+Add this table to `pyproject.toml`:
 
-```{literalinclude} code/detour/v1/pyproject.toml
+```{literalinclude} code/detour/pyproject.toml
+:language: toml
+:start-at: "[tool.muru]"
+```
+
+The application takes the project's name, `welcome`. Lock the project,
+which has no dependencies but needs a lock for the daemon to build the
+release's environment from:
+
+```
+uv lock
+```
+
+Save this as `muru.deploy.toml`, beside `pyproject.toml`:
+
+```{literalinclude} code/detour/muru.deploy.toml
 :language: toml
 ```
 
-`app` names the application the directory is a release of, which a
-command given the directory, or run from it, takes when you name none.
+`muructl deploy` reads the file, and `snapshot = true` has it deploy a
+copy of the project's files in place of the directory itself.
 
 ## Turn detours on
 
@@ -71,19 +87,24 @@ If the daemon is already running, add `--restart` to the `daemon
 config set` command, which restarts it with the new setting while its
 releases keep serving.
 
-## Deploy the release
+## Deploy a snapshot
 
-`muructl deploy` takes the directory, and deploys it as the application
-its `pyproject.toml` names:
-
-```
-muructl deploy v1
-```
+`muructl deploy` with no arguments deploys the project in the current
+directory:
 
 ```
+muructl deploy
+```
+
+```
+muru: snapshot of /Users/you/welcome: 4 file(s), 1.2KB, sha256:5d0c1f7a9b3e2c4d6f8a0b1c3d5e7f9a1b2c4d6e8f0a1b3c5d7e9f0a2b4c6d8e, stored
 muru: release welcome@r1 is ready and serving
 muru: welcome is at http://welcome.localhost:9080/
 ```
+
+muructl packed the project's four files, the daemon stored them in its
+state directory and built an environment from `uv.lock`, and the
+release runs from that copy.
 
 ```
 curl http://127.0.0.1:9080/
@@ -102,25 +123,16 @@ curl http://127.0.0.1:9080/
 
 ## Open a detour
 
-Your working copy is a checkout of the application. Here it is a copy of
-the release, beside it in the project directory:
+The release runs from its copy, so the project directory is yours to
+work in. Open a detour of `welcome` from it, with the toolbar on, and
+have it open a browser in preview of the detour:
 
 ```
-cp -R v1 work
-```
-
-Open a detour of `welcome` from the checkout, with the toolbar on, and
-have it open a browser in preview of the detour. `--chdir` names the
-checkout, so you stay in the project directory. The checkout's
-`pyproject.toml` names the application with `app`, so the command needs
-no name:
-
-```
-muructl detour run --chdir work --toolbar --open-preview
+muructl detour run --toolbar --open-preview
 ```
 
 ```
-muru: using [tool.muru] from work/pyproject.toml
+muru: using [tool.muru] from pyproject.toml
 ...
 muru: serving app:application on detour welcome@dev-8224 of the daemon at /tmp/muru-501/admin.sock with 1 worker of 4 threads
 ...
@@ -129,9 +141,9 @@ muru: development mode: error pages show tracebacks, no releases are kept, the r
 muru: toolbar on: the edge inserts it into HTML pages, with each request's record under /_muru/toolbar/
 muru: dashboard on http://127.0.0.1:56653/
 ...
-muru: muructl commands run from /Users/you/welcome/work or /Users/you/welcome reach this run
+muru: muructl commands run from /Users/you/welcome reach this run
 muru: opened http://localhost:9080/ in preview of welcome@dev-8224
-muru: watching /Users/you/welcome/work for changes to **/*.py
+muru: watching /Users/you/welcome for changes to **/*.py
 ```
 
 The daemon opened the detour as a release of `welcome` with the ID
@@ -167,8 +179,7 @@ curl http://127.0.0.1:9080/
 
 `muructl preview --header` gives the header that previews the detour
 without a cookie, for curl or a test client. In `welcome` it previews
-the application the project's `pyproject.toml` names, which means its
-open detour:
+the project's application, which means its open detour:
 
 ```
 muructl preview --header
@@ -203,12 +214,12 @@ muructl detour list
 
 ```
 APP      RELEASE   LABEL  PID    TRAFFIC  SINCE  DIRECTORY
-welcome  dev-8224  -      78951  preview  13s    /Users/you/welcome/work
+welcome  dev-8224  -      78951  preview  13s    /Users/you/welcome
 ```
 
 ## Change the code
 
-Change `work/app.py` so that it greets whoever the query string names:
+Change `app.py` so that it greets whoever the query string names:
 
 ```{literalinclude} code/detour/named.py
 :language: python
@@ -218,7 +229,7 @@ Change `work/app.py` so that it greets whoever the query string names:
 When you save the file the run reloads, and its terminal says so:
 
 ```
-muru: reloading, /Users/you/welcome/work/app.py changed
+muru: reloading, /Users/you/welcome/app.py changed
 muru.host[79571]: preloaded app:application in 2 ms
 muru.host[79571]: app:application is served as WSGI
 muru.host[79571]: worker 0 started as pid 79572
@@ -238,7 +249,24 @@ Served by welcome@dev-8224
 ```
 
 The change went through the daemon's edge, on the address the deployed
-release serves, and nothing was deployed.
+release serves, and nothing was deployed. The deployed release still
+runs the code it was deployed with, although `app.py` has changed. In
+the other terminal:
+
+```
+curl 'http://127.0.0.1:9080/?name=Ada'
+```
+
+```
+<!doctype html>
+<html>
+<head><title>Welcome</title></head>
+<body>
+<h1>Welcome</h1>
+<p>Served by welcome@r1</p>
+</body>
+</html>
+```
 
 ## A traceback
 
@@ -256,7 +284,7 @@ Reason      app_error
 Request id  01M8RG698CV30TM3SY50809Y0S
 
 Traceback (most recent call last):
-  File "/Users/you/welcome/work/app.py", line 20, in application
+  File "/Users/you/welcome/app.py", line 20, in application
     greeting = f"Welcome, {escape(query['name'][0])}"
                                   ~~~~~^^^^^^^^
 KeyError: 'name'
@@ -269,7 +297,7 @@ request's line:
 ```
 muru.worker[0]: ERROR muru: the application raised an exception
 muru.worker[0]: Traceback (most recent call last):
-muru.worker[0]:   File "/Users/you/welcome/work/app.py", line 20, in application
+muru.worker[0]:   File "/Users/you/welcome/app.py", line 20, in application
 muru.worker[0]:     greeting = f"Welcome, {escape(query['name'][0])}"
 muru.worker[0]:                                   ~~~~~^^^^^^^^
 muru.worker[0]: KeyError: 'name'
@@ -306,21 +334,77 @@ muructl events
 ```
 
 ```
-     8 20:49:41 info     detour.opened        welcome@dev-8224         detour welcome@dev-8224 opened by the development run with pid 78951 in /Users/you/welcome/work, taking preview
-     9 20:50:31 info     detour.closed        welcome@dev-8224         detour welcome@dev-8224 of the development run with pid 78951 in /Users/you/welcome/work closed: its run went away
+     8 20:49:41 info     detour.opened        welcome@dev-8224         detour welcome@dev-8224 opened by the development run with pid 78951 in /Users/you/welcome, taking preview
+     9 20:50:31 info     detour.closed        welcome@dev-8224         detour welcome@dev-8224 of the development run with pid 78951 in /Users/you/welcome closed: its run went away
 ```
 
-The change is still only in `work`. Deploying it is a release like any
-other:
+## Deploy the change
+
+The change is in your directory and not in the release. Deploy it:
 
 ```
-muructl deploy work
+muructl deploy
 ```
 
 ```
+muru: snapshot of /Users/you/welcome: 4 file(s), 1.4KB, sha256:a41e7c0b9d2f3a5c6e8f0a1b2d4c6e8f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d, stored
 muru: release welcome@r2 is ready and serving
 muru: welcome is at http://welcome.localhost:9080/
 ```
+
+```
+curl 'http://127.0.0.1:9080/?name=Ada'
+```
+
+```
+<!doctype html>
+<html>
+<head><title>Welcome</title></head>
+<body>
+<h1>Welcome, Ada</h1>
+<p>Served by welcome@r2</p>
+</body>
+</html>
+```
+
+Each release has its own copy of the code. `muructl release list` shows
+them by the start of each copy's digest:
+
+```
+muructl release list welcome
+```
+
+```
+RELEASE                  STATE      SERVING  WORKERS          COMMIT             DISK SOURCE
+welcome@r2               ready      yes      1 (1x4)          -                 5.0MB stored sha256:a41e7c0b9d2f
+welcome@r1               retained            1 (1x4)          -                 5.0MB stored sha256:5d0c1f7a9b3e
+                         warm until 21:01 UTC; a rollback to it is instant
+```
+
+## Roll back to the first release's code
+
+```
+muructl rollback welcome
+```
+
+```
+curl 'http://127.0.0.1:9080/?name=Ada'
+```
+
+```
+<!doctype html>
+<html>
+<head><title>Welcome</title></head>
+<body>
+<h1>Welcome</h1>
+<p>Served by welcome@r1</p>
+</body>
+</html>
+```
+
+The first release is serving again, with the code it was deployed
+with: the page greets nobody by name. `app.py` in your directory still
+holds the change.
 
 ## Clean up
 
@@ -339,9 +423,10 @@ Detours stay on in the daemon's configuration for the next time.
 
 ## From here
 
-- [Developing locally with Muru](../howto/local-development.md) puts
-  `muructl run`, a deploy to your daemon and a detour side by side, with
-  the names, ports and certificates they use and the files each reads.
+- [Developing locally with Muru](../howto/local-development.md) says
+  what `muructl run`, a detour and a snapshot deployed to your daemon
+  are each for, with the names, ports and certificates they use and the
+  files each reads.
 
 - [Develop behind a local daemon with a detour](../howto/detours.md)
   covers detours in full: sending a share of the real traffic to one,

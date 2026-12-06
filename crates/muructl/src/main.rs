@@ -125,7 +125,7 @@ enum Command {
         command: project::ProjectCommand,
     },
 
-    /// The files of a project's source, and the archive of them a daemon elsewhere is sent.
+    /// The files of a project's source, the archive of them a daemon is sent, and the sources a daemon holds.
     Source {
         #[command(subcommand)]
         command: source::SourceCommand,
@@ -1588,6 +1588,9 @@ fn main() -> anyhow::Result<()> {
         Command::Source {
             command: source::SourceCommand::Pack(args),
         } => runtime.block_on(source::pack(args)),
+        Command::Source {
+            command: source::SourceCommand::Stored(args),
+        } => runtime.block_on(source::stored(args)),
         Command::App { command } => runtime.block_on(async move {
             match command {
                 admin::AppCommand::List {
