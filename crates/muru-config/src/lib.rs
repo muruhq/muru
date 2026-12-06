@@ -8718,7 +8718,11 @@ pub const NO_MAX_BODY_SIZE_KEY: &str = "max_body_size is not a key of the serve 
 
 /// What a serve table with a `websocket_max_message_size` key is told
 /// (issue 1171).
-pub const NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY: &str = "websocket_max_message_size is not a key of      the serve table: the application asks for a WebSocket message size as      websocket_max_message_size in its own table or in a requests rule, and the operator caps      it as websocket_max_message_size in [serve.limits] of the file muructl serve --config      names, with --websocket-max-message-size or with MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE";
+pub const NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY: &str = "websocket_max_message_size is not a key of \
+     the serve table: the application asks for a WebSocket message size as \
+     websocket_max_message_size in its own table or in a requests rule, and the operator caps \
+     it as websocket_max_message_size in [serve.limits] of the file muructl serve --config \
+     names, with --websocket-max-message-size or with MURU_SERVE_WEBSOCKET_MAX_MESSAGE_SIZE";
 
 fn no_websocket_max_message_size<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
     Err(serde::de::Error::custom(NO_WEBSOCKET_MAX_MESSAGE_SIZE_KEY))

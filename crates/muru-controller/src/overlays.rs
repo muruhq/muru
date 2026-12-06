@@ -550,13 +550,17 @@ pub fn promotion(name: &str, overlay: &Overlay, routes: &[Route]) -> Result<Prom
             match class_change.traffic.as_ref() {
                 Some(traffic) if traffic.pin.is_some() => {
                     return Err(format!(
-                        "overlay {name} pins the traffic of client class {class} on route                          {route_name}, and a pin for one class cannot become the application's                          serving release; declare the class's route in the applied files instead"
+                        "overlay {name} pins the traffic of client class {class} on route \
+                         {route_name}, and a pin for one class cannot become the application's \
+                         serving release; declare the class's route in the applied files instead"
                     ));
                 }
                 Some(traffic) => {
                     let split = traffic.split.clone().unwrap_or_default();
                     return Err(format!(
-                        "overlay {name} splits the traffic of client class {class} on route                          {route_name}, and a split is a route's traffic policy, which goes in the                          applied files: declare the class's route there with\n{}",
+                        "overlay {name} splits the traffic of client class {class} on route \
+                         {route_name}, and a split is a route's traffic policy, which goes in the \
+                         applied files: declare the class's route there with\n{}",
                         split_table(&split)
                     ));
                 }
@@ -571,7 +575,10 @@ pub fn promotion(name: &str, overlay: &Overlay, routes: &[Route]) -> Result<Prom
         let Some(release) = &traffic.pin else {
             let split = traffic.split.clone().unwrap_or_default();
             return Err(format!(
-                "overlay {name} splits the traffic of route {route_name}, and a split is the                  route's traffic policy, which goes in the applied files rather than being                  promoted: add this to route {route_name} there, or move the traffic with a                  rollout\n{}",
+                "overlay {name} splits the traffic of route {route_name}, and a split is the \
+                 route's traffic policy, which goes in the applied files rather than being \
+                 promoted: add this to route {route_name} there, or move the traffic with a \
+                 rollout\n{}",
                 split_table(&split)
             ));
         };
@@ -579,7 +586,9 @@ pub fn promotion(name: &str, overlay: &Overlay, routes: &[Route]) -> Result<Prom
         let app = match change.target.as_ref() {
             Some(target) if target.app.as_ref() != Some(&route.app) => {
                 return Err(format!(
-                    "overlay {name} pins route {route_name} and gives it another target, which                      promote cannot make a serving release; declare the target in the applied                      files instead"
+                    "overlay {name} pins route {route_name} and gives it another target, which \
+                     promote cannot make a serving release; declare the target in the applied \
+                     files instead"
                 ));
             }
             _ => route.app.clone(),
@@ -612,7 +621,9 @@ pub fn promotion(name: &str, overlay: &Overlay, routes: &[Route]) -> Result<Prom
 
         if !left.is_empty() {
             return Err(format!(
-                "overlay {name} pins {app} to {release} on some of its routes but not on {};                  promoting it would make {app}@{release} serve them too, so pin every route of                  {app}, or switch with `muructl rollout bluegreen {app}@{release}`",
+                "overlay {name} pins {app} to {release} on some of its routes but not on {}; \
+                 promoting it would make {app}@{release} serve them too, so pin every route of \
+                 {app}, or switch with `muructl rollout bluegreen {app}@{release}`",
                 left.join(", ")
             ));
         }

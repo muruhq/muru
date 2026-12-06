@@ -1973,7 +1973,8 @@ impl StartContext {
 
         let Some(uv) = self.info.provisioning.uv.clone() else {
             return Err(
-                "the release needs an environment built and uv was not found; install uv, or                  deploy a source with its environment built"
+                "the release needs an environment built and uv was not found; install uv, or \
+                 deploy a source with its environment built"
                     .to_owned(),
             );
         };

@@ -15267,7 +15267,8 @@ pub async fn cache_clear(args: CacheClearArgs) -> anyhow::Result<()> {
     };
 
     let mut removals = vec![plan];
-    let notice = "These are re-created on demand. A runtime library is fetched again when next                   needed, which needs the network or a wheel directory (MURU_WHEEL_DIR).";
+    let notice = "These are re-created on demand. A runtime library is fetched again when next \
+                  needed, which needs the network or a wheel directory (MURU_WHEEL_DIR).";
 
     let go_on = cache_removal_decided(
         &removals,

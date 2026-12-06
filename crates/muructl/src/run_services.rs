@@ -174,7 +174,8 @@ impl RunServices {
             &context.places,
             &|variable| {
                 format!(
-                    "env.{variable} is a secret reference, which a daemon resolves; here the                      variable is given in the environment muructl is started with"
+                    "env.{variable} is a secret reference, which a daemon resolves; here the \
+                     variable is given in the environment muructl is started with"
                 )
             },
         )?;

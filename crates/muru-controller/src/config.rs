@@ -5878,7 +5878,9 @@ fn resolve_build(
 
     if builds && provisioning.active && provisioning.uv.is_none() {
         return Err(format!(
-            "{} has a uv.lock and no .venv, so the release needs an environment built, and uv was              not found (tools.uv, MURU_UV, beside muructl, PATH); install uv, or deploy a source              with its environment built",
+            "{} has a uv.lock and no .venv, so the release needs an environment built, and uv was \
+             not found (tools.uv, MURU_UV, beside muructl, PATH); install uv, or deploy a source \
+             with its environment built",
             source.display()
         ));
     }
