@@ -5500,14 +5500,11 @@ struct SnapshotSource {
 impl SnapshotSource {
     /// Pack the source for a deploy with these settings, refusing what
     /// a snapshot cannot be: a release with no environment built for
-    /// it.
+    /// it. A managed server's is built as a workers release's is (issue
+    /// 1209), and its command is not checked: a server the lock does not
+    /// install fails to start, and the release's log says why.
     fn pack(source: &Path, settings: &ReleaseArgs) -> anyhow::Result<Self> {
         const IN_PLACE: &str = "--no-snapshot deploys the directory in place";
-
-        anyhow::ensure!(
-            settings.server.is_none(),
-            "a managed HTTP release has no environment built for it, so a snapshot of its source would hold no server to run; {IN_PLACE}"
-        );
 
         let table = muru_config::load_project(source)?
             .map(|(_, table)| table)
@@ -5536,10 +5533,21 @@ impl SnapshotSource {
             }
 
             anyhow::bail!(
-                "{} has no {}, and a snapshot's environment is built from one: run uv lock there and deploy again; {IN_PLACE}",
-                source.display(),
-                lock.display()
+                "{}; {IN_PLACE}",
+                muru_provision::build::missing_lock(
+                    source,
+                    muru_provision::build::LockFor::Snapshot
+                )
             );
+        }
+
+        // Issue 1214: a lock that installs nothing is refused before
+        // anything is stored, as the build would refuse it.
+
+        if let Some(empty) =
+            muru_provision::build::empty_lock(source, muru_provision::build::LockFor::Snapshot)
+        {
+            anyhow::bail!("{empty}; {IN_PLACE}");
         }
 
         // What the project names of its own directory that the archive
@@ -10963,6 +10971,24 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
         ));
         lines.push(("command".to_owned(), release.command.join(" ")));
 
+        // Issue 1215: the environment the server runs on, when it has
+        // one: the source's .venv, or one built for it, beside the
+        // interpreter it was built on (issue 1218).
+
+        if !release.python.is_empty() {
+            lines.push(("python".to_owned(), release.python.clone()));
+        }
+
+        if !release.environment.is_empty() {
+            lines.push((
+                "environment".to_owned(),
+                format!(
+                    "{} (built, build.when = {})",
+                    release.environment, release.build_when
+                ),
+            ));
+        }
+
         for instance in &release.server_instances {
             lines.push((
                 format!("instance {}", instance.index),
@@ -15241,7 +15267,8 @@ pub async fn cache_clear(args: CacheClearArgs) -> anyhow::Result<()> {
     };
 
     let mut removals = vec![plan];
-    let notice = "These are re-created on demand. A runtime library is fetched again when next                   needed, which needs the network or a wheel directory (MURU_WHEEL_DIR).";
+    let notice = "These are re-created on demand. A runtime library is fetched again when next \
+                  needed, which needs the network or a wheel directory (MURU_WHEEL_DIR).";
 
     let go_on = cache_removal_decided(
         &removals,

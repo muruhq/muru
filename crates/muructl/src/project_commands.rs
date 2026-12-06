@@ -199,7 +199,9 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
                 &context.places,
                 &|variable| {
                     format!(
-                        "the command {}: env.{variable} is a secret reference, which a daemon                          resolves; here the variable is given in the environment muructl is                          started with",
+                        "the command {}: env.{variable} is a secret reference, which a daemon \
+                         resolves; here the variable is given in the environment muructl is \
+                         started with",
                         command.name
                     )
                 },

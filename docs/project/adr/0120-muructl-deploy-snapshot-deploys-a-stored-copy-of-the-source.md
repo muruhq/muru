@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0122
 date: 2026-12-06
 ---
 
@@ -154,3 +154,8 @@ Details fixed by the implementation:
 Related: [ADR 0119](0119-the-daemon-keeps-a-store-of-sources.md),
 [ADR 0105](0105-a-projects-source-is-packed-as-a-plain-tar-of-its-files-alone.md),
 [ADR 0112](0112-muructl-deploy-reads-the-applications-table-of-the-file-beside-its-source.md).
+
+The refusal of a managed HTTP release as a snapshot is superseded by
+[ADR 0122](0122-a-managed-http-release-can-be-deployed-as-a-snapshot.md):
+a managed server has an environment built from the snapshot's
+`uv.lock` and can be deployed as one. The rest of the record stands.

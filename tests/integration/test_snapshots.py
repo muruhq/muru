@@ -26,6 +26,28 @@ def application(environ, start_response):
     return [b"{text}"]
 """
 
+# A server for the generic profile that needs nothing the standard
+# library lacks: it binds the port the daemon gives it and answers with
+# the environment it runs in.
+
+SERVER = """\
+import http.server
+import os
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = sys.prefix.encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
+"""
+
 
 @pytest.fixture
 def offline_daemon(tmp_path: Path):
@@ -269,8 +291,8 @@ def test_what_a_snapshot_cannot_be_is_refused_and_a_dry_run_stores_nothing(
         return completed.stdout + completed.stderr
 
     # A snapshot's environment is built from the lock, so a source with
-    # none, a build that is turned off and a managed server are refused,
-    # each naming the deploy in place.
+    # none and a build that is turned off are refused, each naming the
+    # deploy in place.
 
     unlocked = prov.project(tmp_path / "unlocked")
     said = refused("--snapshot", cwd=unlocked)
@@ -287,8 +309,6 @@ def test_what_a_snapshot_cannot_be_is_refused_and_a_dry_run_stores_nothing(
 
     said = refused("--snapshot", "--build", "never", cwd=project)
     assert "--build never leaves a snapshot with no environment" in said, said
-    said = refused("--snapshot", "--server", "gunicorn", "--", "gunicorn", "app", cwd=project)
-    assert "a managed HTTP release has no environment built for it" in said, said
     assert not sources.exists()
 
     # The key in muru.deploy.toml makes a snapshot the project's way of
@@ -366,6 +386,39 @@ def test_what_a_snapshot_cannot_be_is_refused_and_a_dry_run_stores_nothing(
     assert "the largest the daemon takes is 1.0KB" in said and "max_source_size" in said, said
     assert not (sources / "hello").exists()
     assert [release["release"] for release in daemon.releases("hello")] == ["hello@r1"]
+
+
+def test_a_managed_server_runs_from_a_snapshot_on_the_environment_built_for_it(
+    offline_daemon: Daemon, tmp_path: Path
+) -> None:
+    # Issues 1209 and 1215: a bare python in the command is the built
+    # environment's, first on the instances' PATH.
+
+    daemon = offline_daemon
+    source = prov.locked_project(tmp_path / "hello")
+    (source / "server.py").write_text(SERVER)
+
+    out = daemon.muructl(
+        "deploy",
+        "hello",
+        str(source),
+        "--snapshot",
+        "--server",
+        "generic",
+        "--bind",
+        "port",
+        "--stop-signal",
+        "TERM",
+        "--",
+        "python",
+        "server.py",
+    ).stdout.strip()
+    assert out == "muru: release hello@r1 is ready and serving", out
+
+    environment = tmp_path / "daemon" / "state" / "envs" / "hello" / "r1"
+    assert Path(body(daemon)).resolve() == environment.resolve()
+    shown = daemon.muructl("release", "show", "hello@r1").stdout
+    assert f"environment  {environment}" in shown, shown
 
 
 @pytest.mark.requires_root

@@ -29,7 +29,7 @@ readiness = { path = '/healthz', timeout = '60s' }
 | --- | --- | --- |
 | `kind` | `workers` | `http` runs a server from `command` instead of workers from an entrypoint |
 | `profile` | required | `gunicorn`, `uvicorn`, `granian`, `mod_wsgi-express`, `uwsgi` or `generic`; fixes how the server binds and how it is stopped |
-| `command` | required | the server's command line; a bare name is found on `PATH`, a relative path with a directory in it is taken from `cwd` |
+| `command` | required | the server's command line; a bare name is looked up in the release's [environment](#the-servers-environment) first, then on `PATH`, and a relative path with a directory in it is taken from `cwd` |
 | `cwd` | `source` | the directory the command runs in; one of the two is required |
 | `bind` | `unix` | `unix`, a socket per instance in the release's socket directory, or `port`, a free loopback port per instance |
 | `instances` | `1` | how many instances of the command run, each with its own address |
@@ -49,9 +49,62 @@ muru: release legacy@r9 is ready and serving
 
 `--bind`, `--instances`, `--readiness-timeout` and `--stop-signal` set
 the other keys, and `--env` and `--secret` the environment. The worker
-settings of a release (`entrypoint`, `processes`, `threads`, `preload`,
-`groups`, `mounts`, `scaling`, `memory`, the soft and hard timeouts and
-the rest) do not apply to a managed server and are refused.
+settings of a release (`entrypoint`, `python`, `processes`, `threads`,
+`preload`, `groups`, `mounts`, `scaling`, `memory`, the soft and hard
+timeouts and the rest) do not apply to a managed server and are refused.
+
+## The server's environment
+
+The server runs on a Python environment when its source gives it one:
+
+- An environment the daemon builds from the source's `uv.lock` into the
+  state directory, as for a release of workers (see
+  [building the environment on the node](daemon.md#building-the-environment-on-the-node)),
+  when the build settings say to: by default when the source has a lock
+  and no `.venv`, with `--build always` whenever it has a lock, and
+  never with `--build never`. The settings are those of a release of
+  workers: `--build`, `--build-extra` and `--build-group` on
+  `muructl deploy`, the project's `[tool.muru.build]` table and a
+  declared release's `build` table. The environment is built on the
+  Python every build chooses (see
+  [building the environment](interpreters.md#building-the-environment)):
+  the source's `.python-version`, else its `requires-python`, as the
+  build with the GIL unless it names a free-threaded one, else
+  `python3` on `PATH`. A Python the node lacks is installed as it is
+  for a release of workers.
+
+- Otherwise the source's `.venv`, when it has one.
+
+- Otherwise none.
+
+With an environment, its `bin` directory is first on the instances'
+`PATH` and `VIRTUAL_ENV` names it, so a bare `gunicorn` in `command` runs
+the gunicorn installed there, and `python` that environment's
+interpreter. Without one, the command is looked up on the `PATH` the
+daemon passes on. Muru's runtime library is not put on `PYTHONPATH`,
+since no Muru workers run in the server.
+
+`muructl release show` gives the interpreter of the source's `.venv` as
+`python`, or the interpreter a built environment was made on as `python`
+and the environment as `environment`, and
+`muructl deploy --dry-run` says when an environment would be built.
+
+A managed server can also be deployed as a
+[snapshot](daemon.md#a-snapshot-of-the-source), whose environment is
+always built from the snapshot's `uv.lock`:
+
+```console
+$ muructl deploy legacy /srv/legacy --snapshot --server gunicorn -- \
+    gunicorn --workers 4 --bind '${server:bind}' legacy.wsgi:application
+muru: snapshot of /srv/legacy: 38 file(s), 412.0KB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80, stored
+muru: release legacy@r10 is ready and serving
+```
+
+The server must then be one of the packages the lock installs, and the
+command names it bare, since the stored copy holds no `.venv`. A
+command the environment lacks, such as a server missing from the lock
+or `.venv/bin/gunicorn`, fails to start, and the release's log says
+why.
 
 ## Binding
 
@@ -110,7 +163,7 @@ its index from 0, in its environment.
 [app.api.release.r3]
 kind = 'http'
 profile = 'uvicorn'
-command = ['.venv/bin/uvicorn', 'api.main:app', '--workers', '2']
+command = ['uvicorn', 'api.main:app', '--workers', '2']
 cwd = '/srv/api'
 bind = 'port'
 instances = 2
@@ -209,7 +262,7 @@ exit statuses separated by commas:
 ```
 muructl deploy api /srv/api --server gunicorn \
     --restart policy=on-failure --restart success_exit_codes=0,3 \
-    -- .venv/bin/gunicorn api.wsgi
+    -- gunicorn api.wsgi
 ```
 
 An exit that the policy does not follow with a start is a
@@ -483,7 +536,7 @@ Both are harmless when the command or an ini file sets them too.
 [app.legacy.release.r10]
 kind = 'http'
 profile = 'uwsgi'
-command = ['.venv/bin/uwsgi', '--module', 'legacy.wsgi:application', '--processes', '4']
+command = ['uwsgi', '--module', 'legacy.wsgi:application', '--processes', '4']
 cwd = '/srv/legacy'
 ```
 
@@ -555,7 +608,8 @@ managed server as its instance count and profile in the workers column.
 address:
 
 ```
-command      .venv/bin/gunicorn shop.wsgi:application
+command      gunicorn shop.wsgi:application
+python       /srv/shop/.venv/bin/python
 instance 0   pid 48213, 412MB pss, unix:/run/muru/h/7/server-0.sock
 instance 1   backoff, starting again in 8s after 4 quick exits in a row, unix:/run/muru/h/7/server-1.sock
 ```
