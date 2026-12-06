@@ -419,9 +419,9 @@ A snapshot holds no `.venv`. The daemon builds the release's
 environment from the snapshot's `uv.lock`, as
 [building the environment on the node](#building-the-environment-on-the-node)
 describes, so the release runs on the packages the lock names. A
-snapshot is refused for a source with no `uv.lock`, with
-`--build never`, and for a [managed server](managed-servers.md)
-release.
+snapshot is refused for a source with no `uv.lock` and with
+`--build never`. A [managed server](managed-servers.md#the-servers-environment)
+release runs its command on the environment built from the lock.
 
 The stored copy is read-only. A release keeps the files it writes in
 its [data directory](data-directory.md), and a command that builds

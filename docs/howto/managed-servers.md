@@ -84,6 +84,23 @@ since no Muru workers run in the server.
 `python`, or the built environment as `environment`, and
 `muructl deploy --dry-run` says when an environment would be built.
 
+A managed server can also be deployed as a
+[snapshot](daemon.md#a-snapshot-of-the-source), whose environment is
+always built from the snapshot's `uv.lock`:
+
+```console
+$ muructl deploy legacy /srv/legacy --snapshot --server gunicorn -- \
+    gunicorn --workers 4 --bind '${server:bind}' legacy.wsgi:application
+muru: snapshot of /srv/legacy: 38 file(s), 412.0KB, sha256:9f2c5c0f4a6d8e1b3a7c9d0e2f4a6b8c0d1e3f5a7b9c1d3e5f7a9b0c2d4e6f80, stored
+muru: release legacy@r10 is ready and serving
+```
+
+The server must then be one of the packages the lock installs, and the
+command names it bare, since the stored copy holds no `.venv`. A
+command the environment lacks, such as a server missing from the lock
+or `.venv/bin/gunicorn`, fails to start, and the release's log says
+why.
+
 ## Binding
 
 Each instance gets an address of its own: a Unix socket in the release's

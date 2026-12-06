@@ -5500,14 +5500,11 @@ struct SnapshotSource {
 impl SnapshotSource {
     /// Pack the source for a deploy with these settings, refusing what
     /// a snapshot cannot be: a release with no environment built for
-    /// it.
+    /// it. A managed server's is built as a workers release's is (issue
+    /// 1209), and its command is not checked: a server the lock does not
+    /// install fails to start, and the release's log says why.
     fn pack(source: &Path, settings: &ReleaseArgs) -> anyhow::Result<Self> {
         const IN_PLACE: &str = "--no-snapshot deploys the directory in place";
-
-        anyhow::ensure!(
-            settings.server.is_none(),
-            "a managed HTTP release has no environment built for it, so a snapshot of its source would hold no server to run; {IN_PLACE}"
-        );
 
         let table = muru_config::load_project(source)?
             .map(|(_, table)| table)
