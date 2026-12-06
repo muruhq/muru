@@ -9,6 +9,174 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a42 (2026-12-06)
+
+### Added
+
+- The daemon stores a release's source: the admin API's `StoreSource` call
+  takes the archive `muructl source pack` writes, checks its digest and
+  unpacks it read-only under `sources` in the state directory, and a deploy
+  or an applied file (`source = { stored = "sha256:..." }`) names it by its
+  digest. A stored source is removed with the last release made from it,
+  `muructl source stored` lists what the daemon holds, and
+  `max_source_size` in the `[daemon]` table is the largest archive taken,
+  1GB by default. ([#865](https://github.com/muruhq/muru/issues/865))
+- Added `keep_releases`, for an application (in its `[app.NAME]` table or
+  with `muructl app set --keep-releases`) and as the node's default in the
+  daemon's `[daemon]` table: after a release takes all of an application's
+  traffic the daemon removes the older releases, as `muructl release prune
+  --keep` does, with their logs and the logs of releases already gone. ([#1157](https://github.com/muruhq/muru/issues/1157))
+- A certificate can be named as an entry of the certificate store: `tls =
+  "certs:NAME"` on a virtual host, and `--tls-cert certs:NAME` or
+  `tls_cert = "certs:NAME"` for `muructl run`. A listener's `tls` takes a
+  certificate too, as `"certs:NAME"` or a `{ certificate, key }` table,
+  which turns TLS on and is served to a connection no host with a
+  certificate claims. A user daemon whose listener or host names
+  `certs:localhost` serves the development certificate and keeps it
+  covering `APP.localhost` and `*.APP.localhost` for every application it
+  has, so HTTPS works with no host declared. ([#1195](https://github.com/muruhq/muru/issues/1195))
+- `muructl cert` manages the certificate store. `muructl cert list` shows
+  the store's entries and every certificate a daemon's hosts and
+  listeners serve, with the names each covers, its issuer, its expiry
+  (marked within thirty days of it), its kind and what uses it, and
+  `muructl cert show NAME` one entry in full. `muructl cert create NAME
+  --name NAME...` issues a certificate for names of your own, by the
+  mkcert authority when there is one, `muructl cert add NAME
+  --certificate FILE --key FILE` copies in one you have, and `muructl
+  cert remove NAME` removes an entry nothing names. With a daemon running
+  the commands work on its store, and the edge is given a changed
+  certificate at once; with none they work on your own store. ([#1196](https://github.com/muruhq/muru/issues/1196))
+- A user daemon answers every application that serves at `APP.localhost`
+  and `*.APP.localhost` on its loopback listeners, with nothing declared,
+  so several applications are served side by side: a second deploy is no
+  longer refused for lack of hosts where every listener is loopback, a
+  request for `localhost` is shown each application's address, `muructl
+  deploy` prints the address, and `muructl host list` and `muructl route
+  list` mark the names automatic. Declared hosts keep the names they
+  claim, and `local_names = false` in `[daemon]` turns the names off. ([#1198](https://github.com/muruhq/muru/issues/1198))
+- `muructl serve` reads `muru.serve.toml` from the project directory when
+  there is one, with no flag or variable: a committed file of the image's
+  settings in the serve file's format, laid over `[tool.muru.serve]` and
+  under the file `--config` or `MURU_SERVE_CONFIG` names. It may name
+  absolute paths, such as a volume's mount point. `muructl command run`,
+  `muructl exec` and `--print-config` read it where they take serve's
+  settings. `muructl serve` now warns at start when the project has a
+  `muru.local.toml`, which it never reads, and when it is not running in
+  a container. ([#1199](https://github.com/muruhq/muru/issues/1199))
+- `muructl deploy` with no application named deploys the application the
+  project in the source directory names, and reads the `deployment` key and
+  the application's `[app.NAME]` table (settings, `env`, `places`, `vars`,
+  `limits`, `user`) of a `muru.deploy.toml` beside the source; `-f FILE`
+  reads another file and `--no-file` none. A file with release tables,
+  another application's table, hosts or routes is refused. ([#1200](https://github.com/muruhq/muru/issues/1200))
+- A guide, "Developing locally with Muru", is the recommended way to use
+  Muru on your own machine: when `muructl run`, a user daemon with
+  `muructl deploy` and a detour each fit, the names and ports they use,
+  certificates, which file each command reads, what carries over from a
+  run to the daemon, what a deploy from the working directory does, and
+  keeping the disk in check. ([#1201](https://github.com/muruhq/muru/issues/1201))
+- `muructl deploy --snapshot` deploys a copy of the source: it packs the
+  project's files as `muructl source pack` does, the daemon stores them, and
+  the release runs from the stored copy in an environment built from
+  `uv.lock`, so the release does not change when the directory is edited and
+  a rollback returns to its code. `snapshot = true` at the top of
+  `muru.deploy.toml` makes it the project's way of deploying, and
+  `--no-snapshot` deploys the directory in place for one deploy. ([#1206](https://github.com/muruhq/muru/issues/1206))
+
+### Changed
+
+- The development certificate of `muructl run --https` is now the entry
+  `localhost` of a certificate store, `certs/` in the user state
+  directory, in place of `certs/dev.pem` in the user cache. It covers the
+  application's own names, `APP.localhost` and `*.APP.localhost`, with no
+  flag, is shared by every run, and is issued again only when a name is
+  missing or it nears expiry. A run is shown, and opened by `--open` and
+  `muructl open`, at `APP.localhost`, so that each project keeps cookies
+  of its own. `muructl cache list` no longer lists certificates and
+  `muructl cache clear` has no `--certs` flag; a certificate left in the
+  cache is not moved, and a new one is issued on first use. ([#1194](https://github.com/muruhq/muru/issues/1194))
+- The daemon serves on `127.0.0.1:9080` when its configuration names no
+  listener, where it served on port 8080, so a user daemon and `muructl run`
+  (on 8080 and 8443) can run on one machine at once. ([#1197](https://github.com/muruhq/muru/issues/1197))
+- A managed HTTP server release can be deployed with
+  `muructl deploy --snapshot`, where it was refused. Its environment is
+  built from the snapshot's `uv.lock` and its instances run on it, so the
+  command names the server bare, such as `gunicorn`; a server the lock
+  does not install fails to start, and the release's log says why. ([#1209](https://github.com/muruhq/muru/issues/1209))
+
+### Fixed
+
+- A percent-encoded `X-Forwarded-Prefix` from a trusted proxy is decoded for
+  `SCRIPT_NAME` and ASGI's `root_path`, where its escapes were kept and
+  `PATH_INFO` became the whole path. A prefix with an encoded slash, a
+  backslash, an encoded NUL or a `.` or `..` segment is not applied. ([#1189](https://github.com/muruhq/muru/issues/1189))
+- `muructl export` writes a release's `[build]` table and `bytecode` key, so
+  a release deployed with `--build always`, with extras or groups, or with
+  another build setting applies from its exported file with nothing to change,
+  where `muructl apply` refused it as differing from the recorded release. ([#1208](https://github.com/muruhq/muru/issues/1208))
+- When a project has no `uv.lock`, Muru names commands that make one for
+  the project in front of it: `uv init --bare` and
+  `uv add -r requirements.txt` for a project with a `requirements.txt` and
+  no `pyproject.toml`, and declaring the dependencies in `[project]`
+  before `uv lock` for one whose `pyproject.toml` has no `[project]`
+  table, such as a Poetry project, where it always said to run `uv lock`.
+  A build from a lock that can only be empty, made from a `pyproject.toml`
+  with neither a `[project]` nor a `[tool.uv.workspace]` table, is
+  refused, where it built an empty environment. ([#1214](https://github.com/muruhq/muru/issues/1214))
+- A managed HTTP server runs on the source's environment: the source's
+  `.venv`, or one the daemon builds from its `uv.lock` under the same
+  build settings as a release of workers (`--build`, `--build-extra`,
+  `--build-group`, `[tool.muru.build]` and a declared release's `build`
+  table). Its `bin` directory is first on the instances' `PATH` and
+  `VIRTUAL_ENV` names it, so a bare `gunicorn` in `command` runs the one
+  installed there, where the instances got neither and a bare name was
+  looked up on the daemon's `PATH`. A source with a lock and no `.venv`
+  now has an environment built for its managed server. ([#1215](https://github.com/muruhq/muru/issues/1215))
+- Fixed a wide gap of spaces in the middle of several messages: the error
+  for a secret reference in a command's or a service's `env` under
+  `muructl command run` and `muructl run`, the error for a deploy that
+  needs an environment built where the daemon has no uv, the refusals of
+  `muructl overlay promote`, the notice after runtime libraries are
+  re-created, and the error for a `websocket_max_message_size` key in a
+  serve table. ([#1216](https://github.com/muruhq/muru/issues/1216))
+- Fixed `muructl build` and `muructl run` building a project that names
+  only `requires-python` on a free-threaded Python newer than the
+  machine's build with the GIL, where the daemon built the same project
+  on the build with the GIL, and a managed HTTP server's environment
+  being built on whatever Python uv chose. Every build now chooses its
+  Python the same way, from `--python`, `python` in `[tool.muru]`,
+  `.python-version`, then `requires-python`, with the build with the GIL
+  for a request that names no build; a `.venv` that already meets
+  `requires-python` is still kept. ([#1218](https://github.com/muruhq/muru/issues/1218))
+
+### Security
+
+- Request paths are now compared decoded: a route, mount, worker group,
+  request rule, static path, detour path or maintenance exemption matches
+  every spelling of its path, where a request that percent-encoded a
+  character, such as `/%61dmin` for `/admin`, missed its route and reached a
+  broader one, passing the route's authentication and other policy. A path
+  in the configuration is written as text, such as `/café`, and matched as
+  its UTF-8 bytes; a `%` in one is refused. A request path with `%2F`, a
+  backslash, `%00` or a `%` that begins no escape is answered 400
+  `bad_path`. `SCRIPT_NAME` and `PATH_INFO` (ASGI `root_path` and `path`)
+  are the decoded path in two parts. ([#1188](https://github.com/muruhq/muru/issues/1188))
+
+### Documentation
+
+- The WSGI environ and ASGI scope references name the three parts of
+  `SCRIPT_NAME` and `root_path`: a trusted proxy's prefix, the part the
+  route strips with `strip_prefix`, and the mount's path. ([#1174](https://github.com/muruhq/muru/issues/1174))
+- The ASGI scope reference says what `raw_path` holds behind a trusted proxy
+  that stripped a prefix: the path as the client spelled it with the prefix
+  in front, so that it decodes to `path`. ([#1190](https://github.com/muruhq/muru/issues/1190))
+- The guide Developing locally with Muru and the tutorial Develop behind
+  your local daemon were rewritten around snapshots: development is
+  `muructl run` and a detour, and the user daemon holds finished work
+  deployed with `snapshot = true`, which the tutorial deploys, leaves
+  unchanged under a detour, deploys again and rolls back. ([#1207](https://github.com/muruhq/muru/issues/1207))
+
+
 ## 0.1.0a41 (2026-12-05)
 
 ### Added
