@@ -1844,13 +1844,12 @@ fn outgoing_headers(
     headers
 }
 
-/// The request's path and query as an upstream is sent them: with the
-/// route's stripped part taken off the path (section 4.5), and `/` when
-/// nothing is left, since a request names a path.
+/// The request's path and query as an upstream is sent them: the path
+/// as the client spelled it, with the route's stripped part taken off
+/// (section 4.5), and `/` when nothing is left, since a request names a
+/// path.
 fn target_after_strip(parts: &http::request::Parts, stripped: &str) -> String {
-    let path = parts.uri.path();
-
-    let rest = match crate::routing::after_strip(path, stripped) {
+    let rest = match crate::paths::received_after_strip(parts, stripped) {
         "" => "/",
         rest => rest,
     };

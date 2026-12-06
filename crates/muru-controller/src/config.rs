@@ -2275,6 +2275,14 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             valid = false;
         }
 
+        if let Err(error) = muru_common::paths::check_text(&route.path) {
+            plan.errors.push(format!(
+                "route {} {}: the path {error}",
+                route.host, route.path
+            ));
+            valid = false;
+        }
+
         if !document.host.contains_key(&route.host) && !stored_hosts.contains(&route.host) {
             plan.errors.push(format!(
                 "route {} {}: no host named {}",
@@ -4268,6 +4276,11 @@ pub fn check_groups_and_mounts(
             ));
         }
 
+        for path in &group.paths {
+            muru_common::paths::check_text(path)
+                .map_err(|error| format!("worker group {name}: {error}"))?;
+        }
+
         if group.processes == Some(0) {
             return Err(format!("worker group {name} has no processes"));
         }
@@ -4334,6 +4347,9 @@ pub fn check_groups_and_mounts(
                 mount.path
             ));
         }
+
+        muru_common::paths::check_text(&mount.path)
+            .map_err(|error| format!("mount {name}: {error}"))?;
 
         if mount.entrypoint.is_empty() || !mount.entrypoint.contains(':') {
             return Err(format!(

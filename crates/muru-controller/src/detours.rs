@@ -146,6 +146,8 @@ pub fn scope_paths(paths: &[String]) -> Result<Vec<String>, String> {
             return Err(format!("the path {path:?} must start with /"));
         }
 
+        muru_common::paths::check_text(path).map_err(|error| format!("the path {error}"))?;
+
         if path.contains("//") {
             return Err(format!("the path {path:?} has an empty segment"));
         }

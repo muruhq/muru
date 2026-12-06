@@ -2648,7 +2648,7 @@
         },
         "path": {
           "default": "/",
-          "description": "The path prefix, `/` for everything. The longest prefix wins.",
+          "description": "The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path.",
           "type": "string"
         },
         "precheck": {

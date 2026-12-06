@@ -1717,6 +1717,10 @@ impl Routing {
         snapshot: &pb::Snapshot,
         previous: Option<&Routing>,
     ) -> anyhow::Result<Self> {
+        // Section 4.5: paths are compared decoded, so the snapshot's are
+        // brought to the spelling a request's path is given on arrival.
+
+        let snapshot = &crate::paths::compared(snapshot);
         let mut apps: HashMap<String, AppReleases> = HashMap::new();
         let mut upstreams: HashMap<String, Arc<Upstream>> = HashMap::new();
         let mut carried: HashSet<String> = HashSet::new();

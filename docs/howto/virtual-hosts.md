@@ -250,6 +250,57 @@ takes the `strip_prefix` of the route it lands on.
 `muructl apply --dry-run` shows the key in the route's line and
 `muructl route list` as `[strip_prefix /app]`.
 
+## How paths are written and matched
+
+A path in the configuration is text, written as it reads, in the UTF-8
+the file is in:
+
+```toml
+[[route]]
+host = "shop"
+path = "/café"
+app = "shop"
+strip_prefix = "/café"
+```
+
+A request's path is percent-decoded before it is matched, so the route
+takes every spelling of the path a client can send, and the application
+gets the path decoded:
+
+| Request | WSGI | ASGI |
+| --- | --- | --- |
+| `/caf%C3%A9/menu` | `SCRIPT_NAME=/cafÃ©`, `PATH_INFO=/menu` | `root_path=/café`, `path=/café/menu` |
+| `/caf%c3%a9/menu` | the same | the same, with `raw_path` as sent |
+| `/c%61f%C3%A9/menu` | the same | the same, with `raw_path` as sent |
+
+WSGI's values are the decoded bytes as a Latin-1 string, as PEP 3333
+asks, which a framework turns into text; ASGI's are decoded as UTF-8.
+The same holds for every path in the configuration: a
+[mount's](mounts.md), a [worker group's](worker-groups.md), a
+[request rule's](request-settings.md), a static directory's and a
+maintenance exemption's.
+
+- A `%` in a configuration path is refused, with the text to write:
+
+  ```console
+  $ muructl apply -f muru.deploy.toml
+  muru: plan
+    route shop /caf%C3%A9: the path /caf%C3%A9: a path is written as text, not percent-encoded; write it decoded, /café
+  ```
+
+- Paths are compared byte for byte once decoded, so the two Unicode
+  forms of an accented character, composed (NFC) and decomposed (NFD),
+  are different paths. Browsers send the composed form, so write paths
+  in it.
+
+- A request whose path has an encoded slash (`%2F`), a backslash (as
+  itself or `%5C`), an encoded NUL (`%00`) or a `%` that begins no
+  escape is answered 400 with the reason `bad_path`, whatever it would
+  have reached.
+
+- An [upstream](upstreams.md), a [managed server](managed-servers.md)
+  and a [detour](detours.md) are sent the path as the client spelled it.
+
 ## TLS
 
 A host's `tls` names its certificate, in one of two forms:

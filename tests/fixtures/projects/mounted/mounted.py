@@ -74,6 +74,7 @@ async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
             "interface": "asgi",
             "root_path": scope["root_path"],
             "path": scope["path"],
+            "raw_path": scope["raw_path"].decode("latin-1"),
             "started_in": scope["state"].get("started_in"),
             "pid": os.getpid(),
         }

@@ -1414,7 +1414,12 @@ pub(crate) fn build_scope<'py>(
     scope.set_item("path", String::from_utf8_lossy(&path).as_ref())?;
     scope.set_item("raw_path", PyBytes::new(py, &head.raw_path))?;
     scope.set_item("query_string", PyBytes::new(py, &head.query))?;
-    scope.set_item("root_path", &head.script_name)?;
+
+    // The root path is decoded as the path is, so the path begins with
+    // it; the edge sends it percent-encoded.
+
+    let root_path = wsgi::percent_decode(head.script_name.as_bytes());
+    scope.set_item("root_path", String::from_utf8_lossy(&root_path).as_ref())?;
 
     // Headers as (name, value) byte pairs, names already lower case. A body
     // the edge buffered has a length even when the client sent none
