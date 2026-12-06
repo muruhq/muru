@@ -105,6 +105,46 @@ def test_muructl_build_makes_the_environment_and_run_uses_it(tmp_path: Path) -> 
         prov.stop(process)
 
 
+def test_requires_python_asks_for_the_build_with_the_gil_when_an_environment_is_made(
+    tmp_path: Path,
+) -> None:
+    """Issue 1218: a build chooses its Python as the daemon's does, so a
+    project that names only requires-python is built on the build with
+    the GIL where uv finds one, never on a newer free-threaded patch
+    release; an environment there that meets the requirement is kept."""
+
+    directory = prov.locked_project(tmp_path / "project")
+    env = {**os.environ, **prov.offline_env(tmp_path), "UV_PYTHON_DOWNLOADS": "never"}
+    gil = subprocess.run(
+        ["uv", "python", "find", ">=3.11+gil", "--no-project"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    def build() -> str:
+        completed = subprocess.run(
+            [str(prov.muructl()), "build", str(directory), "--no-runtime"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        return completed.stdout
+
+    building = f"muru: building {directory / '.venv'} with uv sync --frozen"
+    output = build()
+
+    if gil.returncode == 0:
+        assert f"{building} --python >=3.11+gil\n" in output
+        assert "free-threaded" not in output
+    else:
+        assert f"{building}\n" in output
+
+    assert f"{building}\n" in build()
+
+
 def test_an_environment_behind_the_lock_is_said_and_built_on_request(tmp_path: Path) -> None:
     directory = prov.locked_project(tmp_path / "project")
     env = prov.offline_env(tmp_path, wheels_for(tmp_path))

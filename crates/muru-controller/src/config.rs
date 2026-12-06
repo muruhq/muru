@@ -5952,25 +5952,31 @@ fn resolve_interpreter(
         isolation: &provisioning.isolation,
     };
 
-    // A request the node cannot satisfy is installed when downloads are
-    // allowed (section 8.1), then resolved again; otherwise it fails
-    // naming the install command.
+    let resolved = installing(provisioning, || muru_provision::resolve(&inputs))?;
+    let interpreter = crate::model::Interpreter::from_resolved(&resolved);
+    Ok((resolved.python, Some(interpreter)))
+}
 
-    let resolved = match muru_provision::resolve(&inputs) {
-        Ok(resolved) => resolved,
+/// Section 8.1: run `attempt`, a resolution, and when it fails on a
+/// request the node cannot satisfy, install the request where downloads
+/// are allowed and run it again; otherwise it fails naming the install
+/// command.
+fn installing<T>(
+    provisioning: &crate::provision::Provisioning,
+    attempt: impl Fn() -> Result<T, muru_provision::ResolveError>,
+) -> Result<T, String> {
+    match attempt() {
+        Ok(found) => Ok(found),
         Err(muru_provision::ResolveError::NotFound { request, .. })
             if provisioning.downloads_allowed() && provisioning.uv.is_some() =>
         {
             let uv = provisioning.uv.as_ref().expect("uv is present");
             uv.python_install(&request, &provisioning.isolation)
                 .map_err(|error| format!("installing Python {request}: {error}"))?;
-            muru_provision::resolve(&inputs).map_err(|error| error.to_string())?
+            attempt().map_err(|error| error.to_string())
         }
-        Err(error) => return Err(error.to_string()),
-    };
-
-    let interpreter = crate::model::Interpreter::from_resolved(&resolved);
-    Ok((resolved.python, Some(interpreter)))
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Section 3.3: where each of a release's settings comes from, by the
@@ -7263,11 +7269,14 @@ fn resolve_http_spec(
 /// source's .venv, or one built from its uv.lock when the build settings
 /// say so (by default when there is a lock and no .venv), else none. The
 /// build settings are the flags' or a declared release's over the
-/// project's `[tool.muru.build]` table, as for workers. The path is left
-/// empty for a built environment, whose interpreter the daemon knows
-/// once it has built it, and when there is none: no request,
-/// `.python-version` or `python3` on PATH is looked for, since the
-/// server brings its own command and takes no runtime library.
+/// project's `[tool.muru.build]` table, as for workers. A built
+/// environment is built on the Python a release of workers' would be
+/// (issue 1218), from the source's `.python-version` or
+/// `requires-python`, with the build with the GIL asked for when the
+/// request names no build, installed where downloads are allowed, else
+/// `python3` on PATH; a server takes no `--python` or `python` key. It
+/// is not probed, since no Muru workers run on it. With no environment
+/// the path is left empty, since the server brings its own command.
 fn server_interpreter(
     request: &pb::DeployRequest,
     source: &Path,
@@ -7280,7 +7289,19 @@ fn server_interpreter(
     let build = resolve_build(request, &table, source, provisioning)?;
     let venv = source.join(".venv").join("bin").join("python");
 
-    let python = if !build.builds && venv.is_file() {
+    let python = if build.builds && provisioning.active {
+        let inputs = muru_provision::Inputs {
+            mode: muru_provision::Mode::Daemon,
+            flag: None,
+            table: None,
+            project: source,
+            always: true,
+            uv: provisioning.uv.as_ref(),
+            isolation: &provisioning.isolation,
+        };
+
+        installing(provisioning, || muru_provision::locate(&inputs))?.0
+    } else if !build.builds && venv.is_file() {
         venv
     } else {
         PathBuf::new()
@@ -11673,8 +11694,8 @@ inputs.pw = { secret = true }
         assert!(!spec.build.builds);
 
         // A lock and no .venv: an environment built from the lock, with
-        // the project's build table and the flags beside it, at an
-        // interpreter the build finds.
+        // the project's build table and the flags beside it; with
+        // provisioning off no interpreter is chosen for it here.
 
         std::fs::write(source.path().join("uv.lock"), "version = 1\n").unwrap();
         let spec = resolve("");
@@ -11704,5 +11725,70 @@ inputs.pw = { secret = true }
         let spec = resolve("always");
         assert_eq!(spec.python, PathBuf::new());
         assert!(spec.build.builds);
+    }
+
+    #[test]
+    fn a_managed_servers_environment_is_built_on_the_build_with_the_gil() {
+        // Issue 1218: the Python a managed server's environment is built
+        // on is the one a release of workers' would be, the build with
+        // the GIL for requires-python, where it was left to uv.
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("legacy");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("pyproject.toml"),
+            "[project]\nname = 'legacy'\nversion = '0'\nrequires-python = '>=3.12'\n",
+        )
+        .unwrap();
+        std::fs::write(source.join("uv.lock"), "version = 1\n").unwrap();
+
+        // A uv that finds a Python for `>=3.12+gil` alone, written by a
+        // shell rather than by this process, so that no descriptor of a
+        // test open on it for writing makes running it fail with ETXTBSY
+        // (issue 1139).
+
+        let fake = dir.path().join("uv");
+        let script = "#!/bin/sh\ncase \"$*\" in\n*'python find >=3.12+gil '*) echo /opt/python3.15/bin/python3.15;;\n\
+             *'python find'*) echo 'error: No interpreter found' >&2; exit 2;;\nesac\n";
+
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && /bin/chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&fake)
+            .arg(script)
+            .status()
+            .unwrap();
+
+        assert!(
+            written.success(),
+            "writing the fake uv at {}",
+            fake.display()
+        );
+
+        let provisioning = crate::provision::Provisioning {
+            uv: muru_provision::Uv::find(Some(&fake)),
+            active: true,
+            ..crate::provision::Provisioning::off()
+        };
+        let spec = resolve_spec(
+            &pb::DeployRequest {
+                app: "legacy".to_owned(),
+                source: source.display().to_string(),
+                kind: "http".to_owned(),
+                profile: "gunicorn".to_owned(),
+                command: vec!["gunicorn".to_owned(), "legacy.wsgi".to_owned()],
+                ..Default::default()
+            },
+            &Tables::default(),
+            &provisioning,
+        )
+        .unwrap();
+
+        assert!(spec.build.builds);
+        assert_eq!(spec.python, PathBuf::from("/opt/python3.15/bin/python3.15"));
     }
 }

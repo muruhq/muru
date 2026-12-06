@@ -105,6 +105,12 @@ pub struct Request {
 }
 
 impl Request {
+    /// The request as it is given to uv, with `for_uv` applied, so one
+    /// that names no build asks for the build with the GIL.
+    pub fn for_uv(&self) -> String {
+        for_uv(&self.text)
+    }
+
     /// The version the request names outright, when it does: `3.13`,
     /// `3.14t` and `cpython@3.13.2` name one, `>=3.12` does not.
     pub fn version(&self) -> Option<Version> {
@@ -116,6 +122,77 @@ impl Request {
             None
         }
     }
+}
+
+/// What an environment is built on: a path, used as it is, or a request,
+/// each with where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// A path given by `--python` or the `python` key.
+    Path(PathBuf, Source),
+    /// A request, as written; `Request::for_uv` gives it to uv.
+    Request(Request),
+}
+
+/// Issue 1218: the Python an environment is built on, for every build
+/// (the daemon's for a release of workers and for a managed server,
+/// `muructl run`'s, `muructl build` and the rebuild on a change), so that
+/// no two of them choose differently. In the order of section 8.1:
+/// `flag` (`--python`), else `table` (`python` in `[tool.muru]`), each a
+/// path or a request, else the project's `.python-version`, else its
+/// `requires-python`. A request goes to uv with `for_uv` applied, so one
+/// that names no build asks for the build with the GIL.
+///
+/// `requires-python` is a range, which decides the Python when an
+/// environment is made and not when one is kept: when `environment`
+/// names an environment that is there and meets it, it is no request,
+/// so an environment is not built again merely because a newer Python
+/// is on the machine. An environment that does not meet it is made
+/// again by uv, on the Python it asks for.
+pub fn choice(
+    flag: Option<&str>,
+    table: Option<&str>,
+    project: &Path,
+    environment: Option<&Path>,
+) -> Option<Choice> {
+    for (text, source) in [(flag, Source::Flag), (table, Source::Table)] {
+        let Some(text) = text else {
+            continue;
+        };
+
+        return Some(match Python::parse(text, project) {
+            Python::Path(path) => Choice::Path(path, source),
+            Python::Request(text) => Choice::Request(Request { text, source }),
+        });
+    }
+
+    if let Some(text) = version_file(project) {
+        return Some(Choice::Request(Request {
+            text,
+            source: Source::VersionFile,
+        }));
+    }
+
+    let requires = requires_python(project)?;
+
+    if environment.is_some_and(|environment| meets(environment, &requires)) {
+        return None;
+    }
+
+    Some(Choice::Request(Request {
+        text: requires.to_string(),
+        source: Source::RequiresPython,
+    }))
+}
+
+/// Whether the environment at `environment` is there and its Python is
+/// within `requires`; one that cannot be probed is not.
+fn meets(environment: &Path, requires: &SpecifierSet) -> bool {
+    let python = environment.join("bin").join("python");
+
+    python.is_file()
+        && crate::probe::probe(&python)
+            .is_ok_and(|found| requires.contains(&found.parsed_version()))
 }
 
 /// The requests a project makes, in order, and its `requires-python`
@@ -293,6 +370,135 @@ mod tests {
         assert_eq!(requires.unwrap().to_string(), ">=3.12");
         assert_eq!(found[1].version(), Version::parse("3.13"));
         assert_eq!(found[3].version(), None);
+    }
+
+    #[test]
+    fn a_build_takes_the_first_of_the_flag_the_key_the_pin_and_requires_python() {
+        // Issue 1218: one answer for every build, in the order of
+        // section 8.1, each from where it came.
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let request = |text: &str, source: Source| {
+            Some(Choice::Request(Request {
+                text: text.to_owned(),
+                source,
+            }))
+        };
+
+        assert_eq!(choice(None, None, project, None), None);
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = 'shop'\nrequires-python = '>=3.12'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            choice(None, None, project, None),
+            request(">=3.12", Source::RequiresPython)
+        );
+
+        std::fs::write(project.join(".python-version"), "3.15\n").unwrap();
+        assert_eq!(
+            choice(None, None, project, None),
+            request("3.15", Source::VersionFile)
+        );
+        assert_eq!(
+            choice(None, Some("3.14t"), project, None),
+            request("3.14t", Source::Table)
+        );
+        assert_eq!(
+            choice(Some(" 3.13 "), Some("3.14t"), project, None),
+            request("3.13", Source::Flag)
+        );
+
+        // A path is a path, the project's when relative, and a request on
+        // the command line wins over a path in the table.
+
+        assert_eq!(
+            choice(Some("env/bin/python"), Some("3.14"), project, None),
+            Some(Choice::Path(project.join("env/bin/python"), Source::Flag))
+        );
+        assert_eq!(
+            choice(None, Some("/usr/bin/python3"), project, None),
+            Some(Choice::Path(
+                PathBuf::from("/usr/bin/python3"),
+                Source::Table
+            ))
+        );
+        assert_eq!(
+            choice(Some("3.13"), Some("/usr/bin/python3"), project, None),
+            request("3.13", Source::Flag)
+        );
+    }
+
+    #[test]
+    fn a_request_goes_to_uv_with_the_gil_unless_it_names_a_build() {
+        let request = |text: &str| Request {
+            text: text.to_owned(),
+            source: Source::Flag,
+        };
+
+        assert_eq!(request("3.15").for_uv(), "3.15+gil");
+        assert_eq!(request(">=3.12").for_uv(), ">=3.12+gil");
+        assert_eq!(request("3.15t").for_uv(), "3.15t");
+        assert_eq!(request("3.15+freethreaded").for_uv(), "3.15+freethreaded");
+    }
+
+    #[test]
+    fn requires_python_chooses_only_for_an_environment_that_is_made() {
+        // Issue 1218: an environment there that meets requires-python is
+        // kept, whatever newer Python the machine has; one that does not
+        // meet it, or none, is made on the Python it asks for.
+
+        let Some(python3) = crate::uv::find_on_path("python3") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let environment = project.join(".venv");
+        let manifest = |requires: &str| {
+            std::fs::write(
+                project.join("pyproject.toml"),
+                format!("[project]\nname = 'shop'\nrequires-python = '{requires}'\n"),
+            )
+            .unwrap();
+        };
+        let request = |text: &str| {
+            Some(Choice::Request(Request {
+                text: text.to_owned(),
+                source: Source::RequiresPython,
+            }))
+        };
+
+        manifest(">=3");
+        assert_eq!(
+            choice(None, None, project, Some(&environment)),
+            request(">=3")
+        );
+
+        std::fs::create_dir_all(environment.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&python3, environment.join("bin").join("python")).unwrap();
+        assert_eq!(choice(None, None, project, Some(&environment)), None);
+        assert_eq!(choice(None, None, project, None), request(">=3"));
+
+        manifest(">=3.99");
+        assert_eq!(
+            choice(None, None, project, Some(&environment)),
+            request(">=3.99")
+        );
+
+        // A pin is a request, whatever environment is there.
+
+        manifest(">=3");
+        std::fs::write(project.join(".python-version"), "3.15\n").unwrap();
+        assert_eq!(
+            choice(None, None, project, Some(&environment)),
+            Some(Choice::Request(Request {
+                text: "3.15".to_owned(),
+                source: Source::VersionFile,
+            }))
+        );
     }
 
     #[test]

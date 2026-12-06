@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::interpreter::{self, Python, Request, Source};
+use crate::interpreter::{self, Choice, Python, Request, Source};
 use crate::probe::{Probe, ProbeError, probe};
 use crate::specifier::SpecifierSet;
 use crate::uv::{Isolation, Uv, UvError, find_on_path};
@@ -175,8 +175,46 @@ pub enum ResolveError {
     },
 }
 
-/// Resolve the interpreter for `inputs`.
+/// Resolve the interpreter for `inputs`: `locate`, then the probe, the
+/// support check and `requires-python`.
 pub fn resolve(inputs: &Inputs<'_>) -> Result<Resolved, ResolveError> {
+    let (python, chosen) = locate(inputs)?;
+    let requires_python = interpreter::requires_python(inputs.project);
+    let found = probe(&python)?;
+
+    if let Some(reason) = found.unsupported() {
+        return Err(ResolveError::Unsupported { python, reason });
+    }
+
+    if let Some(requirement) = &requires_python
+        && !requirement.contains(&found.parsed_version())
+    {
+        let hint = if found.in_virtualenv() {
+            "; rebuild the environment with uv sync, or muructl build".to_owned()
+        } else {
+            String::new()
+        };
+
+        return Err(ResolveError::RequiresPython {
+            python,
+            version: found.version.clone(),
+            requirement: requirement.to_string(),
+            hint,
+        });
+    }
+
+    Ok(Resolved {
+        python,
+        chosen,
+        probe: found,
+        requires_python,
+    })
+}
+
+/// The interpreter for `inputs` and how it was chosen, unprobed: what a
+/// managed server's environment is built on (issue 1218), which runs no
+/// Muru workers, so the support check does not apply to it.
+pub fn locate(inputs: &Inputs<'_>) -> Result<(PathBuf, Chosen), ResolveError> {
     let flag = inputs.flag.map(|text| Python::parse(text, inputs.project));
     let table = inputs.table.map(|text| Python::parse(text, inputs.project));
     let (requests, requires_python) = interpreter::requests(
@@ -212,65 +250,31 @@ pub fn resolve(inputs: &Inputs<'_>) -> Result<Resolved, ResolveError> {
         }
     }
 
-    let (python, chosen) = choose(inputs, flag, table, &requests)?;
-    let python = canonical_dir(python);
-    let found = probe(&python)?;
-
-    if let Some(reason) = found.unsupported() {
-        return Err(ResolveError::Unsupported { python, reason });
-    }
-
-    if let Some(requirement) = &requires_python
-        && !requirement.contains(&found.parsed_version())
-    {
-        let hint = if found.in_virtualenv() {
-            "; rebuild the environment with uv sync, or muructl build".to_owned()
-        } else {
-            String::new()
-        };
-
-        return Err(ResolveError::RequiresPython {
-            python,
-            version: found.version.clone(),
-            requirement: requirement.to_string(),
-            hint,
-        });
-    }
-
-    Ok(Resolved {
-        python,
-        chosen,
-        probe: found,
-        requires_python,
-    })
+    let (python, chosen) = choose(inputs)?;
+    Ok((canonical_dir(python), chosen))
 }
 
 /// The order of section 8.1: a path, an existing environment, a request,
-/// python3. A release never takes an earlier release's interpreter
-/// (issue 861), which may be in another source's `.venv`.
-fn choose(
-    inputs: &Inputs<'_>,
-    flag: Option<Python>,
-    table: Option<Python>,
-    requests: &[Request],
-) -> Result<(PathBuf, Chosen), ResolveError> {
-    if let Some(Python::Path(path)) = flag {
-        return Ok((path, Chosen::Path(Source::Flag)));
-    }
-
-    if let Some(Python::Path(path)) = table {
-        return Ok((path, Chosen::Path(Source::Table)));
-    }
+/// python3. The path or request is `interpreter::choice`'s, the one every
+/// build takes; the environment it is built into is a new one, so
+/// `requires-python` is a request whenever nothing else is. A release
+/// never takes an earlier release's interpreter (issue 861), which may be
+/// in another source's `.venv`.
+fn choose(inputs: &Inputs<'_>) -> Result<(PathBuf, Chosen), ResolveError> {
+    let request = match interpreter::choice(inputs.flag, inputs.table, inputs.project, None) {
+        Some(Choice::Path(path, source)) => return Ok((path, Chosen::Path(source))),
+        Some(Choice::Request(request)) => Some(request),
+        None => None,
+    };
 
     // A request on the command line is answered before anything else is
     // looked at: --python 3.13 means that Python, whatever environment
     // exists. The project's own requests come after an environment that
     // exists, which is used as it is unless the build mode is always.
 
-    let flag_request = requests
-        .first()
-        .filter(|request| request.source == Source::Flag);
-    let prefer_request = flag_request.is_some() || (inputs.always && !requests.is_empty());
+    let prefer_request = request
+        .as_ref()
+        .is_some_and(|request| request.source == Source::Flag || inputs.always);
 
     if !prefer_request {
         if inputs.mode == Mode::Development
@@ -290,7 +294,7 @@ fn choose(
         }
     }
 
-    if let Some(request) = requests.first() {
+    if let Some(request) = request {
         let Some(uv) = inputs.uv else {
             return Err(ResolveError::NeedsUv {
                 request: request.text.clone(),
@@ -299,7 +303,7 @@ fn choose(
         };
 
         return match uv.python_find(&request.text, inputs.isolation)? {
-            Some(python) => Ok((python, Chosen::Request(request.clone()))),
+            Some(python) => Ok((python, Chosen::Request(request))),
             None => Err(ResolveError::NotFound {
                 request: request.text.clone(),
                 origin: request.source.as_str(),

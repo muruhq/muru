@@ -7,6 +7,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::interpreter::{Choice, Source, choice};
 use crate::uv::{Isolation, Uv, UvError};
 
 /// The lock a build installs from.
@@ -493,6 +494,43 @@ pub fn precompiled(source: &Path, cache_tag: &str) -> bool {
     false
 }
 
+/// Issue 1218: `--python` for a build `uv sync` makes in development
+/// (`muructl run`, `muructl build` and the rebuild on a change) of
+/// `project` into `environment`, from `interpreter::choice`, which every
+/// build takes: a path as it is, and a request with `for_uv` applied
+/// when uv finds a build with the GIL for it here. Otherwise a request
+/// is given as written, which uv may download, since its downloads take
+/// no `+gil` and a bare version downloads the build with the GIL;
+/// `.python-version` and `requires-python`, which uv reads itself, are
+/// then not given. The daemon finds or installs the request itself and
+/// gives uv the path (section 8.1).
+pub fn sync_python(
+    flag: Option<&str>,
+    table: Option<&str>,
+    project: &Path,
+    environment: &Path,
+    uv: Option<&Uv>,
+) -> Option<String> {
+    let request = match choice(flag, table, project, Some(environment))? {
+        Choice::Path(path, _) => return Some(path.display().to_string()),
+        Choice::Request(request) => request,
+    };
+
+    let gil = request.for_uv();
+
+    let found = gil != request.text
+        && uv.is_some_and(|uv| {
+            uv.python_find(&request.text, &Isolation::default())
+                .is_ok_and(|found| found.is_some())
+        });
+
+    if found {
+        return Some(gil);
+    }
+
+    matches!(request.source, Source::Flag | Source::Table).then_some(request.text)
+}
+
 /// The project's lock, if it has one.
 pub fn lock_file(project: &Path) -> Option<PathBuf> {
     let path = project.join(LOCK_FILE);
@@ -597,6 +635,79 @@ pub fn behind_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uv_sync_is_given_the_build_with_the_gil_when_uv_finds_one() {
+        // Issue 1218, from the cases of issue 1113: a uv that has a build
+        // with the GIL of 3.15 alone.
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let environment = project.join(".venv");
+        std::fs::create_dir(&project).unwrap();
+        let fake = crate::uv::tests::fake_uv_for(dir.path(), "3.15+gil", "/opt/python3.15");
+        let uv = Uv::find(Some(&fake)).unwrap();
+        let uv = Some(&uv);
+
+        let python = |flag: Option<&str>, table: Option<&str>, uv: Option<&Uv>| {
+            sync_python(flag, table, &project, &environment, uv)
+        };
+
+        // Nothing given, no pin and no requires-python: nothing.
+
+        assert_eq!(python(None, None, uv), None);
+
+        // requires-python, for an environment to be made, with the
+        // build with the GIL asked for when there is one here (as
+        // `>=3.12+gil` is not, to this uv), else left to uv.
+
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname = \"shop\"\nrequires-python = \">=3.15\"\n",
+        )
+        .unwrap();
+        assert_eq!(python(None, None, uv), None);
+
+        let fake = crate::uv::tests::fake_uv_for(dir.path(), ">=3.15+gil", "/opt/python3.15");
+        let ranged = Uv::find(Some(&fake)).unwrap();
+        assert_eq!(
+            python(None, None, Some(&ranged)).as_deref(),
+            Some(">=3.15+gil")
+        );
+
+        // A pin that names no build, with the build with the GIL here.
+
+        let fake = crate::uv::tests::fake_uv_for(dir.path(), "3.15+gil", "/opt/python3.15");
+        let uv = Uv::find(Some(&fake)).unwrap();
+        let uv = Some(&uv);
+        std::fs::write(project.join(".python-version"), "3.15\n").unwrap();
+        assert_eq!(python(None, None, uv).as_deref(), Some("3.15+gil"));
+
+        // Without one here, a pin is left to uv and a request given as
+        // it is, which uv may download.
+
+        std::fs::write(project.join(".python-version"), "3.14\n").unwrap();
+        assert_eq!(python(None, None, uv), None);
+        assert_eq!(python(None, Some("3.14"), uv).as_deref(), Some("3.14"));
+        assert_eq!(python(Some("3.15"), None, None).as_deref(), Some("3.15"));
+
+        // What is given wins, a build named as it is and a path made the
+        // project's.
+
+        assert_eq!(
+            python(Some("3.15"), Some("3.14"), uv).as_deref(),
+            Some("3.15+gil")
+        );
+        assert_eq!(python(Some("3.15t"), None, uv).as_deref(), Some("3.15t"));
+        assert_eq!(
+            python(Some("3.15+freethreaded"), None, uv).as_deref(),
+            Some("3.15+freethreaded")
+        );
+        assert_eq!(
+            python(Some("env/bin/python"), None, uv),
+            Some(project.join("env/bin/python").display().to_string())
+        );
+    }
 
     #[test]
     fn the_two_flavours_spell_their_uv_commands() {

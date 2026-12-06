@@ -2007,9 +2007,9 @@ impl StartContext {
             }
         }
 
-        // A managed server's environment is built at the interpreter uv
-        // finds for the project, since it has none of its own (issue
-        // 1215).
+        // The interpreter was chosen when the release was made, for a
+        // managed server as for workers (issue 1218); a spec without one,
+        // made with provisioning off, leaves it to uv.
 
         let isolation = self.info.provisioning.build_isolation(cache);
         let build = muru_provision::Build {

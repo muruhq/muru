@@ -65,9 +65,13 @@ The server runs on a Python environment when its source gives it one:
   never with `--build never`. The settings are those of a release of
   workers: `--build`, `--build-extra` and `--build-group` on
   `muructl deploy`, the project's `[tool.muru.build]` table and a
-  declared release's `build` table. The environment is built at the
-  interpreter uv finds for the project, from its `.python-version` or
-  `requires-python`.
+  declared release's `build` table. The environment is built on the
+  Python every build chooses (see
+  [building the environment](interpreters.md#building-the-environment)):
+  the source's `.python-version`, else its `requires-python`, as the
+  build with the GIL unless it names a free-threaded one, else
+  `python3` on `PATH`. A Python the node lacks is installed as it is
+  for a release of workers.
 
 - Otherwise the source's `.venv`, when it has one.
 
@@ -81,7 +85,8 @@ daemon passes on. Muru's runtime library is not put on `PYTHONPATH`,
 since no Muru workers run in the server.
 
 `muructl release show` gives the interpreter of the source's `.venv` as
-`python`, or the built environment as `environment`, and
+`python`, or the interpreter a built environment was made on as `python`
+and the environment as `environment`, and
 `muructl deploy --dry-run` says when an environment would be built.
 
 A managed server can also be deployed as a

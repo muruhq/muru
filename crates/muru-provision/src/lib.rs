@@ -14,10 +14,10 @@ pub mod specifier;
 pub mod uv;
 
 pub use build::{Build, BuildError};
-pub use interpreter::{Python, Request, Source};
+pub use interpreter::{Choice, Python, Request, Source};
 pub use probe::{Probe, ProbeError};
 pub use record::Record;
-pub use resolve::{Chosen, Inputs, Mode, ResolveError, Resolved, resolve};
+pub use resolve::{Chosen, Inputs, Mode, ResolveError, Resolved, locate, resolve};
 pub use runtime::{How, Provided, RuntimeError};
 pub use specifier::{SpecifierSet, Version};
 pub use uv::{Found, Isolation, Uv, UvError};

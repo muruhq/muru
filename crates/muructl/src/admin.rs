@@ -10971,8 +10971,9 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
         ));
         lines.push(("command".to_owned(), release.command.join(" ")));
 
-        // Issue 1215: the environment the server runs on, the source's
-        // .venv or one built for it, when it has one.
+        // Issue 1215: the environment the server runs on, when it has
+        // one: the source's .venv, or one built for it, beside the
+        // interpreter it was built on (issue 1218).
 
         if !release.python.is_empty() {
             lines.push(("python".to_owned(), release.python.clone()));
