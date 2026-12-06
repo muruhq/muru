@@ -8,7 +8,7 @@ it adds.
 
 | Key | Value |
 | --- | --- |
-| `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING` | From the request line. `SCRIPT_NAME` is the prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped joined with the [mount's](../howto/mounts.md) path, empty when there is neither |
+| `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING` | From the request line. `SCRIPT_NAME` is the prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, empty when there is none of them |
 | `SERVER_PROTOCOL` | `HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`, the client's protocol |
 | `SERVER_NAME`, `SERVER_PORT` | The listener's address and port |
 | `SERVER_SOFTWARE` | `muru/` and the version, such as `muru/1.0.0`, as `muru.__version__` gives it |

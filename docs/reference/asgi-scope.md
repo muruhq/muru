@@ -16,7 +16,7 @@ Muru fills them and what it adds.
 | `path` | The request path, percent-decoded, including `root_path` |
 | `raw_path` | The path as received, bytes, still encoded |
 | `query_string` | The query string, bytes, still encoded |
-| `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped joined with the [mount's](../howto/mounts.md) path, empty when there is neither |
+| `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, empty when there is none of them |
 | `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) is buffered by the edge, which adds a `content-length` pair for it |
 | `client` | `(address, port)` of the client |
 | `server` | `(address, port)` of the listener |
