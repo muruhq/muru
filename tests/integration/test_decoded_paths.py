@@ -6,9 +6,9 @@ compared as its UTF-8 bytes. So every spelling of a path reaches what the
 plain one reaches, `/café` in a file matches `/caf%C3%A9` on the wire,
 and SCRIPT_NAME and PATH_INFO (ASGI root_path and path) are the decoded
 path in two parts. A path that decodes to a slash from an escape, a
-backslash or a NUL is refused, and so is a `%` in a configuration path.
-One grouped test, since each step needs the daemon, the release and the
-routes.
+backslash or a NUL is refused, and so is a `%` in a configuration path. A
+trusted X-Forwarded-Prefix is decoded as the path is. One grouped test,
+since each step needs the daemon, the release and the routes.
 """
 
 from __future__ import annotations
@@ -119,6 +119,22 @@ def test_paths_are_compared_decoded(tmp_path: Path) -> None:
             "/café/asgi/x y",
             "/caf%c3%a9/%61sgi/x%20y",
         )
+
+        # A trusted prefix is decoded as the path is, so the path still
+        # begins with the script name, and one with an encoded slash or a
+        # dot segment is not a prefix.
+
+        encoded = {"X-Forwarded-Prefix": "/p%20x"}
+        assert wsgi("/app/foo", **encoded) == ("default", "/p x/app", "/foo")
+        assert wsgi("/other", **encoded) == ("default", "/p x", "/other")
+        assert asgi("/app/asgi/x", **{"X-Forwarded-Prefix": "/caf%C3%A9"}) == (
+            "/café/app/asgi",
+            "/café/app/asgi/x",
+            "/caf%C3%A9/app/asgi/x",
+        )
+
+        for bad in ("/a%2Fb", "/a/../b", "/a%5Cb"):
+            assert wsgi("/app/foo", **{"X-Forwarded-Prefix": bad}) == ("default", "/app", "/foo")
 
         # An upstream is sent the rest of the path as the client spelled
         # it, split where the stripped part's segments end.

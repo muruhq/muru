@@ -3045,9 +3045,13 @@ pub(crate) fn request_head(
     // part of the decoded path, and the worker decodes them as it does
     // the path.
 
+    let prefix = context.prefix.as_deref().unwrap_or_default();
+
     let script_name = format!(
         "{}{}{}",
-        context.prefix.as_deref().unwrap_or_default(),
+        muru_common::paths::canonical(prefix)
+            .as_deref()
+            .unwrap_or(prefix),
         context.stripped,
         context.mount_path
     );
