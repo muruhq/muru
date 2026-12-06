@@ -222,7 +222,8 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
     }
     assert "python" not in release
 
-    # A server of a profile is written from its flags alone.
+    # A server of a profile is written from its flags alone but for its
+    # build table, which is a workers release's.
 
     server = render(
         "legacy",
@@ -255,6 +256,7 @@ def test_full_writes_every_setting_with_where_it_came_from() -> None:
             "stable_after": "60s",
         },
         "timeouts": {"shutdown_timeout": "5s"},
+        "build": {"when": "auto"},
     }
     assert comment(server.stdout, "instances") == "command line"
     assert comment(server.stdout, "bind") == "default"

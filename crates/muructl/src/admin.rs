@@ -10963,6 +10963,23 @@ fn release_details(release: &pb::Release) -> Vec<(String, String)> {
         ));
         lines.push(("command".to_owned(), release.command.join(" ")));
 
+        // Issue 1215: the environment the server runs on, the source's
+        // .venv or one built for it, when it has one.
+
+        if !release.python.is_empty() {
+            lines.push(("python".to_owned(), release.python.clone()));
+        }
+
+        if !release.environment.is_empty() {
+            lines.push((
+                "environment".to_owned(),
+                format!(
+                    "{} (built, build.when = {})",
+                    release.environment, release.build_when
+                ),
+            ));
+        }
+
         for instance in &release.server_instances {
             lines.push((
                 format!("instance {}", instance.index),

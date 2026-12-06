@@ -4,7 +4,7 @@ docs/tutorials/from-gunicorn.md includes docs/tutorials/code/legacy/legacy.py,
 and this test runs it through the page's cutover, so a change that breaks
 a step fails here rather than for a reader. gunicorn runs as
 `python -m gunicorn` from the test's interpreter, where the page runs the
-project's `.venv/bin/gunicorn`, and the canary's steps hold for 2 s
+gunicorn of the project's `.venv`, and the canary's steps hold for 2 s
 rather than 30 s.
 """
 

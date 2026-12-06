@@ -477,7 +477,10 @@ clean environment, whoever started the daemon and from wherever:
 
 1. What Muru sets: the `MURU_` variables, the interpreter's directory first
    on `PATH`, `VIRTUAL_ENV`, `PYTHONPATH` with the runtime library first,
-   and the bytecode settings.
+   and the bytecode settings. A managed server gets the interpreter's
+   directory and `VIRTUAL_ENV` when it runs on an
+   [environment](managed-servers.md#the-servers-environment), and no
+   runtime library or bytecode settings.
 
 2. A small base taken from the daemon's own environment when set there:
    `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`.
@@ -1223,7 +1226,10 @@ project's extras and groups, into the state directory under
 `building` state meanwhile, uv's lines go to the release log tagged
 `[build]`, each with the full UTC time in front as every line of the
 file has, and a failed build fails the release with uv's last line. A
-source with its own `.venv` is used as it is, as before.
+source with its own `.venv` is used as it is. A
+[managed server](managed-servers.md#the-servers-environment) release
+gets an environment by the same rules and settings, and its command
+runs on it.
 
 ```
 muructl deploy shop /srv/shop                        # builds when the source has a lock and no .venv

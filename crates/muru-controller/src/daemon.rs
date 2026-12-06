@@ -1770,8 +1770,9 @@ impl Running {
 /// Issue 693: a stage of a release's start a task reports to the loop.
 pub enum StartStage {
     /// The environment is built and the runtime library provided: the
-    /// interpreter and the library, or why not and the event to raise.
-    Built(Result<(PathBuf, muru_provision::Provided), (String, &'static str)>),
+    /// interpreter and the library, none for a managed server (issue
+    /// 1215), or why not and the event to raise.
+    Built(Result<(PathBuf, Option<muru_provision::Provided>), (String, &'static str)>),
     /// The host has preloaded, passed its gates and has its workers
     /// listening; or why not, the host stopped and the failure recorded.
     Host(Result<HostProcess, String>),
@@ -2006,10 +2007,15 @@ impl StartContext {
             }
         }
 
+        // A managed server's environment is built at the interpreter uv
+        // finds for the project, since it has none of its own (issue
+        // 1215).
+
         let isolation = self.info.provisioning.build_isolation(cache);
         let build = muru_provision::Build {
             project: spec.source.clone(),
-            python: Some(spec.python.display().to_string()),
+            python: (!spec.python.as_os_str().is_empty())
+                .then(|| spec.python.display().to_string()),
             deployment: true,
             deps_only: false,
             target: Some(environment.clone()),
@@ -9624,7 +9630,7 @@ impl Daemon {
 
         if spec.http.is_some() {
             return Err(format!(
-                "{subject} runs an HTTP server rather than workers, so it has no interpreter to run a command with"
+                "{subject} runs an HTTP server rather than workers, and a command runs on a release of workers"
             ));
         }
 
@@ -9932,9 +9938,10 @@ impl Daemon {
         }
 
         // Section 9.9: a managed HTTP release runs its server's
-        // instances instead of a host.
+        // instances instead of a host, at once when it has no environment
+        // to build, else once the task below has built it (issue 1215).
 
-        if let Some(http) = spec.http.clone() {
+        if let Some(http) = spec.http.clone().filter(|_| !spec.build.builds) {
             let env = match self.server_environment(env, app, id, spec, identity) {
                 Ok(env) => env,
                 Err(message) => {
@@ -9969,11 +9976,19 @@ impl Daemon {
                         .build_environment(&key_app, &key_id, &building, identity)
                         .await
                         .map_err(|message| (message, "release.build_failed"))?;
+
+                    // A managed server runs no Muru workers, so it is given
+                    // no runtime library.
+
+                    if building.spec.http.is_some() {
+                        return Ok((python, None));
+                    }
+
                     let library = context
                         .runtime_library(&python)
                         .await
                         .map_err(|message| (message, "release.failed"))?;
-                    Ok((python, library))
+                    Ok((python, Some(library)))
                 } => built,
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {
                     Err(("its start was cancelled".to_owned(), "release.failed"))
@@ -10553,8 +10568,55 @@ impl Daemon {
         Ok(())
     }
 
+    /// Issue 1215: the second stage of a managed server's start, once its
+    /// environment is built: the instances' environment, with the built
+    /// interpreter first on PATH, and the instances started.
+    fn continue_servers(&mut self, app: &str, id: &str) -> Result<(), String> {
+        let Some(prep) = self
+            .starting
+            .get_mut(&(app.to_owned(), id.to_owned()))
+            .and_then(|starting| starting.prep.take())
+        else {
+            return Err("its start was cancelled".to_owned());
+        };
+
+        let StartPrep {
+            release,
+            env,
+            identity,
+            dirs,
+            secrets,
+            started,
+            ..
+        } = prep;
+        let subject = format!("{app}@{id}");
+        let http = release
+            .spec
+            .http
+            .clone()
+            .expect("a managed server's start has its server");
+
+        let outcome = self
+            .server_environment(env, app, id, &release.spec, identity)
+            .and_then(|env| {
+                self.start_servers(
+                    app, id, &release, &http, env, identity, &dirs, secrets, started,
+                )
+            });
+
+        if let Err(message) = &outcome {
+            self.set_state(&release, ReleaseState::Failed, message);
+            self.events
+                .emit("release.failed", &subject, "error", message);
+        }
+
+        outcome
+    }
+
     /// Section 9.9: start a managed HTTP release's instances and wait
     /// for their readiness probes, then route to them as an upstream.
+    /// A start that built the release's environment first carries on in
+    /// the entry it began, with what was waiting on it.
     #[allow(clippy::too_many_arguments)]
     fn start_servers(
         &mut self,
@@ -10658,24 +10720,35 @@ impl Daemon {
                 .await;
         });
 
-        self.starting.insert(
-            (app.to_owned(), id.to_owned()),
-            Starting {
-                prep: Some(StartPrep {
-                    release: release.clone(),
-                    env: Vec::new(),
-                    identity,
-                    dirs: dirs.clone(),
-                    secrets,
-                    started,
-                    library: None,
-                }),
-                cancel,
-                cancelled: None,
-                reserved: 0,
-                waiters: Vec::new(),
-            },
-        );
+        let prep = StartPrep {
+            release: release.clone(),
+            env: Vec::new(),
+            identity,
+            dirs: dirs.clone(),
+            secrets,
+            started,
+            library: None,
+        };
+
+        match self.starting.get_mut(&(app.to_owned(), id.to_owned())) {
+            Some(starting) => {
+                starting.prep = Some(prep);
+                starting.cancel = cancel;
+            }
+            None => {
+                self.starting.insert(
+                    (app.to_owned(), id.to_owned()),
+                    Starting {
+                        prep: Some(prep),
+                        cancel,
+                        cancelled: None,
+                        reserved: 0,
+                        waiters: Vec::new(),
+                    },
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -10958,12 +11031,16 @@ impl Daemon {
         }
 
         let outcome = match stage {
-            StartStage::Built(Ok((python, library))) => {
+            StartStage::Built(Ok((python, Some(library)))) => {
                 match self.continue_start(app, id, python, library).await {
                     Ok(()) => return,
                     Err(error) => Err(error),
                 }
             }
+            StartStage::Built(Ok((_, None))) => match self.continue_servers(app, id) {
+                Ok(()) => return,
+                Err(error) => Err(error),
+            },
             StartStage::Built(Err((message, kind))) => {
                 if let Ok(release) = self.store.release(app, id) {
                     self.set_state(&release, ReleaseState::Failed, &message);
@@ -16172,8 +16249,6 @@ impl Daemon {
         crate::commands::passed_from_daemon(std::env::vars(), &pass_env, bytecode, identity)
     }
 
-    /// A managed server's whole environment: its release's variables over
-    /// the clean base, with the release's interpreter first on PATH.
     /// How a managed server's instances' log relays are started, from
     /// this program, with their events under the release.
     fn server_relays(&self, subject: &str) -> Result<crate::servers::Relays, String> {
@@ -16186,6 +16261,11 @@ impl Daemon {
         })
     }
 
+    /// A managed server's whole environment: its release's variables over
+    /// the clean base, with the release's interpreter first on PATH and
+    /// VIRTUAL_ENV naming its environment, when it has one (issue 1215):
+    /// the environment built for the release, once it is, or the
+    /// source's .venv. With none, PATH is the base's.
     fn server_environment(
         &self,
         env: Vec<(String, String)>,
@@ -16197,11 +16277,19 @@ impl Daemon {
         let base = self.daemon_base(None, identity);
         let places = self.places(app, id, spec, identity);
 
+        let python = if spec.build.builds {
+            crate::provision::Provisioning::environment_dir(&self.locations.state.path, app, id)
+                .join("bin")
+                .join("python")
+        } else {
+            spec.python.clone()
+        };
+
         crate::commands::resolved_environment(
             env,
             &spec.env,
             &crate::commands::Interpreter {
-                python: &spec.python,
+                python: &python,
                 runtime: None,
                 pycache: None,
                 bytecode: None,

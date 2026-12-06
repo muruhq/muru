@@ -4707,13 +4707,13 @@ fn resolve_settings(
 
     // Section 9.9: the request's keys checked against its kind; a
     // managed HTTP release has a command instead of an entrypoint and
-    // takes nothing from a [tool.muru] table.
+    // takes nothing from a [tool.muru] table but its build table.
 
     let kind_table = kind_table_from(request)?;
     muru_config::check_release_kind(&kind_table)?;
 
     if kind_table.kind == Some(muru_config::ReleaseKind::Http) {
-        return resolve_http_spec(request, &kind_table, source, tables);
+        return resolve_http_spec(request, &kind_table, source, tables, provisioning);
     }
 
     let table = muru_config::load_project(&source)
@@ -7086,13 +7086,15 @@ pub(crate) fn format_ms(ms: u64) -> String {
 
 /// Section 9.9: a managed HTTP release's spec from a request already
 /// checked against its kind: the command, the server, how it binds and
-/// is probed, the environment and the error tables, with the worker
-/// settings left at their defaults, unused.
+/// is probed, its environment built or found, the environment variables
+/// and the error tables, with the worker settings left at their
+/// defaults, unused.
 fn resolve_http_spec(
     request: &pb::DeployRequest,
     table: &muru_config::Release,
     source: PathBuf,
     tables: &Tables<'_>,
+    provisioning: &crate::provision::Provisioning,
 ) -> Result<ReleaseSpec, String> {
     let readiness_timeout_ms = request
         .readiness_timeout_ms
@@ -7152,6 +7154,11 @@ fn resolve_http_spec(
     let requests = tables.requests.unwrap_or_default().to_vec();
     crate::requests::messages(&requests)?;
 
+    // Issue 1215: the server runs on an environment as a release of
+    // workers does, chosen from the build table and the source alone.
+
+    let (python, build) = server_interpreter(request, &source, provisioning)?;
+
     // A managed server's release reads no project table, so it declares
     // no places: those it names are bound by its application's table or
     // are the daemon's machine-wide ones (issue 1030).
@@ -7169,7 +7176,7 @@ fn resolve_http_spec(
         source,
         entrypoint: String::new(),
         interface: muru_config::Interface::Auto,
-        python: PathBuf::new(),
+        python,
         processes: 0,
         initial_processes: None,
         threads: 0,
@@ -7244,11 +7251,42 @@ fn resolve_http_spec(
             layers
         }),
         interpreter: None,
-        build: crate::model::BuildSpec::default(),
+        build,
         bytecode: crate::model::BytecodeSpec::default(),
         commands: Vec::new(),
         services: resolve_services(tables.services.unwrap_or(&BTreeMap::new()))?,
     })
+}
+
+/// Issue 1215: a managed HTTP server's interpreter and build, chosen as
+/// a release of workers' are but stopping at an environment: the
+/// source's .venv, or one built from its uv.lock when the build settings
+/// say so (by default when there is a lock and no .venv), else none. The
+/// build settings are the flags' or a declared release's over the
+/// project's `[tool.muru.build]` table, as for workers. The path is left
+/// empty for a built environment, whose interpreter the daemon knows
+/// once it has built it, and when there is none: no request,
+/// `.python-version` or `python3` on PATH is looked for, since the
+/// server brings its own command and takes no runtime library.
+fn server_interpreter(
+    request: &pb::DeployRequest,
+    source: &Path,
+    provisioning: &crate::provision::Provisioning,
+) -> Result<(PathBuf, crate::model::BuildSpec), String> {
+    let table = muru_config::load_project(source)
+        .map_err(|error| error.to_string())?
+        .map(|(_, table)| table)
+        .unwrap_or_default();
+    let build = resolve_build(request, &table, source, provisioning)?;
+    let venv = source.join(".venv").join("bin").join("python");
+
+    let python = if !build.builds && venv.is_file() {
+        venv
+    } else {
+        PathBuf::new()
+    };
+
+    Ok((python, build))
 }
 
 /// Sections 7.2 and 7.4: check a release's scaling tables, its own and
@@ -11597,5 +11635,74 @@ inputs.pw = { secret = true }
                 resolve_env_specs(&table, "[tool.muru.env]", &entries, "--env").unwrap_err();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn a_managed_server_runs_on_the_sources_venv_a_built_environment_or_none() {
+        // Issue 1215: a managed server's interpreter is chosen as a
+        // release of workers' is, stopping at an environment.
+
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join("pyproject.toml"),
+            "[project]\nname = 'legacy'\nversion = '0'\n\n[tool.muru.build]\nextras = ['postgres']\n",
+        )
+        .unwrap();
+        let resolve = |build_when: &str| {
+            resolve_spec(
+                &pb::DeployRequest {
+                    app: "legacy".to_owned(),
+                    source: source.path().display().to_string(),
+                    kind: "http".to_owned(),
+                    profile: "gunicorn".to_owned(),
+                    command: vec!["gunicorn".to_owned(), "legacy.wsgi".to_owned()],
+                    build_when: build_when.to_owned(),
+                    build_extras: vec!["redis".to_owned()],
+                    ..Default::default()
+                },
+                &Tables::default(),
+                &crate::provision::Provisioning::off(),
+            )
+            .unwrap()
+        };
+
+        // Neither a lock nor a .venv: no interpreter, as before.
+
+        let spec = resolve("");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(!spec.build.builds);
+
+        // A lock and no .venv: an environment built from the lock, with
+        // the project's build table and the flags beside it, at an
+        // interpreter the build finds.
+
+        std::fs::write(source.path().join("uv.lock"), "version = 1\n").unwrap();
+        let spec = resolve("");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(spec.build.builds);
+        assert_eq!(spec.build.when, muru_config::BuildWhen::Auto);
+        assert_eq!(spec.build.extras, ["postgres", "redis"]);
+        assert!(!resolve("never").build.builds);
+
+        // The source's .venv, which a build that always builds passes
+        // over.
+
+        let bin = source.path().join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("python"), "").unwrap();
+        let spec = resolve("");
+        assert_eq!(
+            spec.python,
+            source
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".venv/bin/python")
+        );
+        assert!(!spec.build.builds);
+
+        let spec = resolve("always");
+        assert_eq!(spec.python, PathBuf::new());
+        assert!(spec.build.builds);
     }
 }
