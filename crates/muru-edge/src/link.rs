@@ -3355,7 +3355,7 @@ pub(crate) enum BodyError {
     /// Nothing arrived for the body idle timeout.
     Stalled,
     /// The client's connection failed.
-    Read(hyper::Error),
+    Read,
 }
 
 /// A deadline as Unix milliseconds, for the request head.
@@ -3396,7 +3396,7 @@ pub(crate) async fn read_body(
             return Err(BodyError::Stalled);
         };
         let Some(next) = next else { break };
-        let next = next.map_err(BodyError::Read)?;
+        let next = next.map_err(|_| BodyError::Read)?;
 
         if let Ok(chunk) = next.into_data() {
             if (data.len() + chunk.len()) as u64 > max_body_size {
