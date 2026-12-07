@@ -314,7 +314,7 @@ def application(environ, start_response):
     return bridge.handoff(websocket.Handler(Chat(), subprotocol="chat"))
 ```
 
-**ASGI to WSGI: `scope["extensions"]["muru"]["asgi_to_wsgi"]`.** On http scopes only, since WSGI has nothing to receive a WebSocket. `handoff(app)` is allowed until the coroutine has sent anything; it returns None, so `return bridge.handoff(app)` is the whole statement, and the coroutine must not touch receive or send again. The bridge builds the native environ from the request head, streams what the coroutine has not consumed of the body through wsgi.input, runs the callable on the application thread pool inside a copy of the coroutine's context, and exposes `scope["state"]` as `environ["muru.state"]`. `handed_off` reports whether it happened.
+**ASGI to WSGI: `scope["extensions"]["muru"]["asgi_to_wsgi"]`.** On http scopes only, since WSGI has nothing to receive a WebSocket. `handoff(app)` is allowed until the coroutine has sent anything; it returns None, so `return bridge.handoff(app)` is the whole statement, and the coroutine must not touch receive or send again. The bridge builds the native environ from the request head, streams what the coroutine has not consumed of the body through wsgi.input, runs the callable on the application thread pool inside a copy of the coroutine's context, and exposes `scope["state"]` as `environ["muru.asgi_state"]`. `handed_off` reports whether it happened.
 
 ```python
 async def app(scope, receive, send):

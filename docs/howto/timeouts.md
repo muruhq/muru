@@ -198,15 +198,15 @@ shows where it is. A streaming response or a WebSocket, which the
 deadline stops bounding once the response starts, raises no event.
 
 The application can see
-the deadline coming: `environ["muru.deadline"]`, or `deadline` in an
-ASGI scope's `extensions["muru"]`, is when the edge gives up, in seconds
+the deadline coming: `environ["muru.request_deadline"]`, or `request_deadline` in
+an ASGI scope's `extensions["muru"]`, is when the edge gives up, in seconds
 since the epoch, so a handler can skip work it has no time left for:
 
 ```python
 import time
 
 def application(environ, start_response):
-    if environ["muru.deadline"] - time.time() < 2:
+    if environ["muru.request_deadline"] - time.time() < 2:
         ...  # answer from the cache instead
 ```
 

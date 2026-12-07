@@ -1002,7 +1002,7 @@ fn build_environ<'py>(
         environ.set_item(intern!(py, "muru.request_encoding"), &head.request_encoding)?;
 
         if let Some(length) = head.received_length {
-            environ.set_item(intern!(py, "muru.received_length"), length)?;
+            environ.set_item(intern!(py, "muru.encoded_length"), length)?;
         }
     }
 
@@ -1017,7 +1017,7 @@ fn build_environ<'py>(
     }
 
     if head.precheck {
-        environ.set_item(intern!(py, "muru.precheck"), true)?;
+        environ.set_item(intern!(py, "muru.upload_precheck"), true)?;
     }
 
     // Section 7.6: when the edge gives up on the request, in seconds
@@ -1025,7 +1025,7 @@ fn build_environ<'py>(
 
     if head.deadline_unix_ms != 0 {
         environ.set_item(
-            intern!(py, "muru.deadline"),
+            intern!(py, "muru.request_deadline"),
             head.deadline_unix_ms as f64 / 1000.0,
         )?;
     }
@@ -1038,7 +1038,7 @@ fn build_environ<'py>(
     }
 
     if !head.mode.is_empty() {
-        environ.set_item(intern!(py, "muru.mode"), &head.mode)?;
+        environ.set_item(intern!(py, "muru.site_mode"), &head.mode)?;
     }
 
     // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made
@@ -1268,7 +1268,7 @@ fn run_app<'py>(
     // Section 6.14: a request handed from ASGI brings its scope's state.
 
     if let Some(state) = &handoff.state {
-        environ.set_item(intern!(py, "muru.state"), state.bind(py))?;
+        environ.set_item(intern!(py, "muru.asgi_state"), state.bind(py))?;
     }
 
     // Section 6.9: muru.request_id() reads a context variable, set in

@@ -85,7 +85,7 @@ def application(environ, start_response):
         "content_length": environ.get("CONTENT_LENGTH"),
         "content_encoding": environ.get("HTTP_CONTENT_ENCODING"),
         "request_encoding": environ.get("muru.request_encoding"),
-        "received_length": environ.get("muru.received_length"),
+        "received_length": environ.get("muru.encoded_length"),
         "body": len(body),
         "digest": hashlib.sha256(body).hexdigest(),
         "files": files,

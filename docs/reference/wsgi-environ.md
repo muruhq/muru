@@ -32,15 +32,15 @@ it adds.
 | Key | Value |
 | --- | --- |
 | `muru.wsgi_to_asgi` | The [handoff](../howto/handoff.md) object: `scope`, `is_websocket`, `handoff(app)` and `handed_off`. Its `handoff()` raises `muru.HandoffNotEnabled` unless the mount has `handoff = "asgi"` |
-| `muru.state` | Only on a request an ASGI application [handed over](../howto/handoff.md#from-asgi-to-wsgi): the scope's `state` |
+| `muru.asgi_state` | Only on a request an ASGI application [handed over](../howto/handoff.md#from-asgi-to-wsgi): the scope's `state` |
 | `muru.request_id` | The request id, a 26-character ULID. The same value is in the `X-Request-ID` response header, the access log line and the error page |
-| `muru.request_encoding`, `muru.received_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `Content-Length` the client declared for the encoded body, an integer, when it declared one. The request then has no `HTTP_CONTENT_ENCODING` and no `CONTENT_LENGTH` |
+| `muru.request_encoding`, `muru.encoded_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `Content-Length` the client declared for the encoded body, an integer, when it declared one. The request then has no `HTTP_CONTENT_ENCODING` and no `CONTENT_LENGTH` |
 | `muru.max_body_size` | The body limit in force for the request, in bytes: what the application asks as `max_body_size`, else 10MB, under the operator's [caps](../howto/timeouts.md#the-operators-caps) |
 | `muru.uploads` | Present only on an [upload route](../howto/uploads.md) whose request brought files: their descriptions, which `muru.uploads.files(environ)` turns into upload objects |
 | `muru.client_class` | The request's [client class](../howto/client-classes.md), `default` when no rule matched |
-| `muru.mode` | Present only when the route has a [site mode](../howto/client-classes.md#method-restrictions-and-site-modes), such as `read-only` |
-| `muru.deadline` | When the edge gives up on the request and answers 504 `deadline`, in seconds since the epoch, as `time.time()` counts them; see [timeouts](../howto/timeouts.md) |
-| `muru.precheck` | `True` on an upload route's precheck, the request's headers sent before its body; absent otherwise |
+| `muru.site_mode` | Present only when the route has a [site mode](../howto/client-classes.md#method-restrictions-and-site-modes), such as `read-only` |
+| `muru.request_deadline` | When the edge gives up on the request and answers 504 `deadline`, in seconds since the epoch, as `time.time()` counts them; see [timeouts](../howto/timeouts.md) |
+| `muru.upload_precheck` | `True` on an upload route's precheck, the request's headers sent before its body; absent otherwise |
 | `muru.proxy_addr` | Present only when a trusted proxy forwarded the request (see [behind a proxy](../howto/behind-a-proxy.md)): the address of the proxy that connected, while `REMOTE_ADDR` is the client it forwarded |
 | `muru.subrequest` | Present only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md). `muru.is_subrequest(environ)` reads it |
 | `muru.original_method`, `muru.original_path`, `muru.original_query`, `muru.original_host` | Present with `muru.subrequest`: the method, path, query string and host of the request as the client sent it. The path is decoded as `PATH_INFO` is, with no mount point taken off, and the query string is empty when there was none |

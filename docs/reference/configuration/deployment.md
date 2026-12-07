@@ -901,7 +901,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `max_file_size` | string |  | The largest uploaded file, for example 512MB; no limit without it. |
 | `max_files` | integer | `100` | The most files in one request. |
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
-| `mode` | string |  | The site mode passed to the application as muru.mode, for example read-only. |
+| `mode` | string |  | The site mode passed to the application as muru.site_mode, for example read-only. |
 | `name` | string |  | A name for the route, unique among routes, by which overlays change it. |
 | `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |

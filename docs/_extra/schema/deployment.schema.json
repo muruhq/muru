@@ -2668,7 +2668,7 @@
           "description": "Methods the route refuses."
         },
         "mode": {
-          "description": "The site mode passed to the application as muru.mode, for example read-only.",
+          "description": "The site mode passed to the application as muru.site_mode, for example read-only.",
           "type": "string"
         },
         "name": {

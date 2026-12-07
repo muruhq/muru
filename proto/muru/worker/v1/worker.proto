@@ -92,7 +92,7 @@ message RequestHead {
   bool expect_continue = 26;        // the client waits for 100 Continue before sending the body (section 5.5)
   string server_name = 27;          // the virtual host name matched, or its canonical name (section 4.3); SERVER_NAME when set
   string client_class = 28;         // section 4.14: the class the edge assigned, default when no rule matched
-  string mode = 29;                 // section 4.15: the route's site mode, as muru.mode; none when empty
+  string mode = 29;                 // section 4.15: the route's site mode, as muru.site_mode; none when empty
   bool borrowed = 30;               // section 6.7: the edge gave the request a shared thread its mount borrows
   bool record = 31;                 // section 11.7: send a RECORD frame of the worker's part after the response
   repeated string precompressed = 32; // section 4.9: for GET and HEAD, the content codings the edge would serve a precompressed variant in, in its order; empty when it would serve none

@@ -406,7 +406,7 @@ message Route {
   reserved 22;
   repeated string rate_limits = 23;     // section 4.15: applied after the host's
   Methods methods = 24;                 // methods the route refuses; none when absent
-  string mode = 25;                     // the site mode the application sees as muru.mode; none when empty
+  string mode = 25;                     // the site mode the application sees as muru.site_mode; none when empty
   repeated string client_classes = 26;  // section 4.14: the classes the route takes; every request when empty
   RequestLimits limits = 27;            // section 4.6: the route's caps on what its application may ask, or the values where no application is behind it; none when absent
   CompressionChoice compression = 28;   // section 4.17: the route's own compression settings, over the host's; none when absent

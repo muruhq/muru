@@ -296,7 +296,7 @@ async def app(scope, receive, send):
 
 The callable gets an ordinary environ for the request, with the body the
 coroutine has not received in `wsgi.input`, arriving as the client sends
-it, and the scope's state as `environ["muru.state"]`. It runs in a copy
+it, and the scope's state as `environ["muru.asgi_state"]`. It runs in a copy
 of the coroutine's context. `handoff()` raises `RuntimeError` once the
 coroutine has sent anything, and after it the coroutine must not call
 `receive()` or `send()` again, which raise. `handed_off` says whether

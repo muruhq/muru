@@ -4076,7 +4076,7 @@ pub struct Route {
     /// Methods the route refuses (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub methods: Option<Methods>,
-    /// The site mode passed to the application as muru.mode, for example
+    /// The site mode passed to the application as muru.site_mode, for example
     /// read-only (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,

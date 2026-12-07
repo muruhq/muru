@@ -1501,7 +1501,7 @@ pub(crate) fn build_scope<'py>(
         muru.set_item("request_encoding", &head.request_encoding)?;
 
         if let Some(length) = head.received_length {
-            muru.set_item("received_length", length)?;
+            muru.set_item("encoded_length", length)?;
         }
     }
 
@@ -1510,7 +1510,7 @@ pub(crate) fn build_scope<'py>(
     // (section 6.13).
 
     if head.deadline_unix_ms != 0 {
-        muru.set_item("deadline", head.deadline_unix_ms as f64 / 1000.0)?;
+        muru.set_item("request_deadline", head.deadline_unix_ms as f64 / 1000.0)?;
     }
 
     // Section 4.11: the files the edge stored, read through
@@ -1524,7 +1524,7 @@ pub(crate) fn build_scope<'py>(
     }
 
     if head.precheck {
-        muru.set_item("precheck", true)?;
+        muru.set_item("upload_precheck", true)?;
     }
 
     // Sections 4.14 and 4.15: the client's class, and the route's site
@@ -1535,7 +1535,7 @@ pub(crate) fn build_scope<'py>(
     }
 
     if !head.mode.is_empty() {
-        muru.set_item("mode", &head.mode)?;
+        muru.set_item("site_mode", &head.mode)?;
     }
 
     // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made

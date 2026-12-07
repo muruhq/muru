@@ -167,7 +167,7 @@ def test_a_decoded_request_body_has_no_coding_and_no_length(server: support.Serv
     names = [pair[0] for pair in data["scope"]["headers"]]
     assert "content-encoding" not in names and "content-length" not in names
     told = data["extensions"]["muru"]
-    assert (told["request_encoding"], told["received_length"]) == ("gzip", len(sent))
+    assert (told["request_encoding"], told["encoded_length"]) == ("gzip", len(sent))
 
     # A request the edge decodes nothing of is told nothing.
 

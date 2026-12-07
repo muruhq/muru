@@ -129,9 +129,9 @@ body with no length:
   them, since they describe the body as sent.
 
 - `muru.request_encoding` in the environ names the coding the body had,
-  and `muru.received_length` is the length the client declared for the
+  and `muru.encoded_length` is the length the client declared for the
   encoded body, when it declared one. An ASGI application finds
-  `request_encoding` and `received_length` in
+  `request_encoding` and `encoded_length` in
   `scope["extensions"]["muru"]`.
 
 `max_body_size` bounds the body as sent and as decoded. A small body
