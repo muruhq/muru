@@ -111,11 +111,13 @@ asks.
   rule. Buffering to disk above a threshold, which would serve it, is
   left until something needs it.
 
-- Bad: an internal redirect with `X-Muru-Redirect-Method: preserve`
-  kept a body only because the edge had buffered it, so it now keeps an
-  upload's form alone (issue 1233 would keep small bodies again).
+- Neutral: an internal redirect with `X-Muru-Redirect-Method: preserve`
+  kept a body only because the edge had buffered it. With nothing
+  buffered the header is removed (issue 1235): a redirect's sub-request
+  is always a GET with no body, and redirection that keeps the body is
+  left to rewriting done before the application is called (issue 1173).
 
 ## More information
 
 Sections 4.6, 4.11 and 4.13 of the specification. Issues 153, 1230,
-1231, 1232, 1233 and 1234.
+1231, 1232, 1233, 1234 and 1235.

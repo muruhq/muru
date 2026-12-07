@@ -1886,7 +1886,6 @@ async fn serve<I>(
 
             let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut body = Some(body::RequestBody::new(body, Arc::clone(&received)));
-            let mut buffered: Option<Bytes> = None;
             let mut origin: Option<routing::Origin> = None;
             let mut internal: Option<link::Internal> = None;
             let mut hops: Vec<String> = Vec::new();
@@ -2334,7 +2333,6 @@ async fn serve<I>(
                                     dispatch(
                                         &mut parts,
                                         body.take(),
-                                        buffered.take(),
                                         selection.pool,
                                         selection.upstream,
                                         &context,
@@ -2500,7 +2498,6 @@ async fn serve<I>(
                                 dispatch(
                                     &mut parts,
                                     body.take(),
-                                    buffered.take(),
                                     selection.pool,
                                     selection.upstream,
                                     &context,
@@ -2582,7 +2579,6 @@ async fn serve<I>(
                                 remove_body_headers(&mut parts.headers);
                                 parts.extensions.remove::<body::Decoded>();
                                 body = None;
-                                buffered = None;
                                 handling = Some(Handling {
                                     capacity: capacity_failure(handler.reason),
                                     app: context.app.clone(),
@@ -2618,9 +2614,10 @@ async fn serve<I>(
                     );
                 }
 
-                // The sub-request: GET (HEAD stays HEAD) unless the method
-                // and a buffered body are preserved, the client's headers
-                // with the trusted ones added, and what the target sees as
+                // The sub-request: a GET (HEAD stays HEAD) with no body
+                // (issue 1235), the client's headers less those that
+                // described one with the trusted ones added, and what the
+                // target sees as
                 // REDIRECT_URL, REDIRECT_QUERY_STRING and REDIRECT_STATUS.
 
                 let hop = hops.len() as u32;
@@ -2638,9 +2635,8 @@ async fn serve<I>(
                     release: context.release.clone(),
                     privileged: false,
                 });
-                let preserve = redirect.preserve_method && redirect.body.is_some();
 
-                if !preserve && parts.method != Method::HEAD {
+                if parts.method != Method::HEAD {
                     parts.method = Method::GET;
                 }
 
@@ -2654,19 +2650,8 @@ async fn serve<I>(
 
                 parts.headers.remove(EXPECT);
 
-                if preserve {
-                    buffered = redirect.body;
-
-                    if let Some(data) = &buffered {
-                        parts
-                            .headers
-                            .insert(CONTENT_LENGTH, HeaderValue::from(data.len()));
-                    }
-                } else {
-                    remove_body_headers(&mut parts.headers);
-                    parts.extensions.remove::<body::Decoded>();
-                    buffered = None;
-                }
+                remove_body_headers(&mut parts.headers);
+                parts.extensions.remove::<body::Decoded>();
 
                 for (name, value) in &redirect.headers {
                     if let (Ok(name), Ok(value)) = (
@@ -2901,15 +2886,14 @@ async fn serve<I>(
 pub(crate) async fn dispatch(
     parts: &mut http::request::Parts,
     body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     pool: Arc<link::LinkPool>,
     upstream: Option<Arc<upstream::Upstream>>,
     context: &link::Context<'_>,
     flags: routing::RedirectFlags,
 ) -> link::Handled {
     match upstream {
-        Some(upstream) => upstream::handle(parts, body, buffered, upstream, context).await,
-        None => link::handle(parts, body, buffered, pool, context, flags).await,
+        Some(upstream) => upstream::handle(parts, body, upstream, context).await,
+        None => link::handle(parts, body, pool, context, flags).await,
     }
 }
 

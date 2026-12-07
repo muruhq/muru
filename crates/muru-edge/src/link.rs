@@ -1558,17 +1558,12 @@ pub struct Redirect {
     pub host: Option<String>,
     /// The status the application answered with, for REDIRECT_STATUS.
     pub status: u16,
-    /// Keep the method, and the body when it was buffered, rather than
-    /// turning the sub-request into a GET.
-    pub preserve_method: bool,
     /// Trusted headers for the target, from X-Muru-Redirect-Header-NAME.
     pub headers: Vec<(String, Bytes)>,
     /// The redirecting response's headers that carry over to the final
     /// response: Content-Disposition, Cache-Control, Expires, Set-Cookie,
     /// Vary and a non-empty Content-Type.
     pub merged: HeaderMap,
-    /// The buffered request body, for a preserved method.
-    pub body: Option<Bytes>,
 }
 
 /// The most hops an internal redirect chain may take.
@@ -1900,13 +1895,12 @@ pub(crate) fn redirect(
 }
 
 /// Send a request to a worker of the pool and relay its response. `body`
-/// is the client's body, or none for a redirected sub-request, whose
-/// preserved body, if any, is `buffered`; `flags` say which response
+/// is the client's body, or none for a redirected sub-request, which
+/// has none (issue 1235); `flags` say which response
 /// forms from the mount count as internal redirects (section 4.10).
 pub async fn handle(
     parts: &mut http::request::Parts,
     body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     pool: Arc<LinkPool>,
     context: &Context<'_>,
     flags: RedirectFlags,
@@ -1939,8 +1933,7 @@ pub async fn handle(
 
     let mut body = body;
 
-    if buffered.is_none()
-        && let Some(incoming) = body.as_mut()
+    if let Some(incoming) = body.as_mut()
         && !incoming.is_end_stream()
         && let Some(refusal) = take_encoded(parts, incoming, context)
     {
@@ -1953,13 +1946,11 @@ pub async fn handle(
 
     if let Some(policy) = &context.upload
         && policy.precheck
-        && buffered.is_none()
         && body.as_ref().is_some_and(|body| !body.is_end_stream())
     {
         let mut redirected = None;
         let response = handle_inner(
             parts,
-            None,
             None,
             Arc::clone(&pool),
             context,
@@ -1979,17 +1970,7 @@ pub async fn handle(
     }
 
     let mut redirected = None;
-    let response = handle_inner(
-        parts,
-        body,
-        buffered,
-        pool,
-        context,
-        flags,
-        false,
-        &mut redirected,
-    )
-    .await;
+    let response = handle_inner(parts, body, pool, context, flags, false, &mut redirected).await;
 
     match redirected {
         Some(redirect) => Handled::Redirect(redirect),
@@ -2108,7 +2089,6 @@ fn take_encoded(
 async fn handle_inner(
     parts: &mut http::request::Parts,
     mut body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     mut pool: Arc<LinkPool>,
     context: &Context<'_>,
     flags: RedirectFlags,
@@ -2165,15 +2145,9 @@ async fn handle_inner(
         return failing.too_large();
     }
 
-    // A redirected sub-request brings its body already buffered, or
-    // none.
+    // What the edge holds whole of the body: the form an upload leaves.
 
-    let mut buffered: Option<Bytes> = buffered;
-
-    if let Some(data) = &buffered {
-        head.content_length = Some(data.len() as u64);
-        head.body_buffered = true;
-    }
+    let mut buffered: Option<Bytes> = None;
 
     // Section 4.11: an upload route receives the body into the spool
     // first. The application sees the rewritten form, or an empty body
@@ -2647,7 +2621,6 @@ async fn handle_inner(
     };
 
     let upgrade = upgrade.filter(|_| upgrading);
-    let kept = buffered.clone();
 
     let response_end = response.is_end();
     let Ok(head) = pb::ResponseHead::decode(response.payload) else {
@@ -2688,7 +2661,7 @@ async fn handle_inner(
     // is counted for the application that answered it.
 
     if upgrade.is_none()
-        && let Some(redirect) = redirect_from(&head, response_end, flags, kept)
+        && let Some(redirect) = redirect_from(&head, response_end, flags)
     {
         // A body left unread is dropped by the time this returns, and
         // hyper closes the client connection after the final response.
@@ -2890,20 +2863,17 @@ async fn handle_inner(
 /// The internal redirect a response head carries, if any (section 4.10):
 /// X-Muru-Redirect always, X-Accel-Redirect and the CGI local redirect (a
 /// 200 with a Location starting with `/` and no body) when the mount
-/// opts in. The target must be an absolute path on this server. `body`
-/// is the buffered request body, kept for a preserved method.
+/// opts in. The target must be an absolute path on this server.
 pub(crate) fn redirect_from(
     head: &pb::ResponseHead,
     response_end: bool,
     flags: RedirectFlags,
-    body: Option<Bytes>,
 ) -> Option<Redirect> {
     const HEADER_PREFIX: &str = "x-muru-redirect-header-";
     let mut target: Option<String> = None;
     let mut accel: Option<String> = None;
     let mut location: Option<String> = None;
     let mut host = None;
-    let mut preserve = false;
     let mut empty_body = response_end;
     let mut headers = Vec::new();
     let mut merged = HeaderMap::new();
@@ -2916,7 +2886,6 @@ pub(crate) fn redirect_from(
             "x-muru-redirect" => target = Some(value),
             "x-accel-redirect" => accel = Some(value),
             "x-muru-redirect-host" => host = Some(value),
-            "x-muru-redirect-method" => preserve = value.eq_ignore_ascii_case("preserve"),
             "location" => location = Some(value),
             "content-length" => empty_body |= value == "0",
             "content-disposition" | "cache-control" | "expires" | "set-cookie" | "vary" => {
@@ -2968,10 +2937,8 @@ pub(crate) fn redirect_from(
         target,
         host: host.filter(|name| !name.is_empty()),
         status: u16::try_from(head.status).unwrap_or(500),
-        preserve_method: preserve,
         headers,
         merged,
-        body,
     })
 }
 

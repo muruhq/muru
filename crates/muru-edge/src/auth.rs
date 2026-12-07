@@ -368,7 +368,6 @@ pub async fn check(auth: &Auth, check: Check<'_>) -> Outcome {
     let handled = crate::dispatch(
         &mut sub,
         None,
-        None,
         selection.pool,
         selection.upstream,
         &context,

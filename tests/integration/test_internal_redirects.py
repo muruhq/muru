@@ -181,31 +181,24 @@ def test_a_large_body_before_a_redirect_is_drained_and_the_worker_kept(site: Dae
         assert json.loads(response.body)["internal"] is True
 
 
-def test_a_body_passed_on_as_it_arrived_is_not_preserved(site: Daemon) -> None:
-    # A body streams to the application as it arrives, so there is
-    # nothing to send again: the sub-request is a GET, whatever the
-    # redirect asks. One sent without a length is not taken at all
-    # unless the application asks for it.
+def test_a_redirect_is_a_get_with_no_body_whatever_the_request_was(site: Daemon) -> None:
+    # The handler that redirects is the one that reads the body: the
+    # sub-request is a GET with no body and none of the headers that
+    # described one. X-Muru-Redirect-Method means nothing, and is
+    # removed from the response as the other redirect headers are.
 
-    refused = call(
-        site.port,
-        "POST",
-        "/redirect-to?path=/internal-info&method=preserve",
-        {"Content-Type": "text/plain"},
-        body=b"kept",
-        chunked=True,
-    )
-    assert refused.status == 411, refused.body
-
-    streamed = call(
-        site.port,
-        "POST",
-        "/redirect-to?path=/internal-info&method=preserve",
-        {"Content-Type": "text/plain"},
-        body=b"gone",
-    )
-    report = json.loads(streamed.body)
-    assert report["method"] == "GET" and report["body"] == ""
+    for query in ["", "&method=preserve"]:
+        response = call(
+            site.port,
+            "POST",
+            f"/redirect-to?path=/internal-info{query}",
+            {"Content-Type": "text/plain"},
+            body=b"gone",
+        )
+        assert response.status == 200, response.body
+        report = json.loads(response.body)
+        assert (report["method"], report["body"]) == ("GET", "")
+        assert response.header("x-muru-redirect-method") is None
 
 
 def test_another_application_takes_redirects_only_where_its_route_accepts_them(

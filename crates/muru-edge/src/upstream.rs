@@ -1203,7 +1203,6 @@ impl Payload {
 pub async fn handle(
     parts: &mut http::request::Parts,
     mut body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     upstream: Arc<Upstream>,
     context: &Context<'_>,
 ) -> Handled {
@@ -1265,13 +1264,9 @@ pub async fn handle(
     // or as DATA frames, when it did not; whether a body without a
     // length is taken is the upstream's to say. One without a length is
     // counted against max_body_size on the way, and a client that stops
-    // sending is given up. A sub-request brings its body already
-    // buffered, or none.
+    // sending is given up. A sub-request brings none.
 
-    let mut payload = match buffered {
-        Some(data) => Payload::Buffered(data),
-        None => Payload::Empty,
-    };
+    let mut payload = Payload::Empty;
 
     let cut = Arc::new(crate::body::CutNote::default());
 
@@ -1583,8 +1578,7 @@ pub async fn handle(
 
     if upgrade.is_none()
         && shared.trust_muru_headers
-        && let Some(redirect) =
-            link::redirect_from(&head, response_end, RedirectFlags::default(), None)
+        && let Some(redirect) = link::redirect_from(&head, response_end, RedirectFlags::default())
     {
         if let Some(recording) = recording.take() {
             recording.hop(status.as_u16());
