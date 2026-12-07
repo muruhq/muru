@@ -416,6 +416,7 @@ message Route {
   HeaderRules response_headers = 30;    // applied to every response to the route's requests after the host's
   string strip_prefix = 31;             // section 4.5: the leading part of path that becomes the application's mount point, without a trailing slash; none when empty
   string chunked_body = 32;             // section 4.6: reject or stream, for a body without a length, in place of the release's rules'; says nothing when empty
+  repeated RewriteRule rewrite = 34;    // section 4.23: the route's rewrite rules, tried in order against the path the client sent
   string request_encoding = 33;         // section 4.6: reject, decode or pass, for a body with a content coding, in place of the release's rules'; says nothing when empty
 }
 
@@ -492,6 +493,17 @@ message AppWorkers {
   // any whose name a rule above them has. They are tried for a request
   // routed to the release that the node's rules left default.
   repeated ClientClass client_classes = 26;
+  repeated RewriteRule rewrite = 27;    // section 4.23: the release's rewrite rules, tried in order against the path it sees
+}
+
+// Section 4.23: a rewrite rule of a release or of a route. A request
+// whose whole path matches from is served as to, or redirected there.
+message RewriteRule {
+  string from = 1;                      // the template matched: {name} is one segment, a last {name...} the rest
+  string to = 2;                        // a path with the captures in it, or for a redirect a URL as well
+  string query = 3;                     // keep, drop or merge, for the client's query string; keep when empty
+  string redirect = 4;                  // temporary or permanent: answer a redirect; an internal rewrite when empty
+  bool get = 5;                         // the redirect has the client ask again with a GET (302 or 301, where it is otherwise 307 or 308)
 }
 
 // Section 4.6: a rule of a release for some of its requests, which it

@@ -54,6 +54,7 @@ pub mod proxy;
 pub mod ratelimit;
 pub mod recorder;
 pub mod requests;
+pub mod rewrite;
 pub mod routing;
 pub mod rules;
 pub mod static_files;
@@ -89,6 +90,8 @@ pub struct Config {
     pub static_dirs: Vec<routing::StaticPath>,
     /// The release's rules for some of its requests (section 4.6).
     pub requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// The release's rewrite rules (section 4.23).
+    pub rewrite: Vec<muru_proto::edge::v1::RewriteRule>,
     /// The application's client classes (section 4.14): every rule that
     /// applies to it, in order, which the run replaces when a list file
     /// changes.
@@ -1125,6 +1128,8 @@ impl Edge {
                     .with_limits(config.asked)
                     .with_requests(&config.requests)
                     .map_err(anyhow::Error::msg)?
+                    .with_rewrite(&config.rewrite)
+                    .map_err(anyhow::Error::msg)?
                     .with_classes(Arc::clone(&config.client_classes)),
                 )
                 .with_compression(config.compression.clone())
@@ -1871,7 +1876,8 @@ async fn serve<I>(
             // client's request names set for it besides where it goes,
             // the compression policy and the header rules.
 
-            let site = routing.site(host.as_deref(), parts.uri.path(), &client_class, &listener);
+            let mut site =
+                routing.site(host.as_deref(), parts.uri.path(), &client_class, &listener);
 
             // Section 4.6: what the rules of the release that serves the
             // client's own request set for it besides its limits, its
@@ -1898,6 +1904,13 @@ async fn serve<I>(
             let mut checks = 0usize;
             let mut admitted = false;
 
+            // Section 4.23: what rewrite rules have made of the client's
+            // request, and whether a route's have been tried, which
+            // they are once.
+
+            let mut rewrites: Option<link::Rewritten> = None;
+            let mut route_rewritten = false;
+
             // Issue 1240: the client's body, while what an application
             // that redirected left unread of it is discarded.
 
@@ -1920,25 +1933,68 @@ async fn serve<I>(
             let mut in_force = Arc::clone(&limits);
 
             let response = loop {
-                let decision = routing.select(
-                    host.as_deref(),
-                    parts.uri.path(),
-                    &listener,
-                    secure || shared.https_port.is_none(),
-                    &routing::Client {
-                        headers: &parts.headers,
-                        peer: client.ip(),
-                        secure,
-                        ids: &shared.request_ids,
-                        client_class: &client_class,
-                        host: host.as_deref(),
-                        virtual_host: None,
-                        method: parts.method.as_str(),
-                        ja4,
-                        verifier: Some(&shared.verifier),
-                    },
-                    origin.as_ref(),
-                );
+                let asking = routing::Client {
+                    headers: &parts.headers,
+                    peer: client.ip(),
+                    secure,
+                    ids: &shared.request_ids,
+                    client_class: &client_class,
+                    host: host.as_deref(),
+                    virtual_host: None,
+                    method: parts.method.as_str(),
+                    ja4,
+                    verifier: Some(&shared.verifier),
+                };
+
+                let decision = if route_rewritten && origin.is_none() {
+                    routing.select_rewritten(
+                        host.as_deref(),
+                        parts.uri.path(),
+                        &listener,
+                        secure || shared.https_port.is_none(),
+                        &asking,
+                    )
+                } else {
+                    routing.select(
+                        host.as_deref(),
+                        parts.uri.path(),
+                        &listener,
+                        secure || shared.https_port.is_none(),
+                        &asking,
+                        origin.as_ref(),
+                    )
+                };
+
+                // Section 4.23: a rule of the route sends the request to
+                // another path of the host, and it is routed again as
+                // the client's own request for that path: what a route
+                // sets comes from the one it lands on.
+
+                let decision = match decision {
+                    routing::Decision::Rewrite { outcome } => {
+                        route_rewritten = true;
+
+                        if let Err(problem) = rewrite_request(
+                            &mut parts,
+                            &mut rewrites,
+                            &outcome,
+                            rewrite::Level::Route,
+                            "",
+                            host.as_deref(),
+                        ) {
+                            refused = Some(problem);
+                        }
+
+                        site = routing.site(
+                            host.as_deref(),
+                            parts.uri.path(),
+                            &client_class,
+                            &listener,
+                        );
+                        continue;
+                    }
+                    decision => decision,
+                };
 
                 if origin.is_none() && handling.is_none() {
                     let own = decision.request_limits();
@@ -2043,8 +2099,10 @@ async fn serve<I>(
                     forwarded_port: forwarded.port,
                     prefix: forwarded.prefix.clone(),
                     internal: internal.clone(),
+                    rewritten: rewrites.clone(),
                     arrived,
-                    client_target: (!hops.is_empty()).then(|| client_target.clone()),
+                    client_target: (!hops.is_empty() || rewrites.is_some())
+                        .then(|| client_target.clone()),
                     hops: hops.clone(),
                     errors,
                     handler: handling.as_ref().map(|_| link::HANDLER_TIMEOUT),
@@ -2292,6 +2350,29 @@ async fn serve<I>(
                                 context.bodies = bodies;
                             }
 
+                            // Section 4.23: a rule of the release sent
+                            // the request to another of its paths, which
+                            // the selection is already for.
+
+                            if let Some(outcome) = selection.rewrite
+                                && let Err(problem) = rewrite_request(
+                                    &mut parts,
+                                    &mut rewrites,
+                                    &outcome,
+                                    rewrite::Level::Project,
+                                    &context.stripped,
+                                    host.as_deref(),
+                                )
+                            {
+                                break link::reject(&parts, &context, problem);
+                            }
+
+                            context.rewritten.clone_from(&rewrites);
+
+                            if rewrites.is_some() {
+                                context.client_target = Some(client_target.clone());
+                            }
+
                             // Section 4.9: a path under one of the
                             // release's own directories is answered by
                             // the file when there is one; otherwise, and
@@ -2505,6 +2586,47 @@ async fn serve<I>(
                                 context.detour = selection.detour.clone();
                                 context.sendfile = Arc::clone(&selection.sendfile);
                                 context.grpc_web = Arc::clone(&selection.grpc_web);
+
+                                // Section 4.23: the fallback
+                                // application's own rules apply to what
+                                // reaches it.
+
+                                if let Some(outcome) = &selection.rewrite {
+                                    if let Some(status) = outcome.redirect {
+                                        let prefix = format!(
+                                            "{}{}",
+                                            forwarded.prefix.as_deref().unwrap_or(""),
+                                            context.stripped
+                                        );
+                                        let location = outcome.target(&prefix, parts.uri.query());
+                                        note_redirect(
+                                            &mut context,
+                                            &parts,
+                                            outcome,
+                                            rewrite::Level::Project,
+                                            host.as_deref(),
+                                            &client_target,
+                                        );
+                                        break link::rule_redirect(
+                                            &parts, &context, status, &location,
+                                        );
+                                    }
+
+                                    if let Err(problem) = rewrite_request(
+                                        &mut parts,
+                                        &mut rewrites,
+                                        outcome,
+                                        rewrite::Level::Project,
+                                        &context.stripped,
+                                        host.as_deref(),
+                                    ) {
+                                        break link::reject(&parts, &context, problem);
+                                    }
+
+                                    context.rewritten.clone_from(&rewrites);
+                                    context.client_target = Some(client_target.clone());
+                                }
+
                                 dispatch(
                                     &mut parts,
                                     body.take(),
@@ -2531,6 +2653,46 @@ async fn serve<I>(
                                 ))
                             }
                         }
+                    }
+                    (
+                        None,
+                        routing::Decision::Answer {
+                            outcome,
+                            level,
+                            prefix,
+                        },
+                    ) => {
+                        // Section 4.23: a rule's redirect, to a path
+                        // under what the client sees in front of it: a
+                        // trusted proxy's prefix, and for a release's
+                        // rule its mount point.
+
+                        let prefix =
+                            format!("{}{prefix}", forwarded.prefix.as_deref().unwrap_or(""));
+                        let location = outcome.target(&prefix, parts.uri.query());
+                        note_redirect(
+                            &mut context,
+                            &parts,
+                            &outcome,
+                            level,
+                            host.as_deref(),
+                            &client_target,
+                        );
+                        link::Handled::Response(link::rule_redirect(
+                            &parts,
+                            &context,
+                            outcome.redirect.unwrap_or(StatusCode::TEMPORARY_REDIRECT),
+                            &location,
+                        ))
+                    }
+                    (None, routing::Decision::Rewrite { .. }) => {
+                        // Handled where the decision was made.
+
+                        link::Handled::Response(link::reject(
+                            &parts,
+                            &context,
+                            paths::redirect_refused(),
+                        ))
                     }
                     (None, routing::Decision::NoRoute) => link::Handled::Response(link::reject(
                         &parts,
@@ -2563,7 +2725,12 @@ async fn serve<I>(
                                         status: handler.status.as_u16(),
                                         reason: handler.reason.to_owned(),
                                     },
-                                    original: original_of(&internal, &parts, host.as_deref()),
+                                    original: original_of(
+                                        &internal,
+                                        &rewrites,
+                                        &parts,
+                                        host.as_deref(),
+                                    ),
                                     headers: Vec::new(),
                                     hop,
                                 });
@@ -2628,7 +2795,7 @@ async fn serve<I>(
                 let hop = hops.len() as u32;
                 internal = Some(link::Internal {
                     kind: link::SubRequest::Redirect,
-                    original: original_of(&internal, &parts, host.as_deref()),
+                    original: original_of(&internal, &rewrites, &parts, host.as_deref()),
                     headers: redirect.headers.clone(),
                     hop,
                 });
@@ -3048,17 +3215,79 @@ fn precompressed_for(
     policy.accepted(accept)
 }
 
+/// Section 4.23: send a client's request on as the path a rewrite rule
+/// gives it, with its method, headers and body as they are, and note the
+/// rule and the request as the client sent it. `prefix` goes in front of
+/// the rule's path: what the route strips, for a release's rule.
+fn rewrite_request(
+    parts: &mut http::request::Parts,
+    rewrites: &mut Option<link::Rewritten>,
+    outcome: &rewrite::Outcome,
+    level: rewrite::Level,
+    prefix: &str,
+    host: Option<&str>,
+) -> Result<(), errors::Problem> {
+    let original = original_of(&None, rewrites, parts, host);
+    let target = outcome.target(prefix, parts.uri.query());
+    paths::retarget(parts, &target).map_err(|_| paths::redirect_refused())?;
+
+    let note = rewrite::Applied {
+        level,
+        rule: Arc::clone(&outcome.rule),
+        path: parts.uri.path().to_owned(),
+    }
+    .noted();
+    let rewritten = rewrites.get_or_insert_with(|| link::Rewritten {
+        level,
+        original,
+        notes: Vec::new(),
+    });
+    rewritten.level = level;
+    rewritten.notes.push(note);
+
+    Ok(())
+}
+
+/// Section 4.23: note on a request's record the rule whose redirect
+/// answers it.
+fn note_redirect(
+    context: &mut link::Context<'_>,
+    parts: &http::request::Parts,
+    outcome: &rewrite::Outcome,
+    level: rewrite::Level,
+    host: Option<&str>,
+    client_target: &str,
+) {
+    let note = rewrite::Applied {
+        level,
+        rule: Arc::clone(&outcome.rule),
+        path: outcome.location.clone(),
+    }
+    .noted();
+    let original = original_of(&None, &context.rewritten, parts, host);
+    let rewritten = context.rewritten.get_or_insert_with(|| link::Rewritten {
+        level,
+        original,
+        notes: Vec::new(),
+    });
+    rewritten.notes.push(note);
+    context.client_target = Some(client_target.to_owned());
+}
+
 /// The client's request a sub-request stands in for: the one the chain
-/// began with when there is a sub-request already, else the request in
-/// `parts`, which is then the client's own.
+/// began with when there is a sub-request already, the one rewrite
+/// rules were given when they sent it on, else the request in `parts`,
+/// which is then the client's own.
 fn original_of(
     internal: &Option<link::Internal>,
+    rewrites: &Option<link::Rewritten>,
     parts: &http::request::Parts,
     host: Option<&str>,
 ) -> link::Original {
-    match internal {
-        Some(internal) => internal.original.clone(),
-        None => link::Original::of(
+    match (internal, rewrites) {
+        (Some(internal), _) => internal.original.clone(),
+        (None, Some(rewritten)) => rewritten.original.clone(),
+        (None, None) => link::Original::of(
             parts,
             host.map(|host| routing::host_only(host).to_owned())
                 .unwrap_or_default(),
@@ -3238,6 +3467,17 @@ pub(crate) fn request_head(
                 hop: internal.hop,
             }
         }),
+        rewritten: context
+            .rewritten
+            .as_ref()
+            .filter(|_| context.internal.is_none())
+            .map(|rewritten| pb::Rewritten {
+                by: rewritten.level.name().to_owned(),
+                original_method: rewritten.original.method.clone(),
+                original_path: rewritten.original.path.clone(),
+                original_query: rewritten.original.query.clone(),
+                original_host: rewritten.original.host.clone(),
+            }),
         ..Default::default()
     }
 }
@@ -3466,6 +3706,7 @@ mod tests {
             mounts: Vec::new(),
             static_dirs: Vec::new(),
             requests: Vec::new(),
+            rewrite: Vec::new(),
             client_classes: Default::default(),
             asked: RequestLimits::default(),
             accel_redirect: false,

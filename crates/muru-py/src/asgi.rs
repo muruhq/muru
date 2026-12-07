@@ -1561,6 +1561,19 @@ pub(crate) fn build_scope<'py>(
         }
     }
 
+    // Section 4.23: a client's request a rewrite rule sent here says
+    // whose rule did and what the client asked for.
+
+    if let Some(rewritten) = &head.rewritten {
+        muru.set_item("rewritten_by", &rewritten.by)?;
+        muru.set_item("original_method", &rewritten.original_method)?;
+
+        let original = wsgi::percent_decode(rewritten.original_path.as_bytes());
+        muru.set_item("original_path", String::from_utf8_lossy(&original).as_ref())?;
+        muru.set_item("original_query", &rewritten.original_query)?;
+        muru.set_item("original_host", &rewritten.original_host)?;
+    }
+
     if let Some(proxy) = &head.proxy {
         muru.set_item("proxy_addr", &proxy.address)?;
     }

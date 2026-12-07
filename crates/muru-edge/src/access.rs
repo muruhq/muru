@@ -639,6 +639,10 @@ pub struct Record {
     /// The targets the request was redirected to internally (section
     /// 4.10), in order; empty when it was served where it arrived.
     pub redirects: Vec<String>,
+    /// The rewrite rules the request went through (section 4.23), a
+    /// route's and then the release's, each as `LEVEL FROM -> PATH`;
+    /// empty when none matched.
+    pub rewrites: Vec<String>,
     /// The client's class (section 4.14).
     pub client_class: String,
     /// How a WebSocket ended, on the record written when it closes, whose
@@ -1740,6 +1744,10 @@ fn text_line(record: &Record) -> String {
         let _ = write!(line, " redirects={}", record.redirects.join(","));
     }
 
+    if !record.rewrites.is_empty() {
+        let _ = write!(line, " rewrites={:?}", record.rewrites.join(", "));
+    }
+
     if !record.group.is_empty() && record.group != DEFAULT {
         let _ = write!(line, " group={}", record.group);
     }
@@ -1822,6 +1830,21 @@ pub fn json_line(record: &Record) -> String {
         json_string(&record.connection),
         record.connection_requests,
     );
+
+    // Section 4.23: the rules that rewrote the request, on a record
+    // that has any.
+
+    if !record.rewrites.is_empty() && line.ends_with('}') {
+        line.pop();
+        let rewrites = record
+            .rewrites
+            .iter()
+            .map(|rewrite| json_string(rewrite))
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = write!(line, ",\"rewrites\":[{rewrites}]}}");
+    }
+
     line.push('\n');
     line
 }
@@ -2069,6 +2092,7 @@ mod tests {
             application: Duration::ZERO,
             total,
             redirects: Vec::new(),
+            rewrites: Vec::new(),
             client_class: "default".to_owned(),
             websocket: None,
             handoff: None,
@@ -2271,6 +2295,7 @@ mod tests {
         let on = |host: &str| Record {
             virtual_host: host.to_owned(),
             redirects: vec!["/login?access_token=xyz&next=/".to_owned()],
+            rewrites: Vec::new(),
             ..record("app", 200, target, Duration::ZERO)
         };
 

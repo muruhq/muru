@@ -1409,6 +1409,9 @@ pub struct Context<'a> {
     /// How the request arrived by internal redirect (section 4.10), for
     /// the request head; none for a client's own request.
     pub internal: Option<Internal>,
+    /// What rewrite rules made of the client's request (section 4.23);
+    /// none for one served as it was sent.
+    pub rewritten: Option<Rewritten>,
     /// When the client's request arrived: the request deadline bounds
     /// the whole redirect chain from here.
     pub arrived: Instant,
@@ -1491,6 +1494,7 @@ impl<'a> Context<'a> {
             forwarded_port: self.forwarded_port,
             prefix: self.prefix.clone(),
             internal: Some(internal),
+            rewritten: None,
             arrived: self.arrived,
             client_target: Some(target),
             hops: self.hops.clone(),
@@ -1527,6 +1531,19 @@ pub struct Internal {
     pub headers: Vec<(String, Bytes)>,
     /// 1 for the first sub-request.
     pub hop: u32,
+}
+
+/// A client's request that rewrite rules sent to another path (section
+/// 4.23): still the client's own, with its method, headers and body.
+#[derive(Debug, Clone)]
+pub struct Rewritten {
+    /// The level whose rule rewrote it last, as muru.rewritten_by: the
+    /// release's when a route's rule and then the release's both did.
+    pub level: crate::rewrite::Level,
+    /// The request as the client sent it.
+    pub original: Original,
+    /// Each rule it went through, for the access log.
+    pub notes: Vec<String>,
 }
 
 /// Why the edge made a sub-request.
@@ -1736,6 +1753,11 @@ impl Recording {
             application: Duration::ZERO,
             total: Duration::ZERO,
             redirects: context.hops.clone(),
+            rewrites: context
+                .rewritten
+                .as_ref()
+                .map(|rewritten| rewritten.notes.clone())
+                .unwrap_or_default(),
             client_class: context.client_class.to_string(),
             websocket: None,
             handoff: None,
@@ -1891,6 +1913,32 @@ pub(crate) fn redirect_to_https(
     to: SocketAddr,
 ) -> Response<ResponseBody> {
     redirect(parts, context, Some(to), None, false)
+}
+
+/// Answer a request with the redirect a rewrite rule gives it (section
+/// 4.23): `status` to `location`, with no body.
+pub(crate) fn rule_redirect(
+    parts: &http::request::Parts,
+    context: &Context<'_>,
+    status: StatusCode,
+    location: &str,
+) -> Response<ResponseBody> {
+    let recording = Recording::new(context, parts);
+    let empty = Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut response = Response::new(empty);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+
+    if let Ok(value) = http::HeaderValue::from_str(location) {
+        headers.insert(http::header::LOCATION, value);
+    }
+
+    headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(0));
+    headers.insert(http::header::SERVER, http::HeaderValue::from_static("muru"));
+    recording.complete(status.as_u16(), "", 0);
+    response
 }
 
 /// Redirect a request to the same path and query elsewhere (section

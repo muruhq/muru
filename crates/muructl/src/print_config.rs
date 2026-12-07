@@ -727,6 +727,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
@@ -802,6 +803,16 @@ fn request_notes(resolved: &crate::Resolved) -> Vec<String> {
                 muru_controller::requests::settings_of(rule).join(", ")
             )
         })
+        .collect()
+}
+
+/// The lines of the report for the project's rewrite rules (section
+/// 4.23): each rule with what it does, in the order written.
+fn rewrite_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .rewrite_rules
+        .iter()
+        .map(|rule| format!("rewrite {}.", rule.describe()))
         .collect()
 }
 
@@ -1173,6 +1184,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(rewrite_notes(resolved));
     trailer.extend(class_notes(resolved));
     trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));

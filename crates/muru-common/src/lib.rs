@@ -13,5 +13,6 @@ pub mod mounts;
 pub mod pages;
 pub mod paths;
 pub mod patterns;
+pub mod rewrite;
 pub mod title;
 pub mod worker;

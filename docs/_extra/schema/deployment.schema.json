@@ -1988,12 +1988,12 @@
       "oneOf": [
         {
           "const": "temporary",
-          "description": "307: asked again each time.",
+          "description": "Asked again each time: 307, or 302 where the method becomes GET.",
           "type": "string"
         },
         {
           "const": "permanent",
-          "description": "308: remembered by the client.",
+          "description": "Remembered by the client: 308, or 301 where the method becomes GET.",
           "type": "string"
         }
       ]
@@ -2247,6 +2247,13 @@
         "restart": {
           "$ref": "#/$defs/Restart",
           "description": "What happens when an `http` release's instance exits."
+        },
+        "rewrite": {
+          "description": "Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees.",
+          "items": {
+            "$ref": "#/$defs/RewriteRule"
+          },
+          "type": "array"
         },
         "scaling": {
           "$ref": "#/$defs/Scaling",
@@ -2591,6 +2598,74 @@
         }
       ]
     },
+    "RewriteMethod": {
+      "description": "Whether a redirect has the client repeat its method and body.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The method and the body are sent again to the new place.",
+          "type": "string"
+        },
+        {
+          "const": "get",
+          "description": "The client asks the new place with a GET.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteQuery": {
+      "description": "What a rewrite rule does with the client's query string.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The client's query string goes with the request.",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "It is left off, and the one `to` carries, if any, is used.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "It follows the one `to` carries.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteRule": {
+      "additionalProperties": false,
+      "description": "A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.",
+      "properties": {
+        "from": {
+          "description": "The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent.",
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/RewriteMethod",
+          "default": "keep",
+          "description": "For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301."
+        },
+        "query": {
+          "$ref": "#/$defs/RewriteQuery",
+          "default": "keep",
+          "description": "What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries."
+        },
+        "redirect": {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Answer a redirect to `to` in place of serving it: `temporary` or `permanent`."
+        },
+        "to": {
+          "description": "Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "A route, one of the `[[route]]` entries: a path prefix of a virtual host to an application.",
@@ -2738,6 +2813,10 @@
           "$ref": "#/$defs/ResponseHeaders",
           "description": "Headers removed from, set on and added to every response to the route's requests, after the host's."
         },
+        "rewrite": {
+          "$ref": "#/$defs/RouteRewrite",
+          "description": "Rewrite rules, one table or a list of them: requests the route takes whose path, as the client sent it, matches a rule's `from` are served as its `to`, any path of the route's host, or redirected there."
+        },
         "spool_quota": {
           "default": "10GB",
           "description": "What the application's stored uploads may hold at once when a request on the route arrives.",
@@ -2828,6 +2907,22 @@
         }
       },
       "type": "object"
+    },
+    "RouteRewrite": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RewriteRule",
+          "description": "One rule."
+        },
+        {
+          "description": "Rules in the order they are tried.",
+          "items": {
+            "$ref": "#/$defs/RewriteRule"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A route's `rewrite`: one rule as a table, or a list of them."
     },
     "RouteTarget": {
       "additionalProperties": false,

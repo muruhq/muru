@@ -422,6 +422,7 @@ fn workers(
     writer.whole("groups", !table.groups.is_empty());
     writer.whole("mounts", !table.mounts.is_empty());
     writer.whole("requests", !table.requests.is_empty());
+    writer.whole("rewrite", !table.rewrite.is_empty());
     writer.whole("logging", table.logging.is_some());
     writer.whole("max_body_size", table.max_body_size.is_some());
     writer.whole(
@@ -511,6 +512,7 @@ fn workers(
         mounts: table.mounts,
         static_dirs,
         requests: table.requests,
+        rewrite: table.rewrite,
         logging: table.logging,
         max_requests: writer.one(
             "max_requests",

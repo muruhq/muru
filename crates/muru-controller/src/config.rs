@@ -2761,6 +2761,16 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             valid = false;
         }
 
+        // Section 4.23: the route's rewrite rules.
+
+        if let Some(rewrite) = &route.rewrite
+            && let Err(error) = muru_config::check_rewrite_rules(rewrite.rules())
+        {
+            plan.errors
+                .push(format!("route {} {}: {error}", route.host, route.path));
+            valid = false;
+        }
+
         // Section 4.17: the route's own compression settings.
 
         if let Some(table) = &route.compression
@@ -4397,6 +4407,8 @@ pub struct Tables<'a> {
     pub static_dirs: Option<&'a [muru_config::StaticDir]>,
     /// The release's rules for some of its requests (section 4.6).
     pub requests: Option<&'a [muru_config::RequestRule]>,
+    /// The release's rewrite rules (section 4.23).
+    pub rewrite: Option<&'a [muru_config::RewriteRule]>,
     /// Logging (section 11.4).
     pub logging: Option<&'a muru_config::Logging>,
     /// Scaling (section 7.2).
@@ -4837,6 +4849,7 @@ pub fn resolve_declared(
         mounts: (!table.mounts.is_empty()).then_some(&table.mounts),
         static_dirs: (!table.static_dirs.is_empty()).then_some(&table.static_dirs[..]),
         requests: (!table.requests.is_empty()).then_some(&table.requests[..]),
+        rewrite: (!table.rewrite.is_empty()).then_some(&table.rewrite[..]),
         logging: table.logging.as_ref(),
         scaling: table.scaling.as_ref(),
         error_pages: (!table.error_pages.is_empty()).then_some(&table.error_pages),
@@ -5262,6 +5275,11 @@ fn resolve_settings(
     let requests = tables.requests.unwrap_or(&table.requests).to_vec();
     crate::requests::messages(&requests)?;
 
+    // Section 4.23: its rewrite rules, the same way.
+
+    let rewrite = tables.rewrite.unwrap_or(&table.rewrite).to_vec();
+    crate::requests::rewrite_messages(&rewrite)?;
+
     // Section 4.14: the project's own client classes, with their lists
     // read from the source, so that one that cannot be read refuses the
     // release and not a snapshot later.
@@ -5655,6 +5673,7 @@ fn resolve_settings(
         mounts: resolved_mounts,
         static_dirs,
         requests,
+        rewrite,
         client_classes,
         accel_redirect,
         cgi_local_redirect,
@@ -7243,6 +7262,7 @@ pub(crate) fn kind_table_from(request: &pb::DeployRequest) -> Result<muru_config
             })
             .collect(),
         requests: Vec::new(),
+        rewrite: Vec::new(),
         kind: parse_optional(&request.kind)?,
         profile: parse_optional(&request.profile)?,
         command: request.command.clone(),
@@ -7409,6 +7429,11 @@ fn resolve_http_spec(
     let requests = tables.requests.unwrap_or_default().to_vec();
     crate::requests::messages(&requests)?;
 
+    // Section 4.23: its rewrite rules, the same way.
+
+    let rewrite = tables.rewrite.unwrap_or_default().to_vec();
+    crate::requests::rewrite_messages(&rewrite)?;
+
     // Issue 1215: the server runs on an environment as a release of
     // workers does, chosen from the build table and the source alone.
 
@@ -7422,6 +7447,7 @@ fn resolve_http_spec(
         metadata: BTreeMap::new(),
         stored: None,
         requests,
+        rewrite,
         client_classes: Vec::new(),
         secrets: BTreeMap::new(),
         places: BTreeMap::new(),
@@ -8320,6 +8346,7 @@ fn table_from(spec: &ReleaseSpec) -> ReleaseTable {
             .collect(),
         static_dirs: spec.static_dirs.iter().map(StaticSpec::table).collect(),
         requests: spec.requests.clone(),
+        rewrite: spec.rewrite.clone(),
         mounts: spec
             .mounts
             .iter()
@@ -8711,6 +8738,11 @@ fn differences(declared: &ReleaseSpec, recorded: &ReleaseSpec) -> Vec<String> {
         "requests",
         crate::requests::describe(&declared.requests),
         crate::requests::describe(&recorded.requests),
+    );
+    compare(
+        "rewrite",
+        crate::requests::describe_rewrite(&declared.rewrite),
+        crate::requests::describe_rewrite(&recorded.rewrite),
     );
     compare(
         "accel_redirect",

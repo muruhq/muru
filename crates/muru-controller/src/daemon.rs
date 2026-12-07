@@ -11525,6 +11525,10 @@ impl Daemon {
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
 
                     requests,
+                    rewrite: spec
+                        .as_ref()
+                        .and_then(|spec| crate::requests::rewrite_messages(&spec.rewrite).ok())
+                        .unwrap_or_default(),
                     client_classes: scoped
                         .remove(&(name.clone(), id.clone()))
                         .unwrap_or_default(),
@@ -11773,6 +11777,11 @@ impl Daemon {
         let routes = routes
             .into_iter()
             .map(|route| pb::Route {
+                rewrite: route
+                    .rewrite
+                    .as_ref()
+                    .and_then(|rewrite| crate::requests::rewrite_messages(rewrite.rules()).ok())
+                    .unwrap_or_default(),
                 upload: upload_message(&route),
                 chunked_body: route.chunked_body.clone().unwrap_or_default(),
                 request_encoding: route.request_encoding.clone().unwrap_or_default(),

@@ -42,7 +42,8 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `tls` | Over HTTPS only: a dictionary with `version`, `cipher`, `server_name`, `alpn` and `ja4` |
 | `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, while `client` is the client it forwarded |
 | `subrequest` | Only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md); `muru.is_subrequest(scope)` reads it |
-| `original_method`, `original_path`, `original_query`, `original_host` | With `subrequest`: the method, path, query string and host of the request as the client sent it, the path decoded as the scope's `path` is |
+| `rewritten_by` | Only on a client's request that a [rewrite rule](../howto/rewrite-rules.md) sent to this path: `"route"` for a rule of a route, `"project"` for a rule of the release, and `"project"` when a rule of each applied |
+| `original_method`, `original_path`, `original_query`, `original_host` | With `subrequest` or `rewritten_by`: the method, path, query string and host of the request as the client sent it, the path decoded as the scope's `path` is |
 | `original_status`, `error_reason` | Only when the edge asked the application for an error page: the error's status, an integer, and its reason |
 
 A `websocket` scope also advertises `websocket.http.response`, so the

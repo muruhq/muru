@@ -30,7 +30,8 @@ specification is maintained.
 | muru.proxy_addr | original peer when behind trusted proxies |
 | muru.host_captures | named groups from regular expression host names |
 | muru.subrequest | redirect, error_page or auth_check on a request the edge made for itself (sections 4.10, 4.12 and 4.16); absent on a client's own |
-| muru.original_method, muru.original_path, muru.original_query, muru.original_host | on a request the edge made: the request as the client sent it |
+| muru.rewritten_by | route or project on a client's request a rewrite rule sent to another path (section 4.23); absent otherwise |
+| muru.original_method, muru.original_path, muru.original_query, muru.original_host | on a request the edge made or a rewrite rule sent on: the request as the client sent it |
 | muru.original_status, muru.error_reason | on an error page request: the error's status, an integer, and its reason |
 | muru.upload_precheck | true for upload precheck requests |
 | muru.uploads | upload references, read through muru.uploads.files() |

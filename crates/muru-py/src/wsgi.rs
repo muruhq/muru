@@ -1074,6 +1074,27 @@ fn build_environ<'py>(
         }
     }
 
+    // Section 4.23: a client's request a rewrite rule sent here says
+    // whose rule did and what the client asked for, with the same keys
+    // a sub-request has, which it is not.
+
+    if let Some(rewritten) = &head.rewritten {
+        environ.set_item(intern!(py, "muru.rewritten_by"), &rewritten.by)?;
+        environ.set_item(
+            intern!(py, "muru.original_method"),
+            &rewritten.original_method,
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_path"),
+            latin1(&percent_decode(rewritten.original_path.as_bytes())),
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_query"),
+            &rewritten.original_query,
+        )?;
+        environ.set_item(intern!(py, "muru.original_host"), &rewritten.original_host)?;
+    }
+
     // Section 4.7: behind a trusted proxy, REMOTE_ADDR is the resolved
     // client and the peer that actually connected is kept beside it.
 

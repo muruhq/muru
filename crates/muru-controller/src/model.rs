@@ -663,6 +663,10 @@ pub struct ReleaseSpec {
     /// they existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<muru_config::RequestRule>,
+    /// The release's rewrite rules (section 4.23), as its table has
+    /// them, checked; none for a release recorded before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<muru_config::RewriteRule>,
     /// The project's own client classes (section 4.14, ADR 0123), as
     /// its table has them, checked: the rules tried last for a request
     /// to the release that the node's rules left `default`. A list

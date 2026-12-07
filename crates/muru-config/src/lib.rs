@@ -851,9 +851,10 @@ pub enum HostRedirect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RedirectLasting {
-    /// 307: asked again each time.
+    /// Asked again each time: 307, or 302 where the method becomes GET.
     Temporary,
-    /// 308: remembered by the client.
+    /// Remembered by the client: 308, or 301 where the method becomes
+    /// GET.
     Permanent,
 }
 
@@ -1255,6 +1256,167 @@ pub struct RequestRuleSettings {
     pub request_encoding: Option<String>,
 }
 
+/// A rewrite rule (section 4.23), one of the `[[tool.muru.rewrite]]`
+/// entries of a project, of a declared release's `rewrite`, or of a
+/// route's `rewrite`: a request whose whole path matches `from` is
+/// served as `to`, with its method and body kept, or with `redirect` is
+/// answered with a redirect there. A list's rules are tried in the order
+/// written and the first that matches is used; the path it gives is not
+/// tried against the list again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteRule {
+    /// The path the rule is for, whole: `{name}` stands for exactly one
+    /// segment and a last `{name...}` for the rest of the path, so
+    /// `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule
+    /// matches the path the release sees, a route's the path the client
+    /// sent.
+    pub from: String,
+    /// Where the request goes: a path with the captures of `from` in
+    /// it, or for a redirect an `http://` or `https://` URL as well. A
+    /// project's path is within the application.
+    pub to: String,
+    /// What becomes of the client's query string: `keep` (the
+    /// default), `drop`, or `merge`, which adds it to the one `to`
+    /// carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub query: Option<RewriteQuery>,
+    /// Answer a redirect to `to` in place of serving it: `temporary` or
+    /// `permanent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<RedirectLasting>,
+    /// For a redirect: `keep` (the default) has the client repeat its
+    /// method and body, with 307 or 308; `get` has it ask again with a
+    /// GET, with 302 or 301.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub method: Option<RewriteMethod>,
+}
+
+/// What a rewrite rule does with the client's query string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteQuery {
+    /// The client's query string goes with the request.
+    Keep,
+    /// It is left off, and the one `to` carries, if any, is used.
+    Drop,
+    /// It follows the one `to` carries.
+    Merge,
+}
+
+impl RewriteQuery {
+    /// The word as the configuration writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RewriteQuery::Keep => "keep",
+            RewriteQuery::Drop => "drop",
+            RewriteQuery::Merge => "merge",
+        }
+    }
+}
+
+/// Whether a redirect has the client repeat its method and body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteMethod {
+    /// The method and the body are sent again to the new place.
+    Keep,
+    /// The client asks the new place with a GET.
+    Get,
+}
+
+/// A route's `rewrite`: one rule as a table, or a list of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RouteRewrite {
+    /// One rule.
+    One(RewriteRule),
+    /// Rules in the order they are tried.
+    Many(Vec<RewriteRule>),
+}
+
+impl RouteRewrite {
+    /// The rules, in order.
+    pub fn rules(&self) -> &[RewriteRule] {
+        match self {
+            RouteRewrite::One(rule) => std::slice::from_ref(rule),
+            RouteRewrite::Many(rules) => rules,
+        }
+    }
+}
+
+impl RewriteRule {
+    /// The status of the rule's redirect; none for an internal rewrite.
+    pub fn status(&self) -> Option<u16> {
+        let get = self.method == Some(RewriteMethod::Get);
+
+        self.redirect.map(|lasting| match (lasting, get) {
+            (RedirectLasting::Temporary, false) => 307,
+            (RedirectLasting::Temporary, true) => 302,
+            (RedirectLasting::Permanent, false) => 308,
+            (RedirectLasting::Permanent, true) => 301,
+        })
+    }
+
+    /// The rule as reports name it: its `from`.
+    pub fn name(&self) -> &str {
+        &self.from
+    }
+
+    /// What the rule does, as reports say it.
+    pub fn describe(&self) -> String {
+        let query = match self.query {
+            None | Some(RewriteQuery::Keep) => String::new(),
+            Some(query) => format!(", query {}", query.name()),
+        };
+
+        match self.status() {
+            Some(status) => format!("{} redirects {status} to {}{query}", self.from, self.to),
+            None => format!("{} is served as {}{query}", self.from, self.to),
+        }
+    }
+}
+
+/// Check rewrite rules (section 4.23): each template can be read, `to`
+/// uses only what `from` captures, `method` belongs to a redirect, only
+/// a redirect names a URL, and a `to` with a query string of its own
+/// says what becomes of the client's.
+pub fn check_rewrite_rules(rules: &[RewriteRule]) -> Result<(), String> {
+    for rule in rules {
+        let from = muru_common::rewrite::Template::parse(&rule.from)
+            .map_err(|error| format!("rewrite: from {error}"))?;
+        let to = muru_common::rewrite::Target::parse(&rule.to, &from)
+            .map_err(|error| format!("rewrite {}: to {error}", rule.from))?;
+
+        if rule.redirect.is_none() {
+            if rule.method.is_some() {
+                return Err(format!(
+                    "rewrite {}: method is for a redirect; set redirect, or leave method out",
+                    rule.from
+                ));
+            }
+
+            if to.is_url() {
+                return Err(format!(
+                    "rewrite {}: to is a URL, which only a redirect can go to; set redirect",
+                    rule.from
+                ));
+            }
+        }
+
+        if to.has_query() && matches!(rule.query, None | Some(RewriteQuery::Keep)) {
+            return Err(format!(
+                "rewrite {}: to carries a query string; set query to \"merge\" to add the client's to it, or \"drop\" to leave the client's off",
+                rule.from
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Check the rules for some of a release's requests (section 4.6), and
 /// resolve what each selects and its limits and upload keys. A rule
 /// needs `paths` or `match`, its paths are patterns, it sets something,
@@ -1584,6 +1746,11 @@ pub struct Release {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -4054,6 +4221,12 @@ pub struct Route {
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// Rewrite rules (section 4.23), one table or a list of them:
+    /// requests the route takes whose path, as the client sent it,
+    /// matches a rule's `from` are served as its `to`, any path of the
+    /// route's host, or redirected there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RouteRewrite>,
     /// The most the route's application may have for a request (section
     /// 4.6): caps on what it asks, in place of the application's and
     /// the host's `limits` and within the daemon's `[limits]`. A cap
@@ -9540,6 +9713,11 @@ pub struct ToolMuru {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
     /// The application's own client classes (section 4.14): rules that
     /// name the class of a request to this application that the
     /// operator's rules left `default`, for its worker groups and its
@@ -11534,6 +11712,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             error_pages: BTreeMap::new(),
             error_override: None,
             auth: None,
+            rewrite: None,
             traffic: Some(Traffic {
                 split: BTreeMap::from([("r2".to_owned(), 10)]),
                 sticky: Some(true),
