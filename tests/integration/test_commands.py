@@ -47,8 +47,8 @@ run = [
 inputs.who = { default = "nobody" }
 
 [tool.muru.commands.token.env]
-TOKEN = { secret = { store = "local", key = "word" } }
-COPY = { secret = { store = "local", key = "word" }, as = "file" }
+TOKEN = { secret = "word" }
+COPY = { secret = "word", as = "file" }
 
 [tool.muru.commands.backup]
 call = "ops:backup"
@@ -104,10 +104,15 @@ def backup(target, label="none"):
 
 
 def config(tmp_path: Path) -> str:
-    """The daemon's configuration: the store the commands' secrets are in
-    and the directory of the place the project declares."""
+    """The daemon's configuration: the store the commands' secrets are in,
+    by the names the project gives them, and the directory of the place
+    the project declares."""
 
-    return f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n[secrets.store.local]\nkind = 'file'\n"
+    return (
+        f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n"
+        "[secrets.store.local]\nkind = 'file'\n\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n"
+    )
 
 
 def deployed(tmp_path: Path) -> Daemon:

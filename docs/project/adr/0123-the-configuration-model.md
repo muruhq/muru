@@ -235,6 +235,25 @@ Three levels in every mode:
   read from the directory of the file that names them and read again
   when they change.
 
+Building it settled these points:
+
+- **A condition is not checked against the levels.** It reads a metric
+  whose label carries the class a request ended with, an application's
+  own included, with the application beside it.
+
+- **A rate limit of the daemon's file that names a class only
+  applications define** is refused on reload and by an apply, and is a
+  warning when the daemon starts, so that a daemon whose applications
+  changed still starts.
+
+- **Level 3 lists are read from the release's source as it is,** and
+  read again when they change, where the record first had them fixed
+  only with a snapshot; a release run from a directory follows the
+  directory, as its code does.
+
+- **A deploy names `[[app.NAME.client_class]]` as the level,** without
+  the file that holds it.
+
 ### Secrets (principles 1, 3, 5 and 9; issue 1185)
 
 - A project names a secret: `DB_PASSWORD = { secret = "db_password" }`,
@@ -262,6 +281,38 @@ Three levels in every mode:
   files.
 
 - Commands and services follow the application's rule in every mode.
+
+Building it settled these points, three of them departures from what
+issue 1185 proposed:
+
+- **`run` and `serve` write no copy of a secret.** The issue had a
+  secret delivered as a file reach the application as a private copy,
+  as under the daemon. Here `NAME_FILE` is the bound file's own path,
+  and a secret delivered as a file that is bound to a variable is
+  refused. `serve` runs under an arbitrary user ID with no directory
+  whose owner it can set, often on a read-only root, and a platform's
+  mount carries its own mode; a second copy on disk would be one more
+  place the value is kept.
+
+- **A file store's key has no `/`,** so the default the issue shows,
+  `${app}/${name}`, is refused for a file store with a message that
+  gives `${app}.${name}`. A store such as Vault takes the first. The
+  key must hold `${name}`, so that two secrets are two keys.
+
+- **`--secret NAME=STORE:KEY` binds a secret when NAME is one the
+  project names,** and is a variable's reference otherwise, as before.
+  One option serves both, since a secret's name is lowercase and a
+  variable's is conventionally not.
+
+- **A binding is found when the release is resolved and recorded in its
+  spec,** with what bound it. A start reads the stores with no further
+  lookup, a rollback has the bindings the release was made with, and a
+  change to `[app.NAME.secrets]` or `[secrets.default]` reaches the
+  next release.
+
+- **An export writes the name,** with `[app.NAME.secrets]` in the
+  application's table. A binding a `--secret` option gave one deploy is
+  that release's alone and is not in an export.
 
 ### Amendments to earlier records
 

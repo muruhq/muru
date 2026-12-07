@@ -19,6 +19,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt for this machine's runs, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are on this machine, by name, over `[tool.muru.run.places]`: an absolute path, a path relative to this file's directory or a place reference, or a table with `path`, `create` and `mode`. |
 | `run` | table, {ref}`[run] <config-local-run>` |  | How `muructl run` serves the project, over `[tool.muru.run]`. |
+| `secrets` | table of tables, {ref}`[secrets.NAME] <config-local-secrets-name>` |  | Where the secrets the project names come from on this machine, by the secret's name: `{ env = "VARIABLE" }` for another variable's value, or `{ file = "PATH" }` for a file's contents. A secret with no entry is the variable of its own name in the environment the run gives the application. |
 | `static` | array of tables, {ref}`[[static]] <config-local-static>` |  | Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for this machine's runs, in place of the project's `tracing`. |
 | `vars` | table of strings |  | The values of the project's named values on this machine, by name, over `[tool.muru.run.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
@@ -126,6 +127,16 @@ The operator's caps on the limits an application may ask for a request: a `limit
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
+
+(config-local-secrets-name)=
+## `[secrets.NAME]`
+
+Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | string |  | The environment variable whose value is the secret's. |
+| `file` | string |  | The file whose contents are the secret's. A relative path is taken from the directory of the file that names it. |
 
 (config-local-static)=
 ## `[[static]]`

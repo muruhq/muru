@@ -5592,6 +5592,7 @@ fn resolve_settings(
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
         stored: None,
+        secrets: BTreeMap::new(),
         places: table.places.clone(),
         vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
@@ -7393,6 +7394,7 @@ fn resolve_http_spec(
         stored: None,
         requests,
         client_classes: Vec::new(),
+        secrets: BTreeMap::new(),
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
         limits: tables
@@ -7879,10 +7881,6 @@ pub fn env_spec_from_table(
         }
         muru_config::EnvValue::Template(value) => EnvSpec::templated(scope, name, &value.template)?,
         muru_config::EnvValue::Secret(secret) => {
-            if secret.secret.store.is_empty() || secret.secret.key.is_empty() {
-                return Err(format!("env {name}: a secret needs a store and a key"));
-            }
-
             let as_file = match secret.deliver.as_deref() {
                 None | Some("env") => false,
                 Some("file") => true,
@@ -7891,12 +7889,31 @@ pub fn env_spec_from_table(
                 }
             };
 
-            EnvSpec {
-                value: None,
-                secret_store: Some(secret.secret.store.clone()),
-                secret_key: Some(secret.secret.key.clone()),
-                as_file,
-                ..EnvSpec::plain(name, "")
+            match &secret.secret {
+                muru_config::SecretSource::Named(secret) => {
+                    muru_config::check_secret_name(secret)
+                        .map_err(|error| format!("env {name}: {error}"))?;
+
+                    EnvSpec {
+                        value: None,
+                        secret_name: Some(secret.clone()),
+                        as_file,
+                        ..EnvSpec::plain(name, "")
+                    }
+                }
+                muru_config::SecretSource::Stored(stored) => {
+                    if stored.store.is_empty() || stored.key.is_empty() {
+                        return Err(format!("env {name}: a secret needs a store and a key"));
+                    }
+
+                    EnvSpec {
+                        value: None,
+                        secret_store: Some(stored.store.clone()),
+                        secret_key: Some(stored.key.clone()),
+                        as_file,
+                        ..EnvSpec::plain(name, "")
+                    }
+                }
             }
         }
     })
@@ -8090,13 +8107,25 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                     value: text.clone(),
                     ..Default::default()
                 },
-                muru_config::EnvValue::Secret(secret) => pb::EnvEntry {
-                    name: name.clone(),
-                    secret_store: secret.secret.store.clone(),
-                    secret_key: secret.secret.key.clone(),
-                    as_file: secret.deliver.as_deref() == Some("file"),
-                    ..Default::default()
-                },
+                muru_config::EnvValue::Secret(secret) => {
+                    let as_file = secret.deliver.as_deref() == Some("file");
+
+                    match &secret.secret {
+                        muru_config::SecretSource::Named(secret) => pb::EnvEntry {
+                            name: name.clone(),
+                            secret: secret.clone(),
+                            as_file,
+                            ..Default::default()
+                        },
+                        muru_config::SecretSource::Stored(stored) => pb::EnvEntry {
+                            name: name.clone(),
+                            secret_store: stored.store.clone(),
+                            secret_key: stored.key.clone(),
+                            as_file,
+                            ..Default::default()
+                        },
+                    }
+                }
                 muru_config::EnvValue::Place(value) => pb::EnvEntry {
                     name: name.clone(),
                     place: value.place.clone(),
@@ -8402,14 +8431,20 @@ pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::E
                 );
             }
 
-            let value = match (&entry.secret_store, &entry.secret_key) {
-                (Some(store), Some(key)) => {
+            let deliver = entry.as_file.then(|| "file".to_owned());
+
+            let value = match (&entry.secret_name, &entry.secret_store, &entry.secret_key) {
+                (Some(secret), _, _) => muru_config::EnvValue::Secret(muru_config::SecretValue {
+                    secret: muru_config::SecretSource::Named(secret.clone()),
+                    deliver,
+                }),
+                (None, Some(store), Some(key)) => {
                     muru_config::EnvValue::Secret(muru_config::SecretValue {
-                        secret: muru_config::SecretRef {
+                        secret: muru_config::SecretSource::Stored(muru_config::SecretRef {
                             store: store.clone(),
                             key: key.clone(),
-                        },
-                        deliver: entry.as_file.then(|| "file".to_owned()),
+                        }),
+                        deliver,
                     })
                 }
                 _ => muru_config::EnvValue::Plain(entry.value.clone().unwrap_or_default()),

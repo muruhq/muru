@@ -728,6 +728,7 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
     trailer.extend(serving.start.not_applied());
@@ -800,6 +801,20 @@ fn request_notes(resolved: &crate::Resolved) -> Vec<String> {
                 muru_controller::requests::name(rule),
                 muru_controller::requests::settings_of(rule).join(", ")
             )
+        })
+        .collect()
+}
+
+/// The lines of the report for the secrets the project names (issue
+/// 1185): each with its variable and where its value comes from, never
+/// the value, and one that has none as the error a start would give.
+fn secret_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .secret_lines
+        .iter()
+        .map(|line| match line {
+            Ok(line) => format!("{line}."),
+            Err(error) => format!("error: {error}."),
         })
         .collect()
 }
@@ -1159,6 +1174,7 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
     trailer.extend(class_notes(resolved));
+    trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));
 

@@ -438,6 +438,27 @@ broker = "redis://localhost:6379/0"
 broker = "redis://localhost:6380/0"
 ```
 
+## Secrets
+
+A [secret](secrets.md) the project names is the variable of the same
+name in the environment `muructl run` has, the `.env` file's among it:
+`DB_PASSWORD` for `DB_PASSWORD = { secret = "db_password" }`, and
+`API_KEY_FILE` for one delivered as a file. `[secrets]` in
+`muru.local.toml` binds a name to another variable or to a file on this
+machine, and `--secret NAME=env:VARIABLE` or `--secret NAME=file:PATH`
+does it for one run:
+
+```toml
+# muru.local.toml
+[secrets]
+db_password = { env = "SHOP_DB_PASSWORD" }
+api_key = { file = "/home/me/.config/shop/api-key" }
+```
+
+The run says where each value comes from as it starts, and
+`--print-config` lists the same. A secret with no value does not let
+the run start.
+
 ```
 muructl run --var queue=shop-experiment
 ```

@@ -50,6 +50,7 @@ An application's table and its releases.
 | `processes` | integer | the source's, else 1 | Worker processes for every release, over the source's. |
 | `release` | table of tables, {ref}`[app.NAME.release.ID] <config-deployment-app-name-release-id>` |  | Releases by identifier. |
 | `schedule` | array of tables, {ref}`[[app.NAME.schedule]] <config-deployment-app-name-schedule>` |  | Scheduled capacity. |
+| `secrets` | table of tables, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` |  | Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused. |
 | `service` | table of tables, {ref}`[app.NAME.service.NAME] <config-deployment-app-name-service-name>` |  | What this node changes of the services the application's releases declare, by the service's name: every release deployed after this is applied takes them over its own. |
 | `serving` | string | the one release an apply adds, else the one that serves | The release that serves the application's traffic, a declared one or one the daemon has. The other releases an apply adds are started held, and naming a release the daemon has promotes it. An apply that adds more than one release of the application needs it. |
 | `slow` | string | the `[logs]` table's | How slow one of the application's requests is to be written under `access_log = "errors"`. |
@@ -71,17 +72,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[app.NAME.env.NAME.secret] <config-deployment-app-name-env-name-secret>` | required | The store and key. |
-
-(config-deployment-app-name-env-name-secret)=
-## `[app.NAME.env.NAME.secret]`
-
-Which secret: a store declared in the daemon's file, and a key in it.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `key` | string | required | The key within the store. |
-| `store` | string | required | The store's name. |
+| `secret` | string or table, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-deployment-app-name-env-name-placevalue)=
 ## `[app.NAME.env.NAME]`
@@ -531,6 +522,18 @@ An `[[app.NAME.schedule]]` entry: capacity for a window, shorthand for an overla
 | `start` | string |  | A one-off window's start, as for an overlay's schedule. |
 | `timezone` | string | the daemon's system time zone | The time zone of local times. |
 | `warm_up` | string |  | How long before each window the floor applies, such as 30m. |
+
+(config-deployment-app-name-secrets-name)=
+## `[app.NAME.secrets.NAME]`
+
+Which secret: a store declared in the daemon's file, and a key in it.
+
+The same keys apply at `[app.NAME.env.NAME.secret]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | string | required | The key within the store. |
+| `store` | string | required | The store's name. |
 
 (config-deployment-app-name-service-name)=
 ## `[app.NAME.service.NAME]`

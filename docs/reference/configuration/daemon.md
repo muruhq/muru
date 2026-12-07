@@ -360,7 +360,18 @@ The `[secrets]` table of the daemon's file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `default` | table, {ref}`[secrets.default] <config-daemon-secrets-default>` |  | Where a secret an application names is found when neither its table nor a flag binds it: a store and a key template. Without it, every secret an application names needs a binding. |
 | `store` | table of tables, {ref}`[secrets.store.NAME] <config-daemon-secrets-store-name>` |  | Stores by name. |
+
+(config-daemon-secrets-default)=
+## `[secrets.default]`
+
+The `[secrets.default]` table of the daemon's file: where a secret an application names is found when nothing binds it.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | string | required | The key in the store, in which `${app}` is the application's name and `${name}` the secret's: `${app}/${name}` is `shop/db_password`. |
+| `store` | string | required | The store, one of `[secrets.store.NAME]`. |
 
 (config-daemon-secrets-store-name)=
 ## `[secrets.store.NAME]`

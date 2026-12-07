@@ -2960,6 +2960,7 @@ pub(crate) mod tests {
     pub(crate) fn spec() -> ReleaseSpec {
         ReleaseSpec {
             metadata: std::collections::BTreeMap::new(),
+            secrets: std::collections::BTreeMap::new(),
             places: std::collections::BTreeMap::new(),
             vars: std::collections::BTreeMap::new(),
             limits: crate::model::ServedLimits::default(),

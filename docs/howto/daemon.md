@@ -312,7 +312,9 @@ keep_releases = 5
 
 [app.shop.env]
 SHOP_DATABASE = "postgres://db/shop"
-STRIPE_KEY = { secret = "vault:stripe" }
+
+[app.shop.secrets]
+stripe_key = { store = "vault", key = "stripe" }
 
 [app.shop.places]
 datasets = "/srv/data/shop"
@@ -330,8 +332,9 @@ A deploy reads two things of it for the daemon:
   to [a deployment of its own name](#the-deployment-of-a-deployed-application);
 
 - the `[app.NAME]` table of the application being deployed: the
-  settings `muructl app set` takes, `env` with its secret references,
-  `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  settings `muructl app set` takes, `env`, `secrets`, which binds each
+  [secret the project names](secrets.md#under-a-daemon) to a store and
+  key, `[[app.NAME.client_class]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
 

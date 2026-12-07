@@ -303,6 +303,13 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DURATION")]
     shutdown_budget: Option<String>,
 
+    /// Where the value of a secret the project names comes from, as
+    /// NAME=env:VARIABLE or NAME=file:PATH, over a
+    /// MURU_SERVE_SECRET_NAME variable, the secrets of the file --config
+    /// names and those of muru.serve.toml. Repeatable.
+    #[arg(long = "secret", value_name = "NAME=BINDING")]
+    secrets: Vec<String>,
+
     /// Start the application's host, workers, commands and services from
     /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
     /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
@@ -720,6 +727,10 @@ pub struct Mode {
     /// highest level first: the file a flag or the variable names, then
     /// muru.serve.toml. The project's own come after them.
     pub classes: Vec<muru_controller::clients::Level>,
+    /// What the project's secrets are bound to (issue 1185): the
+    /// options, the variables, the file a flag or the variable names,
+    /// then muru.serve.toml.
+    pub secrets: crate::secret_bindings::Bindings,
     /// What the serve files set in place of the project's settings,
     /// when one is read.
     pub overlay: Option<Overlay>,
@@ -1012,6 +1023,39 @@ fn class_levels(
         .collect()
 }
 
+/// What serve binds the project's secrets to (issue 1185), the highest
+/// layer first: the options, the `MURU_SERVE_SECRET_NAME` variables, the
+/// file a flag or the variable names, then muru.serve.toml. A relative
+/// file is taken from the directory of the file that names it.
+pub fn secret_bindings(
+    project: &Path,
+    files: &[(PathBuf, muru_config::ServeFile)],
+    options: &[String],
+) -> anyhow::Result<crate::secret_bindings::Bindings> {
+    let committed = project.join(PROJECT_SERVE_FILE);
+    let committed = std::path::absolute(&committed).unwrap_or(committed);
+    let mut bindings =
+        crate::secret_bindings::Bindings::new(&format!("{PROJECT_SERVE_FILE} [secrets]"));
+    bindings.options(options).map_err(anyhow::Error::msg)?;
+    bindings.variables().map_err(anyhow::Error::msg)?;
+
+    for (path, file) in files.iter().rev() {
+        let named = if *path == committed {
+            PROJECT_SERVE_FILE.to_owned()
+        } else {
+            format!("the serve file {}", path.display())
+        };
+
+        bindings.layer(
+            &file.secrets,
+            path.parent().unwrap_or_else(|| Path::new(".")),
+            &named,
+        );
+    }
+
+    Ok(bindings)
+}
+
 /// The warnings of a start (issue 1199): a muru.local.toml in the
 /// project, which serve never reads and a `COPY .` may have carried into
 /// the image, and a start that is not in a container.
@@ -1259,6 +1303,18 @@ pub struct ServeWay {
     pub files: Vec<(PathBuf, crate::places::Tables)>,
 }
 
+/// What serve binds the project's secrets to, for a command that takes
+/// its way (issue 1185): the variables, the serve file `config` or
+/// `MURU_SERVE_CONFIG` names, then muru.serve.toml.
+pub fn command_secrets(
+    project: &Path,
+    config: Option<&Path>,
+    read: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<crate::secret_bindings::Bindings> {
+    let files = read_serve_files(project, config, &read)?;
+    secret_bindings(project, &files, &[])
+}
+
 /// The settings a command takes: each flag, else what `serve` would use.
 pub fn command_settings(
     chdir: Option<&Path>,
@@ -1497,6 +1553,7 @@ fn prepare(
         },
         statics: layered.statics.clone(),
         classes: class_levels(&project, &files),
+        secrets: secret_bindings(&project, &files, &args.secrets)?,
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
         given: crate::places::serve_given(

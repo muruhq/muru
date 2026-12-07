@@ -39,6 +39,7 @@ mod release_metadata;
 mod render;
 mod run_admin;
 mod run_services;
+mod secret_bindings;
 mod serve;
 mod serve_admin;
 mod serve_limits;
@@ -934,6 +935,12 @@ struct RunArgs {
     /// unless this or env_file in the run table names one.
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
+
+    /// Where the value of a secret the project names comes from for
+    /// this run, as NAME=env:VARIABLE or NAME=file:PATH, over the
+    /// [secrets] of muru.local.toml. Repeatable.
+    #[arg(long = "secret", value_name = "NAME=BINDING")]
+    secrets: Vec<String>,
 
     /// Start the application's host, workers, commands and services from
     /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
@@ -2944,6 +2951,10 @@ struct Resolved {
     /// every level's laid over the ones below, with what was replaced
     /// and where each class that stands was written.
     classes: muru_controller::clients::Layered,
+    /// What the project's secrets are bound to (issue 1185), and the
+    /// line a start says of each.
+    secrets: Arc<secret_bindings::Bindings>,
+    secret_lines: Vec<Result<String, String>>,
     /// The muru.local.toml, or under serve the serve file, whose
     /// instrumentation modules come before the project's.
     instrumentation_from_local: Option<PathBuf>,
@@ -3244,6 +3255,17 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             by: muru_config::LOCAL_FILE.to_owned(),
         });
 
+    // Issue 1185: what this machine's file binds the project's secrets
+    // to, with the directory a relative file is taken from.
+
+    let local_secrets = local_file.as_ref().map(|(path, file)| {
+        (
+            file.secrets.clone(),
+            path.parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        )
+    });
+
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
             Some((path, file)) => (
@@ -3379,8 +3401,31 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let mut env = table.env.clone();
     let mut env_file_names = Vec::new();
 
+    // Issue 1185: what each secret the project names is bound to, the
+    // options over this machine's file under a run and serve's layers
+    // under serve, with the run's .env file among the variables an
+    // unbound secret is looked for in.
+
+    let mut secrets = match serve {
+        Some(mode) => mode.secrets.clone(),
+        None => {
+            let mut secrets =
+                secret_bindings::Bindings::new(&format!("{} [secrets]", muru_config::LOCAL_FILE));
+            secrets.options(&args.secrets).map_err(anyhow::Error::msg)?;
+
+            if let Some((bindings, directory)) = &local_secrets {
+                secrets.layer(bindings, directory, muru_config::LOCAL_FILE);
+            }
+
+            secrets
+        }
+    };
+
     if let Some(file) = &serving.env_file {
-        for (name, value) in read_env_file(&project.join(file))? {
+        let variables = read_env_file(&project.join(file))?;
+        secrets.with_environment(&variables);
+
+        for (name, value) in variables {
             if !env_file_names.contains(&name) {
                 env_file_names.push(name.clone());
             }
@@ -3611,7 +3656,19 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
     }
 
+    let mut secret_lines: Vec<Result<String, String>> = secret_bindings::named(&table)
+        .iter()
+        .map(|named| {
+            secrets
+                .source(named)
+                .map(|source| format!("secret {} ({}): {source}", named.secret, named.variable))
+        })
+        .collect();
+    secret_lines.extend(secrets.unused(&table).into_iter().map(Ok));
+
     Ok(Resolved {
+        secrets: Arc::new(secrets),
+        secret_lines,
         served,
         requests,
         request_rules: table.requests.clone(),
@@ -4131,6 +4188,7 @@ async fn take_services(
         env: served.env.clone(),
         base: served.base.clone(),
         places: places.clone(),
+        secrets: Arc::clone(&served.secrets),
     };
 
     for (name, error) in services.lock().await.take(&tables, &context) {
@@ -5143,12 +5201,7 @@ fn host_env(
         &resolved.places,
         base.as_deref(),
         &set,
-        |name| {
-            format!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
-                 cannot deliver them"
-            )
-        },
+        &resolved.secrets,
     )?;
 
     let env: Vec<(String, String)> = env
@@ -5470,6 +5523,16 @@ async fn run_with(
     // class a group or a requests rule names that nothing defines, are
     // said as the run starts. The edge gets the rules, and a task reads
     // their list files again when one changes.
+
+    // Issue 1185: where each secret's value comes from is said as the
+    // run starts, and one with no value refuses the start.
+
+    for line in &resolved.secret_lines {
+        match line {
+            Ok(line) => muru_common::muru_println!("{line}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    }
 
     let mut class_lines = class_report(&resolved);
 
@@ -5911,6 +5974,7 @@ async fn run_with(
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
         base: resolved.serving.start.base(),
+        secrets: Arc::clone(&resolved.secrets),
     });
 
     // Section 9.17: the project's services, which this process

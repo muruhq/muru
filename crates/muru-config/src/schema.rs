@@ -205,6 +205,12 @@ struct LocalFile {
     /// list file is taken from this file's directory and read again
     /// when it changes.
     client_class: Option<Vec<crate::ClientClass>>,
+    /// Where the secrets the project names come from on this machine, by
+    /// the secret's name: `{ env = "VARIABLE" }` for another variable's
+    /// value, or `{ file = "PATH" }` for a file's contents. A secret
+    /// with no entry is the variable of its own name in the environment
+    /// the run gives the application.
+    secrets: Option<std::collections::BTreeMap<String, crate::SecretBinding>>,
 }
 
 /// The serve file as a schema sees it. The file is parsed by
@@ -250,6 +256,11 @@ struct ServeFile {
     /// taken from the directory of the file that names it and read
     /// again when it changes.
     client_class: Option<Vec<crate::ClientClass>>,
+    /// Where the secrets the project names come from in this deployment,
+    /// by the secret's name: `{ env = "VARIABLE" }` for another
+    /// variable's value, or `{ file = "PATH" }` for a file's contents. A
+    /// secret with no entry is the container's variable of its own name.
+    secrets: Option<std::collections::BTreeMap<String, crate::SecretBinding>>,
 }
 
 /// The `[build]` table of muru.local.toml.

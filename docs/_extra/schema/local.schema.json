@@ -428,6 +428,21 @@
       },
       "type": "object"
     },
+    "SecretBinding": {
+      "additionalProperties": false,
+      "description": "Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.",
+      "properties": {
+        "env": {
+          "description": "The environment variable whose value is the secret's.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The file whose contents are the secret's. A relative path is taken from the directory of the file that names it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "StaticDir": {
       "additionalProperties": false,
       "description": "A directory of an application's own files, an entry of the `[[tool.muru.static]]` or `[[app.NAME.release.ID.static]]` array: a path prefix the edge serves from a directory under the release's source, with the application taking what no file answers. Served by `muructl run` and the daemon alike, from the release the request was routed to.",
@@ -546,6 +561,13 @@
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, over `[tool.muru.run]`."
+    },
+    "secrets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SecretBinding"
+      },
+      "description": "Where the secrets the project names come from on this machine, by the secret's name: `{ env = \"VARIABLE\" }` for another variable's value, or `{ file = \"PATH\" }` for a file's contents. A secret with no entry is the variable of its own name in the environment the run gives the application.",
+      "type": "object"
     },
     "static": {
       "description": "Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path.",

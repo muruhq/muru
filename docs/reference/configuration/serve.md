@@ -16,6 +16,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-serve-instrumentation>` |  | Instrumentation modules for this deployment, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt in this deployment, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-serve-places-name>` |  | Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`. |
+| `secrets` | table of tables, {ref}`[secrets.NAME] <config-serve-secrets-name>` |  | Where the secrets the project names come from in this deployment, by the secret's name: `{ env = "VARIABLE" }` for another variable's value, or `{ file = "PATH" }` for a file's contents. A secret with no entry is the container's variable of its own name. |
 | `serve` | table, {ref}`[serve] <config-serve-serve>` |  | How `muructl serve` runs the application in this deployment, over `[tool.muru.serve]`. |
 | `static` | array of tables, {ref}`[[static]] <config-serve-static>` |  | Directories of files the edge serves in this deployment, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-serve-tracing>` |  | Tracing with wrapture in this deployment, in place of the project's `tracing`. |
@@ -61,6 +62,16 @@ The table form of a place's binding.
 | `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
 | `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
+(config-serve-secrets-name)=
+## `[secrets.NAME]`
+
+Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | string |  | The environment variable whose value is the secret's. |
+| `file` | string |  | The file whose contents are the secret's. A relative path is taken from the directory of the file that names it. |
 
 (config-serve-serve)=
 ## `[serve]`

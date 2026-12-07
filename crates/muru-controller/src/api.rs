@@ -931,6 +931,9 @@ impl Admin for Service {
         let classes = self.class_report(&request.app, &spec, file.as_ref());
         placing.notes.extend(classes.replaced);
         placing.warnings.extend(classes.warnings);
+        placing
+            .notes
+            .extend(crate::app_settings::secret_lines(&spec));
 
         // Issue 1200: what the file states of the application is written
         // first, so the release starts with the places and values it
@@ -1222,6 +1225,9 @@ impl Admin for Service {
             placing.notes.extend(classes.defined);
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
+            placing
+                .notes
+                .extend(crate::app_settings::secret_lines(spec));
         }
 
         Ok(Response::new(pb::DeployPlan {
@@ -7300,6 +7306,7 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         deploy_notes: Vec::new(),
         deploy_warnings: Vec::new(),
         client_classes: own_classes(&release, handle),
+        secrets: crate::app_settings::secret_lines(&release.spec),
         stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,

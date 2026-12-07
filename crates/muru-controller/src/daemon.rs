@@ -2677,6 +2677,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
+    provisioning.set_secret_default(settings.secret_default.clone());
 
     // Section 4.3: the certificate store, and the listeners' own
     // certificates, which name files or entries of it.
@@ -3867,6 +3868,17 @@ async fn resolve_env(
             }
             crate::commands::Given::Template => continue,
             crate::commands::Given::Secret => {}
+        }
+
+        // ADR 0123: a secret the project names was given its store and
+        // key when the release was made. One that reaches here by name
+        // has none: a service of the node's own, whose file names them.
+
+        if let Some(secret) = &entry.secret_name {
+            return Err(format!(
+                "secret {secret} ({}) is not bound to a store and key",
+                entry.name
+            ));
         }
 
         let (Some(store_name), Some(key)) = (&entry.secret_store, &entry.secret_key) else {
@@ -5254,6 +5266,21 @@ impl Daemon {
         // Section 10.8: the stores matter when a release starts, so they
         // are swapped whole; section 11.3: the rotator takes the new
         // policy and keeps what it has seen of each file.
+
+        if settings.secret_default != self.info.provisioning.secret_default() {
+            report.changed(
+                "[secrets.default]",
+                &match &settings.secret_default {
+                    Some(default) => format!("store {}, key {}", default.store, default.key),
+                    None => "none".to_owned(),
+                },
+            );
+            self.info
+                .provisioning
+                .set_secret_default(settings.secret_default.clone());
+        } else {
+            report.unchanged("[secrets.default]");
+        }
 
         if settings.secrets != self.secrets {
             self.secrets = settings.secrets;
@@ -7550,7 +7577,7 @@ impl Daemon {
         let places = self.places(app, id, spec, identity);
         let release_env = resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             &secrets_dir,
             &spec.source,
             &places,
@@ -7567,7 +7594,14 @@ impl Daemon {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let env = resolve_env(&self.secrets, &specs, &secrets_dir, &spec.source, &places).await?;
+        let env = resolve_env(
+            &self.secrets,
+            &crate::model::EnvSpec::stored_env(&specs, &spec.secrets),
+            &secrets_dir,
+            &spec.source,
+            &places,
+        )
+        .await?;
 
         if let Some(identity) = identity {
             for path in owned.iter().chain([&log]) {
@@ -8471,7 +8505,7 @@ impl Daemon {
 
         let env = match resolve_env(
             &self.secrets,
-            &release.spec.env,
+            &crate::model::EnvSpec::stored_env(&release.spec.env, &release.spec.secrets),
             &dirs.files.join(SECRETS_DIR),
             &release.spec.source,
             &self.places(app, id, &release.spec, identity),
@@ -9736,7 +9770,7 @@ impl Daemon {
 
         let env = resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             &secrets,
             &spec.source,
             &self.places(app, id, spec, identity),
@@ -9756,7 +9790,7 @@ impl Daemon {
 
                 resolve_env(
                     &self.secrets,
-                    &own,
+                    &crate::model::EnvSpec::stored_env(&own, &spec.secrets),
                     &secrets,
                     &spec.source,
                     &self.places(app, id, spec, identity),
@@ -9946,7 +9980,7 @@ impl Daemon {
 
         let env = match resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             secrets.path(),
             &spec.source,
             &self.places(app, id, spec, identity),

@@ -97,6 +97,11 @@ pub struct AppSettings {
     /// is absolute.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub client_classes: Vec<muru_config::ClientClass>,
+    /// Where the secrets the application's project names are kept on
+    /// this node (ADR 0123), by the secret's name: a store and a key,
+    /// which every release made after takes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, muru_config::SecretRef>,
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
@@ -226,6 +231,7 @@ impl AppSettings {
                 .collect::<Result<_, _>>()?,
             limits: message.limits.clone().into_iter().collect(),
             client_classes: Vec::new(),
+            secrets: BTreeMap::new(),
         };
 
         settings.check()?;
@@ -387,6 +393,7 @@ impl AppSettings {
             memory_check_interval_ms: optional_ms(&memory.check_interval, "memory.check_interval")?,
             services: table.service.clone(),
             client_classes: table.client_class.clone(),
+            secrets: table.secrets.clone(),
             limits: {
                 let caps = muru_config::check_request_caps(table.limits.as_ref())?;
                 let ms = |value: Option<Duration>| value.map(|value| value.as_millis() as u64);
@@ -447,6 +454,7 @@ impl AppSettings {
         table.memory = (memory != muru_config::Memory::default()).then_some(memory);
         table.service = self.services.clone();
         table.client_class = self.client_classes.clone();
+        table.secrets = self.secrets.clone();
 
         let limit = |key: &str| {
             self.limits
@@ -584,6 +592,11 @@ impl AppSettings {
                 self.client_classes.clone()
             } else {
                 over.client_classes.clone()
+            },
+            secrets: {
+                let mut secrets = self.secrets.clone();
+                secrets.extend(over.secrets.clone());
+                secrets
             },
         }
     }
@@ -789,6 +802,13 @@ impl AppSettings {
             lines.push((crate::config::env_layer(&entry.name), value));
         }
 
+        for (name, secret) in &self.secrets {
+            lines.push((
+                format!("secrets.{name}"),
+                format!("{}:{}", secret.store, secret.key),
+            ));
+        }
+
         for class in &self.client_classes {
             lines.push((
                 format!("client_class.{}", class.name),
@@ -829,9 +849,12 @@ impl AppSettings {
                     key(&format!("env.{variable}")),
                     match value {
                         muru_config::EnvValue::Plain(value) => value.clone(),
-                        muru_config::EnvValue::Secret(secret) => {
-                            format!("secret {}:{}", secret.secret.store, secret.secret.key)
-                        }
+                        muru_config::EnvValue::Secret(secret) => match &secret.secret {
+                            muru_config::SecretSource::Named(secret) => format!("secret {secret}"),
+                            muru_config::SecretSource::Stored(stored) => {
+                                format!("secret {}:{}", stored.store, stored.key)
+                            }
+                        },
                         muru_config::EnvValue::Place(value) => {
                             format!("place {}", value.place)
                         }
@@ -1063,7 +1086,165 @@ pub fn resolve_as(
             .map_err(|error| format!("service.{name}: {error}"))?;
     }
 
+    bind_secrets(
+        &mut spec,
+        &request.app,
+        settings,
+        provisioning.secret_default().as_ref(),
+        layer,
+    )?;
+
     Ok(spec)
+}
+
+/// The secrets a release names (ADR 0123), each with the variables it
+/// is the value of: in its own `env`, its commands' and its services'.
+pub fn named_secrets(spec: &crate::model::ReleaseSpec) -> BTreeMap<String, Vec<String>> {
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut note = |secret: &str, variable: &str| {
+        let variables = names.entry(secret.to_owned()).or_default();
+
+        if !variables.iter().any(|known| known == variable) {
+            variables.push(variable.to_owned());
+        }
+    };
+
+    for entry in spec
+        .env
+        .iter()
+        .chain(spec.commands.iter().flat_map(|command| &command.env))
+    {
+        if let Some(secret) = &entry.secret_name {
+            note(secret, &entry.name);
+        }
+    }
+
+    for service in spec.services.values() {
+        for (variable, value) in &service.env {
+            if let muru_config::EnvValue::Secret(muru_config::SecretValue {
+                secret: muru_config::SecretSource::Named(secret),
+                ..
+            }) = value
+            {
+                note(secret, variable);
+            }
+        }
+    }
+
+    names
+}
+
+/// Bind each secret a release names to a store and key (ADR 0123, issue
+/// 1185), the first of: a variable of the secret's own name given as a
+/// store and key, which is how `--secret NAME=STORE:KEY` of a deploy or
+/// of `muructl app set` arrives; the application's `secrets`; and the
+/// daemon's default. One that none binds refuses the release, saying
+/// how to bind it. `layer` names the application's table.
+fn bind_secrets(
+    spec: &mut crate::model::ReleaseSpec,
+    app: &str,
+    settings: &AppSettings,
+    default: Option<&muru_config::SecretDefault>,
+    layer: &str,
+) -> Result<(), String> {
+    let named = named_secrets(spec);
+
+    let table = if layer == LAYER {
+        format!("[app.{app}.secrets]")
+    } else {
+        format!("[app.{app}.secrets] in {layer}")
+    };
+
+    for (secret, variables) in &named {
+        let given = spec
+            .env
+            .iter()
+            .position(|entry| &entry.name == secret && entry.secret_name.is_none());
+
+        let flag = given.and_then(|index| {
+            let entry = &spec.env[index];
+            let from = spec
+                .layers
+                .0
+                .get(&crate::config::env_layer(secret))
+                .map_or_else(
+                    || "--secret".to_owned(),
+                    |layer| layer.replace("--env", "--secret"),
+                );
+
+            match (&entry.secret_store, &entry.secret_key) {
+                (Some(store), Some(key)) => Some(crate::model::BoundSecret {
+                    store: store.clone(),
+                    key: key.clone(),
+                    from,
+                }),
+                _ => None,
+            }
+        });
+
+        let bound = flag
+            .or_else(|| {
+                settings
+                    .secrets
+                    .get(secret)
+                    .map(|stored| crate::model::BoundSecret {
+                        store: stored.store.clone(),
+                        key: stored.key.clone(),
+                        from: table.clone(),
+                    })
+            })
+            .or_else(|| {
+                default.map(|default| crate::model::BoundSecret {
+                    store: default.store.clone(),
+                    key: default.key_for(app, secret),
+                    from: "the daemon's [secrets.default]".to_owned(),
+                })
+            });
+
+        let Some(bound) = bound else {
+            return Err(format!(
+                "secret {secret} ({}) is not bound: bind it in [app.{app}.secrets] of \
+                 muru.deploy.toml or an applied file, with muructl deploy --secret \
+                 {secret}=STORE:KEY or muructl app set {app} --secret {secret}=STORE:KEY, or \
+                 set [secrets.default] in the daemon's file",
+                variables.join(", ")
+            ));
+        };
+
+        // The variable that carried the binding was no variable of the
+        // application's.
+
+        if let Some(index) = given
+            && spec.env[index].is_secret()
+        {
+            spec.env.remove(index);
+            spec.layers.0.remove(&crate::config::env_layer(secret));
+        }
+
+        spec.secrets.insert(secret.clone(), bound);
+    }
+
+    Ok(())
+}
+
+/// The lines that say where each secret a release names is kept (ADR
+/// 0123): the secret, its variables, the store and key and what bound
+/// it. Never a value.
+pub fn secret_lines(spec: &crate::model::ReleaseSpec) -> Vec<String> {
+    named_secrets(spec)
+        .into_iter()
+        .filter_map(|(secret, variables)| {
+            spec.secrets.get(&secret).map(|bound| {
+                format!(
+                    "secret {secret} ({}): {}:{} ({})",
+                    variables.join(", "),
+                    bound.store,
+                    bound.key,
+                    bound.from
+                )
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

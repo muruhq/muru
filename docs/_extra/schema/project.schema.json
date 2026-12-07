@@ -1664,6 +1664,19 @@
       ],
       "type": "object"
     },
+    "SecretSource": {
+      "anyOf": [
+        {
+          "description": "The secret's name.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/SecretRef",
+          "description": "A store and a key in it."
+        }
+      ],
+      "description": "Which secret an `env` value is: the name a project gives it, which each mode binds, or a store and key, which only an operator's file may write."
+    },
     "SecretValue": {
       "additionalProperties": false,
       "description": "A secret reference in an `[env]` table.",
@@ -1674,8 +1687,8 @@
           "type": "string"
         },
         "secret": {
-          "$ref": "#/$defs/SecretRef",
-          "description": "The store and key."
+          "$ref": "#/$defs/SecretSource",
+          "description": "Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`."
         }
       },
       "required": [

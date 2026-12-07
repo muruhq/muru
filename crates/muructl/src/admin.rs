@@ -10855,6 +10855,17 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         }
     }
 
+    // Section 10.8: each secret the release names, the variables that
+    // take it and the store and key it is bound to; never a value.
+
+    if !release.secrets.is_empty() {
+        println!("secrets");
+
+        for line in &release.secrets {
+            println!("  {line}");
+        }
+    }
+
     // Section 4.6: each limit the release asks for that a cap lowers
     // now.
 

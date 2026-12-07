@@ -768,10 +768,10 @@ fn env_from(request: &pb::DeployRequest) -> Vec<(String, muru_config::EnvValue)>
                 muru_config::EnvValue::Plain(entry.value.clone())
             } else {
                 muru_config::EnvValue::Secret(muru_config::SecretValue {
-                    secret: muru_config::SecretRef {
+                    secret: muru_config::SecretSource::Stored(muru_config::SecretRef {
                         store: entry.secret_store.clone(),
                         key: entry.secret_key.clone(),
-                    },
+                    }),
                     deliver: entry.as_file.then(|| "file".to_owned()),
                 })
             };
@@ -1022,7 +1022,8 @@ run = ['python', 'manage.py', 'migrate']
         assert!(matches!(
             &table.env["TOKEN"],
             muru_config::EnvValue::Secret(secret)
-                if secret.secret.store == "vault" && secret.deliver.as_deref() == Some("file")
+                if matches!(&secret.secret, muru_config::SecretSource::Stored(stored) if stored.store == "vault")
+                    && secret.deliver.as_deref() == Some("file")
         ));
         let dirs: Vec<(&str, &str)> = table
             .static_dirs

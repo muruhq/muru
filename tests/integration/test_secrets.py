@@ -250,7 +250,7 @@ PLAIN_PROJECT = textwrap.dedent(
     processes = 1
 
     [tool.muru.env]
-    A_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+    A_NOTE = { secret = "greeting", as = "file" }
     """
 )
 
@@ -265,13 +265,13 @@ SERVICE_PROJECT = textwrap.dedent(
     processes = 1
 
     [tool.muru.env]
-    SHOP_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+    SHOP_NOTE = { secret = "greeting", as = "file" }
 
     [tool.muru.services.worker]
     command = ["python", "-c", "import time; time.sleep(600)"]
 
     [tool.muru.services.worker.env]
-    WORKER_NOTE = { secret = { store = "local", key = "greeting" }, as = "file" }
+    WORKER_NOTE = { secret = "greeting", as = "file" }
     """
 )
 
@@ -294,7 +294,13 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
     """Issue 1040: a release or a service whose start is given up after its
     secrets delivered as files were written has none left on disk."""
 
-    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
+    # The secrets the projects name are kept in the store by their names.
+
+    daemon = start_daemon(
+        tmp_path,
+        config_extra="[secrets.store.local]\nkind = 'file'\n\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n",
+    )
     files = daemon.files_dir
     applied_file = tmp_path / "applied.toml"
 
@@ -327,7 +333,7 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
         # A release whose second secret is not in its store: the first
         # was written by then, and the start ends there.
 
-        said = deploy_failing("B_TOKEN = { secret = { store = 'local', key = 'missing' } }\n")
+        said = deploy_failing("B_TOKEN = { secret = 'missing' }\n")
         assert "secret local/missing: not found" in said, said
         assert daemon.releases("plain")[0]["state"] == "failed"
         assert delivered("A_NOTE") == []

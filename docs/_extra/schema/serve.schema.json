@@ -230,6 +230,21 @@
       },
       "type": "object"
     },
+    "SecretBinding": {
+      "additionalProperties": false,
+      "description": "Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.",
+      "properties": {
+        "env": {
+          "description": "The environment variable whose value is the secret's.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The file whose contents are the secret's. A relative path is taken from the directory of the file that names it.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "ServeSettings": {
       "additionalProperties": false,
       "description": "The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl serve --config` names, which is laid over it): how `muructl serve` runs the application in a container. A key is a flag of the command in snake case, taking the flag's value; a list key takes the values the flag would be repeated with.",
@@ -576,6 +591,13 @@
         "$ref": "#/$defs/Binding"
       },
       "description": "Where the project's named places are in this deployment, by name, over `[tool.muru.serve.places]`: an absolute path, a path relative to the project or a place reference, or a table with `path`, `create` and `mode`.",
+      "type": "object"
+    },
+    "secrets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SecretBinding"
+      },
+      "description": "Where the secrets the project names come from in this deployment, by the secret's name: `{ env = \"VARIABLE\" }` for another variable's value, or `{ file = \"PATH\" }` for a file's contents. A secret with no entry is the container's variable of its own name.",
       "type": "object"
     },
     "serve": {

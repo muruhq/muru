@@ -1114,6 +1114,46 @@ bound, and says which. The directory must be there at start unless the
 place says [`create`](places.md#making-the-directory). The application
 reads `MURU_PLACE_DATASETS`, and so does a command run in the image.
 
+## Secrets
+
+A [secret](secrets.md) the project names is the container's variable
+of the same name: `DB_PASSWORD` for `DB_PASSWORD = { secret =
+"db_password" }`. A Kubernetes Secret given as a variable needs nothing
+more:
+
+```yaml
+env:
+  - name: DB_PASSWORD
+    valueFrom:
+      secretKeyRef: { name: shop, key: db-password }
+```
+
+A Secret mounted as a file is bound in `muru.serve.toml`, in the image,
+or in the serve file:
+
+```toml
+# muru.serve.toml
+[secrets]
+api_key = { file = "/run/secrets/shop/api-key" }
+```
+
+```yaml
+volumeMounts:
+  - name: shop-secrets
+    mountPath: /run/secrets/shop
+    readOnly: true
+```
+
+For `API_KEY = { secret = "api_key", as = "file" }` the application is
+given `API_KEY_FILE=/run/secrets/shop/api-key`; without `as = "file"`
+it is given the file's contents as `API_KEY`. `--secret
+NAME=file:PATH`, `--secret NAME=env:VARIABLE` and a
+`MURU_SERVE_SECRET_NAME` variable bind a name over the files.
+
+`muructl serve` says where each value comes from as it starts, and does
+not start while a secret has none. The values reach the application
+under a [clean environment](#a-clean-environment) too.
+
 ## Services beside the application
 
 A project's [services](services.md#in-a-container), such as a queue's

@@ -165,7 +165,7 @@ takes from elsewhere does not carry over:
 | The project's `.venv` | Not used by a snapshot. The daemon builds the release's environment from `uv.lock` |
 | Places and values bound in `muru.local.toml` or the run table | Bound in the `[app.NAME.places]` and `[app.NAME.vars]` tables of `muru.deploy.toml`; one the project declares with no default must be bound there |
 | Variables from `.env` | Set in `[app.NAME.env]` of `muru.deploy.toml`, or with `muructl app set` |
-| Secrets | Named by reference in `[app.NAME.env]`, from a secret store the daemon's configuration file defines |
+| Secrets the project names, taken from your shell or `.env` | Bound in `[app.NAME.secrets]` of `muru.deploy.toml` to a store and key, or by `[secrets.default]` in the daemon's file |
 | The data directory, `runs/NAME-HASH/data` in your user state directory | The application's own under the daemon, `data/APP` in the daemon's state directory. The data of your development runs is not in it |
 
 A `muru.deploy.toml` beside the project records the daemon's side, and

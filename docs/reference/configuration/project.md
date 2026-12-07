@@ -154,7 +154,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | The store and key. |
+| `secret` | string or table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-project-tool-muru-env-name-secret)=
 ## `[tool.muru.env.NAME.secret]`
