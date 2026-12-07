@@ -2112,7 +2112,7 @@ async fn handle_inner(
         && !incoming.is_end_stream()
         && head.content_length.is_none()
     {
-        match read_body(incoming, limits.max_body_size).await {
+        match read_body(incoming, limits.max_body_size, limits.body_idle_timeout).await {
             Ok(data) => {
                 head.content_length = Some(data.len() as u64);
                 head.body_buffered = true;
@@ -2121,6 +2121,10 @@ async fn handle_inner(
             Err(BodyError::TooLarge) => {
                 *failing.recording.lock().expect("recording poisoned") = Some(recording);
                 return failing.too_large();
+            }
+            Err(BodyError::Stalled) => {
+                *failing.recording.lock().expect("recording poisoned") = Some(recording);
+                return failing.stalled();
             }
             Err(BodyError::Read(error)) => {
                 tracing::debug!(%error, "reading the request body failed");
@@ -3168,6 +3172,15 @@ impl Failing<'_> {
         ))
     }
 
+    /// The 408 of a client that stopped sending its body.
+    pub(crate) fn stalled(&self) -> Response<ResponseBody> {
+        self.close(Problem::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "client_timeout",
+            "The request body stopped arriving.",
+        ))
+    }
+
     fn worker_crashed(&self, description: &str) -> Response<ResponseBody> {
         self.respond(Problem::new(
             StatusCode::BAD_GATEWAY,
@@ -3302,11 +3315,12 @@ fn capitalise(sentence: &str) -> String {
 pub(crate) enum BodyError {
     /// It is larger than max_body_size.
     TooLarge,
+    /// Nothing arrived for the body idle timeout.
+    Stalled,
     /// The client's connection failed.
     Read(hyper::Error),
 }
 
-/// Read a request body in full, up to the size limit.
 /// A deadline as Unix milliseconds, for the request head.
 pub(crate) fn unix_deadline(deadline: Instant) -> u64 {
     SystemTime::now()
@@ -3329,13 +3343,22 @@ fn set_content_length(head: &mut pb::RequestHead, length: u64) {
     });
 }
 
+/// Read a request body in full, up to the size limit, giving up on a
+/// client that sends nothing for `idle_timeout` (section 4.6, issue
+/// 1230): a body held whole is otherwise a way to hold a connection and
+/// its memory for as long as the client likes.
 pub(crate) async fn read_body(
     body: &mut crate::body::RequestBody,
     max_body_size: u64,
+    idle_timeout: Duration,
 ) -> Result<Bytes, BodyError> {
     let mut data = BytesMut::new();
 
-    while let Some(next) = body.frame().await {
+    loop {
+        let Ok(next) = tokio::time::timeout(idle_timeout, body.frame()).await else {
+            return Err(BodyError::Stalled);
+        };
+        let Some(next) = next else { break };
         let next = next.map_err(BodyError::Read)?;
 
         if let Ok(chunk) = next.into_data() {

@@ -67,21 +67,33 @@ def test_request_deadline_answers_504_and_frees_the_edge() -> None:
 
 
 def test_body_idle_timeout_answers_408() -> None:
+    """A body that stops arriving is answered 408, with a length or without.
+
+    A body without a length is read by the edge before a worker has the
+    request, and the idle timeout bounds that read too (issue 1230).
+    """
+
     server = support.start("plain_wsgi:application", workers=1, args=["--timeout", "body_idle=1s"])
+    stalled = {
+        "declared": b"Content-Length: 20\r\n\r\npartial",
+        "chunked": b"Transfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n",
+    }
 
     try:
-        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
-            sock.sendall(b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 20\r\n\r\npartial")
-            data = b""
+        for name, rest in stalled.items():
+            with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
+                sock.sendall(b"POST /echo HTTP/1.1\r\nHost: t\r\n" + rest)
+                data = b""
 
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
 
-        assert data.startswith(b"HTTP/1.1 408"), data
-        assert b"reason: client_timeout" in data
+            assert data.startswith(b"HTTP/1.1 408"), (name, data)
+            assert b"reason: client_timeout" in data, name
+
         assert server.get("/").status == 200
     finally:
         server.stop()

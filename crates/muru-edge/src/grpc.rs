@@ -279,7 +279,15 @@ pub(crate) async fn handle(
     };
 
     if path == HEALTH_CHECK || path == HEALTH_WATCH {
-        let response = health(body, &pool, protocol, encoding, path == HEALTH_WATCH).await;
+        let response = health(
+            body,
+            &pool,
+            protocol,
+            encoding,
+            path == HEALTH_WATCH,
+            limits.body_idle_timeout,
+        )
+        .await;
         return recorded(recording, response);
     }
 
@@ -975,9 +983,10 @@ async fn health(
     protocol: Protocol,
     encoding: Encoding,
     watch: bool,
+    idle_timeout: Duration,
 ) -> Response<ResponseBody> {
     let data = match body {
-        Some(mut body) => match crate::link::read_body(&mut body, 64 * 1024).await {
+        Some(mut body) => match crate::link::read_body(&mut body, 64 * 1024, idle_timeout).await {
             Ok(data) => data,
             Err(_) => {
                 let status = Status::new(code::INTERNAL, "The request could not be read.");

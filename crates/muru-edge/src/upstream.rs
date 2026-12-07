@@ -1276,9 +1276,10 @@ pub async fn handle(
         let streams = protocol.is_h2() && crate::grpc::Protocol::of(&parts.headers).is_some();
 
         if content_length.is_none() && !streams {
-            match link::read_body(incoming, limits.max_body_size).await {
+            match link::read_body(incoming, limits.max_body_size, limits.body_idle_timeout).await {
                 Ok(data) => payload = Payload::Buffered(data),
                 Err(BodyError::TooLarge) => return Handled::Response(failing.too_large()),
+                Err(BodyError::Stalled) => return Handled::Response(failing.stalled()),
                 Err(BodyError::Read(error)) => {
                     tracing::debug!(%error, "reading the request body failed");
                     return Handled::Response(failing.close(Problem::new(
