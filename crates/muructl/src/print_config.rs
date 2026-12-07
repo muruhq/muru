@@ -727,6 +727,8 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(class_notes(resolved));
+    trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, false));
     trailer.extend(place_notes(resolved));
     trailer.extend(serving.start.not_applied());
@@ -801,6 +803,48 @@ fn request_notes(resolved: &crate::Resolved) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The lines of the report for the secrets the project names (issue
+/// 1185): each with its variable and where its value comes from, never
+/// the value, and one that has none as the error a start would give.
+fn secret_notes(resolved: &crate::Resolved) -> Vec<String> {
+    resolved
+        .secret_lines
+        .iter()
+        .map(|line| match line {
+            Ok(line) => format!("{line}."),
+            Err(error) => format!("error: {error}."),
+        })
+        .collect()
+}
+
+/// The lines of the report for the client classes that apply to the
+/// application (section 4.14): each class with what it matches on and
+/// the level that defines it, in the order they are tried, then each
+/// definition a level above replaced and each class a group or a rule
+/// names that nothing defines.
+fn class_notes(resolved: &crate::Resolved) -> Vec<String> {
+    let mut notes: Vec<String> = resolved
+        .classes
+        .classes
+        .iter()
+        .zip(&resolved.classes.sources)
+        .map(|((class, _), (_, by))| {
+            format!(
+                "client class {}: {} ({by}).",
+                class.name,
+                muru_controller::clients::describe(class)
+            )
+        })
+        .collect();
+
+    notes.extend(
+        crate::class_report(resolved)
+            .into_iter()
+            .map(|line| format!("{line}.")),
+    );
+    notes
 }
 
 /// The lines of the report for the caps on what the application asks
@@ -1129,6 +1173,8 @@ pub fn serve_settings(args: &crate::RunArgs, resolved: &crate::Resolved, serve: 
     trailer.extend(unwrapt_note(resolved));
     trailer.extend(static_notes(resolved));
     trailer.extend(request_notes(resolved));
+    trailer.extend(class_notes(resolved));
+    trailer.extend(secret_notes(resolved));
     trailer.extend(cap_notes(args, resolved, true));
     trailer.extend(place_notes(resolved));
 

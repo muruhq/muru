@@ -6,6 +6,8 @@ The keys of the files `muructl apply` reads, which say what the daemon serves: a
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/deployment.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-deployment)=
 ## Top level
 
@@ -32,6 +34,7 @@ An application's table and its releases.
 | --- | --- | --- | --- |
 | `access_log` | string | the `[logs]` table's | Which of the application's requests the access log writes, over the `[logs]` table's choice: `on`, `errors` or `off`. |
 | `access_log_exclude` | array of strings |  | Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names. |
+| `client_class` | array of tables, {ref}`[[client_class]] <config-deployment-client-class>` |  | Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes. |
 | `concurrency` | integer | the source's, else 1000 | Requests an ASGI worker's event loop takes at once, for every release, over the source's. |
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
@@ -49,6 +52,7 @@ An application's table and its releases.
 | `processes` | integer | the source's, else 1 | Worker processes for every release, over the source's. |
 | `release` | table of tables, {ref}`[app.NAME.release.ID] <config-deployment-app-name-release-id>` |  | Releases by identifier. |
 | `schedule` | array of tables, {ref}`[[app.NAME.schedule]] <config-deployment-app-name-schedule>` |  | Scheduled capacity. |
+| `secrets` | table of tables, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` |  | Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused. |
 | `service` | table of tables, {ref}`[app.NAME.service.NAME] <config-deployment-app-name-service-name>` |  | What this node changes of the services the application's releases declare, by the service's name: every release deployed after this is applied takes them over its own. |
 | `serving` | string | the one release an apply adds, else the one that serves | The release that serves the application's traffic, a declared one or one the daemon has. The other releases an apply adds are started held, and naming a release the daemon has promotes it. An apply that adds more than one release of the application needs it. |
 | `slow` | string | the `[logs]` table's | How slow one of the application's requests is to be written under `access_log = "errors"`. |
@@ -70,17 +74,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[app.NAME.env.NAME.secret] <config-deployment-app-name-env-name-secret>` | required | The store and key. |
-
-(config-deployment-app-name-env-name-secret)=
-## `[app.NAME.env.NAME.secret]`
-
-Which secret: a store declared in the daemon's file, and a key in it.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `key` | string | required | The key within the store. |
-| `store` | string | required | The store's name. |
+| `secret` | string or table, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-deployment-app-name-env-name-placevalue)=
 ## `[app.NAME.env.NAME]`
@@ -531,6 +525,18 @@ An `[[app.NAME.schedule]]` entry: capacity for a window, shorthand for an overla
 | `timezone` | string | the daemon's system time zone | The time zone of local times. |
 | `warm_up` | string |  | How long before each window the floor applies, such as 30m. |
 
+(config-deployment-app-name-secrets-name)=
+## `[app.NAME.secrets.NAME]`
+
+Which secret: a store declared in the daemon's file, and a key in it.
+
+The same keys apply at `[app.NAME.env.NAME.secret]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | string | required | The key within the store. |
+| `store` | string | required | The store's name. |
+
 (config-deployment-app-name-service-name)=
 ## `[app.NAME.service.NAME]`
 
@@ -566,6 +572,8 @@ The host's timeouts an application's table sets for its releases: those of a rel
 ## `[[client_class]]`
 
 A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+The same keys apply at `[[app.NAME.client_class]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

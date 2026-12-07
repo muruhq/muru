@@ -312,7 +312,9 @@ keep_releases = 5
 
 [app.shop.env]
 SHOP_DATABASE = "postgres://db/shop"
-STRIPE_KEY = { secret = "vault:stripe" }
+
+[app.shop.secrets]
+stripe_key = { store = "vault", key = "stripe" }
 
 [app.shop.places]
 datasets = "/srv/data/shop"
@@ -324,13 +326,15 @@ region = "eu"
 A deploy reads two things of it for the daemon:
 
 - the `deployment` key, which names the
-  [deployment](#deployments) the application belongs to (`default`
-  without one), under the rules an apply has: an application another
-  deployment owns is refused;
+  [deployment](#deployments) the application belongs to, under the
+  rules an apply has: an application another deployment owns is
+  refused. Without the key, and with no file, the application belongs
+  to [a deployment of its own name](#the-deployment-of-a-deployed-application);
 
 - the `[app.NAME]` table of the application being deployed: the
-  settings `muructl app set` takes, `env` with its secret references,
-  `places`, `vars`, `limits`, `user`, `group` and the rest of the
+  settings `muructl app set` takes, `env`, `secrets`, which binds each
+  [secret the project names](secrets.md#under-a-daemon) to a store and
+  key, `[[app.NAME.client_class]]`, `places`, `vars`, `limits`, `user`, `group` and the rest of the
   [application's table](#declaring-applications-in-files). A relative
   path is taken from the file's directory.
 
@@ -346,8 +350,8 @@ The file states the application's table in full, as an applied file
 does. A setting `muructl app set` made that the file leaves out is
 removed at the next deploy that reads the file, and `muructl app set`
 says so on an application whose last deploy read one. On an application
-a named deployment owns, `muructl app set` is refused: change the file
-and deploy.
+that applied files placed in a named deployment, `muructl app set` is
+refused: change the file and apply.
 
 `deploy --dry-run` names the file, lists what it would change of the
 application, and gives the file as the layer of each setting it sets:
@@ -355,6 +359,7 @@ application, and gives the file as the layer of each setting it sets:
 ```console
 $ muructl deploy --dry-run
 muru: plan (nothing changed): release shop@r4, shop.wsgi:application 4x8 from /srv/shop
+  shop: deployment shop (the deployment key of muru.deploy.toml)
   the application's table is read from /srv/shop/muru.deploy.toml
     set-places shop: datasets at /srv/data/shop
   processes = 4                         (muru.deploy.toml)
@@ -372,13 +377,85 @@ application's table, saying what to use:
 | --- | --- | --- |
 | A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
 | A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
-| Hosts, routes, upstreams, services, overlays, client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+| Hosts, routes, upstreams, services, overlays, top-level client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+
+The application's own [client classes](client-classes.md#under-the-daemon)
+are part of its table, so a deploy reads them:
+
+```toml
+# muru.deploy.toml
+[[app.shop.client_class]]
+name = "ai-crawler"
+user_agent_list = "lists/ai-crawlers.txt"
+```
+
+They class only the requests routed to `shop`, and each takes the place
+of the project's class of the same name. The list is taken from the
+file's directory and read again when it changes.
 
 `muructl deploy -f FILE` reads FILE in place of the source's
 `muru.deploy.toml`, and `muructl deploy --no-file` reads none, for a
 deploy from a checkout whose file is not the one wanted, such as a
 production deploy from a project whose file is for local use.
 `muructl apply` reads only the files `-f` names.
+
+### The deployment of a deployed application
+
+A deploy whose file has no `deployment` key, or that reads no file,
+puts the application in a deployment named for the application, and
+says so:
+
+```console
+$ cd ~/work/shop && muructl deploy
+muru: shop: deployment shop (automatic: the application's name)
+$ cd ~/work/blog && muructl deploy
+muru: blog: deployment blog (automatic: the application's name)
+$ muructl deployment list
+NAME     APPS   HOSTS ROUTES  OTHER
+blog     blog       0      0      0
+default             0      0      0
+shop     shop       0      0      0
+```
+
+- A `deployment` key in the file is used as it is, `deployment =
+  "default"` included.
+
+- An application a named deployment owns already stays there, so a
+  file given to `muructl apply` may declare the application while
+  `muructl deploy` makes its releases:
+  `muru: shop: deployment site (kept: site declares it)`. With a key
+  that names another deployment the deploy is refused.
+
+- An application in `default`, which `muructl app set` made before its
+  first deploy, moves: `muru: note: app shop moves from the deployment
+  default to shop`. One that an applied file declared in `default`
+  stays there.
+
+- An application joins a deployment of its name that exists already,
+  such as one whose file holds the project's hosts and routes.
+
+`muructl apply -f muru.deploy.toml` puts the same file in the same
+deployment (see [deployments](#deployments)).
+
+`muructl app set` works on an application whose deployment a deploy
+chose. A file given to `muructl apply` that declares the application
+under another `deployment` key takes it, and the plan notes the move.
+
+The application's name is what it is on the node, whichever directory
+it is deployed from. A deploy from another directory than the serving
+release's makes a release of the same application, and warns:
+
+```console
+$ cd ~/work/shop-feature && muructl deploy
+muru: warning: shop's serving release r7 came from /home/dev/work/shop; this deploy is from /home/dev/work/shop-feature, and makes a release of the same application
+muru: shop: deployment shop (kept)
+```
+
+`deploy --dry-run` prints the same warning. For a snapshot, the
+directory compared is the one the source was packed from. To run the
+second checkout beside the first, give it a name of its own: `muructl
+deploy shop-feature`, or `app = "shop-feature"` in that checkout's
+`[tool.muru]`.
 
 ### A snapshot of the source
 
@@ -980,7 +1057,10 @@ warning: shop@r2 was made serving by a command, not by applied files; this apply
 
 A node that serves unrelated things can keep each as a deployment of
 its own: a named set of applications, hosts, routes and the rest that
-is applied, pruned and removed together. A `deployment` key at the top
+is applied, pruned and removed together. A deployment groups objects
+and is not part of their names: every name is one object on the node,
+and [configuration](../how-it-works/configuration.md#names-and-deployments)
+sets out what that means for routes, files and checkouts. A `deployment` key at the top
 of a file names the one its tables belong to:
 
 ```toml
@@ -999,15 +1079,45 @@ app = "shop"
 
 Files with the same name are one deployment, and one apply may carry
 several: the files given are read a deployment at a time, and applied
-together. Files with no key belong to the deployment named `default`,
-and so does what commands make, so a node with one set of files, or
-none, names nothing.
+together.
+
+A file with no key belongs to a deployment by what it declares:
+
+| The file declares | Its deployment |
+| --- | --- |
+| exactly one application | the named deployment that owns the application already, else one named for the application. The file's hosts, routes and other tables go with it |
+| no application, or several | `default` |
+
+So a project's `muru.deploy.toml` with no key lands in the same
+deployment whether `muructl deploy` or `muructl apply -f` reads it,
+and two projects' files are two deployments. The apply that first
+gives a file's application a deployment of its name says so, and
+`apply --dry-run` says the deployment of every file and why:
+
+```console
+$ muructl apply -f ~/work/shop/muru.deploy.toml
+muru: applied
+  create-app      shop                     created
+muru: deployment shop (automatic: the file declares only the application shop)
+```
+
+A file that comes to declare a second application, or none, is
+`default`'s from then on, and its apply is refused while its objects
+belong to the first application's deployment. Give a file whose
+contents change in that way a `deployment` key.
+
+`default` always exists and holds what nothing else claims: the objects
+of files with no key that declare no application or several, and an
+application `muructl app set` made that has not been deployed. An
+application `muructl deploy` makes belongs to
+[a deployment of its own name](#the-deployment-of-a-deployed-application).
 
 ```console
 $ muructl deployment list
 NAME                     APPS                             HOSTS ROUTES  OTHER
 api                      api                                  0      1      0
-default                  landing                              0      0      0
+default                                                       1      0      0
+landing                  landing                              0      0      0
 shop                     shop                                 1      1      0
 ```
 
@@ -1019,7 +1129,7 @@ list`, `upstream list` and `overlay list` say whose each object is, and
 $ muructl app list
 APP                  DEPLOYMENT       CURRENT      PREVIOUS     USER
 api                  api              r1           -            -
-landing              default          r1           -            -
+landing              landing          r1           -            -
 shop                 shop             r1           -            -
 $ muructl route list --deployment api
 HOST             PATH                     DEPLOYMENT       TARGET
@@ -1032,23 +1142,55 @@ state it, with its `deployment` key at the top.
 - **Names are shared across the node.** A route in one deployment may
   send requests to an application in another, and may be on a host
   another declares. A deployment groups objects and is no part of their
-  names, so two deployments cannot each have an upstream named
-  `legacy`. Where several deployments define things of the same kind,
-  start each name with its deployment's: `backends-legacy`,
-  `backends-partner`.
+  names: it is not a namespace. Two deployments cannot each have an
+  upstream named `legacy`, or an application named `shop`. Where
+  several deployments define things of the same kind, start each name
+  with its deployment's: `backends-legacy`, `backends-partner`.
+
 - **Only its owner changes an object.** An apply that declares an
   object another named deployment owns is refused, naming that
-  deployment.
+  deployment:
+
+  ```console
+  $ muructl apply -f ~/work/blog/muru.deploy.toml
+  muru: nothing applied; the configuration has errors:
+    client_class ai-crawler belongs to the deployment shop, and an apply of the deployment blog does not change it
+  ```
+
 - **A named deployment takes an object from `default` by declaring
-  it**, which is how an application made by command moves to files.
-  The apply says `app landing moves from the deployment default to
-  site`.
-- **`--prune` reaches only the deployments the files name.** It removes
-  what they own and the files no longer declare, and leaves every other
-  deployment alone. `--prune=all` reaches every deployment, `default`
-  among them, so the files are the whole of what the daemon serves: a
-  deployment they do not mention is removed, and so is an application
-  made by command.
+  it**, and an application from the deployment of its own name that
+  `muructl deploy` chose for it, which is how an application made by
+  command moves to files. The apply says `app landing moves from the
+  deployment landing to site`.
+
+- **An object of `default` that another file declared is replaced with
+  a warning.** `default` is shared by every file with no key, so an
+  apply that changes an object there which another file declared last
+  says which file that was:
+
+  ```console
+  $ muructl apply -f /srv/site/limits.toml
+  muru: applied
+    update-client-class client_class ai-crawler  updated
+  muru: warning: client_class ai-crawler in the deployment default is replaced; the last apply that declared it was of /srv/site/classes.toml
+  ```
+
+- **`--prune` reaches only the deployments the files belong to.** It
+  removes what they own and the files no longer declare, and leaves
+  every other deployment alone. It is refused when `default` would
+  lose an object, with a list of what would go:
+
+  ```console
+  $ muructl apply -f hosts.toml --prune
+  muru: nothing applied; the configuration has errors:
+    --prune would remove from the deployment default: app landing, host legacy; give the file a deployment key, or say --prune=default
+  ```
+
+  `--prune=default` reaches `default` as well. `--prune=all` reaches
+  every deployment, so the files are the whole of what the daemon
+  serves: a deployment they do not mention is removed, and so is an
+  application made by command.
+
 - **Nothing is removed while another deployment names it.** A prune
   that would remove something an object of another deployment names is
   refused, naming both. That holds for everything one object names in
@@ -1111,18 +1253,18 @@ muru: no changes (7 objects as declared)
 ```
 
 `export NAME` writes what that deployment owns, with its key at the
-top; `default` is written without one. `--dir DIR` writes a file for
-each deployment into an empty directory, which applies back without
-changes. With no name and no directory, a daemon whose files name no
-deployment writes everything, and one with named deployments says to
-name one. `--app APP` writes one application with the routes that reach
-it and their hosts, and `--as NAME` puts `deployment = "NAME"` at the
-top, for moving an application made by command into files:
+top, `deployment = "default"` for `default`. `--dir DIR` writes a file
+for each deployment into an empty directory, which applies back without
+changes. With no name and no directory, a daemon with one deployment
+that holds anything writes it, and one with several says to name one.
+`--app APP` writes one application with the routes that reach it and
+their hosts, and `--as NAME` puts `deployment = "NAME"` at the top, for
+moving an application made by command into files:
 
 ```console
 $ muructl deployment export --app landing --as site > site.toml
 $ muructl apply -f site.toml
-muru: app landing moves from the deployment default to site
+muru: app landing moves from the deployment landing to site
 ```
 
 Client classes, rate limits and conditions the daemon's own file
@@ -1141,11 +1283,14 @@ in files either way, and a route may name an application no file
 declares.
 
 `muructl app set` and `muructl app unset` are refused on an application
-a named deployment owns, since that deployment's files state its
-settings: change `[app.NAME]` there and apply, or give the value to one
-release with `muructl deploy`. In `default` they work, and say when
-applied files wrote the settings last, since their next apply removes
-what they do not carry.
+that applied files placed in a named deployment, since those files
+state its settings: change `[app.NAME]` there and apply, or give the
+value to one release with `muructl deploy`. That includes a file with
+no key that declares the application alone. The commands work on an
+application in `default`, and on one whose deployment `muructl deploy`
+chose, and say when applied files or a deploy's file wrote the
+settings last, since the next apply or deploy removes what the file
+does not carry.
 
 `muructl deploy` on an application the files declare is for an
 emergency. It works, and says that the files do not have the release:
@@ -2133,6 +2278,9 @@ file again, checks it whole, and applies what changed:
 
 - the `[secrets.store.NAME]` tables, which the next release to start
   resolves its secrets from;
+
+- the `[secrets.default]` table, which binds the secrets of the next
+  release to be made;
 
 - the `[condition]` tables: a [condition](conditions.md) added starts
   being evaluated, one dropped stops, and one whose table changed starts

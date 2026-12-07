@@ -33,7 +33,7 @@ erDiagram
 
 | Object | Name form | Key fields | Mutable |
 | --- | --- | --- | --- |
-| Deployment | deployments/shop | the objects it owns: applications, hosts, routes, upstreams, overlays and its own classes, limits and conditions; `default` always exists (section 10.13) | Yes |
+| Deployment | deployments/shop | the objects it owns: applications, hosts, routes, upstreams, overlays and its own classes, limits and conditions; `default` always exists and holds what nothing else claims (section 10.13) | Yes |
 | Application | apps/shop | default interface and entrypoint, defaults for releases, reload policy, schedules, memory and timeout defaults | Yes |
 | Release | apps/shop/releases/r42 | source (directory, or image digest), interpreter request and resolved interpreter, environment, mounts, worker groups, source fingerprint, metadata (section 9.14) | No, except scale and limits applied live |
 | Mount | part of a release | path, interface (wsgi, asgi or grpc), entrypoint, internal flag, thread pool, concurrency and connection limits | Paths and limits live, entrypoints fixed |

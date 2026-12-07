@@ -6,6 +6,8 @@ The keys an application ships with: the `[tool.muru]` table of its `pyproject.to
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/project.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-project-tool-muru)=
 ## `[tool.muru]`
 
@@ -16,6 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `build` | table, {ref}`[tool.muru.build] <config-project-tool-muru-build>` |  | When and how the environment is built. |
 | `bytecode` | string | `"redirect"` | Where compiled bytecode goes under the daemon. `redirect`: A writable directory of the release's own under the state directory, so nothing lands in the source tree (the default). `source`: `__pycache__` beside the source, as Python does by default; what a release with precompiled bytecode uses. `off`: No bytecode is written. |
 | `cgi_local_redirect` | boolean | `false` | Treat a 200 response with a `Location` starting with `/` and no body as an internal redirect, the CGI convention. |
+| `client_class` | array of tables, {ref}`[[tool.muru.client_class]] <config-project-tool-muru-client-class>` |  | The application's own client classes: rules that name the class of a request to this application that the operator's rules left `default`, for its worker groups and its requests rules to match. A class of the same name in this mode's file for the application, or in the operator's, takes this one's place. A list file is taken from the project. |
 | `commands` | table of tables, {ref}`[tool.muru.commands.NAME] <config-project-tool-muru-commands-name>` |  | Commands the application declares, by name: run with the release on request, with inputs. |
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `entrypoint` | string |  | The application as module:callable. |
@@ -77,6 +80,26 @@ The `[tool.muru.build]` table: when and how the release's environment is built f
 | `source_builds` | boolean | `false` | Allow sdists to be built on the node. |
 | `when` | string | `auto`; `never` under `muructl run --allow-public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
 
+(config-project-tool-muru-client-class)=
+## `[[tool.muru.client_class]]`
+
+A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
+| `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
+| `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
+| `ja4_list` | string |  | A file of JA4 fingerprints, one a line, as for `user_agent_list`. |
+| `name` | string | required | The class's name, as logs, metrics, rate limits and applications see it. |
+| `user_agent` | array of strings |  | User-Agent substrings, compared without regard to case. |
+| `user_agent_list` | string |  | A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes. |
+| `user_agent_regex` | array of strings |  | Regular expressions matched against the User-Agent header. |
+| `verify` | string |  | `dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match. |
+| `verify_domains` | array of strings |  | The domains a verified name must be, or end in. |
+
 (config-project-tool-muru-commands-name)=
 ## `[tool.muru.commands.NAME]`
 
@@ -133,7 +156,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | The store and key. |
+| `secret` | string or table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-project-tool-muru-env-name-secret)=
 ## `[tool.muru.env.NAME.secret]`

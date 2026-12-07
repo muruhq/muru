@@ -483,6 +483,11 @@ message AppWorkers {
   bool sticky = 23;                     // section 9.4: replaced, and kept for the clients whose sticky cookie names it, which reaches it though no policy shares to it (issue 955)
   repeated RequestRule requests = 24;   // section 4.6: the release's rules for some of its requests, in the order written
   RequestLimits cap = 25;               // section 4.6: the operator's cap on what the application may ask, its limits; none when absent
+  // The application's own client classes (section 4.14, ADR 0123), in
+  // order: the rules of its table on this node, then its project's, less
+  // any whose name a rule above them has. They are tried for a request
+  // routed to the release that the node's rules left default.
+  repeated ClientClass client_classes = 26;
 }
 
 // Section 4.6: a rule of a release for some of its requests, which it

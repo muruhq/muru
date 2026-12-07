@@ -251,8 +251,8 @@ overlay, and the dashboard's overview says which overlay since when:
 
 ```console
 $ muructl app list
-APP                  CURRENT      PREVIOUS     USER
-shop                 r1           -            - [maintenance by overlay db-upgrade]
+APP                  DEPLOYMENT       CURRENT      PREVIOUS     USER
+shop                 shop             r1           -            - [maintenance by overlay db-upgrade]
 ```
 
 When the overlay ends, the application is as `muructl maintenance` left

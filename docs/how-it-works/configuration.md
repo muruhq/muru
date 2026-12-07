@@ -12,6 +12,63 @@ Muru's settings are of three kinds, each with its own place:
 flags, and no daemon configuration or deployments. The daemon uses all
 three.
 
+## What is the node's and what is an application's
+
+Every setting is either the node's, which the operator of the machine
+writes and every application meets, or one application's:
+
+| The node's | One application's |
+| --- | --- |
+| Listeners, limits, trusted proxies, logs | Entrypoint, worker groups, mounts, request rules, timeouts |
+| Hosts and routes | Places and named values: the project declares them, each mode binds them |
+| Secret stores | Secret names: the project names them, each mode binds them |
+| Client classes of the node, rate limits, conditions, overlays, upstreams | Client classes of the application |
+| | Releases, environment, worker counts |
+
+What a project names, it can define, for its own application. A
+project that names a client class in a worker group defines the class
+in `[[tool.muru.client_class]]`; one that needs a credential names a
+secret; one that needs a directory declares a place. Nothing a project
+defines reaches another application: two projects on one daemon may
+each define a class `ai-crawler` and name a secret `db_password`, and
+each has its own.
+
+## The layers in each mode
+
+One `pyproject.toml` runs under `muructl run`, `muructl serve` and a
+daemon. Each has a layer for the one application, which replaces or
+adds to what the project defines, by name, and above it the
+operator's:
+
+| | The project | One application, run this way | The operator |
+| --- | --- | --- | --- |
+| `muructl run` | `[tool.muru]`, `[tool.muru.run]` | `muru.local.toml` | Flags |
+| `muructl serve` | `[tool.muru]`, `[tool.muru.serve]` | `muru.serve.toml` | The serve file `--config` names, `MURU_SERVE_` variables, flags |
+| A daemon | `[tool.muru]` in the release's source | `[app.NAME]` in `muru.deploy.toml` or an applied file, `muructl app set` | The daemon's file, and the node's tables in applied files |
+
+Each column replaces the one to its left, a setting by its name.
+
+| What | The project | One application, run this way | The operator |
+| --- | --- | --- | --- |
+| [Places](../howto/places.md) and [named values](../howto/environment.md#named-values) | Declares each, with a default or none | Binds each: `[places]` and `[vars]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.places]` and `[app.NAME.vars]` | `--place` and `--var`; the daemon's `[places]` and `[vars]` |
+| [Client classes](../howto/client-classes.md#where-classes-are-defined) | Defines its own in `[[tool.muru.client_class]]` | Replaces or adds one: `[[client_class]]` in `muru.local.toml` or `muru.serve.toml`, `[[app.NAME.client_class]]` | Defines the node's: the serve file, the daemon's file, the top level of an applied file |
+| [Secrets](../howto/secrets.md#binding-a-name) | Names each | Binds each: `[secrets]` in `muru.local.toml` or `muru.serve.toml`, `[app.NAME.secrets]` | `--secret`; the serve file; the daemon's stores and `[secrets.default]` |
+
+The operator's client classes are matched first, before a request is
+routed, and are the only ones a route, a rate limit or an overlay may
+name. An application's own are tried after routing, for its own
+requests that the operator's left `default`. The operator decides what
+an application reaches: a project names a secret, and the operator's
+layer says which variable, file or store and key it is.
+
+Nothing is replaced or left out without a line that says so. A class
+or a secret that a higher layer replaces or binds is named as the
+application starts and by `muructl deploy`; a class that a group names
+and nothing defines is a warning; a secret with no value refuses the
+start. `--print-config`, `muructl deploy --dry-run` and `muructl
+release show` give the layer each setting, class and binding came
+from.
+
 ## Project settings
 
 Project settings live with the code, in the `[tool.muru]` table of
@@ -95,9 +152,9 @@ access_log = "errors"        # [run] in ./muru.local.toml
 ```
 
 `muructl serve` takes each from the first of its flags, a
-`MURU_SERVE_` variable such as `MURU_SERVE_PROCESSES`, the project's
-file (or the one `--config` names in its place) and the default, and
-also has `--print-config`.
+`MURU_SERVE_` variable such as `MURU_SERVE_PROCESSES`, the serve file
+`--config` names, `muru.serve.toml` in the image, the project's file
+and the default, and also has `--print-config`.
 
 [Settings for muructl run](../howto/run-settings.md) and
 [in a container](../howto/containers.md#settings) give the details.
@@ -143,11 +200,92 @@ An applied file is read when it is applied, by `muructl apply` or by
 `--apply` on `muructl daemon start`, and not watched after. A listener,
 a limit or another table of the daemon's own file in it is refused.
 
-Files say which deployment they belong to with a `deployment` key, and
-those without one, like everything commands make, belong to `default`.
-A deployment is applied and pruned as a unit, and `muructl deployment
+Files say which deployment they belong to with a `deployment` key. A
+deployment is applied and pruned as a unit, and `muructl deployment
 list` shows them. `muructl deployment show` prints the state as files
 would declare it.
+
+### Names and deployments
+
+A deployment is a group of objects that are applied, pruned and removed
+together. It is not part of their names. Every application, host,
+route, upstream, client class of the node and rate limit has one name
+on the node, whichever deployment it is in, and a route names an
+application by that name alone.
+
+A route in one deployment may send requests to an application in
+another:
+
+```toml
+# /srv/site/site.toml
+deployment = "site"
+
+[host.main]
+names = ["example.com"]
+
+[[route]]
+host = "main"
+path = "/shop"
+app = "shop"
+```
+
+```console
+$ cd /srv/shop && muructl deploy
+muru: shop: deployment shop (automatic: the application's name)
+$ muructl apply -f /srv/site/site.toml
+```
+
+The application `shop` is in the deployment `shop` and the route in
+`site`. Applying `site.toml` again, with `--prune` too, leaves the
+application alone, and deploying the shop leaves the route alone.
+
+A second file cannot declare the same name in another deployment:
+
+```toml
+# /srv/blog/blog.toml
+deployment = "blog"
+
+[app.shop]
+processes = 2
+```
+
+```text
+app shop belongs to the deployment shop, and an apply of the deployment blog does not change it
+```
+
+A second checkout that deploys `shop` makes releases of the same
+application, and says so:
+
+```console
+$ cd ~/other/shop && muructl deploy
+muru: warning: shop's serving release r4 came from /srv/shop; this deploy is from /home/me/other/shop, and makes a release of the same application
+```
+
+Two copies side by side need two names. A staging copy is deployed as
+`muructl deploy shop-staging`, and is an application of its own with
+its own settings, releases and data.
+
+### Which deployment owns what
+
+| Made by | Belongs to |
+| --- | --- |
+| A file with a `deployment` key | That deployment |
+| `muructl deploy`, when the application is new or in `default` | A deployment of the application's name |
+| `muructl deploy`, when a named deployment declares the application | That deployment still |
+| A file with no key that declares exactly one application | A deployment of the application's name, its hosts and routes with it |
+| A file with no key that declares no application, or several | `default` |
+| `muructl app set` on a name that has no application yet | `default`, until a deploy or a file claims it |
+
+`muructl deploy` and `muructl apply` of one `muru.deploy.toml`
+therefore agree, and each says which deployment it used.
+
+Only the deployment that owns an object changes or removes it.
+`muructl apply --prune` removes what the files no longer declare from
+the deployments the files belong to. It is refused when `default`
+would lose an object, with a list of what would go; `--prune=default`
+reaches `default`, and `--prune=all` every deployment. An apply that
+changes an object of `default` which another file declared last warns,
+naming that file.
 
 [Commands and files](../howto/commands-and-files.md) shows each way of
 working and what happens where they meet, and [applied
@@ -264,3 +402,105 @@ and the 413 or 504 page of a request a cap bounded names the cap.
 A route to an upstream or to static files has no application, so its
 `limits` are the values its requests have, lowered to the host's and
 the node's caps. [Timeouts](../howto/timeouts.md) covers each limit.
+
+## Scenarios
+
+### One project, three ways of running it
+
+```toml
+# pyproject.toml
+[tool.muru]
+entrypoint = "shop.wsgi:application"
+
+[[tool.muru.client_class]]
+name = "ai-crawler"
+user_agent = ["GPTBot", "ClaudeBot"]
+
+[tool.muru.groups.crawlers]
+match = { client_class = ["ai-crawler"] }
+processes = 1
+
+[tool.muru.env]
+DB_PASSWORD = { secret = "db_password" }
+```
+
+| Run by | The class | The secret |
+| --- | --- | --- |
+| `muructl run` | The project's | `DB_PASSWORD` from the shell or the `.env` file |
+| `muructl serve` in a container | The project's | `DB_PASSWORD` the platform sets from its own secret |
+| `muructl deploy` to your user daemon | The project's | The key `shop.db_password` of the store the daemon's `[secrets.default]` names |
+
+The file is the same in all three, and nothing outside the project is
+needed for the first two.
+
+### Two projects on one user daemon
+
+Both projects define a class `ai-crawler` and name a secret
+`db_password`, and each has a `muru.deploy.toml` of its own:
+
+```toml
+# ~/work/shop/muru.deploy.toml
+[app.shop.secrets]
+db_password = { store = "local", key = "shop-db" }
+```
+
+```toml
+# ~/work/blog/muru.deploy.toml
+[app.blog.secrets]
+db_password = { store = "local", key = "blog-db" }
+```
+
+`muructl deploy` in each directory makes the deployments `shop` and
+`blog`. A request for the shop is classed by the shop's `ai-crawler`
+and one for the blog by the blog's, each application reads its own
+key, and `muructl apply --prune` of one file never plans to remove the
+other's application.
+
+### An operator on a shared node
+
+The operator replaces one project's class and binds its secret to
+Vault, in a file the operator applies:
+
+```toml
+# /srv/site/shop.toml
+deployment = "shop"
+
+[[app.shop.client_class]]
+name = "ai-crawler"
+user_agent_list = "crawlers.txt"
+
+[app.shop.secrets]
+db_password = { store = "vault", key = "prod/shop/db" }
+```
+
+The project's file is unchanged. The next deploy says that the
+project's `ai-crawler` is replaced and where `db_password` is kept,
+and the application reads that key of the store and no other. A class
+the operator defines for the node, in the daemon's file, is matched
+before any application's and replaces an application's class of the
+same name, which the deploy says too.
+
+### Hosts and routes in a file, releases by command
+
+```toml
+# /srv/site/site.toml
+deployment = "site"
+
+[host.main]
+names = ["example.com"]
+
+[[route]]
+host = "main"
+app = "shop"
+
+[[route]]
+host = "main"
+path = "/blog"
+app = "blog"
+```
+
+The file is applied when the hosts or routes change. `muructl deploy`
+in each project keeps making releases of `shop` and `blog`, each in the
+deployment of its own name, and the routes follow whichever release
+serves. [Commands and files](../howto/commands-and-files.md#hosts-and-routes-in-files-the-application-by-command)
+shows the same in full.

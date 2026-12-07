@@ -420,7 +420,9 @@ impl Change {
 pub struct Plan {
     /// Validation failures; with any, nothing is applied.
     pub errors: Vec<String>,
-    /// What the daemon takes no action on.
+    /// What the daemon takes no action on, and what the apply replaces
+    /// that another file declared: an object of `default` whose last
+    /// apply was of another file (ADR 0123).
     pub warnings: Vec<String>,
     /// The changes, in the order they are carried out.
     pub changes: Vec<Change>,
@@ -432,6 +434,9 @@ pub struct Plan {
     /// The deployment of each object the files declare (ADR 0080), which
     /// is recorded once the apply has been carried out.
     pub owners: crate::deployments::Owners,
+    /// The file that declares each object of `default` (ADR 0123), which
+    /// is recorded with the owners.
+    pub files: BTreeMap<(crate::deployments::Kind, String), String>,
     /// What the apply does besides its changes, said in its report: an
     /// object that moves from `default` to a named deployment.
     pub notes: Vec<String>,
@@ -721,18 +726,27 @@ pub fn plan(
     defined: &Defined,
     provisioning: &crate::provision::Provisioning,
 ) -> Plan {
-    let declared = match crate::deployments::fold(vec![document.clone()]) {
-        Ok(declared) => declared,
-        Err(error) => {
-            return Plan {
-                errors: vec![error],
-                ..Plan::default()
-            };
-        }
+    // One document with no file to name is `default`'s, whatever it
+    // declares, and a prune of it reaches `default`.
+
+    let declared = match &document.deployment {
+        None => crate::deployments::Declared::of_default(document.clone()),
+        Some(_) => match crate::deployments::fold(
+            vec![(document.clone(), String::new())],
+            &crate::deployments::stored(store),
+        ) {
+            Ok(declared) => declared,
+            Err(error) => {
+                return Plan {
+                    errors: vec![error],
+                    ..Plan::default()
+                };
+            }
+        },
     };
 
     let prune = if prune {
-        crate::deployments::Prune::Files
+        crate::deployments::Prune::Default
     } else {
         crate::deployments::Prune::No
     };
@@ -775,6 +789,7 @@ pub fn plan_declared_with(
     let document = &declared.document;
     let mut plan = Plan {
         owners: declared.owners.clone(),
+        files: declared.files.clone(),
         ..Plan::default()
     };
 
@@ -786,12 +801,31 @@ pub fn plan_declared_with(
     let owned = crate::deployments::stored(store);
     let there = crate::deployments::stored_objects(store);
 
+    // ADR 0123: the deployment muructl deploy named for an application
+    // holds it only until a file claims it, as `default` does.
+
     for ((kind, key), owner) in &declared.owners {
         match owned.get(&(*kind, key.clone())) {
+            Some(other)
+                if other != owner
+                    && *kind == crate::deployments::Kind::App
+                    && other == key
+                    && store.deployed(key).unwrap_or(false) =>
+            {
+                plan.notes.push(format!(
+                    "app {key} moves from the deployment {other} to {owner}"
+                ));
+            }
             Some(other) if other != owner => plan.errors.push(format!(
                 "{} {key} belongs to the deployment {other}, and an apply of the deployment \
-                 {owner} does not change it",
-                kind.as_str()
+                 {owner} does not change it{}",
+                kind.as_str(),
+                if owner == crate::deployments::DEFAULT {
+                    "; a file with no deployment key is default's unless it declares exactly \
+                     one application, so give the file a deployment key"
+                } else {
+                    ""
+                }
             )),
             None if owner != crate::deployments::DEFAULT
                 && there.contains(&(*kind, key.clone())) =>
@@ -829,13 +863,29 @@ pub fn plan_declared_with(
     let reach = |kind: crate::deployments::Kind, key: &str| {
         prune == crate::deployments::Prune::All
             || declared.named.contains(
-                owned
-                    .get(&(kind, key.to_owned()))
+                crate::deployments::owner_in(&owned, kind, key)
                     .map_or(crate::deployments::DEFAULT, String::as_str),
             )
     };
     let stays = |kind: crate::deployments::Kind, key: &str| !prune.any() || !reach(kind, key);
     let defined = &defined.with_applied(store, document, &stays);
+
+    // ADR 0123: a limit acts before a request has an application, so a
+    // class only applications define is none it can name. One that
+    // nothing defines is taken, as it has been.
+
+    for (name, limit) in &document.rate_limit {
+        let scoped = unknown_classes(limit.matches.as_ref(), defined)
+            .into_iter()
+            .find(|class| defined.scoped_classes.contains_key(class));
+
+        if let Some(class) = scoped {
+            plan.errors.push(format!(
+                "rate_limit {name}: {}",
+                defined.no_class(&class, "a rate limit")
+            ));
+        }
+    }
 
     let mut promotions = Vec::new();
     let route_apps: BTreeMap<String, String> = document
@@ -876,19 +926,46 @@ pub fn plan_declared_with(
             provisioning,
         ));
 
-        // Section 4.14: a worker group's classes are the daemon's.
+        // Section 4.14 (ADR 0123): the classes a new release's groups
+        // and requests rules name are the node's, its application's
+        // table's or its project's. One that none defines is a warning,
+        // and a definition a level above replaces is a note.
 
-        for (id, release) in &app.release {
-            for (group, table) in &release.groups {
-                let classes = table
-                    .matches
-                    .as_ref()
-                    .map_or(&[][..], |matches| &matches.client_class[..]);
+        let made: Vec<(String, Box<ReleaseSpec>)> = plan
+            .changes
+            .iter()
+            .filter_map(|change| match &change.action {
+                Action::Deploy { app, id, spec, .. } if app == name => {
+                    Some((id.clone(), spec.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
-                for class in unknown_among(classes, defined) {
-                    plan.errors.push(format!(
-                        "{name}@{id}: worker group {group}: no client class named {class}"
-                    ));
+        for (id, spec) in made {
+            let layered = crate::clients::of_app(
+                name,
+                &app.client_class,
+                &spec.client_classes,
+                &spec.source,
+                &defined.client_classes,
+            );
+            let groups: Vec<(String, Vec<String>)> = spec
+                .groups
+                .iter()
+                .map(|group| (group.name.clone(), group.client_class.clone()))
+                .collect();
+
+            for line in crate::clients::undefined(&groups, &spec.requests, &|class| {
+                defined.client_classes.iter().any(|name| name == class)
+                    || layered.names().any(|name| name == class)
+            }) {
+                plan.warnings.push(format!("{name}@{id}: {line}"));
+            }
+
+            for line in layered.replaced {
+                if !plan.notes.contains(&line) {
+                    plan.notes.push(line);
                 }
             }
         }
@@ -904,7 +981,53 @@ pub fn plan_declared_with(
     plan_budget(document, defined, &mut plan);
 
     if prune.any() {
+        let before = plan.changes.len();
         plan_removals(store, document, &reach, &mut plan);
+
+        // ADR 0123: `default` is shared by files that know nothing of
+        // each other and by what commands made, so a prune reaches it
+        // only when asked to by name. A release of an application the
+        // files declare is the files' own to remove.
+
+        let lost: Vec<String> = plan.changes[before..]
+            .iter()
+            .filter_map(|change| removed_object(&change.action))
+            .filter(|(kind, key)| crate::deployments::owner_in(&owned, *kind, key).is_none())
+            .map(|(kind, key)| format!("{} {key}", kind.as_str()))
+            .collect();
+
+        if prune == crate::deployments::Prune::Files && !lost.is_empty() {
+            plan.errors.push(format!(
+                "--prune would remove from the deployment default: {}; give the file a \
+                 deployment key, or say --prune=default",
+                lost.join(", ")
+            ));
+        }
+    }
+
+    // ADR 0123: an object of `default` that another file declared last,
+    // and that this apply changes, is replaced with a warning that names
+    // that file.
+
+    let last = store.declared_files().unwrap_or_default();
+
+    for (object, file) in &declared.files {
+        let (kind, key) = object;
+
+        if let Some(other) = last.get(object)
+            && other != file
+            && !owned.contains_key(object)
+            && plan
+                .changes
+                .iter()
+                .any(|change| put_object(&change.action).is_some_and(|put| put == *object))
+        {
+            plan.warnings.push(format!(
+                "{} {key} in the deployment default is replaced; the last apply that \
+                 declared it was of {other}",
+                kind.as_str()
+            ));
+        }
     }
 
     // ADR 0080: nothing that stays may name something this apply
@@ -918,6 +1041,57 @@ pub fn plan_declared_with(
     }
 
     plan
+}
+
+/// The object a planned removal takes away whole, by kind and name;
+/// none for any other change, the removal of one release among them.
+fn removed_object(action: &Action) -> Option<(crate::deployments::Kind, String)> {
+    use crate::deployments::Kind;
+
+    Some(match action {
+        Action::RemoveApp { app } => (Kind::App, app.clone()),
+        Action::RemoveHost { name } => (Kind::Host, name.clone()),
+        Action::RemoveRoute { host, path } => {
+            (Kind::Route, crate::deployments::route_key(host, path))
+        }
+        Action::RemoveUpstream { name } => (Kind::Upstream, name.clone()),
+        Action::RemoveService { name } => (Kind::Service, name.clone()),
+        Action::RemoveOverlay { name } => (Kind::Overlay, name.clone()),
+        Action::RemoveCondition { name } => (Kind::Condition, name.clone()),
+        Action::RemoveClientClass { name } => (Kind::ClientClass, name.clone()),
+        Action::RemoveRateLimit { name } => (Kind::RateLimit, name.clone()),
+        _ => return None,
+    })
+}
+
+/// The object a planned change writes, by kind and name: an application
+/// for a change to its settings or releases. None for a removal.
+fn put_object(action: &Action) -> Option<(crate::deployments::Kind, String)> {
+    use crate::deployments::Kind;
+
+    Some(match action {
+        Action::SetAppIdentity { app, .. }
+        | Action::SetAppPriority { app, .. }
+        | Action::SetAppData { app, .. }
+        | Action::SetAppPlaces { app, .. }
+        | Action::SetAppVars { app, .. }
+        | Action::SetAppAccessLog { app, .. }
+        | Action::SetAppSettings { app, .. }
+        | Action::Deploy { app, .. }
+        | Action::Promote { app, .. } => (Kind::App, app.clone()),
+        Action::PutHost { name, .. } => (Kind::Host, name.clone()),
+        Action::PutRoute { route, .. } => (
+            Kind::Route,
+            crate::deployments::route_key(&route.host, &route.key()),
+        ),
+        Action::PutUpstream { name, .. } => (Kind::Upstream, name.clone()),
+        Action::PutService { name, .. } => (Kind::Service, name.clone()),
+        Action::PutOverlay { name, .. } => (Kind::Overlay, name.clone()),
+        Action::PutCondition { name, .. } => (Kind::Condition, name.clone()),
+        Action::PutClientClass { class, .. } => (Kind::ClientClass, class.name.clone()),
+        Action::PutRateLimit { name, .. } => (Kind::RateLimit, name.clone()),
+        _ => return None,
+    })
 }
 
 /// How an apply runs: whether it prunes, and whether it holds every
@@ -1657,6 +1831,10 @@ pub struct Defined {
     pub rate_limits: Vec<String>,
     /// The classes of the `[[client_class]]` rules.
     pub client_classes: Vec<String>,
+    /// The classes applications define for themselves (ADR 0123), each
+    /// with the applications that do: no names of the node, which a
+    /// route, a rate limit or an overlay therefore cannot use.
+    pub scoped_classes: BTreeMap<String, BTreeSet<String>>,
     /// The `[condition.NAME]` tables (section 9.10).
     pub conditions: BTreeMap<String, muru_config::Condition>,
     /// The node's budget and what its releases hold.
@@ -1703,6 +1881,16 @@ pub fn refuse_project_services(
 }
 
 impl Defined {
+    /// Why `what` (`a route`) cannot name `class`, which the node does
+    /// not define: applications define it for themselves, or nothing
+    /// does.
+    fn no_class(&self, class: &str, what: &str) -> String {
+        match self.scoped_classes.get(class) {
+            Some(apps) => crate::clients::scoped_refusal(class, apps, what),
+            None => format!("no client class named {class}"),
+        }
+    }
+
     /// These names with the classes and limits of applied files: those
     /// `document` declares and, without `prune`, those recorded.
     fn with_applied(
@@ -1716,6 +1904,17 @@ impl Defined {
         let mut all = self.clone();
         all.client_classes
             .extend(document.client_class.iter().map(|class| class.name.clone()));
+        all.scoped_classes = crate::clients::scoped_names(store);
+
+        for (name, app) in &document.app {
+            for class in &app.client_class {
+                all.scoped_classes
+                    .entry(class.name.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+
         all.rate_limits.extend(document.rate_limit.keys().cloned());
 
         for (name, condition) in &document.condition {
@@ -1872,7 +2071,7 @@ fn plan_clients(store: &Store, document: &Document, file: &Defined, prune: bool,
 }
 
 /// What a class's rule matches on, as a phrase.
-fn describe_class(class: &ClientClass) -> String {
+pub(crate) fn describe_class(class: &ClientClass) -> String {
     let inputs = [
         ("user_agent", !class.user_agent.is_empty()),
         ("user_agent_regex", !class.user_agent_regex.is_empty()),
@@ -2488,8 +2687,10 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             .chain(unknown_classes(Some(&named), defined))
         {
             plan.errors.push(format!(
-                "route {} {}: no client class named {class}",
-                route.host, route.path
+                "route {} {}: {}",
+                route.host,
+                route.path,
+                defined.no_class(&class, "a route")
             ));
             valid = false;
         }
@@ -3027,7 +3228,8 @@ fn plan_overlays(
             for class in change.client_routes.iter().flat_map(BTreeMap::keys) {
                 if class != "default" && !defined.client_classes.contains(class) {
                     errors.push(format!(
-                        "overlay {name}: routes.{route}.client_routes: no client class named {class}"
+                        "overlay {name}: routes.{route}.client_routes: {}",
+                        defined.no_class(class, "an overlay")
                     ));
                 }
             }
@@ -5031,6 +5233,20 @@ fn resolve_settings(
     let requests = tables.requests.unwrap_or(&table.requests).to_vec();
     crate::requests::messages(&requests)?;
 
+    // Section 4.14: the project's own client classes, with their lists
+    // read from the source, so that one that cannot be read refuses the
+    // release and not a snapshot later.
+
+    let client_classes = table.client_class.clone();
+    muru_config::check_client_classes(&client_classes)?;
+    crate::clients::ClientPolicies::scoped(
+        client_classes
+            .iter()
+            .map(|class| (class.clone(), source.clone()))
+            .collect(),
+    )
+    .map_err(|error| format!("[[tool.muru.client_class]] {error}"))?;
+
     // Section 7.6 and 7.7: the host's own timeouts and recycling, from
     // the request, else the table, else the defaults of appendix C.
 
@@ -5376,6 +5592,7 @@ fn resolve_settings(
     Ok(ReleaseSpec {
         metadata: BTreeMap::new(),
         stored: None,
+        secrets: BTreeMap::new(),
         places: table.places.clone(),
         vars: table.vars.clone(),
         limits: crate::model::ServedLimits::from_settings(&served),
@@ -5409,6 +5626,7 @@ fn resolve_settings(
         mounts: resolved_mounts,
         static_dirs,
         requests,
+        client_classes,
         accel_redirect,
         cgi_local_redirect,
         sendfile_roots,
@@ -7175,6 +7393,8 @@ fn resolve_http_spec(
         metadata: BTreeMap::new(),
         stored: None,
         requests,
+        client_classes: Vec::new(),
+        secrets: BTreeMap::new(),
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
         limits: tables
@@ -7661,10 +7881,6 @@ pub fn env_spec_from_table(
         }
         muru_config::EnvValue::Template(value) => EnvSpec::templated(scope, name, &value.template)?,
         muru_config::EnvValue::Secret(secret) => {
-            if secret.secret.store.is_empty() || secret.secret.key.is_empty() {
-                return Err(format!("env {name}: a secret needs a store and a key"));
-            }
-
             let as_file = match secret.deliver.as_deref() {
                 None | Some("env") => false,
                 Some("file") => true,
@@ -7673,12 +7889,31 @@ pub fn env_spec_from_table(
                 }
             };
 
-            EnvSpec {
-                value: None,
-                secret_store: Some(secret.secret.store.clone()),
-                secret_key: Some(secret.secret.key.clone()),
-                as_file,
-                ..EnvSpec::plain(name, "")
+            match &secret.secret {
+                muru_config::SecretSource::Named(secret) => {
+                    muru_config::check_secret_name(secret)
+                        .map_err(|error| format!("env {name}: {error}"))?;
+
+                    EnvSpec {
+                        value: None,
+                        secret_name: Some(secret.clone()),
+                        as_file,
+                        ..EnvSpec::plain(name, "")
+                    }
+                }
+                muru_config::SecretSource::Stored(stored) => {
+                    if stored.store.is_empty() || stored.key.is_empty() {
+                        return Err(format!("env {name}: a secret needs a store and a key"));
+                    }
+
+                    EnvSpec {
+                        value: None,
+                        secret_store: Some(stored.store.clone()),
+                        secret_key: Some(stored.key.clone()),
+                        as_file,
+                        ..EnvSpec::plain(name, "")
+                    }
+                }
             }
         }
     })
@@ -7695,6 +7930,7 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         app: app.to_owned(),
         source: source.to_owned(),
         planned_source: String::new(),
+        packed_from: String::new(),
         stored_source: table
             .source
             .as_ref()
@@ -7871,13 +8107,25 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
                     value: text.clone(),
                     ..Default::default()
                 },
-                muru_config::EnvValue::Secret(secret) => pb::EnvEntry {
-                    name: name.clone(),
-                    secret_store: secret.secret.store.clone(),
-                    secret_key: secret.secret.key.clone(),
-                    as_file: secret.deliver.as_deref() == Some("file"),
-                    ..Default::default()
-                },
+                muru_config::EnvValue::Secret(secret) => {
+                    let as_file = secret.deliver.as_deref() == Some("file");
+
+                    match &secret.secret {
+                        muru_config::SecretSource::Named(secret) => pb::EnvEntry {
+                            name: name.clone(),
+                            secret: secret.clone(),
+                            as_file,
+                            ..Default::default()
+                        },
+                        muru_config::SecretSource::Stored(stored) => pb::EnvEntry {
+                            name: name.clone(),
+                            secret_store: stored.store.clone(),
+                            secret_key: stored.key.clone(),
+                            as_file,
+                            ..Default::default()
+                        },
+                    }
+                }
                 muru_config::EnvValue::Place(value) => pb::EnvEntry {
                     name: name.clone(),
                     place: value.place.clone(),
@@ -8183,14 +8431,20 @@ pub(crate) fn env_table_from(env: &[EnvSpec]) -> BTreeMap<String, muru_config::E
                 );
             }
 
-            let value = match (&entry.secret_store, &entry.secret_key) {
-                (Some(store), Some(key)) => {
+            let deliver = entry.as_file.then(|| "file".to_owned());
+
+            let value = match (&entry.secret_name, &entry.secret_store, &entry.secret_key) {
+                (Some(secret), _, _) => muru_config::EnvValue::Secret(muru_config::SecretValue {
+                    secret: muru_config::SecretSource::Named(secret.clone()),
+                    deliver,
+                }),
+                (None, Some(store), Some(key)) => {
                     muru_config::EnvValue::Secret(muru_config::SecretValue {
-                        secret: muru_config::SecretRef {
+                        secret: muru_config::SecretSource::Stored(muru_config::SecretRef {
                             store: store.clone(),
                             key: key.clone(),
-                        },
-                        deliver: entry.as_file.then(|| "file".to_owned()),
+                        }),
+                        deliver,
                     })
                 }
                 _ => muru_config::EnvValue::Plain(entry.value.clone().unwrap_or_default()),
@@ -10868,6 +11122,140 @@ mod tests {
             ]
         );
         assert!(plan.errors.is_empty());
+    }
+
+    #[test]
+    fn files_with_no_key_are_kept_apart_and_default_is_pruned_only_by_name() {
+        use crate::deployments::{Kind, Prune, fold, stored};
+
+        let store = Store::in_memory().unwrap();
+        let class = |agents: &str| {
+            format!("[[client_class]]\nname = 'ai-crawler'\nuser_agent = [{agents}]\n")
+        };
+        let plan_of = |files: &[(&str, &str)], prune: Prune| {
+            let documents = files
+                .iter()
+                .map(|(text, path)| (Document::parse(text).unwrap(), (*path).to_owned()))
+                .collect();
+            let declared = fold(documents, &stored(&store)).unwrap();
+            plan_declared(
+                &store,
+                &declared,
+                prune,
+                false,
+                &Defined::default(),
+                &crate::provision::Provisioning::off(),
+            )
+        };
+        let record = |plan: &Plan| {
+            assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+            commit(&store, &plan.changes).unwrap();
+            store.set_owners(&plan.owners, &plan.files).unwrap();
+        };
+
+        // Two projects' files with no key, each with its application and
+        // a class of the same name: the first is the deployment shop, and
+        // the second, the deployment blog, may not change shop's class.
+
+        let shop = format!("[app.shop]\n{}", class("'GPTBot'"));
+        let blog = format!("[app.blog]\n{}", class("'GPTBot', 'ClaudeBot'"));
+        let first = plan_of(&[(&shop, "/work/shop/muru.deploy.toml")], Prune::No);
+        record(&first);
+        assert_eq!(
+            stored(&store).get(&(Kind::ClientClass, "ai-crawler".to_owned())),
+            Some(&"shop".to_owned())
+        );
+
+        let second = plan_of(&[(&blog, "/work/blog/muru.deploy.toml")], Prune::Files);
+        assert_eq!(
+            second.errors,
+            [
+                "client_class ai-crawler belongs to the deployment shop, and an apply of the \
+              deployment blog does not change it"
+            ]
+        );
+
+        // A prune from blog's file reaches the deployment blog alone.
+
+        let pruned = plan_of(
+            &[("[app.blog]\n", "/work/blog/muru.deploy.toml")],
+            Prune::Files,
+        );
+        record(&pruned);
+        assert!(
+            pruned
+                .changes
+                .iter()
+                .all(|change| !change.action.name().starts_with("remove")),
+            "{:?}",
+            pruned.changes
+        );
+
+        // A file with no key and no application is default's. Another
+        // file that changes what it declared is warned of, naming it.
+
+        let hosts = "[host.main]\nnames = ['example.com']\n";
+        record(&plan_of(&[(hosts, "/srv/site/hosts.toml")], Prune::No));
+        assert_eq!(
+            store
+                .declared_files()
+                .unwrap()
+                .get(&(Kind::Host, "main".to_owned())),
+            Some(&"/srv/site/hosts.toml".to_owned())
+        );
+        assert!(
+            plan_of(&[(hosts, "/srv/site/hosts.toml")], Prune::No)
+                .warnings
+                .is_empty()
+        );
+        assert!(
+            plan_of(&[(hosts, "/srv/other/hosts.toml")], Prune::No)
+                .warnings
+                .is_empty()
+        );
+
+        let other = "[host.main]\nnames = ['example.org']\n";
+        let replaced = plan_of(&[(other, "/srv/other/hosts.toml")], Prune::No);
+        assert_eq!(
+            replaced.warnings,
+            [
+                "host main in the deployment default is replaced; the last apply that declared it \
+              was of /srv/site/hosts.toml"
+            ]
+        );
+        record(&replaced);
+        assert!(
+            plan_of(&[(other, "/srv/other/hosts.toml")], Prune::No)
+                .warnings
+                .is_empty()
+        );
+
+        // A prune that would take something from default is refused
+        // unless it names default.
+
+        let legacy = "[host.legacy]\nnames = ['legacy.example.com']\n";
+        let refused = plan_of(&[(legacy, "/srv/site/legacy.toml")], Prune::Files);
+        assert_eq!(
+            refused.errors,
+            [
+                "--prune would remove from the deployment default: host main; give the file a \
+              deployment key, or say --prune=default"
+            ]
+        );
+
+        let asked = plan_of(&[(legacy, "/srv/site/legacy.toml")], Prune::Default);
+        assert!(asked.errors.is_empty(), "{:?}", asked.errors);
+        assert!(asked.changes.iter().any(|change| {
+            change.action.name() == "remove-host" && change.subject() == "host main"
+        }));
+        assert!(
+            asked
+                .changes
+                .iter()
+                .all(|change| change.subject() != "shop"),
+            "{:?}",
+            asked.changes
+        );
     }
 
     #[test]

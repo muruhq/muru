@@ -162,7 +162,15 @@ def test_the_responding_to_traffic_tutorial(tmp_path: Path) -> None:
             in warned
         ), warned
         applied = text(daemon, "apply", "-f", str(project / "snapshot.toml"))
-        assert "warning" not in applied, applied
+        assert "takes shop's ai-crawler requests away" not in applied, applied
+
+        # Issue 1222: the overlay is default's and respond.toml declared
+        # it last, which the apply of another file says.
+
+        assert (
+            "muru: warning: overlay crawler-response in the deployment default is replaced; "
+            f"the last apply that declared it was of {(project / 'respond.toml').resolve()}"
+        ) in applied, applied
         running = load(60)
         wait_for(
             lambda: "active (condition) condition crawler-surge, latched, resolved" in overlays()

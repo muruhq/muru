@@ -16,6 +16,13 @@
           },
           "type": "array"
         },
+        "client_class": {
+          "description": "Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes.",
+          "items": {
+            "$ref": "#/$defs/ClientClass"
+          },
+          "type": "array"
+        },
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once, for every release, over the source's.",
           "format": "uint",
@@ -120,6 +127,13 @@
             "$ref": "#/$defs/CapacitySchedule"
           },
           "type": "array"
+        },
+        "secrets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "description": "Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused.",
+          "type": "object"
         },
         "service": {
           "additionalProperties": {
@@ -2927,6 +2941,19 @@
       ],
       "type": "object"
     },
+    "SecretSource": {
+      "anyOf": [
+        {
+          "description": "The secret's name.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/SecretRef",
+          "description": "A store and a key in it."
+        }
+      ],
+      "description": "Which secret an `env` value is: the name a project gives it, which each mode binds, or a store and key, which only an operator's file may write."
+    },
     "SecretValue": {
       "additionalProperties": false,
       "description": "A secret reference in an `[env]` table.",
@@ -2937,8 +2964,8 @@
           "type": "string"
         },
         "secret": {
-          "$ref": "#/$defs/SecretRef",
-          "description": "The store and key."
+          "$ref": "#/$defs/SecretSource",
+          "description": "Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`."
         }
       },
       "required": [

@@ -177,8 +177,14 @@ def test_rollback_restores_the_previous_release(daemon: Daemon) -> None:
         {"release": "shop@second", "state": "retained", "serving": ""},
         {"release": "shop@r1", "state": "ready", "serving": "yes"},
     ]
-    assert "APP                  CURRENT      PREVIOUS" in daemon.muructl("app", "list").stdout
-    assert "shop                 r1           second" in daemon.muructl("app", "list").stdout
+    assert (
+        "APP                  DEPLOYMENT       CURRENT      PREVIOUS"
+        in daemon.muructl("app", "list").stdout
+    )
+    assert (
+        "shop                 shop             r1           second"
+        in daemon.muructl("app", "list").stdout
+    )
 
 
 def test_rollback_without_a_previous_release_is_refused(daemon: Daemon) -> None:

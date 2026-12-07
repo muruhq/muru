@@ -337,6 +337,10 @@ pub struct Selection {
     pub sendfile: Arc<Sendfile>,
     /// Maintenance mode, when the application is in it (section 4.12).
     pub maintenance: Option<Arc<Maintenance>>,
+    /// The class one of the application's own rules gave the request
+    /// (section 4.14), which the node's rules had left `default`; none
+    /// when the class is the node's.
+    pub client_class: Option<Arc<str>>,
     /// The upstream that takes the request instead of workers (section
     /// 4.13); `pool` is then empty.
     pub upstream: Option<Arc<Upstream>>,
@@ -421,6 +425,12 @@ pub struct Client<'a> {
     pub virtual_host: Option<&'a str>,
     /// The request's method, which a worker group may be for.
     pub method: &'a str,
+    /// The JA4 fingerprint of the client's own TLS connection, which an
+    /// application's client classes may match (section 4.14).
+    pub ja4: Option<&'a str>,
+    /// Confirms the names of the addresses an application's client
+    /// classes verify; without it the application's rules are not tried.
+    pub verifier: Option<&'a Arc<crate::classify::Verifier>>,
 }
 
 /// An application's releases that may take requests: the serving one,
@@ -659,6 +669,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         redirects: RedirectFlags::default(),
         sendfile: upstream.sendfile(),
         maintenance: None,
+        client_class: None,
         upstream: Some(Arc::clone(upstream)),
         grpc_web: Arc::default(),
         static_path: None,
@@ -919,6 +930,8 @@ pub struct AppPools {
     cap: crate::RequestLimits,
     /// The release's rules for some of its requests (section 4.6).
     rules: Arc<crate::rules::Rules>,
+    /// The application's own client classes (section 4.14).
+    classes: Arc<crate::classify::Scoped>,
     /// Section 4.22: the release's secret, which a preview of it must
     /// carry; none on an edge that takes no previews.
     preview_secret: Option<Arc<str>>,
@@ -1066,6 +1079,7 @@ impl AppPools {
             limits: crate::RequestLimits::default(),
             cap: crate::RequestLimits::default(),
             rules: Arc::default(),
+            classes: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1089,6 +1103,7 @@ impl AppPools {
             limits: crate::RequestLimits::default(),
             cap: crate::RequestLimits::default(),
             rules: Arc::default(),
+            classes: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1222,6 +1237,26 @@ impl AppPools {
         self
     }
 
+    /// The same pools with the application's own client classes
+    /// (section 4.14).
+    pub fn with_classes(mut self, classes: Arc<crate::classify::Scoped>) -> Self {
+        self.classes = classes;
+        self
+    }
+
+    /// The class the application's own rules give a request the node's
+    /// rules left `default`; none when the node classed it, the
+    /// application has no rules, or none of them matches.
+    fn own_class(&self, client: &Client<'_>) -> Option<Arc<str>> {
+        if client.client_class != "default" {
+            return None;
+        }
+
+        let rules = self.classes.current()?;
+        let class = rules.classify(client.peer, client.headers, client.ja4, client.verifier?);
+        (&*class != "default").then_some(class)
+    }
+
     /// The same pools with the release's rules for some of its
     /// requests (section 4.6), which a rule the edge cannot read
     /// refuses.
@@ -1260,6 +1295,16 @@ impl AppPools {
         client: &Client<'_>,
         origin: Option<&Origin>,
     ) -> Option<Selection> {
+        // Section 4.14: a request the node's rules left default is tried
+        // against the application's own, and its groups and rules then
+        // see the class those gave it.
+
+        let own = self.own_class(client);
+        let classed = Client {
+            client_class: own.as_deref().unwrap_or(client.client_class),
+            ..*client
+        };
+        let client = &classed;
         let carried = client.host.map(normalise);
         let rules = self.rules.apply(path, client, carried.as_deref());
 
@@ -1279,6 +1324,7 @@ impl AppPools {
                 redirects: RedirectFlags::default(),
                 sendfile: server.sendfile(),
                 maintenance: self.maintenance.clone(),
+                client_class: own.clone(),
                 upstream: Some(Arc::clone(server)),
                 grpc_web: Arc::default(),
                 static_path: None,
@@ -1363,6 +1409,7 @@ impl AppPools {
             }),
             sendfile: Arc::default(),
             maintenance: self.maintenance.clone(),
+            client_class: own.clone(),
             upstream: None,
             grpc_web: Arc::clone(&self.grpc_web),
             static_path,
@@ -1792,7 +1839,11 @@ impl Routing {
             .with_sticky(app.sticky)
             .with_static_dirs(static_paths_of(app)?)
             .with_requests(&app.requests)
-            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?;
+            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?
+            .with_classes(
+                crate::classify::Scoped::new(&app.client_classes)
+                    .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?,
+            );
 
             // Section 9.9: a managed HTTP release's instances stand in
             // for its workers, as an upstream named after the release.
@@ -2916,6 +2967,7 @@ impl Routing {
                 redirects: RedirectFlags::default(),
                 sendfile: Arc::default(),
                 maintenance: None,
+                client_class: None,
                 upstream: None,
                 grpc_web: Arc::default(),
                 static_path: None,
@@ -3281,6 +3333,8 @@ mod tests {
             host: None,
             virtual_host: None,
             method: "GET",
+            ja4: None,
+            verifier: None,
         }
     }
 

@@ -635,6 +635,8 @@ pub struct Served {
     /// What the application's processes start from when the environment
     /// is clean (issue 1052); none when the run passes its own on.
     pub base: Option<Vec<(String, String)>>,
+    /// What the project's secrets are bound to (issue 1185).
+    pub secrets: std::sync::Arc<crate::secret_bindings::Bindings>,
 }
 
 impl Served {
@@ -678,6 +680,7 @@ impl RunState {
             env: self.served.env.clone(),
             base: self.served.base.clone(),
             places: self.places.clone(),
+            secrets: std::sync::Arc::clone(&self.served.secrets),
         }
     }
 

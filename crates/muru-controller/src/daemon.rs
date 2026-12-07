@@ -263,6 +263,8 @@ pub struct StartApply {
     /// The files, a deployment to a document, or why they could not be
     /// read.
     pub documents: Result<Vec<String>, String>,
+    /// The file each document was read from, in their order.
+    pub files: Vec<String>,
     /// How far the apply's removals reach.
     pub prune: crate::deployments::Prune,
 }
@@ -303,9 +305,13 @@ impl StartApply {
             .and_then(|texts| {
                 let parsed = texts
                     .iter()
-                    .map(|text| muru_config::Document::parse(text))
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let file = self.files.get(index).cloned().unwrap_or_default();
+                        muru_config::Document::parse(text).map(|document| (document, file))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::deployments::fold(parsed)
+                crate::deployments::fold(parsed, &crate::deployments::placed(store))
             }) {
             Ok(declared) => declared,
             Err(error) => return (false, format!("cannot be applied: {}", on_one_line(&error))),
@@ -350,8 +356,10 @@ impl StartApply {
         let report = client
             .apply_config(muru_proto::admin::v1::ApplyConfigRequest {
                 documents,
+                document_files: self.files,
                 prune: self.prune.any(),
                 prune_all: self.prune == crate::deployments::Prune::All,
+                prune_default: self.prune == crate::deployments::Prune::Default,
                 ..muru_proto::admin::v1::ApplyConfigRequest::default()
             })
             .await
@@ -2309,6 +2317,10 @@ struct Daemon {
     /// Those with the applied files', for every snapshot, with the list
     /// files they were read from.
     clients: crate::clients::ClientPolicies,
+    /// Section 4.14 (ADR 0123): the classes of each running release's
+    /// own application as the last snapshot had them, with the list
+    /// files they were read from.
+    app_clients: HashMap<(String, String), crate::clients::ClientPolicies>,
     /// Which rate limits are refusing requests, for the events.
     enforcement: crate::clients::Enforcement,
     /// The applications in maintenance mode (section 4.12), with when
@@ -2601,6 +2613,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let clients = client_rules
         .policies(&store)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    // ADR 0123: a limit of the file that names a class only applications
+    // define is refused by a reload. At start it is said and the daemon
+    // serves, since what was deployed since the file was written is no
+    // reason not to start.
+
+    for refusal in client_rules.scoped_refusals(&store) {
+        tracing::warn!("{refusal}; the limit applies to no request for that class");
+    }
+
     let events = Events::new(Arc::clone(&store));
 
     // Section 11.5: each sink delivers from its own cursor, so nothing
@@ -2655,6 +2677,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
+    provisioning.set_secret_default(settings.secret_default.clone());
 
     // Section 4.3: the certificate store, and the listeners' own
     // certificates, which name files or entries of it.
@@ -2982,6 +3005,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         file_conditions: settings.conditions.clone(),
         conditions: crate::conditions::Engine::default(),
         clients,
+        app_clients: HashMap::new(),
         enforcement: crate::clients::Enforcement::default(),
         maintenance: HashMap::new(),
         host_maintenance: HashMap::new(),
@@ -3844,6 +3868,17 @@ async fn resolve_env(
             }
             crate::commands::Given::Template => continue,
             crate::commands::Given::Secret => {}
+        }
+
+        // ADR 0123: a secret the project names was given its store and
+        // key when the release was made. One that reaches here by name
+        // has none: a service of the node's own, whose file names them.
+
+        if let Some(secret) = &entry.secret_name {
+            return Err(format!(
+                "secret {secret} ({}) is not bound to a store and key",
+                entry.name
+            ));
         }
 
         let (Some(store_name), Some(key)) = (&entry.secret_store, &entry.secret_key) else {
@@ -5017,6 +5052,16 @@ impl Daemon {
             &self.overrides,
         )?;
         let clients = settings.client_rules.policies(&self.store)?;
+
+        if let Some(refusal) = settings
+            .client_rules
+            .scoped_refusals(&self.store)
+            .into_iter()
+            .next()
+        {
+            return Err(refusal);
+        }
+
         check_listener_certificates(
             &settings.listener_certificates,
             &self.certs,
@@ -5221,6 +5266,21 @@ impl Daemon {
         // Section 10.8: the stores matter when a release starts, so they
         // are swapped whole; section 11.3: the rotator takes the new
         // policy and keeps what it has seen of each file.
+
+        if settings.secret_default != self.info.provisioning.secret_default() {
+            report.changed(
+                "[secrets.default]",
+                &match &settings.secret_default {
+                    Some(default) => format!("store {}, key {}", default.store, default.key),
+                    None => "none".to_owned(),
+                },
+            );
+            self.info
+                .provisioning
+                .set_secret_default(settings.secret_default.clone());
+        } else {
+            report.unchanged("[secrets.default]");
+        }
 
         if settings.secrets != self.secrets {
             self.secrets = settings.secrets;
@@ -6633,29 +6693,48 @@ impl Daemon {
     /// Section 4.14: read the client classes' list files again when one
     /// has changed, and give the edge the result.
     async fn refresh_client_lists(&mut self) {
-        match self.clients.refresh() {
-            Ok(changed) if changed.is_empty() => {}
-            Ok(changed) => {
-                let names: Vec<String> = changed
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect();
-                self.events.emit(
-                    "client_class.list_reloaded",
-                    "daemon",
-                    "info",
-                    &format!("read {} again", names.join(", ")),
-                );
-
-                if let Err(error) = self.push_snapshot().await {
-                    tracing::error!(%error, "pushing the snapshot with the reloaded lists failed");
-                }
-            }
+        let mut changed = match self.clients.refresh() {
+            Ok(changed) => changed,
             Err(error) => {
                 // The classes the edge has stay until the list reads.
 
                 tracing::warn!(%error, "a client class list could not be read; the edge keeps the last one read");
+                Vec::new()
             }
+        };
+
+        // The applications' own lists: a snapshot reads them all again,
+        // so only whether one changed is wanted here.
+
+        for policies in self.app_clients.values_mut() {
+            match policies.refresh() {
+                Ok(theirs) => changed.extend(theirs),
+                Err(error) => {
+                    tracing::warn!(%error, "an application's client class list could not be read; the edge keeps the last one read");
+                }
+            }
+        }
+
+        changed.sort();
+        changed.dedup();
+
+        if changed.is_empty() {
+            return;
+        }
+
+        let names: Vec<String> = changed
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        self.events.emit(
+            "client_class.list_reloaded",
+            "daemon",
+            "info",
+            &format!("read {} again", names.join(", ")),
+        );
+
+        if let Err(error) = self.push_snapshot().await {
+            tracing::error!(%error, "pushing the snapshot with the reloaded lists failed");
         }
     }
 
@@ -7498,7 +7577,7 @@ impl Daemon {
         let places = self.places(app, id, spec, identity);
         let release_env = resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             &secrets_dir,
             &spec.source,
             &places,
@@ -7515,7 +7594,14 @@ impl Daemon {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let env = resolve_env(&self.secrets, &specs, &secrets_dir, &spec.source, &places).await?;
+        let env = resolve_env(
+            &self.secrets,
+            &crate::model::EnvSpec::stored_env(&specs, &spec.secrets),
+            &secrets_dir,
+            &spec.source,
+            &places,
+        )
+        .await?;
 
         if let Some(identity) = identity {
             for path in owned.iter().chain([&log]) {
@@ -8419,7 +8505,7 @@ impl Daemon {
 
         let env = match resolve_env(
             &self.secrets,
-            &release.spec.env,
+            &crate::model::EnvSpec::stored_env(&release.spec.env, &release.spec.secrets),
             &dirs.files.join(SECRETS_DIR),
             &release.spec.source,
             &self.places(app, id, &release.spec, identity),
@@ -9684,7 +9770,7 @@ impl Daemon {
 
         let env = resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             &secrets,
             &spec.source,
             &self.places(app, id, spec, identity),
@@ -9704,7 +9790,7 @@ impl Daemon {
 
                 resolve_env(
                     &self.secrets,
-                    &own,
+                    &crate::model::EnvSpec::stored_env(&own, &spec.secrets),
                     &secrets,
                     &spec.source,
                     &self.places(app, id, spec, identity),
@@ -9894,7 +9980,7 @@ impl Daemon {
 
         let env = match resolve_env(
             &self.secrets,
-            &spec.env,
+            &crate::model::EnvSpec::stored_env(&spec.env, &spec.secrets),
             secrets.path(),
             &spec.source,
             &self.places(app, id, spec, identity),
@@ -11257,8 +11343,68 @@ impl Daemon {
     /// runs; the hosts carry their certificates read from disk, so a
     /// replaced file takes effect with the next snapshot; the default
     /// workers are those of the application traffic was last switched to.
+    /// Section 4.14 (ADR 0123): each running release's own client
+    /// classes for the edge, its application's on this node and then
+    /// its project's, less those the node or the level above defines.
+    /// Classes whose list cannot be read stay as the last snapshot had
+    /// them.
+    fn scoped_classes(&mut self) -> HashMap<(String, String), Vec<pb::ClientClass>> {
+        let node: Vec<String> = self
+            .clients
+            .classes_message
+            .iter()
+            .map(|class| class.name.clone())
+            .collect();
+        let mut messages = HashMap::new();
+        let mut read = HashMap::new();
+
+        for key in self.running.keys().cloned().collect::<Vec<_>>() {
+            let (app, id) = &key;
+
+            let Ok(release) = self.store.release(app, id) else {
+                continue;
+            };
+
+            let own = self
+                .store
+                .app(app)
+                .map(|app| app.settings.client_classes)
+                .unwrap_or_default();
+            let layered = crate::clients::of_app(
+                app,
+                &own,
+                &release.spec.client_classes,
+                &release.spec.source,
+                &node,
+            );
+
+            if layered.classes.is_empty() {
+                continue;
+            }
+
+            let policies = match crate::clients::ClientPolicies::scoped(layered.classes) {
+                Ok(policies) => policies,
+                Err(error) => {
+                    tracing::warn!(%app, release = %id, %error, "the application's client classes could not be read; the edge keeps the last ones read");
+
+                    match self.app_clients.remove(&key) {
+                        Some(last) => last,
+                        None => continue,
+                    }
+                }
+            };
+
+            messages.insert(key.clone(), policies.classes_message.clone());
+            read.insert(key, policies);
+        }
+
+        self.app_clients = read;
+        messages
+    }
+
     fn build_snapshot(&mut self) -> pb::Snapshot {
         let mut apps = Vec::new();
+        let mut scoped = self.scoped_classes();
 
         // Section 9.10: the routes and the applications in maintenance
         // mode with the active overlays laid over them.
@@ -11379,6 +11525,9 @@ impl Daemon {
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
 
                     requests,
+                    client_classes: scoped
+                        .remove(&(name.clone(), id.clone()))
+                        .unwrap_or_default(),
                     cap: self
                         .store
                         .app(name)

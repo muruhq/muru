@@ -161,6 +161,7 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             mounts: Vec::new(),
             static_dirs: Vec::new(),
             requests: Vec::new(),
+            client_classes: Default::default(),
             asked: muru_edge::RequestLimits::default(),
             accel_redirect: false,
             cgi_local_redirect: false,

@@ -1,9 +1,134 @@
 # Secrets
 
-Applications need credentials, and the configuration refers to them by
-name so that exports, events, logs and dry runs never contain their
-values. A secret lives in a store the daemon's configuration file
-declares, and a release's environment refers to it by store and key.
+Applications need credentials. A project names each secret it needs and
+the variable that takes it, and each way of running the application
+binds the name to where the value is kept. The value is never part of
+the project, and never in an export, an event, a log or a dry run.
+
+## Naming a secret
+
+```toml
+[tool.muru.env]
+DJANGO_SETTINGS_MODULE = "shop.settings"
+DB_PASSWORD = { secret = "db_password" }
+API_KEY = { secret = "api_key", as = "file" }
+```
+
+`db_password` and `api_key` are the project's own names: lowercase
+letters, digits and underscores. A name belongs to the application, so
+two projects may each name a secret `db_password` and read two values.
+The same form is taken by the `env` table of a
+[command](commands.md) and of a [service](services.md) of the project.
+
+By default the value is delivered as the variable. With `as = "file"`
+the application is given `API_KEY_FILE`, the path of a file that holds
+the value.
+
+A secret is the whole of a variable's value. A
+[template](environment.md#templates) cannot refer to a variable that
+holds one.
+
+A project's settings name a secret and never a store: `{ secret = {
+store = "...", key = "..." } }` in `[tool.muru.env]` is refused.
+
+## Binding a name
+
+A name is bound by the layer for the one application or by the
+operator's, as [the layers in each
+mode](../how-it-works/configuration.md#the-layers-in-each-mode) sets
+out:
+
+| Run by | The name is bound by | With no binding |
+| --- | --- | --- |
+| `muructl run` | `[secrets]` in `muru.local.toml`; `--secret NAME=env:VARIABLE` or `NAME=file:PATH` | The variable of the same name in the environment `muructl run` has, the `.env` file's among it; `NAME_FILE` for `as = "file"` |
+| `muructl serve` | `[secrets]` in `muru.serve.toml` and in the serve file; `MURU_SERVE_SECRET_NAME`; `--secret` | The container's variable of the same name; `NAME_FILE` for `as = "file"` |
+| A daemon | `[app.NAME.secrets]` in `muru.deploy.toml` or an applied file; `muructl deploy --secret NAME=STORE:KEY`; `muructl app set --secret` | `[secrets.default]` in the daemon's file, when it sets one |
+
+A secret that has no value by any of these is refused: `muructl run`
+and `muructl serve` do not start, and a daemon refuses the deploy or
+the apply before a release is made.
+
+```
+muru: error: secret db_password (DB_PASSWORD) is not bound: set DB_PASSWORD, or bind it in muru.local.toml [secrets]
+```
+
+### Under `muructl run` and `muructl serve`
+
+A binding is another variable or a file:
+
+```toml
+# muru.local.toml, muru.serve.toml or the serve file
+[secrets]
+db_password = { env = "SHOP_DB_PASSWORD" }
+api_key = { file = "/run/secrets/api-key" }
+```
+
+A relative file is taken from the directory of the file that names it.
+The same is written `--secret db_password=env:SHOP_DB_PASSWORD`,
+`--secret api_key=file:/run/secrets/api-key`, and under `serve` as the
+variable `MURU_SERVE_SECRET_API_KEY=file:/run/secrets/api-key`. An
+option is over a `MURU_SERVE_SECRET_NAME` variable, which is over the
+serve file, which is over `muru.serve.toml`.
+
+| Delivered | Bound to a variable | Bound to a file |
+| --- | --- | --- |
+| As the variable | The variable's value | The file's contents, less a newline at its end |
+| `as = "file"` | Refused: bind it to a file | `NAME_FILE` is the file's path |
+
+With no binding, the value is the variable of the secret's own variable
+name: `DB_PASSWORD` for `DB_PASSWORD = { secret = "db_password" }`, and
+`API_KEY_FILE` for one delivered as a file. It reaches the application
+when its environment is [clean](environment.md) too. The start says
+where each value comes from, and `--print-config` lists the same:
+
+```
+muru: secret db_password (DB_PASSWORD): from the environment
+muru: secret api_key (API_KEY): the file /run/secrets/api-key (muru.serve.toml)
+```
+
+`muructl serve` has no stores. A container platform delivers a secret
+as a variable or as a mounted file, and the [containers
+guide](containers.md#secrets) shows both.
+
+### Under a daemon
+
+A binding is a store of the daemon's and a key in it:
+
+```toml
+# muru.deploy.toml, or any applied file
+[app.shop.secrets]
+db_password = { store = "vault", key = "prod/shop/db" }
+api_key = { store = "local", key = "shop.api_key" }
+```
+
+`muructl deploy --secret db_password=vault:prod/shop/db` binds one name
+for that deploy, and `muructl app set shop --secret
+db_password=vault:prod/shop/db` records it in the application's
+settings on the node.
+
+The daemon's file may give a default, which binds every name nothing
+else does:
+
+```toml
+# the daemon's file
+[secrets.default]
+store = "local"
+key = "${app}.${name}"
+```
+
+`${app}` is the application's name and `${name}` the secret's, so
+`db_password` of `shop` is the key `shop.db_password`. The key needs
+`${name}`. A file store's key is one file's name and has no `/`; a
+store such as Vault takes `${app}/${name}`. No default is set unless
+the file sets one.
+
+`muructl deploy`, `deploy --dry-run` and `muructl release show` name
+each secret, its variables, the store and key and what bound it:
+
+```
+muru: note: secret db_password (DB_PASSWORD): vault:prod/shop/db ([app.shop.secrets] in muru.deploy.toml)
+muru: note: secret api_key (API_KEY): local:shop.api_key (the daemon's [secrets.default])
+```
 
 ## Stores
 
@@ -49,11 +174,11 @@ running keeps the secrets it was given. The [daemon
 guide](daemon.md#reloading-the-configuration) lists what else a reload
 applies.
 
-## References
+## An operator's file
 
-A release's `[env]` table, in a declared release or a project's
-`[tool.muru]` table, holds plain values and secret references side by
-side:
+A declared release's `env` table and `[app.NAME.env]`, in a file given
+to `muructl apply`, are the operator's, and may name a store and key
+themselves beside plain values:
 
 ```toml
 [app.shop.release.r42.env]
@@ -62,18 +187,16 @@ DB_PASSWORD = { secret = { store = 'local', key = 'shop-db-password' } }
 API_KEY = { secret = { store = 'vault', key = 'shop/api-key' }, as = 'file' }
 ```
 
-`muructl deploy` takes the same with `--env NAME=VALUE` and `--secret
-NAME=STORE:KEY`, or `--secret NAME=STORE:KEY:file`, over the table.
+`muructl deploy` takes the same with `--secret VARIABLE=STORE:KEY`, or
+`--secret VARIABLE=STORE:KEY:file`, where VARIABLE is not the name of a
+secret the project names. A [service of the
+node](services.md) names its secrets this way.
 
-A secret is the whole of a variable's value. A
-[template](environment.md#templates) cannot refer to a variable that
-holds one.
+## Delivery under a daemon
 
-By default the value is delivered as the variable. With `as = 'file'` it
-is written to a file in the daemon's state directory, under
-`run/h/NUMBER/secrets` for the release's number, that only its
-owner can read, and `NAME_FILE` holds the path, following the
-`NAME_FILE` convention that Docker and many applications use. The file
+A secret delivered as a file is written to a file in the daemon's state
+directory, under `run/h/NUMBER/secrets` for the release's number, that
+only its owner can read, and `NAME_FILE` holds the path. The file
 is removed when the release's host stops, and written again when it
 starts; a release that fails to start leaves none. A command run with
 the release gets files of its own, removed
@@ -88,7 +211,26 @@ key, and never the value.
 
 Values are held only as long as needed and never written to the state
 store, exports, events, logs or dry-run output, nor passed on a command
-line. `muructl deployment export` and `deployment diff` show the store and key;
-`muructl secret list` shows names only. A development run (`muructl
-run`) takes plain `[tool.muru.env]` values and refuses secret references,
-since only the daemon has the stores.
+line. `muructl deployment export` and `deployment diff` show the name
+or the store and key; `muructl secret list` shows names only;
+`--print-config`, `deploy --dry-run` and `release show` name where each
+binding came from.
+
+## Scenarios
+
+**One project, three modes.** The project names `db_password`. On a
+laptop the developer's shell or `.env` file sets `DB_PASSWORD`, and
+`muructl run` takes it. In Kubernetes the Deployment sets `DB_PASSWORD`
+from a Secret, and `muructl serve` takes it. On a daemon whose file has
+the default above, `muructl secret set local shop.db_password` gives
+the value and `muructl deploy` binds it. The project's file is the same
+in all three.
+
+**A mounted file.** `muru.serve.toml` binds `api_key = { file =
+"/run/secrets/api-key" }`, the path the platform mounts the Secret at,
+and the application reads the path from `API_KEY_FILE`.
+
+**A shared node with Vault.** The operator's applied file, or the
+project's `muru.deploy.toml`, binds `[app.shop.secrets] db_password = {
+store = "vault", key = "prod/shop/db" }`. The application reads that
+key and no other.

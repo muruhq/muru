@@ -88,11 +88,11 @@ $ muructl deploy shop /srv/shop
 $ muructl apply -f site.toml
 ```
 
-The application is in the deployment `default`, and the file's
-deployment owns the host and the route. `muructl apply -f site.toml
---prune` tidies that deployment and leaves the application alone.
-`--prune=all` on such a node removes what no file declares, the
-application among it.
+The application is in a deployment of its own name, `shop`, which
+`muructl deploy` gave it, and the file's deployment owns the host and
+the route. `muructl apply -f site.toml --prune` tidies the file's
+deployment and leaves the application alone. `--prune=all` on such a
+node removes what no file declares, the application among it.
 
 ## Where the two meet
 
@@ -105,7 +105,7 @@ and says what the files will do:
 | `muructl deploy` | Works, for an emergency. It warns that the files do not have the release. When the files name `serving`, their next apply moves traffic back |
 | `muructl rollback` | Works. An apply whose `serving` still names the release rolled back from is refused, until the key names another release or that release is promoted again |
 | `muructl rollout bluegreen` | Works. An apply that moves traffic back says that a command chose the release |
-| `muructl app set` | Refused in a named deployment. In `default` it works and says that the files' next apply removes what they do not carry |
+| `muructl app set` | Refused when the files placed the application in a named deployment, which a file with no `deployment` key that declares it alone does. In `default` it works and says that the files' next apply removes what they do not carry |
 | `muructl release remove` | Refused for a release the files declare, unless `--force` |
 
 After an emergency deploy, bring the release into the files: `muructl
@@ -113,16 +113,22 @@ deployment export` writes the serving release with every key.
 
 ## Moving an application from commands to files
 
-An application made by command is in `default`. Write it out as a
-deployment of its own, look at what applying it changes, and apply it:
+An application `muructl deploy` made is in a deployment of its own
+name, where commands may still change it. Write it out, look at what
+applying it changes, and apply it:
 
 ```console
 $ muructl deployment export --app shop --as shop > deploy.d/shop.toml
 $ muructl apply -f deploy.d/shop.toml --dry-run
 muru: no changes (4 objects as declared)
-muru: app shop moves from the deployment default to shop
+muru: deployment shop (the file's deployment key)
 $ muructl apply -f deploy.d/shop.toml
 ```
+
+From then on the file states the application, and `muructl app set` on
+it is refused. With `--as site` the application moves to the
+deployment `site`, and the apply says `app shop moves from the
+deployment shop to site`.
 
 The file carries the settings `muructl app set` gave, the release that
 serves and the `serving` key naming it, and the hosts and routes that
@@ -174,7 +180,10 @@ the daemon serves at each start.
 ## Several deployments on one node
 
 A node that serves unrelated things can keep each as a deployment of
-its own, each with its files in its own repository:
+its own, each with its files in its own repository. A deployment is a
+group and not a namespace, so names stay unique on the node;
+[configuration](../how-it-works/configuration.md#which-deployment-owns-what)
+lists which deployment each command and file puts an object in.
 
 ```toml
 # /srv/shop/muru.deploy.toml
@@ -197,6 +206,14 @@ $ muructl apply -f /srv/blog/muru.deploy.toml --prune
 ```
 
 Each apply changes and prunes only its own deployment.
+
+A file with no `deployment` key that declares exactly one application
+is that application's deployment too, so the two files above without
+their keys are still the deployments `shop` and `blog`, the same ones
+`muructl deploy` in each project uses. A file with no key that
+declares no application, or several, is `default`'s, which a prune
+reaches only as `--prune=default`. See
+[deployments](daemon.md#deployments) for the rules.
 
 Put together what you would remove together. Two applications that
 make one site, released together, go in one deployment with the site's

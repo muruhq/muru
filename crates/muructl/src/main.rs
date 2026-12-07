@@ -39,6 +39,7 @@ mod release_metadata;
 mod render;
 mod run_admin;
 mod run_services;
+mod secret_bindings;
 mod serve;
 mod serve_admin;
 mod serve_limits;
@@ -590,6 +591,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         mounts: Vec::new(),
         static_dirs: Vec::new(),
         requests: Vec::new(),
+        client_classes: Default::default(),
         accel_redirect: false,
         cgi_local_redirect: false,
         grpc_web_origins: Vec::new(),
@@ -933,6 +935,12 @@ struct RunArgs {
     /// unless this or env_file in the run table names one.
     #[arg(long, value_name = "FILE")]
     env_file: Option<PathBuf>,
+
+    /// Where the value of a secret the project names comes from for
+    /// this run, as NAME=env:VARIABLE or NAME=file:PATH, over the
+    /// [secrets] of muru.local.toml. Repeatable.
+    #[arg(long = "secret", value_name = "NAME=BINDING")]
+    secrets: Vec<String>,
 
     /// Start the application's host, workers, commands and services from
     /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
@@ -2939,6 +2947,14 @@ struct Resolved {
     /// table's with the layers above laid over them by prefix, each with
     /// where it was written (ADR 0108).
     statics: statics::Laid,
+    /// Section 4.14: the client classes that apply to the application,
+    /// every level's laid over the ones below, with what was replaced
+    /// and where each class that stands was written.
+    classes: muru_controller::clients::Layered,
+    /// What the project's secrets are bound to (issue 1185), and the
+    /// line a start says of each.
+    secrets: Arc<secret_bindings::Bindings>,
+    secret_lines: Vec<Result<String, String>>,
     /// The muru.local.toml, or under serve the serve file, whose
     /// instrumentation modules come before the project's.
     instrumentation_from_local: Option<PathBuf>,
@@ -3058,6 +3074,75 @@ fn resolve(args: &RunArgs) -> anyhow::Result<Resolved> {
     resolve_for(args, None)
 }
 
+/// What a start says of the application's client classes (section 4.14,
+/// issue 1172): a line for each definition a level above replaces, and
+/// a warning for each class a group or a requests rule names that no
+/// level defines.
+fn class_report(resolved: &Resolved) -> Vec<String> {
+    let groups: Vec<(String, Vec<String>)> = resolved
+        .groups
+        .iter()
+        .map(|(name, group)| {
+            (
+                name.clone(),
+                group
+                    .matches
+                    .as_ref()
+                    .map(|matches| matches.client_class.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut lines = resolved.classes.replaced.clone();
+
+    lines.extend(
+        muru_controller::clients::undefined(&groups, &resolved.request_rules, &|class| {
+            resolved.classes.names().any(|name| name == class)
+        })
+        .into_iter()
+        .map(|line| format!("warning: {line}")),
+    );
+    lines
+}
+
+/// Every second, read the client classes' list files again when one has
+/// changed and give the edge the rules (section 4.14).
+fn watch_class_lists(
+    policies: Arc<std::sync::Mutex<muru_controller::clients::ClientPolicies>>,
+    classes: Arc<muru_edge::classify::Scoped>,
+) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+
+        loop {
+            tick.tick().await;
+            let mut policies = policies.lock().expect("classes poisoned");
+
+            match policies.refresh() {
+                Ok(changed) if changed.is_empty() => {}
+                Ok(changed) => {
+                    let names: Vec<String> = changed
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+
+                    match classes.replace(&policies.classes_message) {
+                        Ok(()) => {
+                            muru_common::muru_println!("read {} again", names.join(", "));
+                        }
+                        Err(error) => muru_common::muru_println!(
+                            "warning: {error}; the client classes stay as they were"
+                        ),
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "a client class list could not be read; the last one read stays");
+                }
+            }
+        }
+    });
+}
+
 /// Resolve the arguments for a development run, or with `serve` for
 /// `muructl serve` (section 13.9), which reads neither the run table nor
 /// muru.local.toml and has its own worker count when nothing sets one.
@@ -3154,6 +3239,32 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         .as_ref()
         .map(|(_, file)| file.static_dirs.clone())
         .unwrap_or_default();
+
+    // Issue 1172: the classes of this machine's runs, tried before the
+    // project's own, with their lists beside the file.
+
+    let local_classes = local_file
+        .as_ref()
+        .filter(|(_, file)| !file.client_class.is_empty())
+        .map(|(path, file)| muru_controller::clients::Level {
+            classes: file.client_class.clone(),
+            directory: path
+                .parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            definition: format!("the definition in {}", muru_config::LOCAL_FILE),
+            by: muru_config::LOCAL_FILE.to_owned(),
+        });
+
+    // Issue 1185: what this machine's file binds the project's secrets
+    // to, with the directory a relative file is taken from.
+
+    let local_secrets = local_file.as_ref().map(|(path, file)| {
+        (
+            file.secrets.clone(),
+            path.parent()
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        )
+    });
 
     let (local, local_run, local_build_when, local_instrumentation, local_tracing, local_imports) =
         match local_file {
@@ -3290,8 +3401,31 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     let mut env = table.env.clone();
     let mut env_file_names = Vec::new();
 
+    // Issue 1185: what each secret the project names is bound to, the
+    // options over this machine's file under a run and serve's layers
+    // under serve, with the run's .env file among the variables an
+    // unbound secret is looked for in.
+
+    let mut secrets = match serve {
+        Some(mode) => mode.secrets.clone(),
+        None => {
+            let mut secrets =
+                secret_bindings::Bindings::new(&format!("{} [secrets]", muru_config::LOCAL_FILE));
+            secrets.options(&args.secrets).map_err(anyhow::Error::msg)?;
+
+            if let Some((bindings, directory)) = &local_secrets {
+                secrets.layer(bindings, directory, muru_config::LOCAL_FILE);
+            }
+
+            secrets
+        }
+    };
+
     if let Some(file) = &serving.env_file {
-        for (name, value) in read_env_file(&project.join(file))? {
+        let variables = read_env_file(&project.join(file))?;
+        secrets.with_environment(&variables);
+
+        for (name, value) in variables {
             if !env_file_names.contains(&name) {
                 env_file_names.push(name.clone());
             }
@@ -3430,6 +3564,30 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
 
     let static_dirs = statics.entries.clone();
 
+    // Section 4.14 (issue 1172): the client classes that apply to the
+    // application, the highest level first: the serve files' or
+    // muru.local.toml's, then the project's own. A name a level above
+    // has replaces the same name below it, and the lists are read here,
+    // so one that cannot be read refuses the start.
+
+    muru_config::check_client_classes(&table.client_class)
+        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+
+    let mut class_levels = match serve {
+        Some(mode) => mode.classes.clone(),
+        None => local_classes.into_iter().collect(),
+    };
+
+    class_levels.push(muru_controller::clients::Level {
+        classes: table.client_class.clone(),
+        directory: project.canonicalize().unwrap_or_else(|_| project.clone()),
+        definition: "the project's definition".to_owned(),
+        by: "the project".to_owned(),
+    });
+    let classes = muru_controller::clients::layer(&class_levels, &[], "", "");
+    muru_controller::clients::ClientPolicies::scoped(classes.classes.clone())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
     // Issues 849 and 850: the places the application is given, and what
     // it serves checked against them, as a deploy checks a release.
 
@@ -3498,7 +3656,19 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
             .map_err(|error| anyhow::anyhow!("[tool.muru.groups.{name}] {error}"))?;
     }
 
+    let mut secret_lines: Vec<Result<String, String>> = secret_bindings::named(&table)
+        .iter()
+        .map(|named| {
+            secrets
+                .source(named)
+                .map(|source| format!("secret {} ({}): {source}", named.secret, named.variable))
+        })
+        .collect();
+    secret_lines.extend(secrets.unused(&table).into_iter().map(Ok));
+
     Ok(Resolved {
+        secrets: Arc::new(secrets),
+        secret_lines,
         served,
         requests,
         request_rules: table.requests.clone(),
@@ -3546,6 +3716,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         sendfile_roots: table.sendfile_roots,
         sendfile_header: table.sendfile_header,
         statics,
+        classes,
         instrumentation_from_local: over,
         error_pages: table.error_pages,
         error_override: table.error_override,
@@ -4017,6 +4188,7 @@ async fn take_services(
         env: served.env.clone(),
         base: served.base.clone(),
         places: places.clone(),
+        secrets: Arc::clone(&served.secrets),
     };
 
     for (name, error) in services.lock().await.take(&tables, &context) {
@@ -5029,12 +5201,7 @@ fn host_env(
         &resolved.places,
         base.as_deref(),
         &set,
-        |name| {
-            format!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a development run \
-                 cannot deliver them"
-            )
-        },
+        &resolved.secrets,
     )?;
 
     let env: Vec<(String, String)> = env
@@ -5351,6 +5518,39 @@ async fn run_with(
     for line in &lowered {
         muru_common::muru_println!("warning: {line}");
     }
+
+    // Section 4.14 (issue 1172): a class a level above replaces, and a
+    // class a group or a requests rule names that nothing defines, are
+    // said as the run starts. The edge gets the rules, and a task reads
+    // their list files again when one changes.
+
+    // Issue 1185: where each secret's value comes from is said as the
+    // run starts, and one with no value refuses the start.
+
+    for line in &resolved.secret_lines {
+        match line {
+            Ok(line) => muru_common::muru_println!("{line}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    }
+
+    let mut class_lines = class_report(&resolved);
+
+    for line in &class_lines {
+        muru_common::muru_println!("{line}");
+    }
+
+    let class_policies = Arc::new(std::sync::Mutex::new(
+        muru_controller::clients::ClientPolicies::scoped(resolved.classes.classes.clone())
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+    ));
+    let client_classes = muru_edge::classify::Scoped::new(
+        &class_policies
+            .lock()
+            .expect("classes poisoned")
+            .classes_message,
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     // The application's name, as the edge labels it and muru.context()
     // reports it, so a command the log names works as it is.
@@ -5774,6 +5974,7 @@ async fn run_with(
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
         env: served_env,
         base: resolved.serving.start.base(),
+        secrets: Arc::clone(&resolved.secrets),
     });
 
     // Section 9.17: the project's services, which this process
@@ -5965,6 +6166,7 @@ async fn run_with(
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
         requests: resolved.requests.clone(),
+        client_classes: Arc::clone(&client_classes),
         asked: served_limits(&resolved.served),
         accel_redirect: resolved.accel_redirect,
         cgi_local_redirect: resolved.cgi_local_redirect,
@@ -6000,6 +6202,8 @@ async fn run_with(
         Some(listener) => muru_edge::Edge::bind_unix(edge_config, listener).await,
         None => muru_edge::Edge::bind(edge_config).await,
     };
+
+    watch_class_lists(Arc::clone(&class_policies), Arc::clone(&client_classes));
 
     let edge = match bound {
         Ok(edge) => edge,
@@ -6831,7 +7035,8 @@ async fn run_with(
                             pools
                                 .with_requests(&resolved.requests)
                                 .map_err(anyhow::Error::msg)
-                        });
+                        })
+                        .map(|pools| pools.with_classes(Arc::clone(&client_classes)));
 
                         match connected {
                             Ok(connected) => {
@@ -7060,6 +7265,28 @@ async fn run_with(
                     redirect_flags = self::redirect_flags(&next.resolved);
                     resolved = next.resolved.keeping_restart_only(resolved);
 
+                    // Section 4.14: the classes as the settings now give
+                    // them, with what is replaced or undefined said
+                    // again when it changed.
+
+                    match muru_controller::clients::ClientPolicies::scoped(resolved.classes.classes.clone()) {
+                        Ok(policies) => match client_classes.replace(&policies.classes_message) {
+                            Ok(()) => *class_policies.lock().expect("classes poisoned") = policies,
+                            Err(error) => muru_common::muru_println!("warning: {error}; the client classes stay as they were"),
+                        },
+                        Err(error) => muru_common::muru_println!("warning: {error}; the client classes stay as they were"),
+                    }
+
+                    let now = class_report(&resolved);
+
+                    if now != class_lines {
+                        for line in &now {
+                            muru_common::muru_println!("{line}");
+                        }
+                    }
+
+                    class_lines = now;
+
                     // Section 4.6: what a cap lowers is said again when a
                     // reload changes it.
 
@@ -7185,7 +7412,8 @@ async fn run_with(
                                     pools
                                         .with_requests(&resolved.requests)
                                         .map_err(anyhow::Error::msg)
-                                });
+                                })
+                                .map(|pools| pools.with_classes(Arc::clone(&client_classes)));
 
                                 match connected {
                                     Ok(connected) => pools.replace(connected),

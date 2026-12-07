@@ -142,10 +142,12 @@ it takes only the `when` key of `[build]`,
 [`[[instrumentation]]`](instrumentation.md#listing-the-modules) entries,
 which come before the project's, [`tracing`](tracing.md#tracing-on-one-machine),
 which takes the place of the project's, a [`[places]`](#named-places)
-table, a [`[vars]`](#named-values) table and
+table, a [`[vars]`](#named-values) table,
 [`[[static]]`](static-files.md#one-machines-entries) entries, each in
 place of the project's static entry with the same path prefix or added
-to them. Any other key is refused with a
+to them, and [`[[client_class]]`](client-classes.md#under-muructl-run)
+rules, each in place of the project's client class of the same name or
+added before them. Any other key is refused with a
 message naming the committed file where the application's settings
 belong. It is never committed: `muructl run` says once per run that it is
 using the file, and if the project's `.gitignore` does not cover it, the
@@ -435,6 +437,27 @@ broker = "redis://localhost:6379/0"
 [vars]
 broker = "redis://localhost:6380/0"
 ```
+
+## Secrets
+
+A [secret](secrets.md) the project names is the variable of the same
+name in the environment `muructl run` has, the `.env` file's among it:
+`DB_PASSWORD` for `DB_PASSWORD = { secret = "db_password" }`, and
+`API_KEY_FILE` for one delivered as a file. `[secrets]` in
+`muru.local.toml` binds a name to another variable or to a file on this
+machine, and `--secret NAME=env:VARIABLE` or `--secret NAME=file:PATH`
+does it for one run:
+
+```toml
+# muru.local.toml
+[secrets]
+db_password = { env = "SHOP_DB_PASSWORD" }
+api_key = { file = "/home/me/.config/shop/api-key" }
+```
+
+The run says where each value comes from as it starts, and
+`--print-config` lists the same. A secret with no value does not let
+the run start.
 
 ```
 muructl run --var queue=shop-experiment

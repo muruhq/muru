@@ -594,15 +594,15 @@ pub fn with_named(
 /// with the project's own place variables and what Muru sets, `set`, over
 /// it, as a daemon resolves a release's (issue 1055). What it starts
 /// from is `start`, the clean environment's base (issue 1052), or with
-/// none the environment muructl has. A secret is refused with `secret`,
-/// given the variable, since only a daemon resolves one.
+/// none the environment muructl has. A secret is what `secrets` binds
+/// its name to.
 pub fn env_values(
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
     start: Option<&[(String, String)]>,
     set: &[(String, String)],
-    secret: impl Fn(&str) -> String,
+    secrets: &crate::secret_bindings::Bindings,
 ) -> Result<Vec<(String, String)>, String> {
     // The environment is copied only for a template to refer to.
 
@@ -638,7 +638,7 @@ pub fn env_values(
         env,
         project,
         places,
-        &secret,
+        secrets,
     )?;
 
     muru_config::templates::resolve_over(
@@ -662,21 +662,24 @@ pub type EnvRead = (Vec<muru_controller::model::EnvSpec>, Vec<(String, String)>)
 /// uses (issue 1034): each variable as recorded, for the table's
 /// templates to be resolved from, and the value of each that is text or
 /// a place (`commands::values_without_stores`). `scope` says whose table
-/// it is, the project's own or a service's. A secret is refused with
-/// `secret`, given the variable.
+/// it is, the project's own or a service's. A secret is what `secrets`
+/// binds its name to.
 pub fn env_read(
     scope: muru_config::templates::Scope,
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
-    secret: &dyn Fn(&str) -> String,
+    secrets: &crate::secret_bindings::Bindings,
 ) -> Result<EnvRead, String> {
     let specs = env
         .iter()
         .map(|(name, value)| muru_controller::config::env_spec_from_table(scope, name, value))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
+    let values =
+        muru_controller::commands::values_without_stores(&specs, project, places, &|entry| {
+            secrets.deliver(entry)
+        })?;
 
     Ok((specs, values))
 }

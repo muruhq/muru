@@ -361,7 +361,7 @@ rate_limits = ['applied-limit']
     assert site.request("/applied/", bot).status == 200
     assert site.request("/applied/", bot).status == 429
 
-    exported = site.daemon.muructl("deployment", "export").stdout
+    exported = site.daemon.muructl("deployment", "export", "default").stdout
     assert 'name = "applied"' in exported and "[rate_limit.applied-limit]" in exported
 
     # A name the daemon's file defines is refused.
@@ -378,9 +378,11 @@ rate_limits = ['applied-limit']
     )
     applied = site.daemon.muructl("apply", "-f", str(tables))
     assert "create-client-class" in applied.stdout, applied.stdout
-    assert str(listed) in site.daemon.muructl("deployment", "export").stdout
+    assert str(listed) in site.daemon.muructl("deployment", "export", "default").stdout
 
-    # Pruned, they are gone.
+    # Pruned, they are gone. The tables were default's, and the site's
+    # file is the deployment of its one application (issue 1222), so the
+    # prune that reaches them is the one of every deployment.
 
-    site.daemon.muructl("apply", "--prune", "-f", str(site.base / "site.toml"))
+    site.daemon.muructl("apply", "--prune=all", "-f", str(site.base / "site.toml"))
     assert eventually(lambda: site.seen("/", bot)["class"] == "default")

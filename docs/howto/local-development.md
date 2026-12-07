@@ -165,7 +165,7 @@ takes from elsewhere does not carry over:
 | The project's `.venv` | Not used by a snapshot. The daemon builds the release's environment from `uv.lock` |
 | Places and values bound in `muru.local.toml` or the run table | Bound in the `[app.NAME.places]` and `[app.NAME.vars]` tables of `muru.deploy.toml`; one the project declares with no default must be bound there |
 | Variables from `.env` | Set in `[app.NAME.env]` of `muru.deploy.toml`, or with `muructl app set` |
-| Secrets | Named by reference in `[app.NAME.env]`, from a secret store the daemon's configuration file defines |
+| Secrets the project names, taken from your shell or `.env` | Bound in `[app.NAME.secrets]` of `muru.deploy.toml` to a store and key, or by `[secrets.default]` in the daemon's file |
 | The data directory, `runs/NAME-HASH/data` in your user state directory | The application's own under the daemon, `data/APP` in the daemon's state directory. The data of your development runs is not in it |
 
 A `muru.deploy.toml` beside the project records the daemon's side, and
@@ -192,10 +192,75 @@ from the file's directory, which is your working directory, and not
 from the release's copy. A path the project's own `[tool.muru]` gives,
 such as a place's default, is taken from the copy.
 
+### Secrets on your user daemon
+
+A [secret](secrets.md) the project names needs a store and key on the
+daemon. One table in your user daemon's file binds every secret of
+every project you deploy, each under its application's name:
+
+```toml
+# the user daemon's muru.toml
+[secrets.store.local]
+kind = "file"
+
+[secrets.default]
+store = "local"
+key = "${app}.${name}"
+```
+
+```console
+$ muructl daemon reload
+$ printf '%s' "$DB_PASSWORD" | muructl secret set local shop.db_password
+$ muructl deploy
+muru: note: secret db_password (DB_PASSWORD): local:shop.db_password (the daemon's [secrets.default])
+```
+
+`[app.shop.secrets]` in `muru.deploy.toml` binds one name to another
+key. A deploy is refused while a secret the project names is bound by
+neither.
+
 `muructl deploy --dry-run` changes nothing, and prints each setting,
-variable, place and value the release would have with where it comes
+variable, secret, place and value the release would have with where it comes
 from, what the snapshot would hold, and why the deploy would be refused
 when it would be.
+
+## One name, one application
+
+An application's name is what it is on the daemon, whichever directory
+it is deployed from; [configuration](../how-it-works/configuration.md#names-and-deployments)
+has the whole of how names and deployments work. Each application `muructl deploy` makes is in a
+deployment of its own name, so the projects on your user daemon stay
+apart:
+
+```console
+$ cd ~/work/shop && muructl deploy
+muru: shop: deployment shop (automatic: the application's name)
+$ cd ~/work/blog && muructl deploy
+muru: blog: deployment blog (automatic: the application's name)
+```
+
+A second checkout of a project names the same application, so a deploy
+from it makes the next release of that application, and says so:
+
+```console
+$ cd ~/work/shop-feature && muructl deploy
+muru: warning: shop's serving release r7 came from /Users/you/work/shop; this deploy is from /Users/you/work/shop-feature, and makes a release of the same application
+```
+
+To run the second copy beside the first, give it a name of its own,
+on the command line or in that checkout's `[tool.muru]`:
+
+```console
+$ muructl deploy shop-feature
+```
+
+```toml
+[tool.muru]
+app = "shop-feature"
+```
+
+It is then a separate application, with its own deployment, releases
+and `shop-feature.localhost` name.
 
 ## Deploying a snapshot
 

@@ -943,6 +943,7 @@ message DeployRequest {
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
   string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
+  string packed_from = 73;                  // with stored_source or planned_source: the directory the source was packed from, which a deploy compares with the serving release's (issue 1223)
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -991,6 +992,10 @@ message DeployPlan {
   repeated string file_changes = 22; // what that file would change of the application before the release is made, as an apply's plan words it
   StoredSource planned_source = 23; // with planned_source: the source as it would be stored, held when the daemon holds it already; its caller fills what it packed
   repeated string source_notes = 24; // what its caller found the packed source leaves out that the release names, each as a sentence (issue 1206)
+  string deployment = 25;           // the deployment the application would belong to (issue 1223)
+  string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
+  repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
+  repeated string warnings = 28;    // what the deploy would warn of: a serving release that came from another directory
 }
 
 // A command line a planned release would run (issue 1053): a managed
@@ -1050,6 +1055,7 @@ message EnvEntry {
   string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
   string template = 7;              // the template the value is built from, otherwise empty
   string input = 8;                 // the input of a command whose value it is; a release's own variable takes none
+  string secret = 9;                // the secret by the name the project gives it, which the application's bindings or the daemon's default find a store and key for; without secret_store and secret_key
 }
 
 message ListReleasesRequest {
@@ -1434,6 +1440,12 @@ message Release {
   string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
   repeated string lowered = 52;     // each limit it asks for a request that a cap lowers now, as "/uploads asks for max_body_size 500MB; lowered to the cap of 100MB (the daemon's [limits])"
   StoredSource stored_source = 53;  // the source the daemon holds that it runs from (issue 865); absent for a release run from a directory given by path
+  string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
+  string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
+  repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
+  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a serving release that came from another directory
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
+  repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
 }
 
 // One of a release's places or vars as a start resolves it now (issue
@@ -1682,6 +1694,8 @@ message ApplyConfigRequest {
   repeated string documents = 9;    // the files a deployment to a document, each with its deployment key, in place of document (issue 936)
   bool prune_all = 10;              // with prune: reach every deployment, those the documents do not name among them
   bool remove_data = 11;            // also remove the data directory of each application the apply removes (issue 943)
+  bool prune_default = 12;          // with prune: reach the deployment default when the documents name it, which a prune otherwise refuses to remove from (issue 1222)
+  repeated string document_files = 13; // the path of the file each of documents was read from, in their order, or empty; a document with no deployment key is one file (issue 1222)
 }
 
 message ListDeploymentsRequest {}
@@ -1702,6 +1716,7 @@ message ListDeploymentsResponse {
 message DiffConfigRequest {
   string document = 1;
   repeated string documents = 2;    // a deployment to a document, in place of document
+  repeated string document_files = 3; // the path of the file each of documents was read from, as an apply's
 }
 
 // What an apply would do, or did. With errors nothing is applied.

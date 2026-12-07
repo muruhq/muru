@@ -313,7 +313,10 @@ def test_a_preview_needs_the_releases_secret(daemon: Daemon, tmp_path: Path) -> 
 
     third = daemon.muructl("deploy", "shop", str(SHOP), "--python", sys.executable, "--hold")
     assert third.stdout.strip() == "muru: release shop@r3 is ready and held: not serving"
-    assert third.stderr.strip() == "muru: muructl preview shop@r3 opens a preview of it"
+    assert third.stderr.splitlines() == [
+        "muru: shop: deployment shop (kept)",
+        "muru: muructl preview shop@r3 opens a preview of it",
+    ]
     refused = daemon.muructl("preview", "shop", "--header", check=False)
     assert refused.returncode != 0, refused.stdout
     assert "shop has 2 held releases" in refused.stderr, refused.stderr

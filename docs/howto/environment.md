@@ -8,7 +8,7 @@ template built from places, other variables and the project's
 ```toml
 [tool.muru.env]
 SITE_HOST = "shop.example.com"
-API_KEY = { secret = { store = "vault", key = "shop/api-key" } }
+API_KEY = { secret = "api_key" }
 HF_HOME = { place = "models" }
 MODEL_CACHE = { template = "${place:models}/cache" }
 REPORT_URL = { template = "https://${env:SITE_HOST}/reports/" }

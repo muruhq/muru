@@ -73,7 +73,7 @@ max_body_size = "4KB"
 | --- | --- |
 | `method` | method, compared in upper case |
 | `host` | host: the name the request carries, or under the daemon the name of its [virtual host](virtual-hosts.md) |
-| `client_class` | [client class](client-classes.md), which the daemon defines |
+| `client_class` | [client class](client-classes.md#where-classes-are-defined), which the project or the operator defines |
 
 A request is covered when its path is under one of the rule's paths and
 every list the rule gives names its method, host or class. A rule with
@@ -190,6 +190,10 @@ response_headers = { set = { Cache-Control = "no-store" } }
 ### Crawlers
 
 ```toml
+[[tool.muru.client_class]]
+name = "ai-crawler"
+user_agent = ["GPTBot", "ClaudeBot"]
+
 [[tool.muru.requests]]
 match = { client_class = ["ai-crawler"] }
 timeouts = { request_deadline = "10s" }
@@ -212,6 +216,7 @@ each rule with what it sets, and then the caps:
 # requests /media/upload exact method POST: max_body_size 2GB, upload multipart, precheck, max_file_size 1GB.
 # requests /reports /api/*/export: request_deadline 300s.
 # requests client_class ai-crawler: request_deadline 10s, response_headers X-Robots-Tag.
+# client class ai-crawler: matches user_agent (the project).
 # The caps on what the application asks for a request: max_body_size 100MB (default), queue_timeout 30s (default), request_deadline 600s (default), body_idle_timeout 300s (default), response_idle_timeout 300s (default).
 # /media/upload exact method POST asks for max_body_size 2GB; lowered to the cap of 100MB (raise it with --max-body-size, or max_body_size in [run.limits] of muru.local.toml).
 ```

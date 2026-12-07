@@ -39,6 +39,8 @@ pub struct Context {
     /// The application's places (issues 849 and 850), which the command
     /// is given as the application is.
     pub places: muru_controller::places::Places,
+    /// What the project's secrets are bound to (issue 1185).
+    pub secrets: std::sync::Arc<crate::secret_bindings::Bindings>,
 }
 
 /// The commands the project declares, read from its file as it is now
@@ -190,20 +192,17 @@ pub fn prepare(context: &Context, request: CommandRequest) -> Result<Prepared, S
         (Some((command, given, values)), _) => {
             // Issue 1034: the command's own variables are one more table
             // over the project's, read by the code a daemon uses. A
-            // secret is resolved by a daemon from its stores, and there
-            // is none here.
+            // secret is what the run binds its name to.
 
             let own = muru_controller::commands::values_without_stores(
                 &muru_controller::commands::with_inputs(&command, &values)?,
                 &context.project,
                 &context.places,
-                &|variable| {
-                    format!(
-                        "the command {}: env.{variable} is a secret reference, which a daemon \
-                         resolves; here the variable is given in the environment muructl is \
-                         started with",
-                        command.name
-                    )
+                &|entry| {
+                    context
+                        .secrets
+                        .deliver(entry)
+                        .map_err(|error| format!("the command {}: {error}", command.name))
                 },
             )?;
 
@@ -482,14 +481,31 @@ pub async fn own(
     // when the option names one. The variable is passed over there, as
     // the other MURU_SERVE_ variables are.
 
-    let (places, base) = match way {
+    let (places, base, secrets) = match way {
         crate::places::Way::Run => {
             anyhow::ensure!(
                 args.config.is_none(),
                 "--config names the file of muructl serve's settings, and this command takes \
                  muructl run's places and settings; give --as serve for it to take serve's"
             );
-            as_run(&project, &app, &table, source.as_deref())?
+
+            // Issue 1185: the secrets as a run binds them.
+
+            let mut secrets = crate::secret_bindings::Bindings::new(&format!(
+                "{} [secrets]",
+                muru_config::LOCAL_FILE
+            ));
+
+            if let Some((path, file)) = muru_config::load_local(&project, source.as_deref())? {
+                secrets.layer(
+                    &file.secrets,
+                    path.parent().unwrap_or_else(|| Path::new(".")),
+                    muru_config::LOCAL_FILE,
+                );
+            }
+
+            let (places, base) = as_run(&project, &app, &table, source.as_deref())?;
+            (places, base, secrets)
         }
         crate::places::Way::Serve => {
             let serve = crate::serve::serve_way(
@@ -498,7 +514,12 @@ pub async fn own(
                 args.config.as_deref(),
                 |name| std::env::var(name).ok(),
             )?;
-            as_serve(&project, &table, &serve)?
+            let secrets =
+                crate::serve::command_secrets(&project, args.config.as_deref(), |name| {
+                    std::env::var(name).ok()
+                })?;
+            let (places, base) = as_serve(&project, &table, &serve)?;
+            (places, base, secrets)
         }
     };
 
@@ -527,16 +548,12 @@ pub async fn own(
         &places,
         base.as_deref(),
         &set,
-        |name| {
-            format!(
-                "[tool.muru.env] {name}: secrets are resolved by the daemon; a command run for \
-                 the project cannot deliver them"
-            )
-        },
+        &secrets,
     )
     .map_err(anyhow::Error::msg)?;
 
     Ok(Context {
+        secrets: std::sync::Arc::new(secrets),
         app,
         release: String::new(),
         project,
@@ -690,6 +707,7 @@ mod tests {
             python: PathBuf::from("/venv/bin/python"),
             pythonpath: Some(PathBuf::from("/opt/muru")),
             env: vec![("SETTINGS".to_owned(), "shop.settings".to_owned())],
+            secrets: Default::default(),
             base: None,
             places: muru_controller::places::Places {
                 data: Some(muru_config::places::DataDirs::new(

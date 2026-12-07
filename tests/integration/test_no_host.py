@@ -85,11 +85,11 @@ def test_a_second_application_needs_hosts_or_hold(daemon: Daemon, tmp_path: Path
     # An apply that would add a second serving application is refused, and
     # one that declares hosts for both is not; removing the hosts again is.
 
-    second = release("other")
+    second = "deployment = 'site'\n\n" + release("other")
     refused = apply(daemon, tmp_path, second, check=False)
     assert refused.returncode == 1 and "with no hosts declared" in refused.stdout, refused.stdout
 
-    apply(daemon, tmp_path, HOSTS + second)
+    apply(daemon, tmp_path, second + HOSTS)
     assert daemon.request("/", host="shop.test").status == 200
 
     stripped = apply(daemon, tmp_path, second + release("third"), "--prune", check=False)
