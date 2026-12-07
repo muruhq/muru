@@ -197,6 +197,43 @@ variable, place and value the release would have with where it comes
 from, what the snapshot would hold, and why the deploy would be refused
 when it would be.
 
+## One name, one application
+
+An application's name is what it is on the daemon, whichever directory
+it is deployed from. Each application `muructl deploy` makes is in a
+deployment of its own name, so the projects on your user daemon stay
+apart:
+
+```console
+$ cd ~/work/shop && muructl deploy
+muru: shop: deployment shop (automatic: the application's name)
+$ cd ~/work/blog && muructl deploy
+muru: blog: deployment blog (automatic: the application's name)
+```
+
+A second checkout of a project names the same application, so a deploy
+from it makes the next release of that application, and says so:
+
+```console
+$ cd ~/work/shop-feature && muructl deploy
+muru: warning: shop's serving release r7 came from /Users/you/work/shop; this deploy is from /Users/you/work/shop-feature, and makes a release of the same application
+```
+
+To run the second copy beside the first, give it a name of its own,
+on the command line or in that checkout's `[tool.muru]`:
+
+```console
+$ muructl deploy shop-feature
+```
+
+```toml
+[tool.muru]
+app = "shop-feature"
+```
+
+It is then a separate application, with its own deployment, releases
+and `shop-feature.localhost` name.
+
 ## Deploying a snapshot
 
 Every `muructl deploy` makes a new release and starts it beside the one

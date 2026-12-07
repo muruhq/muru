@@ -161,6 +161,49 @@ Each column replaces the one to its left by name.
   naming both, and is not refused. The directory compared is the one
   the source was read or packed from.
 
+Building it settled five points the issues left open:
+
+- **A deployment `muructl deploy` named for an application holds it
+  only until a file claims it.** A file with another `deployment` key
+  that declares the application takes it, with the note an object
+  leaving `default` gets. Otherwise an application made by command
+  could never be moved into a deployment of several, since nothing
+  moves an object between two named deployments (ADR 0080).
+
+- **`muructl app set` works on an application whose deployment a
+  deploy chose.** ADR 0080 refuses it on an application a named
+  deployment owns because that deployment's files state its table. No
+  applied file states the table of an application a deploy placed, and
+  the refusal would have left `app set` working only before the first
+  deploy. An apply that declares the application ends this. A file
+  with no key that declares one application is a file that states the
+  table, so `app set` is refused there.
+
+- **An application a file declared in `default` stays in `default`**
+  when a deploy with no key, or a file with no key that declares it
+  alone, comes later. Without this a deploy would move the application
+  out and the next apply of the first file would move it back.
+
+- **A prune that does not name `default` is refused whenever
+  `default` would lose an object**, not only when the files belong to
+  `default` alone. The other reading, a prune that reaches `default`
+  for files that also belong to a named deployment, keeps the fault
+  for anyone who applies a directory.
+
+- **An export writes `deployment = "default"` for `default`**, since
+  the same tables with no key and one application would apply back as
+  that application's deployment. With no name, export writes the one
+  deployment that holds anything, and is refused when several do.
+  An overlay that stands for an application's schedule, or that
+  `muructl scale` made, goes with its application's deployment where
+  it was counted as `default`'s.
+
+One limit follows from choosing a file's deployment by what it
+declares: a file with no key that grows from one application to two,
+or loses its one, changes deployment, and its apply is then refused
+while its objects belong to the first. The refusal says to give the
+file a `deployment` key.
+
 ### Client classes (principles 1 to 4 and 9; issue 1172)
 
 Three levels in every mode:

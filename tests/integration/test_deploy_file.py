@@ -106,3 +106,114 @@ def test_a_deploy_takes_the_projects_application_and_reads_its_deploy_file(
         assert "the deploy would be refused" not in without.stdout, without.stdout
     finally:
         daemon.stop()
+
+
+def test_a_deploy_with_no_key_uses_a_deployment_of_the_applications_name(
+    tmp_path: Path,
+) -> None:
+    # Issues 1223 and 1222: a deploy whose file has no deployment key, or
+    # that reads no file, puts the application in a deployment of its own
+    # name, as an apply of the same file does; an application a named
+    # deployment owns stays there; and a deploy from another directory
+    # than the serving release's says so.
+
+    daemon = start_daemon(tmp_path)
+    python = ["--python", sys.executable]
+    shop = tmp_path / "shop"
+    blog = tmp_path / "blog"
+    feature = tmp_path / "shop-feature"
+
+    for project in (shop, blog, feature):
+        shutil.copytree(SHOP, project)
+
+    (shop / "muru.deploy.toml").write_text("[app.shop]\nthreads = 2\n")
+
+    def deployments() -> dict[str, list[str]]:
+        listed = json.loads(daemon.muructl("deployment", "list", "--json").stdout)
+        return {
+            entry["name"]: entry.get("apps", [])
+            for entry in listed["deployments"]
+            if entry["name"] != "default" or entry.get("apps")
+        }
+
+    try:
+        # The plan and the deploy name the deployment and why.
+
+        plan = daemon.muructl("deploy", *python, "--dry-run", cwd=shop)
+        assert "shop: deployment shop (automatic: the application's name)" in plan.stdout, plan
+        first = daemon.muructl("deploy", *python, cwd=shop)
+        assert "muru: shop: deployment shop (automatic: the application's name)" in first.stderr
+        second = daemon.muructl("deploy", "blog", *python, "--hold", "--no-file", cwd=blog)
+        assert "muru: blog: deployment blog (automatic: the application's name)" in second.stderr
+        assert deployments() == {"blog": ["blog"], "shop": ["shop"]}
+
+        # An apply of the same file is the same deployment, and its prune
+        # reaches that deployment alone: it is refused for the release
+        # the deploy made, and says nothing of the blog.
+
+        applied = daemon.muructl(
+            "apply", "-f", str(shop / "muru.deploy.toml"), "--prune", "--dry-run", check=False
+        )
+        assert "shop@r1 serves and the files do not declare it" in applied.stdout, applied.stdout
+        assert (
+            "muru: deployment shop (automatic: the file declares only the application shop)"
+        ) in applied.stdout, applied.stdout
+        assert "blog" not in applied.stdout, applied.stdout
+
+        # A second deploy keeps the deployment, and one from another
+        # checkout warns, in the plan as well.
+
+        again = daemon.muructl("deploy", *python, cwd=shop)
+        assert "muru: shop: deployment shop (kept)" in again.stderr, again.stderr
+        assert "warning" not in again.stderr, again.stderr
+
+        warning = (
+            f"muru: warning: shop's serving release r2 came from {shop.resolve()}; this deploy "
+            f"is from {feature.resolve()}, and makes a release of the same application"
+        )
+        plan = daemon.muructl("deploy", *python, "--dry-run", cwd=feature)
+        assert warning in plan.stderr, plan.stderr
+        elsewhere = daemon.muructl("deploy", *python, cwd=feature)
+        assert warning in elsewhere.stderr, elsewhere.stderr
+
+        # An application that app set made is default's until its first
+        # deploy, which moves it and says so; app set still works on it.
+
+        daemon.muructl("app", "set", "notes", "--env", "MODE=draft")
+        moved = daemon.muructl("deploy", "notes", *python, "--hold", "--no-file", cwd=blog)
+        assert "muru: note: app notes moves from the deployment default to notes" in moved.stderr
+        assert deployments()["notes"] == ["notes"]
+        daemon.muructl("app", "set", "notes", "--env", "MODE=live")
+
+        # An application a file declares under a deployment key stays in
+        # that deployment at a deploy with no key, and a deploy whose
+        # file names another is refused.
+
+        site = tmp_path / "site.toml"
+        site.write_text('deployment = "site"\n\n[app.blog]\n')
+        taken = daemon.muructl("apply", "-f", str(site))
+        assert "app blog moves from the deployment blog to site" in taken.stdout, taken.stdout
+        kept = daemon.muructl("deploy", "blog", *python, "--hold", "--no-file", cwd=blog)
+        assert "muru: blog: deployment site (kept: site declares it)" in kept.stderr, kept.stderr
+        (blog / "muru.deploy.toml").write_text('deployment = "web"\n')
+        refused = daemon.muructl("deploy", "blog", *python, "--hold", cwd=blog, check=False)
+        assert refused.returncode != 0
+        assert "app blog belongs to the deployment site" in refused.stderr, refused.stderr
+
+        # A prune that would take from default is refused unless it names
+        # default.
+
+        hosts = tmp_path / "hosts.toml"
+        hosts.write_text('[host.main]\nnames = ["main.test"]\n')
+        daemon.muructl("apply", "-f", str(hosts))
+        hosts.write_text('[host.other]\nnames = ["other.test"]\n')
+        refused = daemon.muructl("apply", "-f", str(hosts), "--prune", check=False)
+        assert refused.returncode == 1
+        assert (
+            "--prune would remove from the deployment default: host main; give the file a "
+            "deployment key, or say --prune=default"
+        ) in refused.stdout, refused.stdout
+        pruned = daemon.muructl("apply", "-f", str(hosts), "--prune=default")
+        assert "remove-host" in pruned.stdout, pruned.stdout
+    finally:
+        daemon.stop()

@@ -215,6 +215,12 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
 );
 ";
 
+/// The key of the record of the file that declared an object of
+/// `default`: the object's kind and its name.
+fn declared_key(kind: crate::deployments::Kind, key: &str) -> String {
+    format!("{} {key}", kind.as_str())
+}
+
 /// How many events are kept.
 const EVENT_RETENTION: u64 = 10_000;
 
@@ -1119,27 +1125,113 @@ impl Store {
 
     /// Record who owns the objects an apply declared: a named deployment
     /// for each of its own, and no record for one that is `default`'s.
-    pub fn set_owners(&self, owners: &crate::deployments::Owners) -> Result<(), StoreError> {
+    /// For an object of `default`, `files` gives the file that declared
+    /// it, which is recorded in place of the one before (ADR 0123); an
+    /// object a named deployment takes loses that record.
+    pub fn set_owners(
+        &self,
+        owners: &crate::deployments::Owners,
+        files: &BTreeMap<(crate::deployments::Kind, String), String>,
+    ) -> Result<(), StoreError> {
         self.with(|connection| {
             let transaction = connection.unchecked_transaction()?;
 
             for ((kind, key), deployment) in owners {
+                let declared = declared_key(*kind, key);
+
                 if deployment == crate::deployments::DEFAULT {
                     transaction.execute(
                         "DELETE FROM ownership WHERE kind = ?1 AND key = ?2",
                         params![kind.as_str(), key],
                     )?;
+
+                    if let Some(file) = files.get(&(*kind, key.clone())) {
+                        transaction.execute(
+                            "INSERT INTO ownership (kind, key, deployment) VALUES ('file', ?1, ?2) \
+                             ON CONFLICT(kind, key) DO UPDATE SET deployment = excluded.deployment",
+                            params![declared, file],
+                        )?;
+                    }
                 } else {
                     transaction.execute(
                         "INSERT INTO ownership (kind, key, deployment) VALUES (?1, ?2, ?3) \
                          ON CONFLICT(kind, key) DO UPDATE SET deployment = excluded.deployment",
                         params![kind.as_str(), key, deployment],
                     )?;
+                    transaction.execute(
+                        "DELETE FROM ownership WHERE kind = 'file' AND key = ?1",
+                        params![declared],
+                    )?;
                 }
             }
 
             transaction.commit()?;
             Ok(())
+        })
+    }
+
+    /// The file that last declared each object of `default` (ADR 0123),
+    /// by the object's kind and name. An object a command made, or one
+    /// whose apply named no file, has none.
+    pub fn declared_files(
+        &self,
+    ) -> Result<BTreeMap<(crate::deployments::Kind, String), String>, StoreError> {
+        self.with(|connection| {
+            let mut statement =
+                connection.prepare("SELECT key, deployment FROM ownership WHERE kind = 'file'")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut files = BTreeMap::new();
+
+            for row in rows {
+                let (declared, file) = row?;
+
+                if let Some((kind, key)) = declared.split_once(' ')
+                    && let Some(kind) = crate::deployments::Kind::parse(kind)
+                {
+                    files.insert((kind, key.to_owned()), file);
+                }
+            }
+
+            Ok(files)
+        })
+    }
+
+    /// Record whether the deployment of an application was chosen by a
+    /// `muructl deploy` and not by an applied file (ADR 0123), which is
+    /// what lets `muructl app set` change an application a named
+    /// deployment owns: no file states its table.
+    pub fn mark_deployed(&self, app: &str, deployed: bool) -> Result<(), StoreError> {
+        self.with(|connection| {
+            if deployed {
+                connection.execute(
+                    "INSERT INTO ownership (kind, key, deployment) VALUES ('deployed', ?1, '') \
+                     ON CONFLICT(kind, key) DO NOTHING",
+                    params![app],
+                )?;
+            } else {
+                connection.execute(
+                    "DELETE FROM ownership WHERE kind = 'deployed' AND key = ?1",
+                    params![app],
+                )?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Whether a `muructl deploy` chose the application's deployment.
+    pub fn deployed(&self, app: &str) -> Result<bool, StoreError> {
+        self.with(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT 1 FROM ownership WHERE kind = 'deployed' AND key = ?1",
+                    params![app],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
         })
     }
 

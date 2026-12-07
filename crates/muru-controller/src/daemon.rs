@@ -263,6 +263,8 @@ pub struct StartApply {
     /// The files, a deployment to a document, or why they could not be
     /// read.
     pub documents: Result<Vec<String>, String>,
+    /// The file each document was read from, in their order.
+    pub files: Vec<String>,
     /// How far the apply's removals reach.
     pub prune: crate::deployments::Prune,
 }
@@ -303,9 +305,13 @@ impl StartApply {
             .and_then(|texts| {
                 let parsed = texts
                     .iter()
-                    .map(|text| muru_config::Document::parse(text))
+                    .enumerate()
+                    .map(|(index, text)| {
+                        let file = self.files.get(index).cloned().unwrap_or_default();
+                        muru_config::Document::parse(text).map(|document| (document, file))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::deployments::fold(parsed)
+                crate::deployments::fold(parsed, &crate::deployments::placed(store))
             }) {
             Ok(declared) => declared,
             Err(error) => return (false, format!("cannot be applied: {}", on_one_line(&error))),
@@ -350,8 +356,10 @@ impl StartApply {
         let report = client
             .apply_config(muru_proto::admin::v1::ApplyConfigRequest {
                 documents,
+                document_files: self.files,
                 prune: self.prune.any(),
                 prune_all: self.prune == crate::deployments::Prune::All,
+                prune_default: self.prune == crate::deployments::Prune::Default,
                 ..muru_proto::admin::v1::ApplyConfigRequest::default()
             })
             .await

@@ -318,11 +318,16 @@ def test_an_apply_that_adds_several_releases_says_which_serves(
 def test_files_and_commands_on_one_application(daemon: Daemon, tmp_path: Path) -> None:
     # Issue 933. The files declare r1 and r2 and name r2 as serving.
 
+    # The file names default, where files and commands meet: with no key
+    # it would be the deployment shop, whose settings are the file's
+    # alone (issue 1222).
+
     config = tmp_path / "shop.toml"
     declared = release("shop", "r1") + release("shop", "r2", threads=2)
-    config.write_text("[app.shop]\nserving = 'r1'\n\n" + declared)
+    default = "deployment = 'default'\n\n"
+    config.write_text(default + "[app.shop]\nserving = 'r1'\n\n" + declared)
     assert apply(daemon, config).returncode == 0
-    names_r2 = "[app.shop]\nserving = 'r2'\n\n" + declared
+    names_r2 = default + "[app.shop]\nserving = 'r2'\n\n" + declared
     config.write_text(names_r2)
     assert apply(daemon, config).returncode == 0
     assert daemon.releases("shop")[0] == {"release": "shop@r2", "state": "ready", "serving": "yes"}
@@ -348,7 +353,7 @@ def test_files_and_commands_on_one_application(daemon: Daemon, tmp_path: Path) -
 
     # Files that name r1 move traffic back, and say a command chose r2.
 
-    config.write_text("[app.shop]\nserving = 'r1'\n\n" + declared)
+    config.write_text(default + "[app.shop]\nserving = 'r1'\n\n" + declared)
     reverted = apply(daemon, config, "--dry-run")
     assert (
         "shop@r2 was made serving by a command, not by applied files; this apply moves the "
@@ -378,7 +383,7 @@ def test_files_and_commands_on_one_application(daemon: Daemon, tmp_path: Path) -
     # --prune the hotfix, now the release a rollback restores, stays, and
     # r1, which is neither, goes once the files drop it.
 
-    config.write_text("[app.shop]\nserving = 'r2'\n\n" + release("shop", "r2", threads=2))
+    config.write_text(default + "[app.shop]\nserving = 'r2'\n\n" + release("shop", "r2", threads=2))
     pruned = apply(daemon, config, "--prune")
     assert pruned.returncode == 0, pruned.stdout + pruned.stderr
     assert (
@@ -482,11 +487,17 @@ def test_a_release_that_does_not_start_leaves_nothing_changed(
     # the releases and the application it added go, and the host and
     # route the same files declare are not written.
 
+    # The file has a key, since it comes to declare a second
+    # application: one with no key is the deployment of its one
+    # application, and default's with two (issue 1222).
+
     config = tmp_path / "shop.toml"
-    config.write_text(release("shop", "r1"))
+    keyed = "deployment = 'shop'\n\n"
+    config.write_text(keyed + release("shop", "r1"))
     assert apply(daemon, config).returncode == 0
     config.write_text(
-        ROUTED
+        keyed
+        + ROUTED
         + "[app.shop]\nserving = 'r3'\n\n"
         + release("other", "r1")
         + release("shop", "r1")
@@ -569,7 +580,7 @@ def test_an_apply_waits_for_the_one_under_way(daemon: Daemon, tmp_path: Path) ->
     waiting = apply(daemon, second)
     assert waiting.returncode == 0, waiting.stdout + waiting.stderr
     assert "muru: another apply was under way; this one waited for it to end" in waiting.stdout
-    assert "promote" not in waiting.stdout and "deploy" not in waiting.stdout, waiting.stdout
+    assert "promote" not in waiting.stdout and "deploy  " not in waiting.stdout, waiting.stdout
     assert "create-route    route shop /" in waiting.stdout, waiting.stdout
     response = daemon.request("/", host="shop.test")
     assert json.loads(response.body)["release"] == "r1"
@@ -643,10 +654,12 @@ def test_prune_removes_what_the_files_no_longer_contain(daemon: Daemon, tmp_path
     assert pruned.stdout.splitlines()[1].split() == ["remove-release", "shop@r1", "removed"]
     assert daemon.releases("shop") == [{"release": "shop@r2", "state": "ready", "serving": "yes"}]
 
-    # An empty file with --prune removes the application itself, its
-    # running release drained and stopped first.
+    # A file of the deployment with nothing in it, with --prune, removes
+    # the application itself, its running release drained and stopped
+    # first. The file with no key was the deployment shop, for its one
+    # application (issue 1222).
 
-    config.write_text("# nothing declared\n")
+    config.write_text("deployment = 'shop'\n# nothing declared\n")
     emptied = apply(daemon, config, "--prune")
     assert emptied.returncode == 0, emptied.stdout + emptied.stderr
     outcomes = [line.split(None, 2) for line in emptied.stdout.splitlines()[1:]]

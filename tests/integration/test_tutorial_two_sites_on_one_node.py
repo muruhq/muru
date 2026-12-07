@@ -140,13 +140,18 @@ def test_the_two_sites_tutorial(tmp_path: Path) -> None:
         hosts = daemon.muructl("host", "list").stdout
         assert "shop             yes      all        shop.localhost" in hosts
         assert "upstream notes" in daemon.muructl("route", "list").stdout
-        exported = daemon.muructl("deployment", "export").stdout
+        kept = tmp_path / "kept"
+        daemon.muructl("deployment", "export", "--dir", str(kept))
+        assert sorted(path.name for path in kept.iterdir()) == ["default.toml", "shop.toml"]
+        exported = (kept / "default.toml").read_text()
         assert "[upstream.notes]" in exported and "[host.blog]" in exported
 
-        # Clean up: the default deployment goes as a unit, so the next
-        # tutorial starts from an empty daemon.
+        # Clean up: what the file applied is default's and the shop is a
+        # deployment of its own name, and both go, so the next tutorial
+        # starts from an empty daemon.
 
-        daemon.muructl("deployment", "remove", "default", "--data", "--yes")
+        daemon.muructl("deployment", "remove", "default", "--yes")
+        daemon.muructl("deployment", "remove", "shop", "--data", "--yes")
         assert daemon.muructl("host", "list").stdout.strip() == "no virtual hosts"
         assert daemon.muructl("upstream", "list").stdout.strip() == "no upstreams"
         assert daemon.muructl("app", "list").stdout.strip() == "no applications"

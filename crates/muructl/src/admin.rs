@@ -1438,8 +1438,9 @@ pub struct DaemonRunArgs {
     apply: Vec<PathBuf>,
 
     /// With --apply: also remove what the files do not contain, of the
-    /// deployments they name; with --prune=all, of every deployment, so
-    /// the files are the whole of what the daemon serves.
+    /// deployments they belong to. The deployment default is reached
+    /// only with --prune=default; with --prune=all every deployment is,
+    /// so the files are the whole of what the daemon serves.
     #[arg(
         long,
         requires = "apply",
@@ -1597,11 +1598,16 @@ fn start_apply(args: &DaemonRunArgs) -> Option<muru_controller::daemon::StartApp
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    let documents = load_documents(&args.apply).map_err(|error| format!("{error:#}"));
+    let loaded = load_documents(&args.apply).map_err(|error| format!("{error:#}"));
+    let files = loaded
+        .as_ref()
+        .map(|loaded| loaded.files.clone())
+        .unwrap_or_default();
 
     Some(muru_controller::daemon::StartApply {
         paths: paths.join(" and "),
-        documents,
+        documents: loaded.map(|loaded| loaded.documents),
+        files,
         prune: PruneScope::reach(args.prune),
     })
 }
@@ -6421,6 +6427,7 @@ impl ReleaseArgs {
     /// gives them.
     pub(crate) fn request(self, app: &str, source: &str, python: String) -> pb::DeployRequest {
         pb::DeployRequest {
+            packed_from: String::new(),
             deploy_file: String::new(),
             deploy_file_path: String::new(),
             metadata: std::collections::BTreeMap::new(),
@@ -6674,6 +6681,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         if let Some(snapshot) = &snapshot {
             request.planned_source = snapshot.packed.digest.clone();
+            request.packed_from = source.display().to_string();
         }
 
         let mut plan = client
@@ -6734,6 +6742,7 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         request.source = String::new();
         request.stored_source = stored.digest;
+        request.packed_from = source.display().to_string();
     }
 
     let release = client.deploy(request).await.map_err(explain)?.into_inner();
@@ -6745,6 +6754,28 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
     if !release.notice.is_empty() {
         eprintln!("muru: warning: {}", release.notice);
+    }
+
+    // The deployment the application belongs to and how it was chosen,
+    // with what the deploy did or warns of beside it.
+
+    for warning in &release.deploy_warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+
+    for note in &release.deploy_notes {
+        eprintln!("muru: note: {note}");
+    }
+
+    if !release.deployment.is_empty() {
+        eprintln!(
+            "muru: {}",
+            deployment_line(
+                &release.app,
+                &release.deployment,
+                &release.deployment_origin
+            )
+        );
     }
 
     // Section 4.6: each limit the release asks for that a cap lowers.
@@ -6846,6 +6877,10 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         return;
     }
 
+    for warning in &plan.warnings {
+        eprintln!("muru: warning: {warning}");
+    }
+
     println!(
         "muru: plan (nothing changed): release {}@{}, {}",
         plan.app, plan.release, plan.description
@@ -6853,6 +6888,20 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
 
     if plan.new_app {
         println!("  the application {} would be created", plan.app);
+    }
+
+    // The deployment the application would belong to, and how it was
+    // chosen.
+
+    if !plan.deployment.is_empty() {
+        println!(
+            "  {}",
+            deployment_line(&plan.app, &plan.deployment, &plan.deployment_origin)
+        );
+    }
+
+    for note in &plan.notes {
+        println!("  note: {note}");
     }
 
     // Issue 1200: the file the application's table is read from, and
@@ -11430,8 +11479,9 @@ pub struct ApplyArgs {
     dry_run: bool,
 
     /// Also remove what the files do not contain, of the deployments
-    /// they name; with --prune=all, of every deployment, so the files
-    /// are the whole of what the daemon serves.
+    /// they belong to. The deployment default is reached only with
+    /// --prune=default; with --prune=all every deployment is, so the
+    /// files are the whole of what the daemon serves.
     #[arg(
         long,
         value_name = "REACH",
@@ -11480,7 +11530,11 @@ pub struct ApplyArgs {
 /// changed or everything applied, 2 for a dry run with changes planned
 /// and 1 for errors.
 pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
-    let (documents, snapshots) = load_documents_noting(&args.file)?;
+    let Loaded {
+        documents,
+        files,
+        snapshots,
+    } = load_documents(&args.file)?;
 
     // Issue 1206: the snapshot key is muructl deploy's. A file with it
     // is applied as any other, and a dry run says so.
@@ -11500,8 +11554,10 @@ pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
     let report = client
         .apply_config(pb::ApplyConfigRequest {
             documents,
+            document_files: files,
             document: String::new(),
             prune_all: args.prune == Some(PruneScope::All),
+            prune_default: args.prune == Some(PruneScope::Default),
             dry_run: args.dry_run,
             prune: args.prune.is_some(),
             override_freeze: args.override_freeze,
@@ -11533,8 +11589,8 @@ pub async fn apply(args: ApplyArgs) -> anyhow::Result<i32> {
 pub enum DeploymentCommand {
     /// List the deployments: the named sets of applications, hosts and
     /// routes this daemon serves, each applied, pruned and removed
-    /// together. default holds what files with no deployment key and
-    /// commands made.
+    /// together. An application muructl deploy made is in a deployment
+    /// of its own name, and default holds what nothing else claims.
     List {
         #[command(flatten)]
         socket: SocketArgs,
@@ -11571,8 +11627,8 @@ pub enum DeploymentCommand {
     /// Write desired state as a file that applies back without changes.
     Export {
         /// The deployment to write, with its deployment key at the top.
-        /// With none, a daemon whose files name no deployment writes
-        /// everything, as default.
+        /// With none, a daemon with one deployment that holds anything
+        /// writes that one.
         #[arg(conflicts_with_all = ["dir", "app"])]
         name: Option<String>,
 
@@ -11588,7 +11644,7 @@ pub enum DeploymentCommand {
         app: Option<String>,
 
         /// With --app: write this deployment's name at the top, for a
-        /// file that moves the application out of default.
+        /// file that takes the application into that deployment.
         #[arg(long = "as", value_name = "DEPLOYMENT", requires = "app")]
         as_deployment: Option<String>,
 
@@ -11684,9 +11740,7 @@ pub async fn config_export(exporting: Exporting, socket: SocketArgs) -> anyhow::
         })
         .map(|deployment| deployment.name)
         .collect();
-    let several = named
-        .iter()
-        .any(|name| name != muru_controller::deployments::DEFAULT);
+    let several = named.len() > 1;
 
     // One file cannot say which deployment each of its tables belongs
     // to, so a daemon with named deployments is exported one at a time,
@@ -11732,8 +11786,18 @@ pub async fn config_export(exporting: Exporting, socket: SocketArgs) -> anyhow::
         ))
     };
 
+    // With no name and one deployment, that one is written, with its
+    // key, so that the file applies back as the same deployment.
+
     let Some(dir) = &exporting.dir else {
-        print!("{}", fetch(exporting.name.as_deref()).await?);
+        let only = named
+            .first()
+            .map_or(muru_controller::deployments::DEFAULT, String::as_str);
+        let name = exporting
+            .name
+            .as_deref()
+            .or_else(|| exporting.app.is_none().then_some(only));
+        print!("{}", fetch(name).await?);
         return Ok(());
     };
 
@@ -11902,15 +11966,21 @@ pub async fn deployment_remove(
     let request = pb::ApplyConfigRequest {
         documents: vec![document],
         prune: true,
+        prune_default: true,
         dry_run: true,
         remove_data: data,
         ..pb::ApplyConfigRequest::default()
     };
-    let plan = client
+    let mut plan = client
         .apply_config(request.clone())
         .await
         .map_err(explain)?
         .into_inner();
+
+    // The plan is of a file with nothing in it, whose deployment the
+    // command named.
+
+    plan.notes.retain(|note| !note.starts_with("deployment "));
 
     if plan.changes.is_empty() && plan.errors.is_empty() {
         println!("muru: the deployment {name} holds nothing");
@@ -11951,11 +12021,12 @@ pub async fn config_diff(
     json: bool,
     socket: SocketArgs,
 ) -> anyhow::Result<i32> {
-    let documents = load_documents(&file)?;
+    let loaded = load_documents(&file)?;
     let mut client = client::connect(&socket.endpoint()?).await?;
     let report = client
         .diff_config(pb::DiffConfigRequest {
-            documents,
+            documents: loaded.documents,
+            document_files: loaded.files,
             document: String::new(),
         })
         .await
@@ -12102,15 +12173,23 @@ fn resolve_route_overlay(route: &mut muru_config::RouteOverlay, absolute: &dyn F
 /// The files that have the `snapshot` key, each with what it says.
 type SnapshotKeys = Vec<(PathBuf, bool)>;
 
-/// The files `-f` names, read as one document: each file as it is, and
-/// of a directory its .toml files in name order.
-fn load_documents(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
-    load_documents_noting(paths).map(|(documents, _)| documents)
+/// The files `-f` names as an apply sends them.
+struct Loaded {
+    /// The documents: the files that share a `deployment` key as one,
+    /// and each file with no key as one of its own, since the deployment
+    /// of such a file is decided by what it alone declares (ADR 0123).
+    documents: Vec<String>,
+    /// The path of the file each document was read from, in their
+    /// order; several for files that share a key.
+    files: Vec<String>,
+    /// Each file that has the `snapshot` key and what it says, which
+    /// only `muructl deploy` reads (issue 1206).
+    snapshots: SnapshotKeys,
 }
 
-/// [`load_documents`], with each file that has the `snapshot` key and
-/// what it says, which only `muructl deploy` reads (issue 1206).
-fn load_documents_noting(paths: &[PathBuf]) -> anyhow::Result<(Vec<String>, SnapshotKeys)> {
+/// The files `-f` names, read for an apply: each file as it is, and of a
+/// directory its .toml files in name order.
+fn load_documents(paths: &[PathBuf]) -> anyhow::Result<Loaded> {
     let mut files = Vec::new();
     let mut snapshots = Vec::new();
 
@@ -12160,10 +12239,12 @@ fn load_documents_noting(paths: &[PathBuf]) -> anyhow::Result<(Vec<String>, Snap
     }
 
     // Files are read a deployment at a time: those with the same
-    // `deployment` key, or with none, are one document (ADR 0080).
+    // `deployment` key are one document (ADR 0080), and each file with
+    // no key is one of its own.
 
-    let mut deployments: std::collections::BTreeMap<String, muru_config::Document> =
+    let mut keyed: std::collections::BTreeMap<String, (muru_config::Document, Vec<String>)> =
         std::collections::BTreeMap::new();
+    let mut keyless: Vec<(muru_config::Document, Vec<String>)> = Vec::new();
 
     for file in files {
         let text = std::fs::read_to_string(&file)
@@ -12211,27 +12292,49 @@ fn load_documents_noting(paths: &[PathBuf]) -> anyhow::Result<(Vec<String>, Snap
             std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
         });
         resolve_paths(&mut parsed, &base);
-        deployments
-            .entry(parsed.deployment.clone().unwrap_or_default())
-            .or_default()
-            .merge(parsed)
-            .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+
+        let path = base
+            .join(file.file_name().unwrap_or_default())
+            .display()
+            .to_string();
+
+        match parsed.deployment.clone() {
+            Some(name) => {
+                let (document, paths) = keyed.entry(name).or_default();
+                document
+                    .merge(parsed)
+                    .map_err(|error| anyhow::anyhow!("{}: {error}", file.display()))?;
+                paths.push(path);
+            }
+            None => keyless.push((parsed, vec![path])),
+        }
     }
 
-    let documents = deployments
-        .into_values()
-        .map(|document| document.to_toml().context("writing the configuration"))
-        .collect::<anyhow::Result<Vec<String>>>()?;
+    let mut documents = Vec::new();
+    let mut files = Vec::new();
 
-    Ok((documents, snapshots))
+    for (document, paths) in keyless.into_iter().chain(keyed.into_values()) {
+        documents.push(document.to_toml().context("writing the configuration")?);
+        files.push(paths.join(", "));
+    }
+
+    Ok(Loaded {
+        documents,
+        files,
+        snapshots,
+    })
 }
 
-/// How far `--prune` reaches: the deployments the files name, which is
-/// the flag alone, or every deployment.
+/// How far `--prune` reaches: the deployments the files belong to, which
+/// is the flag alone, with the deployment default only when asked for,
+/// or every deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PruneScope {
-    /// The deployments the files name.
+    /// The deployments the files belong to; refused when the deployment
+    /// default would lose anything.
     Files,
+    /// The same, the deployment default among them.
+    Default,
     /// Every deployment, so the files are the whole of what is served.
     All,
 }
@@ -12241,6 +12344,7 @@ impl PruneScope {
     fn flag(self) -> &'static str {
         match self {
             PruneScope::Files => "--prune",
+            PruneScope::Default => "--prune=default",
             PruneScope::All => "--prune=all",
         }
     }
@@ -12250,8 +12354,20 @@ impl PruneScope {
         match scope {
             None => muru_controller::deployments::Prune::No,
             Some(PruneScope::Files) => muru_controller::deployments::Prune::Files,
+            Some(PruneScope::Default) => muru_controller::deployments::Prune::Default,
             Some(PruneScope::All) => muru_controller::deployments::Prune::All,
         }
+    }
+}
+
+/// The deployment a deploy puts its application in and how it was
+/// chosen, as one line: `shop: deployment shop (automatic: the
+/// application's name)`.
+fn deployment_line(app: &str, deployment: &str, origin: &str) -> String {
+    if origin.is_empty() {
+        format!("{app}: deployment {deployment}")
+    } else {
+        format!("{app}: deployment {deployment} ({origin})")
     }
 }
 

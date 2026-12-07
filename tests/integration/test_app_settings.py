@@ -78,7 +78,12 @@ def test_an_applied_file_sets_the_applications_settings(tmp_path: Path) -> None:
         # Issue 925: muructl dropped these on the way to the daemon, for
         # one file as for a directory.
 
+        # The file names default, where a command may change what a file
+        # wrote: with no key it would be the deployment shop, whose
+        # settings are the file's alone (issue 1222).
+
         shop.write_text(
+            "deployment = 'default'\n\n"
             "[app.shop]\nprocesses = 3\nmax_lifetime = '3600s'\n\n"
             "[app.shop.env]\nDATABASE_URL = 'postgres://db/shop'\n\n"
             "[app.shop.timeouts]\nhard_timeout = '40s'\n\n"
@@ -107,7 +112,7 @@ def test_an_applied_file_sets_the_applications_settings(tmp_path: Path) -> None:
         # A file states the table in full: one without a setting takes it
         # away.
 
-        shop.write_text("[app.shop]\nprocesses = 3\n")
+        shop.write_text("deployment = 'default'\n\n[app.shop]\nprocesses = 3\n")
         daemon.muructl("apply", "-f", str(files))
         shown = json.loads(daemon.muructl("app", "show", "shop", "--json").stdout)
         assert shown.get("env", []) == [] and shown["processes"] == 3, shown
@@ -129,7 +134,7 @@ def test_an_applied_file_sets_the_applications_settings(tmp_path: Path) -> None:
         (files / "threads.toml").write_text("[app.shop]\nthreads = 2\n")
         refused = daemon.muructl("apply", "-f", str(files), check=False)
         assert refused.returncode != 0
-        assert "app shop has settings declared twice" in refused.stderr, refused.stderr
-        assert "threads.toml" in refused.stderr, refused.stderr
+        said = refused.stdout + refused.stderr
+        assert ".toml: app shop has settings declared twice" in said, said
     finally:
         daemon.stop()

@@ -406,14 +406,22 @@ def test_export_round_trips_hosts_and_routes_and_prune_removes_them(
     # Pruning the hosts is refused while several applications serve.
 
     config.write_text(APPLICATIONS)
-    refused = apply(daemon, config, "--prune")
+    refused = apply(daemon, config, "--prune=default")
     assert refused.returncode == 1 and "no hosts declared" in refused.stdout, refused.stdout
 
     # With one application left to serve, pruning removes routes, then
     # hosts, and the edge goes back to serving everything.
 
+    # The file's objects are default's, which a prune reaches by name
+    # (issue 1222), and the shop, which a file declared there, stays in
+    # it when the file comes to declare the shop alone.
+
     config.write_text(release("shop", SHOP))
-    pruned = apply(daemon, config, "--prune")
+    refused = apply(daemon, config, "--prune")
+    assert refused.returncode == 1, refused.stdout
+    assert "--prune would remove from the deployment default: " in refused.stdout, refused.stdout
+    assert "or say --prune=default" in refused.stdout, refused.stdout
+    pruned = apply(daemon, config, "--prune=default")
     assert pruned.returncode == 0, pruned.stdout + pruned.stderr
     actions = [
         line.split()[0]
@@ -625,7 +633,8 @@ def test_a_certificate_is_named_as_an_entry_of_the_store(tmp_path: Path) -> None
         assert {host["name"]: host.get("certificate") for host in listed}["shop"] == (
             "certs:shop-test"
         )
-        assert 'tls = "certs:shop-test"' in daemon.muructl("deployment", "export").stdout
+        exported = daemon.muructl("deployment", "export", "default").stdout
+        assert 'tls = "certs:shop-test"' in exported
 
         # An entry that is not there is refused, as a missing file is.
 
