@@ -84,8 +84,12 @@ def test_body_idle_timeout_answers_408(tmp_path: Path) -> None:
         "chunked": b"Transfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n",
     }
 
+    cut = "OSError: the request body ended before the client had sent all of it"
+
     try:
         for name, rest in stalled.items():
+            server.mark_log()
+
             with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
                 sock.sendall(b"POST /echo HTTP/1.1\r\nHost: t\r\n" + rest)
                 data = b""
@@ -99,12 +103,12 @@ def test_body_idle_timeout_answers_408(tmp_path: Path) -> None:
             assert data.startswith(b"HTTP/1.1 408"), (name, data)
             assert b"reason: client_timeout" in data, name
 
-        # The application was not told the part that arrived was the
-        # whole body: its read raised (issue 1234).
+            # The application was not told the part that arrived was
+            # the whole body: its read raised (issue 1234). The worker
+            # logs that after the edge has answered.
 
-        cut = "OSError: the request body ended before the client had sent all of it"
-        assert server.wait_for_log(cut), server.log()
-        assert server.log().count(cut) == len(stalled)
+            assert server.wait_for_log(cut), (name, server.log())
+
         assert server.get("/").status == 200
     finally:
         server.stop()
