@@ -17,7 +17,9 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import socket
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -212,6 +214,45 @@ def test_a_redirect_is_a_get_with_no_body_whatever_the_request_was(site: Daemon)
         report = json.loads(response.body)
         assert (report["method"], report["body"]) == ("GET", "")
         assert response.header("x-muru-redirect-method") is None
+
+
+def test_a_redirect_does_not_wait_for_an_unread_body_to_be_discarded(site: Daemon) -> None:
+    # The client stalls part way through a body the application never
+    # reads. The target is asked at once, while the edge gives the
+    # client its two seconds to send the rest, and the answer goes out
+    # when those are over, on a connection that is then closed (issue
+    # 1240).
+
+    head = (
+        b"POST /redirect-to?path=/asked-at-once HTTP/1.1\r\n"
+        b"Host: site.test\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\n\r\n"
+    )
+
+    with socket.create_connection(("127.0.0.1", site.port), timeout=30) as client:
+        started = time.monotonic()
+        client.sendall(head + b"x" * 1000)
+
+        def asked() -> bool:
+            logs = (site.base / "logs").rglob("*.log")
+            return any("shop: served /asked-at-once" in log.read_text() for log in logs)
+
+        while not asked() and time.monotonic() - started < 1.5:
+            time.sleep(0.05)
+
+        assert asked(), "the target was not asked while the body was being discarded"
+        answer = b""
+
+        while b"\r\n\r\n" not in answer:
+            piece = client.recv(65536)
+            assert piece, answer
+            answer += piece
+
+        answered = time.monotonic() - started
+
+    lines = answer.split(b"\r\n\r\n")[0].decode().lower().split("\r\n")
+    assert lines[0].startswith("http/1.1 200"), answer
+    assert "connection: close" in lines, "the rest of the body was never read"
+    assert answered > 1.5, "the answer waited for the body to be given up"
 
 
 def test_a_route_says_which_bodies_its_application_takes(site: Daemon) -> None:

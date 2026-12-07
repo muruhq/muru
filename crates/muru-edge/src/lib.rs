@@ -1898,6 +1898,11 @@ async fn serve<I>(
             let mut checks = 0usize;
             let mut admitted = false;
 
+            // Issue 1240: the client's body, while what an application
+            // that redirected left unread of it is discarded.
+
+            let mut settling: Option<link::Settling> = None;
+
             // Section 4.20: what a development run tells the browser,
             // gathered over every hop of the request.
 
@@ -2668,6 +2673,11 @@ async fn serve<I>(
                 }
 
                 merged.extend(redirect.merged);
+
+                if settling.is_none() {
+                    settling = redirect.settling;
+                }
+
                 body = None;
                 request_id = format!("{base_id}-{hop}");
             };
@@ -2676,6 +2686,17 @@ async fn serve<I>(
             // the final response.
 
             let mut response = response;
+
+            // Section 4.6 (issue 1240): the response waits for what is
+            // left of a redirected request's body to be read or given
+            // up, as any response does for its own request's, and the
+            // connection is kept only when it was read.
+
+            if let Some(settling) = settling.take()
+                && !settling.read().await
+            {
+                response = close_after(response, parts.version);
+            }
 
             for (name, value) in &merged {
                 if name == http::header::SET_COOKIE {

@@ -1197,6 +1197,17 @@ impl Return {
         matches!(waited, Ok(Ok(read)) if *read == Some(true))
     }
 
+    /// The same wait, to be made later: by the final response of a
+    /// request whose application redirected internally, so that the
+    /// sub-request is not held up while the rest of the client's body is
+    /// discarded (issue 1240). The time allowed runs from now.
+    fn settling(&self) -> Settling {
+        Settling {
+            settled: self.settled.subscribe(),
+            until: tokio::time::Instant::now() + SETTLE_WAIT,
+        }
+    }
+
     /// Tell the body pump, if it is waiting, that the application is reading.
     fn continue_request(&self) {
         self.proceeded.store(true, Ordering::Relaxed);
@@ -1595,6 +1606,29 @@ pub struct Redirect {
     /// response: Content-Disposition, Cache-Control, Expires, Set-Cookie,
     /// Vary and a non-empty Content-Type.
     pub merged: HeaderMap,
+    /// The client's request body, where what the application left
+    /// unread of it is still being discarded: the final response waits
+    /// for it, and the sub-request does not (issue 1240).
+    pub settling: Option<Settling>,
+}
+
+/// A request body that is being read to its end or given up while the
+/// request goes on as a sub-request (section 4.6, issue 1240).
+#[derive(Debug)]
+pub struct Settling {
+    settled: watch::Receiver<Option<bool>>,
+    until: tokio::time::Instant,
+}
+
+impl Settling {
+    /// Wait for the body to be read to its end or given up, and say
+    /// whether it was read, so the client connection can be kept.
+    pub(crate) async fn read(mut self) -> bool {
+        let waited =
+            tokio::time::timeout_at(self.until, self.settled.wait_for(Option::is_some)).await;
+
+        matches!(waited, Ok(Ok(read)) if *read == Some(true))
+    }
 }
 
 /// The most hops an internal redirect chain may take.
@@ -2701,12 +2735,17 @@ async fn handle_inner(
     // is counted for the application that answered it.
 
     if upgrade.is_none()
-        && let Some(redirect) = redirect_from(&head, response_end, flags)
+        && let Some(mut redirect) = redirect_from(&head, response_end, flags)
     {
-        // A body left unread is dropped by the time this returns, and
-        // hyper closes the client connection after the final response.
+        // What the application left unread of the request body is
+        // discarded while the sub-request runs, which never sees it, and
+        // the final response is what waits for that to end (issue 1240).
 
-        set_aside(reader, &back, response_end, limits, settles).await;
+        set_aside(reader, &back, response_end, limits, false).await;
+
+        if settles {
+            redirect.settling = Some(back.settling());
+        }
 
         if let Some(recording) = recording.take() {
             recording.hop(u16::try_from(head.status).unwrap_or(500));
@@ -2978,6 +3017,7 @@ pub(crate) fn redirect_from(
         host: host.filter(|name| !name.is_empty()),
         headers,
         merged,
+        settling: None,
     })
 }
 
