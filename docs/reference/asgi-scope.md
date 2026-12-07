@@ -41,9 +41,9 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `precheck` | `True` on an upload route's precheck, the request's headers sent before its body |
 | `tls` | Over HTTPS only: a dictionary with `version`, `cipher`, `server_name`, `alpn` and `ja4` |
 | `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, while `client` is the client it forwarded |
-| `internal`, `redirect_url`, `redirect_query_string`, `redirect_status` | Only on a request that arrived by [internal redirect](../howto/internal-redirects.md): `True`, the path and query the client asked for, and the status the redirecting application answered; `muru.is_internal(scope)` reads them |
-| `error_reason` | Only when the edge asked the application for an [error page](../howto/error-pages.md): the error's reason, while `redirect_status` is its status |
-| `auth_request`, `original_method`, `original_uri`, `original_host` | Only on an [authentication sub-request](../howto/auth-subrequests.md): `True`, and the method, path and query, and host of the request being decided about; `internal` is `True` too, and the `redirect_*` keys are absent |
+| `subrequest` | Only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md); `muru.is_subrequest(scope)` reads it |
+| `original_method`, `original_path`, `original_query`, `original_host` | With `subrequest`: the method, path, query string and host of the request as the client sent it, the path decoded as the scope's `path` is |
+| `original_status`, `error_reason` | Only when the edge asked the application for an error page: the error's status, an integer, and its reason |
 
 A `websocket` scope also advertises `websocket.http.response`, so the
 application may decline the handshake with a response of its own. On

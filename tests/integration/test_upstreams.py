@@ -639,8 +639,8 @@ def test_x_muru_headers_count_only_from_a_trusted_upstream(site: Fixture) -> Non
     trusted = call(site.daemon.port, "/trusted/redirect")
     assert trusted.status == 200
     seen = json.loads(trusted.body)
-    assert seen["internal"] is True
-    assert seen["redirect_url"] == "/trusted/redirect"
+    assert seen["subrequest"] == "redirect"
+    assert seen["original_path"] == "/trusted/redirect"
 
 
 def test_a_static_route_falls_back_to_an_upstream(site: Fixture) -> None:

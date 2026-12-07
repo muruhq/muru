@@ -20,7 +20,6 @@ specification is maintained.
 | HTTP_* | request headers, after stripping and normalisation |
 | HTTPS | on for https |
 | REQUEST_ID | the request id, also in the access log |
-| REDIRECT_URL, REDIRECT_QUERY_STRING, REDIRECT_STATUS | on internal redirects and error page handlers |
 | wsgi.version, wsgi.url_scheme, wsgi.input, wsgi.errors | as PEP 3333; wsgi.errors writes to the worker's stderr stream |
 | wsgi.multithread, wsgi.multiprocess, wsgi.run_once | section 6.5 |
 | wsgi.input_terminated | always True |
@@ -30,7 +29,9 @@ specification is maintained.
 | muru.request_id, muru.release, muru.group, muru.mount | request and placement |
 | muru.proxy_addr | original peer when behind trusted proxies |
 | muru.host_captures | named groups from regular expression host names |
-| muru.internal, muru.error_reason | internal dispatch flag and the error reason for error handlers |
+| muru.subrequest | redirect, error_page or auth_check on a request the edge made for itself (sections 4.10, 4.12 and 4.16); absent on a client's own |
+| muru.original_method, muru.original_path, muru.original_query, muru.original_host | on a request the edge made: the request as the client sent it |
+| muru.original_status, muru.error_reason | on an error page request: the error's status, an integer, and its reason |
 | muru.precheck | true for upload precheck requests |
 | muru.uploads | upload references, read through muru.uploads.files() |
 | muru.max_body_size | limit in effect |
@@ -39,7 +40,6 @@ specification is maintained.
 | muru.client_class | client class assigned by the edge (section 4.14) |
 | muru.mode | site mode such as read-only, usually set by an overlay (sections 4.15 and 9.10) |
 | muru.overlays | names of overlays active for this request's route |
-| muru.auth_request, muru.original_method, muru.original_uri, muru.original_host | set on authentication sub-requests (section 4.16) |
 
 ## D.2 ASGI scope
 

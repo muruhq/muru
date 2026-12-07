@@ -1538,24 +1538,22 @@ pub(crate) fn build_scope<'py>(
         muru.set_item("mode", &head.mode)?;
     }
 
-    // Section 4.10: a request that arrived by internal redirect says so,
-    // with what the client asked for.
+    // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made
+    // for itself says which kind it is and what the client asked for.
 
     if let Some(internal) = &head.internal {
-        muru.set_item("internal", true)?;
+        muru.set_item("subrequest", &internal.subrequest)?;
+        muru.set_item("original_method", &internal.original_method)?;
 
-        // Section 4.16: an authentication sub-request describes the
-        // request it decides about instead.
+        // The path is decoded as the scope's own path is.
 
-        if internal.auth_request {
-            muru.set_item("auth_request", true)?;
-            muru.set_item("original_method", &internal.original_method)?;
-            muru.set_item("original_uri", &internal.original_uri)?;
-            muru.set_item("original_host", &internal.original_host)?;
-        } else {
-            muru.set_item("redirect_url", &internal.redirect_url)?;
-            muru.set_item("redirect_query_string", &internal.redirect_query_string)?;
-            muru.set_item("redirect_status", internal.redirect_status)?;
+        let original = wsgi::percent_decode(internal.original_path.as_bytes());
+        muru.set_item("original_path", String::from_utf8_lossy(&original).as_ref())?;
+        muru.set_item("original_query", &internal.original_query)?;
+        muru.set_item("original_host", &internal.original_host)?;
+
+        if internal.original_status != 0 {
+            muru.set_item("original_status", internal.original_status)?;
         }
 
         if !internal.error_reason.is_empty() {

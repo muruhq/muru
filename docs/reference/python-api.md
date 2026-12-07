@@ -111,12 +111,15 @@ name, empty for the others), `spec` (the module, or
 `module:callable`) and `error` (what a failed import raised, for
 `after_import`). `interface` is `wsgi`, `asgi` or `grpc`.
 
-## `muru.is_internal()`
+## `muru.is_subrequest()`
 
-`muru.is_internal(environ_or_scope)` returns whether the request arrived
-by [internal redirect](../howto/internal-redirects.md): `True` when a
-WSGI environ carries `muru.internal`, or an ASGI scope's
-`extensions["muru"]` carries `internal`. Outside Muru it is `False`.
+`muru.is_subrequest(environ_or_scope)` returns whether the edge made the
+request for itself: an [internal redirect](../howto/internal-redirects.md),
+a request for an [error page](../howto/error-pages.md) or an
+[authentication sub-request](../howto/auth-subrequests.md). It is `True`
+when a WSGI environ carries `muru.subrequest`, or an ASGI scope's
+`extensions["muru"]` carries `subrequest`. For a client's own request,
+and outside Muru, it is `False`.
 
 ## `muru.uploads`
 

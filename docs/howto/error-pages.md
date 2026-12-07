@@ -137,15 +137,21 @@ and node levels.
 With `path`, the edge sends a `GET` (a `HEAD` stays `HEAD`) for that
 path through routing as an internal sub-request, with the client's
 headers and no body, and uses what comes back with the error's own
-status and `Retry-After`. The handler sees the request as an
-[internal redirect](internal-redirects.md) does, with `REDIRECT_URL`,
-`REDIRECT_QUERY_STRING` and `REDIRECT_STATUS` (the error's status), and
-`muru.error_reason` in the WSGI environ, or `error_reason` under
-`extensions["muru"]` in an ASGI scope, holding the reason:
+status and `Retry-After`. The handler sees:
+
+| WSGI environ | ASGI `extensions["muru"]` | Value |
+| --- | --- | --- |
+| `muru.subrequest` | `subrequest` | `"error_page"` |
+| `muru.original_status` | `original_status` | the error's status, an integer |
+| `muru.error_reason` | `error_reason` | the error's reason, for example `app_error` |
+| `muru.original_method` | `original_method` | the client's method |
+| `muru.original_path` | `original_path` | the path the client asked for |
+| `muru.original_query` | `original_query` | its query string, empty when it had none |
+| `muru.original_host` | `original_host` | the host the client asked for |
 
 ```python
 def error_page(environ, start_response):
-    status = environ["REDIRECT_STATUS"]
+    status = environ["muru.original_status"]
     reason = environ["muru.error_reason"]
     body = render("error.html", status=status, reason=reason).encode()
     start_response("200 OK", [("Content-Type", "text/html; charset=utf-8")])

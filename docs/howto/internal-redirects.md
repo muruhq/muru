@@ -77,9 +77,12 @@ The target sees how it was reached:
 
 | Where | What |
 | --- | --- |
-| WSGI environ | `REDIRECT_URL` and `REDIRECT_QUERY_STRING`, the path and query the client asked for, `REDIRECT_STATUS`, the status the redirecting application answered, and `muru.internal` |
-| ASGI scope | `scope["extensions"]["muru"]`: `internal`, `redirect_url`, `redirect_query_string` and `redirect_status` |
-| Python | `muru.is_internal(environ_or_scope)` |
+| WSGI environ | `muru.subrequest`, which is `"redirect"`, and the client's request: `muru.original_method`, `muru.original_path`, `muru.original_query` and `muru.original_host` |
+| ASGI scope | `scope["extensions"]["muru"]`: `subrequest`, `original_method`, `original_path`, `original_query` and `original_host` |
+| Python | `muru.is_subrequest(environ_or_scope)` |
+
+After a chain of redirects the `original` values are still those of the
+request the client sent.
 
 A client's own `X-Muru-*` headers never reach an application, so a
 header only an internal request carries can be trusted on one.

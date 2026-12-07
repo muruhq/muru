@@ -7,8 +7,8 @@ applications can use it unconditionally.
 ``muru.context()`` says where the code runs, ``muru.request_id()``
 which request it serves, ``muru.logging`` holds the platform logging
 defaults, ``muru.RequestTimeout`` is what the soft timeout raises,
-``muru.is_internal()`` tells a request that arrived by internal
-redirect, ``muru.uploads`` reaches the files the edge stored for an
+``muru.is_subrequest()`` tells a request the edge made for itself
+from one a client sent, ``muru.uploads`` reaches the files the edge stored for an
 upload route, ``muru.panels`` adds panels to the development
 toolbar, and ``muru.loop()`` and ``muru.asgi`` serve requests
 handed between WSGI and ASGI (section 6.14 of the design
@@ -32,7 +32,7 @@ __all__ = [
     "__version__",
     "asgi",
     "context",
-    "is_internal",
+    "is_subrequest",
     "logging",
     "loop",
     "panels",
@@ -55,24 +55,29 @@ def loop() -> asyncio.AbstractEventLoop | None:
     return _asgi.current_loop()
 
 
-def is_internal(request: Mapping[str, Any]) -> bool:
-    """Whether a WSGI environ or ASGI scope arrived by internal redirect.
+def is_subrequest(request: Mapping[str, Any]) -> bool:
+    """Whether the edge made the request of a WSGI environ or ASGI scope.
 
-    A request the edge dispatched because an application answered with
-    ``X-Muru-Redirect`` (or another redirect form the mount accepts) is
-    internal: the environ carries ``REDIRECT_URL``, ``REDIRECT_QUERY_STRING``
-    and ``REDIRECT_STATUS``, and the scope's ``extensions["muru"]`` the same
-    under ``redirect_url``, ``redirect_query_string`` and ``redirect_status``.
-    Outside Muru, and for a client's own request, this is False.
+    The edge makes a request of its own when an application answers with
+    an internal redirect (``X-Muru-Redirect``, or another form the mount
+    accepts), when it asks an application for an error page, and when it
+    asks a handler whether a client's request may go on. The environ then
+    carries ``muru.subrequest``, which is ``"redirect"``, ``"error_page"``
+    or ``"auth_check"``, with the client's request under
+    ``muru.original_method``, ``muru.original_path``,
+    ``muru.original_query`` and ``muru.original_host``; the scope's
+    ``extensions["muru"]`` carries the same under ``subrequest`` and
+    ``original_method`` and the rest. Outside Muru, and for a client's
+    own request, this is False.
     """
 
     extensions = request.get("extensions")
 
     if isinstance(extensions, Mapping):
         muru = extensions.get("muru")
-        return bool(muru.get("internal", False)) if isinstance(muru, Mapping) else False
+        return "subrequest" in muru if isinstance(muru, Mapping) else False
 
-    return bool(request.get("muru.internal", False))
+    return "muru.subrequest" in request
 
 
 class RequestTimeout(BaseException):

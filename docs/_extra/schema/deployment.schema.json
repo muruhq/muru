@@ -949,7 +949,7 @@
           "type": "string"
         },
         "path": {
-          "description": "An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.",
+          "description": "An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`.",
           "type": "string"
         },
         "template": {

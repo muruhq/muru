@@ -2549,17 +2549,13 @@ async fn serve<I>(
                                 let hop = hops.len() as u32 + 1;
                                 hops.push(handler.path.clone());
                                 internal = Some(link::Internal {
-                                    redirect_url: parts.uri.path().to_owned(),
-                                    redirect_query_string: parts
-                                        .uri
-                                        .query()
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                    redirect_status: handler.status.as_u16(),
+                                    kind: link::SubRequest::ErrorPage {
+                                        status: handler.status.as_u16(),
+                                        reason: handler.reason.to_owned(),
+                                    },
+                                    original: original_of(&internal, &parts, host.as_deref()),
                                     headers: Vec::new(),
                                     hop,
-                                    error_reason: handler.reason.to_owned(),
-                                    original: None,
                                 });
                                 origin = Some(routing::Origin {
                                     app: context.app.clone(),
@@ -2617,18 +2613,14 @@ async fn serve<I>(
                 // The sub-request: a GET (HEAD stays HEAD) with no body
                 // (issue 1235), the client's headers less those that
                 // described one with the trusted ones added, and what the
-                // target sees as
-                // REDIRECT_URL, REDIRECT_QUERY_STRING and REDIRECT_STATUS.
+                // target sees as the client's request (issue 1237).
 
                 let hop = hops.len() as u32;
                 internal = Some(link::Internal {
-                    redirect_url: parts.uri.path().to_owned(),
-                    redirect_query_string: parts.uri.query().unwrap_or_default().to_owned(),
-                    redirect_status: redirect.status,
+                    kind: link::SubRequest::Redirect,
+                    original: original_of(&internal, &parts, host.as_deref()),
                     headers: redirect.headers.clone(),
                     hop,
-                    error_reason: String::new(),
-                    original: None,
                 });
                 origin = Some(routing::Origin {
                     app: context.app.clone(),
@@ -3030,6 +3022,24 @@ fn precompressed_for(
     policy.accepted(accept)
 }
 
+/// The client's request a sub-request stands in for: the one the chain
+/// began with when there is a sub-request already, else the request in
+/// `parts`, which is then the client's own.
+fn original_of(
+    internal: &Option<link::Internal>,
+    parts: &http::request::Parts,
+    host: Option<&str>,
+) -> link::Original {
+    match internal {
+        Some(internal) => internal.original.clone(),
+        None => link::Original::of(
+            parts,
+            host.map(|host| routing::host_only(host).to_owned())
+                .unwrap_or_default(),
+        ),
+    }
+}
+
 pub(crate) fn request_head(
     parts: &http::request::Parts,
     context: &link::Context<'_>,
@@ -3175,13 +3185,22 @@ pub(crate) fn request_head(
             .collect(),
         client_class: context.client_class.to_string(),
         mode: context.mode.as_deref().unwrap_or_default().to_owned(),
-        internal: context
-            .internal
-            .as_ref()
-            .map(|internal| pb::InternalContext {
-                redirect_url: internal.redirect_url.clone(),
-                redirect_query_string: internal.redirect_query_string.clone(),
-                redirect_status: u32::from(internal.redirect_status),
+        internal: context.internal.as_ref().map(|internal| {
+            let (original_status, error_reason) = match &internal.kind {
+                link::SubRequest::ErrorPage { status, reason } => {
+                    (u32::from(*status), reason.clone())
+                }
+                _ => (0, String::new()),
+            };
+
+            pb::InternalContext {
+                subrequest: internal.kind.name().to_owned(),
+                original_method: internal.original.method.clone(),
+                original_path: internal.original.path.clone(),
+                original_query: internal.original.query.clone(),
+                original_host: internal.original.host.clone(),
+                original_status,
+                error_reason,
                 headers: internal
                     .headers
                     .iter()
@@ -3191,24 +3210,8 @@ pub(crate) fn request_head(
                     })
                     .collect(),
                 hop: internal.hop,
-                error_reason: internal.error_reason.clone(),
-                auth_request: internal.original.is_some(),
-                original_method: internal
-                    .original
-                    .as_ref()
-                    .map(|original| original.method.clone())
-                    .unwrap_or_default(),
-                original_uri: internal
-                    .original
-                    .as_ref()
-                    .map(|original| original.uri.clone())
-                    .unwrap_or_default(),
-                original_host: internal
-                    .original
-                    .as_ref()
-                    .map(|original| original.host.clone())
-                    .unwrap_or_default(),
-            }),
+            }
+        }),
         ..Default::default()
     }
 }

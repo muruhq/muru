@@ -1502,42 +1502,75 @@ impl<'a> Context<'a> {
 /// How long an application gets to produce an error page (section 4.12).
 pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What a redirected sub-request's application learns about the request
-/// it stands in for (section 4.10): REDIRECT_URL, REDIRECT_QUERY_STRING
-/// and REDIRECT_STATUS, the trusted headers the redirecting application
-/// added, and which hop this is.
+/// What the application asked by a sub-request of the edge's own learns
+/// about it (sections 4.10, 4.12 and 4.16): why the edge made it, the
+/// client's request it stands in for, the trusted headers a redirecting
+/// application added, and which hop this is.
 #[derive(Debug, Clone)]
 pub struct Internal {
-    /// The path the client asked for.
-    pub redirect_url: String,
-    /// Its query string.
-    pub redirect_query_string: String,
-    /// The status the redirecting application answered.
-    pub redirect_status: u16,
+    /// Why the edge made the request, as muru.subrequest.
+    pub kind: SubRequest,
+    /// The request as the client sent it, however many hops came between.
+    pub original: Original,
     /// Headers added with X-Muru-Redirect-Header-NAME, by name.
     pub headers: Vec<(String, Bytes)>,
-    /// 1 for the first redirect.
+    /// 1 for the first sub-request.
     pub hop: u32,
-    /// For an error page sub-request (section 4.12), the reason of the
-    /// error, as muru.error_reason; empty for a redirect.
-    pub error_reason: String,
-    /// For an authentication sub-request (section 4.16), the request it
-    /// decides about; the application then sees muru.auth_request and
-    /// the original request rather than REDIRECT_* keys.
-    pub original: Option<Original>,
 }
 
-/// The request an authentication sub-request decides about (section
-/// 4.16), as muru.original_method, muru.original_uri and
+/// Why the edge made a sub-request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubRequest {
+    /// An application redirected internally (section 4.10).
+    Redirect,
+    /// An application is asked for the page of an error (section 4.12).
+    ErrorPage {
+        /// The error's status, as muru.original_status.
+        status: u16,
+        /// Its reason, as muru.error_reason.
+        reason: String,
+    },
+    /// A handler is asked whether the client's request may go on
+    /// (section 4.16).
+    AuthCheck,
+}
+
+impl SubRequest {
+    /// The value of muru.subrequest.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SubRequest::Redirect => "redirect",
+            SubRequest::ErrorPage { .. } => "error_page",
+            SubRequest::AuthCheck => "auth_check",
+        }
+    }
+}
+
+/// The client's request a sub-request stands in for, as
+/// muru.original_method, muru.original_path, muru.original_query and
 /// muru.original_host.
 #[derive(Debug, Clone)]
 pub struct Original {
     /// Its method.
     pub method: String,
-    /// Its path and query.
-    pub uri: String,
+    /// Its path.
+    pub path: String,
+    /// Its query string, empty when it had none.
+    pub query: String,
     /// The host it asked for.
     pub host: String,
+}
+
+impl Original {
+    /// The request in `parts`, which asked for `host`.
+    pub fn of(parts: &http::request::Parts, host: String) -> Self {
+        Original {
+            method: parts.method.as_str().to_owned(),
+            path: parts.uri.path().to_owned(),
+            query: parts.uri.query().unwrap_or_default().to_owned(),
+            host,
+        }
+    }
 }
 
 /// What handling a request produced: a response for the client, or an
@@ -1556,8 +1589,6 @@ pub struct Redirect {
     pub target: String,
     /// Another configured host to route it under, when named.
     pub host: Option<String>,
-    /// The status the application answered with, for REDIRECT_STATUS.
-    pub status: u16,
     /// Trusted headers for the target, from X-Muru-Redirect-Header-NAME.
     pub headers: Vec<(String, Bytes)>,
     /// The redirecting response's headers that carry over to the final
@@ -2936,7 +2967,6 @@ pub(crate) fn redirect_from(
     Some(Redirect {
         target,
         host: host.filter(|name| !name.is_empty()),
-        status: u16::try_from(head.status).unwrap_or(500),
         headers,
         merged,
     })

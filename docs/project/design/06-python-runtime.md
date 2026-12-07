@@ -173,7 +173,7 @@ The daemon starts hosts itself and imports applications as modules, so applicati
 | muru.asgi.register(app) | Run an ASGI application's lifespan in this worker, from a post_fork hook (section 6.14) |
 | muru.HandoffNotEnabled | RuntimeError raised by a handoff the request's mount does not enable (section 6.14) |
 | muru.asgi.websocket | Handler, Socket and ConnectionClosed: the WebSocket adapter, an ordinary ASGI application (section 6.14) |
-| muru.is_internal(environ or scope) | Whether the request arrived by internal redirect |
+| muru.is_subrequest(environ or scope) | Whether the edge made the request for itself: an internal redirect, an error page request or an authentication check |
 | muru.uploads.files(environ or scope) | Offloaded uploads for the current request, with muru.uploads.get(environ or scope, ref) for a single ref (section 4.11) |
 | muru.logging.default_config() | dictConfig dictionary matching the platform logging defaults |
 | muru.request_id() | Current request id, from a context variable |

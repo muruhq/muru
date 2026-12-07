@@ -17,7 +17,6 @@ it adds.
 | `CONTENT_TYPE`, `CONTENT_LENGTH` | From the headers. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `CONTENT_LENGTH` |
 | `HTTP_*` | Every other header, upper-cased with dashes as underscores. Hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Upgrade` and the others) never appear, and neither does a header whose name contains an underscore, since it could masquerade as another header's key |
 | `HTTPS` | `on` over HTTPS, absent otherwise |
-| `REDIRECT_URL`, `REDIRECT_QUERY_STRING`, `REDIRECT_STATUS` | Present on a request that arrived by [internal redirect](../howto/internal-redirects.md): the path and query the client asked for, and the status the redirecting application answered |
 | `wsgi.version` | `(1, 0)` |
 | `wsgi.url_scheme` | `http` or `https` |
 | `wsgi.input` | A Rust-backed stream: `read`, `readline`, `readlines` and iteration return an empty value at the end of the body and never block past it. When the body stopped before its end (the client went away or stopped sending, or the body was malformed or over the limit) they raise `OSError` |
@@ -43,9 +42,10 @@ it adds.
 | `muru.deadline` | When the edge gives up on the request and answers 504 `deadline`, in seconds since the epoch, as `time.time()` counts them; see [timeouts](../howto/timeouts.md) |
 | `muru.precheck` | `True` on an upload route's precheck, the request's headers sent before its body; absent otherwise |
 | `muru.proxy_addr` | Present only when a trusted proxy forwarded the request (see [behind a proxy](../howto/behind-a-proxy.md)): the address of the proxy that connected, while `REMOTE_ADDR` is the client it forwarded |
-| `muru.internal` | `True` on a request that arrived by internal redirect, absent otherwise; `muru.is_internal(environ)` reads it |
-| `muru.error_reason` | Present only when the edge asked the application for an [error page](../howto/error-pages.md): the error's reason, for example `app_error`, while `REDIRECT_STATUS` is its status |
-| `muru.auth_request`, `muru.original_method`, `muru.original_uri`, `muru.original_host` | Present only on an [authentication sub-request](../howto/auth-subrequests.md): `True`, and the method, path and query, and host of the request being decided about. `muru.internal` is `True` too, and the `REDIRECT_*` keys are absent |
+| `muru.subrequest` | Present only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md). `muru.is_subrequest(environ)` reads it |
+| `muru.original_method`, `muru.original_path`, `muru.original_query`, `muru.original_host` | Present with `muru.subrequest`: the method, path, query string and host of the request as the client sent it. The path is decoded as `PATH_INFO` is, with no mount point taken off, and the query string is empty when there was none |
+| `muru.original_status` | Present only when the edge asked the application for an error page: the error's status, an integer |
+| `muru.error_reason` | Present only when the edge asked the application for an [error page](../howto/error-pages.md): the error's reason, for example `app_error` |
 | `muru.tls` | Present over HTTPS only: a dictionary with `version` (`TLSv1.3` or `TLSv1.2`), `cipher` (the negotiated suite, for example `TLS13_AES_256_GCM_SHA384`), `server_name` (the name the client asked for, empty when it connected by address) `alpn` (`h2`, `http/1.1`, or empty when the client offered none) and `ja4` (the JA4 fingerprint of the client's TLS ClientHello, empty when it could not be read) |
 
 ## Rules worth knowing

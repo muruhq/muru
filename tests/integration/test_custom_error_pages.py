@@ -231,8 +231,9 @@ def test_an_application_path_serves_the_page_with_the_errors_status(site: Daemon
     request_id = response.header("X-Request-ID")
     report = json.loads(response.body)
     assert report["internal"] is True
-    assert report["redirect_status"] == "500"
-    assert report["redirect_url"] == "/error"
+    assert report["subrequest"] == "error_page"
+    assert report["original_status"] == 500
+    assert report["original_path"] == "/error"
     assert report["error_reason"] == "app_error"
     assert report["request_id"] == f"{request_id}-1"
     assert report["method"] == "GET"

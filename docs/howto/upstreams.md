@@ -186,8 +186,9 @@ traffic = { split = { 'upstream:legacy' = 90 }, sticky = true }
 
 An upstream can be the handler of an [authentication
 sub-request](auth-subrequests.md), and an upstream route can be guarded
-by one. The handler sees the original request in the `X-Original-Method`,
-`X-Original-URI` and `X-Original-Host` headers:
+by one. An upstream handler sees the client's request in the
+`X-Original-Method`, `X-Original-URI` (the path and query) and
+`X-Original-Host` headers, which a client can never supply:
 
 ```toml
 [[route]]

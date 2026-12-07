@@ -6080,7 +6080,7 @@ pub struct ErrorPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// An application path the edge asks for the page, as an internal
-    /// sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.
+    /// sub-request that sees `muru.original_status` and `muru.error_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// The content type of a template.
