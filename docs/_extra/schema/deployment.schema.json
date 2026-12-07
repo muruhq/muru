@@ -16,6 +16,13 @@
           },
           "type": "array"
         },
+        "client_class": {
+          "description": "Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes.",
+          "items": {
+            "$ref": "#/$defs/ClientClass"
+          },
+          "type": "array"
+        },
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once, for every release, over the source's.",
           "format": "uint",

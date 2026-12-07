@@ -89,6 +89,10 @@ pub struct Config {
     pub static_dirs: Vec<routing::StaticPath>,
     /// The release's rules for some of its requests (section 4.6).
     pub requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// The application's client classes (section 4.14): every rule that
+    /// applies to it, in order, which the run replaces when a list file
+    /// changes.
+    pub client_classes: Arc<classify::Scoped>,
     /// What the release asks for a request of its own (section 4.6):
     /// its table's `max_body_size` and request timeouts.
     pub asked: RequestLimits,
@@ -1120,7 +1124,8 @@ impl Edge {
                     .with_static_dirs(config.static_dirs.clone())
                     .with_limits(config.asked)
                     .with_requests(&config.requests)
-                    .map_err(anyhow::Error::msg)?,
+                    .map_err(anyhow::Error::msg)?
+                    .with_classes(Arc::clone(&config.client_classes)),
                 )
                 .with_compression(config.compression.clone())
                 .with_trust(config.trust.clone()),
@@ -1925,6 +1930,8 @@ async fn serve<I>(
                         host: host.as_deref(),
                         virtual_host: None,
                         method: parts.method.as_str(),
+                        ja4,
+                        verifier: Some(&shared.verifier),
                     },
                     origin.as_ref(),
                 );
@@ -1985,6 +1992,22 @@ async fn serve<I>(
                     _ => Default::default(),
                 };
 
+                // Section 4.14: the class the request ends with is the
+                // application's own when the node's rules left it
+                // default and one of the application's matched. The
+                // record, the metrics and the application see that one;
+                // routes and rate limits act on the node's.
+
+                let ended = match &decision {
+                    routing::Decision::Serve { selection, .. }
+                    | routing::Decision::Static {
+                        fallback: Some(selection),
+                        ..
+                    } => selection.client_class.clone(),
+                    _ => None,
+                }
+                .unwrap_or_else(|| Arc::clone(&client_class));
+
                 let mut context = link::Context {
                     request_id: &request_id,
                     peer: client,
@@ -2023,7 +2046,7 @@ async fn serve<I>(
                     handler: handling.as_ref().map(|_| link::HANDLER_TIMEOUT),
                     upload: None,
                     spool: shared.spool.clone(),
-                    client_class: Arc::clone(&client_class),
+                    client_class: ended,
                     mode: None,
                     received: Arc::clone(&received),
                     noted: noted.clone(),
@@ -2130,6 +2153,8 @@ async fn serve<I>(
                                 host: host.as_deref(),
                                 virtual_host: None,
                                 method: parts.method.as_str(),
+                                ja4,
+                                verifier: Some(&shared.verifier),
                             },
                         },
                     )
@@ -3375,6 +3400,7 @@ mod tests {
             mounts: Vec::new(),
             static_dirs: Vec::new(),
             requests: Vec::new(),
+            client_classes: Default::default(),
             asked: RequestLimits::default(),
             accel_redirect: false,
             cgi_local_redirect: false,

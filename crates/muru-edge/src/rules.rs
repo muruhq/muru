@@ -287,6 +287,8 @@ mod tests {
                 host: Some("example.com"),
                 virtual_host: None,
                 method,
+                ja4: None,
+                verifier: None,
             },
             Some("example.com"),
         )

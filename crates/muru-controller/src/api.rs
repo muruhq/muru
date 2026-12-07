@@ -926,8 +926,11 @@ impl Admin for Service {
         // ADR 0123: the deployment the application belongs to, found
         // before the file is applied, which records it.
 
-        let placing = self.placing(&request, file.as_ref());
+        let mut placing = self.placing(&request, file.as_ref());
         let was_deployed = self.handle.store.deployed(&request.app).unwrap_or(false);
+        let classes = self.class_report(&request.app, &spec, file.as_ref());
+        placing.notes.extend(classes.replaced);
+        placing.warnings.extend(classes.warnings);
 
         // Issue 1200: what the file states of the application is written
         // first, so the release starts with the places and values it
@@ -1212,7 +1215,14 @@ impl Admin for Service {
             }
         }
 
-        let placing = self.placing(&request, file.as_ref());
+        let mut placing = self.placing(&request, file.as_ref());
+
+        if let Some(spec) = &spec {
+            let classes = self.class_report(&request.app, spec, file.as_ref());
+            placing.notes.extend(classes.defined);
+            placing.notes.extend(classes.replaced);
+            placing.warnings.extend(classes.warnings);
+        }
 
         Ok(Response::new(pb::DeployPlan {
             deployment: placing.name,
@@ -4436,6 +4446,60 @@ struct Placing {
     warnings: Vec<String>,
 }
 
+/// The names of the node's client classes (section 4.14): the daemon's
+/// file's and the applied files'.
+fn node_classes(handle: &Handle) -> Vec<String> {
+    let mut names = handle
+        .info
+        .defined
+        .read()
+        .expect("defined names poisoned")
+        .client_classes
+        .clone();
+    names.extend(
+        handle
+            .store
+            .client_classes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, class)| class.name),
+    );
+    names
+}
+
+/// The application's own client classes that apply to a release's
+/// requests now (ADR 0123), in the order they are tried, each with
+/// where it is defined.
+fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
+    let own = handle
+        .store
+        .app(&release.app)
+        .map(|app| app.settings.client_classes)
+        .unwrap_or_default();
+
+    crate::clients::of_app(
+        &release.app,
+        &own,
+        &release.spec.client_classes,
+        &release.spec.source,
+        &node_classes(handle),
+    )
+    .sources
+    .into_iter()
+    .map(|(name, by)| format!("{name} ({by})"))
+    .collect()
+}
+
+/// What a deploy says of its application's client classes (ADR 0123).
+struct ClassReport {
+    /// Each class that stands, with the level that defines it.
+    defined: Vec<String>,
+    /// Each definition a level above replaces.
+    replaced: Vec<String>,
+    /// Each class a group or a requests rule names that nothing defines.
+    warnings: Vec<String>,
+}
+
 /// A planned change as one line, as a deploy's dry run lists what its
 /// file would change.
 fn change_line(change: &config::Change) -> String {
@@ -4564,6 +4628,57 @@ impl Service {
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    /// The names of the node's client classes (section 4.14): the
+    /// daemon's file's and the applied files'.
+    fn node_classes(&self) -> Vec<String> {
+        node_classes(&self.handle)
+    }
+
+    /// What a deploy says of its application's client classes (ADR
+    /// 0123, issue 1172): a note for each definition a level above
+    /// replaces, with a line for each class and where it is defined,
+    /// and a warning for each class a group or a requests rule names
+    /// that no level defines. The application's own are those the
+    /// deploy's file states, when it reads one, else those recorded.
+    fn class_report(
+        &self,
+        app: &str,
+        spec: &ReleaseSpec,
+        file: Option<&DeployFile>,
+    ) -> ClassReport {
+        let node = self.node_classes();
+
+        let own = match file {
+            Some(file) => file.settings.client_classes.clone(),
+            None => self
+                .handle
+                .store
+                .app(app)
+                .map(|app| app.settings.client_classes)
+                .unwrap_or_default(),
+        };
+
+        let layered = crate::clients::of_app(app, &own, &spec.client_classes, &spec.source, &node);
+        let groups: Vec<(String, Vec<String>)> = spec
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.client_class.clone()))
+            .collect();
+        let warnings = crate::clients::undefined(&groups, &spec.requests, &|class| {
+            node.iter().any(|name| name == class) || layered.names().any(|name| name == class)
+        });
+
+        ClassReport {
+            defined: layered
+                .sources
+                .iter()
+                .map(|(name, by)| format!("client class {name} of {app}: defined by {by}"))
+                .collect(),
+            replaced: layered.replaced,
+            warnings,
+        }
     }
 
     /// The deployment a deploy puts its application in (ADR 0123, issue
@@ -7184,6 +7299,7 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         deployment_origin: String::new(),
         deploy_notes: Vec::new(),
         deploy_warnings: Vec::new(),
+        client_classes: own_classes(&release, handle),
         stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,

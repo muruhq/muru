@@ -716,6 +716,10 @@ pub struct Mode {
     /// The static entries serve's layers give, laid over the project's
     /// own by path prefix (ADR 0108).
     pub statics: crate::statics::Laid,
+    /// The client classes the serve files give (issue 1172), the
+    /// highest level first: the file a flag or the variable names, then
+    /// muru.serve.toml. The project's own come after them.
+    pub classes: Vec<muru_controller::clients::Level>,
     /// What the serve files set in place of the project's settings,
     /// when one is read.
     pub overlay: Option<Overlay>,
@@ -972,6 +976,40 @@ fn read_serve_files(
     }
 
     Ok(files)
+}
+
+/// The client classes of the serve files as levels (issue 1172), the
+/// highest first: the last file read is the operator's, whose classes
+/// are tried first and replace those of the same name below. A list
+/// file is taken from the directory of the file that names it.
+fn class_levels(
+    project: &Path,
+    files: &[(PathBuf, muru_config::ServeFile)],
+) -> Vec<muru_controller::clients::Level> {
+    let committed = project.join(PROJECT_SERVE_FILE);
+    let committed = std::path::absolute(&committed).unwrap_or(committed);
+
+    files
+        .iter()
+        .rev()
+        .filter(|(_, file)| !file.client_class.is_empty())
+        .map(|(path, file)| {
+            let named = if *path == committed {
+                PROJECT_SERVE_FILE.to_owned()
+            } else {
+                format!("the serve file {}", path.display())
+            };
+
+            muru_controller::clients::Level {
+                classes: file.client_class.clone(),
+                directory: path
+                    .parent()
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+                definition: format!("the definition in {named}"),
+                by: named,
+            }
+        })
+        .collect()
 }
 
 /// The warnings of a start (issue 1199): a muru.local.toml in the
@@ -1458,6 +1496,7 @@ fn prepare(
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
         statics: layered.statics.clone(),
+        classes: class_levels(&project, &files),
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
         given: crate::places::serve_given(

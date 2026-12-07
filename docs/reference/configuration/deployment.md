@@ -32,6 +32,7 @@ An application's table and its releases.
 | --- | --- | --- | --- |
 | `access_log` | string | the `[logs]` table's | Which of the application's requests the access log writes, over the `[logs]` table's choice: `on`, `errors` or `off`. |
 | `access_log_exclude` | array of strings |  | Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names. |
+| `client_class` | array of tables, {ref}`[[client_class]] <config-deployment-client-class>` |  | Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes. |
 | `concurrency` | integer | the source's, else 1000 | Requests an ASGI worker's event loop takes at once, for every release, over the source's. |
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
@@ -566,6 +567,8 @@ The host's timeouts an application's table sets for its releases: those of a rel
 ## `[[client_class]]`
 
 A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+The same keys apply at `[[app.NAME.client_class]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |

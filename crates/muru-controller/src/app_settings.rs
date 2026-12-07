@@ -90,6 +90,13 @@ pub struct AppSettings {
     /// either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_releases: Option<u32>,
+    /// The application's client classes on this node (section 4.14, ADR
+    /// 0123), tried before its project's own for a request the node's
+    /// rules left `default`. No release's setting: they apply to the
+    /// releases that serve, from the next snapshot. A list file's path
+    /// is absolute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_classes: Vec<muru_config::ClientClass>,
 }
 
 /// The keys of an application's `limits`, in the order they are shown.
@@ -218,6 +225,7 @@ impl AppSettings {
                 })
                 .collect::<Result<_, _>>()?,
             limits: message.limits.clone().into_iter().collect(),
+            client_classes: Vec::new(),
         };
 
         settings.check()?;
@@ -297,6 +305,18 @@ impl AppSettings {
 
     /// The settings an `[app.NAME]` table gives, checked.
     pub fn from_table(table: &muru_config::App) -> Result<AppSettings, String> {
+        // Section 4.14: the application's own classes, with their lists
+        // read, so that one that cannot be read refuses the table.
+
+        muru_config::check_client_classes(&table.client_class)?;
+        crate::clients::ClientPolicies::scoped(
+            table
+                .client_class
+                .iter()
+                .map(|class| (class.clone(), std::path::PathBuf::from("/")))
+                .collect(),
+        )?;
+
         let mut env = Vec::new();
 
         for (name, value) in &table.env {
@@ -366,6 +386,7 @@ impl AppSettings {
             memory_hard_limit: optional_bytes(&memory.hard_limit, "memory.hard_limit")?,
             memory_check_interval_ms: optional_ms(&memory.check_interval, "memory.check_interval")?,
             services: table.service.clone(),
+            client_classes: table.client_class.clone(),
             limits: {
                 let caps = muru_config::check_request_caps(table.limits.as_ref())?;
                 let ms = |value: Option<Duration>| value.map(|value| value.as_millis() as u64);
@@ -425,6 +446,7 @@ impl AppSettings {
         };
         table.memory = (memory != muru_config::Memory::default()).then_some(memory);
         table.service = self.services.clone();
+        table.client_class = self.client_classes.clone();
 
         let limit = |key: &str| {
             self.limits
@@ -558,6 +580,11 @@ impl AppSettings {
                 services
             },
             limits,
+            client_classes: if over.client_classes.is_empty() {
+                self.client_classes.clone()
+            } else {
+                over.client_classes.clone()
+            },
         }
     }
 
@@ -760,6 +787,13 @@ impl AppSettings {
             };
 
             lines.push((crate::config::env_layer(&entry.name), value));
+        }
+
+        for class in &self.client_classes {
+            lines.push((
+                format!("client_class.{}", class.name),
+                crate::config::describe_class(class),
+            ));
         }
 
         // Issue 1011: what is changed of each service, by its key.

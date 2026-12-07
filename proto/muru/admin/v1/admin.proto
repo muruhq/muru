@@ -1443,6 +1443,7 @@ message Release {
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
   repeated string deploy_warnings = 57; // from a deploy: what it warns of, a serving release that came from another directory
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
 }
 
 // One of a release's places or vars as a start resolves it now (issue

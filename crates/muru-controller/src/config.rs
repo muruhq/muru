@@ -870,6 +870,23 @@ pub fn plan_declared_with(
     let stays = |kind: crate::deployments::Kind, key: &str| !prune.any() || !reach(kind, key);
     let defined = &defined.with_applied(store, document, &stays);
 
+    // ADR 0123: a limit acts before a request has an application, so a
+    // class only applications define is none it can name. One that
+    // nothing defines is taken, as it has been.
+
+    for (name, limit) in &document.rate_limit {
+        let scoped = unknown_classes(limit.matches.as_ref(), defined)
+            .into_iter()
+            .find(|class| defined.scoped_classes.contains_key(class));
+
+        if let Some(class) = scoped {
+            plan.errors.push(format!(
+                "rate_limit {name}: {}",
+                defined.no_class(&class, "a rate limit")
+            ));
+        }
+    }
+
     let mut promotions = Vec::new();
     let route_apps: BTreeMap<String, String> = document
         .route
@@ -909,19 +926,46 @@ pub fn plan_declared_with(
             provisioning,
         ));
 
-        // Section 4.14: a worker group's classes are the daemon's.
+        // Section 4.14 (ADR 0123): the classes a new release's groups
+        // and requests rules name are the node's, its application's
+        // table's or its project's. One that none defines is a warning,
+        // and a definition a level above replaces is a note.
 
-        for (id, release) in &app.release {
-            for (group, table) in &release.groups {
-                let classes = table
-                    .matches
-                    .as_ref()
-                    .map_or(&[][..], |matches| &matches.client_class[..]);
+        let made: Vec<(String, Box<ReleaseSpec>)> = plan
+            .changes
+            .iter()
+            .filter_map(|change| match &change.action {
+                Action::Deploy { app, id, spec, .. } if app == name => {
+                    Some((id.clone(), spec.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
-                for class in unknown_among(classes, defined) {
-                    plan.errors.push(format!(
-                        "{name}@{id}: worker group {group}: no client class named {class}"
-                    ));
+        for (id, spec) in made {
+            let layered = crate::clients::of_app(
+                name,
+                &app.client_class,
+                &spec.client_classes,
+                &spec.source,
+                &defined.client_classes,
+            );
+            let groups: Vec<(String, Vec<String>)> = spec
+                .groups
+                .iter()
+                .map(|group| (group.name.clone(), group.client_class.clone()))
+                .collect();
+
+            for line in crate::clients::undefined(&groups, &spec.requests, &|class| {
+                defined.client_classes.iter().any(|name| name == class)
+                    || layered.names().any(|name| name == class)
+            }) {
+                plan.warnings.push(format!("{name}@{id}: {line}"));
+            }
+
+            for line in layered.replaced {
+                if !plan.notes.contains(&line) {
+                    plan.notes.push(line);
                 }
             }
         }
@@ -1787,6 +1831,10 @@ pub struct Defined {
     pub rate_limits: Vec<String>,
     /// The classes of the `[[client_class]]` rules.
     pub client_classes: Vec<String>,
+    /// The classes applications define for themselves (ADR 0123), each
+    /// with the applications that do: no names of the node, which a
+    /// route, a rate limit or an overlay therefore cannot use.
+    pub scoped_classes: BTreeMap<String, BTreeSet<String>>,
     /// The `[condition.NAME]` tables (section 9.10).
     pub conditions: BTreeMap<String, muru_config::Condition>,
     /// The node's budget and what its releases hold.
@@ -1833,6 +1881,16 @@ pub fn refuse_project_services(
 }
 
 impl Defined {
+    /// Why `what` (`a route`) cannot name `class`, which the node does
+    /// not define: applications define it for themselves, or nothing
+    /// does.
+    fn no_class(&self, class: &str, what: &str) -> String {
+        match self.scoped_classes.get(class) {
+            Some(apps) => crate::clients::scoped_refusal(class, apps, what),
+            None => format!("no client class named {class}"),
+        }
+    }
+
     /// These names with the classes and limits of applied files: those
     /// `document` declares and, without `prune`, those recorded.
     fn with_applied(
@@ -1846,6 +1904,17 @@ impl Defined {
         let mut all = self.clone();
         all.client_classes
             .extend(document.client_class.iter().map(|class| class.name.clone()));
+        all.scoped_classes = crate::clients::scoped_names(store);
+
+        for (name, app) in &document.app {
+            for class in &app.client_class {
+                all.scoped_classes
+                    .entry(class.name.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+
         all.rate_limits.extend(document.rate_limit.keys().cloned());
 
         for (name, condition) in &document.condition {
@@ -2002,7 +2071,7 @@ fn plan_clients(store: &Store, document: &Document, file: &Defined, prune: bool,
 }
 
 /// What a class's rule matches on, as a phrase.
-fn describe_class(class: &ClientClass) -> String {
+pub(crate) fn describe_class(class: &ClientClass) -> String {
     let inputs = [
         ("user_agent", !class.user_agent.is_empty()),
         ("user_agent_regex", !class.user_agent_regex.is_empty()),
@@ -2618,8 +2687,10 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             .chain(unknown_classes(Some(&named), defined))
         {
             plan.errors.push(format!(
-                "route {} {}: no client class named {class}",
-                route.host, route.path
+                "route {} {}: {}",
+                route.host,
+                route.path,
+                defined.no_class(&class, "a route")
             ));
             valid = false;
         }
@@ -3157,7 +3228,8 @@ fn plan_overlays(
             for class in change.client_routes.iter().flat_map(BTreeMap::keys) {
                 if class != "default" && !defined.client_classes.contains(class) {
                     errors.push(format!(
-                        "overlay {name}: routes.{route}.client_routes: no client class named {class}"
+                        "overlay {name}: routes.{route}.client_routes: {}",
+                        defined.no_class(class, "an overlay")
                     ));
                 }
             }
@@ -5161,6 +5233,20 @@ fn resolve_settings(
     let requests = tables.requests.unwrap_or(&table.requests).to_vec();
     crate::requests::messages(&requests)?;
 
+    // Section 4.14: the project's own client classes, with their lists
+    // read from the source, so that one that cannot be read refuses the
+    // release and not a snapshot later.
+
+    let client_classes = table.client_class.clone();
+    muru_config::check_client_classes(&client_classes)?;
+    crate::clients::ClientPolicies::scoped(
+        client_classes
+            .iter()
+            .map(|class| (class.clone(), source.clone()))
+            .collect(),
+    )
+    .map_err(|error| format!("[[tool.muru.client_class]] {error}"))?;
+
     // Section 7.6 and 7.7: the host's own timeouts and recycling, from
     // the request, else the table, else the defaults of appendix C.
 
@@ -5539,6 +5625,7 @@ fn resolve_settings(
         mounts: resolved_mounts,
         static_dirs,
         requests,
+        client_classes,
         accel_redirect,
         cgi_local_redirect,
         sendfile_roots,
@@ -7305,6 +7392,7 @@ fn resolve_http_spec(
         metadata: BTreeMap::new(),
         stored: None,
         requests,
+        client_classes: Vec::new(),
         places: BTreeMap::new(),
         vars: BTreeMap::new(),
         limits: tables

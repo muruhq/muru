@@ -2987,6 +2987,7 @@ pub(crate) mod tests {
             mounts: Vec::new(),
             static_dirs: Vec::new(),
             requests: Vec::new(),
+            client_classes: Vec::new(),
             logging: Default::default(),
             max_requests: None,
             max_lifetime_ms: None,

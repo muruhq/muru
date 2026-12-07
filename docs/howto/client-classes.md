@@ -8,10 +8,12 @@ feeds its verdict in as a header.
 
 ## Classes
 
-`[[client_class]]` rules go in the daemon's configuration file or in the
-files `muructl apply` reads. They are tried in order, the daemon's
-file's first; the first whose inputs all match names the class, and a
-request that matches none is class `default`.
+`[[client_class]]` rules are tried in order. The first whose inputs
+all match names the class, and a request that matches none is class
+`default`. A project defines the classes its own application uses, each
+way of running it has a file that adds or replaces classes for that one
+application, and the operator's classes come first; see
+[where classes are defined](#where-classes-are-defined).
 
 ```toml
 [[client_class]]
@@ -85,9 +87,9 @@ List files hold one entry a line; blank lines and lines starting with
 `#` are ignored. An input whose only entries come from a list that holds
 none matches nothing, so its rule matches nothing until the list has
 entries. A relative path is taken from the directory of the file that
-names the list, the daemon's own or an applied one. A list that changes
-is read again within a second, which
-the `client_class.list_reloaded` event records. Community lists of AI
+names the list, and for a project's own class from the project. A list
+that changes is read again within a second, which under the daemon the
+`client_class.list_reloaded` event records. Community lists of AI
 crawler user agents or a provider's address ranges can be dropped in as
 they are.
 
@@ -97,6 +99,166 @@ The class appears in the access log as `class=` (for anything but
 label of `muru_requests_total`, and to the application as
 `muru.client_class` in the environ or `client_class` in the scope's
 `extensions["muru"]`.
+
+## Where classes are defined
+
+Classes are defined at three levels, under `muructl run`, `muructl
+serve` and the daemon alike:
+
+| Level | `muructl run` | `muructl serve` | The daemon |
+| --- | --- | --- | --- |
+| 1. The operator's, for every application | | `[[client_class]]` in the [serve file](containers.md#the-serve-file) | `[[client_class]]` in the daemon's file, and at the top level of an applied file |
+| 2. One application, run this way | `[[client_class]]` in `muru.local.toml` | `[[client_class]]` in [`muru.serve.toml`](containers.md#the-images-settings) | `[[app.NAME.client_class]]` in `muru.deploy.toml` or an applied file |
+| 3. The project's | `[[tool.muru.client_class]]` | the same | the same, from the release's source |
+
+A project that names a class in a worker group or a `requests` rule
+defines it beside them:
+
+```toml
+# pyproject.toml
+[[tool.muru.client_class]]
+name = "ai-crawler"
+user_agent_list = "lists/ai-crawlers.txt"
+
+[tool.muru.groups.crawlers]
+match = { client_class = ["ai-crawler"] }
+processes = 1
+
+[[tool.muru.requests]]
+match = { client_class = ["ai-crawler"] }
+timeouts = { request_deadline = "15s" }
+```
+
+```console
+$ muructl run
+$ curl -A GPTBot http://localhost:8080/api/items
+```
+
+The request is served by the group `crawlers` with a deadline of 15
+seconds, under `muructl run`, `muructl serve` and a daemon.
+
+- **Order.** A request takes its class from level 1. Under the daemon
+  those rules are matched before the request is routed. A request they
+  leave `default`, once it is routed to an application, is tried against
+  that application's level 2 rules and then its level 3 rules.
+
+- **Replacing a class.** A class at one level takes the place of the
+  class of the same name at the levels below it, whole. The start of a
+  run or a serve, `muructl deploy` and `muructl apply` say so:
+
+  ```console
+  $ muructl deploy
+  muru: note: client class ai-crawler of shop: the project's definition is replaced by [[app.shop.client_class]]
+  ```
+
+- **One application's classes are its own.** Classes at levels 2 and 3
+  class only the requests routed to their application. Two applications
+  on one daemon may each define `ai-crawler` their own way, and each
+  one's rule decides the class of its own requests.
+
+- **What may name a class.** An application's worker groups and
+  `requests` rules name any class of the three levels. A route, a
+  traffic policy, a rate limit and an overlay name a level 1 class
+  alone, and one that names a class only applications define is
+  refused:
+
+  ```text
+  rate_limit slow: client class ai-crawler is defined only by the applications blog and shop; a rate limit can name only a node-wide class
+  ```
+
+- **A class nothing defines.** A group or a rule that names a class no
+  level defines is a warning at the start of a run or a serve and from
+  `muructl deploy` and `muructl apply`, and the application starts:
+
+  ```text
+  muru: warning: client class ai-crawler is named by group crawlers, but no [[client_class]] defines it, so the group takes no requests for it
+  ```
+
+- **What reports the class.** The access log, the metrics and
+  `muru.client_class` give the class the request ended with, whichever
+  level named it.
+
+### Under muructl run
+
+`muru.local.toml` adds a class for this machine's runs, or replaces one
+of the project's:
+
+```toml
+# muru.local.toml
+[[client_class]]
+name = "partner"
+addresses = ["loopback"]
+```
+
+A list file it names is taken from its directory.
+
+### Under muructl serve
+
+`muru.serve.toml` holds the image's classes and the serve file one
+deployment's:
+
+```toml
+# muru.serve.toml
+[[client_class]]
+name = "cdn-bot"
+headers = { "X-Bot-Score" = "^[0-2]?[0-9]$" }
+```
+
+```toml
+# /etc/muru/serve.toml, named by --config
+[[client_class]]
+name = "ai-crawler"
+user_agent_list = "/etc/muru/lists/ai-crawlers.txt"
+```
+
+```text
+muru: client class ai-crawler: the project's definition is replaced by the serve file /etc/muru/serve.toml
+```
+
+### Under the daemon
+
+The application's table in `muru.deploy.toml`, or in any applied file,
+holds its classes on this node:
+
+```toml
+# muru.deploy.toml
+[app.shop]
+processes = 2
+
+[[app.shop.client_class]]
+name = "ai-crawler"
+user_agent = ["GPTBot", "ClaudeBot", "PerplexityBot"]
+```
+
+`muructl deploy` and `muructl apply` both read it. The table is stated
+in full, so a class taken out of the file is removed at the next deploy
+or apply. A list file it names is taken from the file's directory and
+read again when it changes, with no deploy. A list of a project's own
+class is taken from the release's source.
+
+A class in the daemon's file, or at the top level of an applied file,
+is for every application, and replaces an application's class of the
+same name:
+
+```toml
+# the daemon's file
+[[client_class]]
+name = "search-bot-verified"
+user_agent = ["Googlebot"]
+verify = "dns"
+verify_domains = ["googlebot.com", "google.com"]
+```
+
+`muructl release show` lists an application's own classes and the level
+each came from, as do `muructl deploy --dry-run` and `--print-config`
+of `muructl run` and `muructl serve`:
+
+```console
+$ muructl release show shop@r4
+client classes
+  ai-crawler ([[app.shop.client_class]])
+  partner (the project)
+```
 
 ## Routing by class
 
@@ -147,7 +309,7 @@ or for every path when it has none, ahead of the groups for every class.
 The group's workers then carry the crawlers' load and nothing else:
 
 ```toml
-[app.shop.release.r42.groups.crawlers]
+[tool.muru.groups.crawlers]
 match = { client_class = ['ai-crawler'] }
 processes = 1
 threads = 4
@@ -157,10 +319,10 @@ A [`requests` rule](request-settings.md) of the release with the same
 `match` sets what the class's requests may do, such as a shorter
 deadline.
 
-`muructl apply` refuses a class that is not defined; `default` always
-is. `muructl route list` shows the classes a
-route is for, as `[for ai-crawler]`, and the releases its policy gives
-classes.
+`muructl apply` refuses a route or a traffic policy whose class the
+node does not define; `default` always is. `muructl route list` shows
+the classes a route is for, as `[for ai-crawler]`, and the releases its
+policy gives classes.
 
 An [overlay](overlays.md) can give a class a route for a while, such as
 sending crawlers to a snapshot only when they become a burden, with

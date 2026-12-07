@@ -649,6 +649,12 @@ pub struct ReleaseSpec {
     /// they existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<muru_config::RequestRule>,
+    /// The project's own client classes (section 4.14, ADR 0123), as
+    /// its table has them, checked: the rules tried last for a request
+    /// to the release that the node's rules left `default`. A list
+    /// file's path is relative to the release's source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_classes: Vec<muru_config::ClientClass>,
     /// Python logging defaults (section 11.4).
     #[serde(default)]
     pub logging: muru_config::PythonLogging,

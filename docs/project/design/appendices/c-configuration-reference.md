@@ -40,7 +40,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[tool.muru.commands.NAME]`, `[app.NAME.release.ID.commands.NAME]` | the application's pyproject.toml or muru.toml, or a release's table, which replaces the source's | commands the application declares (section 9.12) |
 | `[tool.muru.build]`, `[build]` | the application's pyproject.toml or muru.toml, a release's table, and muru.local.toml (`when` only) | when and how the release's environment is built (section 8.2) |
 | `[overlay.NAME]` | application files | overlays and triggers |
-| `[[client_class]]` | daemon or application files | classification rules |
+| `[[client_class]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | classification rules |
+| `[[tool.muru.client_class]]`, `[[app.NAME.client_class]]` | the project; application files and muru.deploy.toml | one application's own classification rules (section 4.14) |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
 
 ## C.2 Key settings

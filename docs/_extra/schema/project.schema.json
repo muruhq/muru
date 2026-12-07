@@ -159,6 +159,85 @@
       },
       "type": "object"
     },
+    "ClientClass": {
+      "additionalProperties": false,
+      "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
+      "properties": {
+        "address_list": {
+          "description": "A file of addresses and networks, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "addresses": {
+          "description": "Client addresses and networks, such as 203.0.113.0/24.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cookies": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Cookies by name, each value matched by a regular expression.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers by name, each value matched by a regular expression: a CDN's verdict, say.",
+          "type": "object"
+        },
+        "ja4": {
+          "description": "JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ja4_list": {
+          "description": "A file of JA4 fingerprints, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The class's name, as logs, metrics, rate limits and applications see it.",
+          "type": "string"
+        },
+        "user_agent": {
+          "description": "User-Agent substrings, compared without regard to case.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "user_agent_list": {
+          "description": "A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes.",
+          "type": "string"
+        },
+        "user_agent_regex": {
+          "description": "Regular expressions matched against the User-Agent header.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verify": {
+          "description": "`dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match.",
+          "type": "string"
+        },
+        "verify_domains": {
+          "description": "The domains a verified name must be, or end in.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "CommandInput": {
       "additionalProperties": false,
       "description": "An input a command takes.",
@@ -2267,6 +2346,13 @@
       "default": false,
       "description": "Treat a 200 response with a `Location` starting with `/` and no body as an internal redirect, the CGI convention.",
       "type": "boolean"
+    },
+    "client_class": {
+      "description": "The application's own client classes: rules that name the class of a request to this application that the operator's rules left `default`, for its worker groups and its requests rules to match. A class of the same name in this mode's file for the application, or in the operator's, takes this one's place. A list file is taken from the project.",
+      "items": {
+        "$ref": "#/$defs/ClientClass"
+      },
+      "type": "array"
     },
     "commands": {
       "additionalProperties": {

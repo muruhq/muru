@@ -374,7 +374,21 @@ application's table, saying what to use:
 | --- | --- | --- |
 | A table of another application | a deploy reads the table of its own application alone | deploy that application from its own project, or `muructl apply -f` |
 | A release table, or `serving` | a deploy makes its own release, and an apply of the file with `--prune` would remove every release a deploy made | `muructl apply -f`, or take the release tables out |
-| Hosts, routes, upstreams, services, overlays, client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+| Hosts, routes, upstreams, services, overlays, top-level client classes, rate limits, conditions | a deploy could not say when to remove them | `muructl apply -f`, or a file of their own |
+
+The application's own [client classes](client-classes.md#under-the-daemon)
+are part of its table, so a deploy reads them:
+
+```toml
+# muru.deploy.toml
+[[app.shop.client_class]]
+name = "ai-crawler"
+user_agent_list = "lists/ai-crawlers.txt"
+```
+
+They class only the requests routed to `shop`, and each takes the place
+of the project's class of the same name. The list is taken from the
+file's directory and read again when it changes.
 
 `muructl deploy -f FILE` reads FILE in place of the source's
 `muru.deploy.toml`, and `muructl deploy --no-file` reads none, for a

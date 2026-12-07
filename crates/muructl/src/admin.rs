@@ -10844,6 +10844,17 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         println!("{line}");
     }
 
+    // Section 4.14: the application's own client classes, each with
+    // where it is defined.
+
+    if !release.client_classes.is_empty() {
+        println!("client classes");
+
+        for line in &release.client_classes {
+            println!("  {line}");
+        }
+    }
+
     // Section 4.6: each limit the release asks for that a cap lowers
     // now.
 
@@ -12140,7 +12151,15 @@ fn resolve_paths(document: &mut muru_config::Document, base: &Path) {
         resolve(&mut service.cwd);
     }
 
-    for class in &mut document.client_class {
+    // An application's own classes take their lists from the file's
+    // directory too (ADR 0123).
+
+    for class in document.client_class.iter_mut().chain(
+        document
+            .app
+            .values_mut()
+            .flat_map(|app| &mut app.client_class),
+    ) {
         resolve(&mut class.user_agent_list);
         resolve(&mut class.address_list);
         resolve(&mut class.ja4_list);

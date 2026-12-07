@@ -11,6 +11,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `client_class` | array of tables, {ref}`[[client_class]] <config-serve-client-class>` |  | Client classes in this deployment. Those of muru.serve.toml are tried before the project's `[[tool.muru.client_class]]`, and those of the file `--config` names before both. A class takes the place of a class of the same name below it. A list file is taken from the directory of the file that names it and read again when it changes. |
 | `import_report` | boolean |  | The import report in this deployment, in place of the project's `import_report`. |
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-serve-instrumentation>` |  | Instrumentation modules for this deployment, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt in this deployment, in place of the project's `lazy_imports`. |
@@ -19,6 +20,26 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `static` | array of tables, {ref}`[[static]] <config-serve-static>` |  | Directories of files the edge serves in this deployment, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-serve-tracing>` |  | Tracing with wrapture in this deployment, in place of the project's `tracing`. |
 | `vars` | table of strings |  | The values of the project's named values in this deployment, by name, over `[tool.muru.serve.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
+
+(config-serve-client-class)=
+## `[[client_class]]`
+
+A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
+| `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
+| `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
+| `ja4_list` | string |  | A file of JA4 fingerprints, one a line, as for `user_agent_list`. |
+| `name` | string | required | The class's name, as logs, metrics, rate limits and applications see it. |
+| `user_agent` | array of strings |  | User-Agent substrings, compared without regard to case. |
+| `user_agent_list` | string |  | A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes. |
+| `user_agent_regex` | array of strings |  | Regular expressions matched against the User-Agent header. |
+| `verify` | string |  | `dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match. |
+| `verify_domains` | array of strings |  | The domains a verified name must be, or end in. |
 
 (config-serve-instrumentation)=
 ## `[[instrumentation]]`

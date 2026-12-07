@@ -7505,6 +7505,13 @@ pub struct App {
     /// release deployed after this is applied takes them over its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service: BTreeMap<String, ServiceOverride>,
+    /// Client classes for this application alone (section 4.14): rules
+    /// tried, before the project's own, for a request to it that the
+    /// node's rules left `default`. A class here takes the place of the
+    /// project's class of the same name. A list file is taken from this
+    /// file's directory and read again when it changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_class: Vec<ClientClass>,
 }
 
 /// What a node's operator changes of a service a project declares, the
@@ -7675,6 +7682,7 @@ impl App {
             timeouts,
             memory,
             service,
+            client_class,
         } = self;
 
         serving.is_some()
@@ -7704,6 +7712,7 @@ impl App {
             || timeouts.is_some()
             || memory.is_some()
             || !service.is_empty()
+            || !client_class.is_empty()
     }
 
     /// Take another table's own settings in place of this one's, and give
@@ -7739,6 +7748,7 @@ impl App {
             timeouts,
             memory,
             service,
+            client_class,
         } = other;
 
         self.serving = serving;
@@ -7768,6 +7778,7 @@ impl App {
         self.timeouts = timeouts;
         self.memory = memory;
         self.service = service;
+        self.client_class = client_class;
 
         (release, schedule)
     }
@@ -8380,6 +8391,10 @@ pub struct LocalFile {
     /// the same path prefix or added to them. A `dir` may be an absolute
     /// path, since the file is one machine's.
     pub static_dirs: Vec<StaticDir>,
+    /// The `[[client_class]]` rules (issue 1172): classes for this
+    /// machine's runs, tried before the project's own, each in place of
+    /// the project's class of the same name.
+    pub client_class: Vec<ClientClass>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -9151,6 +9166,14 @@ pub struct ToolMuru {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// The application's own client classes (section 4.14): rules that
+    /// name the class of a request to this application that the
+    /// operator's rules left `default`, for its worker groups and its
+    /// requests rules to match. A class of the same name in this mode's
+    /// file for the application, or in the operator's, takes this
+    /// one's place. A list file is taken from the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_class: Vec<ClientClass>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -9559,10 +9582,11 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "places"
                 | "vars"
                 | "static"
+                | "client_class"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars] and [[static]]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [[static]] and [[client_class]]; the application's settings belong in {there}"
         ));
     }
 
@@ -9677,7 +9701,39 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         places,
         vars,
         static_dirs: machine_static(&document)?,
+        client_class: machine_classes(&document)?,
     })
+}
+
+/// The `[[client_class]]` rules of muru.local.toml or a serve file
+/// (issue 1172), each checked, with no name given twice.
+fn machine_classes(document: &toml::Table) -> Result<Vec<ClientClass>, String> {
+    let classes = match document.get("client_class") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<ClientClass>>()
+            .map_err(|error| format!("[[client_class]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_client_classes(&classes)?;
+    Ok(classes)
+}
+
+/// Check a list of `[[client_class]]` rules that one file gives: each
+/// rule, and that no name is given twice.
+pub fn check_client_classes(classes: &[ClientClass]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+
+    for class in classes {
+        check_client_class(class)?;
+
+        if !seen.insert(class.name.as_str()) {
+            return Err(format!("client_class {} is declared twice", class.name));
+        }
+    }
+
+    Ok(())
 }
 
 /// The `[[static]]` entries of a file that is one machine's, a
@@ -9726,6 +9782,11 @@ pub struct ServeFile {
     pub lazy_imports: Option<bool>,
     /// `import_report`, in place of the project's.
     pub import_report: Option<bool>,
+    /// The `[[client_class]]` rules (issue 1172). Those of
+    /// muru.serve.toml are tried before the project's own; those of the
+    /// file `--config` names are tried before both. Each takes the place
+    /// of a class of the same name below it.
+    pub client_class: Vec<ClientClass>,
 }
 
 /// What the serve file is called in a message.
@@ -9800,11 +9861,13 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
                 | "tracing"
                 | "lazy_imports"
                 | "import_report"
+                | "client_class"
         )
     }) {
         return Err(format!(
             "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
-             [vars], [[static]], [[instrumentation]], tracing, lazy_imports and import_report; \
+             [vars], [[static]], [[instrumentation]], [[client_class]], tracing, lazy_imports \
+             and import_report; \
              the application's settings belong in the project's pyproject.toml or muru.toml"
         ));
     }
@@ -9877,6 +9940,7 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
         places,
         vars,
         static_dirs: machine_static(&document)?,
+        client_class: machine_classes(&document)?,
         instrumentation,
         tracing,
         lazy_imports: flag("lazy_imports")?,
