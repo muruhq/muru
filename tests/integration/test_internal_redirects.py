@@ -13,6 +13,7 @@ log entry records every hop.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import sys
@@ -36,8 +37,7 @@ def call(
 ) -> support.Response:
     """One request of any method, with a Host header for the site.
 
-    With `chunked` the body goes without a Content-Length, which the
-    edge buffers before dispatch.
+    With `chunked` the body goes without a Content-Length.
     """
 
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
@@ -83,6 +83,13 @@ default = true
 host = 'site'
 path = '/'
 app = 'shop'
+
+[[route]]
+host = 'site'
+path = '/taken/'
+app = 'shop'
+chunked_body = 'stream'
+request_encoding = 'decode'
 
 [[route]]
 host = 'site'
@@ -182,34 +189,48 @@ def test_a_large_body_before_a_redirect_is_drained_and_the_worker_kept(site: Dae
         assert json.loads(response.body)["internal"] is True
 
 
-def test_the_method_and_body_can_be_preserved_when_the_edge_buffered_it(site: Daemon) -> None:
-    # A body without a declared length is buffered before dispatch, so
-    # the sub-request can carry it again.
+def test_a_redirect_is_a_get_with_no_body_whatever_the_request_was(site: Daemon) -> None:
+    # The handler that redirects is the one that reads the body: the
+    # sub-request is a GET with no body and none of the headers that
+    # described one. X-Muru-Redirect-Method means nothing, and is
+    # removed from the response as the other redirect headers are.
 
-    response = call(
-        site.port,
-        "POST",
-        "/redirect-to?path=/internal-info&method=preserve",
-        {"Content-Type": "text/plain"},
-        body=b"kept",
-        chunked=True,
-    )
-    assert response.status == 200, response.body
-    report = json.loads(response.body)
-    assert report["method"] == "POST" and report["body"] == "kept"
+    for query in ["", "&method=preserve"]:
+        response = call(
+            site.port,
+            "POST",
+            f"/redirect-to?path=/internal-info{query}",
+            {"Content-Type": "text/plain"},
+            body=b"gone",
+        )
+        assert response.status == 200, response.body
+        report = json.loads(response.body)
+        assert (report["method"], report["body"]) == ("GET", "")
+        assert response.header("x-muru-redirect-method") is None
 
-    # A body with a declared length streams to the application as it
-    # arrives, so there is nothing to send again: the sub-request is a GET.
 
-    streamed = call(
-        site.port,
-        "POST",
-        "/redirect-to?path=/internal-info&method=preserve",
-        {"Content-Type": "text/plain"},
-        body=b"gone",
-    )
-    report = json.loads(streamed.body)
-    assert report["method"] == "GET" and report["body"] == ""
+def test_a_route_says_which_bodies_its_application_takes(site: Daemon) -> None:
+    # A route to an application sets chunked_body and request_encoding
+    # as a requests rule does (section 4.6): the shop takes a body
+    # without a length, and one the edge decodes, under /taken/ alone.
+
+    text = b"muru " * 200
+    coded = {"Content-Encoding": "gzip"}
+
+    assert call(site.port, "POST", "/internal-info", body=text, chunked=True).status == 411
+    assert call(site.port, "POST", "/internal-info", coded, gzip.compress(text)).status == 415
+
+    streamed = call(site.port, "POST", "/taken/internal-info", body=text, chunked=True)
+    assert streamed.status == 200, streamed.body
+    assert json.loads(streamed.body)["body"] == text.decode()
+
+    decoded = call(site.port, "POST", "/taken/internal-info", coded, gzip.compress(text))
+    assert decoded.status == 200, decoded.body
+    assert json.loads(decoded.body)["body"] == text.decode()
+
+    both = call(site.port, "POST", "/taken/internal-info", coded, gzip.compress(text), chunked=True)
+    assert both.status == 200, both.body
+    assert json.loads(both.body)["body"] == text.decode()
 
 
 def test_another_application_takes_redirects_only_where_its_route_accepts_them(

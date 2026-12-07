@@ -2361,6 +2361,11 @@
       "additionalProperties": false,
       "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
       "properties": {
+        "chunked_body": {
+          "default": "reject",
+          "description": "What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself.",
+          "type": "string"
+        },
         "compression": {
           "$ref": "#/$defs/Compression",
           "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
@@ -2411,6 +2416,11 @@
           "default": false,
           "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
           "type": "boolean"
+        },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them.",
+          "type": "string"
         },
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
@@ -2581,6 +2591,11 @@
           "description": "`strict` (the default), which matches names as they are on disk, or `insensitive`.",
           "type": "string"
         },
+        "chunked_body": {
+          "default": "reject",
+          "description": "What becomes of a request body sent without a length, a chunked one, in place of what the application's rules say: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`. For a route to an application, and not with `upload`.",
+          "type": "string"
+        },
         "compression": {
           "$ref": "#/$defs/Compression",
           "description": "How the route's responses are compressed, each key replacing the host's, or else the daemon's `[compression]` value."
@@ -2681,6 +2696,11 @@
           "default": true,
           "description": "Whether a directory asked for without a trailing slash is redirected to the slash form.",
           "type": "boolean"
+        },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`, in place of what the application's rules say: `reject` answers 415, `decode` has the edge decode gzip, zstd or br, and `pass` gives the application the body as the client sent it. For a route to an application.",
+          "type": "string"
         },
         "request_headers": {
           "$ref": "#/$defs/RequestHeaders",

@@ -96,6 +96,8 @@ message RequestHead {
   bool borrowed = 30;               // section 6.7: the edge gave the request a shared thread its mount borrows
   bool record = 31;                 // section 11.7: send a RECORD frame of the worker's part after the response
   repeated string precompressed = 32; // section 4.9: for GET and HEAD, the content codings the edge would serve a precompressed variant in, in its order; empty when it would serve none
+  string request_encoding = 33;     // section 4.6: the content coding the edge decodes the body from, gzip, zstd or br, whose Content-Encoding it removed; none when empty
+  optional uint64 received_length = 34; // the Content-Length the client declared for a body the edge decodes, which the headers no longer carry
 }
 
 // What a REQUEST frame opens (sections 5.6 and 6.13). A gRPC call's

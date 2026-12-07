@@ -17,7 +17,7 @@ Muru fills them and what it adds.
 | `raw_path` | The path as the client spelled it, bytes, still encoded. Behind a [trusted proxy](../howto/behind-a-proxy.md) that stripped a prefix, the prefix is in front of it as the proxy sent it, so `raw_path` decodes to `path` |
 | `query_string` | The query string, bytes, still encoded |
 | `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, decoded as `path` is, which begins with it. Empty when there is none of them |
-| `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) is buffered by the edge, which adds a `content-length` pair for it |
+| `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `content-length` pair |
 | `client` | `(address, port)` of the client |
 | `server` | `(address, port)` of the listener |
 | `state` | A copy, per request, of the dictionary the application filled during lifespan startup |
@@ -33,6 +33,7 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `request_id` | The request identifier, also in `X-Request-ID` and the access log |
 | `asgi_to_wsgi` | On `http` scopes: the [handoff](../howto/handoff.md#from-asgi-to-wsgi) object, with `handoff(app)` and `handed_off`. Its `handoff()` raises `muru.HandoffNotEnabled` unless the mount has `handoff = "wsgi"` |
 | `max_body_size` | The body size limit in force, in bytes |
+| `request_encoding`, `received_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `content-length` the client declared for the encoded body, when it declared one. The headers then have no `content-encoding` and no `content-length` pair |
 | `uploads` | Only on an [upload route](../howto/uploads.md) whose request brought files: their descriptions, which `muru.uploads.files(scope)` turns into upload objects |
 | `deadline` | When the edge gives up on the request and answers 504 `deadline`, in seconds since the epoch, as `time.time()` counts them; see [timeouts](../howto/timeouts.md) |
 | `client_class` | The request's [client class](../howto/client-classes.md), `default` when no rule matched |

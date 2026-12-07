@@ -1422,8 +1422,8 @@ pub(crate) fn build_scope<'py>(
     scope.set_item("root_path", String::from_utf8_lossy(&root_path).as_ref())?;
 
     // Headers as (name, value) byte pairs, names already lower case. A body
-    // the edge buffered has a length even when the client sent none
-    // (chunked_body = buffer in section 4.6).
+    // the edge holds whole, an upload's form, has a length the head
+    // carries; one streamed without a length has none (section 4.6).
 
     let headers = PyList::empty(py);
     let mut has_length = false;
@@ -1492,6 +1492,17 @@ pub(crate) fn build_scope<'py>(
 
     if head.max_body_size != 0 {
         muru.set_item("max_body_size", head.max_body_size)?;
+    }
+
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        muru.set_item("request_encoding", &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            muru.set_item("received_length", length)?;
+        }
     }
 
     // Section 7.6: when the edge gives up on the request, in seconds

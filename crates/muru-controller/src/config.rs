@@ -2732,6 +2732,35 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             }
         }
 
+        // Section 4.6: what becomes of a body without a length, or with
+        // a content coding, is the application's to be given, so only a
+        // route to one says.
+
+        let bodies =
+            muru_config::check_chunked_body(route.chunked_body.as_deref(), route.upload.is_some())
+                .and_then(|()| {
+                    muru_config::check_request_encoding(route.request_encoding.as_deref())
+                })
+                .and_then(|()| {
+                    let stray = [
+                        ("chunked_body", route.chunked_body.is_some()),
+                        ("request_encoding", route.request_encoding.is_some()),
+                    ];
+
+                    match stray.iter().find(|(_, set)| *set && route.app.is_empty()) {
+                        Some((key, _)) => Err(format!(
+                            "{key} needs an application; static and upstream routes take none"
+                        )),
+                        None => Ok(()),
+                    }
+                });
+
+        if let Err(error) = bodies {
+            plan.errors
+                .push(format!("route {} {}: {error}", route.host, route.path));
+            valid = false;
+        }
+
         // Section 4.17: the route's own compression settings.
 
         if let Some(table) = &route.compression

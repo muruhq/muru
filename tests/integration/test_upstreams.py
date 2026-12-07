@@ -287,6 +287,7 @@ upstream = 'trusted'
 host = 'site'
 path = '/socket/'
 upstream = 'socket'
+limits = {{ max_body_size = '64KB' }}
 
 [[route]]
 host = 'site'
@@ -451,33 +452,55 @@ def test_a_request_is_proxied_with_forwarding_headers(site: Fixture) -> None:
     assert lines[0]["mount"] == f"127.0.0.1:{site.legacy.port}"
 
 
-def test_a_chunked_body_is_buffered_and_reframed(site: Fixture) -> None:
-    connection = http.client.HTTPConnection("127.0.0.1", site.daemon.port, timeout=30)
+def chunked_put(port: int, path: str, pieces: list[bytes]) -> support.Response:
+    """A PUT whose body goes chunked, with no Content-Length."""
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
 
     try:
-        connection.putrequest("PUT", "/legacy/upload", skip_host=True)
+        connection.putrequest("PUT", path, skip_host=True)
         connection.putheader("Host", "site.test")
         connection.putheader("Transfer-Encoding", "chunked")
         connection.endheaders()
-        connection.send(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+
+        try:
+            for piece in pieces:
+                connection.send(b"%x\r\n%s\r\n" % (len(piece), piece))
+
+            connection.send(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
         raw = connection.getresponse()
-        response = support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
     finally:
         connection.close()
 
-    seen = report(response)
+
+def test_a_chunked_body_is_passed_on_as_it_arrives(site: Fixture) -> None:
+    # A body without a length goes to the upstream chunked, with no
+    # length made up for it: whether it is taken is the upstream's to say.
+
+    seen = report(chunked_put(site.daemon.port, "/legacy/upload", [b"hello", b" world"]))
     assert seen["body"] == "hello world"
     headers = seen["headers"]
     assert isinstance(headers, dict)
-    assert headers["content-length"] == "11"
-    assert "transfer-encoding" not in headers
+    assert headers["transfer-encoding"] == "chunked"
+    assert "content-length" not in headers
+
+    # It is counted on the way: one over the route's max_body_size is
+    # answered 413, and the upstream is not held to have failed.
+
+    over = chunked_put(site.daemon.port, "/socket/upload", [b"x" * 4096] * 20)
+    assert over.status == 413, over.body
+    assert report(call(site.daemon.port, "/socket/path"))["upstream"] == "socket"
 
 
 def test_ambiguous_framing_never_reaches_the_upstream(site: Fixture) -> None:
     # ADR 0027: a message with both Content-Length and Transfer-Encoding
     # is read by its Transfer-Encoding and re-framed, so the upstream sees
-    # one length and no chunking; a Content-Length that is not a number
-    # is refused outright.
+    # one framing, chunked with no length; a Content-Length that is not a
+    # number is refused outright.
 
     with socket.create_connection(("127.0.0.1", site.daemon.port), timeout=10) as raw:
         raw.sendall(
@@ -498,8 +521,8 @@ def test_ambiguous_framing_never_reaches_the_upstream(site: Fixture) -> None:
     assert answer.startswith(b"HTTP/1.1 200"), answer
     seen = json.loads(answer.split(b"\r\n\r\n", 1)[1])
     assert seen["body"] == "hello"
-    assert seen["headers"]["content-length"] == "5"
-    assert "transfer-encoding" not in seen["headers"]
+    assert seen["headers"]["transfer-encoding"] == "chunked"
+    assert "content-length" not in seen["headers"]
 
     with socket.create_connection(("127.0.0.1", site.daemon.port), timeout=10) as raw:
         raw.sendall(b"POST /legacy/echo HTTP/1.1\r\nHost: site.test\r\nContent-Length: x\r\n\r\n")

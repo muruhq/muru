@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use muru_proto::worker::v1 as pb;
 use pyo3::exceptions::{
-    PyBrokenPipeError, PyRuntimeError, PyStopIteration, PyTypeError, PyValueError,
+    PyBrokenPipeError, PyOSError, PyRuntimeError, PyStopIteration, PyTypeError, PyValueError,
 };
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -591,8 +591,17 @@ struct InputState {
     /// Where to announce the first read, when the client is waiting for
     /// 100 Continue before it sends the body (section 5.5).
     announce: Option<mpsc::Sender<Outgoing>>,
-    /// The soft timeout's way out of a wait for the body.
+    /// The soft timeout's way out of a wait for the body, which also
+    /// says whether the body stopped before its end.
     interrupt: Arc<Interrupt>,
+}
+
+/// What a read raises when the body stopped before its end (issue
+/// 1234): the client went away or stopped sending, or the edge gave the
+/// body up as malformed or too large. What arrived is not handed out as
+/// though it were the whole.
+fn cut_short() -> PyErr {
+    PyOSError::new_err("the request body ended before the client had sent all of it")
 }
 
 impl InputState {
@@ -640,11 +649,25 @@ impl InputState {
         }
     }
 
-    fn read(&mut self, py: Python<'_>, size: Option<usize>) -> Vec<u8> {
+    /// Whether the body has ended because it was cut short, once
+    /// nothing more of it is to come.
+    fn cut(&self) -> bool {
+        self.eof && self.pending.is_empty() && self.interrupt.body_cut()
+    }
+
+    fn read(&mut self, py: Python<'_>, size: Option<usize>) -> PyResult<Vec<u8>> {
         let mut out = Vec::new();
 
         loop {
-            if size.is_some_and(|size| out.len() >= size) || !self.fill(py) {
+            if size.is_some_and(|size| out.len() >= size) {
+                break;
+            }
+
+            if !self.fill(py) {
+                if self.cut() {
+                    return Err(cut_short());
+                }
+
                 break;
             }
 
@@ -654,14 +677,22 @@ impl InputState {
             out.extend_from_slice(&self.pending.split_to(want));
         }
 
-        out
+        Ok(out)
     }
 
-    fn readline(&mut self, py: Python<'_>, limit: Option<usize>) -> Vec<u8> {
+    fn readline(&mut self, py: Python<'_>, limit: Option<usize>) -> PyResult<Vec<u8>> {
         let mut out = Vec::new();
 
         loop {
-            if limit.is_some_and(|limit| out.len() >= limit) || !self.fill(py) {
+            if limit.is_some_and(|limit| out.len() >= limit) {
+                break;
+            }
+
+            if !self.fill(py) {
+                if self.cut() {
+                    return Err(cut_short());
+                }
+
                 break;
             }
 
@@ -678,7 +709,7 @@ impl InputState {
             }
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -728,36 +759,36 @@ fn optional_size(value: i64) -> Option<usize> {
 impl Input {
     /// Read up to `size` bytes, or everything that remains when `size` is negative.
     #[pyo3(signature = (size=-1))]
-    fn read<'py>(&self, py: Python<'py>, size: i64) -> Bound<'py, PyBytes> {
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
         let data = self
             .state
             .lock()
             .expect("input state poisoned")
-            .read(py, optional_size(size));
-        PyBytes::new(py, &data)
+            .read(py, optional_size(size))?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Read one line, up to `limit` bytes when `limit` is not negative.
     #[pyo3(signature = (limit=-1))]
-    fn readline<'py>(&self, py: Python<'py>, limit: i64) -> Bound<'py, PyBytes> {
+    fn readline<'py>(&self, py: Python<'py>, limit: i64) -> PyResult<Bound<'py, PyBytes>> {
         let data = self
             .state
             .lock()
             .expect("input state poisoned")
-            .readline(py, optional_size(limit));
-        PyBytes::new(py, &data)
+            .readline(py, optional_size(limit))?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Read lines until the body ends, or until `hint` bytes have been read.
     #[pyo3(signature = (hint=-1))]
-    fn readlines<'py>(&self, py: Python<'py>, hint: i64) -> Vec<Bound<'py, PyBytes>> {
+    fn readlines<'py>(&self, py: Python<'py>, hint: i64) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let hint = optional_size(hint).filter(|&hint| hint > 0);
         let mut lines = Vec::new();
         let mut total = 0;
         let mut state = self.state.lock().expect("input state poisoned");
 
         loop {
-            let line = state.readline(py, None);
+            let line = state.readline(py, None)?;
 
             if line.is_empty() {
                 break;
@@ -771,7 +802,7 @@ impl Input {
             }
         }
 
-        lines
+        Ok(lines)
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -783,7 +814,7 @@ impl Input {
             .state
             .lock()
             .expect("input state poisoned")
-            .readline(py, None);
+            .readline(py, None)?;
 
         if line.is_empty() {
             Err(PyStopIteration::new_err(()))
@@ -913,8 +944,9 @@ fn build_environ<'py>(
         }
     }
 
-    // A body the edge buffered has a length even when the client sent
-    // none (chunked_body = buffer in section 4.6).
+    // A body the edge holds whole, an upload's form, has a length the
+    // head carries; one streamed without a length has none (section
+    // 4.6).
 
     if let Some(length) = head.content_length
         && environ.get_item(intern!(py, "CONTENT_LENGTH"))?.is_none()
@@ -961,6 +993,17 @@ fn build_environ<'py>(
 
     if head.max_body_size != 0 {
         environ.set_item(intern!(py, "muru.max_body_size"), head.max_body_size)?;
+    }
+
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        environ.set_item(intern!(py, "muru.request_encoding"), &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            environ.set_item(intern!(py, "muru.received_length"), length)?;
+        }
     }
 
     // Section 4.11: the files the edge stored, read through

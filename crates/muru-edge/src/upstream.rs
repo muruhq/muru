@@ -29,7 +29,7 @@ use tokio::net::{TcpStream, UnixStream};
 
 use crate::BoxError;
 use crate::errors::Problem;
-use crate::link::{self, BodyError, Context, Handled, Recording};
+use crate::link::{self, Context, Handled, Recording};
 use crate::metrics::Sample;
 use crate::routing::RedirectFlags;
 
@@ -1162,11 +1162,13 @@ fn scheme(shared: &Shared) -> &'static str {
 }
 
 /// The request body as it goes to the upstream: nothing, bytes the edge
-/// holds, or the client's stream.
+/// holds, the client's stream as it is (a gRPC call's), or the client's
+/// stream counted and timed on the way.
 enum Payload {
     Empty,
     Buffered(Bytes),
     Streamed(crate::body::RequestBody),
+    Guarded(crate::body::Guarded),
 }
 
 impl Payload {
@@ -1176,7 +1178,7 @@ impl Payload {
         match self {
             Self::Empty => Some(Self::Empty),
             Self::Buffered(data) => Some(Self::Buffered(data.clone())),
-            Self::Streamed(_) => None,
+            Self::Streamed(_) | Self::Guarded(_) => None,
         }
     }
 
@@ -1189,6 +1191,7 @@ impl Payload {
                 .map_err(|never| match never {})
                 .boxed_unsync(),
             Self::Streamed(incoming) => incoming.map_err(BoxError::from).boxed_unsync(),
+            Self::Guarded(guarded) => guarded.boxed_unsync(),
         }
     }
 }
@@ -1200,7 +1203,6 @@ impl Payload {
 pub async fn handle(
     parts: &mut http::request::Parts,
     mut body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     upstream: Arc<Upstream>,
     context: &Context<'_>,
 ) -> Handled {
@@ -1257,40 +1259,37 @@ pub async fn handle(
         )));
     }
 
-    // Section 4.6: a body without a declared length is read in full
-    // first, so the upstream sees a Content-Length. A sub-request brings
-    // its body already buffered, or none.
+    // Section 4.13 (issue 1232): the client's body goes to the upstream
+    // as it arrives, with its length when it declared one and chunked,
+    // or as DATA frames, when it did not; whether a body without a
+    // length is taken is the upstream's to say. One without a length is
+    // counted against max_body_size on the way, and a client that stops
+    // sending is given up. A sub-request brings none.
 
-    let mut payload = match buffered {
-        Some(data) => Payload::Buffered(data),
-        None => Payload::Empty,
-    };
+    let mut payload = Payload::Empty;
+
+    let cut = Arc::new(crate::body::CutNote::default());
 
     if matches!(payload, Payload::Empty)
-        && let Some(incoming) = body.as_mut()
-        && !incoming.is_end_stream()
+        && body.as_ref().is_some_and(|body| !body.is_end_stream())
+        && let Some(incoming) = body.take()
     {
-        // A gRPC call to an HTTP/2 upstream, a detour's included, streams
-        // its body, as a client stream must; HTTP/2 needs no length.
+        // A gRPC call to an HTTP/2 upstream, a detour's included, is a
+        // stream of messages that may pause for as long as the call
+        // lasts, and max_body_size does not bound it.
 
         let streams = protocol.is_h2() && crate::grpc::Protocol::of(&parts.headers).is_some();
 
-        if content_length.is_none() && !streams {
-            match link::read_body(incoming, limits.max_body_size).await {
-                Ok(data) => payload = Payload::Buffered(data),
-                Err(BodyError::TooLarge) => return Handled::Response(failing.too_large()),
-                Err(BodyError::Read(error)) => {
-                    tracing::debug!(%error, "reading the request body failed");
-                    return Handled::Response(failing.close(Problem::new(
-                        StatusCode::BAD_REQUEST,
-                        "malformed",
-                        "The request body could not be read.",
-                    )));
-                }
-            }
-        } else if let Some(incoming) = body.take() {
-            payload = Payload::Streamed(incoming);
-        }
+        payload = if streams {
+            Payload::Streamed(incoming)
+        } else {
+            Payload::Guarded(crate::body::Guarded::new(
+                incoming,
+                content_length.is_none().then_some(limits.max_body_size),
+                limits.body_idle_timeout,
+                Arc::clone(&cut),
+            ))
+        };
     }
 
     let host = requested_host(parts, context);
@@ -1360,7 +1359,7 @@ pub async fn handle(
     let length = match &payload {
         Payload::Empty => None,
         Payload::Buffered(data) => Some(data.len() as u64),
-        Payload::Streamed(_) => content_length,
+        Payload::Streamed(_) | Payload::Guarded(_) => content_length,
     };
 
     // The deadline: what is left of the client's, or a sub-request's
@@ -1494,6 +1493,23 @@ pub async fn handle(
                 shared.failed(address);
                 last_error = error;
             }
+            Err(Failure::Sent(_) | Failure::Dropped(_) | Failure::Timeout)
+                if cut.get().is_some() =>
+            {
+                // The client's body broke off, which abandoned the
+                // request; the upstream is not at fault, and the answer
+                // is for the body.
+
+                return Handled::Response(match cut.get() {
+                    Some(crate::body::Cut::TooLarge) => failing.too_large(),
+                    Some(crate::body::Cut::Stalled) => failing.stalled(),
+                    _ => failing.close(Problem::new(
+                        StatusCode::BAD_REQUEST,
+                        "malformed",
+                        "The request body could not be read.",
+                    )),
+                });
+            }
             Err(Failure::Sent(error) | Failure::Dropped(error)) => {
                 tracing::warn!(
                     upstream = %shared.name,
@@ -1562,8 +1578,7 @@ pub async fn handle(
 
     if upgrade.is_none()
         && shared.trust_muru_headers
-        && let Some(redirect) =
-            link::redirect_from(&head, response_end, RedirectFlags::default(), None)
+        && let Some(redirect) = link::redirect_from(&head, response_end, RedirectFlags::default())
     {
         if let Some(recording) = recording.take() {
             recording.hop(status.as_u16());

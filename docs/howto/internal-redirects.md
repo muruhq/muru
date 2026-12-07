@@ -64,11 +64,11 @@ redirecting application in `accept_redirects_from`, and its own traffic
 policy chooses the release.
 
 The sub-request is a `GET` (a `HEAD` stays `HEAD`) with the client's
-headers, unless the response also carries `X-Muru-Redirect-Method:
-preserve`, which keeps the method and the body where the edge buffered
-the body (one sent without a `Content-Length`); a body with a declared
-length streams to the application as it arrives and cannot be sent
-again. `X-Muru-Redirect-Host: NAME` routes the sub-request under another
+headers and no body, whatever the method of the request was. The
+application that redirects is the one that reads the request body, and
+the target receives none of it: `Content-Length`, `Content-Type` and
+the other headers that describe a body are removed.
+`X-Muru-Redirect-Host: NAME` routes the sub-request under another
 configured host, by its name in the configuration or one of its names.
 `X-Muru-Redirect-Header-NAME: value` adds a trusted header `NAME` to the
 sub-request, replacing any the client sent with that name.

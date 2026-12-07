@@ -134,6 +134,27 @@ the worker crashes; do not keep upload objects beyond the request.
 default), `sha384`, `sha512` and `sha1`. Each becomes a form field and an
 entry in `digests`. `hash = []` computes none.
 
+## Compressed uploads
+
+An upload sent with a `Content-Encoding` is answered 415 unless the
+rule has Muru decode it:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/bundles"]
+upload = "raw"
+request_encoding = "decode"
+max_body_size = "500MB"
+```
+
+Muru decodes `gzip`, `zstd` and `br` as the upload arrives, and the
+stored file is the decoded one: its `size` and its digests are of the
+decoded bytes. `max_body_size` and `max_file_size` count decoded bytes,
+and `max_body_size` bounds the encoded bytes as well. With
+`request_encoding = "pass"` the file is stored as it was sent. The
+[request settings guide](request-settings.md#bodies-sent-with-a-content-encoding)
+has the rest.
+
 ## Asking the application first
 
 `precheck = true` sends the application the request's headers alone

@@ -14,13 +14,13 @@ it adds.
 | `SERVER_NAME`, `SERVER_PORT` | The listener's address and port |
 | `SERVER_SOFTWARE` | `muru/` and the version, such as `muru/1.0.0`, as `muru.__version__` gives it |
 | `REMOTE_ADDR`, `REMOTE_PORT` | The client's address and port |
-| `CONTENT_TYPE`, `CONTENT_LENGTH` | From the headers. A body sent without `Content-Length` (chunked) is buffered by the edge, so `CONTENT_LENGTH` is set for it too |
+| `CONTENT_TYPE`, `CONTENT_LENGTH` | From the headers. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `CONTENT_LENGTH` |
 | `HTTP_*` | Every other header, upper-cased with dashes as underscores. Hop-by-hop headers (`Connection`, `Transfer-Encoding`, `Upgrade` and the others) never appear, and neither does a header whose name contains an underscore, since it could masquerade as another header's key |
 | `HTTPS` | `on` over HTTPS, absent otherwise |
 | `REDIRECT_URL`, `REDIRECT_QUERY_STRING`, `REDIRECT_STATUS` | Present on a request that arrived by [internal redirect](../howto/internal-redirects.md): the path and query the client asked for, and the status the redirecting application answered |
 | `wsgi.version` | `(1, 0)` |
 | `wsgi.url_scheme` | `http` or `https` |
-| `wsgi.input` | A Rust-backed stream: `read`, `readline`, `readlines` and iteration return an empty value at the end of the body and never block past it |
+| `wsgi.input` | A Rust-backed stream: `read`, `readline`, `readlines` and iteration return an empty value at the end of the body and never block past it. When the body stopped before its end (the client went away or stopped sending, or the body was malformed or over the limit) they raise `OSError` |
 | `wsgi.input_terminated` | Always `True`: the body is framed, so reading to the end is safe without `CONTENT_LENGTH` |
 | `wsgi.errors` | Writes to the worker's standard error, which the terminal shows tagged with the worker |
 | `wsgi.multithread` | `True` when the worker has more than one application thread |
@@ -35,6 +35,7 @@ it adds.
 | `muru.wsgi_to_asgi` | The [handoff](../howto/handoff.md) object: `scope`, `is_websocket`, `handoff(app)` and `handed_off`. Its `handoff()` raises `muru.HandoffNotEnabled` unless the mount has `handoff = "asgi"` |
 | `muru.state` | Only on a request an ASGI application [handed over](../howto/handoff.md#from-asgi-to-wsgi): the scope's `state` |
 | `muru.request_id` | The request id, a 26-character ULID. The same value is in the `X-Request-ID` response header, the access log line and the error page |
+| `muru.request_encoding`, `muru.received_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `Content-Length` the client declared for the encoded body, an integer, when it declared one. The request then has no `HTTP_CONTENT_ENCODING` and no `CONTENT_LENGTH` |
 | `muru.max_body_size` | The body limit in force for the request, in bytes: what the application asks as `max_body_size`, else 10MB, under the operator's [caps](../howto/timeouts.md#the-operators-caps) |
 | `muru.uploads` | Present only on an [upload route](../howto/uploads.md) whose request brought files: their descriptions, which `muru.uploads.files(environ)` turns into upload objects |
 | `muru.client_class` | The request's [client class](../howto/client-classes.md), `default` when no rule matched |

@@ -1886,7 +1886,6 @@ async fn serve<I>(
 
             let received = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut body = Some(body::RequestBody::new(body, Arc::clone(&received)));
-            let mut buffered: Option<Bytes> = None;
             let mut origin: Option<routing::Origin> = None;
             let mut internal: Option<link::Internal> = None;
             let mut hops: Vec<String> = Vec::new();
@@ -2045,6 +2044,7 @@ async fn serve<I>(
                     errors,
                     handler: handling.as_ref().map(|_| link::HANDLER_TIMEOUT),
                     upload: None,
+                    bodies: body::Asked::default(),
                     spool: shared.spool.clone(),
                     client_class: ended,
                     mode: None,
@@ -2222,6 +2222,7 @@ async fn serve<I>(
                             cookies,
                             auth: _,
                             upload,
+                            bodies,
                             request_limits: _,
                             limits: _,
                             methods: _,
@@ -2283,6 +2284,7 @@ async fn serve<I>(
 
                             if origin.is_none() {
                                 context.upload = upload;
+                                context.bodies = bodies;
                             }
 
                             // Section 4.9: a path under one of the
@@ -2331,7 +2333,6 @@ async fn serve<I>(
                                     dispatch(
                                         &mut parts,
                                         body.take(),
-                                        buffered.take(),
                                         selection.pool,
                                         selection.upstream,
                                         &context,
@@ -2497,7 +2498,6 @@ async fn serve<I>(
                                 dispatch(
                                     &mut parts,
                                     body.take(),
-                                    buffered.take(),
                                     selection.pool,
                                     selection.upstream,
                                     &context,
@@ -2576,10 +2576,9 @@ async fn serve<I>(
                                 }
 
                                 parts.headers.remove(EXPECT);
-                                parts.headers.remove(CONTENT_LENGTH);
-                                parts.headers.remove(http::header::CONTENT_TYPE);
+                                remove_body_headers(&mut parts.headers);
+                                parts.extensions.remove::<body::Decoded>();
                                 body = None;
-                                buffered = None;
                                 handling = Some(Handling {
                                     capacity: capacity_failure(handler.reason),
                                     app: context.app.clone(),
@@ -2615,9 +2614,10 @@ async fn serve<I>(
                     );
                 }
 
-                // The sub-request: GET (HEAD stays HEAD) unless the method
-                // and a buffered body are preserved, the client's headers
-                // with the trusted ones added, and what the target sees as
+                // The sub-request: a GET (HEAD stays HEAD) with no body
+                // (issue 1235), the client's headers less those that
+                // described one with the trusted ones added, and what the
+                // target sees as
                 // REDIRECT_URL, REDIRECT_QUERY_STRING and REDIRECT_STATUS.
 
                 let hop = hops.len() as u32;
@@ -2635,9 +2635,8 @@ async fn serve<I>(
                     release: context.release.clone(),
                     privileged: false,
                 });
-                let preserve = redirect.preserve_method && redirect.body.is_some();
 
-                if !preserve && parts.method != Method::HEAD {
+                if parts.method != Method::HEAD {
                     parts.method = Method::GET;
                 }
 
@@ -2651,19 +2650,8 @@ async fn serve<I>(
 
                 parts.headers.remove(EXPECT);
 
-                if preserve {
-                    buffered = redirect.body;
-
-                    if let Some(data) = &buffered {
-                        parts
-                            .headers
-                            .insert(CONTENT_LENGTH, HeaderValue::from(data.len()));
-                    }
-                } else {
-                    parts.headers.remove(CONTENT_LENGTH);
-                    parts.headers.remove(http::header::CONTENT_TYPE);
-                    buffered = None;
-                }
+                remove_body_headers(&mut parts.headers);
+                parts.extensions.remove::<body::Decoded>();
 
                 for (name, value) in &redirect.headers {
                     if let (Ok(name), Ok(value)) = (
@@ -2898,15 +2886,14 @@ async fn serve<I>(
 pub(crate) async fn dispatch(
     parts: &mut http::request::Parts,
     body: Option<crate::body::RequestBody>,
-    buffered: Option<Bytes>,
     pool: Arc<link::LinkPool>,
     upstream: Option<Arc<upstream::Upstream>>,
     context: &link::Context<'_>,
     flags: routing::RedirectFlags,
 ) -> link::Handled {
     match upstream {
-        Some(upstream) => upstream::handle(parts, body, buffered, upstream, context).await,
-        None => link::handle(parts, body, buffered, pool, context, flags).await,
+        Some(upstream) => upstream::handle(parts, body, upstream, context).await,
+        None => link::handle(parts, body, pool, context, flags).await,
     }
 }
 
@@ -2996,6 +2983,28 @@ fn connection_options(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
+/// The request headers that describe a body, which a sub-request made
+/// without the client's body must not carry (sections 4.10, 4.12 and
+/// 4.16): an error page handler's, an internal redirect's that brings no
+/// body and an authentication check's.
+const BODY_HEADERS: [HeaderName; 7] = [
+    CONTENT_LENGTH,
+    http::header::CONTENT_TYPE,
+    http::header::CONTENT_ENCODING,
+    http::header::CONTENT_LANGUAGE,
+    HeaderName::from_static("content-md5"),
+    HeaderName::from_static("content-digest"),
+    HeaderName::from_static("repr-digest"),
+];
+
+/// Remove the headers that describe the client's body from a request
+/// that goes on without it.
+pub(crate) fn remove_body_headers(headers: &mut HeaderMap) {
+    for name in &BODY_HEADERS {
+        headers.remove(name);
+    }
+}
+
 /// Whether the client waits for 100 Continue before sending the body.
 /// hyper ignores the expectation on HTTP/1.0, so the edge does too.
 pub(crate) fn expects_continue(parts: &http::request::Parts) -> bool {
@@ -3026,6 +3035,7 @@ pub(crate) fn request_head(
     context: &link::Context<'_>,
 ) -> pb::RequestHead {
     let (peer, local) = (context.peer, context.local);
+    let decoded = parts.extensions.get::<body::Decoded>();
     let content_length = parts
         .headers
         .get(CONTENT_LENGTH)
@@ -3151,6 +3161,10 @@ pub(crate) fn request_head(
         }),
         tls: context.tls.cloned(),
         content_length,
+        request_encoding: decoded
+            .map(|decoded| decoded.coding.name().to_owned())
+            .unwrap_or_default(),
+        received_length: decoded.and_then(|decoded| decoded.received_length),
         http_version: format!("{:?}", parts.version),
         expect_continue: expects_continue(parts) && content_length != Some(0),
         server_name: context.server_name.clone().unwrap_or_default(),
@@ -3281,6 +3295,29 @@ mod tests {
         Bounds, CapLevel, Config, Edge, Limits, RequestLimits, RequestValues, access, compression,
         errors, occasions, proxy,
     };
+
+    #[test]
+    fn a_request_without_its_body_loses_the_headers_that_describe_it() {
+        let mut headers = http::HeaderMap::new();
+
+        for (name, value) in [
+            ("content-length", "11"),
+            ("content-type", "text/plain"),
+            ("content-encoding", "gzip"),
+            ("content-language", "en"),
+            ("content-md5", "x"),
+            ("content-digest", "sha-256=:x:"),
+            ("repr-digest", "sha-256=:x:"),
+            ("cookie", "session=ok"),
+        ] {
+            headers.insert(name, http::HeaderValue::from_static(value));
+        }
+
+        super::remove_body_headers(&mut headers);
+
+        let left: Vec<&str> = headers.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(left, ["cookie"]);
+    }
 
     #[test]
     fn a_request_has_what_is_asked_or_the_default_lowered_to_its_caps() {

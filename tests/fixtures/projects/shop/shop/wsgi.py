@@ -47,6 +47,8 @@ def redirecting(
         if "host" in params:
             headers.append(("X-Muru-Redirect-Host", params["host"]))
 
+        # A header the edge gives no meaning to (issue 1235).
+
         if params.get("method") == "preserve":
             headers.append(("X-Muru-Redirect-Method", "preserve"))
 

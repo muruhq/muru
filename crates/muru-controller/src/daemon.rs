@@ -11772,6 +11772,8 @@ impl Daemon {
             .into_iter()
             .map(|route| pb::Route {
                 upload: upload_message(&route),
+                chunked_body: route.chunked_body.clone().unwrap_or_default(),
+                request_encoding: route.request_encoding.clone().unwrap_or_default(),
                 request_headers: route.request_headers.as_ref().map(request_headers_message),
                 response_headers: route
                     .response_headers
