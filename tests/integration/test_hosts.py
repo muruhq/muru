@@ -283,6 +283,19 @@ def test_tls_listener_picks_the_certificate_by_name_and_redirects_when_asked(
     assert headers["location"] == f"https://echo.test:{secure}/info?x=1"
     assert daemon.request("/", host="shop.test").status == 200, "other hosts are not redirected"
 
+    # Asked to be permanent, the redirect is a 308 to the same place
+    # (issue 1239).
+
+    config.write_text(
+        config.read_text().replace("https_redirect = true", "https_redirect = 'permanent'")
+    )
+    permanent = apply(daemon, config)
+    assert permanent.returncode == 0, permanent.stdout + permanent.stderr
+    response = daemon.request("/info?x=1", host="echo.test")
+    assert response.status == 308
+    headers = {name.lower(): value for name, value in response.headers}
+    assert headers["location"] == f"https://echo.test:{secure}/info?x=1"
+
     # A host naming the address a connection arrives on is given it when
     # the client names no host, ahead of the first host's certificate.
 

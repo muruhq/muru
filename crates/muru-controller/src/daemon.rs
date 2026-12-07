@@ -11737,12 +11737,14 @@ impl Daemon {
                     .compression
                     .as_ref()
                     .and_then(|table| compression_choice(table).ok()),
-                canonical_redirect: host.canonical_redirect,
+                canonical_redirect: host.canonical_redirect.is_on(),
+                canonical_redirect_permanent: host.canonical_redirect.is_permanent(),
                 names: host.names,
                 listeners: host.listeners,
                 certificate_pem,
                 key_pem,
-                https_redirect: host.https_redirect,
+                https_redirect: host.https_redirect.is_on(),
+                https_redirect_permanent: host.https_redirect.is_permanent(),
                 canonical: host.canonical.unwrap_or_default(),
                 use_canonical_name: host.use_canonical_name,
                 default: host.default,

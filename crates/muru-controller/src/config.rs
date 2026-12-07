@@ -2235,7 +2235,7 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
             valid = false;
         }
 
-        if host.canonical_redirect && host.canonical.is_none() {
+        if host.canonical_redirect.is_on() && host.canonical.is_none() {
             plan.errors.push(format!(
                 "host {name}: canonical_redirect needs a canonical name"
             ));

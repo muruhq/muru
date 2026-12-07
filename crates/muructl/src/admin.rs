@@ -9939,7 +9939,12 @@ pub async fn host_list(
         // Sections 4.3, 4.6 and 11.2: what the host sets for its routes.
 
         if host.canonical_redirect {
-            names.push_str(&format!(" [redirects to {}]", host.canonical));
+            let lasting = if host.canonical_redirect_permanent {
+                " permanently"
+            } else {
+                ""
+            };
+            names.push_str(&format!(" [redirects{lasting} to {}]", host.canonical));
         }
 
         if !host.max_body_size.is_empty() {

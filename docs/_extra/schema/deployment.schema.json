@@ -1183,9 +1183,9 @@
           "type": "string"
         },
         "canonical_redirect": {
+          "$ref": "#/$defs/HostRedirect",
           "default": false,
-          "description": "Redirect requests for the host's other names to the canonical name.",
-          "type": "boolean"
+          "description": "Redirect requests for the host's other names to the canonical name: `true` or `\"temporary\"` answers 307, `\"permanent\"` answers 308, which a client remembers."
         },
         "compression": {
           "$ref": "#/$defs/Compression",
@@ -1208,9 +1208,9 @@
           "type": "object"
         },
         "https_redirect": {
+          "$ref": "#/$defs/HostRedirect",
           "default": false,
-          "description": "Redirect plain HTTP requests to HTTPS.",
-          "type": "boolean"
+          "description": "Redirect plain HTTP requests to HTTPS: `true` or `\"temporary\"` answers 307, `\"permanent\"` answers 308, which a client remembers."
         },
         "limits": {
           "$ref": "#/$defs/RequestCaps",
@@ -1265,6 +1265,19 @@
         }
       },
       "type": "object"
+    },
+    "HostRedirect": {
+      "anyOf": [
+        {
+          "description": "`true` redirects with 307, as `\"temporary\"` does; `false` does not redirect.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Redirect, with the status the word names."
+        }
+      ],
+      "description": "Whether a virtual host makes one of its own redirects, and whether a client may remember it: `true`, `\"temporary\"` or `\"permanent\"`. Both keep the method and the body."
     },
     "HostTimeouts": {
       "additionalProperties": false,
@@ -1969,6 +1982,21 @@
         }
       },
       "type": "object"
+    },
+    "RedirectLasting": {
+      "description": "How long a client may remember a redirect.",
+      "oneOf": [
+        {
+          "const": "temporary",
+          "description": "307: asked again each time.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "308: remembered by the client.",
+          "type": "string"
+        }
+      ]
     },
     "Release": {
       "additionalProperties": false,

@@ -1856,17 +1856,20 @@ pub(crate) fn redirect_to_https(
     context: &Context<'_>,
     to: SocketAddr,
 ) -> Response<ResponseBody> {
-    redirect(parts, context, Some(to), None)
+    redirect(parts, context, Some(to), None, false)
 }
 
 /// Redirect a request to the same path and query elsewhere (section
 /// 4.3): over HTTPS on the port of `https`, under the name `canonical`
-/// in place of the one the client used, or both.
+/// in place of the one the client used, or both. The answer is 307, or
+/// 308 when `permanent`; both have the client repeat its method and body
+/// (issue 1239).
 pub(crate) fn redirect(
     parts: &http::request::Parts,
     context: &Context<'_>,
     https: Option<SocketAddr>,
     canonical: Option<&str>,
+    permanent: bool,
 ) -> Response<ResponseBody> {
     let recording = Recording::new(context, parts);
     let asked = context.forwarded_host.clone().or_else(|| {
@@ -1911,8 +1914,14 @@ pub(crate) fn redirect(
     let empty = Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed_unsync();
+
+    let status = if permanent {
+        StatusCode::PERMANENT_REDIRECT
+    } else {
+        StatusCode::TEMPORARY_REDIRECT
+    };
     let mut response = Response::new(empty);
-    *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    *response.status_mut() = status;
     let headers = response.headers_mut();
 
     if let Ok(value) = http::HeaderValue::from_str(&location) {
@@ -1921,7 +1930,7 @@ pub(crate) fn redirect(
 
     headers.insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(0));
     headers.insert(http::header::SERVER, http::HeaderValue::from_static("muru"));
-    recording.complete(StatusCode::TEMPORARY_REDIRECT.as_u16(), "", 0);
+    recording.complete(status.as_u16(), "", 0);
     response
 }
 

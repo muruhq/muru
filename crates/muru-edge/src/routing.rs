@@ -35,6 +35,10 @@ pub struct Host {
     pub listeners: Vec<String>,
     /// Plain HTTP requests are redirected to HTTPS.
     pub https_redirect: bool,
+    /// That redirect is a 308, where it is otherwise a 307.
+    pub https_permanent: bool,
+    /// The redirect to the canonical name is a 308.
+    pub canonical_permanent: bool,
     /// The name the application sees as SERVER_NAME.
     pub server_name: String,
     /// The host's error pages and override (section 4.12).
@@ -1636,6 +1640,9 @@ pub enum Decision {
         https: bool,
         /// To this name.
         canonical: Option<String>,
+        /// With 308, which a client remembers, where it is otherwise
+        /// 307.
+        permanent: bool,
     },
     /// The host is in maintenance mode (section 4.12) and the request is
     /// not one its exemptions let through (503).
@@ -2111,6 +2118,8 @@ impl Routing {
                 label: Arc::from(host.name.as_str()),
                 listeners: host.listeners.clone(),
                 https_redirect: host.https_redirect,
+                https_permanent: host.https_redirect_permanent,
+                canonical_permanent: host.canonical_redirect_permanent,
                 server_name,
                 errors: Arc::new(errors),
                 rate_limits: named_limits(&host.rate_limits, &format!("host {}", host.name)),
@@ -2714,7 +2723,17 @@ impl Routing {
                 .cloned();
 
             if https || canonical.is_some() {
-                return Decision::Redirect { https, canonical };
+                // One redirect may do both, and is permanent only when
+                // each part it does is (issue 1239).
+
+                let permanent = (!https || host.https_permanent)
+                    && (canonical.is_none() || host.canonical_permanent);
+
+                return Decision::Redirect {
+                    https,
+                    canonical,
+                    permanent,
+                };
             }
 
             // Section 4.12: a host in maintenance answers 503 for every
@@ -3493,7 +3512,9 @@ mod tests {
         // a host that only insists on HTTPS redirects to nothing else.
 
         match select(&routing, Some("blog.example.com:8080"), "/", plain, false) {
-            Decision::Redirect { https, canonical } => {
+            Decision::Redirect {
+                https, canonical, ..
+            } => {
                 assert!(!https);
                 assert_eq!(canonical.as_deref(), Some("www.example.com"));
             }
@@ -3501,11 +3522,39 @@ mod tests {
         }
 
         match select(&routing, Some("shop.example.com"), "/", plain, false) {
-            Decision::Redirect { https, canonical } => {
+            Decision::Redirect {
+                https, canonical, ..
+            } => {
                 assert!(https);
                 assert_eq!(canonical, None);
             }
             _ => panic!("not redirected"),
+        }
+
+        // One redirect that does both is permanent only when both are
+        // (issue 1239).
+
+        for (https, canonical, expected) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut snapshot = snapshot.clone();
+            snapshot.hosts[1].https_redirect = true;
+            snapshot.hosts[1].https_redirect_permanent = https;
+            snapshot.hosts[1].canonical_redirect_permanent = canonical;
+            let routing = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(Routing::from_snapshot(&snapshot, None))
+                .unwrap();
+
+            match select(&routing, Some("blog.example.com:8080"), "/", plain, false) {
+                Decision::Redirect { permanent, .. } => {
+                    assert_eq!(permanent, expected, "{https} {canonical}");
+                }
+                _ => panic!("not redirected"),
+            }
         }
 
         // An edge that stops waits for the longest deadline a request

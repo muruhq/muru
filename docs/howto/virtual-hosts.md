@@ -430,6 +430,11 @@ With `https_redirect = true`, plain HTTP requests to the host are answered
 with 307 to the same host, path and query on the first TLS listener's
 port; other hosts are unaffected.
 
+`https_redirect = "permanent"` answers 308, which browsers and crawlers
+remember, so they stop asking for the plain HTTP address.
+`"temporary"` is the same as `true`. Both statuses have the client
+repeat its method and body at the new address.
+
 ## Settings for a host's routes
 
 A host carries settings for every route it has, written once:
@@ -508,6 +513,16 @@ in the same redirect:
 | `https://example.com/a?b=1` | 307 to `https://www.example.com/a?b=1` |
 | `http://example.com/a?b=1` | 307 to `https://www.example.com/a?b=1` |
 | `https://www.example.com/a?b=1` | served |
+
+`canonical_redirect = "permanent"` answers 308 in place of 307, as
+`https_redirect = "permanent"` does. A redirect that changes both the
+scheme and the name is 308 only when both keys are `"permanent"`:
+
+| `https_redirect` | `canonical_redirect` | `http://example.com/` |
+| --- | --- | --- |
+| `true` | `true` | 307 to `https://www.example.com/` |
+| `"permanent"` | `true` | 307 to `https://www.example.com/` |
+| `"permanent"` | `"permanent"` | 308 to `https://www.example.com/` |
 
 Every name the host matches is redirected, a wildcard's included, so a
 host that serves a different site under each name leaves it off. The

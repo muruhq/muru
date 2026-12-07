@@ -834,6 +834,52 @@ pub fn check_mount_limits(
     Ok(())
 }
 
+/// Whether a virtual host makes one of its own redirects (section 4.3),
+/// and whether a client may remember it: `true`, `"temporary"` or
+/// `"permanent"`. Both keep the method and the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum HostRedirect {
+    /// `true` redirects with 307, as `"temporary"` does; `false` does
+    /// not redirect.
+    Flag(bool),
+    /// Redirect, with the status the word names.
+    Lasting(RedirectLasting),
+}
+
+/// How long a client may remember a redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectLasting {
+    /// 307: asked again each time.
+    Temporary,
+    /// 308: remembered by the client.
+    Permanent,
+}
+
+impl Default for HostRedirect {
+    fn default() -> Self {
+        HostRedirect::Flag(false)
+    }
+}
+
+impl HostRedirect {
+    /// Whether the host does not redirect.
+    pub fn is_off(&self) -> bool {
+        matches!(self, HostRedirect::Flag(false))
+    }
+
+    /// Whether the host redirects.
+    pub fn is_on(&self) -> bool {
+        !self.is_off()
+    }
+
+    /// Whether the redirect is the permanent one, 308.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, HostRedirect::Lasting(RedirectLasting::Permanent))
+    }
+}
+
 /// A mount's own threads (section 6.7): a fixed pool, `threads = 4`, or a
 /// reserved minimum that borrows threads of the shared pool up to a
 /// maximum, `threads = { reserved = 2, max = 6 }`.
@@ -3290,10 +3336,11 @@ pub struct Host {
     /// The name the host is known by, for `use_canonical_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
-    /// Redirect plain HTTP requests to HTTPS.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Redirect plain HTTP requests to HTTPS: `true` or `"temporary"`
+    /// answers 307, `"permanent"` answers 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub https_redirect: bool,
+    pub https_redirect: HostRedirect,
     /// Give the application the canonical name as SERVER_NAME rather than
     /// the name matched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3316,10 +3363,11 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rate_limits: Vec<String>,
     /// Redirect requests for the host's other names to the canonical
-    /// name.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// name: `true` or `"temporary"` answers 307, `"permanent"` answers
+    /// 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub canonical_redirect: bool,
+    pub canonical_redirect: HostRedirect,
     /// The most an application reached through the host may have for a
     /// request (section 4.6): caps on what it asks, within the daemon's
     /// `[limits]`. An application's own `limits` and a route's are used
@@ -11368,6 +11416,40 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn a_hosts_redirects_say_whether_they_are_permanent() {
+        let host = |text: &str| toml::from_str::<Host>(text);
+
+        let off = host("").unwrap();
+        assert!(off.https_redirect.is_off() && off.canonical_redirect.is_off());
+        assert!(
+            host("https_redirect = false")
+                .unwrap()
+                .https_redirect
+                .is_off()
+        );
+
+        for text in ["https_redirect = true", "https_redirect = 'temporary'"] {
+            let redirect = host(text).unwrap().https_redirect;
+            assert!(redirect.is_on() && !redirect.is_permanent(), "{text}");
+        }
+
+        let permanent = host("canonical_redirect = 'permanent'").unwrap();
+        assert!(permanent.canonical_redirect.is_on());
+        assert!(permanent.canonical_redirect.is_permanent());
+        assert!(host("https_redirect = 'forever'").is_err());
+        assert!(host("https_redirect = 308").is_err());
+
+        // What was written is what is written back.
+
+        let text = toml::to_string(&permanent).unwrap();
+        assert!(
+            text.contains("canonical_redirect = \"permanent\""),
+            "{text}"
+        );
+        assert!(!text.contains("https_redirect"), "{text}");
+    }
+
+    #[test]
     fn a_document_round_trips_through_toml() {
         let mut document = Document {
             listener: vec![Listener {
@@ -11421,9 +11503,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     certificate: "certs/shop.pem".to_owned(),
                     key: "certs/shop-key.pem".to_owned(),
                 })),
-                https_redirect: true,
+                https_redirect: HostRedirect::Flag(true),
                 canonical: Some("shop.example.com".to_owned()),
-                canonical_redirect: true,
+                canonical_redirect: HostRedirect::Flag(true),
                 limits: Some(RequestCaps {
                     max_body_size: Some("1MB".to_owned()),
                     request_deadline: Some("30s".to_owned()),

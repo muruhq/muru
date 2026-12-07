@@ -2343,16 +2343,21 @@ async fn serve<I>(
                             }
                         }
                     }
-                    (None, routing::Decision::Redirect { https, canonical }) => {
-                        link::Handled::Response(link::redirect(
-                            &parts,
-                            &context,
-                            https.then(|| {
-                                SocketAddr::new(local.ip(), shared.https_port.unwrap_or(443))
-                            }),
-                            canonical.as_deref(),
-                        ))
-                    }
+                    (
+                        None,
+                        routing::Decision::Redirect {
+                            https,
+                            canonical,
+                            permanent,
+                        },
+                    ) => link::Handled::Response(link::redirect(
+                        &parts,
+                        &context,
+                        https
+                            .then(|| SocketAddr::new(local.ip(), shared.https_port.unwrap_or(443))),
+                        canonical.as_deref(),
+                        permanent,
+                    )),
                     (None, routing::Decision::Maintenance { retry_after }) => {
                         let mut problem = errors::Problem::new(
                             StatusCode::SERVICE_UNAVAILABLE,
