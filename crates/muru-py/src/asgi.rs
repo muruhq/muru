@@ -1422,8 +1422,8 @@ pub(crate) fn build_scope<'py>(
     scope.set_item("root_path", String::from_utf8_lossy(&root_path).as_ref())?;
 
     // Headers as (name, value) byte pairs, names already lower case. A body
-    // the edge buffered has a length even when the client sent none
-    // (chunked_body = buffer in section 4.6).
+    // the edge holds whole, an upload's form, has a length the head
+    // carries; one streamed without a length has none (section 4.6).
 
     let headers = PyList::empty(py);
     let mut has_length = false;

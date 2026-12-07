@@ -45,6 +45,7 @@ pub fn messages(rules: &[muru_config::RequestRule]) -> Result<Vec<pb::RequestRul
                 .response_headers
                 .as_ref()
                 .map(crate::daemon::response_headers_message),
+            chunked_body: settings.chunked_body.unwrap_or_default(),
         });
     }
 
@@ -145,6 +146,10 @@ pub fn settings_of(rule: &muru_config::RequestRule) -> Vec<String> {
         parts.push(format!("hash {}", hash.join(",")));
     }
 
+    if let Some(mode) = &rule.chunked_body {
+        parts.push(format!("chunked_body {mode}"));
+    }
+
     if let Some(compression) = &rule.compression {
         parts.push(match compression.enabled {
             Some(false) => "compression off".to_owned(),
@@ -208,9 +213,15 @@ mod tests {
              paths = ['/events']\n\
              exact = true\n\
              compression = { enabled = false }\n\
-             response_headers = { set = { 'Cache-Control' = 'no-store' } }\n",
+             response_headers = { set = { 'Cache-Control' = 'no-store' } }\n\
+             \n\
+             [[requests]]\n\
+             paths = ['/ingest']\n\
+             chunked_body = 'stream'\n",
         );
         let messages = messages(&rules).expect("checks");
+        assert_eq!(messages[2].chunked_body, "stream");
+        assert_eq!(messages[0].chunked_body, "");
 
         assert_eq!(messages[0].paths, ["/api/v1/sites/*/*/deploys"]);
         assert_eq!(messages[0].methods, ["POST"]);
@@ -238,7 +249,7 @@ mod tests {
             describe(&rules),
             "/api/v1/sites/*/*/deploys/ method post host Example.COM: max_body_size 100MB \
              request_deadline 10m upload raw precheck; /events exact: compression off \
-             response_headers Cache-Control"
+             response_headers Cache-Control; /ingest: chunked_body stream"
         );
         assert_eq!(limits_of(&rules).len(), 1);
     }

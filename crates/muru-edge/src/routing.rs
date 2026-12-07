@@ -146,6 +146,9 @@ struct Route {
     auth: Option<Arc<crate::auth::Auth>>,
     /// How uploads are received before dispatch (section 4.11).
     upload: Option<Arc<crate::uploads::Policy>>,
+    /// What the route says of request bodies (section 4.6), in place
+    /// of the release's rules.
+    bodies: crate::body::Asked,
     /// The limits of the route's requests, over the host's (section
     /// 4.6).
     limits: crate::RequestLimits,
@@ -1612,6 +1615,9 @@ pub enum Decision {
         auth: Option<Arc<crate::auth::Auth>>,
         /// How the route's uploads are received (section 4.11).
         upload: Option<Arc<crate::uploads::Policy>>,
+        /// What becomes of the request's body (section 4.6): the
+        /// route's keys, then the release's rules'.
+        bodies: crate::body::Asked,
         /// What bounds the request's limits (section 4.6): what its
         /// application asks, under the route's, the application's and
         /// the host's caps.
@@ -2234,6 +2240,7 @@ impl Routing {
                         .upload
                         .as_ref()
                         .and_then(crate::uploads::Policy::from_message),
+                    bodies: crate::body::Asked::from_keys(&route.chunked_body).unwrap_or_default(),
                     limits: crate::RequestLimits::from_message(route.limits.as_ref()),
                     rate_limits: named_limits(
                         &route.rate_limits,
@@ -2657,6 +2664,7 @@ impl Routing {
                         ..Default::default()
                     },
                     upload: selection.rules.upload.clone(),
+                    bodies: selection.rules.bodies,
                     selection,
                     server_name: None,
                     cookies,
@@ -2840,6 +2848,7 @@ impl Routing {
             .upload
             .clone()
             .or_else(|| selection.rules.upload.clone());
+        let bodies = route.bodies.or(selection.rules.bodies);
 
         // Section 4.6: an application asks and the route's limits cap
         // it; nothing behind an upstream can ask, so there the route's
@@ -2865,6 +2874,7 @@ impl Routing {
             cookies,
             auth: route.auth.clone(),
             upload,
+            bodies,
             request_limits,
             selection,
             limits: host

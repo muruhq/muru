@@ -10250,6 +10250,10 @@ pub async fn route_list(
             target.push_str(&format!(" [uploads {}]", route.upload));
         }
 
+        if !route.chunked_body.is_empty() {
+            target.push_str(&format!(" [chunked_body {}]", route.chunked_body));
+        }
+
         // Section 4.14: the client classes the route is for.
 
         if !route.client_classes.is_empty() {

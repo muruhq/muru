@@ -29,7 +29,7 @@ specification is maintained.
 | Runtime library | Provided by muructl on the host's PYTHONPATH in every mode, one directory per interpreter tag, fetched as a wheel and unpacked without pip or uv; never a required application dependency. A matching copy already in the environment is used as it is and nothing is fetched, so offline machines need no flag (ADR 0037) |
 | Python versions | CPython 3.11 and later, free-threaded from 3.14t |
 | Platforms | Linux for production, macOS for development, no Windows |
-| wsgi.input_terminated | Always True. chunked_body defaults to buffer |
+| wsgi.input_terminated | Always True. chunked_body defaults to reject, and stream gives no CONTENT_LENGTH (ADR 0124) |
 | wsgi.multiprocess | True for daemon-managed releases, False for single-process development runs |
 | Body size limit | 10 MB by default, as in mod_wsgi-express. Routes that accept larger bodies raise it explicitly |
 | Containers | Host and workers in the container, daemon and edge outside; muructl is PID 1 with a built-in init and the host is a subreaper under it, so no tini (ADR 0035) |

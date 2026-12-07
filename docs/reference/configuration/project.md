@@ -379,6 +379,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself. |
 | `compression` | table, {ref}`[tool.muru.requests.compression] <config-project-tool-muru-requests-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |

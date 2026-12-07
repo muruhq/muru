@@ -45,8 +45,13 @@ def application(environ, start_response):
         start_response(status, [("Content-Length", "0")])
         return [b""]
 
-    length = int(environ.get("CONTENT_LENGTH") or 0)
-    body = environ["wsgi.input"].read(length) if length else b""
+    # A body the edge streams without a length is read to its end.
+
+    if "CONTENT_LENGTH" in environ:
+        length = int(environ["CONTENT_LENGTH"] or 0)
+        body = environ["wsgi.input"].read(length) if length else b""
+    else:
+        body = environ["wsgi.input"].read()
 
     if "seconds" in query:
         time.sleep(float(query["seconds"][0]))
@@ -73,6 +78,7 @@ def application(environ, start_response):
     answer = {
         "pid": os.getpid(),
         "max_body_size": environ.get("muru.max_body_size"),
+        "content_length": environ.get("CONTENT_LENGTH"),
         "body": len(body),
         "files": files,
         "uploads_dir": os.environ.get("MURU_UPLOADS_DIR"),
@@ -130,6 +136,13 @@ max_body_size = '1KB'
 paths = ['/events', '/assets']
 compression = { enabled = false }
 response_headers = { set = { 'X-Rule' = 'events' } }
+
+# A body sent without a length is refused unless a rule takes it.
+
+[[tool.muru.requests]]
+paths = ['/ingest']
+chunked_body = 'stream'
+max_body_size = '4KB'
 """
 
 UPLOADS = """[tool.muru]
@@ -163,12 +176,20 @@ def project(tmp_path: Path, settings: str) -> Path:
 
 
 def request(
-    port: int, method: str, path: str, body: bytes = b"", headers: dict[str, str] | None = None
+    port: int,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    chunked: bool = False,
 ) -> support.Response:
+    """One request; with `chunked` the body goes without a Content-Length."""
+
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    sent = iter([body]) if chunked else body or None
 
     try:
-        connection.request(method, path, body=body or None, headers=headers or {})
+        connection.request(method, path, body=sent, headers=headers or {}, encode_chunked=chunked)
         raw = connection.getresponse()
         return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
     finally:
@@ -218,6 +239,21 @@ def test_a_request_takes_each_key_from_the_first_rule_in_rank_that_sets_it(
         assert request(port, "GET", "/?seconds=2").status == 504
         assert request(port, "GET", "/api/v1/import?seconds=2").status == 200
 
+        # A body without a length is answered 411 before the
+        # application is asked, unless a rule has the edge pass it on
+        # as it arrives: then the application reads it to its end, with
+        # no CONTENT_LENGTH, and the edge counts it against the limit.
+
+        refused = request(port, "POST", "/api", b"x" * 100, chunked=True)
+        assert refused.status == 411, refused.body
+        assert b"chunked_body" in refused.body
+        streamed = request(port, "POST", "/ingest", b"x" * 100, chunked=True)
+        assert streamed.status == 200, streamed.body
+        seen = json.loads(streamed.body)
+        assert (seen["content_length"], seen["body"]) == (None, 100)
+        assert request(port, "POST", "/ingest", b"x" * 100).status == 200
+        assert request(port, "POST", "/ingest", b"x" * 5000, chunked=True).status == 413
+
         # Compression and response headers, on the application's
         # responses and on the release's own files.
 
@@ -260,6 +296,7 @@ def test_a_request_takes_each_key_from_the_first_rule_in_rank_that_sets_it(
         "requests /only exact: max_body_size 32KB.",
         "requests /api/items method PUT: max_body_size 1KB.",
         "requests /events /assets: compression off, response_headers X-Rule.",
+        "requests /ingest: max_body_size 4KB, chunked_body stream.",
     ]:
         assert line in printed, f"{line!r} missing from:\n{printed}"
 
@@ -299,6 +336,14 @@ def test_what_is_no_rule_and_the_keys_mounts_and_groups_lost_are_refused(tmp_pat
             "unknown key request_deadline",
         ),
         ("[tool.muru.groups.slow]\npaths = ['/slow/*.pdf']\n", "one whole segment"),
+        (
+            "[[tool.muru.requests]]\npaths = ['/a']\nchunked_body = 'buffer'\n",
+            "chunked_body must be reject or stream",
+        ),
+        (
+            "[[tool.muru.requests]]\npaths = ['/a']\nupload = 'raw'\nchunked_body = 'stream'\n",
+            "chunked_body goes with no upload",
+        ),
     ]:
         (directory / "pyproject.toml").write_text(head + settings)
         checked = subprocess.run(

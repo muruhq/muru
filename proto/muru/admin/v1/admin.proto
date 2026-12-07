@@ -1817,6 +1817,7 @@ message Route {
   string strip_prefix = 22;         // the leading part of the path the application lives under, as configured; none when empty
   string deployment = 23;           // the deployment that owns it (issue 943)
   bool automatic = 24;              // the route of an application's automatic name, which no file declares
+  string chunked_body = 25;         // reject or stream when the route says what becomes of a body without a length
 }
 
 message ListServicesRequest {

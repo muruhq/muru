@@ -36,8 +36,7 @@ def call(
 ) -> support.Response:
     """One request of any method, with a Host header for the site.
 
-    With `chunked` the body goes without a Content-Length, which the
-    edge buffers before dispatch.
+    With `chunked` the body goes without a Content-Length.
     """
 
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
@@ -182,11 +181,13 @@ def test_a_large_body_before_a_redirect_is_drained_and_the_worker_kept(site: Dae
         assert json.loads(response.body)["internal"] is True
 
 
-def test_the_method_and_body_can_be_preserved_when_the_edge_buffered_it(site: Daemon) -> None:
-    # A body without a declared length is buffered before dispatch, so
-    # the sub-request can carry it again.
+def test_a_body_passed_on_as_it_arrived_is_not_preserved(site: Daemon) -> None:
+    # A body streams to the application as it arrives, so there is
+    # nothing to send again: the sub-request is a GET, whatever the
+    # redirect asks. One sent without a length is not taken at all
+    # unless the application asks for it.
 
-    response = call(
+    refused = call(
         site.port,
         "POST",
         "/redirect-to?path=/internal-info&method=preserve",
@@ -194,12 +195,7 @@ def test_the_method_and_body_can_be_preserved_when_the_edge_buffered_it(site: Da
         body=b"kept",
         chunked=True,
     )
-    assert response.status == 200, response.body
-    report = json.loads(response.body)
-    assert report["method"] == "POST" and report["body"] == "kept"
-
-    # A body with a declared length streams to the application as it
-    # arrives, so there is nothing to send again: the sub-request is a GET.
+    assert refused.status == 411, refused.body
 
     streamed = call(
         site.port,

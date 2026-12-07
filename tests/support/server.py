@@ -519,6 +519,21 @@ def wait_for_port(port: int, process: subprocess.Popen[bytes], timeout: float = 
     raise RuntimeError("muructl did not start listening in time")
 
 
+def streamed_project(directory: Path, module: str) -> Path:
+    """A project in `directory` whose application takes bodies without a length.
+
+    A request body sent without `Content-Length` is refused with 411
+    unless a requests rule sets `chunked_body = 'stream'` (design
+    specification section 4.6). The directory gets a copy of the fixture
+    `module` and a muru.toml with that rule for every path, for a test of
+    what such a body is to the application; pass it to `start` as `chdir`.
+    """
+
+    shutil.copy(FIXTURES / f"{module}.py", directory)
+    (directory / "muru.toml").write_text("[[requests]]\npaths = ['/']\nchunked_body = 'stream'\n")
+    return directory
+
+
 def start(
     app: str | None = None,
     workers: int | None = 2,

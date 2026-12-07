@@ -87,7 +87,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | websocket_max_message_size | asked by a release and a requests rule | 1MB | 4.18 |
 | limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout, websocket_max_message_size): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--websocket-max-message-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m, 64MB | 4.6 |
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
-| buffer_body, chunked_body, buffer_response | route and wider | off, buffer, on | 4.6 |
+| buffer_body, buffer_response | route and wider | off, on | 4.6 |
+| chunked_body | requests rule, route to an application | reject | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |
 | upload, max_file_size, max_files, hash, precheck, spool_quota | route, and all but spool_quota a requests rule (spool_quota also in the daemon's [limits], for every application together, and `--spool-quota` of serve and run, 1GB) | off, unlimited, 100 (at most 500), [sha256], false, 10GB per application (none for the node) | 4.11 |
 | static (directory or release_path), index, fallback, listing, case (strict by default), cache, follow_symlinks, stat_cache | route | none | 4.9 |

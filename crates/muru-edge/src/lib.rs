@@ -2045,6 +2045,7 @@ async fn serve<I>(
                     errors,
                     handler: handling.as_ref().map(|_| link::HANDLER_TIMEOUT),
                     upload: None,
+                    bodies: body::Asked::default(),
                     spool: shared.spool.clone(),
                     client_class: ended,
                     mode: None,
@@ -2222,6 +2223,7 @@ async fn serve<I>(
                             cookies,
                             auth: _,
                             upload,
+                            bodies,
                             request_limits: _,
                             limits: _,
                             methods: _,
@@ -2283,6 +2285,7 @@ async fn serve<I>(
 
                             if origin.is_none() {
                                 context.upload = upload;
+                                context.bodies = bodies;
                             }
 
                             // Section 4.9: a path under one of the

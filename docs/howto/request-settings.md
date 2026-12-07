@@ -41,11 +41,58 @@ for a deadline unless the operator sets others, so the 2GB here needs
 | `websocket_max_message_size` | the largest message a client may send on a [WebSocket](asgi.md#websockets) |
 | `timeouts` | `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md) describes |
 | `upload`, `precheck`, `max_file_size`, `max_files`, `hash` | that the edge receives the body and stores its files, as [uploads](uploads.md) describes |
+| `chunked_body` | whether a [body sent without a length](#bodies-sent-without-a-length) is refused or streamed to the application |
 | `compression` | the [compression](compression.md) of the responses: `enabled`, `encodings`, `min_size`, `types`, `level` |
 | `response_headers` | headers removed from, set on and added to the responses, as [headers](headers.md) describes |
 
 A rule sets at least one of them. A key it leaves out is unchanged by
 it.
+
+## Bodies sent without a length
+
+A request body sent without a `Content-Length`, chunked over HTTP/1.1
+or with no length over HTTP/2, is answered 411 `length_required`, and
+the application is not called. A rule with `chunked_body = "stream"`
+has the application take such bodies:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/ingest"]
+match = { method = ["POST"] }
+chunked_body = "stream"
+max_body_size = "50MB"
+```
+
+The body then reaches the application as it arrives, with no length:
+
+- A WSGI application sees no `CONTENT_LENGTH` in the environ.
+  `wsgi.input_terminated` is `True`, and `wsgi.input.read()` returns
+  the body to its end.
+
+- An ASGI application sees no `content-length` header in the scope, and
+  reads `http.request` events until `more_body` is false.
+
+`max_body_size` is counted as the body arrives, and a body over it is
+answered 413. When the body stops before its end, a WSGI application's
+read raises `OSError` and the request is answered 408 or 400, so a part
+of a body is never taken for the whole.
+
+A framework that reads only `CONTENT_LENGTH`, as Django does under
+WSGI, sees an empty body without one, so leave such an application's
+paths at the default. `chunked_body = "reject"` in a narrower rule
+turns streaming off again for some of a wider rule's paths.
+
+An [upload](uploads.md) rule receives a body without a length as any
+other, and takes no `chunked_body`. Under the daemon an operator sets
+the key on a route to an application, in place of the rules':
+
+```toml
+[[route]]
+host = "site"
+path = "/ingest"
+app = "telemetry"
+chunked_body = "stream"
+```
 
 ## Which requests a rule covers
 

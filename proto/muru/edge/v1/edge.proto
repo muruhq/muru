@@ -413,6 +413,7 @@ message Route {
   HeaderRules request_headers = 29;     // section 4.7: applied to the route's requests after the host's
   HeaderRules response_headers = 30;    // applied to every response to the route's requests after the host's
   string strip_prefix = 31;             // section 4.5: the leading part of path that becomes the application's mount point, without a trailing slash; none when empty
+  string chunked_body = 32;             // section 4.6: reject or stream, for a body without a length, in place of the release's rules'; says nothing when empty
 }
 
 // Section 4.11: how a route's uploads are received before dispatch.
@@ -506,6 +507,7 @@ message RequestRule {
   Upload upload = 7;                    // section 4.11: uploads received and stored by the edge; says nothing when absent
   CompressionChoice compression = 8;    // section 4.17: its compression settings, over the host's and under the route's; none when absent
   HeaderRules response_headers = 9;     // section 4.7: applied to the responses before the host's and the route's; none when absent
+  string chunked_body = 10;             // section 4.6: reject or stream, for a body without a length; says nothing when empty
 }
 
 // Section 4.9: a directory of a release's own files, served by the edge

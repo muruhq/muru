@@ -404,6 +404,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
@@ -885,6 +886,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `auth` | table, {ref}`[route.auth] <config-deployment-route-auth>` |  | An authorisation decision the edge asks an application for before it serves the route. |
 | `cache` | table, {ref}`[route.cache] <config-deployment-route-cache>` |  | The cache headers files are sent with. |
 | `case` | string | `"strict"` | `strict` (the default), which matches names as they are on disk, or `insensitive`. |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one, in place of what the application's rules say: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`. For a route to an application, and not with `upload`. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the route's responses are compressed, each key replacing the host's, or else the daemon's `[compression]` value. |
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |

@@ -1426,6 +1426,7 @@ async fn handle_request(
     let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
     let done = tokio::sync::Notify::new();
     let (request_id, interrupt) = shared.request_started(&head);
+    let body_interrupt = Arc::clone(&interrupt);
     shared.request_outgoing(request_id, out_tx.clone());
     let websocket = head.scope == pb::Scope::Websocket as i32;
 
@@ -1518,6 +1519,7 @@ async fn handle_request(
             loop {
                 let Some(next) = frame::read(reader).await? else {
                     cancelled.store(true, Ordering::Relaxed);
+                    body_interrupt.cut_body();
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "the edge closed the connection during the request body",
@@ -1544,9 +1546,12 @@ async fn handle_request(
                     kind::ABORT => {
                         // The edge has no more use for the request. Whatever
                         // the application has not read is gone, and its
-                        // iteration stops; the connection stays usable.
+                        // iteration stops; the connection stays usable. A
+                        // read of the body learns that it was cut short
+                        // (issue 1234).
 
                         cancelled.store(true, Ordering::Relaxed);
+                        body_interrupt.cut_body();
 
                         if let Some(channel) = slot.channel() {
                             channel.disconnect();

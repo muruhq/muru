@@ -17,7 +17,7 @@ Muru fills them and what it adds.
 | `raw_path` | The path as the client spelled it, bytes, still encoded. Behind a [trusted proxy](../howto/behind-a-proxy.md) that stripped a prefix, the prefix is in front of it as the proxy sent it, so `raw_path` decodes to `path` |
 | `query_string` | The query string, bytes, still encoded |
 | `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, decoded as `path` is, which begins with it. Empty when there is none of them |
-| `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) is buffered by the edge, which adds a `content-length` pair for it |
+| `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `content-length` pair |
 | `client` | `(address, port)` of the client |
 | `server` | `(address, port)` of the listener |
 | `state` | A copy, per request, of the dictionary the application filled during lifespan startup |

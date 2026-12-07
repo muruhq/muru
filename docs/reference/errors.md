@@ -10,7 +10,7 @@ precisely than the status, appears in the access log line as
 | Status | Reason | When |
 | --- | --- | --- |
 | 400 | `bad_path` | The request's path has an encoded slash (`%2F`), a backslash, an encoded NUL (`%00`) or a `%` that begins no escape (see [how paths are written and matched](../howto/virtual-hosts.md#how-paths-are-written-and-matched)) |
-| 400 | `malformed` | The request body could not be read: a broken chunked encoding, or the connection failed mid-body |
+| 400 | `malformed` | The request body could not be read: a broken chunked encoding, or the connection failed mid-body. The application's read of the body raises `OSError` |
 | 400 | `upload_malformed` | An [upload route](../howto/uploads.md) received a multipart form it could not parse |
 | 401, 403, 3xx | `auth_denied` | The route's [authentication handler](../howto/auth-subrequests.md) refused or redirected the request; the response is the handler's own, unless a page for `401:auth_denied` or `403:auth_denied` is configured |
 | 404 | `no_route` | The virtual host has no route for the path, or an internal redirect named a route that does not list the redirecting application in `accept_redirects_from` (see the [internal redirects guide](../howto/internal-redirects.md)) |
@@ -19,6 +19,7 @@ precisely than the status, appears in the access log line as
 | 404 | `sendfile_missing` | The file an application named in a [file hint](../howto/file-hints.md#by-path) is not there |
 | 404 | `internal_only` | The route or mount is reachable only through an internal redirect (see the [internal redirects guide](../howto/internal-redirects.md)) |
 | 408 | `client_timeout` | The client paused for longer than the body idle timeout while sending a body |
+| 411 | `length_required` | The request body was sent without a `Content-Length`, chunked, and no [requests rule](../howto/request-settings.md#bodies-sent-without-a-length) or route has the application take such a body |
 | 413 | `body_too_large` | The declared or actual body is over the limit in force; the page names the limit and the setting. Declared lengths are refused before the body is read. On an upload route, also a form whose fields other than files hold more than 10MB |
 | 405 | `method_not_allowed` | The route refuses the method with `answer = 'method_not_allowed'`; `Allow` names the methods left (see the [client classes guide](../howto/client-classes.md#method-restrictions-and-site-modes)) |
 | 413 | `upload_too_large`, `too_many_files` | A file of an [upload](../howto/uploads.md) is over the route's `max_file_size`, or the form has more files than its `max_files` |

@@ -2732,6 +2732,28 @@ fn plan_routes(store: &Store, document: &Document, defined: &Defined, plan: &mut
             }
         }
 
+        // Section 4.6: what becomes of a body without a length is the
+        // application's to be given, so only a route to one says.
+
+        let chunked =
+            muru_config::check_chunked_body(route.chunked_body.as_deref(), route.upload.is_some())
+                .and_then(|()| {
+                    if route.chunked_body.is_some() && route.app.is_empty() {
+                        Err(
+                    "chunked_body needs an application; static and upstream routes take none"
+                        .to_owned(),
+                )
+                    } else {
+                        Ok(())
+                    }
+                });
+
+        if let Err(error) = chunked {
+            plan.errors
+                .push(format!("route {} {}: {error}", route.host, route.path));
+            valid = false;
+        }
+
         // Section 4.17: the route's own compression settings.
 
         if let Some(table) = &route.compression

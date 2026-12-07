@@ -68,6 +68,9 @@ pub struct Applied {
     /// How its upload is received (section 4.11): the upload keys of the
     /// first rule that sets `upload`, together.
     pub upload: Option<Arc<crate::uploads::Policy>>,
+    /// What becomes of the request's body (section 4.6), each key from
+    /// the first rule that sets it.
+    pub bodies: crate::body::Asked,
     /// The compression settings (section 4.17), each key from the first
     /// rule that sets it.
     pub compression: Option<Arc<pb::CompressionChoice>>,
@@ -123,6 +126,8 @@ impl Rules {
             let settings = Arc::new(Applied {
                 limits: crate::RequestLimits::from_message(message.limits.as_ref()),
                 upload,
+                bodies: crate::body::Asked::from_keys(&message.chunked_body)
+                    .map_err(|error| format!("{}: {error}", named()))?,
                 compression: message.compression.clone().map(Arc::new),
                 response_headers: crate::headers::rules_of(message.response_headers.as_ref())
                     .map_err(|error| format!("{}: response_headers: {error}", named()))?,
@@ -206,6 +211,7 @@ impl Rules {
             seen = Some(&entry.settings);
             let own = &entry.settings;
             applied.limits = applied.limits.or(own.limits);
+            applied.bodies = applied.bodies.or(own.bodies);
 
             if applied.upload.is_none() {
                 applied.upload.clone_from(&own.upload);
@@ -323,6 +329,16 @@ mod tests {
                 ..Default::default()
             },
             pb::RequestRule {
+                paths: vec!["/api".to_owned()],
+                chunked_body: "stream".to_owned(),
+                ..Default::default()
+            },
+            pb::RequestRule {
+                paths: vec!["/api/forms".to_owned()],
+                chunked_body: "reject".to_owned(),
+                ..Default::default()
+            },
+            pb::RequestRule {
                 paths: vec!["/api/imports".to_owned()],
                 exact: true,
                 methods: vec!["POST".to_owned()],
@@ -374,6 +390,15 @@ mod tests {
                 .upload
                 .is_none()
         );
+
+        // What becomes of a body without a length: the narrower rule's
+        // word over the wider's, and nothing where no rule says.
+
+        use crate::body::Undeclared;
+        let chunked = |path: &str| applied(&rules, path, "POST", "default").bodies.chunked;
+        assert_eq!(chunked("/api/items"), Some(Undeclared::Stream));
+        assert_eq!(chunked("/api/forms/1"), Some(Undeclared::Reject));
+        assert_eq!(chunked("/other"), None);
 
         // A path no rule covers.
 

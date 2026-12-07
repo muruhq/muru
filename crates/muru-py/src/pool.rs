@@ -201,6 +201,8 @@ pub enum Abandon {
 /// at once, where the injected exception is raised.
 pub struct Interrupt {
     fired: AtomicBool,
+    /// Whether the request body stopped before its end (issue 1234).
+    body_cut: AtomicBool,
     notify: tokio::sync::Notify,
     runtime: tokio::runtime::Handle,
 }
@@ -209,6 +211,7 @@ impl Interrupt {
     fn new(runtime: tokio::runtime::Handle) -> Self {
         Self {
             fired: AtomicBool::new(false),
+            body_cut: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
             runtime,
         }
@@ -223,6 +226,19 @@ impl Interrupt {
     /// Whether the soft timeout has fired.
     pub fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
+    }
+
+    /// Record that the request body stopped before its end: the client
+    /// went away or stopped sending, or the edge gave the body up. Set
+    /// before the body's channel closes, so a read that finds it closed
+    /// knows why.
+    pub fn cut_body(&self) {
+        self.body_cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the request body stopped before its end.
+    pub fn body_cut(&self) -> bool {
+        self.body_cut.load(Ordering::SeqCst)
     }
 
     /// Block the calling thread on `future`, returning None if the

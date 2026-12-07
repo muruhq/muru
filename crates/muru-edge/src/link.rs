@@ -41,6 +41,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::access::{AccessLog, Record};
+use crate::body::Undeclared;
 use crate::errors::{self, Negotiation, Problem};
 use crate::routing::{RedirectFlags, Sendfile};
 use crate::{BoxError, Limits, ResponseBody, close_after, request_head};
@@ -1104,6 +1105,11 @@ pub(crate) struct Return {
     proceeded: AtomicBool,
     /// Set when the client stopped sending its body for too long.
     client_stalled: AtomicBool,
+    /// Set when a body sent without a length passed max_body_size.
+    client_too_large: AtomicBool,
+    /// Set when the body could not be read: a broken chunked encoding,
+    /// or a client that went away mid-body.
+    client_failed: AtomicBool,
     /// Set once the response direction has ended, intact or not.
     ended: AtomicBool,
     /// The request's stored uploads (section 4.11), dropped with it.
@@ -1141,6 +1147,8 @@ impl Return {
             proceed: Notify::new(),
             proceeded: AtomicBool::new(false),
             client_stalled: AtomicBool::new(false),
+            client_too_large: AtomicBool::new(false),
+            client_failed: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             uploads: Mutex::new(None),
             record: Mutex::new(None),
@@ -1409,6 +1417,10 @@ pub struct Context<'a> {
     /// How the route's uploads are received (section 4.11); none for a
     /// route without uploads and for any request but a client's own.
     pub upload: Option<Arc<crate::uploads::Policy>>,
+    /// What becomes of the request's body (section 4.6): the route's
+    /// keys, then the release's rules'; nothing for any request but a
+    /// client's own.
+    pub bodies: crate::body::Asked,
     /// Where uploads are stored.
     pub spool: Option<Arc<crate::uploads::Spool>>,
     /// The client's class (section 4.14).
@@ -1474,6 +1486,7 @@ impl<'a> Context<'a> {
             errors: errors::Chain::default(),
             handler: Some(budget),
             upload: None,
+            bodies: crate::body::Asked::default(),
             spool: self.spool.clone(),
             client_class: Arc::clone(&self.client_class),
             mode: None,
@@ -2022,11 +2035,8 @@ async fn handle_inner(
         return failing.too_large();
     }
 
-    // Section 4.6: a body without a declared length is read in full first,
-    // so that the application sees CONTENT_LENGTH and no worker slot is
-    // held while it arrives. Polling the body is also what makes hyper
-    // send 100 Continue to a client that is waiting for it. A redirected
-    // sub-request brings its body already buffered, or none.
+    // A redirected sub-request brings its body already buffered, or
+    // none.
 
     let mut buffered: Option<Bytes> = buffered;
 
@@ -2107,36 +2117,22 @@ async fn handle_inner(
         }
     }
 
-    if buffered.is_none()
-        && let Some(incoming) = body.as_mut()
-        && !incoming.is_end_stream()
+    // Section 4.6 (issue 1231): a body without a declared length, which
+    // no upload received, is refused before any of it is read unless the
+    // application has said it reads one to its end. It then goes to the
+    // worker as it arrives, with no length, and is counted on the way.
+
+    let undeclared = buffered.is_none()
+        && upgrade.is_none()
         && head.content_length.is_none()
-    {
-        match read_body(incoming, limits.max_body_size, limits.body_idle_timeout).await {
-            Ok(data) => {
-                head.content_length = Some(data.len() as u64);
-                head.body_buffered = true;
-                buffered = Some(data);
-            }
-            Err(BodyError::TooLarge) => {
-                *failing.recording.lock().expect("recording poisoned") = Some(recording);
-                return failing.too_large();
-            }
-            Err(BodyError::Stalled) => {
-                *failing.recording.lock().expect("recording poisoned") = Some(recording);
-                return failing.stalled();
-            }
-            Err(BodyError::Read(error)) => {
-                tracing::debug!(%error, "reading the request body failed");
-                *failing.recording.lock().expect("recording poisoned") = Some(recording);
-                return failing.close(Problem::new(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "The request body could not be read.",
-                ));
-            }
-        }
+        && body.as_ref().is_some_and(|body| !body.is_end_stream());
+
+    if undeclared && context.bodies.chunked.unwrap_or_default() == Undeclared::Reject {
+        *failing.recording.lock().expect("recording poisoned") = Some(recording);
+        return failing.length_required();
     }
+
+    let counted = undeclared.then_some(limits.max_body_size);
 
     let expect_continue = head.expect_continue && !head.body_buffered;
 
@@ -2353,6 +2349,7 @@ async fn handle_inner(
                     Arc::clone(&replay),
                     expect_continue,
                     limits.body_idle_timeout,
+                    counted,
                 ));
                 pumping = Some(replay);
             }
@@ -2399,16 +2396,13 @@ async fn handle_inner(
                         replay.release();
                     }
 
-                    if back.client_stalled.load(Ordering::Relaxed) {
-                        // The client stopped sending its body; what the worker
-                        // produced for a partial request is not delivered.
+                    // A body that broke off on its way to the worker is
+                    // answered for what became of it; what the worker
+                    // made of the part it had is not delivered.
 
+                    if let Some(response) = failing.body_cut(&back) {
                         back.give_reader(None);
-                        return failing.close(Problem::new(
-                            StatusCode::REQUEST_TIMEOUT,
-                            "client_timeout",
-                            "The request body stopped arriving.",
-                        ));
+                        return response;
                     }
 
                     break next;
@@ -2419,6 +2413,15 @@ async fn handle_inner(
 
                     back.give_reader(Some(reader));
                     back.abort_request();
+
+                    // An application that read a body cut short fails on
+                    // the read (issue 1234), and the answer is for the
+                    // body, not for the failure.
+
+                    if let Some(response) = failing.body_cut(&back) {
+                        return response;
+                    }
+
                     let end = pb::End::decode(next.payload).unwrap_or_default();
                     return failing.worker_failed(end);
                 }
@@ -3172,6 +3175,40 @@ impl Failing<'_> {
         ))
     }
 
+    /// The answer for a request whose body broke off on its way to the
+    /// worker, when it did: 413 for one sent without a length that
+    /// passed max_body_size, 400 for one that could not be read, and 408
+    /// for a client that stopped sending.
+    fn body_cut(&self, back: &Return) -> Option<Response<ResponseBody>> {
+        if back.client_too_large.load(Ordering::Relaxed) {
+            return Some(self.too_large());
+        }
+
+        if back.client_failed.load(Ordering::Relaxed) {
+            return Some(self.close(Problem::new(
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "The request body could not be read.",
+            )));
+        }
+
+        back.client_stalled
+            .load(Ordering::Relaxed)
+            .then(|| self.stalled())
+    }
+
+    /// The 411 of a body sent without a length to an application that
+    /// has not said it reads one to its end (section 4.6).
+    pub(crate) fn length_required(&self) -> Response<ResponseBody> {
+        self.close(Problem::new(
+            StatusCode::LENGTH_REQUIRED,
+            "length_required",
+            "The request body was sent without a Content-Length, which the application does \
+             not take. A requests rule or a route with chunked_body = 'stream' passes such a \
+             body to the application as it arrives.",
+        ))
+    }
+
     /// The 408 of a client that stopped sending its body.
     pub(crate) fn stalled(&self) -> Response<ResponseBody> {
         self.close(Problem::new(
@@ -3841,7 +3878,10 @@ impl<R> Replay<R> {
 /// then what `body` still has, none when the client has sent it all. If
 /// the response ends first, or the client goes away, send ABORT instead
 /// and discard what remains of the body. What is written is kept in
-/// `replay`, which can stop the pump to send the request again.
+/// `replay`, which can stop the pump to send the request again. `limit`
+/// is max_body_size for a body sent without a length, which is counted
+/// here because nothing declared it (section 4.6).
+#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct part of the request
 async fn pump_body(
     replayed: Vec<Bytes>,
     body: Option<crate::body::RequestBody>,
@@ -3850,7 +3890,10 @@ async fn pump_body(
     replay: Arc<Replay<crate::body::RequestBody>>,
     expect: bool,
     idle_timeout: Duration,
+    limit: Option<u64>,
 ) {
+    let mut passed: u64 = replayed.iter().map(|data| data.len() as u64).sum();
+
     if expect {
         // hyper sends 100 Continue when the body is first polled, so hold
         // off until the worker says the application is reading. If the
@@ -3939,6 +3982,21 @@ async fn pump_body(
                     continue;
                 }
 
+                // Section 4.6: a body without a declared length is
+                // counted as it arrives. One over the limit is treated
+                // as a client that stopped: the worker learns by ABORT,
+                // and the response path answers 413 if the worker has
+                // not responded yet.
+
+                passed += data.len() as u64;
+
+                if limit.is_some_and(|limit| passed > limit) {
+                    back.client_too_large.store(true, Ordering::Relaxed);
+                    replay.stop(None, false);
+                    abort(body, writer, back, false).await;
+                    return;
+                }
+
                 // Kept before it is written: a worker that answers
                 // STOPPING started nothing, whatever it read.
 
@@ -3955,9 +4013,13 @@ async fn pump_body(
                 }
             }
             Some(Err(_)) => {
-                // The client went away mid-body. The worker learns by ABORT
-                // and the connection stays in the pool.
+                // The client went away mid-body, or sent a body that
+                // cannot be read. The worker learns by ABORT and the
+                // connection stays in the pool; a client still there is
+                // answered 400 if the worker has not responded yet
+                // (issue 1234).
 
+                back.client_failed.store(true, Ordering::Relaxed);
                 replay.stop(None, false);
                 abort(body, writer, back, true).await;
                 return;
