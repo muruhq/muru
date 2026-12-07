@@ -2580,6 +2580,7 @@ async fn serve<I>(
 
                                 parts.headers.remove(EXPECT);
                                 remove_body_headers(&mut parts.headers);
+                                parts.extensions.remove::<body::Decoded>();
                                 body = None;
                                 buffered = None;
                                 handling = Some(Handling {
@@ -2663,6 +2664,7 @@ async fn serve<I>(
                     }
                 } else {
                     remove_body_headers(&mut parts.headers);
+                    parts.extensions.remove::<body::Decoded>();
                     buffered = None;
                 }
 
@@ -3049,6 +3051,7 @@ pub(crate) fn request_head(
     context: &link::Context<'_>,
 ) -> pb::RequestHead {
     let (peer, local) = (context.peer, context.local);
+    let decoded = parts.extensions.get::<body::Decoded>();
     let content_length = parts
         .headers
         .get(CONTENT_LENGTH)
@@ -3174,6 +3177,10 @@ pub(crate) fn request_head(
         }),
         tls: context.tls.cloned(),
         content_length,
+        request_encoding: decoded
+            .map(|decoded| decoded.coding.name().to_owned())
+            .unwrap_or_default(),
+        received_length: decoded.and_then(|decoded| decoded.received_length),
         http_version: format!("{:?}", parts.version),
         expect_continue: expects_continue(parts) && content_length != Some(0),
         server_name: context.server_name.clone().unwrap_or_default(),

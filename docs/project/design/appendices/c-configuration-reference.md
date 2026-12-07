@@ -89,6 +89,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
 | buffer_body, buffer_response | route and wider | off, on | 4.6 |
 | chunked_body | requests rule, route to an application | reject | 4.6 |
+| request_encoding | requests rule, route to an application | reject | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |
 | upload, max_file_size, max_files, hash, precheck, spool_quota | route, and all but spool_quota a requests rule (spool_quota also in the daemon's [limits], for every application together, and `--spool-quota` of serve and run, 1GB) | off, unlimited, 100 (at most 500), [sha256], false, 10GB per application (none for the node) | 4.11 |
 | static (directory or release_path), index, fallback, listing, case (strict by default), cache, follow_symlinks, stat_cache | route | none | 4.9 |
@@ -113,7 +114,6 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | on_overflow, output_queue (every release's log relay, a managed server instance's too) | `[logs]` | drop_oldest, 1MB | 11.3 |
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
-| decompress_requests | route | false | 4.17 |
 | max_connections, max_connections_per_client, keep_alive_timeout, keep_alive_timeout_proxy, max_requests_per_connection, `http2.*` | `[limits]`, a listener's `limits` | see 4.18 | 4.18 |
 | high_water, min_idle_timeout, overload_reserve, `websocket.*` | listener, mount | see 4.18 | 4.18 |
 | auth (app or upstream, path, timeout, copy_headers, cache) | route | none | 4.16 |

@@ -14,6 +14,7 @@ application through `muru.uploads` (section 4.11).
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import http.client
 import json
@@ -22,10 +23,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import brotli
 import test_serve
+import zstandard
 from support import server as support
 
 APPLICATION = """
+import hashlib
 import json
 import os
 import time
@@ -79,7 +83,11 @@ def application(environ, start_response):
         "pid": os.getpid(),
         "max_body_size": environ.get("muru.max_body_size"),
         "content_length": environ.get("CONTENT_LENGTH"),
+        "content_encoding": environ.get("HTTP_CONTENT_ENCODING"),
+        "request_encoding": environ.get("muru.request_encoding"),
+        "received_length": environ.get("muru.received_length"),
         "body": len(body),
+        "digest": hashlib.sha256(body).hexdigest(),
         "files": files,
         "uploads_dir": os.environ.get("MURU_UPLOADS_DIR"),
         "padding": "x" * 4096,
@@ -143,6 +151,18 @@ response_headers = { set = { 'X-Rule' = 'events' } }
 paths = ['/ingest']
 chunked_body = 'stream'
 max_body_size = '4KB'
+
+# A body with a Content-Encoding is refused unless a rule has the edge
+# decode it or pass it on as it was sent.
+
+[[tool.muru.requests]]
+paths = ['/packed']
+request_encoding = 'decode'
+max_body_size = '64KB'
+
+[[tool.muru.requests]]
+paths = ['/sealed']
+request_encoding = 'pass'
 """
 
 UPLOADS = """[tool.muru]
@@ -154,6 +174,12 @@ paths = ['/sites/*/*/deploys']
 match = { method = ['POST'] }
 upload = 'raw'
 precheck = true
+max_body_size = '1MB'
+
+[[tool.muru.requests]]
+paths = ['/bundles']
+upload = 'raw'
+request_encoding = 'decode'
 max_body_size = '1MB'
 
 [[tool.muru.requests]]
@@ -254,16 +280,72 @@ def test_a_request_takes_each_key_from_the_first_rule_in_rank_that_sets_it(
         assert request(port, "POST", "/ingest", b"x" * 100).status == 200
         assert request(port, "POST", "/ingest", b"x" * 5000, chunked=True).status == 413
 
+        # A body with a Content-Encoding is answered 415 before the
+        # application is asked, unless a rule has the edge decode it:
+        # then the application reads the decoded body to its end, with
+        # no CONTENT_LENGTH and no Content-Encoding, and is told what
+        # the body was. A rule that passes it hands it on as sent.
+
+        text = b"muru " * 2000
+        packed = {
+            "gzip": gzip.compress(text),
+            "zstd": zstandard.ZstdCompressor().compress(text),
+            "br": brotli.compress(text),
+        }
+        coded = {"Content-Encoding": "gzip"}
+        refused = request(port, "POST", "/api", packed["gzip"], coded)
+        assert refused.status == 415, refused.body
+        assert b"unsupported_encoding" in refused.body
+        assert refused.header("accept-encoding") == "identity"
+
+        for coding, sent in packed.items():
+            decoded = request(port, "POST", "/packed", sent, {"Content-Encoding": coding})
+            assert decoded.status == 200, decoded.body
+            seen = json.loads(decoded.body)
+            assert seen["digest"] == hashlib.sha256(text).hexdigest(), coding
+            assert (seen["content_length"], seen["content_encoding"]) == (None, None)
+            assert (seen["request_encoding"], seen["received_length"]) == (coding, len(sent))
+
+        chunked = request(port, "POST", "/packed", packed["gzip"], coded, chunked=True)
+        assert chunked.status == 411, chunked.body
+        plain = request(port, "POST", "/packed", text)
+        assert json.loads(plain.body)["content_length"] == str(len(text))
+        unknown = request(port, "POST", "/packed", text, {"Content-Encoding": "deflate"})
+        assert unknown.status == 415
+        assert unknown.header("accept-encoding") == "gzip, zstd, br"
+        twice = request(port, "POST", "/packed", text, {"Content-Encoding": "gzip, br"})
+        assert twice.status == 415
+
+        # max_body_size bounds the decoded body, and a body that is not
+        # what its Content-Encoding says is the client's mistake.
+
+        bomb = request(port, "POST", "/packed", gzip.compress(bytes(1_000_000)), coded)
+        assert bomb.status == 413, bomb.body
+        corrupt = request(port, "POST", "/packed", packed["gzip"][:-20] + bytes(20), coded)
+        assert corrupt.status == 400, corrupt.body
+        assert b"encoding_malformed" in corrupt.body
+
+        sealed = request(port, "POST", "/sealed", packed["gzip"], coded)
+        seen = json.loads(sealed.body)
+        assert (seen["content_length"], seen["content_encoding"]) == (
+            str(len(packed["gzip"])),
+            "gzip",
+        )
+        assert (seen["digest"], seen["request_encoding"]) == (
+            hashlib.sha256(packed["gzip"]).hexdigest(),
+            None,
+        )
+
         # Compression and response headers, on the application's
         # responses and on the release's own files.
 
-        gzip = {"Accept-Encoding": "gzip"}
-        assert request(port, "GET", "/", headers=gzip).header("content-encoding") == "gzip"
-        events = request(port, "GET", "/events", headers=gzip)
+        accepts = {"Accept-Encoding": "gzip"}
+        assert request(port, "GET", "/", headers=accepts).header("content-encoding") == "gzip"
+        events = request(port, "GET", "/events", headers=accepts)
         assert events.header("content-encoding") is None
         assert events.header("x-rule") == "events"
         assert request(port, "GET", "/").header("x-rule") is None
-        page = request(port, "GET", "/assets/page.txt", headers=gzip)
+        page = request(port, "GET", "/assets/page.txt", headers=accepts)
         assert page.status == 200
         assert page.header("content-encoding") is None
         assert page.header("x-rule") == "events"
@@ -297,6 +379,8 @@ def test_a_request_takes_each_key_from_the_first_rule_in_rank_that_sets_it(
         "requests /api/items method PUT: max_body_size 1KB.",
         "requests /events /assets: compression off, response_headers X-Rule.",
         "requests /ingest: max_body_size 4KB, chunked_body stream.",
+        "requests /packed: max_body_size 64KB, request_encoding decode.",
+        "requests /sealed: request_encoding pass.",
     ]:
         assert line in printed, f"{line!r} missing from:\n{printed}"
 
@@ -343,6 +427,10 @@ def test_what_is_no_rule_and_the_keys_mounts_and_groups_lost_are_refused(tmp_pat
         (
             "[[tool.muru.requests]]\npaths = ['/a']\nupload = 'raw'\nchunked_body = 'stream'\n",
             "chunked_body goes with no upload",
+        ),
+        (
+            "[[tool.muru.requests]]\npaths = ['/a']\nrequest_encoding = 'gunzip'\n",
+            "request_encoding must be reject, decode or pass",
         ),
     ]:
         (directory / "pyproject.toml").write_text(head + settings)
@@ -420,6 +508,28 @@ def upload_and_check(port: int, data_dir: Path) -> None:
     assert files[0]["sha256"] == hashlib.sha256(first).hexdigest()
     assert Path(files[1]["saved"]).read_bytes() == second
     assert Path(files[1]["saved"]).suffix == ".jpg"
+
+    # An upload sent with a Content-Encoding the rule decodes: what is
+    # stored, sized and hashed is the decoded file.
+
+    bundle = b"bundle " * 50_000
+    packed = request(port, "POST", "/bundles", gzip.compress(bundle), {"Content-Encoding": "gzip"})
+    assert packed.status == 200, packed.body
+    seen = json.loads(packed.body)
+    (stored,) = seen["files"]
+    assert stored["size"] == len(bundle)
+    assert stored["sha256"] == hashlib.sha256(bundle).hexdigest()
+    assert Path(stored["saved"]).read_bytes() == bundle
+    assert seen["request_encoding"] == "gzip"
+    refused = request(
+        port,
+        "POST",
+        "/bundles",
+        gzip.compress(bytes(4_000_000)),
+        coded := {"Content-Encoding": "gzip"},
+    )
+    assert refused.status == 413, refused.body
+    assert request(port, "POST", "/photos", b"x", coded).status == 415
 
     body, headers = form([("photo", "big.jpg", os.urandom(70_000))])
     too_large = request(port, "POST", "/photos", body, headers)

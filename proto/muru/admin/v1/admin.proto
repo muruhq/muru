@@ -1818,6 +1818,7 @@ message Route {
   string deployment = 23;           // the deployment that owns it (issue 943)
   bool automatic = 24;              // the route of an application's automatic name, which no file declares
   string chunked_body = 25;         // reject or stream when the route says what becomes of a body without a length
+  string request_encoding = 26;     // reject, decode or pass when the route says what becomes of a body with a content coding
 }
 
 message ListServicesRequest {

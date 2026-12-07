@@ -41,7 +41,7 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::access::{AccessLog, Record};
-use crate::body::Undeclared;
+use crate::body::{Cut, Encoded, Undeclared};
 use crate::errors::{self, Negotiation, Problem};
 use crate::routing::{RedirectFlags, Sendfile};
 use crate::{BoxError, Limits, ResponseBody, close_after, request_head};
@@ -1812,7 +1812,17 @@ pub(crate) fn failing<'a>(
         dispatched: OnceLock::new(),
         errors: &context.errors,
         asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
+        decoding: decoding_note(parts),
     }
+}
+
+/// The note of the decoder of a request's body, when the edge decodes
+/// it.
+fn decoding_note(parts: &http::request::Parts) -> Option<Arc<crate::body::CutNote>> {
+    parts
+        .extensions
+        .get::<crate::body::Decoded>()
+        .map(|decoded| Arc::clone(&decoded.note))
 }
 
 pub(crate) fn redirect_to_https(
@@ -1922,6 +1932,21 @@ pub async fn handle(
         }
     }
 
+    // Section 4.6 (issue 153): a body with a content coding reaches the
+    // application only as it asked for it. Refused, the answer comes
+    // before any of the body is read; decoded, the request goes on as
+    // one whose body has no coding and no length.
+
+    let mut body = body;
+
+    if buffered.is_none()
+        && let Some(incoming) = body.as_mut()
+        && !incoming.is_end_stream()
+        && let Some(refusal) = take_encoded(parts, incoming, context)
+    {
+        return Handled::Response(refusal);
+    }
+
     // Section 4.11: an upload route with precheck asks the application
     // with the headers alone before the body is read, and anything but a
     // 2xx is the answer; the client is told to send its body only after.
@@ -1970,6 +1995,110 @@ pub async fn handle(
         Some(redirect) => Handled::Redirect(redirect),
         None => Handled::Response(response),
     }
+}
+
+/// What becomes of a client's body that has a content coding (section
+/// 4.6, issue 153), by the request's `request_encoding`: none when the
+/// request goes on, with the body set to decode and the headers that
+/// described the encoded body removed when the edge decodes it, and the
+/// refusal otherwise.
+fn take_encoded(
+    parts: &mut http::request::Parts,
+    body: &mut crate::body::RequestBody,
+    context: &Context<'_>,
+) -> Option<Response<ResponseBody>> {
+    let codings = crate::body::codings(&parts.headers);
+
+    if codings.is_empty() {
+        return None;
+    }
+
+    let refuse = |accepted: &'static str, text: &'static str| {
+        let failing = failing(context, parts, Some(Recording::new(context, parts)));
+        let mut response = failing.close(Problem::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_encoding",
+            text,
+        ));
+        response.headers_mut().insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static(accepted),
+        );
+        response
+    };
+
+    match context.bodies.encoding.unwrap_or_default() {
+        Encoded::Pass => return None,
+        Encoded::Reject => {
+            return Some(refuse(
+                "identity",
+                "The request body has a Content-Encoding, which the application does not take. \
+                 A requests rule or a route with request_encoding = 'decode' has the body \
+                 decoded for it, and 'pass' gives it the body as it was sent.",
+            ));
+        }
+        Encoded::Decode => {}
+    }
+
+    // The length comes first: a body without one is refused where the
+    // application takes none, whatever its coding. An upload takes it.
+
+    let declared = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+
+    if declared.is_none()
+        && context.upload.is_none()
+        && context.bodies.chunked.unwrap_or_default() == Undeclared::Reject
+    {
+        let failing = failing(context, parts, Some(Recording::new(context, parts)));
+        return Some(failing.length_required());
+    }
+
+    // max_body_size bounds the body as sent as well as decoded.
+
+    let limit = context.limits.max_body_size;
+
+    if declared.is_some_and(|length| length > limit) {
+        let failing = failing(context, parts, Some(Recording::new(context, parts)));
+        return Some(failing.too_large());
+    }
+
+    let coding = match &codings[..] {
+        [one] => crate::body::Coding::named(one),
+        _ => None,
+    };
+
+    let note = coding.and_then(|coding| body.decode(coding, limit).ok());
+
+    let (Some(coding), Some(note)) = (coding, note) else {
+        return Some(refuse(
+            "gzip, zstd, br",
+            "The request body's Content-Encoding is not one the edge decodes: gzip, zstd \
+             or br, one at a time.",
+        ));
+    };
+
+    // What described the encoded body describes nothing now.
+
+    for name in [
+        http::header::CONTENT_ENCODING,
+        http::header::CONTENT_LENGTH,
+        HeaderName::from_static("content-md5"),
+        HeaderName::from_static("content-digest"),
+        HeaderName::from_static("repr-digest"),
+    ] {
+        parts.headers.remove(name);
+    }
+
+    parts.extensions.insert(crate::body::Decoded {
+        coding,
+        received_length: declared,
+        note,
+    });
+    None
 }
 
 /// `handle` itself: a redirect is reported through `redirected`, with a
@@ -2024,6 +2153,7 @@ async fn handle_inner(
         dispatched: OnceLock::new(),
         errors: &context.errors,
         asked: errors::Asked::new(parts, context.scheme, &context.app, &context.release),
+        decoding: decoding_note(parts),
     };
 
     head.max_body_size = limits.max_body_size;
@@ -2094,6 +2224,12 @@ async fn handle_inner(
                 *failing.recording.lock().expect("recording poisoned") = Some(recording);
                 return failing.too_large();
             }
+            Err(_) if failing.undecoded().is_some() => {
+                // The decoder stopped the body, and says why.
+
+                *failing.recording.lock().expect("recording poisoned") = Some(recording);
+                return failing.undecoded().expect("checked above");
+            }
             Err(refusal) => {
                 match &refusal {
                     crate::uploads::Refusal::SpoolFull(Some(error)) => {
@@ -2121,13 +2257,17 @@ async fn handle_inner(
     // no upload received, is refused before any of it is read unless the
     // application has said it reads one to its end. It then goes to the
     // worker as it arrives, with no length, and is counted on the way.
+    // A body the edge decodes (issue 153) has no length whatever the
+    // client declared, and goes the same way.
 
     let undeclared = buffered.is_none()
         && upgrade.is_none()
         && head.content_length.is_none()
         && body.as_ref().is_some_and(|body| !body.is_end_stream());
 
-    if undeclared && context.bodies.chunked.unwrap_or_default() == Undeclared::Reject {
+    let decoded = failing.decoding.is_some();
+
+    if undeclared && !decoded && context.bodies.chunked.unwrap_or_default() == Undeclared::Reject {
         *failing.recording.lock().expect("recording poisoned") = Some(recording);
         return failing.length_required();
     }
@@ -3087,6 +3227,9 @@ pub(crate) struct Failing<'a> {
     errors: &'a errors::Chain,
     /// What a template has of the request.
     asked: errors::Asked<'a>,
+    /// Where the decoder of the request's body says why it stopped,
+    /// when the edge decodes it (section 4.6).
+    decoding: Option<Arc<crate::body::CutNote>>,
 }
 
 impl Failing<'_> {
@@ -3169,8 +3312,14 @@ impl Failing<'_> {
             StatusCode::PAYLOAD_TOO_LARGE,
             "body_too_large",
             format!(
-                "The request body is larger than max_body_size allows ({} bytes).{}",
-                self.max_body_size, self.body_cap
+                "The request body is larger than max_body_size allows ({} bytes{}).{}",
+                self.max_body_size,
+                if self.decoding.is_some() {
+                    ", of the body as sent and as decoded"
+                } else {
+                    ""
+                },
+                self.body_cap
             ),
         ))
     }
@@ -3180,6 +3329,10 @@ impl Failing<'_> {
     /// passed max_body_size, 400 for one that could not be read, and 408
     /// for a client that stopped sending.
     fn body_cut(&self, back: &Return) -> Option<Response<ResponseBody>> {
+        if let Some(response) = self.undecoded() {
+            return Some(response);
+        }
+
         if back.client_too_large.load(Ordering::Relaxed) {
             return Some(self.too_large());
         }
@@ -3195,6 +3348,22 @@ impl Failing<'_> {
         back.client_stalled
             .load(Ordering::Relaxed)
             .then(|| self.stalled())
+    }
+
+    /// The answer for a body the edge was decoding (section 4.6) that
+    /// stopped for the decoder's own reason, when it did: 400 for one
+    /// that is not what its Content-Encoding says, and 413 for one whose
+    /// encoded bytes passed max_body_size.
+    fn undecoded(&self) -> Option<Response<ResponseBody>> {
+        match self.decoding.as_ref()?.get()? {
+            Cut::Undecodable => Some(self.close(Problem::new(
+                StatusCode::BAD_REQUEST,
+                "encoding_malformed",
+                "The request body could not be decoded from its Content-Encoding.",
+            ))),
+            Cut::TooLarge => Some(self.too_large()),
+            _ => None,
+        }
     }
 
     /// The 411 of a body sent without a length to an application that

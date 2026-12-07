@@ -2240,7 +2240,11 @@ impl Routing {
                         .upload
                         .as_ref()
                         .and_then(crate::uploads::Policy::from_message),
-                    bodies: crate::body::Asked::from_keys(&route.chunked_body).unwrap_or_default(),
+                    bodies: crate::body::Asked::from_keys(
+                        &route.chunked_body,
+                        &route.request_encoding,
+                    )
+                    .unwrap_or_default(),
                     limits: crate::RequestLimits::from_message(route.limits.as_ref()),
                     rate_limits: named_limits(
                         &route.rate_limits,

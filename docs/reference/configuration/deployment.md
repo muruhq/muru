@@ -414,6 +414,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
 | `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
+| `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
 | `timeouts` | table, {ref}`[app.NAME.release.ID.requests.timeouts] <config-deployment-app-name-release-id-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
@@ -906,6 +907,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to the route's requests, after the host's. |
 | `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |
+| `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`, in place of what the application's rules say: `reject` answers 415, `decode` has the edge decode gzip, zstd or br, and `pass` gives the application the body as the client sent it. For a route to an application. |
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the route's requests before anything is asked to serve them, after the host's. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the route's requests, after the host's. |
 | `spool_quota` | string | `"10GB"` | What the application's stored uploads may hold at once when a request on the route arrives. |

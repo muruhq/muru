@@ -52,7 +52,8 @@ length to an `h2c` or `h2` server), so the server decides whether it
 takes a body without a length. Such a body is counted against
 `max_body_size` on the way and answered 413 `body_too_large` when it
 passes it, and a client that stops sending for the body idle timeout is
-answered 408 `client_timeout`. A message carrying both `Content-Length`
+answered 408 `client_timeout`. A body with a `Content-Encoding` is
+passed on as it was sent, for the server to decode. A message carrying both `Content-Length`
 and `Transfer-Encoding` is read by its `Transfer-Encoding` and sent on
 chunked, and an invalid `Content-Length` is refused with 400 before
 routing. The

@@ -35,6 +35,7 @@ it adds.
 | `muru.wsgi_to_asgi` | The [handoff](../howto/handoff.md) object: `scope`, `is_websocket`, `handoff(app)` and `handed_off`. Its `handoff()` raises `muru.HandoffNotEnabled` unless the mount has `handoff = "asgi"` |
 | `muru.state` | Only on a request an ASGI application [handed over](../howto/handoff.md#from-asgi-to-wsgi): the scope's `state` |
 | `muru.request_id` | The request id, a 26-character ULID. The same value is in the `X-Request-ID` response header, the access log line and the error page |
+| `muru.request_encoding`, `muru.received_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `Content-Length` the client declared for the encoded body, an integer, when it declared one. The request then has no `HTTP_CONTENT_ENCODING` and no `CONTENT_LENGTH` |
 | `muru.max_body_size` | The body limit in force for the request, in bytes: what the application asks as `max_body_size`, else 10MB, under the operator's [caps](../howto/timeouts.md#the-operators-caps) |
 | `muru.uploads` | Present only on an [upload route](../howto/uploads.md) whose request brought files: their descriptions, which `muru.uploads.files(environ)` turns into upload objects |
 | `muru.client_class` | The request's [client class](../howto/client-classes.md), `default` when no rule matched |

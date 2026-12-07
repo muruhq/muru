@@ -3990,6 +3990,7 @@ impl Admin for Service {
                         (None, _) => String::new(),
                     },
                     chunked_body: route.chunked_body.clone().unwrap_or_default(),
+                    request_encoding: route.request_encoding.clone().unwrap_or_default(),
                     max_body_size: cap_text(route.limits.as_ref(), "max_body_size"),
                     timeouts: timeouts_map(route.limits.as_ref()),
                     compression: compression_note(route.compression.as_ref()),

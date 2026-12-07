@@ -42,6 +42,7 @@ for a deadline unless the operator sets others, so the 2GB here needs
 | `timeouts` | `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md) describes |
 | `upload`, `precheck`, `max_file_size`, `max_files`, `hash` | that the edge receives the body and stores its files, as [uploads](uploads.md) describes |
 | `chunked_body` | whether a [body sent without a length](#bodies-sent-without-a-length) is refused or streamed to the application |
+| `request_encoding` | whether a [body sent with a `Content-Encoding`](#bodies-sent-with-a-content-encoding) is refused, decoded or passed on as sent |
 | `compression` | the [compression](compression.md) of the responses: `enabled`, `encodings`, `min_size`, `types`, `level` |
 | `response_headers` | headers removed from, set on and added to the responses, as [headers](headers.md) describes |
 
@@ -93,6 +94,60 @@ path = "/ingest"
 app = "telemetry"
 chunked_body = "stream"
 ```
+
+## Bodies sent with a Content-Encoding
+
+A request body sent with a `Content-Encoding`, a gzip compressed JSON
+document for example, is answered 415 `unsupported_encoding` with
+`Accept-Encoding: identity`, and the application is not called. A rule
+sets `request_encoding` to take such bodies:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/api/events"]
+match = { method = ["POST"] }
+request_encoding = "decode"
+max_body_size = "20MB"
+```
+
+| Value | A body with a `Content-Encoding` |
+|---|---|
+| `reject` | is answered 415. The default |
+| `decode` | is decoded by Muru, and the application reads the decoded body |
+| `pass` | reaches the application as it was sent, with its `Content-Encoding` and `Content-Length`, for the application to decode |
+
+With `decode`, Muru decodes `gzip`, `zstd` and `br`. A body in another
+coding, or in more than one, is answered 415 with
+`Accept-Encoding: gzip, zstd, br`. The application receives the decoded
+body with no length:
+
+- The request has no `Content-Encoding` and no `Content-Length`, so a
+  WSGI application sees neither `HTTP_CONTENT_ENCODING` nor
+  `CONTENT_LENGTH` and reads `wsgi.input` to its end, and an ASGI
+  application reads `http.request` events until `more_body` is false.
+  `Content-MD5`, `Content-Digest` and `Repr-Digest` are removed with
+  them, since they describe the body as sent.
+
+- `muru.request_encoding` in the environ names the coding the body had,
+  and `muru.received_length` is the length the client declared for the
+  encoded body, when it declared one. An ASGI application finds
+  `request_encoding` and `received_length` in
+  `scope["extensions"]["muru"]`.
+
+`max_body_size` bounds the body as sent and as decoded. A small body
+that decodes to more than the limit is answered 413 once the limit is
+reached, and the rest is never decoded. A body that cannot be decoded
+is answered 400 `encoding_malformed`.
+
+A client that sends an encoded body without a `Content-Length` is
+answered 411 unless the request also has
+[`chunked_body = "stream"`](#bodies-sent-without-a-length) or is an
+upload.
+
+An [upload](uploads.md#compressed-uploads) rule takes
+`request_encoding` too. Under the daemon an operator sets the key on a
+route to an application, in place of the rules'. A route to an
+[upstream](upstreams.md) passes the body on as it was sent.
 
 ## Which requests a rule covers
 

@@ -18,11 +18,13 @@ precisely than the status, appears in the access log line as
 | 404 | `no_application` | The request named `localhost`, a name under it or a loopback address, and each application the daemon serves is at its own [automatic name](../howto/virtual-hosts.md#automatic-names); the page lists their addresses |
 | 404 | `sendfile_missing` | The file an application named in a [file hint](../howto/file-hints.md#by-path) is not there |
 | 404 | `internal_only` | The route or mount is reachable only through an internal redirect (see the [internal redirects guide](../howto/internal-redirects.md)) |
+| 400 | `encoding_malformed` | The request body could not be decoded from its `Content-Encoding`, on a path whose rule has Muru [decode it](../howto/request-settings.md#bodies-sent-with-a-content-encoding) |
 | 408 | `client_timeout` | The client paused for longer than the body idle timeout while sending a body |
 | 411 | `length_required` | The request body was sent without a `Content-Length`, chunked, and no [requests rule](../howto/request-settings.md#bodies-sent-without-a-length) or route has the application take such a body |
 | 413 | `body_too_large` | The declared or actual body is over the limit in force; the page names the limit and the setting. Declared lengths are refused before the body is read. On an upload route, also a form whose fields other than files hold more than 10MB |
 | 405 | `method_not_allowed` | The route refuses the method with `answer = 'method_not_allowed'`; `Allow` names the methods left (see the [client classes guide](../howto/client-classes.md#method-restrictions-and-site-modes)) |
 | 413 | `upload_too_large`, `too_many_files` | A file of an [upload](../howto/uploads.md) is over the route's `max_file_size`, or the form has more files than its `max_files` |
+| 415 | `unsupported_encoding` | The request body has a `Content-Encoding`, and no [requests rule](../howto/request-settings.md#bodies-sent-with-a-content-encoding) or route has the application take such a body, or the rule decodes and the coding is not one of `gzip`, `zstd` and `br`. `Accept-Encoding` names what is taken |
 | 421 | `misdirected` | No [virtual host](../howto/virtual-hosts.md) answers to the request's name on the listener it arrived on |
 | 421 | `no_host` | Several applications serve and no [host](../howto/virtual-hosts.md) is declared to choose between them. |
 | 429 | `rate_limited` | A [rate limit](../howto/client-classes.md) of the host or route refused the request, with `Retry-After`, and the RateLimit fields when the limit sends them |

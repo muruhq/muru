@@ -126,8 +126,11 @@ impl Rules {
             let settings = Arc::new(Applied {
                 limits: crate::RequestLimits::from_message(message.limits.as_ref()),
                 upload,
-                bodies: crate::body::Asked::from_keys(&message.chunked_body)
-                    .map_err(|error| format!("{}: {error}", named()))?,
+                bodies: crate::body::Asked::from_keys(
+                    &message.chunked_body,
+                    &message.request_encoding,
+                )
+                .map_err(|error| format!("{}: {error}", named()))?,
                 compression: message.compression.clone().map(Arc::new),
                 response_headers: crate::headers::rules_of(message.response_headers.as_ref())
                     .map_err(|error| format!("{}: response_headers: {error}", named()))?,

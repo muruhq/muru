@@ -33,6 +33,7 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `request_id` | The request identifier, also in `X-Request-ID` and the access log |
 | `asgi_to_wsgi` | On `http` scopes: the [handoff](../howto/handoff.md#from-asgi-to-wsgi) object, with `handoff(app)` and `handed_off`. Its `handoff()` raises `muru.HandoffNotEnabled` unless the mount has `handoff = "wsgi"` |
 | `max_body_size` | The body size limit in force, in bytes |
+| `request_encoding`, `received_length` | Present when Muru [decoded the body](../howto/request-settings.md#bodies-sent-with-a-content-encoding): the coding it was sent in (`gzip`, `zstd` or `br`), and the `content-length` the client declared for the encoded body, when it declared one. The headers then have no `content-encoding` and no `content-length` pair |
 | `uploads` | Only on an [upload route](../howto/uploads.md) whose request brought files: their descriptions, which `muru.uploads.files(scope)` turns into upload objects |
 | `deadline` | When the edge gives up on the request and answers 504 `deadline`, in seconds since the epoch, as `time.time()` counts them; see [timeouts](../howto/timeouts.md) |
 | `client_class` | The request's [client class](../howto/client-classes.md), `default` when no rule matched |

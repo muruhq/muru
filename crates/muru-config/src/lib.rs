@@ -1167,6 +1167,15 @@ pub struct RequestRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "reject"))]
     pub chunked_body: Option<String>,
+    /// What becomes of a request body with a `Content-Encoding` (section
+    /// 4.6): `reject` answers 415; `decode` has the edge decode gzip,
+    /// zstd or br, with `max_body_size` bounding the decoded body, which
+    /// the application reads to its end with no `CONTENT_LENGTH`, or
+    /// which an `upload` stores; `pass` gives the application the body
+    /// and the header as the client sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub request_encoding: Option<String>,
     /// How the responses are compressed (section 4.17), each key over
     /// the same key of the level beneath. It applies to the release's
     /// own static files as well.
@@ -1195,6 +1204,9 @@ pub struct RequestRuleSettings {
     /// What becomes of a body without a length, when it says: `reject`
     /// or `stream`.
     pub chunked_body: Option<String>,
+    /// What becomes of a body with a content coding, when it says:
+    /// `reject`, `decode` or `pass`.
+    pub request_encoding: Option<String>,
 }
 
 /// Check the rules for some of a release's requests (section 4.6), and
@@ -1260,6 +1272,7 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
         .map_err(fail)?;
 
         check_chunked_body(rule.chunked_body.as_deref(), upload.is_some()).map_err(fail)?;
+        check_request_encoding(rule.request_encoding.as_deref()).map_err(fail)?;
 
         if let Some(table) = &rule.response_headers {
             check_response_headers(table).map_err(fail)?;
@@ -1268,6 +1281,7 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
         let sets = !limits.is_empty()
             || upload.is_some()
             || rule.chunked_body.is_some()
+            || rule.request_encoding.is_some()
             || rule.compression.is_some()
             || rule
                 .response_headers
@@ -1301,6 +1315,7 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
             limits,
             upload,
             chunked_body: rule.chunked_body.clone(),
+            request_encoding: rule.request_encoding.clone(),
         };
 
         // Two rules that ask the same of the same path could not be
@@ -4046,6 +4061,14 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "reject"))]
     pub chunked_body: Option<String>,
+    /// What becomes of a request body with a `Content-Encoding` (section
+    /// 4.6), in place of what the application's rules say: `reject`
+    /// answers 415, `decode` has the edge decode gzip, zstd or br, and
+    /// `pass` gives the application the body as the client sent it. For
+    /// a route to an application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub request_encoding: Option<String>,
     /// The `[rate_limit.NAME]` tables applied to the route's requests
     /// (section 4.15), after the host's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5485,6 +5508,25 @@ pub fn check_chunked_body(value: Option<&str>, upload: bool) -> Result<(), Strin
     }
 
     Ok(())
+}
+
+/// What `request_encoding` may be (section 4.6): what becomes of a
+/// request body with a content coding.
+pub const REQUEST_ENCODING: [&str; 3] = ["reject", "decode", "pass"];
+
+/// The content codings the edge decodes for `request_encoding =
+/// 'decode'`, as it names them to a client it refuses.
+pub const DECODED_ENCODINGS: [&str; 3] = ["gzip", "zstd", "br"];
+
+/// Check a rule's or a route's `request_encoding`: one of `reject`,
+/// `decode` and `pass`.
+pub fn check_request_encoding(value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(value) if !REQUEST_ENCODING.contains(&value) => Err(format!(
+            "request_encoding must be reject, decode or pass, not {value:?}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A route's authentication sub-request (section 4.16): the edge sends a
@@ -11103,6 +11145,16 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn request_encoding_is_reject_decode_or_pass() {
+        for value in [None, Some("reject"), Some("decode"), Some("pass")] {
+            assert!(check_request_encoding(value).is_ok());
+        }
+
+        let error = check_request_encoding(Some("gzip")).unwrap_err();
+        assert!(error.contains("must be reject, decode or pass"), "{error}");
+    }
+
+    #[test]
     fn upload_keys_are_checked() {
         for (keys, expected) in [
             ("upload = 'stream'", "upload must be multipart or raw"),
@@ -11431,6 +11483,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             hash: Some(Vec::new()),
             precheck: Some(true),
             chunked_body: None,
+            request_encoding: None,
             spool_quota: None,
             rate_limits: vec!["crawlers".to_owned()],
             methods: Some(Methods {

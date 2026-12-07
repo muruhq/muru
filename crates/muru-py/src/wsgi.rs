@@ -995,6 +995,17 @@ fn build_environ<'py>(
         environ.set_item(intern!(py, "muru.max_body_size"), head.max_body_size)?;
     }
 
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        environ.set_item(intern!(py, "muru.request_encoding"), &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            environ.set_item(intern!(py, "muru.received_length"), length)?;
+        }
+    }
+
     // Section 4.11: the files the edge stored, read through
     // muru.uploads.files(), and the precheck that comes before them.
 

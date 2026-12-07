@@ -1209,6 +1209,11 @@
           "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
           "type": "boolean"
         },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them.",
+          "type": "string"
+        },
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
           "description": "Headers removed from, set on and added to the responses. It applies to the release's own static files as well."

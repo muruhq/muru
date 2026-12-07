@@ -1494,6 +1494,17 @@ pub(crate) fn build_scope<'py>(
         muru.set_item("max_body_size", head.max_body_size)?;
     }
 
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        muru.set_item("request_encoding", &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            muru.set_item("received_length", length)?;
+        }
+    }
+
     // Section 7.6: when the edge gives up on the request, in seconds
     // since the epoch, which a gRPC call's time_remaining() reads too
     // (section 6.13).

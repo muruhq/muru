@@ -10254,6 +10254,10 @@ pub async fn route_list(
             target.push_str(&format!(" [chunked_body {}]", route.chunked_body));
         }
 
+        if !route.request_encoding.is_empty() {
+            target.push_str(&format!(" [request_encoding {}]", route.request_encoding));
+        }
+
         // Section 4.14: the client classes the route is for.
 
         if !route.client_classes.is_empty() {
