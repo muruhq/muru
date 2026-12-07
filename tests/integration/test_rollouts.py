@@ -238,20 +238,29 @@ def test_an_export_can_resolve_a_rollout_where_it_stands(daemon: Daemon, tmp_pat
         "rollout", "canary", "shop@r2", "--steps", "30", "--hold", "60s", "--min-requests", "1000"
     )
 
-    # The plain export has the serving release alone and no split.
+    # The application is in the deployment of its name and the host and
+    # route, from a file with no key, in default: each is exported by
+    # name. The plain export has the serving release alone and no split.
 
-    plain = tomllib.loads(daemon.muructl("deployment", "export").stdout)
-    assert list(plain["app"]["shop"]["release"]) == ["r1"]
-    assert "traffic" not in plain["route"][0]
+    def export(name: str, *options: str) -> str:
+        return daemon.muructl("deployment", "export", name, *options).stdout
 
-    resolved = tomllib.loads(daemon.muructl("deployment", "export", "--resolve-rollouts").stdout)
-    assert sorted(resolved["app"]["shop"]["release"]) == ["r1", "r2"]
-    assert resolved["route"][0]["traffic"]["split"] == {"r1": 70, "r2": 30}
+    assert list(tomllib.loads(export("shop"))["app"]["shop"]["release"]) == ["r1"]
+    assert "traffic" not in tomllib.loads(export("default"))["route"][0]
+
+    releases = tomllib.loads(export("shop", "--resolve-rollouts"))["app"]["shop"]["release"]
+    assert sorted(releases) == ["r1", "r2"]
+    routes = tomllib.loads(export("default", "--resolve-rollouts"))["route"]
+    assert routes[0]["traffic"]["split"] == {"r1": 70, "r2": 30}
 
     # Applied back, the split holds the same share once the rollout ends.
 
-    exported = tmp_path / "resolved.toml"
-    exported.write_text(daemon.muructl("deployment", "export", "--resolve-rollouts").stdout)
+    exported = tmp_path / "resolved"
+    exported.mkdir()
+
+    for name in ("shop", "default"):
+        (exported / f"{name}.toml").write_text(export(name, "--resolve-rollouts"))
+
     daemon.muructl("rollout", "abort", "shop")
     daemon.muructl("apply", "-f", str(exported))
     seen = releases_seen(daemon, 60, "resolved")

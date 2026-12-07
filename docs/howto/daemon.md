@@ -2279,6 +2279,9 @@ file again, checks it whole, and applies what changed:
 - the `[secrets.store.NAME]` tables, which the next release to start
   resolves its secrets from;
 
+- the `[secrets.default]` table, which binds the secrets of the next
+  release to be made;
+
 - the `[condition]` tables: a [condition](conditions.md) added starts
   being evaluated, one dropped stops, and one whose table changed starts
   again from `unknown`; one left as it was keeps its state;
