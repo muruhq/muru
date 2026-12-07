@@ -29,6 +29,7 @@ jobs:
       - run: uv sync --only-group dev
       - run: uv run python scripts/check-user-text.py
       - run: uv run python scripts/check-user-docs.py
+      - run: uv run python scripts/check-layout.py $(git ls-files '*.py' '*.rs')
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy
