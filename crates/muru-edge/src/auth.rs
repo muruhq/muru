@@ -323,8 +323,7 @@ pub async fn check(auth: &Auth, check: Check<'_>) -> Outcome {
     sub.uri = auth.path.parse().unwrap_or_else(|_| Uri::from_static("/"));
     sub.version = check.parts.version;
     sub.headers = check.parts.headers.clone();
-    sub.headers.remove(http::header::CONTENT_LENGTH);
-    sub.headers.remove(http::header::CONTENT_TYPE);
+    crate::remove_body_headers(&mut sub.headers);
     sub.headers.remove(http::header::EXPECT);
     sub.headers.remove(http::header::UPGRADE);
     sub.headers.remove(http::header::SEC_WEBSOCKET_KEY);

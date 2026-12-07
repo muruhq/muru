@@ -2576,8 +2576,7 @@ async fn serve<I>(
                                 }
 
                                 parts.headers.remove(EXPECT);
-                                parts.headers.remove(CONTENT_LENGTH);
-                                parts.headers.remove(http::header::CONTENT_TYPE);
+                                remove_body_headers(&mut parts.headers);
                                 body = None;
                                 buffered = None;
                                 handling = Some(Handling {
@@ -2660,8 +2659,7 @@ async fn serve<I>(
                             .insert(CONTENT_LENGTH, HeaderValue::from(data.len()));
                     }
                 } else {
-                    parts.headers.remove(CONTENT_LENGTH);
-                    parts.headers.remove(http::header::CONTENT_TYPE);
+                    remove_body_headers(&mut parts.headers);
                     buffered = None;
                 }
 
@@ -2996,6 +2994,28 @@ fn connection_options(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
+/// The request headers that describe a body, which a sub-request made
+/// without the client's body must not carry (sections 4.10, 4.12 and
+/// 4.16): an error page handler's, an internal redirect's that brings no
+/// body and an authentication check's.
+const BODY_HEADERS: [HeaderName; 7] = [
+    CONTENT_LENGTH,
+    http::header::CONTENT_TYPE,
+    http::header::CONTENT_ENCODING,
+    http::header::CONTENT_LANGUAGE,
+    HeaderName::from_static("content-md5"),
+    HeaderName::from_static("content-digest"),
+    HeaderName::from_static("repr-digest"),
+];
+
+/// Remove the headers that describe the client's body from a request
+/// that goes on without it.
+pub(crate) fn remove_body_headers(headers: &mut HeaderMap) {
+    for name in &BODY_HEADERS {
+        headers.remove(name);
+    }
+}
+
 /// Whether the client waits for 100 Continue before sending the body.
 /// hyper ignores the expectation on HTTP/1.0, so the edge does too.
 pub(crate) fn expects_continue(parts: &http::request::Parts) -> bool {
@@ -3281,6 +3301,29 @@ mod tests {
         Bounds, CapLevel, Config, Edge, Limits, RequestLimits, RequestValues, access, compression,
         errors, occasions, proxy,
     };
+
+    #[test]
+    fn a_request_without_its_body_loses_the_headers_that_describe_it() {
+        let mut headers = http::HeaderMap::new();
+
+        for (name, value) in [
+            ("content-length", "11"),
+            ("content-type", "text/plain"),
+            ("content-encoding", "gzip"),
+            ("content-language", "en"),
+            ("content-md5", "x"),
+            ("content-digest", "sha-256=:x:"),
+            ("repr-digest", "sha-256=:x:"),
+            ("cookie", "session=ok"),
+        ] {
+            headers.insert(name, http::HeaderValue::from_static(value));
+        }
+
+        super::remove_body_headers(&mut headers);
+
+        let left: Vec<&str> = headers.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(left, ["cookie"]);
+    }
 
     #[test]
     fn a_request_has_what_is_asked_or_the_default_lowered_to_its_caps() {
