@@ -13,6 +13,7 @@ log entry records every hop.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import sys
@@ -82,6 +83,13 @@ default = true
 host = 'site'
 path = '/'
 app = 'shop'
+
+[[route]]
+host = 'site'
+path = '/taken/'
+app = 'shop'
+chunked_body = 'stream'
+request_encoding = 'decode'
 
 [[route]]
 host = 'site'
@@ -199,6 +207,30 @@ def test_a_redirect_is_a_get_with_no_body_whatever_the_request_was(site: Daemon)
         report = json.loads(response.body)
         assert (report["method"], report["body"]) == ("GET", "")
         assert response.header("x-muru-redirect-method") is None
+
+
+def test_a_route_says_which_bodies_its_application_takes(site: Daemon) -> None:
+    # A route to an application sets chunked_body and request_encoding
+    # as a requests rule does (section 4.6): the shop takes a body
+    # without a length, and one the edge decodes, under /taken/ alone.
+
+    text = b"muru " * 200
+    coded = {"Content-Encoding": "gzip"}
+
+    assert call(site.port, "POST", "/internal-info", body=text, chunked=True).status == 411
+    assert call(site.port, "POST", "/internal-info", coded, gzip.compress(text)).status == 415
+
+    streamed = call(site.port, "POST", "/taken/internal-info", body=text, chunked=True)
+    assert streamed.status == 200, streamed.body
+    assert json.loads(streamed.body)["body"] == text.decode()
+
+    decoded = call(site.port, "POST", "/taken/internal-info", coded, gzip.compress(text))
+    assert decoded.status == 200, decoded.body
+    assert json.loads(decoded.body)["body"] == text.decode()
+
+    both = call(site.port, "POST", "/taken/internal-info", coded, gzip.compress(text), chunked=True)
+    assert both.status == 200, both.body
+    assert json.loads(both.body)["body"] == text.decode()
 
 
 def test_another_application_takes_redirects_only_where_its_route_accepts_them(
