@@ -103,7 +103,9 @@ label of `muru_requests_total`, and to the application as
 ## Where classes are defined
 
 Classes are defined at three levels, under `muructl run`, `muructl
-serve` and the daemon alike:
+serve` and the daemon alike, as the other settings of
+[the layers in each mode](../how-it-works/configuration.md#the-layers-in-each-mode)
+are:
 
 | Level | `muructl run` | `muructl serve` | The daemon |
 | --- | --- | --- | --- |

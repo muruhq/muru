@@ -6,6 +6,8 @@ The keys an application ships with: the `[tool.muru]` table of its `pyproject.to
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/project.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-project-tool-muru)=
 ## `[tool.muru]`
 

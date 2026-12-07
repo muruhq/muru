@@ -6,6 +6,8 @@ The keys of the daemon's own configuration file, `muru.toml` in its configuratio
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/daemon.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-daemon)=
 ## Top level
 

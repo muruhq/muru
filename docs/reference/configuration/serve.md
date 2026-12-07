@@ -6,6 +6,8 @@ The settings `muructl serve` reads from a file of their own. `muru.serve.toml` i
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/serve.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-serve)=
 ## Top level
 

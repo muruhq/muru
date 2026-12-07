@@ -1057,7 +1057,10 @@ warning: shop@r2 was made serving by a command, not by applied files; this apply
 
 A node that serves unrelated things can keep each as a deployment of
 its own: a named set of applications, hosts, routes and the rest that
-is applied, pruned and removed together. A `deployment` key at the top
+is applied, pruned and removed together. A deployment groups objects
+and is not part of their names: every name is one object on the node,
+and [configuration](../how-it-works/configuration.md#names-and-deployments)
+sets out what that means for routes, files and checkouts. A `deployment` key at the top
 of a file names the one its tables belong to:
 
 ```toml

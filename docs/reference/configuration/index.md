@@ -13,6 +13,19 @@ refused, with its line.
 | A developer's own settings | `muru.local.toml` beside the project | [muru.local.toml](local.md) |
 | One deployment's settings | The file `muructl serve --config` or `MURU_SERVE_CONFIG` names | [The serve file](serve.md) |
 
+Each file's tables are the node's, which every application meets, or
+one application's. [Configuration](../../how-it-works/configuration.md)
+sets out the model and how the files are laid over each other.
+
+| File | The node's | One application's |
+| --- | --- | --- |
+| The daemon's configuration | Every table: listeners, limits, logs, secret stores, `[secrets.default]`, the node's client classes, rate limits and conditions | |
+| Applied files | Hosts, routes, upstreams, overlays, and top-level `[[client_class]]`, `[rate_limit]` and `[condition]` | `[app.NAME]`, with its `env`, `secrets`, `places`, `vars`, `[[app.NAME.client_class]]` and releases |
+| The project's settings | | Every table |
+| `muru.local.toml` | | Every table, for `muructl run` on one machine |
+| `muru.serve.toml` | | Every table, for `muructl serve` in the image |
+| The serve file | `[[client_class]]`, `[serve.limits]` and the rest: it is the operator's, for the one application the container runs | |
+
 Two of these are called `muru.toml` and hold different keys. The
 daemon's is in its configuration directory, and a project's is beside
 its code. A file for `muructl apply` that is kept beside a project's

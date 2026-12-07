@@ -603,7 +603,10 @@ pub fn reference(file: File) -> String {
         "<!-- Generated from crates/muru-config by tests/reference.rs; do not edit. -->\n\n\
          # {}\n\n{}\n\n\
          The JSON Schema of the same keys, for an editor that checks TOML against one, is \
-         `{SCHEMA_BASE}/{}.schema.json`.\n\n",
+         `{SCHEMA_BASE}/{}.schema.json`.\n\n\
+         [Configuration](../../how-it-works/configuration.md) says which settings are the \
+         node's and which are one application's, and how this file is laid with the \
+         others.\n\n",
         file.title(),
         file.introduction(),
         file.name(),

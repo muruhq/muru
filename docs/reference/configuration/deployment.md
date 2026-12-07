@@ -6,6 +6,8 @@ The keys of the files `muructl apply` reads, which say what the daemon serves: a
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/deployment.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-deployment)=
 ## Top level
 

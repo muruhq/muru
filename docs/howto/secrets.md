@@ -33,6 +33,11 @@ store = "...", key = "..." } }` in `[tool.muru.env]` is refused.
 
 ## Binding a name
 
+A name is bound by the layer for the one application or by the
+operator's, as [the layers in each
+mode](../how-it-works/configuration.md#the-layers-in-each-mode) sets
+out:
+
 | Run by | The name is bound by | With no binding |
 | --- | --- | --- |
 | `muructl run` | `[secrets]` in `muru.local.toml`; `--secret NAME=env:VARIABLE` or `NAME=file:PATH` | The variable of the same name in the environment `muructl run` has, the `.env` file's among it; `NAME_FILE` for `as = "file"` |

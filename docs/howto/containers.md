@@ -1151,7 +1151,9 @@ NAME=file:PATH`, `--secret NAME=env:VARIABLE` and a
 `MURU_SERVE_SECRET_NAME` variable bind a name over the files.
 
 `muructl serve` says where each value comes from as it starts, and does
-not start while a secret has none. The values reach the application
+not start while a secret has none. [Configuration](../how-it-works/configuration.md#the-layers-in-each-mode)
+shows how the image's `muru.serve.toml`, the serve file and the
+project's settings are laid over each other. The values reach the application
 under a [clean environment](#a-clean-environment) too.
 
 ## Services beside the application

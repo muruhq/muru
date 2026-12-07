@@ -180,7 +180,10 @@ the daemon serves at each start.
 ## Several deployments on one node
 
 A node that serves unrelated things can keep each as a deployment of
-its own, each with its files in its own repository:
+its own, each with its files in its own repository. A deployment is a
+group and not a namespace, so names stay unique on the node;
+[configuration](../how-it-works/configuration.md#which-deployment-owns-what)
+lists which deployment each command and file puts an object in.
 
 ```toml
 # /srv/shop/muru.deploy.toml
