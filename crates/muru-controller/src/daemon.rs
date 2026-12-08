@@ -1279,6 +1279,9 @@ pub struct Info {
     pub listeners: std::sync::RwLock<Vec<(SocketAddr, bool)>>,
     /// The node's limits (section 4.6), as a reload may change them.
     pub limits: std::sync::RwLock<muru_edge::Limits>,
+    /// Which of the node's caps on a request the `[limits]` table
+    /// states, as a reload may change them (issue 1255).
+    pub caps_stated: std::sync::RwLock<[bool; crate::caps::COUNT]>,
     /// When the daemon started, Unix milliseconds.
     pub started_unix_ms: u64,
     /// The edge process's pid, for status.
@@ -2851,6 +2854,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         locations: locations.clone(),
         listeners: std::sync::RwLock::new(listeners.clone()),
         limits: std::sync::RwLock::new(settings.limits.clone()),
+        caps_stated: std::sync::RwLock::new(settings.caps_stated),
         started_unix_ms: crate::model::now_unix_ms(),
         edge_pid: std::sync::atomic::AtomicU32::new(edge.pid().unwrap_or(0)),
         snapshot_version: edge.sent_version(),
@@ -5185,6 +5189,7 @@ impl Daemon {
         self.error_override = settings.error_override;
         self.limits = settings.limits;
         *self.info.limits.write().expect("limits poisoned") = self.limits.clone();
+        *self.info.caps_stated.write().expect("caps poisoned") = settings.caps_stated;
         self.access_log = settings.access_log;
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;

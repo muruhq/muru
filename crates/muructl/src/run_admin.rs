@@ -331,6 +331,9 @@ pub struct RunState {
     pub named: muru_controller::places::Listing,
     /// The upload spool.
     pub spool: Option<PathBuf>,
+    /// The caps on what the application may ask for a request, each
+    /// with what set it (issue 1255).
+    pub caps: Vec<pb::RequestCap>,
 }
 
 /// The import reports of a run's last few loads (section 6.18), each
@@ -1722,6 +1725,7 @@ impl Admin for Service {
     ) -> Result<Response<pb::Status>, Status> {
         let state = &self.state;
         Ok(Response::new(pb::Status {
+            caps: state.caps.clone(),
             services: Vec::new(),
             budget_memory: None,
             budget_memory_from: String::new(),

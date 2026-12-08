@@ -510,6 +510,20 @@ message Status {
   optional uint64 budget_memory = 29; // the memory limit of the node's budget in bytes; absent when the node has none
   string budget_memory_from = 30;   // where that limit comes from: file (the daemon's configuration file) or cgroup (the daemon's own cgroup); empty with none
   repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
+  repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
+}
+
+// A cap in force on what an application may ask for a request (issue
+// 1255): the limit's key, the cap and the layer it comes from. A cap
+// with a host holds for requests by that host, one with a path as well
+// for requests by that route, and one with neither for the rest.
+message RequestCap {
+  string key = 1;                   // max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout or websocket_max_message_size
+  uint64 value = 2;                 // bytes for a size, milliseconds for a duration
+  string text = 3;                  // as the configuration writes it: 100MB, 5m
+  string from = 4;                  // the layer: the daemon's [limits], built-in, the application, host HOST, route HOST/PATH, or what set a run's or a serve's
+  string host = 5;                  // for a host's or a route's cap; empty otherwise
+  string path = 6;                  // for a route's cap, the route's path with any client classes it is for; empty otherwise
 }
 
 // A service's name and state, for the status.
@@ -830,6 +844,7 @@ message App {
   string maintenance_overlay = 11;  // the active overlay whose maintenance setting is in force, if one is (issue 757)
   AppSettings settings = 12;        // the release settings every release deployed from now takes (issue 899)
   string deployment = 13;           // the deployment that owns it (issue 943)
+  repeated RequestCap caps_in_force = 14; // on GetApp: the caps in force on what its releases may ask for a request, the six keys for a request no host or route caps, then each host's and each route's that reaches it and states one (issue 1255)
 }
 
 // An application's own release settings (issue 899): what every release
@@ -1073,6 +1088,7 @@ message DeployPlan {
   string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
   repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
   repeated string warnings = 28;    // what the deploy would warn of: a serving release that came from another directory
+  repeated RequestCap caps_in_force = 29; // the caps in force on what the release may ask for a request, as GetApp gives them, the node's alone for an application not yet created; given whether or not anything is lowered (issue 1255)
 }
 
 // A command line a planned release would run (issue 1053): a managed

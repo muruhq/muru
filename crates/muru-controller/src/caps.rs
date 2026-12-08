@@ -11,6 +11,8 @@
 
 use std::time::Duration;
 
+use muru_proto::admin::v1 as pb;
+
 use crate::model::{ReleaseSpec, ServedLimits};
 
 /// How many limits there are.
@@ -288,6 +290,189 @@ pub fn lowered_for(
     lowered(&asks(spec), &contexts(store, app, node))
 }
 
+/// What a cap that nothing set is said to come from.
+pub const BUILT_IN: &str = "built-in";
+
+/// What an application's own cap is said to come from.
+pub const APPLICATION: &str = "the application";
+
+/// A limit's key as a `limits` table writes it.
+pub fn key(index: usize) -> &'static str {
+    KEYS[index].trim_start_matches("timeouts.")
+}
+
+/// A cap as the configuration writes it: a size as `100MB`, a duration
+/// in the largest of hours, minutes, seconds and milliseconds that
+/// divides it, as `5m`.
+pub fn written(index: usize, value: u64) -> String {
+    if index == 0 || index == COUNT - 1 {
+        return muru_config::format_size(value);
+    }
+
+    for (scale, unit) in [(3_600_000, "h"), (60_000, "m"), (1000, "s")] {
+        if value != 0 && value.is_multiple_of(scale) {
+            return format!("{}{unit}", value / scale);
+        }
+    }
+
+    format!("{value}ms")
+}
+
+/// Which of the node's caps the daemon's `[limits]` table states.
+pub fn node_stated(limits: Option<&muru_config::Limits>) -> [bool; COUNT] {
+    let Some(limits) = limits else {
+        return [false; COUNT];
+    };
+
+    [
+        limits.max_body_size.is_some(),
+        limits.queue_timeout.is_some(),
+        limits.request_deadline.is_some(),
+        limits.body_idle_timeout.is_some(),
+        limits.response_idle_timeout.is_some(),
+        limits.websocket_max_message_size.is_some(),
+    ]
+}
+
+/// What each of the daemon's caps is said to come from: its `[limits]`
+/// where the table states the key, built-in where it does not.
+pub fn node_from(stated: &[bool; COUNT]) -> [String; COUNT] {
+    stated.map(|stated| if stated { NODE } else { BUILT_IN }.to_owned())
+}
+
+fn cap(index: usize, value: u64, from: &str, host: &str, path: &str) -> pb::RequestCap {
+    pb::RequestCap {
+        key: key(index).to_owned(),
+        value,
+        text: written(index, value),
+        from: from.to_owned(),
+        host: host.to_owned(),
+        path: path.to_owned(),
+    }
+}
+
+/// The node's caps as the admin API gives them: every key, each with
+/// what it comes from.
+pub fn node_caps(node: &Values, from: &[String; COUNT]) -> Vec<pb::RequestCap> {
+    (0..COUNT)
+        .map(|index| cap(index, node[index], &from[index], "", ""))
+        .collect()
+}
+
+/// A route that reaches an application, with the caps it and its host
+/// state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaching {
+    /// The route's virtual host.
+    pub host: String,
+    /// What identifies the route within its host.
+    pub path: String,
+    /// The route's own caps.
+    pub route: Stated,
+    /// Its host's caps.
+    pub host_caps: Stated,
+}
+
+/// The caps in force on what an application may ask for a request
+/// (ADR 0110), as the admin API gives them. First every key for a
+/// request that no host or route caps: the application's own cap where
+/// it states one, else the node's. Then one for each host that states
+/// a key the application does not, which holds for requests by that
+/// host, and one for each key a route states, which holds for requests
+/// by that route: the most specific of the route, the application and
+/// the host is the cap, so a host's cap on a key the application caps
+/// is not in force and is not listed. Each is lowered to the node's
+/// cap, and then says it comes from the node.
+pub fn in_force(
+    node: &Values,
+    node_from: &[String; COUNT],
+    own: &Stated,
+    routes: &[Reaching],
+) -> Vec<pb::RequestCap> {
+    let bounded = |index: usize, stated: u64, from: &str, host: &str, path: &str| {
+        if stated <= node[index] {
+            cap(index, stated, from, host, path)
+        } else {
+            cap(index, node[index], &node_from[index], host, path)
+        }
+    };
+
+    let mut caps: Vec<pb::RequestCap> = (0..COUNT)
+        .map(|index| match own[index] {
+            Some(stated) => bounded(index, stated, APPLICATION, "", ""),
+            None => cap(index, node[index], &node_from[index], "", ""),
+        })
+        .collect();
+
+    // Each host once, in the order its routes come.
+
+    let mut hosts: Vec<&Reaching> = Vec::new();
+
+    for route in routes {
+        if !hosts.iter().any(|seen| seen.host == route.host) {
+            hosts.push(route);
+        }
+    }
+
+    for route in hosts {
+        let from = format!("host {}", route.host);
+
+        for (index, stated) in route.host_caps.iter().enumerate() {
+            if let (Some(stated), None) = (stated, own[index]) {
+                caps.push(bounded(index, *stated, &from, &route.host, ""));
+            }
+        }
+    }
+
+    for route in routes {
+        let from = format!("route {}{}", route.host, route.path);
+
+        for (index, stated) in route.route.iter().enumerate() {
+            if let Some(stated) = stated {
+                caps.push(bounded(index, *stated, &from, &route.host, &route.path));
+            }
+        }
+    }
+
+    caps
+}
+
+/// The caps in force for an application under the daemon, as
+/// [`in_force`] gives them; the node's alone for one that does not
+/// exist.
+pub fn in_force_for(
+    store: &crate::store::Store,
+    app: &str,
+    node: &muru_edge::Limits,
+    stated_by_node: &[bool; COUNT],
+) -> Vec<pb::RequestCap> {
+    let own = store
+        .app(app)
+        .map_or([None; COUNT], |app| stated(&app.settings.cap()));
+    let hosts: std::collections::BTreeMap<_, _> =
+        store.hosts().unwrap_or_default().into_iter().collect();
+
+    let routes: Vec<Reaching> = store
+        .routes()
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| route.app == app)
+        .map(|route| Reaching {
+            host: route.host.clone(),
+            path: route.key(),
+            route: table(route.limits.as_ref()),
+            host_caps: table(hosts.get(&route.host).and_then(|host| host.limits.as_ref())),
+        })
+        .collect();
+
+    in_force(
+        &values(&node.caps),
+        &node_from(stated_by_node),
+        &own,
+        &routes,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +562,72 @@ mod tests {
             "the daemon's [limits]",
         );
         assert!(lowered(&[], &[small]).is_empty());
+    }
+
+    #[test]
+    fn the_caps_in_force_are_the_most_specific_of_route_application_and_host_under_the_nodes() {
+        let node = values(&muru_edge::RequestValues {
+            request_deadline: Duration::from_secs(300),
+            ..muru_edge::RequestValues::CAPS
+        });
+        let from = node_from(&[false, false, true, false, false, false]);
+        let brief = |caps: &[pb::RequestCap]| -> Vec<String> {
+            caps.iter()
+                .map(|cap| {
+                    format!(
+                        "{} {} {} [{}{}]",
+                        cap.key, cap.text, cap.from, cap.host, cap.path
+                    )
+                })
+                .collect()
+        };
+
+        // Nothing but the node: every key, the daemon's where its table
+        // states it and built-in where it does not.
+
+        assert_eq!(
+            brief(&in_force(&node, &from, &[None; COUNT], &[])),
+            [
+                "max_body_size 100MB built-in []",
+                "queue_timeout 30s built-in []",
+                "request_deadline 5m the daemon's [limits] []",
+                "body_idle_timeout 5m built-in []",
+                "response_idle_timeout 5m built-in []",
+                "websocket_max_message_size 64MB built-in []",
+            ]
+        );
+
+        // The application's own cap holds where it states one, and the
+        // node's bounds it. A host's cap is in force only on a key the
+        // application leaves alone; a route's is, whatever the others
+        // state, and the node's bounds that too.
+
+        let own = [Some(50 * MB), None, Some(3_600_000), None, None, None];
+        let routes = [
+            Reaching {
+                host: "shop.example".to_owned(),
+                path: "/".to_owned(),
+                route: [None; COUNT],
+                host_caps: [Some(20 * MB), Some(2000), None, None, None, None],
+            },
+            Reaching {
+                host: "shop.example".to_owned(),
+                path: "/uploads".to_owned(),
+                route: [Some(500 * MB), Some(10_000), None, None, None, None],
+                host_caps: [Some(20 * MB), Some(2000), None, None, None, None],
+            },
+        ];
+        let caps = brief(&in_force(&node, &from, &own, &routes));
+
+        assert_eq!(caps[0], "max_body_size 50MB the application []");
+        assert_eq!(caps[2], "request_deadline 5m the daemon's [limits] []");
+        assert_eq!(
+            caps[COUNT..],
+            [
+                "queue_timeout 2s host shop.example [shop.example]",
+                "max_body_size 100MB built-in [shop.example/uploads]",
+                "queue_timeout 10s route shop.example/uploads [shop.example/uploads]",
+            ]
+        );
     }
 }

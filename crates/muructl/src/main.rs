@@ -2507,6 +2507,28 @@ pub(crate) fn request_caps(
     (caps, from)
 }
 
+/// The caps as a run's or a serve's status gives them (issue 1255),
+/// each with what set it: `[run.limits]` or the option for a run, the
+/// serve's settings for a serve, whose flags, variables and serve file
+/// reach the run as options, and built-in where nothing did.
+pub(crate) fn status_caps(
+    args: &RunArgs,
+    resolved: &Resolved,
+    serve: bool,
+) -> Vec<muru_proto::admin::v1::RequestCap> {
+    use muru_controller::caps;
+
+    let (node, from) = request_caps(args, resolved);
+
+    let from = from.map(|from| match from {
+        None => caps::BUILT_IN.to_owned(),
+        Some(_) if serve => "the serve's settings".to_owned(),
+        Some(from) => from.to_owned(),
+    });
+
+    caps::node_caps(&caps::values(&node), &from)
+}
+
 /// How a run or a serve raises each of the five caps, as a message
 /// that says a request was lowered names it.
 pub(crate) fn cap_options(serve: bool) -> [String; muru_controller::caps::COUNT] {
@@ -6789,6 +6811,7 @@ async fn run_with(
             places: resolved.places.clone(),
             named: resolved.listing(),
             spool: Some(spool_dir.clone()),
+            caps: status_caps(&args, &resolved, serve.is_some()),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {

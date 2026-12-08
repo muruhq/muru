@@ -176,6 +176,60 @@ where each came from:
 A default that a cap lowers is not reported as a warning. The 413 and
 504 pages of a request a cap bounded name the cap.
 
+## The caps in force
+
+`muructl status` lists the node's caps on one line, each with what it
+comes from: `daemon` for a key the daemon's `[limits]` table states and
+`built-in` for one it does not.
+
+```console
+$ muructl status
+...
+caps     max_body_size 100MB (daemon), queue_timeout 30s (built-in), request_deadline 5m (daemon), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+```
+
+Under `muructl run` a cap comes from `[run.limits]` or the option that
+set it, and under `muructl serve` from `the serve's settings`, its
+flags, variables and serve file together.
+
+`muructl app show` lists the caps in force for one application beneath
+its settings, and `muructl deploy --dry-run` lists them for the
+application a deploy is for, whether or not the release asks for more
+than any of them. For an application that does not exist yet they are
+the node's.
+
+```console
+$ muructl app show shop
+limits.max_body_size = 50MB
+caps in force on what its releases ask for a request:
+  max_body_size 50MB (the application)
+  queue_timeout 30s (built-in)
+  request_deadline 5m (the daemon's [limits])
+  body_idle_timeout 5m (built-in)
+  response_idle_timeout 5m (built-in)
+  websocket_max_message_size 64MB (built-in)
+  queue_timeout 2s by host api (host api)
+  max_body_size 20MB by route api/uploads (route api/uploads)
+```
+
+The first six lines are the caps on a request that no host or route
+caps: the application's own where it sets one, else the node's. A line
+`by host` is a cap a virtual host sets on a key the application does
+not, which holds for requests that come by that host. A line `by
+route` is a cap a route sets, which holds for requests that come by
+that route. A request takes its route's cap on a key, else its host's,
+else the one of the first six. No cap is above the node's: one the
+node lowers shows the node's value and names the node.
+
+With `--json`, `muructl status` gives the node's caps as `caps`, and
+`muructl app show` and `muructl deploy --dry-run` give an
+application's as `caps_in_force`. Each cap has its `key`, its `value`
+in bytes for a size and milliseconds for a duration, its `text` as a
+configuration file writes it, `from`, and the `host` and `path` of a
+host's or a route's cap. The admin API gives the same lists: `caps` on
+`GetStatus`, and `caps_in_force` on `GetApp` and on the plan of
+`PlanDeploy`.
+
 ## Past the deadline
 
 A request past its deadline keeps running in the worker after the client

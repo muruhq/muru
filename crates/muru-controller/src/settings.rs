@@ -35,6 +35,10 @@ pub struct NodeSettings {
     pub listeners: Vec<(SocketAddr, bool)>,
     /// The `[limits]` table with the defaults for the rest (section 4.6).
     pub limits: muru_edge::Limits,
+    /// Which of the caps on what an application may ask for a request
+    /// the `[limits]` table states, in the order of `caps::KEYS`; the
+    /// others are built-in (issue 1255).
+    pub caps_stated: [bool; crate::caps::COUNT],
     /// Section 6.13: the listeners that limit cleartext HTTP/2 to some
     /// clients, with those clients.
     pub h2c: Vec<pb::H2cPolicy>,
@@ -302,6 +306,7 @@ impl NodeSettings {
         Ok(Self {
             listeners,
             limits: limits_from(document)?,
+            caps_stated: crate::caps::node_stated(document.limits.as_ref()),
             h2c: h2c_from(document)?,
             listener_limits: listener_limits_from(document)?,
             listener_proxies: listener_proxies_from(document)?,
