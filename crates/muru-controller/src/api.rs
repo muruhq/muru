@@ -636,6 +636,19 @@ impl Admin for Service {
         )
         .map_err(Status::invalid_argument)?;
 
+        // Section 4.14: the application's own classes, with their lists
+        // read as the daemon reads them, so that one that cannot be
+        // read refuses the change (issue 1244).
+
+        crate::clients::ClientPolicies::scoped(
+            given
+                .client_classes
+                .iter()
+                .map(|class| (class.clone(), std::path::PathBuf::from("/")))
+                .collect(),
+        )
+        .map_err(Status::invalid_argument)?;
+
         // A key both set and removed says two things at once.
 
         let set_keys: Vec<String> = given.lines().into_iter().map(|(key, _)| key).collect();
@@ -643,7 +656,7 @@ impl Admin for Service {
         if let Some(key) = request.unset.iter().find(|key| {
             set_keys
                 .iter()
-                .any(|set| set == *key || (key.as_str() == "env" && set.starts_with("env.")))
+                .any(|set| set == *key || set.starts_with(&format!("{key}.")))
         }) {
             return Err(Status::invalid_argument(format!(
                 "{key} is both set and removed"
@@ -675,10 +688,11 @@ impl Admin for Service {
             .map_err(internal)?
             .map_err(Status::invalid_argument)?;
 
-        // Section 4.6: the caps bound the releases that serve, so the
-        // edge is told now.
+        // Section 4.6: the caps bound the releases that serve, and
+        // section 4.14: so do the application's own client classes, so
+        // the edge is told now.
 
-        if settings.limits != before.limits {
+        if settings.limits != before.limits || settings.client_classes != before.client_classes {
             let (done, pushed) = oneshot::channel();
 
             self.handle
@@ -943,6 +957,11 @@ impl Admin for Service {
             self.apply_deploy_file(&request, file, &spec).await?;
         }
 
+        // Issue 1246: the release's templates name the deployment from
+        // its first start, before the placing is recorded.
+
+        let _placed = info.place([(request.app.clone(), placing.name.clone())]);
+
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         self.handle
@@ -1164,6 +1183,14 @@ impl Admin for Service {
 
         let after = after.as_ref();
 
+        // Issue 1246: the plan's templates name the deployment the
+        // deploy would place the application in.
+
+        let _placed = self.handle.info.place([(
+            request.app.clone(),
+            self.placing(&request, file.as_ref()).name,
+        )]);
+
         // Section 13.6: whether the release's memory fits the node's
         // budget, with the retained releases making way.
 
@@ -1225,6 +1252,11 @@ impl Admin for Service {
             placing.notes.extend(classes.defined);
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
+
+            // Issue 1246: a revision the templates name and the
+            // deploy would not record.
+
+            placing.notes.extend(crate::places::revision_note(spec));
             placing
                 .notes
                 .extend(crate::app_settings::secret_lines(spec));
@@ -2600,6 +2632,99 @@ impl Admin for Service {
                 .map_err(internal)?;
 
         Ok(Response::new(answer))
+    }
+
+    async fn set_secret(
+        &self,
+        request: Request<pb::SetSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::set_secret_request::Target;
+
+        let request = request.into_inner();
+
+        let target = match request.target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::set(&state, &provisioning, &target, &request.value)
+        })
+        .await
+        .map_err(internal)??;
+
+        // Section 11.5: the change is an event that names the store and
+        // the key, and never the value.
+
+        self.handle.events.emit(
+            "secret.set",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was set", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn remove_secret(
+        &self,
+        request: Request<pb::RemoveSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::remove_secret_request::Target;
+
+        let target = match request.into_inner().target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::remove(&state, &provisioning, &target)
+        })
+        .await
+        .map_err(internal)??;
+
+        self.handle.events.emit(
+            "secret.removed",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was removed", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn list_secrets(
+        &self,
+        request: Request<pb::ListSecretsRequest>,
+    ) -> Result<Response<pb::ListSecretsResponse>, Status> {
+        use pb::list_secrets_request::Scope;
+
+        let scope = match request.into_inner().scope {
+            Some(Scope::Store(store)) => crate::secret_admin::Scope::Store(store),
+            Some(Scope::App(app)) => crate::secret_admin::Scope::App(app),
+            None => {
+                return Err(Status::invalid_argument("name a store or an application"));
+            }
+        };
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let secrets = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::list(&state, &provisioning, &scope)
+        })
+        .await
+        .map_err(internal)??;
+
+        Ok(Response::new(pb::ListSecretsResponse { secrets }))
     }
 
     async fn list_certificates(
@@ -4148,6 +4273,19 @@ impl Admin for Service {
 
         if request.dry_run {
             report.notes.extend(self.deploy_notes(&plan, &deploying));
+
+            // Issue 1246: a release whose templates name a revision it
+            // does not have says so before it is made.
+
+            report.notes.extend(
+                plan.changes
+                    .iter()
+                    .filter_map(|change| match &change.action {
+                        Action::Deploy { app, id, spec, .. } => crate::places::revision_note(spec)
+                            .map(|note| format!("{app}@{id}: {note}")),
+                        _ => None,
+                    }),
+            );
         }
 
         if !request.dry_run && plan.errors.is_empty() {
@@ -4629,6 +4767,16 @@ impl Service {
                 &provisioning,
                 &layer,
             )?;
+
+            // Issue 1228: a key that is bound and has no value refuses
+            // the deploy and its dry run, where it once failed the
+            // release at its start. Every such secret is named.
+
+            let unset = crate::app_settings::unset_secrets(&spec, &provisioning.secret_stores());
+
+            if !unset.is_empty() {
+                return Err(unset.join("\n"));
+            }
 
             // Issue 1009: a node may run no services of a project.
 
@@ -5248,6 +5396,17 @@ impl Service {
         deploying: &Deploying,
         tls: bool,
     ) {
+        // Issue 1246: the releases' templates name the deployment the
+        // files place each application in, which is recorded once the
+        // apply is committed.
+
+        let placed = plan
+            .owners
+            .iter()
+            .filter(|((kind, _), _)| *kind == Kind::App)
+            .map(|((_, app), deployment)| (app.clone(), deployment.clone()));
+        let _placed = self.handle.info.place(placed);
+
         if let Err(error) = self.start_releases(plan, report, &mut prepared).await {
             self.undo(report, prepared, error).await;
             return;
@@ -6682,6 +6841,7 @@ fn planned_templates(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -6753,6 +6913,7 @@ fn planned_commands(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -7143,6 +7304,7 @@ fn release_listing_of(
     crate::places::release_listing_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -7311,6 +7473,7 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         deploy_warnings: Vec::new(),
         client_classes: own_classes(&release, handle),
         secrets: crate::app_settings::secret_lines(&release.spec),
+        revision_note: crate::places::revision_note(&release.spec).unwrap_or_default(),
         stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,

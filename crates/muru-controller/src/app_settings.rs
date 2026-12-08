@@ -230,8 +230,27 @@ impl AppSettings {
                 })
                 .collect::<Result<_, _>>()?,
             limits: message.limits.clone().into_iter().collect(),
-            client_classes: Vec::new(),
-            secrets: BTreeMap::new(),
+            client_classes: message
+                .client_classes
+                .iter()
+                .map(|text| {
+                    serde_json::from_str::<muru_config::ClientClass>(text)
+                        .map_err(|error| format!("client_class: {error}"))
+                })
+                .collect::<Result<_, _>>()?,
+            secrets: message
+                .secrets
+                .iter()
+                .map(|(name, secret)| {
+                    (
+                        name.clone(),
+                        muru_config::SecretRef {
+                            store: secret.store.clone(),
+                            key: secret.key.clone(),
+                        },
+                    )
+                })
+                .collect(),
         };
 
         settings.check()?;
@@ -305,6 +324,24 @@ impl AppSettings {
                 })
                 .collect(),
             limits: self.limits.clone().into_iter().collect(),
+            secrets: self
+                .secrets
+                .iter()
+                .map(|(name, secret)| {
+                    (
+                        name.clone(),
+                        pb::SecretRef {
+                            store: secret.store.clone(),
+                            key: secret.key.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            client_classes: self
+                .client_classes
+                .iter()
+                .map(|class| serde_json::to_string(class).unwrap_or_default())
+                .collect(),
             notice: String::new(),
         }
     }
@@ -524,6 +561,34 @@ impl AppSettings {
             return Err("memory.hard_limit must not be below memory.soft_limit".to_owned());
         }
 
+        // Issue 1244: a binding names a secret as a project does, with
+        // a store and a key, and a class is one a table could write, its
+        // lists by an absolute path since no file's directory is theirs.
+
+        for (name, secret) in &self.secrets {
+            muru_config::check_secret_name(name).map_err(|error| format!("secrets: {error}"))?;
+
+            if secret.store.is_empty() || secret.key.is_empty() {
+                return Err(format!("secrets.{name} needs a store and a key"));
+            }
+        }
+
+        muru_config::check_client_classes(&self.client_classes)?;
+
+        for class in &self.client_classes {
+            let relative = [&class.user_agent_list, &class.address_list, &class.ja4_list]
+                .into_iter()
+                .flatten()
+                .find(|list| !std::path::Path::new(list).is_absolute());
+
+            if let Some(list) = relative {
+                return Err(format!(
+                    "client_class {}: the list {list} must be an absolute path",
+                    class.name
+                ));
+            }
+        }
+
         for (name, settings) in &self.services {
             if !muru_config::valid_name(name) {
                 return Err(format!("service.{name}: {name:?} is not a service's name"));
@@ -663,6 +728,30 @@ impl AppSettings {
             return Ok(());
         }
 
+        // Issue 1244: a secret's binding and a client class by name, or
+        // every one of either.
+
+        if key == "secrets" {
+            self.secrets.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("secrets.") {
+            muru_config::check_secret_name(name)?;
+            self.secrets.remove(name);
+            return Ok(());
+        }
+
+        if key == "client_class" {
+            self.client_classes.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("client_class.") {
+            self.client_classes.retain(|class| class.name != name);
+            return Ok(());
+        }
+
         if let Some(name) = key.strip_prefix("limits.") {
             if !LIMITS.contains(&name) {
                 return Err(format!(
@@ -706,7 +795,8 @@ impl AppSettings {
             other => {
                 return Err(format!(
                     "{other} is not an application setting: {}, timeouts.KEY, limits.KEY, \
-                     limits, env.NAME, env, service.NAME or service.NAME.KEY",
+                     limits, env.NAME, env, secrets.NAME, secrets, client_class.NAME, \
+                     client_class, service.NAME or service.NAME.KEY",
                     SCALARS.join(", ")
                 ));
             }
@@ -1134,6 +1224,118 @@ pub fn named_secrets(spec: &crate::model::ReleaseSpec) -> BTreeMap<String, Vec<S
     names
 }
 
+/// Where the application's settings or the daemon's default keep the
+/// secret `secret`: the application's `secrets`, named as `table`, then
+/// the key the default's template makes for this application and
+/// secret. None when neither binds it.
+fn stored_binding(
+    app: &str,
+    secret: &str,
+    settings: &AppSettings,
+    default: Option<&muru_config::SecretDefault>,
+    table: &str,
+) -> Result<Option<crate::model::BoundSecret>, String> {
+    if let Some(stored) = settings.secrets.get(secret) {
+        return Ok(Some(crate::model::BoundSecret {
+            store: stored.store.clone(),
+            key: stored.key.clone(),
+            from: table.to_owned(),
+        }));
+    }
+
+    default
+        .map(|default| {
+            Ok(crate::model::BoundSecret {
+                store: default.store.clone(),
+                key: default.key_for(app, secret)?,
+                from: "the daemon's [secrets.default]".to_owned(),
+            })
+        })
+        .transpose()
+}
+
+/// Where the secret `secret` of `app` is kept, as a deploy that gives
+/// no binding of its own finds it (issue 1228): a variable of the
+/// application's settings with the secret's name and a store and key,
+/// the application's `secrets`, then the daemon's default. What the
+/// Admin API writes when it is given an application and a secret's
+/// name, and what a listing says reaches a key.
+pub fn binding_of(
+    app: &str,
+    secret: &str,
+    settings: &AppSettings,
+    default: Option<&muru_config::SecretDefault>,
+) -> Result<Option<crate::model::BoundSecret>, String> {
+    let table = format!("[app.{app}.secrets]");
+
+    let variable =
+        settings
+            .env
+            .iter()
+            .find_map(|entry| match (&entry.secret_store, &entry.secret_key) {
+                (Some(store), Some(key)) if entry.name == secret => {
+                    Some(crate::model::BoundSecret {
+                        store: store.clone(),
+                        key: key.clone(),
+                        from: table.clone(),
+                    })
+                }
+                _ => None,
+            });
+
+    match variable {
+        Some(bound) => Ok(Some(bound)),
+        None => stored_binding(app, secret, settings, default, &table),
+    }
+}
+
+/// The secrets a release names whose key has no value (issue 1228), as
+/// a deploy refuses them: each with its variables, the store and the
+/// key, and no value. A file store's key is a file, an env store's a
+/// variable of the daemon's environment; an exec store's command is
+/// not run until the release starts, so its keys are not checked.
+pub fn unset_secrets(
+    spec: &crate::model::ReleaseSpec,
+    stores: &[crate::secrets::Store],
+) -> Vec<String> {
+    let mut unset = Vec::new();
+
+    for (secret, variables) in named_secrets(spec) {
+        let Some(bound) = spec.secrets.get(&secret) else {
+            continue;
+        };
+
+        let named = format!("secret {secret} ({})", variables.join(", "));
+        let (store, key) = (&bound.store, &bound.key);
+
+        let Some(found) = stores.iter().find(|candidate| &candidate.name == store) else {
+            unset.push(format!(
+                "{named} has no value: {} binds it to the store {store}, and the daemon's file \
+                 declares no store of that name",
+                bound.from
+            ));
+            continue;
+        };
+
+        if found.has_value(key) != Some(false) {
+            continue;
+        }
+
+        unset.push(match found.kind {
+            crate::secrets::Kind::File(_) => format!(
+                "{named} has no value: the key {key} of the store {store} is not set; set it \
+                 with muructl secret set {store} {key}"
+            ),
+            _ => format!(
+                "{named} has no value: the store {store} reads the daemon's environment, which \
+                 has no variable {key}"
+            ),
+        });
+    }
+
+    unset
+}
+
 /// Bind each secret a release names to a store and key (ADR 0123, issue
 /// 1185), the first of: a variable of the secret's own name given as a
 /// store and key, which is how `--secret NAME=STORE:KEY` of a deploy or
@@ -1182,24 +1384,10 @@ fn bind_secrets(
             }
         });
 
-        let bound = flag
-            .or_else(|| {
-                settings
-                    .secrets
-                    .get(secret)
-                    .map(|stored| crate::model::BoundSecret {
-                        store: stored.store.clone(),
-                        key: stored.key.clone(),
-                        from: table.clone(),
-                    })
-            })
-            .or_else(|| {
-                default.map(|default| crate::model::BoundSecret {
-                    store: default.store.clone(),
-                    key: default.key_for(app, secret),
-                    from: "the daemon's [secrets.default]".to_owned(),
-                })
-            });
+        let bound = match flag {
+            Some(bound) => Some(bound),
+            None => stored_binding(app, secret, settings, default, &table)?,
+        };
 
         let Some(bound) = bound else {
             return Err(format!(
@@ -1445,6 +1633,92 @@ mod tests {
         assert_eq!(
             AppSettings::from_message(&settings.to_message()).unwrap(),
             settings
+        );
+    }
+
+    #[test]
+    fn a_message_carries_the_secret_bindings_and_the_client_classes() {
+        // Issue 1244: both cross the Admin API as they are stored, and
+        // are removed by name or all at once.
+
+        let message = pb::AppSettings {
+            secrets: [(
+                "db_password".to_owned(),
+                pb::SecretRef {
+                    store: "local".to_owned(),
+                    key: "shop.db_password".to_owned(),
+                },
+            )]
+            .into(),
+            client_classes: vec![
+                r#"{"name": "office", "addresses": ["10.0.0.0/8"]}"#.to_owned(),
+                r#"{"name": "crawler", "user_agent": ["bot"]}"#.to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        let mut settings = AppSettings::from_message(&message).unwrap();
+        let keys = |settings: &AppSettings| -> Vec<String> {
+            settings.lines().into_iter().map(|(key, _)| key).collect()
+        };
+
+        assert_eq!(
+            settings.lines()[0],
+            (
+                "secrets.db_password".to_owned(),
+                "local:shop.db_password".to_owned()
+            )
+        );
+        assert_eq!(
+            keys(&settings),
+            [
+                "secrets.db_password",
+                "client_class.office",
+                "client_class.crawler"
+            ]
+        );
+
+        let back = settings.to_message();
+        assert_eq!(back.secrets, message.secrets);
+        assert_eq!(AppSettings::from_message(&back).unwrap(), settings);
+
+        settings.unset("client_class.office").unwrap();
+        assert_eq!(
+            keys(&settings),
+            ["secrets.db_password", "client_class.crawler"]
+        );
+        settings.unset("secrets.db_password").unwrap();
+        settings.unset("client_class").unwrap();
+        assert!(settings.is_empty());
+
+        // What a table would refuse is refused here.
+
+        let refused = |message: pb::AppSettings| AppSettings::from_message(&message).unwrap_err();
+        let binding = |name: &str, store: &str| pb::AppSettings {
+            secrets: [(
+                name.to_owned(),
+                pb::SecretRef {
+                    store: store.to_owned(),
+                    key: "k".to_owned(),
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let class = |text: &str| pb::AppSettings {
+            client_classes: vec![text.to_owned()],
+            ..Default::default()
+        };
+
+        assert!(refused(binding("DB_PASSWORD", "local")).contains("is not a secret's name"));
+        assert_eq!(
+            refused(binding("db_password", "")),
+            "secrets.db_password needs a store and a key"
+        );
+        assert!(refused(class(r#"{"name": "office", "other": 1}"#)).starts_with("client_class: "));
+        assert_eq!(
+            refused(class(r#"{"name": "listed", "address_list": "office.txt"}"#)),
+            "client_class listed: the list office.txt must be an absolute path"
         );
     }
 

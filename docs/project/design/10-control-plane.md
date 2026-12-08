@@ -128,6 +128,7 @@ Applications need credentials, and the configuration model refers to them by nam
 ```toml
 [secrets.store.local]
 kind = 'file'
+writable = true
 
 [secrets.store.ci]
 kind = 'env'
@@ -148,7 +149,29 @@ timeout = '5s'
 
   Under `run` and `serve` a binding is `{ env = "VARIABLE" }` or `{ file = "PATH" }`, a relative path taken from the directory of the file that names it (`muructl::secret_bindings`). A secret delivered as the variable takes the variable's value or the file's contents less a newline at its end. One delivered as a file takes `NAME_FILE` as the bound file's path, and is refused when it is bound to a variable: these modes write no copy of a secret, since `serve` has no directory whose owner it can set under an arbitrary user ID and a platform's mount carries its own mode. The value is read from muructl's own environment, so it reaches the application under a clean environment (section 8.7.4). The start says where each comes from (`muru: secret db_password (DB_PASSWORD): from the environment`), `--print-config` lists the same, and a binding of a name the project does not use is a warning. `serve` has no stores.
 
-  Under the daemon a binding is a store and key, found when the release is resolved (`app_settings::bind_secrets`) and recorded in the release's spec with what bound it, so a start reads the stores with no further lookup and `deploy`, `deploy --dry-run` and `release show` name each secret, its variables, the store and key and the source of the binding. `[secrets.default]` has a `store` and a `key` in which `${app}` and `${name}` stand for the application and the secret; the key must hold `${name}`, a file store's has no `/`, and the table is unset by default and applied on reload. A project's commands and services follow the application's bindings.
+  Under the daemon a binding is a store and key, found when the release is resolved (`app_settings::bind_secrets`) and recorded in the release's spec with what bound it, so a start reads the stores with no further lookup and `deploy`, `deploy --dry-run` and `release show` name each secret, its variables, the store and key and the source of the binding. `[secrets.default]` has a `store` and a `key`, a template of section 8.7 with a scope of its own (`Scope::SECRET_KEY`, ADR 0128): it takes `${app:name}`, the application, and `${secret:name}`, the secret, and `$$`, and any other reference, a mistyped one included, refuses the file when it is read. The other names of `${app:NAME}` are refused there, since a key is found before the release it is for exists. The key must hold `${secret:name}`, a file store's has no `/`, and the table is unset by default and applied on reload. A project's commands and services follow the application's bindings.
+
+  The application's settings cross the Admin API whole (issue 1244): `pb::AppSettings` carries the bindings as `secrets`, a map from the secret's name to a store and key, and the application's own client classes (section 4.14) as `client_classes`, each a JSON object with a table's keys, as `services` are carried. `GetApp` gives both, `SetAppSettings` takes both, a binding replacing the one of its name and the classes given replacing the ones set, and `unset` takes `secrets.NAME`, `secrets`, `client_class.NAME` and `client_class`. A change of the classes is published to the edge at once, as a change of the caps is. `muructl app set --secret NAME=STORE:KEY` sends a binding when NAME is a lower-case identifier with no `:file`, and otherwise the variable it always sent, which `bind_secrets` still takes as a binding when it has a secret's name.
+
+- **Values through the Admin API (issue 1228, ADR 0129).** A client that reaches a daemon only through the Admin API gives a secret its value with `SetSecret`, removes it with `RemoveSecret` and lists with `ListSecrets` (`secret_admin`). The rules:
+
+  - *What a call names.* A `oneof`: a store and a key, or an application and a secret by the name its project gives it. For the second the daemon finds the store and key as a deploy that gives no binding does (`app_settings::binding_of`: the application's binding, then `[secrets.default]`), so a client never learns the key layout. The application need not exist, so a value can be set before the first deploy.
+
+  - *What may be written.* Only a file store whose table has `writable = true`, which is false by default and refused on an env or exec store when the file is read. A store whose `path` is a directory another process fills is left unmarked and is only read.
+
+  - *Keys and values.* One helper in `secrets` checks a key (not empty, no `/`, no leading `.`) for every call, a removal included, since the daemon removes with its own rights and an unchecked key would reach files outside the store. A value is text with the ends of lines after it removed, not empty, without a NUL and at most `secrets::MAX_VALUE` (65536 bytes). It is written to a temporary file in the store's directory and renamed over the key.
+
+  - *No value leaves.* No call answers with a value, and none is written to an event, a log, the state store, an export or a dry run. `secret.set` and `secret.removed` name the store and the key, with the application and secret when the call named them.
+
+  - *The listing.* For a store: each key with a value, when it was last set (the file's modification time) and the secrets of applications that reach it, and each key a secret reaches that has no value. For an application: each of its secrets with its store and key. An application's secrets are those its serving release names (its newest when none serves), those its settings bind, and those whose key under the default has a value (`SecretDefault::secret_of` reads a key back as a name), so a secret set before any release names it is listed. An exec store's command is not run, so its keys have no `has_value`.
+
+  - *A bound key with no value refuses the deploy.* `Deploy` and `PlanDeploy` check each secret the release names against its store (`app_settings::unset_secrets`): a file store's key that is no file, an env store's variable the daemon lacks, or a store the daemon's file does not declare refuses the deploy and its dry run, naming every such secret with its variables, store and key. An exec store is not run until the release starts. An applied file's releases are not checked.
+
+  - *A changed value* reaches an application with a new release, as before: nothing starts a release's host again to read its secrets afresh.
+
+  - *`muructl secret`* goes through the API when a daemon is reached, an instance on another machine included, and works on the store's files with the same helper only when none runs, where `writable` is not consulted since nothing but the files' permissions stands between the user and them. `--app APP NAME` gives the application and secret form.
+
+  A secret the project does not name is not set this way, and the calls get a permission of their own with roles (issue 146).
 
 - **References in an operator's file.** A declared release's `env`, `[app.NAME.env]` and a node's service refer to a secret with a structured value naming the store and key, in the same style as every other setting:
 

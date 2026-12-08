@@ -53,7 +53,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | DrainRelease | POST /v1/apps/{app}/releases/{release}:drain | drain with timeouts |
 | RemoveRelease | DELETE /v1/apps/{app}/releases/{release} | remove one release, the protected ones of 9.1 refused, or say what it would free |
 | RemoveApp | DELETE /v1/apps/{app} | drain what runs and remove the application and its releases, refused while a route sends it traffic, or say what would go |
-| SetAppSettings | PATCH /v1/apps/{app}/settings | set and remove the application's own release settings, which the releases deployed after take (section 3.3, issue 899); creates the application; GetApp returns them |
+| SetAppSettings | PATCH /v1/apps/{app}/settings | set and remove the application's own release settings, which the releases deployed after take (section 3.3, issue 899); creates the application; GetApp returns them, the secret bindings and the application's own client classes among them (issue 1244) |
 | PruneReleases | POST /v1/apps/{app}/releases:prune | remove old releases by the rules of 9.1, of an application or of all, or list what would go |
 | SetScale | POST /v1/apps/{app}/releases/{release}:scale | sizes, bounds, temporary floors |
 | GetScaleStatus | GET /v1/apps/{app}/releases/{release}/scale | signals, decisions, churn |
@@ -71,6 +71,9 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PruneLogs | POST /v1/logs:prune | remove archives by count or age and, when asked, the logs and archives of releases and hosts that no longer exist, or list what would go |
 | TruncateLogs | POST /v1/logs:truncate | cut live logs to their newest bytes at a line boundary, or say what that would free; a running daemon holds the files against rotation while it does |
 | ListLogs | GET /v1/logs | each log with its size, archives and total, and whether its release or host still exists |
+| SetSecret | PUT /v1/secrets | set the value of a key of a writable file store, named by store and key or by application and secret; the value is text, not empty and at most 65536 bytes; answers with the key as ListSecrets gives it, never the value (section 10.8, issue 1228) |
+| RemoveSecret | DELETE /v1/secrets | remove the value of a key named the same way; the key is checked as for a write |
+| ListSecrets | GET /v1/secrets | the keys of a file store, or the secrets of an application, each with whether it has a value, when it was last set and the applications' secrets that reach it; never a value |
 | ListCertificates | GET /v1/certificates | the store's directory, its entries and the certificates hosts and listeners name by their files, each with its names, issuer, chain, validity, kind and what uses it |
 | PutCertificate | PUT /v1/certificates/{cert} | issue the entry for the names given, or store the chain and key given, checked to go together; `localhost` is refused; the edge is given the certificate when a host or listener names the entry |
 | RemoveCertificate | DELETE /v1/certificates/{cert} | remove the entry, refused while a host or listener names it |

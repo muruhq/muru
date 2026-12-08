@@ -33,7 +33,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `secrets` | table, {ref}`[secrets] <config-daemon-secrets>` |  | Secret stores. |
 | `shutdown` | table, {ref}`[shutdown] <config-daemon-shutdown>` |  | What SIGTERM means to the daemon, and how a shutdown runs. |
 | `tools` | table, {ref}`[tools] <config-daemon-tools>` |  | uv and interpreter installs. |
-| `vars` | table of strings |  | Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name. |
+| `vars` | table of strings |  | Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table, `${app:NAME}` the application that uses the value, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name. |
 
 (config-daemon-client-class)=
 ## `[[client_class]]`
@@ -372,7 +372,7 @@ The `[secrets.default]` table of the daemon's file: where a secret an applicatio
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `key` | string | required | The key in the store, in which `${app}` is the application's name and `${name}` the secret's: `${app}/${name}` is `shop/db_password`. |
+| `key` | string | required | The key in the store, a template in which `${app:name}` is the application's name, `${secret:name}` the secret's and `$$` a `$`: `${app:name}/${secret:name}` is `shop/db_password`. It must hold `${secret:name}`. |
 | `store` | string | required | The store, one of `[secrets.store.NAME]`. |
 
 (config-daemon-secrets-store-name)=
@@ -386,6 +386,7 @@ One `[secrets.store.NAME]` table.
 | `kind` | string | `""` | `file`, `env` or `exec`. |
 | `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. A relative path is taken from the file's directory. |
 | `timeout` | string | `"5s"` | For an exec store, how long the command may take. |
+| `writable` | boolean | `false` | For a file store, whether the daemon sets and removes its values for the clients of the Admin API, `muructl secret` among them. A store whose directory something else writes leaves it off. |
 
 (config-daemon-shutdown)=
 ## `[shutdown]`

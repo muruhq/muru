@@ -2228,8 +2228,11 @@ impl EnvValue {
 pub struct TemplateValue {
     /// The text, in which `${place:NAME}` is a place's absolute path,
     /// `${env:NAME}` is the value of another variable the process
-    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares
-    /// and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
+    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares,
+    /// `${app:NAME}` is the application the process belongs to
+    /// (`${app:name}`, `${app:release}`, `${app:revision}`, the commit
+    /// the release came from, empty when none is known, and
+    /// `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
     /// to a secret, is refused. A command's table takes `${input:NAME}`
     /// too, and a service's `${service:index}` and `${service:run_dir}`.
@@ -2491,27 +2494,68 @@ pub fn project_secrets(table: &ToolMuru) -> BTreeMap<String, Vec<String>> {
 pub struct SecretDefault {
     /// The store, one of `[secrets.store.NAME]`.
     pub store: String,
-    /// The key in the store, in which `${app}` is the application's name
-    /// and `${name}` the secret's: `${app}/${name}` is `shop/db_password`.
+    /// The key in the store, a template in which `${app:name}` is the
+    /// application's name, `${secret:name}` the secret's and `$$` a `$`:
+    /// `${app:name}/${secret:name}` is `shop/db_password`. It must hold
+    /// `${secret:name}`.
     pub key: String,
 }
 
 impl SecretDefault {
-    /// The key for the secret `name` of the application `app`.
-    pub fn key_for(&self, app: &str, name: &str) -> String {
-        self.key.replace("${app}", app).replace("${name}", name)
+    /// The key read as the template it is (issue 1245), which takes the
+    /// application's name and the secret's and nothing else.
+    fn template(&self) -> Result<templates::Template, String> {
+        templates::Template::read(
+            templates::Scope::SECRET_KEY,
+            "[secrets.default] key",
+            &self.key,
+        )
     }
 
-    /// Check the table: a store, and a key that names the secret.
+    /// The key for the secret `name` of the application `app`.
+    pub fn key_for(&self, app: &str, name: &str) -> Result<String, String> {
+        self.template()?.value(|part| match part {
+            templates::Part::App(_) => Ok(app.to_owned()),
+            templates::Part::Own(templates::Kind::Secret, _) => Ok(name.to_owned()),
+            _ => Err(format!(
+                "[secrets.default] key {:?} has a reference a key does not take",
+                self.key
+            )),
+        })
+    }
+
+    /// The secret of the application `app` whose key is `key`, when the
+    /// template makes that key for one: what a listing says of a value
+    /// no release names yet (issue 1228).
+    pub fn secret_of(&self, app: &str, key: &str) -> Option<String> {
+        // The mark stands where the secret's name goes. No key holds
+        // it, so the text either side of it is the template's own.
+
+        const MARK: &str = "\0";
+        let filled = self.key_for(app, MARK).ok()?;
+        let (before, after) = filled.split_once(MARK)?;
+        let name = key.strip_prefix(before)?.strip_suffix(after)?;
+
+        (check_secret_name(name).is_ok() && self.key_for(app, name).ok()?.as_str() == key)
+            .then(|| name.to_owned())
+    }
+
+    /// Check the table: a store, and a key that is a template of the
+    /// application's name and the secret's and that names the secret.
     pub fn check(&self) -> Result<(), String> {
         if self.store.is_empty() {
             return Err("[secrets.default] store names no store".to_owned());
         }
 
-        if !self.key.contains("${name}") {
+        let named = self
+            .template()?
+            .own()
+            .any(|(kind, _)| kind == templates::Kind::Secret);
+
+        if !named {
             return Err(
-                "[secrets.default] key needs ${name}, the secret's name, so that two secrets \
-                 are two keys"
+                "[secrets.default] key needs ${secret:name}, the secret's name, so that two \
+                 secrets are two keys"
                     .to_owned(),
             );
         }
@@ -2881,6 +2925,12 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]
     pub timeout: Option<String>,
+    /// For a file store, whether the daemon sets and removes its values
+    /// for the clients of the Admin API, `muructl secret` among them. A
+    /// store whose directory something else writes leaves it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub writable: bool,
 }
 
 /// The `[timeouts]` table of a release or a `[tool.muru]` table (section
@@ -6803,7 +6853,30 @@ pub fn check_node_service(table: &Service) -> Result<(), String> {
         }
     }
 
-    check_service(table)
+    check_service(table)?;
+
+    // Issue 1246: a node's service belongs to no application, so its
+    // templates name none.
+
+    let templated = table.env.iter().filter_map(|(name, value)| match value {
+        EnvValue::Template(value) => Some((format!("env {name}"), value.template.as_str())),
+        _ => None,
+    });
+    let texts = table
+        .texts()
+        .into_iter()
+        .map(|(key, _, text)| (key.to_owned(), text));
+
+    for (key, text) in templated.chain(texts) {
+        if let Some(name) = templates::app_in(text).first() {
+            return Err(format!(
+                "{key}: {text:?} has ${{app:{name}}}, which belongs in a template that is filled \
+                 for one application; a node's service belongs to none"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Check a project's service, `[tool.muru.services.NAME]` or a declared
@@ -7972,7 +8045,9 @@ pub struct App {
     /// name, for every release of it, each in place of the one the
     /// project's `[tool.muru.vars]` declares: text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`. Over the daemon's own `[vars]`.
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`. Over the daemon's own
+    /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Environment variables every release deployed after this is
@@ -8444,8 +8519,10 @@ pub struct Document {
     /// Named values every application on the node may use, by name,
     /// from the daemon's own file: text in which `${var:NAME}` is
     /// another value of the table, `${place:NAME}` the absolute path of
-    /// a place of the `[places]` table and `$$` a `$`. An application's
-    /// own `[app.NAME.vars]` replaces one of the same name.
+    /// a place of the `[places]` table, `${app:NAME}` the application
+    /// that uses the value, by `name`, `release`, `revision` or
+    /// `deployment`, and `$$` a `$`. An application's own
+    /// `[app.NAME.vars]` replaces one of the same name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
@@ -9137,8 +9214,9 @@ pub struct RunSettings {
     /// The values of the project's named values for every checkout's
     /// run, by name, each in place of the one `[tool.muru.vars]`
     /// declares: text in which `${place:NAME}` is a place's absolute
-    /// path, `${var:NAME}` another named value and `$$` a `$`. A key of
-    /// the project's own run table; in muru.local.toml the table is
+    /// path, `${var:NAME}` another named value, `${app:NAME}` the
+    /// application, by `name`, `release`, `revision` or `deployment`,
+    /// and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is
     /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
@@ -9506,7 +9584,8 @@ pub struct ServeSettings {
     /// The values of the project's named values in the container, by
     /// name, each in place of the one `[tool.muru.vars]` declares: text
     /// in which `${place:NAME}` is a place's absolute path,
-    /// `${var:NAME}` another named value and `$$` a `$`.
+    /// `${var:NAME}` another named value, `${app:NAME}` the application,
+    /// by `name`, `release`, `revision` or `deployment`, and `$$` a `$`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Start the application's host, workers, commands and services from
@@ -9809,7 +9888,9 @@ pub struct ToolMuru {
     /// every argument of a command's `run`, a service's `command` and a
     /// managed server's `command`. A value is text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`, a table with `default`, or `{}` for a
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`, a table with
+    /// `default`, or `{}` for a
     /// value every way of running must set. A named value is given to no
     /// process as a variable, and holds no secret.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -12983,6 +13064,71 @@ mod service_tests {
     }
 
     #[test]
+    fn the_secret_defaults_key_is_a_template_that_names_the_secret() {
+        let default = |key: &str| super::SecretDefault {
+            store: "local".to_owned(),
+            key: key.to_owned(),
+        };
+
+        let keyed = default("${app:name}.${secret:name}");
+        assert_eq!(keyed.check(), Ok(()));
+        assert_eq!(
+            keyed.key_for("shop", "db_password").unwrap(),
+            "shop.db_password"
+        );
+        assert_eq!(
+            default("prod/$$/${secret:name}")
+                .key_for("shop", "api_key")
+                .unwrap(),
+            "prod/$/api_key"
+        );
+
+        // The key names the secret, so that two secrets are two keys,
+        // and is refused as a template is: the form it once had is no
+        // reference.
+
+        assert_eq!(
+            default("${app:name}").check().unwrap_err(),
+            "[secrets.default] key needs ${secret:name}, the secret's name, so that two secrets \
+             are two keys"
+        );
+        assert_eq!(
+            default("${app}.${name}").check().unwrap_err(),
+            "[secrets.default] key \"${app}.${name}\" has ${app}, which is not ${app:name}, at \
+             character 1"
+        );
+        assert!(
+            default("${ap}.${secret:name}")
+                .key_for("shop", "x")
+                .is_err()
+        );
+
+        // Issue 1228: a key is read back as the secret it is for.
+
+        assert_eq!(
+            keyed.secret_of("shop", "shop.db_password").as_deref(),
+            Some("db_password")
+        );
+        assert_eq!(keyed.secret_of("blog", "shop.db_password"), None);
+        assert_eq!(keyed.secret_of("shop", "shop.Not-A-Name"), None);
+        assert_eq!(
+            default("${secret:name}-of-${app:name}")
+                .secret_of("shop", "api_key-of-shop")
+                .as_deref(),
+            Some("api_key")
+        );
+        assert_eq!(
+            super::SecretDefault {
+                store: String::new(),
+                key: "${secret:name}".to_owned(),
+            }
+            .check()
+            .unwrap_err(),
+            "[secrets.default] store names no store"
+        );
+    }
+
+    #[test]
     fn a_service_table_is_read_and_checked() {
         let document: Document = toml::from_str(
             "[service.redis]\ndescription = 'Cache'\n\
@@ -13210,6 +13356,20 @@ mod service_tests {
             check_node_service(&project.services["litestream"])
                 .unwrap_err()
                 .starts_with("required is for a service a project declares")
+        );
+
+        // Issue 1246: a project's service names its application in a
+        // template, and a node's, which belongs to none, does not.
+
+        let named = service(
+            "command = ['x', '--name', '${app:name}']\n\
+             env.RELEASE = { template = '${app:release}' }\n",
+        );
+        assert_eq!(check_project_service(&named), Ok(()));
+        assert_eq!(
+            check_node_service(&named).unwrap_err(),
+            "env RELEASE: \"${app:release}\" has ${app:release}, which belongs in a template \
+             that is filled for one application; a node's service belongs to none"
         );
 
         // A project's service runs as its application, inside its source.

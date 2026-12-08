@@ -454,7 +454,7 @@ pub fn reached_instance() -> Option<&'static str> {
 /// nowhere else. Each refuses an instance that is not on this machine,
 /// through [`require_local`]; every other command goes through the admin
 /// API and works on any endpoint.
-pub const LOCAL_ONLY: [&str; 9] = [
+pub const LOCAL_ONLY: [&str; 8] = [
     "open",
     "instance prune",
     "instance list --orphans and --ports",
@@ -462,7 +462,6 @@ pub const LOCAL_ONLY: [&str; 9] = [
     "daemon run",
     "the logs commands on files",
     "cache",
-    "secret",
     "cert",
 ];
 
@@ -474,21 +473,24 @@ pub fn require_local(what: &str, name: Option<&str>) -> anyhow::Result<()> {
         "{what} is not marked local-only"
     );
 
-    let Some(name) = name else {
-        return Ok(());
-    };
-
-    let defined = [false, true]
-        .map(muru_controller::locations::caller_config_area)
-        .iter()
-        .find_map(|area| muru_controller::catalogue::find(area, name));
-
-    match defined {
-        Some(definition) if !definition.is_local() => anyhow::bail!(
+    match name {
+        Some(name) if is_remote(Some(name)) => anyhow::bail!(
             "instance {name} is not on this machine; {what} works only on local instances"
         ),
         _ => Ok(()),
     }
+}
+
+/// Whether `name` names an instance that is defined and is not on this
+/// machine, which only its Admin API reaches.
+fn is_remote(name: Option<&str>) -> bool {
+    name.is_some_and(|name| {
+        [false, true]
+            .map(muru_controller::locations::caller_config_area)
+            .iter()
+            .find_map(|area| muru_controller::catalogue::find(area, name))
+            .is_some_and(|definition| !definition.is_local())
+    })
 }
 
 /// The endpoint of the instance `name` names: the default daemons by
@@ -6143,149 +6145,386 @@ pub async fn cert(command: CertCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The secret subcommands (section 10.8): the file stores the daemon's
-/// configuration declares, managed without the daemon.
+/// The secret subcommands (section 10.8, issue 1228): the values of
+/// the file stores the daemon's configuration declares, through the
+/// daemon when one runs and in the store's files when none does.
 #[derive(Subcommand)]
 pub enum SecretCommand {
-    /// Store a value read from standard input under a key.
+    /// Store a value read from standard input under a key of a file
+    /// store, or with --app as an application's secret.
     Set {
-        /// The file store, as [secrets.store.NAME] names it.
-        store: String,
+        /// The file store, as [secrets.store.NAME] names it, and the
+        /// key; with --app, the secret's name alone.
+        #[arg(required = true, num_args = 1..=2, value_name = "STORE KEY | NAME")]
+        names: Vec<String>,
 
-        /// The key.
-        key: String,
+        /// The application whose secret NAME is: the daemon finds the
+        /// store and key as a deploy would.
+        #[arg(long, value_name = "APP")]
+        app: Option<String>,
 
         #[command(flatten)]
-        locations: LocationArgs,
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
     },
 
-    /// List the keys of a file store; values are never shown.
+    /// List the keys of a file store, or with --app an application's
+    /// secrets, each with when it was set and what reads it; values
+    /// are never shown.
     List {
         /// The file store.
-        store: String,
+        #[arg(required_unless_present = "app", conflicts_with = "app")]
+        store: Option<String>,
+
+        /// The application whose secrets to list.
+        #[arg(long, value_name = "APP")]
+        app: Option<String>,
 
         #[command(flatten)]
-        locations: LocationArgs,
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
 
         #[command(flatten)]
         output: JsonArgs,
     },
 
-    /// Remove a key from a file store.
+    /// Remove a key from a file store, or with --app an application's
+    /// secret.
     Remove {
-        /// The file store.
-        store: String,
+        /// The file store and the key; with --app, the secret's name
+        /// alone.
+        #[arg(required = true, num_args = 1..=2, value_name = "STORE KEY | NAME")]
+        names: Vec<String>,
 
-        /// The key.
-        key: String,
+        /// The application whose secret NAME is.
+        #[arg(long, value_name = "APP")]
+        app: Option<String>,
 
         #[command(flatten)]
-        locations: LocationArgs,
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        files: DaemonFileArgs,
     },
 }
 
-/// Manage a file secret store.
-pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
-    let (store, locations) = match &command {
-        SecretCommand::Set {
-            store, locations, ..
-        }
-        | SecretCommand::List {
-            store, locations, ..
-        }
-        | SecretCommand::Remove {
-            store, locations, ..
-        } => (store.clone(), locations.resolve()?),
-    };
+/// What `muructl secret set` and `remove` name: a store and a key, or
+/// with `--app` a secret of an application.
+enum SecretTarget {
+    Stored(pb::SecretRef),
+    Named(pb::NamedSecret),
+}
 
-    require_local("secret", locations.instance.as_deref())?;
+impl SecretTarget {
+    fn of(names: &[String], app: Option<&str>) -> anyhow::Result<Self> {
+        match (app, names) {
+            (Some(app), [secret]) => Ok(Self::Named(pb::NamedSecret {
+                app: app.to_owned(),
+                secret: secret.clone(),
+            })),
+            (Some(_), _) => anyhow::bail!("with --app, give the secret's name alone"),
+            (None, [store, key]) => {
+                // The key is checked before standard input is read, so
+                // a mistyped one does not wait for a value.
 
+                muru_controller::secrets::check_key(key)?;
+                Ok(Self::Stored(pb::SecretRef {
+                    store: store.clone(),
+                    key: key.clone(),
+                }))
+            }
+            (None, _) => {
+                anyhow::bail!("give a store and a key, or --app APP and the secret's name")
+            }
+        }
+    }
+}
+
+/// How the secret commands reach a store: through the daemon when one
+/// runs, which is the only way to an instance on another machine, and
+/// in the store's files when none does.
+enum SecretWay {
+    Daemon(Box<muru_proto::admin::v1::admin_client::AdminClient<tonic::transport::Channel>>),
+    Files(Box<Locations>),
+}
+
+async fn secret_way(socket: &SocketArgs, files: &DaemonFileArgs) -> anyhow::Result<SecretWay> {
+    let locations = daemon_locations(socket, files);
+
+    if is_remote(locations.instance.as_deref()) {
+        let client = client::connect(&socket.endpoint()?).await?;
+        return Ok(SecretWay::Daemon(Box::new(client)));
+    }
+
+    let path = socket
+        .given_socket()
+        .unwrap_or_else(|| locations.admin_socket());
+
+    if !no_daemon(socket, &path) {
+        let client = client::connect(&client::Endpoint::unix(&path)).await?;
+        return Ok(SecretWay::Daemon(Box::new(client)));
+    }
+
+    Ok(SecretWay::Files(Box::new(locations)))
+}
+
+/// The file store `store` of the daemon's file, for writing it with no
+/// daemon running: its directory and whether its table marks it
+/// writable.
+fn secret_store_files(
+    locations: &Locations,
+    store: &str,
+) -> anyhow::Result<muru_controller::secrets::Store> {
     let document = read_config(&locations.config.path)?;
     let stores = muru_controller::secrets::Store::from_document(
         &document,
         &locations.state.path.join("secrets"),
     )?;
 
-    let directory = match stores.iter().find(|candidate| candidate.name == store) {
-        Some(muru_controller::secrets::Store {
-            kind: muru_controller::secrets::Kind::File(directory),
-            ..
-        }) => directory.clone(),
+    match stores.into_iter().find(|candidate| candidate.name == store) {
+        Some(found) if found.directory().is_some() => Ok(found),
         Some(_) => anyhow::bail!("secret store {store} is not a file store"),
         None => anyhow::bail!(
             "no secret store named {store} in {}",
             locations.config.path.display()
         ),
+    }
+}
+
+/// A store and key given with no daemon running, where nothing finds
+/// an application's binding.
+fn stored_target(target: SecretTarget) -> anyhow::Result<pb::SecretRef> {
+    match target {
+        SecretTarget::Stored(stored) => Ok(stored),
+        SecretTarget::Named(named) => anyhow::bail!(
+            "no daemon is running to find where {}'s {} is kept: start it, or give the store \
+             and the key",
+            named.app,
+            named.secret
+        ),
+    }
+}
+
+/// The value standard input gives, which is never echoed or shown.
+fn secret_value() -> anyhow::Result<String> {
+    let mut value = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)
+        .context("reading the value from standard input")?;
+    muru_controller::secrets::check_value(&value)
+        .map_err(|error| anyhow::anyhow!("{error}: give the value on standard input"))?;
+    Ok(value)
+}
+
+/// One line of a listing: the key, whether and when it was set, and
+/// the applications' secrets that read it.
+fn secret_line(secret: &pb::Secret, of_app: bool) -> String {
+    let state = match (secret.has_value, secret.set_unix_ms) {
+        (Some(true), Some(at)) => format!("set {}", format_time(at)),
+        (Some(true), None) => "set".to_owned(),
+        (Some(false), _) => "not set".to_owned(),
+        (None, _) => "read when a release starts".to_owned(),
     };
 
-    match command {
-        SecretCommand::Set { key, .. } => {
-            anyhow::ensure!(
-                !key.is_empty() && !key.contains('/') && !key.starts_with('.'),
-                "{key:?} is not a valid key"
-            );
-            let mut value = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)
-                .context("reading the value from standard input")?;
-            let value = value.trim_end_matches(['\n', '\r']);
-            anyhow::ensure!(!value.is_empty(), "no value was given on standard input");
-            std::fs::create_dir_all(&directory)
-                .with_context(|| format!("creating {}", directory.display()))?;
-            std::fs::set_permissions(
-                &directory,
-                std::os::unix::fs::PermissionsExt::from_mode(0o700),
-            )?;
-            let path = directory.join(&key);
-            let _ = std::fs::remove_file(&path);
-            {
-                use std::io::Write as _;
-                use std::os::unix::fs::OpenOptionsExt as _;
+    let uses = secret
+        .uses
+        .iter()
+        .map(|used| {
+            let variables = if used.variables.is_empty() {
+                "no release names it".to_owned()
+            } else {
+                used.variables.join(", ")
+            };
 
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                file.write_all(value.as_bytes())?;
+            if of_app {
+                format!("{} ({variables}), bound by {}", used.secret, used.from)
+            } else {
+                format!("{}'s {} ({variables})", used.app, used.secret)
             }
-            println!("muru: secret {store}/{key} set");
-        }
-        SecretCommand::List { output, .. } => {
-            let mut keys: Vec<String> = match std::fs::read_dir(&directory) {
-                Ok(entries) => entries
-                    .flatten()
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|name| !name.starts_with('.'))
-                    .collect(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => {
-                    return Err(error).context(format!("reading {}", directory.display()));
+        })
+        .collect::<Vec<_>>();
+
+    if of_app {
+        return format!(
+            "{}: {}:{}, {state}",
+            uses.join("; "),
+            secret.store,
+            secret.key
+        );
+    }
+
+    if uses.is_empty() {
+        format!("{}: {state}", secret.key)
+    } else {
+        format!("{}: {}; {state}", secret.key, uses.join("; "))
+    }
+}
+
+/// Manage a file secret store.
+pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
+    match command {
+        SecretCommand::Set {
+            names,
+            app,
+            socket,
+            files,
+        } => {
+            let target = SecretTarget::of(&names, app.as_deref())?;
+
+            let answer = match secret_way(&socket, &files).await? {
+                SecretWay::Daemon(mut client) => {
+                    use pb::set_secret_request::Target;
+
+                    client
+                        .set_secret(pb::SetSecretRequest {
+                            target: Some(match target {
+                                SecretTarget::Stored(stored) => Target::Stored(stored),
+                                SecretTarget::Named(named) => Target::Named(named),
+                            }),
+                            value: secret_value()?,
+                        })
+                        .await
+                        .map_err(explain)?
+                        .into_inner()
+                }
+                SecretWay::Files(locations) => {
+                    let stored = stored_target(target)?;
+                    let store = secret_store_files(&locations, &stored.store)?;
+                    let directory = store.directory().expect("a file store");
+
+                    muru_controller::secrets::set_value(
+                        directory,
+                        &stored.key,
+                        &secret_value()?,
+                    )
+                    .with_context(|| {
+                        format!("setting secret {}/{}", stored.store, stored.key)
+                    })?;
+
+                    pb::Secret {
+                        store: stored.store,
+                        key: stored.key,
+                        ..Default::default()
+                    }
                 }
             };
 
-            keys.sort();
+            println!("muru: secret {}/{} set", answer.store, answer.key);
+        }
+        SecretCommand::List {
+            store,
+            app,
+            socket,
+            files,
+            output,
+        } => {
+            let answer = match secret_way(&socket, &files).await? {
+                SecretWay::Daemon(mut client) => {
+                    use pb::list_secrets_request::Scope;
 
-            // The store is read here rather than asked of the daemon, so
-            // its JSON is the store's name and keys.
+                    client
+                        .list_secrets(pb::ListSecretsRequest {
+                            scope: Some(match (&store, &app) {
+                                (_, Some(app)) => Scope::App(app.clone()),
+                                (store, None) => Scope::Store(store.clone().unwrap_or_default()),
+                            }),
+                        })
+                        .await
+                        .map_err(explain)?
+                        .into_inner()
+                }
+                SecretWay::Files(locations) => {
+                    let Some(store) = &store else {
+                        anyhow::bail!(
+                            "no daemon is running to say which secrets {} has: start it, or \
+                             name a store",
+                            app.unwrap_or_default()
+                        );
+                    };
+
+                    // With no daemon the store's files are all there is
+                    // to read: the keys, and when each was set.
+
+                    let found = secret_store_files(&locations, store)?;
+                    let directory = found.directory().expect("a file store");
+
+                    pb::ListSecretsResponse {
+                        secrets: muru_controller::secrets::list_values(directory)?
+                            .into_iter()
+                            .map(|(key, set)| pb::Secret {
+                                store: store.clone(),
+                                key,
+                                has_value: Some(true),
+                                set_unix_ms: Some(set),
+                                uses: Vec::new(),
+                                writable: found.writable,
+                            })
+                            .collect(),
+                    }
+                }
+            };
 
             if output.json {
-                return print_answer(&serde_json::json!({ "store": store, "keys": keys }));
+                return print_answer(&answer);
             }
 
-            if keys.is_empty() {
-                println!("no secrets in {store}");
+            if answer.secrets.is_empty() {
+                match (&store, &app) {
+                    (_, Some(app)) => println!("{app} has no secrets"),
+                    (store, None) => {
+                        println!("no secrets in {}", store.as_deref().unwrap_or_default());
+                    }
+                }
             }
 
-            for key in keys {
-                println!("{key}");
+            for secret in &answer.secrets {
+                println!("{}", secret_line(secret, app.is_some()));
             }
         }
-        SecretCommand::Remove { key, .. } => {
-            let path = directory.join(&key);
-            std::fs::remove_file(&path)
-                .with_context(|| format!("secret {store}/{key} does not exist"))?;
-            println!("muru: secret {store}/{key} removed");
+        SecretCommand::Remove {
+            names,
+            app,
+            socket,
+            files,
+        } => {
+            let target = SecretTarget::of(&names, app.as_deref())?;
+
+            let answer = match secret_way(&socket, &files).await? {
+                SecretWay::Daemon(mut client) => {
+                    use pb::remove_secret_request::Target;
+
+                    client
+                        .remove_secret(pb::RemoveSecretRequest {
+                            target: Some(match target {
+                                SecretTarget::Stored(stored) => Target::Stored(stored),
+                                SecretTarget::Named(named) => Target::Named(named),
+                            }),
+                        })
+                        .await
+                        .map_err(explain)?
+                        .into_inner()
+                }
+                SecretWay::Files(locations) => {
+                    let stored = stored_target(target)?;
+                    let store = secret_store_files(&locations, &stored.store)?;
+                    let directory = store.directory().expect("a file store");
+
+                    muru_controller::secrets::remove_value(directory, &stored.key).with_context(
+                        || format!("removing secret {}/{}", stored.store, stored.key),
+                    )?;
+
+                    pb::Secret {
+                        store: stored.store,
+                        key: stored.key,
+                        ..Default::default()
+                    }
+                }
+            };
+
+            println!("muru: secret {}/{} removed", answer.store, answer.key);
         }
     }
 
@@ -6765,6 +7004,10 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
     for note in &release.deploy_notes {
         eprintln!("muru: note: {note}");
+    }
+
+    if !release.revision_note.is_empty() {
+        eprintln!("muru: note: {}", release.revision_note);
     }
 
     if !release.deployment.is_empty() {
@@ -8436,9 +8679,11 @@ pub struct AppSetArgs {
     #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env_setting)]
     env: Vec<(String, String)>,
 
-    /// A secret as NAME=STORE:KEY, delivered as the variable, or
-    /// NAME=STORE:KEY:file for a file named by NAME_FILE; the reference is
-    /// kept, never the value. Repeatable.
+    /// Where a secret the project names is kept, as NAME=STORE:KEY with
+    /// the secret's name in lower case; or a variable that takes a
+    /// store's value, as VARIABLE=STORE:KEY, or VARIABLE=STORE:KEY:file
+    /// for a file named by VARIABLE_FILE. The reference is kept, never
+    /// the value. Repeatable.
     #[arg(long = "secret", value_name = "NAME=STORE:KEY[:file]", value_parser = parse_secret_setting)]
     secrets: Vec<(String, String, String, bool)>,
 
@@ -8504,18 +8749,31 @@ impl AppSetArgs {
                     value: value.clone(),
                     ..Default::default()
                 })
-                .chain(
-                    self.secrets
-                        .iter()
-                        .map(|(name, store, key, as_file)| pb::EnvEntry {
-                            name: name.clone(),
-                            secret_store: store.clone(),
-                            secret_key: key.clone(),
-                            as_file: *as_file,
-                            ..Default::default()
-                        }),
-                )
+                .chain(self.secrets.iter().filter(|secret| !binds(secret)).map(
+                    |(name, store, key, as_file)| pb::EnvEntry {
+                        name: name.clone(),
+                        secret_store: store.clone(),
+                        secret_key: key.clone(),
+                        as_file: *as_file,
+                        ..Default::default()
+                    },
+                ))
                 .collect(),
+            secrets: self
+                .secrets
+                .iter()
+                .filter(|secret| binds(secret))
+                .map(|(name, store, key, _)| {
+                    (
+                        name.clone(),
+                        pb::SecretRef {
+                            store: store.clone(),
+                            key: key.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            client_classes: Vec::new(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -8701,6 +8959,15 @@ fn service_settings(
         .into_iter()
         .map(|(service, table)| (service, serde_json::Value::Object(table).to_string()))
         .collect()
+}
+
+/// Whether a `--secret NAME=STORE:KEY` of `muructl app set` binds a
+/// secret the project names, rather than giving a variable a store's
+/// value (issue 1244): NAME is written as a secret's name is, in lower
+/// case, and no delivery is asked, since the project says how a secret
+/// it names is delivered.
+fn binds((name, _, _, as_file): &(String, String, String, bool)) -> bool {
+    !as_file && muru_config::check_secret_name(name).is_ok()
 }
 
 /// Set an application's release settings.
@@ -10877,6 +11144,13 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         for line in &release.secrets {
             println!("  {line}");
         }
+    }
+
+    // What the release's templates name of its application: a revision
+    // they name and it does not have is said.
+
+    if !release.revision_note.is_empty() {
+        println!("{}", release.revision_note);
     }
 
     // Section 4.6: each limit the release asks for that a cap lowers

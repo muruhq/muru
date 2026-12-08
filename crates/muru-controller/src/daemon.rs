@@ -1222,6 +1222,54 @@ pub async fn processes(
     )
 }
 
+impl Info {
+    /// The deployment that owns the application `app` (issue 1246):
+    /// the one a deploy or an apply under way places it in, else the
+    /// one the store has (`deployments::of_app`).
+    pub fn deployment_of(&self, store: &Store, app: &str) -> String {
+        let placing = self.placing.read().expect("placing poisoned");
+
+        match placing.get(app) {
+            Some(deployment) => deployment.clone(),
+            None => crate::deployments::of_app(store, app),
+        }
+    }
+
+    /// Say which deployment each of `apps` is being placed in, until
+    /// what is answered is dropped, by when the store has it.
+    pub fn place(self: &Arc<Self>, apps: impl IntoIterator<Item = (String, String)>) -> Placed {
+        let mut placing = self.placing.write().expect("placing poisoned");
+        let mut placed = Vec::new();
+
+        for (app, deployment) in apps {
+            placing.insert(app.clone(), deployment);
+            placed.push(app);
+        }
+
+        Placed {
+            info: Arc::clone(self),
+            apps: placed,
+        }
+    }
+}
+
+/// The applications a deploy or an apply is placing in a deployment
+/// (`Info::place`), which are no longer when this is dropped.
+pub struct Placed {
+    info: Arc<Info>,
+    apps: Vec<String>,
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        let mut placing = self.info.placing.write().expect("placing poisoned");
+
+        for app in &self.apps {
+            placing.remove(app);
+        }
+    }
+}
+
 /// Facts about the running daemon, for status.
 pub struct Info {
     /// Where everything lives.
@@ -1300,6 +1348,11 @@ pub struct Info {
     /// 1042), the `[places]` and `[vars]` tables of the daemon's file,
     /// as a reload may change them.
     pub shared: std::sync::RwLock<crate::places::Shared>,
+    /// The deployment a deploy or an apply under way places each
+    /// application in (issue 1246), from before its release starts
+    /// until the store has it: what `${app:deployment}` stands for in
+    /// the templates of a release that starts meanwhile.
+    pub placing: std::sync::RwLock<BTreeMap<String, String>>,
     /// The service user (ADR 0026), when this daemon is root, for what a
     /// deploy's plan says a release would run as.
     pub service: Option<crate::host::Identity>,
@@ -2678,6 +2731,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
     provisioning.set_secret_default(settings.secret_default.clone());
+    provisioning.set_secret_stores(settings.secrets.clone());
 
     // Section 4.3: the certificate store, and the listeners' own
     // certificates, which name files or entries of it.
@@ -2816,6 +2870,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         live: std::sync::Mutex::new(HashMap::new()),
         no_host: std::sync::Mutex::new(String::new()),
         pass_env: std::sync::RwLock::new(settings.pass_env.clone()),
+        placing: std::sync::RwLock::new(BTreeMap::new()),
         shared: std::sync::RwLock::new(crate::places::Shared {
             places: settings.places.clone(),
             vars: settings.vars.clone(),
@@ -5284,6 +5339,9 @@ impl Daemon {
 
         if settings.secrets != self.secrets {
             self.secrets = settings.secrets;
+            self.info
+                .provisioning
+                .set_secret_stores(self.secrets.clone());
             let names: Vec<&str> = self
                 .secrets
                 .iter()
@@ -9587,9 +9645,10 @@ impl Daemon {
         spec: &ReleaseSpec,
         identity: Option<crate::host::Identity>,
     ) -> crate::places::Places {
-        crate::places::release_places(
+        crate::places::release_places_of(
             &self.locations.state.path,
-            &self.store,
+            self.store.app(app).ok(),
+            &self.info.deployment_of(&self.store, app),
             &self.info.shared.read().expect("shared poisoned"),
             app,
             id,

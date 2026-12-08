@@ -165,7 +165,7 @@ def test_a_run_sets_the_projects_vars_and_its_templates_take_them(tmp_path: Path
     unused = 'var "brokr" is set but nothing declares or uses it; did you mean "broker"?'
     assert unused in said, said
     said = refused_run(project, "--var", "broker=${env:BROKER}")
-    assert "which is neither ${place:NAME} nor ${var:NAME}" in said, said
+    assert "which is none of ${place:NAME}, ${var:NAME} and ${app:NAME}" in said, said
 
     write_project(project, env='LEVEL = { template = "${var:queu}" }\n')
     said = refused_run(project, "--var", "broker=redis://flag")

@@ -48,7 +48,9 @@ pub fn check_name(name: &str) -> Result<(), String> {
 #[serde(untagged)]
 pub enum Declaration {
     /// The value: text in which `${place:NAME}` is a place's absolute
-    /// path, `${var:NAME}` is another var and `$$` is a `$`.
+    /// path, `${var:NAME}` is another var, `${app:NAME}` is the
+    /// application, by `name`, `release`, `revision` or `deployment`,
+    /// and `$$` is a `$`.
     Value(String),
     /// The table form.
     Table(DeclarationTable),
@@ -59,7 +61,9 @@ pub enum Declaration {
 #[serde(deny_unknown_fields)]
 pub struct DeclarationTable {
     /// The value: text in which `${place:NAME}` is a place's absolute
-    /// path, `${var:NAME}` is another var and `$$` is a `$`. With none,
+    /// path, `${var:NAME}` is another var, `${app:NAME}` is the
+    /// application, by `name`, `release`, `revision` or `deployment`,
+    /// and `$$` is a `$`. With none,
     /// the var must be set where the project runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
@@ -194,21 +198,56 @@ impl crate::named::Kind for VarKind<'_> {
             ));
         };
 
-        read(name, text)?.value(|part| match part {
-            Part::Place(place) => (self.place)(name, &crate::places::env_place_reference(place))
-                .map_err(|error| format!("var {name}: {error}")),
-            Part::Var(var) => other(var),
-            Part::Text(_) | Part::Env(_) | Part::Own(..) => Err(format!(
-                "{} {text:?} has a reference a var does not take",
-                subject(name)
-            )),
-        })
+        // What the var names of its application is left as written, to
+        // be filled where the var is used (`fill`), so text and a
+        // place's path are written as a template gives them.
+
+        let mut value = String::new();
+
+        for part in read(name, text)?.parts() {
+            match part {
+                Part::Text(text) => value.push_str(&crate::templates::literal(text)),
+                Part::Place(place) => {
+                    let path = (self.place)(name, &crate::places::env_place_reference(place))
+                        .map_err(|error| format!("var {name}: {error}"))?;
+                    value.push_str(&crate::templates::literal(&path));
+                }
+                Part::Var(var) => value.push_str(&other(var)?),
+                Part::App(app) => value.push_str(&format!("${{app:{app}}}")),
+                Part::Env(_) | Part::Own(..) => {
+                    return Err(format!(
+                        "{} {text:?} has a reference a var does not take",
+                        subject(name)
+                    ));
+                }
+            }
+        }
+
+        Ok(value)
     }
+}
+
+/// The value of the var `name` for one application (issue 1246): what
+/// `resolve` left of it, with each `${app:NAME}` filled from `app`. With
+/// no application, a var that names one has no value.
+pub fn fill(
+    name: &str,
+    resolved: &str,
+    app: Option<&crate::templates::App>,
+) -> Result<String, String> {
+    Template::read(Scope::APP, &subject(name), resolved)?.value(|part| match (part, app) {
+        (Part::App(of), Some(app)) => Ok(app.value(of).unwrap_or_default().to_owned()),
+        _ => Err(format!(
+            "var {name} names its application, and no application is known here"
+        )),
+    })
 }
 
 /// Resolve the vars of one release (issue 1042): what is set replaces
 /// the declared values, then each var resolves what it refers to, in
-/// any order, to text. `place` gives a place's absolute path for the
+/// any order, to text in which a `$` is written `$$` and what the var
+/// names of its application is still `${app:NAME}`: `fill` gives the
+/// value for one application. `place` gives a place's absolute path for the
 /// var that names it and its reference, and `how` says where a var with
 /// no value is set, given its name. Refused, saying which var and why: one with no value, a
 /// reference to a var or a place that is not there, a cycle and, when
@@ -329,7 +368,11 @@ mod tests {
 
         for (name, value, why) in [
             ("Queue", "x", "a var's name is lower-case letters"),
-            ("x", "${env:HOME}", "neither ${place:NAME} nor ${var:NAME}"),
+            (
+                "x",
+                "${env:HOME}",
+                "none of ${place:NAME}, ${var:NAME} and ${app:NAME}",
+            ),
             ("x", "${input:day}", "which belongs in the run and env"),
             ("x", "${service:index}", "which belongs in a service's"),
             ("x", "cost $5", "begins no reference"),
@@ -353,13 +396,36 @@ mod tests {
             ("workers_dir", Some("${place:data}/workers/${var:queue}")),
             ("price", Some("$$5")),
             ("empty", Some("")),
+            ("prefix", Some("${app:name}:${var:price}:${app:release}")),
         ]);
         let values = resolved(&declared, &Settings::new(), &[]).unwrap();
 
         assert_eq!(values["error_queue"], "shop-default-errors");
         assert_eq!(values["workers_dir"], "/places/data/workers/shop-default");
-        assert_eq!(values["price"], "$5");
         assert_eq!(values["empty"], "");
+
+        // What is resolved is text in which a dollar sign is still
+        // doubled and the application still a reference (issue 1246):
+        // filling it for one application gives the value, and a var
+        // that names its application has none where there is none.
+
+        assert_eq!(values["price"], "$$5");
+        assert_eq!(fill("price", &values["price"], None).unwrap(), "$5");
+        assert_eq!(values["prefix"], "${app:name}:$$5:${app:release}");
+
+        let app = crate::templates::App {
+            name: "shop".to_owned(),
+            release: "r3".to_owned(),
+            ..crate::templates::App::default()
+        };
+        assert_eq!(
+            fill("prefix", &values["prefix"], Some(&app)).unwrap(),
+            "shop:$5:r3"
+        );
+        assert_eq!(
+            fill("prefix", &values["prefix"], None).unwrap_err(),
+            "var prefix names its application, and no application is known here"
+        );
 
         // The places the values in force name, of the vars the release
         // reaches.
@@ -439,8 +505,8 @@ mod tests {
 
         assert_eq!(
             settings(&[("--var", &[("queue", "${env:Q}")])]).unwrap_err(),
-            "--var: var queue: the value \"${env:Q}\" has ${env:Q}, which is neither \
-             ${place:NAME} nor ${var:NAME}, at character 1"
+            "--var: var queue: the value \"${env:Q}\" has ${env:Q}, which is none of \
+             ${place:NAME}, ${var:NAME} and ${app:NAME}, at character 1"
         );
         assert!(
             settings(&[("MURU_SERVE_VAR_NAME", &[("2x", "v")])])

@@ -238,7 +238,9 @@ def test_a_serve_binds_a_secret_to_a_variable_or_a_mounted_file(tmp_path: Path) 
 def test_a_daemon_binds_each_applications_secrets_to_its_stores(tmp_path: Path) -> None:
     # Two projects name one secret, and each reads its own key.
 
-    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
+    daemon = start_daemon(
+        tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n"
+    )
     python = ["--python", sys.executable]
     shop = write_project(tmp_path / "shop")
     blog = write_project(tmp_path / "blog", name="blog")
@@ -293,11 +295,30 @@ app = 'blog'
         # The daemon's default keeps each application's secrets apart, and
         # the plan says where each comes from.
 
-        with (daemon.base / "muru.toml").open("a") as handle:
-            handle.write("\n[secrets.default]\nstore = 'local'\nkey = '${app}.${name}'\n")
+        # Issue 1245: the key is a template of typed references, so a
+        # mistyped one refuses the file where it once made a key that no
+        # store had, and so does a key that does not name the secret.
 
+        config = daemon.base / "muru.toml"
+        before = config.read_text()
+
+        for key, why in (
+            ("${ap}.${secret:name}", "has ${ap}, which is neither ${app:name} nor ${secret:name}"),
+            ("${app}.${name}", "has ${app}, which is not ${app:name}"),
+            ("${app:name}", "key needs ${secret:name}, the secret's name"),
+            ("${app:name}/${secret:name}", "so a key has no /"),
+        ):
+            config.write_text(f"{before}\n[secrets.default]\nstore = 'local'\nkey = '{key}'\n")
+            refused = daemon.muructl("daemon", "reload", check=False)
+            assert refused.returncode != 0, key
+            assert why in refused.stdout + refused.stderr, refused
+
+        key = "${app:name}.${secret:name}"
+        config.write_text(f"{before}\n[secrets.default]\nstore = 'local'\nkey = '{key}'\n")
         reloaded = daemon.muructl("daemon", "reload").stdout
-        assert "changed [secrets.default] (store local, key ${app}.${name})" in reloaded, reloaded
+        assert (
+            "changed [secrets.default] (store local, key ${app:name}.${secret:name})" in reloaded
+        ), reloaded
 
         plan = daemon.muructl("deploy", *python, "--dry-run", cwd=shop)
         assert (
@@ -306,10 +327,77 @@ app = 'blog'
         ), plan
         daemon.muructl("deploy", *python, cwd=shop)
 
+        # Issue 1244: muructl app set records a binding as a binding,
+        # which app show and the Admin API give back as one, the next
+        # release takes, and app unset removes by the secret's name.
+
+        bound = daemon.muructl("app", "set", "shop", "--secret", "api_key=local:prod-key")
+        assert "secrets.api_key = local:prod-key" in bound.stdout, bound
+        settings = json.loads(daemon.muructl("app", "show", "shop", "--json").stdout)
+        assert settings["secrets"] == {"api_key": {"store": "local", "key": "prod-key"}}, settings
+        assert settings["env"] == [], settings
+        plan = daemon.muructl("deploy", *python, "--dry-run", cwd=shop)
+        assert "secret api_key (API_KEY): local:prod-key ([app.shop.secrets])" in plan.stdout, plan
+
+        # Issue 1228: a listing says which secrets reach each key, and
+        # for an application where each of its secrets is kept.
+
+        keys = daemon.muructl("secret", "list", "local").stdout.splitlines()
+        assert any(
+            line.startswith("shop.db_password: shop's db_password (DB_PASSWORD); set ")
+            for line in keys
+        ), keys
+        assert any(line.startswith("prod-key: shop's api_key (API_KEY); set ") for line in keys)
+        assert any(line.startswith("flag-pass: set ") for line in keys), keys
+        of_shop = daemon.muructl("secret", "list", "--app", "shop").stdout
+        assert "api_key (API_KEY), bound by [app.shop.secrets]: local:prod-key, set " in of_shop
+        unbound = daemon.muructl("app", "unset", "shop", "secrets.api_key", "--json")
+        assert json.loads(unbound.stdout)["secrets"] == {}, unbound
+        assert "secrets." not in daemon.muructl("app", "show", "shop").stdout
+
+        # Issue 1228: a secret is set and removed by the application
+        # and the name its project gives it, the daemon finding the key
+        # as a deploy would. A bound key with no value refuses the
+        # deploy and its dry run, naming the secret, its variables and
+        # the key, where it once failed the release at its start.
+
+        removed = daemon.muructl("secret", "remove", "--app", "shop", "api_key")
+        assert removed.stdout.strip() == "muru: secret local/shop.api_key removed", removed
+        of_shop = daemon.muructl("secret", "list", "--app", "shop").stdout
+        assert (
+            "api_key (API_KEY), bound by the daemon's [secrets.default]: "
+            "local:shop.api_key, not set" in of_shop
+        ), of_shop
+
+        for dry in ([], ["--dry-run"]):
+            refused = daemon.muructl("deploy", *python, *dry, cwd=shop, check=False)
+            assert refused.returncode != 0, refused
+            assert (
+                "secret api_key (API_KEY) has no value: the key shop.api_key of the store "
+                "local is not set" in refused.stdout + refused.stderr
+            ), refused
+
+        assert [row["release"] for row in daemon.releases("shop")] == ["shop@r1"]
+        named = daemon.muructl("secret", "set", "--app", "shop", "api_key", stdin="shop-key-value")
+        assert named.stdout.strip() == "muru: secret local/shop.api_key set", named
+        assert (daemon.base / "state" / "secrets" / "local" / "shop.api_key").read_text() == (
+            "shop-key-value"
+        )
+        assert daemon.muructl("deploy", *python, "--dry-run", cwd=shop).returncode == 0
+
+        # A secret set before any release names it is still listed as
+        # the application's, by the daemon's default.
+
+        daemon.muructl("secret", "set", "--app", "later", "token", stdin="later-value")
+        of_later = daemon.muructl("secret", "list", "--app", "later").stdout
+        assert "token (no release names it)" in of_later and "local:later.token" in of_later
+        daemon.muructl("secret", "remove", "local", "later.token")
+
         # The file beside the source binds a name, and an option another.
 
         (blog / "muru.deploy.toml").write_text(
-            "[app.blog.secrets]\napi_key = { store = 'local', key = 'prod-key' }\n"
+            "[app.blog.secrets]\napi_key = { store = 'local', key = 'prod-key' }\n\n"
+            "[[app.blog.client_class]]\nname = 'office'\naddresses = ['10.0.0.0/8']\n"
         )
         deployed = daemon.muructl(
             "deploy", *python, "--secret", "db_password=local:flag-pass", cwd=blog
@@ -320,6 +408,18 @@ app = 'blog'
             in said
         ), deployed
         assert "secret db_password (DB_PASSWORD): local:flag-pass (--secret)" in said, deployed
+
+        # Issue 1244: what the file set of the application's bindings
+        # and its own client classes is shown, and a class is removed
+        # by its name.
+
+        shown = daemon.muructl("app", "show", "blog").stdout
+        assert "secrets.api_key = local:prod-key" in shown, shown
+        assert "client_class.office = " in shown, shown
+        settings = json.loads(daemon.muructl("app", "show", "blog", "--json").stdout)
+        assert [json.loads(text)["name"] for text in settings["client_classes"]] == ["office"]
+        removed = daemon.muructl("app", "unset", "blog", "client_class.office").stdout
+        assert "client_class." not in removed and "secrets.api_key" in removed, removed
         daemon.muructl("apply", "-f", str(site))
 
         assert seen("shop") == {
@@ -347,6 +447,12 @@ app = 'blog'
             + daemon.muructl("events").stdout
             + daemon.muructl("deployment", "export", "site").stdout
             + daemon.muructl("app", "show", "blog").stdout
+            + daemon.muructl("secret", "list", "local", "--json").stdout
+            + daemon.muructl("secret", "list", "--app", "shop", "--json").stdout
+            + of_shop
+            + of_later
+            + refused.stdout
+            + refused.stderr
         )
 
         for value in ("shop-pass-value", "shop-key-value", "flag-pass-value", "prod-key-value"):

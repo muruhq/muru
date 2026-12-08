@@ -428,7 +428,7 @@ DB_PASSWORD = { secret = "db_password" }
 | --- | --- | --- |
 | `muructl run` | The project's | `DB_PASSWORD` from the shell or the `.env` file |
 | `muructl serve` in a container | The project's | `DB_PASSWORD` the platform sets from its own secret |
-| `muructl deploy` to your user daemon | The project's | The key `shop.db_password` of the store the daemon's `[secrets.default]` names |
+| `muructl deploy` to your user daemon | The project's | The key `shop.db_password` of the store the daemon's `[secrets.default]` names, with the key `${app:name}.${secret:name}` |
 
 The file is the same in all three, and nothing outside the project is
 needed for the first two.

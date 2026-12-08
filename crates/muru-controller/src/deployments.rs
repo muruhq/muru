@@ -191,6 +191,21 @@ pub fn automatic(app: &str, owned: &Owners) -> (String, Origin) {
     }
 }
 
+/// The deployment that owns the application `app`, which
+/// `${app:deployment}` stands for in its templates (issue 1246): the
+/// named deployment recorded for it, else `default` for one the store
+/// holds, else the one of its own name it is given when it is first
+/// deployed with nothing to place it.
+pub fn of_app(store: &Store, app: &str) -> String {
+    let object = (Kind::App, app.to_owned());
+
+    match stored(store).remove(&object) {
+        Some(owner) => owner,
+        None if stored_objects(store).contains(&object) => DEFAULT.to_owned(),
+        None => app.to_owned(),
+    }
+}
+
 /// What the files of one apply declare: every table as one document, the
 /// deployment of each object in it, and the deployments the files name.
 #[derive(Debug, Clone, Default)]

@@ -76,7 +76,8 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
     daemon = start_daemon(
         tmp_path,
         config_extra=(
-            "[secrets.store.local]\nkind = 'file'\n\n"
+            "[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+            "[secrets.store.mounted]\nkind = 'file'\n\n"
             "[secrets.store.ci]\nkind = 'env'\n\n"
             "[secrets.store.vault]\nkind = 'exec'\n"
             "command = ['sh', '-c', 'printf value-for-%s ${store:key}']\n"
@@ -86,17 +87,70 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
     )
 
     try:
-        # The file store is managed without the daemon, by key, and the
-        # value comes from standard input so it never sits in a command
-        # line or a shell history.
+        # The file store is managed by key, through the daemon when it
+        # runs (issue 1228), and the value comes from standard input so
+        # it never sits in a command line or a shell history.
 
         completed = daemon.muructl("secret", "set", "local", "db-password", stdin="hunter2\n")
         assert completed.stdout.strip() == "muru: secret local/db-password set"
-        assert daemon.muructl("secret", "list", "local").stdout.split() == ["db-password"]
+        listed = daemon.muructl("secret", "list", "local").stdout.split()
+        assert listed[:2] == ["db-password:", "set"] and listed[2].endswith("Z"), listed
+        answer = json.loads(daemon.muructl("secret", "list", "local", "--json").stdout)
+        (entry,) = answer["secrets"]
+        assert entry["key"] == "db-password" and entry["has_value"] and entry["writable"], entry
+        assert entry["set_unix_ms"] > 0 and "hunter2" not in json.dumps(answer), answer
+
+        # The daemon writes only a file store its file marks writable,
+        # and takes a value that is text, not empty and not too long.
+        # What is refused leaves the old value.
+
+        for store, why in (
+            ("mounted", "secret store mounted is not writable: set writable = true"),
+            ("ci", "secret store ci is not a file store"),
+            ("nowhere", "no secret store named nowhere"),
+        ):
+            refused = daemon.muructl("secret", "set", store, "token", check=False, stdin="x\n")
+            assert refused.returncode != 0 and why in refused.stderr, refused
+            refused = daemon.muructl("secret", "remove", store, "token", check=False)
+            assert refused.returncode != 0 and why in refused.stderr, refused
+
+        assert not (secrets_dir / "mounted").exists()
+
+        for value, why in (("\n", "the value is empty"), ("x" * 65537, "at most 65536")):
+            refused = daemon.muructl(
+                "secret", "set", "local", "db-password", check=False, stdin=value
+            )
+            assert refused.returncode != 0 and why in refused.stderr, refused.stderr[:300]
+
+        # Each change is an event that names the store and the key.
+
+        events = daemon.muructl("events").stdout
+        assert "secret.set" in events and "the secret local/db-password was set" in events, events
         written = secrets_dir / "local" / "db-password"
         assert written.read_text() == "hunter2"
         assert stat.S_IMODE(written.stat().st_mode) == 0o600
         assert stat.S_IMODE(written.parent.stat().st_mode) == 0o700
+
+        # Setting the key again replaces the value in one step, leaving
+        # no other file in the store. A key that is not one file of the
+        # store is refused by set and by remove alike, so a removal
+        # reaches nothing outside the store.
+
+        daemon.muructl("secret", "set", "local", "db-password", stdin="hunter2\n")
+        assert [path.name for path in written.parent.iterdir()] == ["db-password"]
+        outside = secrets_dir / "outside"
+        outside.write_text("kept")
+
+        for command in (["set"], ["remove"]):
+            refused = daemon.muructl(
+                "secret", *command, "local", "../outside", check=False, stdin="x\n"
+            )
+            assert refused.returncode != 0
+            assert "is not a valid key" in refused.stderr, refused.stderr
+
+        assert outside.read_text() == "kept"
+        missing = daemon.muructl("secret", "remove", "local", "nothing", check=False)
+        assert "the key nothing has no value" in missing.stderr, missing.stderr
 
         assert daemon.deploy(
             "plain",
@@ -165,6 +219,9 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
 
         assert "removed" in daemon.muructl("secret", "remove", "local", "db-password").stdout
         assert daemon.muructl("secret", "list", "local").stdout.strip() == "no secrets in local"
+        events = daemon.muructl("events").stdout
+        assert "the secret local/db-password was removed" in events, events
+        assert "hunter2" not in events
         failed = daemon.muructl(
             "deploy",
             "plain",
@@ -193,6 +250,32 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
 
         daemon.muructl("drain", "plain@r1")
         assert not file_path.exists()
+
+        # Marking a store that Muru does not keep writable refuses the
+        # daemon's file.
+
+        config = daemon.base / "muru.toml"
+        before = config.read_text()
+        config.write_text(before.replace("kind = 'env'\n", "kind = 'env'\nwritable = true\n"))
+        refused = daemon.muructl("daemon", "reload", check=False)
+        assert refused.returncode != 0
+        assert "writable is a file store's" in refused.stdout + refused.stderr, refused
+        config.write_text(before)
+
+        # With no daemon running the store's files are written as they
+        # are with one, by the same checks.
+
+        daemon.stop()
+        daemon.muructl("secret", "set", "local", "offline", stdin="kept-offline\n")
+        assert (secrets_dir / "local" / "offline").read_text() == "kept-offline"
+        listed = daemon.muructl("secret", "list", "local").stdout
+        assert listed.startswith("offline: set "), listed
+        refused = daemon.muructl("secret", "set", "local", "../outside", check=False, stdin="x")
+        assert "is not a valid key" in refused.stderr, refused
+        refused = daemon.muructl("secret", "set", "--app", "plain", "token", check=False, stdin="x")
+        assert "no daemon is running" in refused.stderr, refused
+        daemon.muructl("secret", "remove", "local", "offline")
+        assert not (secrets_dir / "local" / "offline").exists()
     finally:
         daemon.stop()
 
@@ -200,7 +283,9 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
 def test_declared_releases_carry_env_tables_and_unknown_stores_are_refused(
     tmp_path: Path,
 ) -> None:
-    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
+    daemon = start_daemon(
+        tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n"
+    )
 
     try:
         daemon.muructl("secret", "set", "local", "greeting", stdin="hello\n")
@@ -298,8 +383,8 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
 
     daemon = start_daemon(
         tmp_path,
-        config_extra="[secrets.store.local]\nkind = 'file'\n\n"
-        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n",
+        config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n",
     )
     files = daemon.files_dir
     applied_file = tmp_path / "applied.toml"
@@ -330,11 +415,14 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
         plain.mkdir()
         (plain / "plain_wsgi.py").write_text((PLAIN / "plain_wsgi.py").read_text())
 
-        # A release whose second secret is not in its store: the first
-        # was written by then, and the start ends there.
+        # A release whose second secret cannot be read from its store:
+        # the first was written by then, and the start ends there. The
+        # key has a value, so the deploy is not refused for lacking one
+        # (issue 1228), but the value is not text.
 
-        said = deploy_failing("B_TOKEN = { secret = 'missing' }\n")
-        assert "secret local/missing: not found" in said, said
+        (tmp_path / "state" / "secrets" / "local" / "unread").write_bytes(b"\xff\xfe")
+        said = deploy_failing("B_TOKEN = { secret = 'unread' }\n")
+        assert "secret local/unread: " in said, said
         assert daemon.releases("plain")[0]["state"] == "failed"
         assert delivered("A_NOTE") == []
 

@@ -524,6 +524,24 @@ module with underscores as hyphens. `--name`, or
 [metrics](metrics.md) and the `app` field of the logs use it, and
 `muructl run` names an application the same way.
 
+A [template](environment.md#the-application-in-a-template) of the
+project refers to the application as `${app:name}`, and to the commit
+the image was built from as `${app:revision}`. `muructl serve` takes
+the commit from `--metadata commit=COMMIT` or the
+`MURU_SERVE_METADATA_COMMIT` variable, which an image build sets:
+
+```dockerfile
+ARG COMMIT
+ENV MURU_SERVE_METADATA_COMMIT=$COMMIT
+```
+
+```
+docker build --build-arg COMMIT="$(git rev-parse HEAD)" -t registry.example.com/shop .
+```
+
+With neither, `${app:revision}` is empty, and the start says so when a
+template names it.
+
 ## Container limits
 
 On Linux with cgroup v2, `muructl serve` reads the container's limits

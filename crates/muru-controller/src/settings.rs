@@ -265,11 +265,13 @@ impl NodeSettings {
 
             // A file store's key is one file's name in its directory.
 
-            if matches!(store.kind, crate::secrets::Kind::File(_)) && default.key.contains('/') {
+            if matches!(store.kind, crate::secrets::Kind::File(_))
+                && (default.key.contains('/') || default.key.starts_with('.'))
+            {
                 return Err(format!(
                     "[secrets.default] key = {:?}: the store {} keeps each secret as a file \
-                     of its directory, so a key has no /; \"${{app}}.${{name}}\" keeps each \
-                     application's apart",
+                     of its directory, so a key has no / and does not start with a .; \
+                     \"${{app:name}}.${{secret:name}}\" keeps each application's apart",
                     default.key, default.store
                 ));
             }

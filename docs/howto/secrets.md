@@ -104,7 +104,23 @@ api_key = { store = "local", key = "shop.api_key" }
 `muructl deploy --secret db_password=vault:prod/shop/db` binds one name
 for that deploy, and `muructl app set shop --secret
 db_password=vault:prod/shop/db` records it in the application's
-settings on the node.
+settings on the node. `muructl app show` lists each binding the
+settings hold, whichever of the two set it, and `muructl app unset`
+removes one by the secret's name:
+
+```console
+$ muructl app show shop
+secrets.api_key = local:shop.api_key
+secrets.db_password = vault:prod/shop/db
+$ muructl app unset shop secrets.api_key
+```
+
+`muructl app show shop --json` gives the bindings as `secrets`, by the
+secret's name with a `store` and a `key`, and the Admin API's
+`SetAppSettings` takes them in the same form. `muructl app set
+--secret` records a binding when NAME is written as a secret's name
+is, in lower case, with no `:file` after the key; any other NAME is a
+variable that takes the store's value.
 
 The daemon's file may give a default, which binds every name nothing
 else does:
@@ -113,14 +129,17 @@ else does:
 # the daemon's file
 [secrets.default]
 store = "local"
-key = "${app}.${name}"
+key = "${app:name}.${secret:name}"
 ```
 
-`${app}` is the application's name and `${name}` the secret's, so
-`db_password` of `shop` is the key `shop.db_password`. The key needs
-`${name}`. A file store's key is one file's name and has no `/`; a
-store such as Vault takes `${app}/${name}`. No default is set unless
-the file sets one.
+`${app:name}` is the application's name and `${secret:name}` the
+secret's, so `db_password` of `shop` is the key `shop.db_password`.
+The key is a template: it takes those two references, `$$` is a
+literal `$`, and anything else that begins with a `$` refuses the
+file. The key needs `${secret:name}`. A file store's key is one file's
+name and has no `/`; a store such as Vault takes
+`${app:name}/${secret:name}`. No default is set unless the file sets
+one.
 
 `muructl deploy`, `deploy --dry-run` and `muructl release show` name
 each secret, its variables, the store and key and what bound it:
@@ -135,6 +154,7 @@ muru: note: secret api_key (API_KEY): local:shop.api_key (the daemon's [secrets.
 ```toml
 [secrets.store.local]
 kind = 'file'                       # a directory of files, one per key
+writable = true                     # the daemon sets and removes its values
 
 [secrets.store.ci]
 kind = 'env'                        # variables of the daemon's own environment
@@ -157,6 +177,11 @@ muructl secret list local
 muructl secret remove local shop-db-password
 ```
 
+`writable = true` lets the daemon set and remove the store's values for
+its clients. It is off unless the table sets it, so a store whose
+directory something else fills, such as a mounted Kubernetes Secret, is
+only read. An env or exec store takes no `writable`.
+
 An env store takes the value from the daemon's environment, for
 container and CI deployments where the platform injects it. An exec
 store runs the command with `${store:key}` replaced by the key and
@@ -173,6 +198,74 @@ or changed is there for the next release to start; a release already
 running keeps the secrets it was given. The [daemon
 guide](daemon.md#reloading-the-configuration) lists what else a reload
 applies.
+
+## Setting values
+
+`muructl secret set`, `list` and `remove` ask the daemon when it is
+running, so they work with `--instance` and on a daemon on another
+machine, and the daemon writes only a store marked `writable`. With no
+daemon running they work on the store's files, on the machine that
+holds them.
+
+A secret is named by its store and key, or by the application and the
+name its project gives it. For the second the daemon finds the store
+and key as a deploy does, from the application's binding and then the
+default:
+
+```console
+$ printf '%s' "$KEY" | muructl secret set --app shop stripe_key
+muru: secret local/shop.stripe_key set
+$ muructl secret remove --app shop stripe_key
+muru: secret local/shop.stripe_key removed
+```
+
+A secret can be set before the application's first deploy.
+
+A value is text. The ends of lines after it are removed, and it is not
+empty and is at most 65536 bytes. It replaces the old value in one
+step, so a release that starts at that moment reads the old value or
+the new one. A key is not empty, has no `/` and does not start with a
+`.`, for a removal as for a write. The running releases keep the value
+they started with: [a new release](#delivery-under-a-daemon) reads the
+new one.
+
+`muructl secret list STORE` lists the keys that have a value, when each
+was set and the applications' secrets that read it, and each key a
+secret reaches that has no value:
+
+```console
+$ muructl secret list local
+shop.db_password: shop's db_password (DB_PASSWORD); set 2026-12-08T09:14:02Z
+shop.stripe_key: shop's stripe_key (STRIPE_KEY); not set
+spare-key: set 2026-11-30T17:40:11Z
+```
+
+`muructl secret list --app APP` lists the application's secrets and
+where each is kept: those its serving release names, those its
+settings bind, and those set under the default:
+
+```console
+$ muructl secret list --app shop
+db_password (DB_PASSWORD), bound by the daemon's [secrets.default]: local:shop.db_password, set 2026-12-08T09:14:02Z
+stripe_key (STRIPE_KEY), bound by the daemon's [secrets.default]: local:shop.stripe_key, not set
+```
+
+No listing shows a value. A key of an exec store is listed as `read
+when a release starts`, since its command is not run to list it. Each
+change is an event, `secret.set` or `secret.removed`, that names the
+store and the key.
+
+`muructl deploy` and `deploy --dry-run` refuse a release while a secret
+it names is bound to a key of a file or env store that has no value,
+and name each one:
+
+```
+muru: error: secret stripe_key (STRIPE_KEY) has no value: the key shop.stripe_key of the store local is not set; set it with muructl secret set local shop.stripe_key
+```
+
+A program that works through the Admin API calls `SetSecret`,
+`RemoveSecret` and `ListSecrets`, with a store and key or an
+application and a secret's name. No call gives a value back.
 
 ## An operator's file
 
@@ -203,16 +296,17 @@ the release gets files of its own, removed
 when it ends, and a command that is refused before it starts leaves
 none. Values are resolved when the release starts, from the stores as they are then;
 rotating a secret therefore means deploying a new release, which gets
-the usual drain and rollback. A missing key, an unknown store or a
-failing command fails the release with a message naming the store and
-key, and never the value.
+the usual drain and rollback. A key that loses its value after the
+deploy, or a failing command of an exec store, fails the release with
+a message naming the store and key, and never the value.
 
 ## Handling
 
 Values are held only as long as needed and never written to the state
 store, exports, events, logs or dry-run output, nor passed on a command
 line. `muructl deployment export` and `deployment diff` show the name
-or the store and key; `muructl secret list` shows names only;
+or the store and key; `muructl secret list` and the events of a change
+show the store and key only;
 `--print-config`, `deploy --dry-run` and `release show` name where each
 binding came from.
 

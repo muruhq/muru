@@ -287,9 +287,16 @@ lists them:
 ```
 muructl app unset shop env.SHOP_DATABASE processes
 muructl app unset shop timeouts.hard_timeout memory.soft_limit
+muructl app unset shop secrets.db_password client_class.office
 muructl app unset shop --all
 muructl app show shop
 ```
+
+`muructl app show` lists what an applied file or `muru.deploy.toml` set
+as well: the [secrets the application's bindings
+name](secrets.md#binding-a-name) as `secrets.NAME`, and its own [client
+classes](client-classes.md) as `client_class.NAME`. `secrets` and
+`client_class` alone remove every one.
 
 The same settings go on an application's table in a file given to
 `muructl apply` (see [declaring applications in
@@ -1433,7 +1440,7 @@ path when every command must find the same one.
 The daemon's own commands take all five flags: the `muructl daemon`
 commands, `muructl up` and `muructl mcp serve --up`, so one set of
 flags starts, stops and reloads a daemon. So does `muructl secret`,
-which reads the daemon's file. Every other command only talks to a
+which reads the daemon's file when no daemon is running. Every other command only talks to a
 running daemon, and takes `--socket`, `--run-dir` and `--system` to find
 it.
 

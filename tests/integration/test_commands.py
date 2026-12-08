@@ -110,8 +110,8 @@ def config(tmp_path: Path) -> str:
 
     return (
         f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n"
-        "[secrets.store.local]\nkind = 'file'\n\n"
-        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n"
+        "[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n"
     )
 
 
@@ -125,6 +125,11 @@ def deployed(tmp_path: Path) -> Daemon:
     (tmp_path / "workdir").mkdir()
     (tmp_path / "daemon").mkdir()
     daemon = start_daemon(tmp_path / "daemon", config_extra=config(tmp_path))
+
+    # Issue 1228: a deploy is refused while a secret the project names
+    # has no value, a command's among them, so it is set first.
+
+    daemon.muructl("secret", "set", "local", "word", stdin="from-the-store")
     assert daemon.deploy("ops", project) == "muru: release ops@r1 is ready and serving"
     return daemon
 

@@ -55,8 +55,13 @@ pub struct Places {
     /// The release's named places (issue 1030), resolved.
     pub named: BTreeMap<String, Named>,
     /// The release's named values (issue 1042), resolved against the
-    /// places: what `${var:NAME}` stands for in its templates.
+    /// places, as `vars::resolve` leaves them: what one names of its
+    /// application is filled when it is read (`var_value`).
     pub vars: BTreeMap<String, String>,
+    /// The application the release's templates are filled for (issue
+    /// 1246), what `${app:NAME}` stands for in them; none where no
+    /// application is known, as for a node's own service.
+    pub app: Option<muru_config::templates::App>,
     /// Why the named places or the named values could not be resolved,
     /// when they could not: the release then has none, and does not
     /// start.
@@ -77,6 +82,15 @@ impl muru_config::templates::Names for Of<'_> {
 
     fn var(&self, by: &str, name: &str) -> Result<String, String> {
         self.places.var_value(by, name)
+    }
+
+    fn app(&self, by: &str, name: &str) -> Result<String, String> {
+        self.places
+            .app
+            .as_ref()
+            .and_then(|app| app.value(name))
+            .map(str::to_owned)
+            .ok_or_else(|| muru_config::templates::no_app(by, name))
     }
 }
 
@@ -180,10 +194,38 @@ impl Places {
             return Err(error.clone());
         }
 
-        self.vars
+        let resolved = self
+            .vars
             .get(name)
-            .cloned()
-            .ok_or_else(|| format!("env {variable}: var {name:?} is not declared"))
+            .ok_or_else(|| format!("env {variable}: var {name:?} is not declared"))?;
+
+        muru_config::vars::fill(name, resolved, self.app.as_ref())
+            .map_err(|error| format!("env {variable}: {error}"))
+    }
+
+    /// The value of the var `name` as a listing shows it, `resolved`
+    /// being what `vars` keeps of it: filled for the application, or
+    /// as it is where a var names an application and none is known.
+    pub fn var_shown(&self, name: &str, resolved: &str) -> String {
+        muru_config::vars::fill(name, resolved, self.app.as_ref())
+            .unwrap_or_else(|_| resolved.to_owned())
+    }
+
+    /// The places for the templates of `app` (issue 1246).
+    pub fn for_app(mut self, app: muru_config::templates::App) -> Self {
+        self.app = Some(app);
+        self
+    }
+
+    /// The places for the templates of the release `release` of the
+    /// application they are for already: what a run gives each release
+    /// a reload starts.
+    pub fn for_release(mut self, release: &str) -> Self {
+        if let Some(app) = &mut self.app {
+            release.clone_into(&mut app.release);
+        }
+
+        self
     }
 }
 
@@ -266,11 +308,40 @@ pub fn var_uses(spec: &ReleaseSpec) -> Vec<(String, String)> {
     names_used(spec, Family::Vars)
 }
 
+/// What says that `${app:revision}` is empty in a release's templates
+/// (issue 1246): its `env` templates, its command lines or the values
+/// of the vars it declares name the revision, and its metadata records
+/// no commit. None otherwise.
+pub fn revision_note(spec: &ReleaseSpec) -> Option<String> {
+    if spec.metadata.contains_key("commit") {
+        return None;
+    }
+
+    let declared = spec
+        .vars
+        .values()
+        .filter_map(muru_config::vars::Declaration::default)
+        .flat_map(muru_config::templates::app_in);
+
+    names_used(spec, Family::App)
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(declared)
+        .any(|name| name == "revision")
+        .then(|| {
+            "the revision is unknown, so ${app:revision} is empty: the release records no \
+             commit (deploy from a git checkout, or give --metadata commit=COMMIT)"
+                .to_owned()
+        })
+}
+
 /// Which kind of name a walk of a release's settings looks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
     Places,
     Vars,
+    /// What is named of the application (issue 1246).
+    App,
 }
 
 impl Family {
@@ -280,6 +351,7 @@ impl Family {
         match self {
             Family::Places => named_places(muru_config::templates::places_in(text)),
             Family::Vars => muru_config::templates::vars_in(text),
+            Family::App => muru_config::templates::app_in(text),
         }
     }
 }
@@ -328,10 +400,19 @@ fn names_used(spec: &ReleaseSpec, family: Family) -> Vec<(String, String)> {
     let of_entry = |entry: &crate::model::EnvSpec| match family {
         Family::Places => named_places(entry.places()),
         Family::Vars => entry.vars(),
+        Family::App => entry
+            .template
+            .as_deref()
+            .map(muru_config::templates::app_in)
+            .unwrap_or_default(),
     };
-    let of_value = |value: &muru_config::EnvValue| match family {
-        Family::Places => named_places(value.places()),
-        Family::Vars => value.vars(),
+    let of_value = |value: &muru_config::EnvValue| match (family, value) {
+        (Family::Places, _) => named_places(value.places()),
+        (Family::Vars, _) => value.vars(),
+        (Family::App, muru_config::EnvValue::Template(value)) => {
+            muru_config::templates::app_in(&value.template)
+        }
+        (Family::App, _) => Vec::new(),
     };
 
     for entry in &spec.env {
@@ -804,14 +885,42 @@ pub fn release_places(
     spec: &ReleaseSpec,
     owner: Option<u32>,
 ) -> Places {
-    release_places_of(state, store.app(app).ok(), shared, app, id, spec, owner)
+    release_places_of(
+        state,
+        store.app(app).ok(),
+        &crate::deployments::of_app(store, app),
+        shared,
+        app,
+        id,
+        spec,
+        owner,
+    )
+}
+
+/// The application a release's templates are filled for (issue 1246):
+/// its name, the release, the commit the release's metadata records,
+/// empty when it records none, and the deployment that owns it.
+pub fn release_app(
+    app: &str,
+    id: &str,
+    spec: &ReleaseSpec,
+    deployment: &str,
+) -> muru_config::templates::App {
+    muru_config::templates::App {
+        name: app.to_owned(),
+        release: id.to_owned(),
+        revision: spec.metadata.get("commit").cloned().unwrap_or_default(),
+        deployment: deployment.to_owned(),
+    }
 }
 
 /// [`release_places`] for an application's record as given: the one the
 /// daemon has, or the one a deploy's file would leave (issue 1200).
+#[allow(clippy::too_many_arguments)]
 pub fn release_places_of(
     state: &Path,
     record: Option<crate::model::App>,
+    deployment: &str,
     shared: &Shared,
     app: &str,
     id: &str,
@@ -822,6 +931,7 @@ pub fn release_places_of(
         data: record.as_ref().map(|record| app_data(state, record)),
         static_dir: Some(static_dir(state, app, id)),
         owner,
+        app: Some(release_app(app, id, spec, deployment)),
         ..Places::default()
     };
 
@@ -992,7 +1102,7 @@ impl Places {
 
                 pb::NamedValue {
                     name: name.clone(),
-                    value: value.clone(),
+                    value: self.var_shown(name, value),
                     layer,
                     written: written
                         .filter(|text| text.contains("${"))
@@ -1042,19 +1152,37 @@ pub fn release_listing(
     id: &str,
     spec: &ReleaseSpec,
 ) -> Listing {
-    release_listing_of(state, store.app(app).ok(), shared, app, id, spec)
+    release_listing_of(
+        state,
+        store.app(app).ok(),
+        &crate::deployments::of_app(store, app),
+        shared,
+        app,
+        id,
+        spec,
+    )
 }
 
 /// [`release_listing`] for an application's record as given.
 pub fn release_listing_of(
     state: &Path,
     record: Option<crate::model::App>,
+    deployment: &str,
     shared: &Shared,
     app: &str,
     id: &str,
     spec: &ReleaseSpec,
 ) -> Listing {
-    let places = release_places_of(state, record.clone(), shared, app, id, spec, None);
+    let places = release_places_of(
+        state,
+        record.clone(),
+        deployment,
+        shared,
+        app,
+        id,
+        spec,
+        None,
+    );
     let bound = record
         .as_ref()
         .and_then(|record| app_bindings(record).ok())
@@ -1479,6 +1607,78 @@ mod tests {
             ]
         );
         assert!(Places::default().variables().is_empty());
+    }
+
+    #[test]
+    fn a_releases_templates_name_its_application_and_say_when_no_commit_is_known() {
+        use muru_config::templates::Names as _;
+
+        // The application is the release's: its name, its id, the
+        // commit its metadata records and the deployment that owns it.
+
+        let mut spec = crate::store::tests::spec();
+        spec.metadata
+            .insert("commit".to_owned(), "4f2a9c1".to_owned());
+        let app = release_app("shop", "r3", &spec, "store");
+
+        let places = Places {
+            vars: BTreeMap::from([(
+                "prefix".to_owned(),
+                "${app:name}:${app:release}:$$".to_owned(),
+            )]),
+            ..Places::default()
+        };
+        let source = Path::new("/src");
+
+        // With no application known, a reference and a var that names
+        // one have no value; a listing shows the var as it is kept.
+
+        let unknown = places.of(source);
+        assert!(
+            unknown
+                .app("X", "name")
+                .unwrap_err()
+                .contains("no application is known")
+        );
+        assert_eq!(
+            unknown.var("X", "prefix").unwrap_err(),
+            "env X: var prefix names its application, and no application is known here"
+        );
+        assert_eq!(
+            places.var_shown("prefix", &places.vars["prefix"]),
+            "${app:name}:${app:release}:$$"
+        );
+
+        let places = places.for_app(app);
+        let known = places.of(source);
+        assert_eq!(known.app("X", "revision").unwrap(), "4f2a9c1");
+        assert_eq!(known.app("X", "deployment").unwrap(), "store");
+        assert_eq!(known.var("X", "prefix").unwrap(), "shop:r3:$");
+
+        // A run names each release a reload starts.
+
+        let next = places.clone().for_release("r4");
+        assert_eq!(next.of(source).var("X", "prefix").unwrap(), "shop:r4:$");
+
+        // A revision that a template names and no commit gives is said;
+        // one that nothing names, or that a commit gives, is not.
+
+        assert_eq!(revision_note(&spec), None);
+        spec.metadata.clear();
+        assert_eq!(revision_note(&spec), None);
+        spec.env.push(crate::model::EnvSpec {
+            value: None,
+            template: Some("${app:name}@${app:revision}".to_owned()),
+            ..crate::model::EnvSpec::plain("SENTRY_RELEASE", "")
+        });
+        assert!(
+            revision_note(&spec)
+                .unwrap()
+                .starts_with("the revision is unknown, so ${app:revision} is empty")
+        );
+        spec.metadata
+            .insert("commit".to_owned(), "4f2a9c1".to_owned());
+        assert_eq!(revision_note(&spec), None);
     }
 
     #[test]
