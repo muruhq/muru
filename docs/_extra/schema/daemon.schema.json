@@ -1274,7 +1274,7 @@
       "additionalProperties": {
         "type": "string"
       },
-      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
+      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table, `${app:NAME}` the application that uses the value, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
       "type": "object"
     }
   },

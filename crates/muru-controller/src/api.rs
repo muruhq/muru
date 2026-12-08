@@ -943,6 +943,11 @@ impl Admin for Service {
             self.apply_deploy_file(&request, file, &spec).await?;
         }
 
+        // Issue 1246: the release's templates name the deployment from
+        // its first start, before the placing is recorded.
+
+        let _placed = info.place([(request.app.clone(), placing.name.clone())]);
+
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         self.handle
@@ -1164,6 +1169,14 @@ impl Admin for Service {
 
         let after = after.as_ref();
 
+        // Issue 1246: the plan's templates name the deployment the
+        // deploy would place the application in.
+
+        let _placed = self.handle.info.place([(
+            request.app.clone(),
+            self.placing(&request, file.as_ref()).name,
+        )]);
+
         // Section 13.6: whether the release's memory fits the node's
         // budget, with the retained releases making way.
 
@@ -1225,6 +1238,11 @@ impl Admin for Service {
             placing.notes.extend(classes.defined);
             placing.notes.extend(classes.replaced);
             placing.warnings.extend(classes.warnings);
+
+            // Issue 1246: a revision the templates name and the
+            // deploy would not record.
+
+            placing.notes.extend(crate::places::revision_note(spec));
             placing
                 .notes
                 .extend(crate::app_settings::secret_lines(spec));
@@ -4148,6 +4166,19 @@ impl Admin for Service {
 
         if request.dry_run {
             report.notes.extend(self.deploy_notes(&plan, &deploying));
+
+            // Issue 1246: a release whose templates name a revision it
+            // does not have says so before it is made.
+
+            report.notes.extend(
+                plan.changes
+                    .iter()
+                    .filter_map(|change| match &change.action {
+                        Action::Deploy { app, id, spec, .. } => crate::places::revision_note(spec)
+                            .map(|note| format!("{app}@{id}: {note}")),
+                        _ => None,
+                    }),
+            );
         }
 
         if !request.dry_run && plan.errors.is_empty() {
@@ -5248,6 +5279,17 @@ impl Service {
         deploying: &Deploying,
         tls: bool,
     ) {
+        // Issue 1246: the releases' templates name the deployment the
+        // files place each application in, which is recorded once the
+        // apply is committed.
+
+        let placed = plan
+            .owners
+            .iter()
+            .filter(|((kind, _), _)| *kind == Kind::App)
+            .map(|((_, app), deployment)| (app.clone(), deployment.clone()));
+        let _placed = self.handle.info.place(placed);
+
         if let Err(error) = self.start_releases(plan, report, &mut prepared).await {
             self.undo(report, prepared, error).await;
             return;
@@ -6682,6 +6724,7 @@ fn planned_templates(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -6753,6 +6796,7 @@ fn planned_commands(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -7143,6 +7187,7 @@ fn release_listing_of(
     crate::places::release_listing_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -7311,6 +7356,7 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
         deploy_warnings: Vec::new(),
         client_classes: own_classes(&release, handle),
         secrets: crate::app_settings::secret_lines(&release.spec),
+        revision_note: crate::places::revision_note(&release.spec).unwrap_or_default(),
         stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,

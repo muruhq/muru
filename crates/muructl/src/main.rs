@@ -2960,6 +2960,9 @@ struct Resolved {
     /// line a start says of each.
     secrets: Arc<secret_bindings::Bindings>,
     secret_lines: Vec<Result<String, String>>,
+    /// What says that `${app:revision}` is empty, when a template names
+    /// it and no commit is known (issue 1246).
+    revision_unknown: Option<String>,
     /// The muru.local.toml, or under serve the serve file, whose
     /// instrumentation modules come before the project's.
     instrumentation_from_local: Option<PathBuf>,
@@ -3641,6 +3644,38 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         },
     )?;
 
+    // Issue 1246: the application the templates are filled for. The
+    // revision is the commit the project's checkout is at, asked of git
+    // only when a template names it, and in a container the one the
+    // image was built with gives; the first release is r1, and a reload
+    // names each later one.
+
+    let app_uses = places::app_uses(&table, &env, &given);
+    let uses_revision = app_uses.iter().any(|name| name == "revision");
+
+    let revision = match serve {
+        Some(mode) => mode.revision.clone(),
+        None if uses_revision => release_metadata::commit(&absolute),
+        None => None,
+    };
+
+    let revision_unknown = (uses_revision && revision.is_none()).then(|| {
+        places::revision_unknown(if serve.is_some() {
+            places::SERVE_REVISION
+        } else {
+            places::RUN_REVISION
+        })
+    });
+
+    let places = places.for_app(places::app(
+        &args
+            .name
+            .clone()
+            .unwrap_or_else(|| app_name(&absolute, &entrypoint)),
+        "r1",
+        revision,
+    ));
+
     check_places(&places, &absolute, &table, &statics)?;
 
     // Section 4.6: the table's own limits on a request, those of its
@@ -3676,6 +3711,7 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
     Ok(Resolved {
         secrets: Arc::new(secrets),
         secret_lines,
+        revision_unknown,
         served,
         requests,
         request_rules: table.requests.clone(),
@@ -4196,7 +4232,7 @@ async fn take_services(
         pythonpath,
         env: served.env.clone(),
         base: served.base.clone(),
-        places: places.clone(),
+        places: places.clone().for_release(&format!("r{release}")),
         secrets: Arc::clone(&served.secrets),
     };
 
@@ -5204,10 +5240,12 @@ fn host_env(
     let set =
         muru_controller::commands::environment(Vec::new(), &interpreter, app, release, &source);
 
+    // Issue 1246: the templates name this release.
+
     let env = places::env_values(
         &resolved.env,
         &resolved.project,
-        &resolved.places,
+        &resolved.places.clone().for_release(release),
         base.as_deref(),
         &set,
         &resolved.secrets,
@@ -5541,6 +5579,10 @@ async fn run_with(
             Ok(line) => muru_common::muru_println!("{line}"),
             Err(error) => anyhow::bail!("{error}"),
         }
+    }
+
+    if let Some(line) = &resolved.revision_unknown {
+        muru_common::muru_println!("note: {line}");
     }
 
     let mut class_lines = class_report(&resolved);

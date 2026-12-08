@@ -4,11 +4,13 @@
 //! `${KIND:NAME}`: `${place:NAME}` is a place's absolute path, with a
 //! directory in it written as text after the reference, `${env:NAME}`
 //! is another variable of the environment the process starts with,
-//! `${var:NAME}` is a value the project declares by name, and each kind
-//! of configuration has a prefix of its own (`Kind`) for what only it
-//! knows: a command's inputs, a service's instance, a managed server's
-//! address, a secret store's key. `$$` is a dollar sign and any other
-//! `$` is refused. Braces mean nothing by themselves.
+//! `${var:NAME}` is a value the project declares by name,
+//! `${app:NAME}` is the application the template is filled for (`App`,
+//! issue 1246), and each kind of configuration has a prefix of its own
+//! (`Kind`) for what only it knows: a command's inputs, a service's
+//! instance, a managed server's address, a secret store's key. `$$` is a
+//! dollar sign and any other `$` is refused. Braces mean nothing by
+//! themselves.
 //!
 //! A value of an `env` table is a template only when it is written as
 //! `{ template = "..." }`; a string there is never read as one. Every
@@ -81,6 +83,50 @@ impl Kind {
     }
 }
 
+/// The application a template is filled for (issue 1246): what
+/// `${app:NAME}` stands for, wherever a template is filled for one
+/// application. The values are those of the release being started, so
+/// a restart of the same release gives the same ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct App {
+    /// `${app:name}`: the application's name, as `MURU_APP`.
+    pub name: String,
+    /// `${app:release}`: the release, as `MURU_RELEASE`.
+    pub release: String,
+    /// `${app:revision}`: the commit the release came from, its
+    /// metadata's `commit`; empty when none is known.
+    pub revision: String,
+    /// `${app:deployment}`: the deployment that owns the application,
+    /// which is the application's own name where there are no
+    /// deployments.
+    pub deployment: String,
+}
+
+impl App {
+    /// The names `${app:NAME}` takes.
+    pub const NAMES: [&'static str; 4] = ["name", "release", "revision", "deployment"];
+
+    /// What `${app:NAME}` stands for; none for a name that is not one
+    /// of `NAMES`.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        match name {
+            "name" => Some(&self.name),
+            "release" => Some(&self.release),
+            "revision" => Some(&self.revision),
+            "deployment" => Some(&self.deployment),
+            _ => None,
+        }
+    }
+
+    /// The references, as they are written, for one that is none of
+    /// them.
+    fn forms() -> String {
+        let forms = Self::NAMES.map(|name| format!("${{app:{name}}}"));
+
+        format!("{} or {}", forms[..3].join(", "), forms[3])
+    }
+}
+
 /// Where a template is, which says what references it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scope {
@@ -90,6 +136,9 @@ pub struct Scope {
     named: bool,
     /// Whether it takes the variables of an environment.
     env: bool,
+    /// Whether it is filled for one application, and so takes
+    /// `${app:NAME}`.
+    app: bool,
     /// Whether it takes every prefix: for reading what was checked where
     /// it was written.
     any: bool,
@@ -97,28 +146,34 @@ pub struct Scope {
 
 impl Scope {
     /// An `env` table of a release, an application or a project: places,
-    /// vars and variables.
-    pub const ENV: Scope = Scope::of(None, true, true);
+    /// vars, variables and the application.
+    pub const ENV: Scope = Scope::of(None, true, true, true);
 
     /// A declared command's `run` and `env`: its inputs too.
-    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true, true);
+    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true, true, true);
 
     /// A service's `command`, `env`, `readiness` and `liveness`: its
     /// instance's index and directory too.
-    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true, true);
+    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true, true, true);
 
     /// A managed HTTP server release's `command`: its instance's address
     /// and index too.
-    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true, true);
+    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true, true, true);
 
     /// An exec secret store's `command`: the key and nothing else, since
-    /// the daemon runs it with no release and no environment of one.
-    pub const STORE: Scope = Scope::of(Some(Kind::Store), false, false);
+    /// the daemon runs it with no release, no environment of one and no
+    /// application.
+    pub const STORE: Scope = Scope::of(Some(Kind::Store), false, false, false);
 
-    /// The value of a var (section 8.7.3): places and other vars, and
-    /// no variable and nothing of one process, so that it has one value
-    /// for the release.
-    pub const VAR: Scope = Scope::of(None, true, false);
+    /// The value of a var (section 8.7.3): places, other vars and the
+    /// application, and no variable and nothing of one process, so that
+    /// it has one value for the release.
+    pub const VAR: Scope = Scope::of(None, true, false, true);
+
+    /// What is left of a var's value once its places and the vars it
+    /// names are filled (`vars::resolve`): the application alone, which
+    /// is filled where the var is used (`vars::fill`).
+    pub const APP: Scope = Scope::of(None, false, false, true);
 
     /// Any reference at all: for reading a template that was checked
     /// where it was written, to find what it names.
@@ -126,14 +181,16 @@ impl Scope {
         own: None,
         named: true,
         env: true,
+        app: true,
         any: true,
     };
 
-    const fn of(own: Option<Kind>, named: bool, env: bool) -> Self {
+    const fn of(own: Option<Kind>, named: bool, env: bool, app: bool) -> Self {
         Self {
             own,
             named,
             env,
+            app,
             any: false,
         }
     }
@@ -160,6 +217,10 @@ impl Scope {
             forms.push("${var:NAME}".to_owned());
         }
 
+        if self.app {
+            forms.push("${app:NAME}".to_owned());
+        }
+
         if let Some(kind) = self.own {
             forms.extend(kind.forms());
         }
@@ -184,6 +245,9 @@ pub enum Part {
     Env(String),
     /// A var, a value the project declares by name, by its name.
     Var(String),
+    /// The application the template is filled for, by which of
+    /// `App::NAMES` is meant.
+    App(String),
     /// A value of the configuration the template is in, by its prefix
     /// and name: an input, an instance's index, a server's address.
     Own(Kind, String),
@@ -285,6 +349,22 @@ impl Template {
                         at,
                         format!(
                             "names no var with ${{{reference}}} ({name:?} is not a var's name)"
+                        ),
+                    ));
+                }
+                ("app", _) if scope.app && App::NAMES.contains(&name) => Part::App(name.to_owned()),
+                ("app", _) if scope.app => {
+                    return Err(refused(
+                        at,
+                        format!("has ${{{reference}}}, which is not {},", App::forms()),
+                    ));
+                }
+                ("app", _) => {
+                    return Err(refused(
+                        at,
+                        format!(
+                            "has ${{{reference}}}, which belongs in a template that is filled \
+                             for one application,"
                         ),
                     ));
                 }
@@ -392,6 +472,15 @@ impl Template {
         })
     }
 
+    /// What it names of the application it is filled for, each one
+    /// of `App::NAMES`.
+    pub fn app(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::App(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Whether it refers to the variable `variable`.
     pub fn refers_to(&self, variable: &str) -> bool {
         self.variables().any(|name| name == variable)
@@ -432,6 +521,15 @@ pub fn places_in(text: &str) -> Vec<String> {
 pub fn vars_in(text: &str) -> Vec<String> {
     Template::read(Scope::ANY, "", text)
         .map(|template| template.vars().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// What a text names of the application it is filled for when it is
+/// read as a template, each one of `App::NAMES`; none for a text that
+/// is no template.
+pub fn app_in(text: &str) -> Vec<String> {
+    Template::read(Scope::ANY, "", text)
+        .map(|template| template.app().map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
@@ -516,6 +614,9 @@ pub struct Known {
     pub places: BTreeMap<String, String>,
     /// The value of each var the configuration names, by its name.
     pub vars: BTreeMap<String, String>,
+    /// What the configuration names of its application, by which of
+    /// `App::NAMES` it is.
+    pub app: BTreeMap<String, String>,
     /// The variables whose values are secrets in the `env` tables under
     /// the configuration's own.
     pub secrets: BTreeSet<String>,
@@ -523,7 +624,7 @@ pub struct Known {
 
 /// What gives the places and the vars a template names their values,
 /// which a project declares and a way of running gives (sections 8.7.3
-/// and 13.8). Each is given `by`, what names it: a variable, or the key
+/// and 13.8), and what it names of its application. Each is given `by`, what names it: a variable, or the key
 /// of a command line. Why one has no value is said of that variable, as
 /// `env BY: the reason`, which `place_of_key` turns into a key's.
 pub trait Names {
@@ -533,6 +634,15 @@ pub trait Names {
 
     /// The value of a var, by its name.
     fn var(&self, by: &str, name: &str) -> Result<String, String>;
+
+    /// What `${app:NAME}` stands for, by which of `App::NAMES` it is.
+    fn app(&self, by: &str, name: &str) -> Result<String, String>;
+}
+
+/// Why `${app:NAME}` has no value: nothing here is filled for one
+/// application.
+pub fn no_app(by: &str, name: &str) -> String {
+    format!("env {by}: ${{app:{name}}} has no value here, where no application is known")
 }
 
 /// A place's path and a var's value from two functions, in that order.
@@ -547,6 +657,10 @@ where
 
     fn var(&self, by: &str, name: &str) -> Result<String, String> {
         (self.1)(by, name)
+    }
+
+    fn app(&self, by: &str, name: &str) -> Result<String, String> {
+        Err(no_app(by, name))
     }
 }
 
@@ -565,6 +679,10 @@ impl Names for NoNames {
     fn var(&self, by: &str, name: &str) -> Result<String, String> {
         Err(format!("env {by}: the var {name} has no value here"))
     }
+
+    fn app(&self, by: &str, name: &str) -> Result<String, String> {
+        Err(no_app(by, name))
+    }
 }
 
 /// Every place and every var, as nothing: what a check of the form of
@@ -577,6 +695,10 @@ impl Names for AnyNames {
     }
 
     fn var(&self, _by: &str, _name: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    fn app(&self, _by: &str, _name: &str) -> Result<String, String> {
         Ok(String::new())
     }
 }
@@ -599,11 +721,15 @@ impl Names for Known {
             .cloned()
             .ok_or_else(|| format!("env {by}: the var {name} has no value here"))
     }
+
+    fn app(&self, by: &str, name: &str) -> Result<String, String> {
+        self.app.get(name).cloned().ok_or_else(|| no_app(by, name))
+    }
 }
 
 impl Known {
-    /// Take the path of each place and the value of each var `template`
-    /// names from `names`, which is given `by`, the variable or the key
+    /// Take the path of each place, the value of each var and what
+    /// `template` names of its application from `names`, which is given `by`, the variable or the key
     /// of a command line the template is of. With `key`, `by` is a key,
     /// and a place with no path or a var with no value is refused under
     /// it.
@@ -628,6 +754,11 @@ impl Known {
         for name in template.vars() {
             let value = names.var(by, name).map_err(refused)?;
             self.vars.insert(name.to_owned(), value);
+        }
+
+        for name in template.app() {
+            let value = names.app(by, name).map_err(refused)?;
+            self.app.insert(name.to_owned(), value);
         }
 
         Ok(())
@@ -745,6 +876,7 @@ impl Resolver<'_> {
                 .place(name, &crate::places::env_place_reference(place)),
             Part::Env(other) => self.referred(name, level, other, text, chain),
             Part::Var(var) => self.references.names.var(name, var),
+            Part::App(app) => self.references.names.app(name, app),
             Part::Own(kind, own) => (self.references.own)(*kind, own)
                 .map_err(|why| format!("{} {text:?} {why}", subject(name))),
         })?;
@@ -937,6 +1069,10 @@ pub fn text(
             .names
             .var(key, name)
             .map_err(|error| place_of_key(key, &error)),
+        Part::App(name) => references
+            .names
+            .app(key, name)
+            .map_err(|error| place_of_key(key, &error)),
         Part::Own(kind, name) => (references.own)(*kind, name).map_err(refused),
     })
 }
@@ -1029,6 +1165,10 @@ mod tests {
         fn var(&self, _by: &str, name: &str) -> Result<String, String> {
             Ok(format!("<{name}>"))
         }
+
+        fn app(&self, _by: &str, name: &str) -> Result<String, String> {
+            Ok(format!("[{name}]"))
+        }
     }
 
     /// Names as `Plain` gives them, a value of the configuration's own
@@ -1077,17 +1217,17 @@ mod tests {
             ("${env:HOME", "is not closed", 1),
             (
                 "x${HOME}",
-                "which is none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
+                "which is none of ${place:NAME}, ${env:NAME}, ${var:NAME} and ${app:NAME}",
                 2,
             ),
             (
                 "${file:/etc/x}",
-                "none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
+                "none of ${place:NAME}, ${env:NAME}, ${var:NAME} and ${app:NAME}",
                 1,
             ),
             (
                 "${}",
-                "none of ${place:NAME}, ${env:NAME} and ${var:NAME}",
+                "none of ${place:NAME}, ${env:NAME}, ${var:NAME} and ${app:NAME}",
                 1,
             ),
             ("${var:Bad}", "(\"Bad\" is not a var's name)", 1),
@@ -1166,7 +1306,8 @@ mod tests {
             (
                 Scope::COMMAND,
                 "${nothing:x}",
-                "which is none of ${place:NAME}, ${env:NAME}, ${var:NAME} and ${input:NAME},",
+                "which is none of ${place:NAME}, ${env:NAME}, ${var:NAME}, ${app:NAME} and \
+                 ${input:NAME},",
             ),
             (Scope::STORE, "${env:HOME}", "which is not ${store:key},"),
             (Scope::STORE, "${place:data}", "which is not ${store:key},"),
@@ -1174,7 +1315,7 @@ mod tests {
             (
                 Scope::VAR,
                 "${env:HOME}",
-                "which is neither ${place:NAME} nor ${var:NAME},",
+                "which is none of ${place:NAME}, ${var:NAME} and ${app:NAME},",
             ),
             (
                 Scope::VAR,
@@ -1523,6 +1664,84 @@ mod tests {
         assert_eq!(
             error.unwrap_err(),
             "env CACHE: the place models has no path here"
+        );
+    }
+
+    #[test]
+    fn the_application_is_named_wherever_a_template_is_filled_for_one() {
+        // Every scope that is filled for one application takes each of
+        // the four names, in an env template and in a command line.
+
+        for scope in [
+            Scope::ENV,
+            Scope::COMMAND,
+            Scope::SERVICE,
+            Scope::SERVER,
+            Scope::VAR,
+        ] {
+            let template = Template::read(
+                scope,
+                "x",
+                "${app:name}-${app:release}-${app:revision}-${app:deployment}",
+            )
+            .unwrap();
+
+            assert_eq!(template.app().collect::<Vec<_>>(), App::NAMES);
+        }
+
+        let declared = stacks(&[("SERVICE", &[template("${app:name}@${app:revision}")])]);
+        assert_eq!(
+            value_of(&resolve(&declared).unwrap(), "SERVICE"),
+            "[name]@[revision]"
+        );
+        assert_eq!(
+            arguments(
+                "run",
+                &["--name=${app:deployment}".to_owned()],
+                &[],
+                &BTreeMap::new(),
+                references(Scope::COMMAND),
+            )
+            .unwrap(),
+            ["--name=[deployment]"]
+        );
+        assert_eq!(app_in("${app:release} ${env:X}"), ["release"]);
+
+        // A name the application does not have is refused with those
+        // it has, and an exec store's command, which is run for no
+        // application, takes none.
+
+        let unknown = parse("${app:host}").unwrap_err();
+        assert!(
+            unknown.contains(
+                "has ${app:host}, which is not ${app:name}, ${app:release}, ${app:revision} or \
+                 ${app:deployment}, at character 1"
+            ),
+            "{unknown}"
+        );
+        let stored = Template::read(Scope::STORE, "command: the argument", "${app:name}");
+        assert!(
+            stored
+                .unwrap_err()
+                .contains("which belongs in a template that is filled for one application,")
+        );
+
+        // Where nothing knows the application, a reference has no value.
+
+        let app = App {
+            name: "shop".to_owned(),
+            release: "r3".to_owned(),
+            revision: String::new(),
+            deployment: "store".to_owned(),
+        };
+        assert_eq!(app.value("release"), Some("r3"));
+        assert_eq!(app.value("revision"), Some(""));
+        assert_eq!(app.value("host"), None);
+        assert!(
+            NoNames
+                .app("X", "name")
+                .unwrap_err()
+                .contains("no application is known")
         );
     }
 }

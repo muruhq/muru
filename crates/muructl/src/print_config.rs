@@ -906,6 +906,13 @@ fn cap_notes(args: &crate::RunArgs, resolved: &crate::Resolved, serve: bool) -> 
 /// (issue 1030): its directory, and the binding or the declaration it
 /// came from.
 fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
+    // Issue 1246: a template names the revision and none is known.
+
+    let revision_unknown = resolved
+        .revision_unknown
+        .iter()
+        .map(|line| format!("{}{}.", line[..1].to_uppercase(), &line[1..]));
+
     resolved
         .places
         .named
@@ -942,8 +949,12 @@ fn place_notes(resolved: &crate::Resolved) -> Vec<String> {
                 .get(name)
                 .map_or("its value in [tool.muru.vars]", |set| set.origin.as_str());
 
-            format!("var {name} is {value:?} ({from}).")
+            format!(
+                "var {name} is {:?} ({from}).",
+                resolved.places.var_shown(name, value)
+            )
         }))
+        .chain(revision_unknown)
         .collect()
 }
 

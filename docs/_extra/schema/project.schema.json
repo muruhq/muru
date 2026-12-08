@@ -470,7 +470,7 @@
     "Declaration2": {
       "anyOf": [
         {
-          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`.",
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var, `${app:NAME}` is the application, by `name`, `release`, `revision` or `deployment`, and `$$` is a `$`.",
           "type": "string"
         },
         {
@@ -508,7 +508,7 @@
       "description": "The table form of a var's declaration.",
       "properties": {
         "default": {
-          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs.",
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var, `${app:NAME}` is the application, by `name`, `release`, `revision` or `deployment`, and `$$` is a `$`. With none, the var must be set where the project runs.",
           "type": "string"
         }
       },
@@ -1610,7 +1610,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
           "type": "object"
         }
       },
@@ -2041,7 +2041,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`.",
           "type": "object"
         }
       },
@@ -2319,7 +2319,7 @@
       "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
       "properties": {
         "template": {
-          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
+          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares, `${app:NAME}` is the application the process belongs to (`${app:name}`, `${app:release}`, `${app:revision}`, the commit the release came from, empty when none is known, and `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
           "type": "string"
         }
       },
@@ -2721,7 +2721,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/Declaration2"
       },
-      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
+      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
       "type": "object"
     },
     "websocket_max_message_size": {

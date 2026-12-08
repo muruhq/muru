@@ -471,6 +471,58 @@ pub fn var_uses(
     })
 }
 
+/// What a project's templates name of the application they are filled
+/// for (issue 1246), each one of `templates::App::NAMES`: in its `env`
+/// templates and command lines, those of its services and commands, and
+/// the values of its vars, declared and given.
+pub fn app_uses(
+    table: &muru_config::ToolMuru,
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    given: &Given,
+) -> Vec<String> {
+    use muru_config::templates::app_in;
+
+    let of_value = |value: &muru_config::EnvValue| match value {
+        muru_config::EnvValue::Template(value) => app_in(&value.template),
+        _ => Vec::new(),
+    };
+
+    let declared = table.vars.values().filter_map(|var| var.default());
+    let set = given.vars.values().map(|var| var.value.as_str());
+
+    in_templates(table, env, &of_value, &|text| app_in(text))
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(declared.chain(set).flat_map(app_in))
+        .collect()
+}
+
+/// The application a run's or a container's templates are filled for
+/// (issue 1246): there are no deployments, so the deployment is the
+/// application's own name, the one a daemon gives an application that
+/// nothing else places.
+pub fn app(name: &str, release: &str, revision: Option<String>) -> muru_config::templates::App {
+    muru_config::templates::App {
+        name: name.to_owned(),
+        release: release.to_owned(),
+        revision: revision.unwrap_or_default(),
+        deployment: name.to_owned(),
+    }
+}
+
+/// What says that `${app:revision}` is empty, where a project's
+/// templates name it and no commit is known: `how` says what gives one.
+pub fn revision_unknown(how: &str) -> String {
+    format!("the revision is unknown, so ${{app:revision}} is empty: {how}")
+}
+
+/// What gives a development run its revision.
+pub const RUN_REVISION: &str = "the project is in no git checkout with a commit";
+
+/// What gives a container its revision.
+pub const SERVE_REVISION: &str =
+    "give the commit with --metadata commit=COMMIT or MURU_SERVE_METADATA_COMMIT";
+
 /// The one walk of a project's `env` tables and command lines for the
 /// names they refer to, places or vars: `of_value` gives those of an
 /// `env` value and `in_text` those of a text read as a template.

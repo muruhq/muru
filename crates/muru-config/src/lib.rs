@@ -2228,8 +2228,11 @@ impl EnvValue {
 pub struct TemplateValue {
     /// The text, in which `${place:NAME}` is a place's absolute path,
     /// `${env:NAME}` is the value of another variable the process
-    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares
-    /// and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
+    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares,
+    /// `${app:NAME}` is the application the process belongs to
+    /// (`${app:name}`, `${app:release}`, `${app:revision}`, the commit
+    /// the release came from, empty when none is known, and
+    /// `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
     /// to a secret, is refused. A command's table takes `${input:NAME}`
     /// too, and a service's `${service:index}` and `${service:run_dir}`.
@@ -6803,7 +6806,30 @@ pub fn check_node_service(table: &Service) -> Result<(), String> {
         }
     }
 
-    check_service(table)
+    check_service(table)?;
+
+    // Issue 1246: a node's service belongs to no application, so its
+    // templates name none.
+
+    let templated = table.env.iter().filter_map(|(name, value)| match value {
+        EnvValue::Template(value) => Some((format!("env {name}"), value.template.as_str())),
+        _ => None,
+    });
+    let texts = table
+        .texts()
+        .into_iter()
+        .map(|(key, _, text)| (key.to_owned(), text));
+
+    for (key, text) in templated.chain(texts) {
+        if let Some(name) = templates::app_in(text).first() {
+            return Err(format!(
+                "{key}: {text:?} has ${{app:{name}}}, which belongs in a template that is filled \
+                 for one application; a node's service belongs to none"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Check a project's service, `[tool.muru.services.NAME]` or a declared
@@ -7972,7 +7998,9 @@ pub struct App {
     /// name, for every release of it, each in place of the one the
     /// project's `[tool.muru.vars]` declares: text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`. Over the daemon's own `[vars]`.
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`. Over the daemon's own
+    /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Environment variables every release deployed after this is
@@ -8444,8 +8472,10 @@ pub struct Document {
     /// Named values every application on the node may use, by name,
     /// from the daemon's own file: text in which `${var:NAME}` is
     /// another value of the table, `${place:NAME}` the absolute path of
-    /// a place of the `[places]` table and `$$` a `$`. An application's
-    /// own `[app.NAME.vars]` replaces one of the same name.
+    /// a place of the `[places]` table, `${app:NAME}` the application
+    /// that uses the value, by `name`, `release`, `revision` or
+    /// `deployment`, and `$$` a `$`. An application's own
+    /// `[app.NAME.vars]` replaces one of the same name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
@@ -9137,8 +9167,9 @@ pub struct RunSettings {
     /// The values of the project's named values for every checkout's
     /// run, by name, each in place of the one `[tool.muru.vars]`
     /// declares: text in which `${place:NAME}` is a place's absolute
-    /// path, `${var:NAME}` another named value and `$$` a `$`. A key of
-    /// the project's own run table; in muru.local.toml the table is
+    /// path, `${var:NAME}` another named value, `${app:NAME}` the
+    /// application, by `name`, `release`, `revision` or `deployment`,
+    /// and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is
     /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
@@ -9506,7 +9537,8 @@ pub struct ServeSettings {
     /// The values of the project's named values in the container, by
     /// name, each in place of the one `[tool.muru.vars]` declares: text
     /// in which `${place:NAME}` is a place's absolute path,
-    /// `${var:NAME}` another named value and `$$` a `$`.
+    /// `${var:NAME}` another named value, `${app:NAME}` the application,
+    /// by `name`, `release`, `revision` or `deployment`, and `$$` a `$`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Start the application's host, workers, commands and services from
@@ -9809,7 +9841,9 @@ pub struct ToolMuru {
     /// every argument of a command's `run`, a service's `command` and a
     /// managed server's `command`. A value is text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`, a table with `default`, or `{}` for a
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`, a table with
+    /// `default`, or `{}` for a
     /// value every way of running must set. A named value is given to no
     /// process as a variable, and holds no secret.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -13210,6 +13244,20 @@ mod service_tests {
             check_node_service(&project.services["litestream"])
                 .unwrap_err()
                 .starts_with("required is for a service a project declares")
+        );
+
+        // Issue 1246: a project's service names its application in a
+        // template, and a node's, which belongs to none, does not.
+
+        let named = service(
+            "command = ['x', '--name', '${app:name}']\n\
+             env.RELEASE = { template = '${app:release}' }\n",
+        );
+        assert_eq!(check_project_service(&named), Ok(()));
+        assert_eq!(
+            check_node_service(&named).unwrap_err(),
+            "env RELEASE: \"${app:release}\" has ${app:release}, which belongs in a template \
+             that is filled for one application; a node's service belongs to none"
         );
 
         // A project's service runs as its application, inside its source.

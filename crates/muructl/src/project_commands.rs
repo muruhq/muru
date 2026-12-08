@@ -523,6 +523,20 @@ pub async fn own(
         }
     };
 
+    // Issue 1246: the application the command's templates are filled
+    // for. No release serves, so the release is empty, as MURU_RELEASE
+    // is not set; the revision is the checkout's commit, or the one the
+    // container was given.
+
+    let revision = match way {
+        crate::places::Way::Run => crate::release_metadata::commit(&project),
+        crate::places::Way::Serve => std::env::var("MURU_SERVE_METADATA_COMMIT")
+            .ok()
+            .filter(|commit| !commit.is_empty()),
+    };
+
+    let places = places.for_app(crate::places::app(&app, "", revision));
+
     // Issue 1055: the templates see what Muru sets for the command, as a
     // daemon's do.
 

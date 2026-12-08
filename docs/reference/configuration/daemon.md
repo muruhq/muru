@@ -33,7 +33,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `secrets` | table, {ref}`[secrets] <config-daemon-secrets>` |  | Secret stores. |
 | `shutdown` | table, {ref}`[shutdown] <config-daemon-shutdown>` |  | What SIGTERM means to the daemon, and how a shutdown runs. |
 | `tools` | table, {ref}`[tools] <config-daemon-tools>` |  | uv and interpreter installs. |
-| `vars` | table of strings |  | Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name. |
+| `vars` | table of strings |  | Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table, `${app:NAME}` the application that uses the value, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name. |
 
 (config-daemon-client-class)=
 ## `[[client_class]]`

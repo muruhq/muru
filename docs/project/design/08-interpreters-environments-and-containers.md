@@ -248,6 +248,7 @@ An `env` value may be `{ template = "TEXT" }` (issue 1031, ADR 0097), allowed wh
 - `${place:NAME}` is the absolute path of a place, one the project declares or one Muru provides, resolved as the `place` form resolves it. The reference takes a name and nothing else (issue 1039, ADR 0098): a directory in the place is text written after it, `${place:data}/exports`, and a reference with anything after the name names no place and is refused. The `NAME:SUBDIR` form stays where a setting is a place reference by itself: `sendfile_roots`, a static entry's `dir`, a place's default and binding, and `{ place = "NAME:SUBDIR" }`.
 - `${env:NAME}` is the variable NAME of the environment the process starts with: an entry of the `env` tables, a variable Muru sets (item 4 above), or one the process inherits (items 1 and 2 under the daemon; the environment muructl was started with under `muructl run` and `muructl serve`, or with `clean_env` the base and what their own `pass_env` names, section 8.7.4).
 - `${var:NAME}` is the value of a var, a value the project declares by name or a way of running sets (section 8.7.3, issue 1042, ADR 0099). It is the same in every process of the release.
+- `${app:NAME}` is the application the template is filled for: `${app:name}`, `${app:release}`, `${app:revision}` and `${app:deployment}` (section 8.7.5, issue 1246, ADR 0127).
 - `$$` is a `$`. Any other `$` is refused, with its position.
 
 The rules:
@@ -357,6 +358,29 @@ Nothing else of the shell or the container reaches them. Both settings are off b
 **What shows it.** `--print-config` has `clean_env` and `pass_env`, each with the layers it came from. A start-up line says the environment is clean and how many variables `pass_env` passed. `muructl debug inspect` shows the values of the base and of what is passed, as under the daemon (section 11.7), where otherwise most of a run's variables are named without a value.
 
 **One code path.** The base and the patterns are `commands::passed_from_daemon`, given muructl's environment and the list; an entry is checked by `commands::check_pass_env`, which the daemon's own file is checked by; a command's and a service's variables are laid over the base by `commands::environment`, as a release's are, and the host's by `commands::over_base`, the step of that function that does it; and the host is started with `HostSpec::clean_env`, the field the daemon sets. muructl works the base out once, when it starts (`clean_env::Start`), and every process of the run is given the same one.
+
+### 8.7.5 The application in a template
+
+A template had no typed reference to the application it is filled for. A project's `env` template reached the name only as `${env:MURU_APP}` and the release as `${env:MURU_RELEASE}`, which work only inside a process's environment, and nothing gave the commit a release came from or the deployment that owns the application. `${app:NAME}` is that reference (issue 1246, ADR 0127), read by the templates module as every other is:
+
+| Reference | Is | Under `muructl run` and `muructl serve` |
+| --- | --- | --- |
+| `${app:name}` | the application's name, as `MURU_APP` | the same |
+| `${app:release}` | the release, as `MURU_RELEASE` | `r1`, then `r2` and so on as a reload starts each release; empty for a command of the project run with no run or serve |
+| `${app:revision}` | the commit the release came from, the `commit` of its metadata (section 9.14) | the commit of the project's git checkout under `run`, asked of git once at start and only when a template names it; `--metadata commit=COMMIT`, else `MURU_SERVE_METADATA_COMMIT`, under `serve` |
+| `${app:deployment}` | the deployment that owns the application (section 10.4) | the application's name, the deployment a daemon gives an application that nothing else places |
+
+**Where.** Wherever a template is filled for one application: an `env` template of the project, of the application's settings, of a release, of a command and of a service, every command line (section 8.7.2), the value of a var (section 8.7.3), and the templates of the daemon's own file that it fills for each application, of which the key of `[secrets.default]` is the first (section 10.8). An exec secret store's command is run for no application and refuses the reference as one that does not belong; a node's own `[service.NAME]`, which belongs to none either, refuses it when the table is read. A name other than the four is refused when the configuration is read, with the four.
+
+**No variables.** Nothing is added to what Muru sets: `MURU_APP` and `MURU_RELEASE` stay, and a project that wants the revision or the deployment in its environment names the variable itself, `SENTRY_RELEASE = { template = "${app:revision}" }`.
+
+**No commit.** `${app:revision}` is empty when no commit is known: a deploy from a directory git does not track, a container whose image was given none, a release recorded before metadata was. An empty Sentry release or service version is a gap, not a reason for a release not to start. It is said where the configuration is shown, and only when a template names the revision: by `muructl deploy` and its `--dry-run` (`places::revision_note`, the release's `revision_note`), by `muructl release show`, by the start of a run or a serve and by `--print-config`.
+
+**When.** A template is filled when the release starts, as every template is, and the four values are those of the release, so a restart of the same release gives the same ones. The deployment is the one recorded for the application; a deploy or an apply that places it says so to the releases it starts before the record is written (`Info::place`), so a release's first start names the deployment it is being placed in.
+
+**A var.** A var's value is resolved once for a release with its places and the vars it names (`vars::resolve`), and what it names of its application is left as a reference in the result, a `$` in it still doubled; `vars::fill` fills it where the var is used, for the application and release in hand (`Places::var_value`). The daemon's machine-wide `[vars]` take the reference too and have a value for each application that uses them, and none where no application is known.
+
+**One code path.** `templates::App` holds the four values, `Part::App` is the reference, a `Scope` says whether it is taken (`Scope::STORE` alone does not), and `Names::app` gives the value beside a place's path and a var's value. A release's `Places` carry its `App` (`places::release_app`), and `Known` keeps what a service or a managed server names of it for its later instances. Host names and the path an application is mounted at are not references: they change without a new release.
 
 ## 8.8 The archive of a project's source
 

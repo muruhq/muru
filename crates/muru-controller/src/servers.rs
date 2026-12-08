@@ -1732,6 +1732,7 @@ mod tests {
             places: [("data:".to_owned(), "/var/data".to_owned())].into(),
             vars: [("queue".to_owned(), "shop-default".to_owned())].into(),
             secrets: ["TOKEN".to_owned()].into(),
+            app: [("name".to_owned(), "shop".to_owned())].into(),
         }
     }
 

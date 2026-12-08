@@ -303,6 +303,13 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DURATION")]
     shutdown_budget: Option<String>,
 
+    /// What is served, as KEY=VALUE: commit=COMMIT gives the commit the
+    /// image was built from, which ${app:revision} stands for in the
+    /// project's templates, over the MURU_SERVE_METADATA_COMMIT
+    /// variable. commit is the one key.
+    #[arg(long = "metadata", value_name = "KEY=VALUE", value_parser = crate::release_metadata::parse_flag)]
+    metadata: Vec<(String, String)>,
+
     /// Where the value of a secret the project names comes from, as
     /// NAME=env:VARIABLE or NAME=file:PATH, over a
     /// MURU_SERVE_SECRET_NAME variable, the secrets of the file --config
@@ -756,6 +763,11 @@ pub struct Mode {
     /// over them, the `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME`
     /// variables over those, and `--place` and `--var` over all three.
     pub given: crate::places::Given,
+    /// The commit the image was built from, which `${app:revision}`
+    /// stands for (issue 1246): `--metadata commit=COMMIT`, else the
+    /// `MURU_SERVE_METADATA_COMMIT` variable; none when neither gives
+    /// one.
+    pub revision: Option<String>,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -899,6 +911,28 @@ impl SpoolRule {
 struct RunOnly {
     #[command(flatten)]
     args: crate::RunArgs,
+}
+
+/// The commit `--metadata commit=COMMIT` gives, the last one given,
+/// else the `MURU_SERVE_METADATA_COMMIT` variable's (issue 1246); an
+/// empty one is none. A key that is not `commit` is refused, since
+/// nothing is recorded where there are no releases to record it with.
+fn revision(
+    flags: &[(String, String)],
+    read: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some((key, _)) = flags.iter().find(|(key, _)| key != "commit") {
+        anyhow::bail!("--metadata {key}: muructl serve takes commit=COMMIT alone");
+    }
+
+    let commit = match flags.last() {
+        Some((_, commit)) => Some(commit.clone()),
+        None => read(&format!("{ENV_PREFIX}METADATA_COMMIT")),
+    };
+
+    Ok(commit
+        .map(|commit| commit.trim().to_owned())
+        .filter(|commit| !commit.is_empty()))
 }
 
 /// Run `muructl serve`.
@@ -1556,6 +1590,7 @@ fn prepare(
         secrets: secret_bindings(&project, &files, &args.secrets)?,
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
+        revision: revision(&args.metadata, &read)?,
         given: crate::places::serve_given(
             &project,
             &table
@@ -2100,6 +2135,30 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_commit_is_the_options_else_the_variables() {
+        let variable =
+            |name: &str| (name == "MURU_SERVE_METADATA_COMMIT").then(|| "abc".to_owned());
+        let none = |_: &str| None;
+        let flag = |commit: &str| vec![("commit".to_owned(), commit.to_owned())];
+
+        assert_eq!(revision(&[], &none).unwrap(), None);
+        assert_eq!(revision(&[], &variable).unwrap(), Some("abc".to_owned()));
+        assert_eq!(
+            revision(&flag("4f2a9c1"), &variable).unwrap(),
+            Some("4f2a9c1".to_owned())
+        );
+
+        // An empty commit is none, and commit is the one key.
+
+        assert_eq!(revision(&flag(""), &variable).unwrap(), None);
+        let refused = revision(&[("ref".to_owned(), "main".to_owned())], &none).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "--metadata ref: muructl serve takes commit=COMMIT alone"
+        );
+    }
 
     fn parse(argv: &[&str]) -> ServeArgs {
         #[derive(Parser)]

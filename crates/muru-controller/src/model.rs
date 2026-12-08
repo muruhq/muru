@@ -782,7 +782,9 @@ pub struct ReleaseSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, muru_config::Service>,
     /// Section 9.14: what the deploy recorded of where the code came
-    /// from, as checked against the limits; never in the environment.
+    /// from, as checked against the limits; not in the environment but
+    /// for `commit`, where a template asks for it as `${app:revision}`
+    /// (section 8.7.5).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
 }

@@ -673,13 +673,13 @@ impl RunState {
 
         crate::project_commands::Context {
             app: self.app.clone(),
+            places: self.places.clone().for_release(&release),
             release,
             project: self.project.clone(),
             python,
             pythonpath,
             env: self.served.env.clone(),
             base: self.served.base.clone(),
-            places: self.places.clone(),
             secrets: std::sync::Arc::clone(&self.served.secrets),
         }
     }

@@ -6748,6 +6748,10 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
         eprintln!("muru: note: {note}");
     }
 
+    if !release.revision_note.is_empty() {
+        eprintln!("muru: note: {}", release.revision_note);
+    }
+
     if !release.deployment.is_empty() {
         eprintln!(
             "muru: {}",
@@ -10858,6 +10862,13 @@ pub async fn release_show(release: String, socket: SocketArgs, json: bool) -> an
         for line in &release.secrets {
             println!("  {line}");
         }
+    }
+
+    // What the release's templates name of its application: a revision
+    // they name and it does not have is said.
+
+    if !release.revision_note.is_empty() {
+        println!("{}", release.revision_note);
     }
 
     // Section 4.6: each limit the release asks for that a cap lowers
