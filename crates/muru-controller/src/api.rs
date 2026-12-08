@@ -2634,6 +2634,99 @@ impl Admin for Service {
         Ok(Response::new(answer))
     }
 
+    async fn set_secret(
+        &self,
+        request: Request<pb::SetSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::set_secret_request::Target;
+
+        let request = request.into_inner();
+
+        let target = match request.target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::set(&state, &provisioning, &target, &request.value)
+        })
+        .await
+        .map_err(internal)??;
+
+        // Section 11.5: the change is an event that names the store and
+        // the key, and never the value.
+
+        self.handle.events.emit(
+            "secret.set",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was set", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn remove_secret(
+        &self,
+        request: Request<pb::RemoveSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::remove_secret_request::Target;
+
+        let target = match request.into_inner().target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::remove(&state, &provisioning, &target)
+        })
+        .await
+        .map_err(internal)??;
+
+        self.handle.events.emit(
+            "secret.removed",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was removed", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn list_secrets(
+        &self,
+        request: Request<pb::ListSecretsRequest>,
+    ) -> Result<Response<pb::ListSecretsResponse>, Status> {
+        use pb::list_secrets_request::Scope;
+
+        let scope = match request.into_inner().scope {
+            Some(Scope::Store(store)) => crate::secret_admin::Scope::Store(store),
+            Some(Scope::App(app)) => crate::secret_admin::Scope::App(app),
+            None => {
+                return Err(Status::invalid_argument("name a store or an application"));
+            }
+        };
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let secrets = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::list(&state, &provisioning, &scope)
+        })
+        .await
+        .map_err(internal)??;
+
+        Ok(Response::new(pb::ListSecretsResponse { secrets }))
+    }
+
     async fn list_certificates(
         &self,
         _: Request<pb::ListCertificatesRequest>,
@@ -4674,6 +4767,16 @@ impl Service {
                 &provisioning,
                 &layer,
             )?;
+
+            // Issue 1228: a key that is bound and has no value refuses
+            // the deploy and its dry run, where it once failed the
+            // release at its start. Every such secret is named.
+
+            let unset = crate::app_settings::unset_secrets(&spec, &provisioning.secret_stores());
+
+            if !unset.is_empty() {
+                return Err(unset.join("\n"));
+            }
 
             // Issue 1009: a node may run no services of a project.
 

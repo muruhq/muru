@@ -2524,6 +2524,22 @@ impl SecretDefault {
         })
     }
 
+    /// The secret of the application `app` whose key is `key`, when the
+    /// template makes that key for one: what a listing says of a value
+    /// no release names yet (issue 1228).
+    pub fn secret_of(&self, app: &str, key: &str) -> Option<String> {
+        // The mark stands where the secret's name goes. No key holds
+        // it, so the text either side of it is the template's own.
+
+        const MARK: &str = "\0";
+        let filled = self.key_for(app, MARK).ok()?;
+        let (before, after) = filled.split_once(MARK)?;
+        let name = key.strip_prefix(before)?.strip_suffix(after)?;
+
+        (check_secret_name(name).is_ok() && self.key_for(app, name).ok()?.as_str() == key)
+            .then(|| name.to_owned())
+    }
+
     /// Check the table: a store, and a key that is a template of the
     /// application's name and the secret's and that names the secret.
     pub fn check(&self) -> Result<(), String> {
@@ -2909,6 +2925,12 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]
     pub timeout: Option<String>,
+    /// For a file store, whether the daemon sets and removes its values
+    /// for the clients of the Admin API, `muructl secret` among them. A
+    /// store whose directory something else writes leaves it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub writable: bool,
 }
 
 /// The `[timeouts]` table of a release or a `[tool.muru]` table (section
@@ -13079,6 +13101,21 @@ mod service_tests {
             default("${ap}.${secret:name}")
                 .key_for("shop", "x")
                 .is_err()
+        );
+
+        // Issue 1228: a key is read back as the secret it is for.
+
+        assert_eq!(
+            keyed.secret_of("shop", "shop.db_password").as_deref(),
+            Some("db_password")
+        );
+        assert_eq!(keyed.secret_of("blog", "shop.db_password"), None);
+        assert_eq!(keyed.secret_of("shop", "shop.Not-A-Name"), None);
+        assert_eq!(
+            default("${secret:name}-of-${app:name}")
+                .secret_of("shop", "api_key-of-shop")
+                .as_deref(),
+            Some("api_key")
         );
         assert_eq!(
             super::SecretDefault {

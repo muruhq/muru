@@ -150,10 +150,12 @@ muru.service.worker[0]: worker for jobs@r1 stopped
 ## Under the daemon
 
 The daemon keeps secrets in stores its configuration file declares. Add
-a store that keeps each secret in a file, then start the daemon:
+a store that keeps each secret in a file, which the daemon may write
+when `muructl secret set` asks it to, then start the daemon:
 
 ```
 muructl daemon config set secrets.store.local.kind file
+muructl daemon config set secrets.store.local.writable true
 ```
 
 ```

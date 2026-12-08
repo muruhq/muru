@@ -1440,7 +1440,7 @@ path when every command must find the same one.
 The daemon's own commands take all five flags: the `muructl daemon`
 commands, `muructl up` and `muructl mcp serve --up`, so one set of
 flags starts, stops and reloads a daemon. So does `muructl secret`,
-which reads the daemon's file. Every other command only talks to a
+which reads the daemon's file when no daemon is running. Every other command only talks to a
 running daemon, and takes `--socket`, `--run-dir` and `--system` to find
 it.
 

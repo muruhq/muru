@@ -139,6 +139,19 @@ service Admin {
   rpc PruneLogs(PruneLogsRequest) returns (PruneLogsResponse);
 
   // The certificates of the daemon's store and those its hosts and listeners serve.
+  // Issue 1228: the values of a file secret store the
+  // daemon's file marks writable. A call names a store and a key, or an
+  // application and a secret by the name its project gives it, for which
+  // the daemon finds the store and key as a deploy would: the
+  // application's binding, then the daemon's default. A key is checked
+  // by every call, a removal included. No call gives a value back, and
+  // none is written to an event, a log, the state store or an export.
+  rpc SetSecret(SetSecretRequest) returns (Secret);
+  rpc RemoveSecret(RemoveSecretRequest) returns (Secret);
+  // The keys of a file store that have a value, or the secrets of one
+  // application, each with when it was last set and the applications'
+  // secrets that reach it; never a value.
+  rpc ListSecrets(ListSecretsRequest) returns (ListSecretsResponse);
   rpc ListCertificates(ListCertificatesRequest) returns (ListCertificatesResponse);
   // Issue a certificate into the store for the names given, or put a certificate and its key there.
   rpc PutCertificate(PutCertificateRequest) returns (PutCertificateResponse);
@@ -860,6 +873,60 @@ message AppSettings {
 message SecretRef {
   string store = 1;
   string key = 2;
+}
+
+// A secret of an application, by the name its project gives it.
+message NamedSecret {
+  string app = 1;
+  string secret = 2;
+}
+
+// Set a secret's value. The value is text: the ends of lines after it
+// are removed, and it is not empty, has no NUL and is at most 65536
+// bytes. It replaces the old value in one step.
+message SetSecretRequest {
+  oneof target {
+    SecretRef stored = 1;            // a store and a key
+    NamedSecret named = 2;           // an application and a secret's name
+  }
+  string value = 3;
+}
+
+// Remove a secret's value. A key that has none is not found.
+message RemoveSecretRequest {
+  oneof target {
+    SecretRef stored = 1;
+    NamedSecret named = 2;
+  }
+}
+
+message ListSecretsRequest {
+  oneof scope {
+    string store = 1;                // every key of the file store that has a value, and each key an application's secret reaches there that has none
+    string app = 2;                  // each secret of the application: those its serving release names, or its newest when none serves, those its settings bind, and those set under the daemon's default
+  }
+}
+
+message ListSecretsResponse {
+  repeated Secret secrets = 1;       // by store and key
+}
+
+// One key of a store, never with its value.
+message Secret {
+  string store = 1;
+  string key = 2;
+  optional bool has_value = 3;       // whether the key has a value; absent for an exec store, whose command is not run to find out
+  optional uint64 set_unix_ms = 4;   // when a file store's value was last set
+  repeated SecretUse uses = 5;       // the applications' secrets a release made now would read from this key
+  bool writable = 6;                 // whether SetSecret and RemoveSecret may change it: its store is a file store marked writable
+}
+
+// A secret of an application that reaches a key.
+message SecretUse {
+  string app = 1;
+  string secret = 2;                 // the name the project gives it
+  repeated string variables = 3;     // the variables that take it, as the release looked at declares them; none when no release names the secret
+  string from = 4;                   // what binds it: [app.NAME.secrets], or the daemon's [secrets.default]
 }
 
 // Set some of an application's settings and remove others. The settings

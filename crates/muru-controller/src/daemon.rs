@@ -2731,6 +2731,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
     provisioning.set_secret_default(settings.secret_default.clone());
+    provisioning.set_secret_stores(settings.secrets.clone());
 
     // Section 4.3: the certificate store, and the listeners' own
     // certificates, which name files or entries of it.
@@ -5338,6 +5339,9 @@ impl Daemon {
 
         if settings.secrets != self.secrets {
             self.secrets = settings.secrets;
+            self.info
+                .provisioning
+                .set_secret_stores(self.secrets.clone());
             let names: Vec<&str> = self
                 .secrets
                 .iter()

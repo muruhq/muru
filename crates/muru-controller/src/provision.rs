@@ -28,6 +28,11 @@ pub struct Provisioning {
     /// there is no daemon, or its file sets none. Shared by every copy,
     /// so a reload of the file changes it for them all.
     pub secret_default: std::sync::Arc<std::sync::RwLock<Option<muru_config::SecretDefault>>>,
+    /// The stores the daemon's file declares (section 10.8), which the
+    /// Admin API sets, removes and lists values in and a deploy checks
+    /// (issue 1228); none where there is no daemon. Shared as the
+    /// default is.
+    pub secret_stores: std::sync::Arc<std::sync::RwLock<Vec<crate::secrets::Store>>>,
 }
 
 impl Provisioning {
@@ -41,6 +46,7 @@ impl Provisioning {
             active: false,
             sources: None,
             secret_default: Default::default(),
+            secret_stores: Default::default(),
         }
     }
 
@@ -71,6 +77,7 @@ impl Provisioning {
             active: true,
             sources: Some(crate::sources::Sources::new(state_dir)),
             secret_default: Default::default(),
+            secret_stores: Default::default(),
         }
     }
 
@@ -88,6 +95,19 @@ impl Provisioning {
             .secret_default
             .write()
             .expect("secret default poisoned") = default;
+    }
+
+    /// The daemon's secret stores, as its file has them now.
+    pub fn secret_stores(&self) -> Vec<crate::secrets::Store> {
+        self.secret_stores
+            .read()
+            .expect("secret stores poisoned")
+            .clone()
+    }
+
+    /// Take the stores the daemon's file gives, at start and on reload.
+    pub fn set_secret_stores(&self, stores: Vec<crate::secrets::Store>) {
+        *self.secret_stores.write().expect("secret stores poisoned") = stores;
     }
 
     /// Whether a Python the node lacks may be downloaded for a release:

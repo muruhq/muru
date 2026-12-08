@@ -386,6 +386,7 @@ One `[secrets.store.NAME]` table.
 | `kind` | string | `""` | `file`, `env` or `exec`. |
 | `path` | string | `secrets/NAME` in the state directory | For a file store, the directory; the daemon's secrets directory under the store's name otherwise. A relative path is taken from the file's directory. |
 | `timeout` | string | `"5s"` | For an exec store, how long the command may take. |
+| `writable` | boolean | `false` | For a file store, whether the daemon sets and removes its values for the clients of the Admin API, `muructl secret` among them. A store whose directory something else writes leaves it off. |
 
 (config-daemon-shutdown)=
 ## `[shutdown]`

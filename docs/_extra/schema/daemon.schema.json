@@ -1058,6 +1058,11 @@
           "default": "5s",
           "description": "For an exec store, how long the command may take.",
           "type": "string"
+        },
+        "writable": {
+          "default": false,
+          "description": "For a file store, whether the daemon sets and removes its values for the clients of the Admin API, `muructl secret` among them. A store whose directory something else writes leaves it off.",
+          "type": "boolean"
         }
       },
       "type": "object"

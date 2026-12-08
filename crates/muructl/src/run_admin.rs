@@ -2553,6 +2553,9 @@ impl Admin for Service {
         list_stored_sources(pb::ListStoredSourcesRequest) -> pb::ListStoredSourcesResponse, "muructl source stored";
         list_certificates(pb::ListCertificatesRequest) -> pb::ListCertificatesResponse, "muructl cert";
         put_certificate(pb::PutCertificateRequest) -> pb::PutCertificateResponse, "muructl cert";
+        set_secret(pb::SetSecretRequest) -> pb::Secret, "muructl secret";
+        remove_secret(pb::RemoveSecretRequest) -> pb::Secret, "muructl secret";
+        list_secrets(pb::ListSecretsRequest) -> pb::ListSecretsResponse, "muructl secret";
         remove_certificate(pb::RemoveCertificateRequest) -> pb::RemoveCertificateResponse, "muructl cert remove";
         prune_cache(pb::PruneCacheRequest) -> pb::RemoveCacheResponse, "muructl cache prune";
         clear_cache(pb::ClearCacheRequest) -> pb::RemoveCacheResponse, "muructl cache clear";

@@ -1224,6 +1224,118 @@ pub fn named_secrets(spec: &crate::model::ReleaseSpec) -> BTreeMap<String, Vec<S
     names
 }
 
+/// Where the application's settings or the daemon's default keep the
+/// secret `secret`: the application's `secrets`, named as `table`, then
+/// the key the default's template makes for this application and
+/// secret. None when neither binds it.
+fn stored_binding(
+    app: &str,
+    secret: &str,
+    settings: &AppSettings,
+    default: Option<&muru_config::SecretDefault>,
+    table: &str,
+) -> Result<Option<crate::model::BoundSecret>, String> {
+    if let Some(stored) = settings.secrets.get(secret) {
+        return Ok(Some(crate::model::BoundSecret {
+            store: stored.store.clone(),
+            key: stored.key.clone(),
+            from: table.to_owned(),
+        }));
+    }
+
+    default
+        .map(|default| {
+            Ok(crate::model::BoundSecret {
+                store: default.store.clone(),
+                key: default.key_for(app, secret)?,
+                from: "the daemon's [secrets.default]".to_owned(),
+            })
+        })
+        .transpose()
+}
+
+/// Where the secret `secret` of `app` is kept, as a deploy that gives
+/// no binding of its own finds it (issue 1228): a variable of the
+/// application's settings with the secret's name and a store and key,
+/// the application's `secrets`, then the daemon's default. What the
+/// Admin API writes when it is given an application and a secret's
+/// name, and what a listing says reaches a key.
+pub fn binding_of(
+    app: &str,
+    secret: &str,
+    settings: &AppSettings,
+    default: Option<&muru_config::SecretDefault>,
+) -> Result<Option<crate::model::BoundSecret>, String> {
+    let table = format!("[app.{app}.secrets]");
+
+    let variable =
+        settings
+            .env
+            .iter()
+            .find_map(|entry| match (&entry.secret_store, &entry.secret_key) {
+                (Some(store), Some(key)) if entry.name == secret => {
+                    Some(crate::model::BoundSecret {
+                        store: store.clone(),
+                        key: key.clone(),
+                        from: table.clone(),
+                    })
+                }
+                _ => None,
+            });
+
+    match variable {
+        Some(bound) => Ok(Some(bound)),
+        None => stored_binding(app, secret, settings, default, &table),
+    }
+}
+
+/// The secrets a release names whose key has no value (issue 1228), as
+/// a deploy refuses them: each with its variables, the store and the
+/// key, and no value. A file store's key is a file, an env store's a
+/// variable of the daemon's environment; an exec store's command is
+/// not run until the release starts, so its keys are not checked.
+pub fn unset_secrets(
+    spec: &crate::model::ReleaseSpec,
+    stores: &[crate::secrets::Store],
+) -> Vec<String> {
+    let mut unset = Vec::new();
+
+    for (secret, variables) in named_secrets(spec) {
+        let Some(bound) = spec.secrets.get(&secret) else {
+            continue;
+        };
+
+        let named = format!("secret {secret} ({})", variables.join(", "));
+        let (store, key) = (&bound.store, &bound.key);
+
+        let Some(found) = stores.iter().find(|candidate| &candidate.name == store) else {
+            unset.push(format!(
+                "{named} has no value: {} binds it to the store {store}, and the daemon's file \
+                 declares no store of that name",
+                bound.from
+            ));
+            continue;
+        };
+
+        if found.has_value(key) != Some(false) {
+            continue;
+        }
+
+        unset.push(match found.kind {
+            crate::secrets::Kind::File(_) => format!(
+                "{named} has no value: the key {key} of the store {store} is not set; set it \
+                 with muructl secret set {store} {key}"
+            ),
+            _ => format!(
+                "{named} has no value: the store {store} reads the daemon's environment, which \
+                 has no variable {key}"
+            ),
+        });
+    }
+
+    unset
+}
+
 /// Bind each secret a release names to a store and key (ADR 0123, issue
 /// 1185), the first of: a variable of the secret's own name given as a
 /// store and key, which is how `--secret NAME=STORE:KEY` of a deploy or
@@ -1272,27 +1384,9 @@ fn bind_secrets(
             }
         });
 
-        let bound = flag.or_else(|| {
-            settings
-                .secrets
-                .get(secret)
-                .map(|stored| crate::model::BoundSecret {
-                    store: stored.store.clone(),
-                    key: stored.key.clone(),
-                    from: table.clone(),
-                })
-        });
-
-        // The daemon's default binds what nothing else does, to the key
-        // its template makes for this application and secret.
-
-        let bound = match (bound, default) {
-            (None, Some(default)) => Some(crate::model::BoundSecret {
-                store: default.store.clone(),
-                key: default.key_for(app, secret)?,
-                from: "the daemon's [secrets.default]".to_owned(),
-            }),
-            (bound, _) => bound,
+        let bound = match flag {
+            Some(bound) => Some(bound),
+            None => stored_binding(app, secret, settings, default, &table)?,
         };
 
         let Some(bound) = bound else {

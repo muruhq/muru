@@ -58,6 +58,7 @@ pub mod rollouts;
 pub mod rotation;
 pub mod runs;
 pub mod scaling;
+pub mod secret_admin;
 pub mod secrets;
 pub mod selector;
 pub mod servers;
