@@ -34,10 +34,19 @@ pub enum Kind {
     Server,
     /// `${store:key}`: the key an exec secret store is asked for.
     Store,
+    /// `${secret:name}`: the name of the secret the key of the daemon's
+    /// `[secrets.default]` is made for (issue 1245).
+    Secret,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Input, Kind::Service, Kind::Server, Kind::Store];
+    const ALL: [Kind; 5] = [
+        Kind::Input,
+        Kind::Service,
+        Kind::Server,
+        Kind::Store,
+        Kind::Secret,
+    ];
 
     /// The prefix, as it is written before the colon.
     pub fn prefix(self) -> &'static str {
@@ -46,6 +55,7 @@ impl Kind {
             Kind::Service => "service",
             Kind::Server => "server",
             Kind::Store => "store",
+            Kind::Secret => "secret",
         }
     }
 
@@ -57,6 +67,7 @@ impl Kind {
             Kind::Service => Some(&["index", "run_dir"]),
             Kind::Server => Some(&["bind", "socket", "port", "index"]),
             Kind::Store => Some(&["key"]),
+            Kind::Secret => Some(&["name"]),
         }
     }
 
@@ -68,6 +79,7 @@ impl Kind {
             Kind::Service => "a service's command, env, readiness and liveness",
             Kind::Server => "the command of a managed HTTP server's release",
             Kind::Store => "the command of an exec secret store",
+            Kind::Secret => "the key of the daemon's [secrets.default]",
         }
     }
 
@@ -118,12 +130,20 @@ impl App {
         }
     }
 
-    /// The references, as they are written, for one that is none of
-    /// them.
-    fn forms() -> String {
-        let forms = Self::NAMES.map(|name| format!("${{app:{name}}}"));
+    /// The references to `names`, as they are written, for one that is
+    /// none of them.
+    fn forms(names: &[&str]) -> String {
+        let forms: Vec<String> = names
+            .iter()
+            .map(|name| format!("${{app:{name}}}"))
+            .collect();
 
-        format!("{} or {}", forms[..3].join(", "), forms[3])
+        match forms.as_slice() {
+            [first @ .., last] if !first.is_empty() => {
+                format!("{} or {last}", first.join(", "))
+            }
+            _ => forms.concat(),
+        }
     }
 }
 
@@ -136,9 +156,9 @@ pub struct Scope {
     named: bool,
     /// Whether it takes the variables of an environment.
     env: bool,
-    /// Whether it is filled for one application, and so takes
-    /// `${app:NAME}`.
-    app: bool,
+    /// What it takes of the application it is filled for, of
+    /// `App::NAMES`: nothing where it is filled for none.
+    app: &'static [&'static str],
     /// Whether it takes every prefix: for reading what was checked where
     /// it was written.
     any: bool,
@@ -147,33 +167,39 @@ pub struct Scope {
 impl Scope {
     /// An `env` table of a release, an application or a project: places,
     /// vars, variables and the application.
-    pub const ENV: Scope = Scope::of(None, true, true, true);
+    pub const ENV: Scope = Scope::of(None, true, true, &App::NAMES);
 
     /// A declared command's `run` and `env`: its inputs too.
-    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true, true, true);
+    pub const COMMAND: Scope = Scope::of(Some(Kind::Input), true, true, &App::NAMES);
 
     /// A service's `command`, `env`, `readiness` and `liveness`: its
     /// instance's index and directory too.
-    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true, true, true);
+    pub const SERVICE: Scope = Scope::of(Some(Kind::Service), true, true, &App::NAMES);
 
     /// A managed HTTP server release's `command`: its instance's address
     /// and index too.
-    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true, true, true);
+    pub const SERVER: Scope = Scope::of(Some(Kind::Server), true, true, &App::NAMES);
 
     /// An exec secret store's `command`: the key and nothing else, since
     /// the daemon runs it with no release, no environment of one and no
     /// application.
-    pub const STORE: Scope = Scope::of(Some(Kind::Store), false, false, false);
+    pub const STORE: Scope = Scope::of(Some(Kind::Store), false, false, &[]);
 
     /// The value of a var (section 8.7.3): places, other vars and the
     /// application, and no variable and nothing of one process, so that
     /// it has one value for the release.
-    pub const VAR: Scope = Scope::of(None, true, false, true);
+    pub const VAR: Scope = Scope::of(None, true, false, &App::NAMES);
 
     /// What is left of a var's value once its places and the vars it
     /// names are filled (`vars::resolve`): the application alone, which
     /// is filled where the var is used (`vars::fill`).
-    pub const APP: Scope = Scope::of(None, false, false, true);
+    pub const APP: Scope = Scope::of(None, false, false, &App::NAMES);
+
+    /// The key of the daemon's `[secrets.default]` (issue 1245): the
+    /// secret's name and the application's, and nothing else. A key is
+    /// found for an application before any release of it exists, so it
+    /// takes nothing of a release.
+    pub const SECRET_KEY: Scope = Scope::of(Some(Kind::Secret), false, false, &["name"]);
 
     /// Any reference at all: for reading a template that was checked
     /// where it was written, to find what it names.
@@ -181,11 +207,11 @@ impl Scope {
         own: None,
         named: true,
         env: true,
-        app: true,
+        app: &App::NAMES,
         any: true,
     };
 
-    const fn of(own: Option<Kind>, named: bool, env: bool, app: bool) -> Self {
+    const fn of(own: Option<Kind>, named: bool, env: bool, app: &'static [&'static str]) -> Self {
         Self {
             own,
             named,
@@ -217,8 +243,10 @@ impl Scope {
             forms.push("${var:NAME}".to_owned());
         }
 
-        if self.app {
+        if self.app.len() == App::NAMES.len() {
             forms.push("${app:NAME}".to_owned());
+        } else {
+            forms.extend(self.app.iter().map(|name| format!("${{app:{name}}}")));
         }
 
         if let Some(kind) = self.own {
@@ -352,11 +380,14 @@ impl Template {
                         ),
                     ));
                 }
-                ("app", _) if scope.app && App::NAMES.contains(&name) => Part::App(name.to_owned()),
-                ("app", _) if scope.app => {
+                ("app", _) if scope.app.contains(&name) => Part::App(name.to_owned()),
+                ("app", _) if !scope.app.is_empty() => {
                     return Err(refused(
                         at,
-                        format!("has ${{{reference}}}, which is not {},", App::forms()),
+                        format!(
+                            "has ${{{reference}}}, which is not {},",
+                            App::forms(scope.app)
+                        ),
                     ));
                 }
                 ("app", _) => {
@@ -368,7 +399,7 @@ impl Template {
                         ),
                     ));
                 }
-                ("secret", _) => {
+                ("secret", _) if !scope.takes(Kind::Secret) => {
                     return Err(refused(
                         at,
                         format!(
@@ -1244,6 +1275,7 @@ mod tests {
             ),
             ("${server:bind}", "a managed HTTP server's release", 1),
             ("${store:key}", "the command of an exec secret store", 1),
+            ("${secret:name}", "which a template never takes", 1),
             ("${env:2X}", "not a variable name", 1),
             ("${env:}", "not a variable name", 1),
             ("${place:Bad Name}", "names no place", 1),
@@ -1743,5 +1775,63 @@ mod tests {
                 .unwrap_err()
                 .contains("no application is known")
         );
+    }
+
+    #[test]
+    fn the_key_of_the_secret_default_takes_the_applications_name_and_the_secrets() {
+        let read = |text: &str| Template::read(Scope::SECRET_KEY, "[secrets.default] key", text);
+
+        let template = read("${app:name}.${secret:name}$$").unwrap();
+        assert_eq!(
+            template.parts(),
+            [
+                Part::App("name".to_owned()),
+                Part::Text(".".to_owned()),
+                Part::Own(Kind::Secret, "name".to_owned()),
+                Part::Text("$".to_owned()),
+            ]
+        );
+
+        // What the key does not take is refused as in any template: the
+        // form it had before, a mistyped reference, a stray dollar sign,
+        // a reference of another kind, and what is of a release, since a
+        // key is found before any release exists.
+
+        for (text, why) in [
+            (
+                "${app}.${name}",
+                "has ${app}, which is not ${app:name}, at character 1",
+            ),
+            (
+                "${ap}.${secret:name}",
+                "has ${ap}, which is neither ${app:name} nor ${secret:name}, at character 1",
+            ),
+            (
+                "${app:name}.${name}",
+                "has ${name}, which is neither ${app:name} nor ${secret:name}, at character 13",
+            ),
+            ("${secret:name} $", "has a $ that begins no reference"),
+            (
+                "${env:HOSTNAME}.${secret:name}",
+                "has ${env:HOSTNAME}, which is neither ${app:name} nor ${secret:name},",
+            ),
+            (
+                "${app:release}.${secret:name}",
+                "has ${app:release}, which is not ${app:name},",
+            ),
+            (
+                "${secret:app}.${secret:name}",
+                "has ${secret:app}, which is not ${secret:name},",
+            ),
+            (
+                "${store:key}",
+                "has ${store:key}, which belongs in the command of an exec secret store,",
+            ),
+        ] {
+            let error = read(text).unwrap_err();
+
+            assert!(error.starts_with("[secrets.default] key "), "{error}");
+            assert!(error.contains(why), "{error}");
+        }
     }
 }

@@ -205,7 +205,7 @@ kind = "file"
 
 [secrets.default]
 store = "local"
-key = "${app}.${name}"
+key = "${app:name}.${secret:name}"
 ```
 
 ```console

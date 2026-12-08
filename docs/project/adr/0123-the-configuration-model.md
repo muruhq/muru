@@ -370,3 +370,9 @@ Sections 4.14, 10.3, 10.8, 10.13 and 13.8. Issues 1224 (this record),
 [ADR 0112](0112-muructl-deploy-reads-the-applications-table-of-the-file-beside-its-source.md)
 and
 [ADR 0118](0118-muru-serve-toml-holds-the-images-settings.md).
+
+The form of the key of `[secrets.default]`, `${app}` and `${name}`
+replaced as plain text, is superseded by
+[ADR 0128](0128-the-key-of-the-secret-default-is-a-template.md): the key
+is a template of `${app:name}` and `${secret:name}`. The default
+itself, where it is set and what it binds, stands.

@@ -1182,24 +1182,28 @@ fn bind_secrets(
             }
         });
 
-        let bound = flag
-            .or_else(|| {
-                settings
-                    .secrets
-                    .get(secret)
-                    .map(|stored| crate::model::BoundSecret {
-                        store: stored.store.clone(),
-                        key: stored.key.clone(),
-                        from: table.clone(),
-                    })
-            })
-            .or_else(|| {
-                default.map(|default| crate::model::BoundSecret {
-                    store: default.store.clone(),
-                    key: default.key_for(app, secret),
-                    from: "the daemon's [secrets.default]".to_owned(),
+        let bound = flag.or_else(|| {
+            settings
+                .secrets
+                .get(secret)
+                .map(|stored| crate::model::BoundSecret {
+                    store: stored.store.clone(),
+                    key: stored.key.clone(),
+                    from: table.clone(),
                 })
-            });
+        });
+
+        // The daemon's default binds what nothing else does, to the key
+        // its template makes for this application and secret.
+
+        let bound = match (bound, default) {
+            (None, Some(default)) => Some(crate::model::BoundSecret {
+                store: default.store.clone(),
+                key: default.key_for(app, secret)?,
+                from: "the daemon's [secrets.default]".to_owned(),
+            }),
+            (bound, _) => bound,
+        };
 
         let Some(bound) = bound else {
             return Err(format!(

@@ -111,7 +111,7 @@ def config(tmp_path: Path) -> str:
     return (
         f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n"
         "[secrets.store.local]\nkind = 'file'\n\n"
-        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n"
     )
 
 

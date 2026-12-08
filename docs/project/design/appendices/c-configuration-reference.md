@@ -135,7 +135,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | env values with secret = "NAME" and optional as = 'file' | project, its commands and services | none | 10.8 |
 | `[secrets]` NAME = { env } or { file }; `--secret NAME=env:VARIABLE\|file:PATH`; `MURU_SERVE_SECRET_NAME` | muru.local.toml, muru.serve.toml, serve file; run and serve flags; serve's environment | the variable of the same name, or NAME_FILE | 10.8 |
-| `[app.NAME.secrets]` NAME = { store, key }; `[secrets.default]` (store, key with `${app}` and `${name}`) | applied files and muru.deploy.toml; daemon file | no default | 10.8 |
+| `[app.NAME.secrets]` NAME = { store, key }; `[secrets.default]` (store, key, a template of `${app:name}` and `${secret:name}`) | applied files and muru.deploy.toml; daemon file | no default | 10.8 |
 | bytecode | release | redirect | 8.2 |
 | commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 

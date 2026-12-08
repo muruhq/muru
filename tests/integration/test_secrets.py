@@ -320,7 +320,7 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
     daemon = start_daemon(
         tmp_path,
         config_extra="[secrets.store.local]\nkind = 'file'\n\n"
-        "[secrets.default]\nstore = 'local'\nkey = '${name}'\n",
+        "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n",
     )
     files = daemon.files_dir
     applied_file = tmp_path / "applied.toml"

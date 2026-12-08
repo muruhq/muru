@@ -293,11 +293,30 @@ app = 'blog'
         # The daemon's default keeps each application's secrets apart, and
         # the plan says where each comes from.
 
-        with (daemon.base / "muru.toml").open("a") as handle:
-            handle.write("\n[secrets.default]\nstore = 'local'\nkey = '${app}.${name}'\n")
+        # Issue 1245: the key is a template of typed references, so a
+        # mistyped one refuses the file where it once made a key that no
+        # store had, and so does a key that does not name the secret.
 
+        config = daemon.base / "muru.toml"
+        before = config.read_text()
+
+        for key, why in (
+            ("${ap}.${secret:name}", "has ${ap}, which is neither ${app:name} nor ${secret:name}"),
+            ("${app}.${name}", "has ${app}, which is not ${app:name}"),
+            ("${app:name}", "key needs ${secret:name}, the secret's name"),
+            ("${app:name}/${secret:name}", "so a key has no /"),
+        ):
+            config.write_text(f"{before}\n[secrets.default]\nstore = 'local'\nkey = '{key}'\n")
+            refused = daemon.muructl("daemon", "reload", check=False)
+            assert refused.returncode != 0, key
+            assert why in refused.stdout + refused.stderr, refused
+
+        key = "${app:name}.${secret:name}"
+        config.write_text(f"{before}\n[secrets.default]\nstore = 'local'\nkey = '{key}'\n")
         reloaded = daemon.muructl("daemon", "reload").stdout
-        assert "changed [secrets.default] (store local, key ${app}.${name})" in reloaded, reloaded
+        assert (
+            "changed [secrets.default] (store local, key ${app:name}.${secret:name})" in reloaded
+        ), reloaded
 
         plan = daemon.muructl("deploy", *python, "--dry-run", cwd=shop)
         assert (

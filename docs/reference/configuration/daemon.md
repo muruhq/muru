@@ -372,7 +372,7 @@ The `[secrets.default]` table of the daemon's file: where a secret an applicatio
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `key` | string | required | The key in the store, in which `${app}` is the application's name and `${name}` the secret's: `${app}/${name}` is `shop/db_password`. |
+| `key` | string | required | The key in the store, a template in which `${app:name}` is the application's name, `${secret:name}` the secret's and `$$` a `$`: `${app:name}/${secret:name}` is `shop/db_password`. It must hold `${secret:name}`. |
 | `store` | string | required | The store, one of `[secrets.store.NAME]`. |
 
 (config-daemon-secrets-store-name)=

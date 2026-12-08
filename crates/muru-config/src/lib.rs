@@ -2494,27 +2494,52 @@ pub fn project_secrets(table: &ToolMuru) -> BTreeMap<String, Vec<String>> {
 pub struct SecretDefault {
     /// The store, one of `[secrets.store.NAME]`.
     pub store: String,
-    /// The key in the store, in which `${app}` is the application's name
-    /// and `${name}` the secret's: `${app}/${name}` is `shop/db_password`.
+    /// The key in the store, a template in which `${app:name}` is the
+    /// application's name, `${secret:name}` the secret's and `$$` a `$`:
+    /// `${app:name}/${secret:name}` is `shop/db_password`. It must hold
+    /// `${secret:name}`.
     pub key: String,
 }
 
 impl SecretDefault {
-    /// The key for the secret `name` of the application `app`.
-    pub fn key_for(&self, app: &str, name: &str) -> String {
-        self.key.replace("${app}", app).replace("${name}", name)
+    /// The key read as the template it is (issue 1245), which takes the
+    /// application's name and the secret's and nothing else.
+    fn template(&self) -> Result<templates::Template, String> {
+        templates::Template::read(
+            templates::Scope::SECRET_KEY,
+            "[secrets.default] key",
+            &self.key,
+        )
     }
 
-    /// Check the table: a store, and a key that names the secret.
+    /// The key for the secret `name` of the application `app`.
+    pub fn key_for(&self, app: &str, name: &str) -> Result<String, String> {
+        self.template()?.value(|part| match part {
+            templates::Part::App(_) => Ok(app.to_owned()),
+            templates::Part::Own(templates::Kind::Secret, _) => Ok(name.to_owned()),
+            _ => Err(format!(
+                "[secrets.default] key {:?} has a reference a key does not take",
+                self.key
+            )),
+        })
+    }
+
+    /// Check the table: a store, and a key that is a template of the
+    /// application's name and the secret's and that names the secret.
     pub fn check(&self) -> Result<(), String> {
         if self.store.is_empty() {
             return Err("[secrets.default] store names no store".to_owned());
         }
 
-        if !self.key.contains("${name}") {
+        let named = self
+            .template()?
+            .own()
+            .any(|(kind, _)| kind == templates::Kind::Secret);
+
+        if !named {
             return Err(
-                "[secrets.default] key needs ${name}, the secret's name, so that two secrets \
-                 are two keys"
+                "[secrets.default] key needs ${secret:name}, the secret's name, so that two \
+                 secrets are two keys"
                     .to_owned(),
             );
         }
@@ -13014,6 +13039,56 @@ mod service_tests {
 
     fn service(table: &str) -> Service {
         toml::from_str(table).unwrap()
+    }
+
+    #[test]
+    fn the_secret_defaults_key_is_a_template_that_names_the_secret() {
+        let default = |key: &str| super::SecretDefault {
+            store: "local".to_owned(),
+            key: key.to_owned(),
+        };
+
+        let keyed = default("${app:name}.${secret:name}");
+        assert_eq!(keyed.check(), Ok(()));
+        assert_eq!(
+            keyed.key_for("shop", "db_password").unwrap(),
+            "shop.db_password"
+        );
+        assert_eq!(
+            default("prod/$$/${secret:name}")
+                .key_for("shop", "api_key")
+                .unwrap(),
+            "prod/$/api_key"
+        );
+
+        // The key names the secret, so that two secrets are two keys,
+        // and is refused as a template is: the form it once had is no
+        // reference.
+
+        assert_eq!(
+            default("${app:name}").check().unwrap_err(),
+            "[secrets.default] key needs ${secret:name}, the secret's name, so that two secrets \
+             are two keys"
+        );
+        assert_eq!(
+            default("${app}.${name}").check().unwrap_err(),
+            "[secrets.default] key \"${app}.${name}\" has ${app}, which is not ${app:name}, at \
+             character 1"
+        );
+        assert!(
+            default("${ap}.${secret:name}")
+                .key_for("shop", "x")
+                .is_err()
+        );
+        assert_eq!(
+            super::SecretDefault {
+                store: String::new(),
+                key: "${secret:name}".to_owned(),
+            }
+            .check()
+            .unwrap_err(),
+            "[secrets.default] store names no store"
+        );
     }
 
     #[test]

@@ -113,14 +113,17 @@ else does:
 # the daemon's file
 [secrets.default]
 store = "local"
-key = "${app}.${name}"
+key = "${app:name}.${secret:name}"
 ```
 
-`${app}` is the application's name and `${name}` the secret's, so
-`db_password` of `shop` is the key `shop.db_password`. The key needs
-`${name}`. A file store's key is one file's name and has no `/`; a
-store such as Vault takes `${app}/${name}`. No default is set unless
-the file sets one.
+`${app:name}` is the application's name and `${secret:name}` the
+secret's, so `db_password` of `shop` is the key `shop.db_password`.
+The key is a template: it takes those two references, `$$` is a
+literal `$`, and anything else that begins with a `$` refuses the
+file. The key needs `${secret:name}`. A file store's key is one file's
+name and has no `/`; a store such as Vault takes
+`${app:name}/${secret:name}`. No default is set unless the file sets
+one.
 
 `muructl deploy`, `deploy --dry-run` and `muructl release show` name
 each secret, its variables, the store and key and what bound it:
