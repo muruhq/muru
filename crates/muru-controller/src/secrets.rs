@@ -213,7 +213,10 @@ pub fn check_key(key: &str) -> Result<(), ValueError> {
 }
 
 /// Set the value of `key` in the file store kept in `directory`, which
-/// is made, readable by its owner alone, when it does not exist.
+/// is made, readable by its owner alone, when it does not exist. The
+/// value replaces the old one in one step, so a release that reads the
+/// key at the same moment gets the old value or the new one, never
+/// neither (issue 1243).
 pub fn set_value(directory: &Path, key: &str, value: &str) -> Result<(), ValueError> {
     check_key(key)?;
 
@@ -247,19 +250,39 @@ pub fn remove_value(directory: &Path, key: &str) -> Result<(), ValueError> {
     }
 }
 
-/// Write `value` as the file `path` with the permissions `mode`, in
-/// place of whatever was there.
+/// Write `value` as the file `path` with the permissions `mode`, through
+/// a temporary file beside it that is renamed over it, so the file is
+/// never missing or half written. The temporary file's name starts with
+/// a `.`, which no key does.
 fn replace_file(path: &Path, value: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let _ = std::fs::remove_file(path);
-    let mut file = std::fs::OpenOptions::new()
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+
+    let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .open(path)?;
-    file.write_all(value.as_bytes())
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(value.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+
+    written
 }
 
 /// Write a secret's value to a file only its owner can read, for
@@ -383,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_stores_key_is_checked_by_a_write_and_a_removal() {
+    fn a_file_stores_value_is_replaced_in_one_step_and_a_key_is_checked() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = std::env::temp_dir().join(format!("muru-secret-values-{}", std::process::id()));
@@ -404,6 +427,16 @@ mod tests {
         assert_eq!(mode(&store.join("shop.db")), 0o600);
         assert_eq!(mode(&store), 0o700);
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+
+        // The old value stays until the new one is in place: the file
+        // is the same inode until the rename, never absent. A reader
+        // that has it open still reads the old value.
+
+        let mut reader = std::fs::File::open(store.join("shop.db")).unwrap();
+        set_value(&store, "shop.db", "three").unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut old).unwrap();
+        assert_eq!(old, "two");
 
         // A key that is not one file of the store is refused by a write
         // and by a removal alike, and nothing outside is touched.
