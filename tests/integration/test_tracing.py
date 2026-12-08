@@ -114,8 +114,15 @@ def test_tracing_applies_in_the_host_starts_in_each_worker_and_wraps_what_it_is_
         assert server.get("/").header("X-Traced") is None
         assert server.get("/plain/").header("X-Traced") == "traced_apps:plain"
 
-        lines = trace_lines(server)
+        # Issue 1251: a worker's output is relayed, and a response does
+        # not wait for it.
+
         workers = {f"pid={pid}" for pid in server.worker_pids().values()}
+
+        for worker in workers:
+            assert server.wait_for_log(f"TRACE start {worker}")
+
+        lines = trace_lines(server)
 
         assert lines[0] == f"TRACE apply pyproject.toml start=False pid={server.host_pid()}", lines
         assert {line.split()[-1] for line in lines if line.startswith("TRACE start")} == workers
@@ -141,6 +148,7 @@ def test_tracing_applies_in_the_host_starts_in_each_worker_and_wraps_what_it_is_
         assert server.get("/plain/").header("X-Traced") == "traced_apps:plain"
 
         worker = server.worker_pids()[0]
+        assert server.wait_for_log(f"TRACE start pid={worker}")
 
         assert trace_lines(server) == [
             f"TRACE apply pyproject.toml start=False pid={worker}",
