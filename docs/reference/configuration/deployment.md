@@ -204,6 +204,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the services the release's gRPC mounts register (default false). |
 | `requests` | array of tables, {ref}`[[app.NAME.release.ID.requests]] <config-deployment-app-name-release-id-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `restart` | table, {ref}`[service.NAME.restart] <config-deployment-service-name-restart>` |  | What happens when an `http` release's instance exits. |
+| `rewrite` | array of tables, {ref}`[route.rewrite] <config-deployment-route-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `scaling` | table, {ref}`[app.NAME.release.ID.scaling] <config-deployment-app-name-release-id-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the release's `source`, and `media:SUBDIR` from the media part. |
@@ -618,12 +619,12 @@ A virtual host, the `[host.NAME]` table.
 | `access_log_format` | string | `access_log_format` in `[logs]` | How the host's records are written: `json` or `combined`. |
 | `access_log_query` | string | `access_log_query` in `[logs]` | What the host's records keep of the query string: `keep`, `mask` or `drop`. |
 | `canonical` | string |  | The name the host is known by, for `use_canonical_name`. |
-| `canonical_redirect` | boolean | `false` | Redirect requests for the host's other names to the canonical name. |
+| `canonical_redirect` | boolean or string | `false` | Redirect requests for the host's other names to the canonical name: `true` or `"temporary"` answers 307, `"permanent"` answers 308, which a client remembers. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How responses to the host's requests are compressed, each key replacing the daemon's `[compression]` value. A route's own replace them. |
 | `default` | boolean | `false` | Answer requests whose host matches no virtual host, which are otherwise refused with 421. |
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
-| `https_redirect` | boolean | `false` | Redirect plain HTTP requests to HTTPS. |
+| `https_redirect` | boolean or string | `false` | Redirect plain HTTP requests to HTTPS: `true` or `"temporary"` answers 307, `"permanent"` answers 308, which a client remembers. |
 | `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place. |
 | `listeners` | array of strings |  | The listener addresses it answers on; every listener when empty. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on. |
@@ -673,7 +674,7 @@ The same keys apply at `[route.error_pages.STATUS]`, `[app.NAME.release.ID.error
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
-| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
+| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-deployment-host-name-maintenance)=
@@ -901,7 +902,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `max_file_size` | string |  | The largest uploaded file, for example 512MB; no limit without it. |
 | `max_files` | integer | `100` | The most files in one request. |
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
-| `mode` | string |  | The site mode passed to the application as muru.mode, for example read-only. |
+| `mode` | string |  | The site mode passed to the application as muru.site_mode, for example read-only. |
 | `name` | string |  | A name for the route, unique among routes, by which overlays change it. |
 | `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |
@@ -910,6 +911,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`, in place of what the application's rules say: `reject` answers 415, `decode` has the edge decode gzip, zstd or br, and `pass` gives the application the body as the client sent it. For a route to an application. |
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the route's requests before anything is asked to serve them, after the host's. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the route's requests, after the host's. |
+| `rewrite` | table, {ref}`[route.rewrite] <config-deployment-route-rewrite>` or array of tables, {ref}`[route.rewrite] <config-deployment-route-rewrite>` |  | Rewrite rules, one table or a list of them: requests the route takes whose path, as the client sent it, matches a rule's `from` are served as its `to`, any path of the route's host, or redirected there. |
 | `spool_quota` | string | `"10GB"` | What the application's stored uploads may hold at once when a request on the route arrives. |
 | `static` | string |  | The directory served by the edge, instead of an application. A relative path is taken from the file's directory. |
 | `strip_prefix` | string |  | The leading part of `path` that is where the application lives: `path` itself, or a leading part of it whole segments long, so `/sub` of `/sub/path` and never `/su`. An application's release gets it as SCRIPT_NAME, after a trusted X-Forwarded-Prefix and before a mount's path, and its mounts and worker groups are matched against the rest of the path. An upstream, a managed HTTP release or a detour is sent the rest of the path, with this part appended to X-Forwarded-Prefix. A static route takes it only with a fallback, which it applies to. Without it nothing is stripped. |
@@ -974,6 +976,21 @@ A route's method restrictions.
 | --- | --- | --- | --- |
 | `answer` | string | `"read_only"` | `read_only` (the default) answers 503 read_only; `method_not_allowed` answers 405 with the methods left in Allow. |
 | `deny` | array of strings |  | The methods refused, for example POST, PUT, PATCH and DELETE. |
+
+(config-deployment-route-rewrite)=
+## `[route.rewrite]`
+
+A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.
+
+The same keys apply at `[[route.rewrite]]` and `[[app.NAME.release.ID.rewrite]]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `from` | string | required | The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent. |
+| `method` | string | `"keep"` | For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301. `keep`: The method and the body are sent again to the new place. `get`: The client asks the new place with a GET. |
+| `query` | string | `"keep"` | What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries. `keep`: The client's query string goes with the request. `drop`: It is left off, and the one `to` carries, if any, is used. `merge`: It follows the one `to` carries. |
+| `redirect` | string |  | Answer a redirect to `to` in place of serving it: `temporary` or `permanent`. `temporary`: Asked again each time: 307, or 302 where the method becomes GET. `permanent`: Remembered by the client: 308, or 301 where the method becomes GET. |
+| `to` | string | required | Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application. |
 
 (config-deployment-route-traffic)=
 ## `[route.traffic]`

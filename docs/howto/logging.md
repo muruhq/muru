@@ -353,7 +353,9 @@ configuration, empty when none took the request,
 group](worker-groups.md) and [mount](mounts.md), and `snapshot` is the
 version of the routing the edge used (0 in development mode).
 `redirects` lists the targets of [internal redirects](internal-redirects.md)
-the request went through, and `client_class` is its [client
+the request went through, `rewrites`, present only when a [rewrite
+rule](rewrite-rules.md) was used, lists each as its level, its `from`
+and the path it gave (`rewrites=` on the compact line), and `client_class` is its [client
 class](client-classes.md). `retried` is true (`retried=1` on the compact
 line) when the first worker chosen closed its connection before reading
 the request, as a worker that is stopping does, and the request was sent

@@ -575,7 +575,7 @@
           "type": "string"
         },
         "path": {
-          "description": "An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.",
+          "description": "An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`.",
           "type": "string"
         },
         "template": {
@@ -1149,6 +1149,21 @@
       },
       "type": "object"
     },
+    "RedirectLasting": {
+      "description": "How long a client may remember a redirect.",
+      "oneOf": [
+        {
+          "const": "temporary",
+          "description": "Asked again each time: 307, or 302 where the method becomes GET.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "Remembered by the client: 308, or 301 where the method becomes GET.",
+          "type": "string"
+        }
+      ]
+    },
     "RequestRule": {
       "additionalProperties": false,
       "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
@@ -1354,6 +1369,74 @@
           "type": "string"
         }
       ]
+    },
+    "RewriteMethod": {
+      "description": "Whether a redirect has the client repeat its method and body.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The method and the body are sent again to the new place.",
+          "type": "string"
+        },
+        {
+          "const": "get",
+          "description": "The client asks the new place with a GET.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteQuery": {
+      "description": "What a rewrite rule does with the client's query string.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The client's query string goes with the request.",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "It is left off, and the one `to` carries, if any, is used.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "It follows the one `to` carries.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteRule": {
+      "additionalProperties": false,
+      "description": "A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.",
+      "properties": {
+        "from": {
+          "description": "The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent.",
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/RewriteMethod",
+          "default": "keep",
+          "description": "For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301."
+        },
+        "query": {
+          "$ref": "#/$defs/RewriteQuery",
+          "default": "keep",
+          "description": "What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries."
+        },
+        "redirect": {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Answer a redirect to `to` in place of serving it: `temporary` or `permanent`."
+        },
+        "to": {
+          "description": "Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
     },
     "RunPort": {
       "anyOf": [
@@ -2559,6 +2642,13 @@
       "description": "Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers.",
       "items": {
         "$ref": "#/$defs/RequestRule"
+      },
+      "type": "array"
+    },
+    "rewrite": {
+      "description": "Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees.",
+      "items": {
+        "$ref": "#/$defs/RewriteRule"
       },
       "type": "array"
     },

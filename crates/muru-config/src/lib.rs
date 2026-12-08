@@ -834,6 +834,53 @@ pub fn check_mount_limits(
     Ok(())
 }
 
+/// Whether a virtual host makes one of its own redirects (section 4.3),
+/// and whether a client may remember it: `true`, `"temporary"` or
+/// `"permanent"`. Both keep the method and the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum HostRedirect {
+    /// `true` redirects with 307, as `"temporary"` does; `false` does
+    /// not redirect.
+    Flag(bool),
+    /// Redirect, with the status the word names.
+    Lasting(RedirectLasting),
+}
+
+/// How long a client may remember a redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectLasting {
+    /// Asked again each time: 307, or 302 where the method becomes GET.
+    Temporary,
+    /// Remembered by the client: 308, or 301 where the method becomes
+    /// GET.
+    Permanent,
+}
+
+impl Default for HostRedirect {
+    fn default() -> Self {
+        HostRedirect::Flag(false)
+    }
+}
+
+impl HostRedirect {
+    /// Whether the host does not redirect.
+    pub fn is_off(&self) -> bool {
+        matches!(self, HostRedirect::Flag(false))
+    }
+
+    /// Whether the host redirects.
+    pub fn is_on(&self) -> bool {
+        !self.is_off()
+    }
+
+    /// Whether the redirect is the permanent one, 308.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, HostRedirect::Lasting(RedirectLasting::Permanent))
+    }
+}
+
 /// A mount's own threads (section 6.7): a fixed pool, `threads = 4`, or a
 /// reserved minimum that borrows threads of the shared pool up to a
 /// maximum, `threads = { reserved = 2, max = 6 }`.
@@ -1209,6 +1256,167 @@ pub struct RequestRuleSettings {
     pub request_encoding: Option<String>,
 }
 
+/// A rewrite rule (section 4.23), one of the `[[tool.muru.rewrite]]`
+/// entries of a project, of a declared release's `rewrite`, or of a
+/// route's `rewrite`: a request whose whole path matches `from` is
+/// served as `to`, with its method and body kept, or with `redirect` is
+/// answered with a redirect there. A list's rules are tried in the order
+/// written and the first that matches is used; the path it gives is not
+/// tried against the list again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteRule {
+    /// The path the rule is for, whole: `{name}` stands for exactly one
+    /// segment and a last `{name...}` for the rest of the path, so
+    /// `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule
+    /// matches the path the release sees, a route's the path the client
+    /// sent.
+    pub from: String,
+    /// Where the request goes: a path with the captures of `from` in
+    /// it, or for a redirect an `http://` or `https://` URL as well. A
+    /// project's path is within the application.
+    pub to: String,
+    /// What becomes of the client's query string: `keep` (the
+    /// default), `drop`, or `merge`, which adds it to the one `to`
+    /// carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub query: Option<RewriteQuery>,
+    /// Answer a redirect to `to` in place of serving it: `temporary` or
+    /// `permanent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<RedirectLasting>,
+    /// For a redirect: `keep` (the default) has the client repeat its
+    /// method and body, with 307 or 308; `get` has it ask again with a
+    /// GET, with 302 or 301.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub method: Option<RewriteMethod>,
+}
+
+/// What a rewrite rule does with the client's query string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteQuery {
+    /// The client's query string goes with the request.
+    Keep,
+    /// It is left off, and the one `to` carries, if any, is used.
+    Drop,
+    /// It follows the one `to` carries.
+    Merge,
+}
+
+impl RewriteQuery {
+    /// The word as the configuration writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RewriteQuery::Keep => "keep",
+            RewriteQuery::Drop => "drop",
+            RewriteQuery::Merge => "merge",
+        }
+    }
+}
+
+/// Whether a redirect has the client repeat its method and body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteMethod {
+    /// The method and the body are sent again to the new place.
+    Keep,
+    /// The client asks the new place with a GET.
+    Get,
+}
+
+/// A route's `rewrite`: one rule as a table, or a list of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RouteRewrite {
+    /// One rule.
+    One(RewriteRule),
+    /// Rules in the order they are tried.
+    Many(Vec<RewriteRule>),
+}
+
+impl RouteRewrite {
+    /// The rules, in order.
+    pub fn rules(&self) -> &[RewriteRule] {
+        match self {
+            RouteRewrite::One(rule) => std::slice::from_ref(rule),
+            RouteRewrite::Many(rules) => rules,
+        }
+    }
+}
+
+impl RewriteRule {
+    /// The status of the rule's redirect; none for an internal rewrite.
+    pub fn status(&self) -> Option<u16> {
+        let get = self.method == Some(RewriteMethod::Get);
+
+        self.redirect.map(|lasting| match (lasting, get) {
+            (RedirectLasting::Temporary, false) => 307,
+            (RedirectLasting::Temporary, true) => 302,
+            (RedirectLasting::Permanent, false) => 308,
+            (RedirectLasting::Permanent, true) => 301,
+        })
+    }
+
+    /// The rule as reports name it: its `from`.
+    pub fn name(&self) -> &str {
+        &self.from
+    }
+
+    /// What the rule does, as reports say it.
+    pub fn describe(&self) -> String {
+        let query = match self.query {
+            None | Some(RewriteQuery::Keep) => String::new(),
+            Some(query) => format!(", query {}", query.name()),
+        };
+
+        match self.status() {
+            Some(status) => format!("{} redirects {status} to {}{query}", self.from, self.to),
+            None => format!("{} is served as {}{query}", self.from, self.to),
+        }
+    }
+}
+
+/// Check rewrite rules (section 4.23): each template can be read, `to`
+/// uses only what `from` captures, `method` belongs to a redirect, only
+/// a redirect names a URL, and a `to` with a query string of its own
+/// says what becomes of the client's.
+pub fn check_rewrite_rules(rules: &[RewriteRule]) -> Result<(), String> {
+    for rule in rules {
+        let from = muru_common::rewrite::Template::parse(&rule.from)
+            .map_err(|error| format!("rewrite: from {error}"))?;
+        let to = muru_common::rewrite::Target::parse(&rule.to, &from)
+            .map_err(|error| format!("rewrite {}: to {error}", rule.from))?;
+
+        if rule.redirect.is_none() {
+            if rule.method.is_some() {
+                return Err(format!(
+                    "rewrite {}: method is for a redirect; set redirect, or leave method out",
+                    rule.from
+                ));
+            }
+
+            if to.is_url() {
+                return Err(format!(
+                    "rewrite {}: to is a URL, which only a redirect can go to; set redirect",
+                    rule.from
+                ));
+            }
+        }
+
+        if to.has_query() && matches!(rule.query, None | Some(RewriteQuery::Keep)) {
+            return Err(format!(
+                "rewrite {}: to carries a query string; set query to \"merge\" to add the client's to it, or \"drop\" to leave the client's off",
+                rule.from
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Check the rules for some of a release's requests (section 4.6), and
 /// resolve what each selects and its limits and upload keys. A rule
 /// needs `paths` or `match`, its paths are patterns, it sets something,
@@ -1538,6 +1746,11 @@ pub struct Release {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -3290,10 +3503,11 @@ pub struct Host {
     /// The name the host is known by, for `use_canonical_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
-    /// Redirect plain HTTP requests to HTTPS.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Redirect plain HTTP requests to HTTPS: `true` or `"temporary"`
+    /// answers 307, `"permanent"` answers 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub https_redirect: bool,
+    pub https_redirect: HostRedirect,
     /// Give the application the canonical name as SERVER_NAME rather than
     /// the name matched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3316,10 +3530,11 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rate_limits: Vec<String>,
     /// Redirect requests for the host's other names to the canonical
-    /// name.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// name: `true` or `"temporary"` answers 307, `"permanent"` answers
+    /// 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub canonical_redirect: bool,
+    pub canonical_redirect: HostRedirect,
     /// The most an application reached through the host may have for a
     /// request (section 4.6): caps on what it asks, within the daemon's
     /// `[limits]`. An application's own `limits` and a route's are used
@@ -4006,6 +4221,12 @@ pub struct Route {
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// Rewrite rules (section 4.23), one table or a list of them:
+    /// requests the route takes whose path, as the client sent it,
+    /// matches a rule's `from` are served as its `to`, any path of the
+    /// route's host, or redirected there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RouteRewrite>,
     /// The most the route's application may have for a request (section
     /// 4.6): caps on what it asks, in place of the application's and
     /// the host's `limits` and within the daemon's `[limits]`. A cap
@@ -4076,7 +4297,7 @@ pub struct Route {
     /// Methods the route refuses (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub methods: Option<Methods>,
-    /// The site mode passed to the application as muru.mode, for example
+    /// The site mode passed to the application as muru.site_mode, for example
     /// read-only (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -6080,7 +6301,7 @@ pub struct ErrorPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// An application path the edge asks for the page, as an internal
-    /// sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.
+    /// sub-request that sees `muru.original_status` and `muru.error_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// The content type of a template.
@@ -9492,6 +9713,11 @@ pub struct ToolMuru {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
     /// The application's own client classes (section 4.14): rules that
     /// name the class of a request to this application that the
     /// operator's rules left `default`, for its worker groups and its
@@ -11368,6 +11594,40 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn a_hosts_redirects_say_whether_they_are_permanent() {
+        let host = |text: &str| toml::from_str::<Host>(text);
+
+        let off = host("").unwrap();
+        assert!(off.https_redirect.is_off() && off.canonical_redirect.is_off());
+        assert!(
+            host("https_redirect = false")
+                .unwrap()
+                .https_redirect
+                .is_off()
+        );
+
+        for text in ["https_redirect = true", "https_redirect = 'temporary'"] {
+            let redirect = host(text).unwrap().https_redirect;
+            assert!(redirect.is_on() && !redirect.is_permanent(), "{text}");
+        }
+
+        let permanent = host("canonical_redirect = 'permanent'").unwrap();
+        assert!(permanent.canonical_redirect.is_on());
+        assert!(permanent.canonical_redirect.is_permanent());
+        assert!(host("https_redirect = 'forever'").is_err());
+        assert!(host("https_redirect = 308").is_err());
+
+        // What was written is what is written back.
+
+        let text = toml::to_string(&permanent).unwrap();
+        assert!(
+            text.contains("canonical_redirect = \"permanent\""),
+            "{text}"
+        );
+        assert!(!text.contains("https_redirect"), "{text}");
+    }
+
+    #[test]
     fn a_document_round_trips_through_toml() {
         let mut document = Document {
             listener: vec![Listener {
@@ -11421,9 +11681,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     certificate: "certs/shop.pem".to_owned(),
                     key: "certs/shop-key.pem".to_owned(),
                 })),
-                https_redirect: true,
+                https_redirect: HostRedirect::Flag(true),
                 canonical: Some("shop.example.com".to_owned()),
-                canonical_redirect: true,
+                canonical_redirect: HostRedirect::Flag(true),
                 limits: Some(RequestCaps {
                     max_body_size: Some("1MB".to_owned()),
                     request_deadline: Some("30s".to_owned()),
@@ -11452,6 +11712,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             error_pages: BTreeMap::new(),
             error_override: None,
             auth: None,
+            rewrite: None,
             traffic: Some(Traffic {
                 split: BTreeMap::from([("r2".to_owned(), 10)]),
                 sticky: Some(true),

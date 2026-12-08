@@ -11525,6 +11525,10 @@ impl Daemon {
                     limits: spec.as_ref().and_then(|spec| spec.limits.message()),
 
                     requests,
+                    rewrite: spec
+                        .as_ref()
+                        .and_then(|spec| crate::requests::rewrite_messages(&spec.rewrite).ok())
+                        .unwrap_or_default(),
                     client_classes: scoped
                         .remove(&(name.clone(), id.clone()))
                         .unwrap_or_default(),
@@ -11737,12 +11741,14 @@ impl Daemon {
                     .compression
                     .as_ref()
                     .and_then(|table| compression_choice(table).ok()),
-                canonical_redirect: host.canonical_redirect,
+                canonical_redirect: host.canonical_redirect.is_on(),
+                canonical_redirect_permanent: host.canonical_redirect.is_permanent(),
                 names: host.names,
                 listeners: host.listeners,
                 certificate_pem,
                 key_pem,
-                https_redirect: host.https_redirect,
+                https_redirect: host.https_redirect.is_on(),
+                https_redirect_permanent: host.https_redirect.is_permanent(),
                 canonical: host.canonical.unwrap_or_default(),
                 use_canonical_name: host.use_canonical_name,
                 default: host.default,
@@ -11771,6 +11777,11 @@ impl Daemon {
         let routes = routes
             .into_iter()
             .map(|route| pb::Route {
+                rewrite: route
+                    .rewrite
+                    .as_ref()
+                    .and_then(|rewrite| crate::requests::rewrite_messages(rewrite.rules()).ok())
+                    .unwrap_or_default(),
                 upload: upload_message(&route),
                 chunked_body: route.chunked_body.clone().unwrap_or_default(),
                 request_encoding: route.request_encoding.clone().unwrap_or_default(),

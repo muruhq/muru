@@ -39,15 +39,14 @@ answers, or the one a preview or sticky cookie picks. The handler sees:
 
 | WSGI environ | ASGI `extensions["muru"]` | Value |
 | --- | --- | --- |
-| `muru.auth_request` | `auth_request` | `True` |
+| `muru.subrequest` | `subrequest` | `"auth_check"` |
 | `muru.original_method` | `original_method` | the guarded request's method |
-| `muru.original_uri` | `original_uri` | its path and query |
+| `muru.original_path` | `original_path` | its path |
+| `muru.original_query` | `original_query` | its query string, empty when it had none |
 | `muru.original_host` | `original_host` | the host it asked for |
-| `muru.internal` | `internal` | `True`, as for any sub-request of the edge's |
 
-The same three values travel as the `X-Original-Method`,
-`X-Original-URI` and `X-Original-Host` headers, which a client can never
-supply. `REDIRECT_URL` and its companions are not set.
+`muru.is_subrequest(environ_or_scope)` is `True`. A handler that is an
+[upstream](upstreams.md) is told in headers instead.
 
 ```python
 def auth(environ, start_response):
@@ -57,7 +56,7 @@ def auth(environ, start_response):
         start_response("401 Unauthorized", [("WWW-Authenticate", 'Bearer realm="shop"')])
         return [b""]
 
-    if not user.may_read(environ["muru.original_uri"]):
+    if not user.may_read(environ["muru.original_path"]):
         start_response("403 Forbidden", [])
         return [b""]
 

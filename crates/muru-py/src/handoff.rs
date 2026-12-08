@@ -59,7 +59,7 @@ pub struct Handoff {
     /// Set by the link when the edge gives up on the request.
     pub cancelled: Arc<AtomicBool>,
     /// The scope state of a request handed from ASGI, for
-    /// `environ["muru.state"]`.
+    /// `environ["muru.asgi_state"]`.
     pub state: Option<Py<PyDict>>,
 }
 
@@ -300,7 +300,7 @@ pub struct AsgiToWsgi {
     enabled: bool,
     head: Arc<pb::RequestHead>,
     uploads: Vec<RawFd>,
-    /// The scope's state, which the WSGI callable sees as `muru.state`.
+    /// The scope's state, which the WSGI callable sees as `muru.asgi_state`.
     state: Py<PyDict>,
     channel: Py<Channel>,
     shared: Arc<Shared>,

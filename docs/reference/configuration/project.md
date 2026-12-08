@@ -52,6 +52,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax such as "3.13", "3.14t" or ">=3.12". |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the registered services. |
 | `requests` | array of tables, {ref}`[[tool.muru.requests]] <config-project-tool-muru-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
+| `rewrite` | array of tables, {ref}`[[tool.muru.rewrite]] <config-project-tool-muru-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
@@ -220,7 +221,7 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
-| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
+| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-project-tool-muru-groups-name)=
@@ -430,6 +431,19 @@ The timeouts of one request that an application asks for, in the `timeouts` tabl
 | `queue_timeout` | string | the release's, else 5s | Time a request may wait for a worker. |
 | `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
 | `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
+
+(config-project-tool-muru-rewrite)=
+## `[[tool.muru.rewrite]]`
+
+A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `from` | string | required | The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent. |
+| `method` | string | `"keep"` | For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301. `keep`: The method and the body are sent again to the new place. `get`: The client asks the new place with a GET. |
+| `query` | string | `"keep"` | What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries. `keep`: The client's query string goes with the request. `drop`: It is left off, and the one `to` carries, if any, is used. `merge`: It follows the one `to` carries. |
+| `redirect` | string |  | Answer a redirect to `to` in place of serving it: `temporary` or `permanent`. `temporary`: Asked again each time: 307, or 302 where the method becomes GET. `permanent`: Remembered by the client: 308, or 301 where the method becomes GET. |
+| `to` | string | required | Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application. |
 
 (config-project-tool-muru-run)=
 ## `[tool.muru.run]`

@@ -399,7 +399,7 @@ mode = 'read-only'
 ```
 
 A route's `mode` is any short word, passed to the application as
-`muru.mode` in the environ or `mode` in the scope's `extensions["muru"]`,
+`muru.site_mode` in the environ or `site_mode` in the scope's `extensions["muru"]`,
 so it can hide or disable what the mode rules out. Both are the usual
 way to take a site read-only for maintenance of its database, and
 `muructl apply` checks them, and that the rate limits a host or route

@@ -19,7 +19,7 @@ use muru_proto::edge::v1 as pb;
 
 use crate::ResponseBody;
 use crate::errors::Problem;
-use crate::link::{self, Context, Handled, Internal, Original};
+use crate::link::{self, Context, Handled, Internal, Original, SubRequest};
 use crate::routing::{Client, RedirectFlags, Routing};
 
 /// The reason a request the handler refused is logged with: the response
@@ -302,7 +302,7 @@ pub async fn check(auth: &Auth, check: Check<'_>) -> Outcome {
     };
 
     // The sub-request: a GET for the handler's path, with the client's
-    // headers and no body, and the original request described in the
+    // headers and no body, and the client's request described in the
     // head for the application and in headers for an HTTP upstream.
 
     let target = check.parts.uri.path_and_query().map_or_else(
@@ -331,28 +331,26 @@ pub async fn check(auth: &Auth, check: Check<'_>) -> Outcome {
     sub.headers.remove(http::header::SEC_WEBSOCKET_PROTOCOL);
     sub.headers.remove(http::header::SEC_WEBSOCKET_EXTENSIONS);
 
-    for (name, value) in [
-        (&X_ORIGINAL_METHOD, check.parts.method.as_str()),
-        (&X_ORIGINAL_URI, target.as_str()),
-        (&X_ORIGINAL_HOST, host.as_str()),
-    ] {
-        if let Ok(value) = HeaderValue::from_str(value) {
-            sub.headers.insert(name.clone(), value);
+    // An upstream has no environ to read the client's request from, so
+    // it alone is told in headers (issue 1237).
+
+    if selection.upstream.is_some() {
+        for (name, value) in [
+            (&X_ORIGINAL_METHOD, check.parts.method.as_str()),
+            (&X_ORIGINAL_URI, target.as_str()),
+            (&X_ORIGINAL_HOST, host.as_str()),
+        ] {
+            if let Ok(value) = HeaderValue::from_str(value) {
+                sub.headers.insert(name.clone(), value);
+            }
         }
     }
 
     let internal = Internal {
-        redirect_url: check.parts.uri.path().to_owned(),
-        redirect_query_string: check.parts.uri.query().unwrap_or_default().to_owned(),
-        redirect_status: 0,
+        kind: SubRequest::AuthCheck,
+        original: Original::of(check.parts, host),
         headers: Vec::new(),
         hop: check.context.hops.len() as u32,
-        error_reason: String::new(),
-        original: Some(Original {
-            method: check.parts.method.as_str().to_owned(),
-            uri: target.clone(),
-            host,
-        }),
     };
     let mut context = check
         .context

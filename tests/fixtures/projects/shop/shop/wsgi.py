@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from muru import context, is_internal
+from muru import context, is_subrequest
 
 
 def redirecting(
@@ -87,15 +87,16 @@ def redirecting(
         return [b""]
 
     # Section 4.12: error page handlers, asked for a page by the edge
-    # with REDIRECT_STATUS and muru.error_reason. One reports what it
+    # with muru.original_status and muru.error_reason. One reports what it
     # sees, one fails, one is too slow for the handler's 2 s.
 
     if name == "error-page":
         body = json.dumps(
             {
-                "internal": is_internal(environ),
-                "redirect_status": environ.get("REDIRECT_STATUS"),
-                "redirect_url": environ.get("REDIRECT_URL"),
+                "internal": is_subrequest(environ),
+                "subrequest": environ.get("muru.subrequest"),
+                "original_status": environ.get("muru.original_status"),
+                "original_path": environ.get("muru.original_path"),
                 "error_reason": environ.get("muru.error_reason"),
                 "request_id": environ.get("muru.request_id"),
                 "method": environ["REQUEST_METHOD"],
@@ -133,14 +134,15 @@ def redirecting(
         session = cookies.get("session")
         seen = json.dumps(
             {
-                "auth_request": environ.get("muru.auth_request"),
-                "internal": is_internal(environ),
+                "subrequest": environ.get("muru.subrequest"),
+                "internal": is_subrequest(environ),
                 "method": environ["REQUEST_METHOD"],
                 "original_method": environ.get("muru.original_method"),
-                "original_uri": environ.get("muru.original_uri"),
+                "original_path": environ.get("muru.original_path"),
+                "original_query": environ.get("muru.original_query"),
                 "original_host": environ.get("muru.original_host"),
-                "x_original_uri": environ.get("HTTP_X_ORIGINAL_URI"),
-                "redirect_url": environ.get("REDIRECT_URL"),
+                "original_status": environ.get("muru.original_status"),
+                "x_original": sorted(key for key in environ if key.startswith("HTTP_X_ORIGINAL_")),
                 "request_id": environ.get("muru.request_id"),
                 "content_length": environ.get("CONTENT_LENGTH"),
                 "body": environ["wsgi.input"].read().decode(),
@@ -202,13 +204,16 @@ def redirecting(
         body = json.dumps(
             {
                 "app": context().app,
-                "internal": is_internal(environ),
+                "internal": is_subrequest(environ),
                 "method": environ["REQUEST_METHOD"],
                 "path": environ["PATH_INFO"],
                 "query": query,
-                "redirect_url": environ.get("REDIRECT_URL"),
-                "redirect_query_string": environ.get("REDIRECT_QUERY_STRING"),
-                "redirect_status": environ.get("REDIRECT_STATUS"),
+                "subrequest": environ.get("muru.subrequest"),
+                "original_method": environ.get("muru.original_method"),
+                "original_path": environ.get("muru.original_path"),
+                "original_query": environ.get("muru.original_query"),
+                "original_host": environ.get("muru.original_host"),
+                "original_status": environ.get("muru.original_status"),
                 "x_user": environ.get("HTTP_X_USER"),
                 "x_muru_secret": environ.get("HTTP_X_MURU_SECRET"),
                 "auth_headers": {

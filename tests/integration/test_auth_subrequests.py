@@ -142,17 +142,19 @@ def test_an_allowed_request_reaches_the_target_with_the_handlers_headers(site: D
     assert report["auth_headers"]["HTTP_X_AUTH_GROUPS"] == "staff"
     assert "HTTP_X_AUTH_SECRET" not in report["auth_headers"], "only listed headers travel"
 
-    # What the handler saw: an internal GET with no body, the original
-    # request described in the environ and in headers, and no REDIRECT_*.
+    # What the handler saw: a GET of the edge's own with no body, and
+    # the client's request described in the environ alone; the
+    # X-Original-* headers are for an upstream (issue 1237).
 
     seen = json.loads(report["auth_headers"]["HTTP_X_AUTH_SEEN"])
-    assert seen["auth_request"] is True and seen["internal"] is True
+    assert seen["subrequest"] == "auth_check" and seen["internal"] is True
     assert seen["method"] == "GET"
     assert seen["original_method"] == "GET"
-    assert seen["original_uri"] == "/members/internal-info?q=1"
+    assert seen["original_path"] == "/members/internal-info"
+    assert seen["original_query"] == "q=1"
     assert seen["original_host"] == "site.test"
-    assert seen["x_original_uri"] == "/members/internal-info?q=1"
-    assert seen["redirect_url"] is None
+    assert seen["original_status"] is None
+    assert seen["x_original"] == []
     assert seen["body"] == ""
     assert seen["request_id"] == response.header("X-Request-ID") + "-1"
 

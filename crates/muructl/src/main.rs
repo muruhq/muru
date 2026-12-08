@@ -591,6 +591,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         mounts: Vec::new(),
         static_dirs: Vec::new(),
         requests: Vec::new(),
+        rewrite: Vec::new(),
         client_classes: Default::default(),
         accel_redirect: false,
         cgi_local_redirect: false,
@@ -2935,6 +2936,10 @@ struct Resolved {
     /// The table's rules for some of its requests (section 4.6), as the
     /// edge takes them.
     requests: Vec<muru_proto::edge::v1::RequestRule>,
+    /// The table's rewrite rules (section 4.23), as the edge takes them
+    /// and as the table has them.
+    rewrite: Vec<muru_proto::edge::v1::RewriteRule>,
+    rewrite_rules: Vec<muru_config::RewriteRule>,
     /// The same rules as the table has them, for `--print-config`.
     request_rules: Vec<muru_config::RequestRule>,
     /// Section 4.10: the default mount's redirect settings from the table.
@@ -3650,6 +3655,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
 
     let requests = muru_controller::requests::messages(&table.requests)
         .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
+    let rewrite = muru_controller::requests::rewrite_messages(&table.rewrite)
+        .map_err(|error| anyhow::anyhow!("[tool.muru] {error}"))?;
 
     for (name, group) in &table.groups {
         group_queue_timeout(group)
@@ -3672,6 +3679,8 @@ fn resolve_for(args: &RunArgs, serve: Option<&serve::Mode>) -> anyhow::Result<Re
         served,
         requests,
         request_rules: table.requests.clone(),
+        rewrite,
+        rewrite_rules: table.rewrite.clone(),
         entrypoint,
         python: table.python.clone(),
         build: table.build.clone(),
@@ -6166,6 +6175,7 @@ async fn run_with(
         mounts: mounts.clone(),
         static_dirs: static_paths.clone(),
         requests: resolved.requests.clone(),
+        rewrite: resolved.rewrite.clone(),
         client_classes: Arc::clone(&client_classes),
         asked: served_limits(&resolved.served),
         accel_redirect: resolved.accel_redirect,
@@ -7034,6 +7044,7 @@ async fn run_with(
                         .and_then(|pools| {
                             pools
                                 .with_requests(&resolved.requests)
+                                .and_then(|pools| pools.with_rewrite(&resolved.rewrite))
                                 .map_err(anyhow::Error::msg)
                         })
                         .map(|pools| pools.with_classes(Arc::clone(&client_classes)));
@@ -7411,6 +7422,7 @@ async fn run_with(
                                 .and_then(|pools| {
                                     pools
                                         .with_requests(&resolved.requests)
+                                        .and_then(|pools| pools.with_rewrite(&resolved.rewrite))
                                         .map_err(anyhow::Error::msg)
                                 })
                                 .map(|pools| pools.with_classes(Arc::clone(&client_classes)));

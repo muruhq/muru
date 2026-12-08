@@ -20,26 +20,27 @@ specification is maintained.
 | HTTP_* | request headers, after stripping and normalisation |
 | HTTPS | on for https |
 | REQUEST_ID | the request id, also in the access log |
-| REDIRECT_URL, REDIRECT_QUERY_STRING, REDIRECT_STATUS | on internal redirects and error page handlers |
 | wsgi.version, wsgi.url_scheme, wsgi.input, wsgi.errors | as PEP 3333; wsgi.errors writes to the worker's stderr stream |
 | wsgi.multithread, wsgi.multiprocess, wsgi.run_once | section 6.5 |
 | wsgi.input_terminated | always True |
 | wsgi.file_wrapper | the muru._native.FileWrapper class: block iteration, descriptor passing when the wrapper is returned as the iterable (section 6.5) |
 | muru.wsgi_to_asgi | the handoff object of section 6.14; its handoff() raises muru.HandoffNotEnabled unless the mount has handoff = 'asgi' |
-| muru.state | the ASGI scope state of a request handed from ASGI to WSGI (section 6.14) |
+| muru.asgi_state | the ASGI scope state of a request handed from ASGI to WSGI (section 6.14) |
 | muru.request_id, muru.release, muru.group, muru.mount | request and placement |
 | muru.proxy_addr | original peer when behind trusted proxies |
 | muru.host_captures | named groups from regular expression host names |
-| muru.internal, muru.error_reason | internal dispatch flag and the error reason for error handlers |
-| muru.precheck | true for upload precheck requests |
+| muru.subrequest | redirect, error_page or auth_check on a request the edge made for itself (sections 4.10, 4.12 and 4.16); absent on a client's own |
+| muru.rewritten_by | route or project on a client's request a rewrite rule sent to another path (section 4.23); absent otherwise |
+| muru.original_method, muru.original_path, muru.original_query, muru.original_host | on a request the edge made or a rewrite rule sent on: the request as the client sent it |
+| muru.original_status, muru.error_reason | on an error page request: the error's status, an integer, and its reason |
+| muru.upload_precheck | true for upload precheck requests |
 | muru.uploads | upload references, read through muru.uploads.files() |
 | muru.max_body_size | limit in effect |
-| muru.deadline | absolute request deadline (Unix time, seconds) |
+| muru.request_deadline | absolute request deadline (Unix time, seconds) |
 | muru.tls | dictionary of TLS details, present over HTTPS only: version (TLSv1.3 or TLSv1.2), cipher (the negotiated suite), server_name (the SNI, empty when the client sent none) alpn (the negotiated application protocol, empty when none) and ja4 (the JA4 fingerprint of the ClientHello, section 4.14, empty when it could not be read); client certificate details when configured |
 | muru.client_class | client class assigned by the edge (section 4.14) |
-| muru.mode | site mode such as read-only, usually set by an overlay (sections 4.15 and 9.10) |
+| muru.site_mode | site mode such as read-only, usually set by an overlay (sections 4.15 and 9.10) |
 | muru.overlays | names of overlays active for this request's route |
-| muru.auth_request, muru.original_method, muru.original_uri, muru.original_host | set on authentication sub-requests (section 4.16) |
 
 ## D.2 ASGI scope
 

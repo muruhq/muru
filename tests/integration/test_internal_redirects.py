@@ -5,7 +5,8 @@ request afresh: to an internal static route, which clients cannot reach
 directly, with the response headers the application chose carried over
 and the client's own headers kept, so ranges work against the file; or
 to a path of the same application, pinned to the release that
-redirected, which sees ``REDIRECT_*`` and ``muru.is_internal()``; or to
+redirected, which sees ``muru.subrequest``, the client's request under
+``muru.original_*`` and ``muru.is_subrequest()``; or to
 another application, only where its route accepts the redirect. The
 chain is bounded, the other redirect forms are opt-in, and one access
 log entry records every hop.
@@ -16,7 +17,9 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import socket
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -160,9 +163,12 @@ def test_a_redirect_within_the_application_carries_the_context(site: Daemon) -> 
     report = json.loads(response.body)
     assert report["internal"] is True
     assert report["app"] == "shop"
-    assert report["redirect_url"] == "/redirect-to"
-    assert report["redirect_query_string"] == "path=/internal-info&header=X-User:alice&status=202"
-    assert report["redirect_status"] == "202"
+    assert report["subrequest"] == "redirect"
+    assert report["original_method"] == "POST"
+    assert report["original_path"] == "/redirect-to"
+    assert report["original_query"] == "path=/internal-info&header=X-User:alice&status=202"
+    assert report["original_host"] == "site.test"
+    assert report["original_status"] is None, "the redirecting answer's status is not passed on"
 
     # The sub-request is a GET without the body, the trusted header
     # replaces the client's, and a client's X-Muru header never arrives.
@@ -175,7 +181,8 @@ def test_a_redirect_within_the_application_carries_the_context(site: Daemon) -> 
     # A client's own request is not internal.
 
     plain = json.loads(call(site.port, "GET", "/internal-info").body)
-    assert plain["internal"] is False and plain["redirect_url"] is None
+    assert plain["internal"] is False
+    assert plain["subrequest"] is None and plain["original_path"] is None
 
 
 def test_a_large_body_before_a_redirect_is_drained_and_the_worker_kept(site: Daemon) -> None:
@@ -207,6 +214,45 @@ def test_a_redirect_is_a_get_with_no_body_whatever_the_request_was(site: Daemon)
         report = json.loads(response.body)
         assert (report["method"], report["body"]) == ("GET", "")
         assert response.header("x-muru-redirect-method") is None
+
+
+def test_a_redirect_does_not_wait_for_an_unread_body_to_be_discarded(site: Daemon) -> None:
+    # The client stalls part way through a body the application never
+    # reads. The target is asked at once, while the edge gives the
+    # client its two seconds to send the rest, and the answer goes out
+    # when those are over, on a connection that is then closed (issue
+    # 1240).
+
+    head = (
+        b"POST /redirect-to?path=/asked-at-once HTTP/1.1\r\n"
+        b"Host: site.test\r\nContent-Type: text/plain\r\nContent-Length: 65536\r\n\r\n"
+    )
+
+    with socket.create_connection(("127.0.0.1", site.port), timeout=30) as client:
+        started = time.monotonic()
+        client.sendall(head + b"x" * 1000)
+
+        def asked() -> bool:
+            logs = (site.base / "logs").rglob("*.log")
+            return any("shop: served /asked-at-once" in log.read_text() for log in logs)
+
+        while not asked() and time.monotonic() - started < 1.5:
+            time.sleep(0.05)
+
+        assert asked(), "the target was not asked while the body was being discarded"
+        answer = b""
+
+        while b"\r\n\r\n" not in answer:
+            piece = client.recv(65536)
+            assert piece, answer
+            answer += piece
+
+        answered = time.monotonic() - started
+
+    lines = answer.split(b"\r\n\r\n")[0].decode().lower().split("\r\n")
+    assert lines[0].startswith("http/1.1 200"), answer
+    assert "connection: close" in lines, "the rest of the body was never read"
+    assert answered > 1.5, "the answer waited for the body to be given up"
 
 
 def test_a_route_says_which_bodies_its_application_takes(site: Daemon) -> None:
@@ -258,9 +304,9 @@ def test_accel_and_cgi_redirects_are_opt_in(site: Daemon) -> None:
     # The shop's release opted in to both forms.
 
     accel = json.loads(call(site.port, "GET", "/accel?path=/internal-info").body)
-    assert accel["internal"] is True and accel["redirect_url"] == "/accel"
+    assert accel["subrequest"] == "redirect" and accel["original_path"] == "/accel"
     cgi = json.loads(call(site.port, "GET", "/cgi?path=/internal-info").body)
-    assert cgi["internal"] is True and cgi["redirect_url"] == "/cgi"
+    assert cgi["subrequest"] == "redirect" and cgi["original_path"] == "/cgi"
 
     # The other application did not: its headers pass through.
 
@@ -295,13 +341,14 @@ def test_an_asgi_application_redirects_in_development_mode() -> None:
         assert response.status == 200, response.body
         report = json.loads(response.body)
         muru = report["extensions"]["muru"]
-        assert muru["internal"] is True
-        assert muru["redirect_url"] == "/redirect-to"
-        assert muru["redirect_query_string"] == "path=/info&header=X-User:alice"
-        assert muru["redirect_status"] == 200
+        assert muru["subrequest"] == "redirect"
+        assert muru["original_method"] == "GET"
+        assert muru["original_path"] == "/redirect-to"
+        assert muru["original_query"] == "path=/info&header=X-User:alice"
+        assert "original_status" not in muru
         assert ["x-user", "alice"] in report["scope"]["headers"]
         assert report["scope"]["path"] == "/info"
-        assert "internal" not in json.loads(server.get("/info").body)["extensions"]["muru"]
+        assert "subrequest" not in json.loads(server.get("/info").body)["extensions"]["muru"]
 
         # One access log line for the chain, naming what the client asked
         # for and where it went.

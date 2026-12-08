@@ -211,6 +211,21 @@ app = "echo"
     assert daemon.request("/", host="www.shop.test").status == 200
     assert "[redirects to www.shop.test]" in daemon.muructl("host", "list").stdout
 
+    # Asked to be permanent, the redirect is a 308 (issue 1239).
+
+    config.write_text(
+        config.read_text().replace("canonical_redirect = true", 'canonical_redirect = "permanent"')
+    )
+    applied = apply(daemon, config)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    wait_for(lambda: daemon.request("/", host="shop.test").status == 308)
+    assert "[redirects permanently to www.shop.test]" in daemon.muructl("host", "list").stdout
+    config.write_text(
+        config.read_text().replace('canonical_redirect = "permanent"', "canonical_redirect = true")
+    )
+    assert apply(daemon, config).returncode == 0
+    wait_for(lambda: daemon.request("/", host="shop.test").status == 307)
+
     # The quiet host's requests are written only when they fail, less the
     # paths it leaves out; the other host's are all written.
 

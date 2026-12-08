@@ -87,6 +87,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | websocket_max_message_size | asked by a release and a requests rule | 1MB | 4.18 |
 | limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout, websocket_max_message_size): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--websocket-max-message-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m, 64MB | 4.6 |
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
+| rewrite (from, to, query, redirect, method) | release, `[[tool.muru.rewrite]]`; route | none | 4.23 |
 | buffer_body, buffer_response | route and wider | off, on | 4.6 |
 | chunked_body | requests rule, route to an application | reject | 4.6 |
 | request_encoding | requests rule, route to an application | reject | 4.6 |
@@ -100,7 +101,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | error_pages, error_override | global, host, application (release), route | built-in, off | 4.12 |
 | maintenance (exempt_paths, exempt_addresses, bypass_cookie, retry_after) | release, host | none, none, none, 60s | 4.12 |
 | accept_redirects_from, internal | route, mount | none, false | 4.10 |
-| names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false | 4.3 |
+| names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false; the two redirects also take "temporary" (307, as true) or "permanent" (308) | 4.3 |
 | access_log, slow, access_log_exclude | `[logs]`, host, application | on, 1s, none | 11.2 |
 | access_log_format | `[logs]`, host | json | 11.2 |
 | access_log_file | host | none (`access.log`) | 11.2 |

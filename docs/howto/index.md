@@ -104,6 +104,8 @@ Recipes for specific tasks, assuming you already know the basics. The
   before the application sees them.
 - [Internal redirects](internal-redirects.md): a request an application
   hands back to the edge to serve from elsewhere.
+- [Rewrite rules](rewrite-rules.md): paths served as other paths, and
+  redirects, from configuration.
 - [Custom error pages and maintenance mode](error-pages.md): the pages
   for errors the edge answers, and taking an application offline.
 - [Authentication sub-requests](auth-subrequests.md): a decision from an
@@ -231,6 +233,7 @@ static-files
 file-hints
 uploads
 internal-redirects
+rewrite-rules
 error-pages
 auth-subrequests
 upstreams

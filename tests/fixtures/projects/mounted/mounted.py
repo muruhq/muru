@@ -89,8 +89,9 @@ async def asgi_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
     muru = scope.get("extensions", {}).get("muru", {})
 
-    if muru.get("auth_request"):
-        seen = f"{muru['original_method']} {muru['original_uri']} {muru['original_host']}"
+    if muru.get("subrequest") == "auth_check":
+        target = f"{muru['original_path']}?{muru['original_query']}"
+        seen = f"{muru['original_method']} {target} {muru['original_host']}"
         headers.append((b"x-auth-seen", seen.encode()))
 
     await send(

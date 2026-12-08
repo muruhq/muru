@@ -51,8 +51,8 @@ def test_outside_muru_there_are_no_uploads() -> None:
 
 
 def test_uploads_are_found_in_an_environ_and_a_scope(stored: dict[str, Any]) -> None:
-    environ = {"muru.uploads": [stored], "muru.precheck": True}
-    scope = {"type": "http", "extensions": {"muru": {"uploads": [stored], "precheck": True}}}
+    environ = {"muru.uploads": [stored], "muru.upload_precheck": True}
+    scope = {"type": "http", "extensions": {"muru": {"uploads": [stored], "upload_precheck": True}}}
 
     for request in (environ, scope):
         (upload,) = uploads.files(request)

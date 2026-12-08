@@ -1002,7 +1002,7 @@ fn build_environ<'py>(
         environ.set_item(intern!(py, "muru.request_encoding"), &head.request_encoding)?;
 
         if let Some(length) = head.received_length {
-            environ.set_item(intern!(py, "muru.received_length"), length)?;
+            environ.set_item(intern!(py, "muru.encoded_length"), length)?;
         }
     }
 
@@ -1017,7 +1017,7 @@ fn build_environ<'py>(
     }
 
     if head.precheck {
-        environ.set_item(intern!(py, "muru.precheck"), true)?;
+        environ.set_item(intern!(py, "muru.upload_precheck"), true)?;
     }
 
     // Section 7.6: when the edge gives up on the request, in seconds
@@ -1025,7 +1025,7 @@ fn build_environ<'py>(
 
     if head.deadline_unix_ms != 0 {
         environ.set_item(
-            intern!(py, "muru.deadline"),
+            intern!(py, "muru.request_deadline"),
             head.deadline_unix_ms as f64 / 1000.0,
         )?;
     }
@@ -1038,43 +1038,61 @@ fn build_environ<'py>(
     }
 
     if !head.mode.is_empty() {
-        environ.set_item(intern!(py, "muru.mode"), &head.mode)?;
+        environ.set_item(intern!(py, "muru.site_mode"), &head.mode)?;
     }
 
-    // Section 4.10: a request that arrived by internal redirect carries
-    // the CGI REDIRECT_* variables for what the client asked for.
+    // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made
+    // for itself says which kind it is and what the client asked for.
 
     if let Some(internal) = &head.internal {
-        environ.set_item(intern!(py, "muru.internal"), true)?;
+        environ.set_item(intern!(py, "muru.subrequest"), &internal.subrequest)?;
+        environ.set_item(
+            intern!(py, "muru.original_method"),
+            &internal.original_method,
+        )?;
 
-        // Section 4.16: an authentication sub-request describes the
-        // request it decides about instead.
+        // The path is decoded as PATH_INFO is, its bytes as Latin-1.
 
-        if internal.auth_request {
-            environ.set_item(intern!(py, "muru.auth_request"), true)?;
-            environ.set_item(
-                intern!(py, "muru.original_method"),
-                &internal.original_method,
-            )?;
-            environ.set_item(intern!(py, "muru.original_uri"), &internal.original_uri)?;
-            environ.set_item(intern!(py, "muru.original_host"), &internal.original_host)?;
-        } else {
-            environ.set_item(intern!(py, "REDIRECT_URL"), &internal.redirect_url)?;
-            environ.set_item(
-                intern!(py, "REDIRECT_QUERY_STRING"),
-                &internal.redirect_query_string,
-            )?;
-            environ.set_item(
-                intern!(py, "REDIRECT_STATUS"),
-                internal.redirect_status.to_string(),
-            )?;
-        }
+        environ.set_item(
+            intern!(py, "muru.original_path"),
+            latin1(&percent_decode(internal.original_path.as_bytes())),
+        )?;
+        environ.set_item(intern!(py, "muru.original_query"), &internal.original_query)?;
+        environ.set_item(intern!(py, "muru.original_host"), &internal.original_host)?;
 
         // Section 4.12: an error page sub-request says which error.
+
+        if internal.original_status != 0 {
+            environ.set_item(
+                intern!(py, "muru.original_status"),
+                internal.original_status,
+            )?;
+        }
 
         if !internal.error_reason.is_empty() {
             environ.set_item(intern!(py, "muru.error_reason"), &internal.error_reason)?;
         }
+    }
+
+    // Section 4.23: a client's request a rewrite rule sent here says
+    // whose rule did and what the client asked for, with the same keys
+    // a sub-request has, which it is not.
+
+    if let Some(rewritten) = &head.rewritten {
+        environ.set_item(intern!(py, "muru.rewritten_by"), &rewritten.by)?;
+        environ.set_item(
+            intern!(py, "muru.original_method"),
+            &rewritten.original_method,
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_path"),
+            latin1(&percent_decode(rewritten.original_path.as_bytes())),
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_query"),
+            &rewritten.original_query,
+        )?;
+        environ.set_item(intern!(py, "muru.original_host"), &rewritten.original_host)?;
     }
 
     // Section 4.7: behind a trusted proxy, REMOTE_ADDR is the resolved
@@ -1271,7 +1289,7 @@ fn run_app<'py>(
     // Section 6.14: a request handed from ASGI brings its scope's state.
 
     if let Some(state) = &handoff.state {
-        environ.set_item(intern!(py, "muru.state"), state.bind(py))?;
+        environ.set_item(intern!(py, "muru.asgi_state"), state.bind(py))?;
     }
 
     // Section 6.9: muru.request_id() reads a context variable, set in

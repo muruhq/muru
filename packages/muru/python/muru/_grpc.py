@@ -246,7 +246,7 @@ class Call:
         self.path: str = scope["path"]
         self.metadata = decode_metadata(scope["headers"])
         extensions = scope.get("extensions") or {}
-        self.deadline: float | None = (extensions.get("muru") or {}).get("deadline")
+        self.deadline: float | None = (extensions.get("muru") or {}).get("request_deadline")
         client = scope.get("client")
         self.peer = describe_peer(client)
         self.client: str | None = client[0] if client else None

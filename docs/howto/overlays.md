@@ -32,7 +32,7 @@ and reach routes by the route's `name`.
 
 | Key | Effect |
 | --- | --- |
-| `routes.NAME.mode` | The [site mode](client-classes.md#method-restrictions-and-site-modes) the application sees as `muru.mode` |
+| `routes.NAME.mode` | The [site mode](client-classes.md#method-restrictions-and-site-modes) the application sees as `muru.site_mode` |
 | `routes.NAME.deny`, `answer` | Methods refused, with 503 `read_only` or, with `answer = 'method_not_allowed'`, 405 |
 | `routes.NAME.traffic` | `{ pin = 'r43' }` sends every request to one release of the route's application; `{ split = { r43 = 20 } }` replaces the route's shares |
 | `routes.NAME.target` | What serves the route instead: `{ app = 'NAME' }`, `{ static = '/srv/snapshot' }` or `{ upstream = 'NAME' }` |

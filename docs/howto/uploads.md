@@ -158,8 +158,8 @@ has the rest.
 ## Asking the application first
 
 `precheck = true` sends the application the request's headers alone
-before the body is read. The application sees `muru.precheck` set in the
-environ, or `precheck` in the scope's `extensions["muru"]`, and
+before the body is read. The application sees `muru.upload_precheck` set in the
+environ, or `upload_precheck` in the scope's `extensions["muru"]`, and
 `uploads.is_precheck(request)` reads either:
 
 ```python
