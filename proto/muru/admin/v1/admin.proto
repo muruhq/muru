@@ -851,14 +851,24 @@ message AppSettings {
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
   map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
+  map<string, SecretRef> secrets = 29;      // where the secrets the application's project names are kept on this node, by the secret's name: a store and a key, never a value (issue 1244)
+  repeated string client_classes = 30;       // the application's own client classes, in the order they are tried, each a JSON object with the keys of a [[client_class]] table; a list file's path is absolute. The classes given replace the ones set
   map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
+// A store of the daemon's and a key in it.
+message SecretRef {
+  string store = 1;
+  string key = 2;
+}
+
 // Set some of an application's settings and remove others. The settings
-// in `set` replace those of the same key, a variable by its name, and
-// `unset` names keys to remove as the application's table names them:
-// processes, timeouts.hard_timeout, memory.soft_limit, env.NAME, or env
-// for every variable. A key both set and unset is refused.
+// in `set` replace those of the same key, a variable or a secret's
+// binding by its name, and `unset` names keys to remove as the
+// application's table names them: processes, timeouts.hard_timeout,
+// memory.soft_limit, env.NAME, or env for every variable, secrets.NAME
+// or secrets for every binding, client_class.NAME or client_class for
+// every class. A key both set and unset is refused.
 message SetAppSettingsRequest {
   string app = 1;
   AppSettings set = 2;

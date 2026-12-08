@@ -104,7 +104,23 @@ api_key = { store = "local", key = "shop.api_key" }
 `muructl deploy --secret db_password=vault:prod/shop/db` binds one name
 for that deploy, and `muructl app set shop --secret
 db_password=vault:prod/shop/db` records it in the application's
-settings on the node.
+settings on the node. `muructl app show` lists each binding the
+settings hold, whichever of the two set it, and `muructl app unset`
+removes one by the secret's name:
+
+```console
+$ muructl app show shop
+secrets.api_key = local:shop.api_key
+secrets.db_password = vault:prod/shop/db
+$ muructl app unset shop secrets.api_key
+```
+
+`muructl app show shop --json` gives the bindings as `secrets`, by the
+secret's name with a `store` and a `key`, and the Admin API's
+`SetAppSettings` takes them in the same form. `muructl app set
+--secret` records a binding when NAME is written as a secret's name
+is, in lower case, with no `:file` after the key; any other NAME is a
+variable that takes the store's value.
 
 The daemon's file may give a default, which binds every name nothing
 else does:

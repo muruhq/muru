@@ -230,8 +230,27 @@ impl AppSettings {
                 })
                 .collect::<Result<_, _>>()?,
             limits: message.limits.clone().into_iter().collect(),
-            client_classes: Vec::new(),
-            secrets: BTreeMap::new(),
+            client_classes: message
+                .client_classes
+                .iter()
+                .map(|text| {
+                    serde_json::from_str::<muru_config::ClientClass>(text)
+                        .map_err(|error| format!("client_class: {error}"))
+                })
+                .collect::<Result<_, _>>()?,
+            secrets: message
+                .secrets
+                .iter()
+                .map(|(name, secret)| {
+                    (
+                        name.clone(),
+                        muru_config::SecretRef {
+                            store: secret.store.clone(),
+                            key: secret.key.clone(),
+                        },
+                    )
+                })
+                .collect(),
         };
 
         settings.check()?;
@@ -305,6 +324,24 @@ impl AppSettings {
                 })
                 .collect(),
             limits: self.limits.clone().into_iter().collect(),
+            secrets: self
+                .secrets
+                .iter()
+                .map(|(name, secret)| {
+                    (
+                        name.clone(),
+                        pb::SecretRef {
+                            store: secret.store.clone(),
+                            key: secret.key.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            client_classes: self
+                .client_classes
+                .iter()
+                .map(|class| serde_json::to_string(class).unwrap_or_default())
+                .collect(),
             notice: String::new(),
         }
     }
@@ -524,6 +561,34 @@ impl AppSettings {
             return Err("memory.hard_limit must not be below memory.soft_limit".to_owned());
         }
 
+        // Issue 1244: a binding names a secret as a project does, with
+        // a store and a key, and a class is one a table could write, its
+        // lists by an absolute path since no file's directory is theirs.
+
+        for (name, secret) in &self.secrets {
+            muru_config::check_secret_name(name).map_err(|error| format!("secrets: {error}"))?;
+
+            if secret.store.is_empty() || secret.key.is_empty() {
+                return Err(format!("secrets.{name} needs a store and a key"));
+            }
+        }
+
+        muru_config::check_client_classes(&self.client_classes)?;
+
+        for class in &self.client_classes {
+            let relative = [&class.user_agent_list, &class.address_list, &class.ja4_list]
+                .into_iter()
+                .flatten()
+                .find(|list| !std::path::Path::new(list).is_absolute());
+
+            if let Some(list) = relative {
+                return Err(format!(
+                    "client_class {}: the list {list} must be an absolute path",
+                    class.name
+                ));
+            }
+        }
+
         for (name, settings) in &self.services {
             if !muru_config::valid_name(name) {
                 return Err(format!("service.{name}: {name:?} is not a service's name"));
@@ -663,6 +728,30 @@ impl AppSettings {
             return Ok(());
         }
 
+        // Issue 1244: a secret's binding and a client class by name, or
+        // every one of either.
+
+        if key == "secrets" {
+            self.secrets.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("secrets.") {
+            muru_config::check_secret_name(name)?;
+            self.secrets.remove(name);
+            return Ok(());
+        }
+
+        if key == "client_class" {
+            self.client_classes.clear();
+            return Ok(());
+        }
+
+        if let Some(name) = key.strip_prefix("client_class.") {
+            self.client_classes.retain(|class| class.name != name);
+            return Ok(());
+        }
+
         if let Some(name) = key.strip_prefix("limits.") {
             if !LIMITS.contains(&name) {
                 return Err(format!(
@@ -706,7 +795,8 @@ impl AppSettings {
             other => {
                 return Err(format!(
                     "{other} is not an application setting: {}, timeouts.KEY, limits.KEY, \
-                     limits, env.NAME, env, service.NAME or service.NAME.KEY",
+                     limits, env.NAME, env, secrets.NAME, secrets, client_class.NAME, \
+                     client_class, service.NAME or service.NAME.KEY",
                     SCALARS.join(", ")
                 ));
             }
@@ -1449,6 +1539,92 @@ mod tests {
         assert_eq!(
             AppSettings::from_message(&settings.to_message()).unwrap(),
             settings
+        );
+    }
+
+    #[test]
+    fn a_message_carries_the_secret_bindings_and_the_client_classes() {
+        // Issue 1244: both cross the Admin API as they are stored, and
+        // are removed by name or all at once.
+
+        let message = pb::AppSettings {
+            secrets: [(
+                "db_password".to_owned(),
+                pb::SecretRef {
+                    store: "local".to_owned(),
+                    key: "shop.db_password".to_owned(),
+                },
+            )]
+            .into(),
+            client_classes: vec![
+                r#"{"name": "office", "addresses": ["10.0.0.0/8"]}"#.to_owned(),
+                r#"{"name": "crawler", "user_agent": ["bot"]}"#.to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        let mut settings = AppSettings::from_message(&message).unwrap();
+        let keys = |settings: &AppSettings| -> Vec<String> {
+            settings.lines().into_iter().map(|(key, _)| key).collect()
+        };
+
+        assert_eq!(
+            settings.lines()[0],
+            (
+                "secrets.db_password".to_owned(),
+                "local:shop.db_password".to_owned()
+            )
+        );
+        assert_eq!(
+            keys(&settings),
+            [
+                "secrets.db_password",
+                "client_class.office",
+                "client_class.crawler"
+            ]
+        );
+
+        let back = settings.to_message();
+        assert_eq!(back.secrets, message.secrets);
+        assert_eq!(AppSettings::from_message(&back).unwrap(), settings);
+
+        settings.unset("client_class.office").unwrap();
+        assert_eq!(
+            keys(&settings),
+            ["secrets.db_password", "client_class.crawler"]
+        );
+        settings.unset("secrets.db_password").unwrap();
+        settings.unset("client_class").unwrap();
+        assert!(settings.is_empty());
+
+        // What a table would refuse is refused here.
+
+        let refused = |message: pb::AppSettings| AppSettings::from_message(&message).unwrap_err();
+        let binding = |name: &str, store: &str| pb::AppSettings {
+            secrets: [(
+                name.to_owned(),
+                pb::SecretRef {
+                    store: store.to_owned(),
+                    key: "k".to_owned(),
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let class = |text: &str| pb::AppSettings {
+            client_classes: vec![text.to_owned()],
+            ..Default::default()
+        };
+
+        assert!(refused(binding("DB_PASSWORD", "local")).contains("is not a secret's name"));
+        assert_eq!(
+            refused(binding("db_password", "")),
+            "secrets.db_password needs a store and a key"
+        );
+        assert!(refused(class(r#"{"name": "office", "other": 1}"#)).starts_with("client_class: "));
+        assert_eq!(
+            refused(class(r#"{"name": "listed", "address_list": "office.txt"}"#)),
+            "client_class listed: the list office.txt must be an absolute path"
         );
     }
 

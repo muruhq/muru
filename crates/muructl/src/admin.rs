@@ -8421,9 +8421,11 @@ pub struct AppSetArgs {
     #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env_setting)]
     env: Vec<(String, String)>,
 
-    /// A secret as NAME=STORE:KEY, delivered as the variable, or
-    /// NAME=STORE:KEY:file for a file named by NAME_FILE; the reference is
-    /// kept, never the value. Repeatable.
+    /// Where a secret the project names is kept, as NAME=STORE:KEY with
+    /// the secret's name in lower case; or a variable that takes a
+    /// store's value, as VARIABLE=STORE:KEY, or VARIABLE=STORE:KEY:file
+    /// for a file named by VARIABLE_FILE. The reference is kept, never
+    /// the value. Repeatable.
     #[arg(long = "secret", value_name = "NAME=STORE:KEY[:file]", value_parser = parse_secret_setting)]
     secrets: Vec<(String, String, String, bool)>,
 
@@ -8489,18 +8491,31 @@ impl AppSetArgs {
                     value: value.clone(),
                     ..Default::default()
                 })
-                .chain(
-                    self.secrets
-                        .iter()
-                        .map(|(name, store, key, as_file)| pb::EnvEntry {
-                            name: name.clone(),
-                            secret_store: store.clone(),
-                            secret_key: key.clone(),
-                            as_file: *as_file,
-                            ..Default::default()
-                        }),
-                )
+                .chain(self.secrets.iter().filter(|secret| !binds(secret)).map(
+                    |(name, store, key, as_file)| pb::EnvEntry {
+                        name: name.clone(),
+                        secret_store: store.clone(),
+                        secret_key: key.clone(),
+                        as_file: *as_file,
+                        ..Default::default()
+                    },
+                ))
                 .collect(),
+            secrets: self
+                .secrets
+                .iter()
+                .filter(|secret| binds(secret))
+                .map(|(name, store, key, _)| {
+                    (
+                        name.clone(),
+                        pb::SecretRef {
+                            store: store.clone(),
+                            key: key.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            client_classes: Vec::new(),
             processes: self.processes,
             threads: self.threads,
             sync_threads: self.sync_threads,
@@ -8686,6 +8701,15 @@ fn service_settings(
         .into_iter()
         .map(|(service, table)| (service, serde_json::Value::Object(table).to_string()))
         .collect()
+}
+
+/// Whether a `--secret NAME=STORE:KEY` of `muructl app set` binds a
+/// secret the project names, rather than giving a variable a store's
+/// value (issue 1244): NAME is written as a secret's name is, in lower
+/// case, and no delivery is asked, since the project says how a secret
+/// it names is delivered.
+fn binds((name, _, _, as_file): &(String, String, String, bool)) -> bool {
+    !as_file && muru_config::check_secret_name(name).is_ok()
 }
 
 /// Set an application's release settings.

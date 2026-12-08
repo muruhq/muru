@@ -325,10 +325,27 @@ app = 'blog'
         ), plan
         daemon.muructl("deploy", *python, cwd=shop)
 
+        # Issue 1244: muructl app set records a binding as a binding,
+        # which app show and the Admin API give back as one, the next
+        # release takes, and app unset removes by the secret's name.
+
+        bound = daemon.muructl("app", "set", "shop", "--secret", "api_key=local:prod-key")
+        assert "secrets.api_key = local:prod-key" in bound.stdout, bound
+        settings = json.loads(daemon.muructl("app", "show", "shop", "--json").stdout)
+        assert settings["secrets"] == {"api_key": {"store": "local", "key": "prod-key"}}, settings
+        assert settings["env"] == [], settings
+        plan = daemon.muructl("deploy", *python, "--dry-run", cwd=shop)
+        assert "secret api_key (API_KEY): local:prod-key ([app.shop.secrets])" in plan.stdout, plan
+
+        unbound = daemon.muructl("app", "unset", "shop", "secrets.api_key", "--json")
+        assert json.loads(unbound.stdout)["secrets"] == {}, unbound
+        assert "secrets." not in daemon.muructl("app", "show", "shop").stdout
+
         # The file beside the source binds a name, and an option another.
 
         (blog / "muru.deploy.toml").write_text(
-            "[app.blog.secrets]\napi_key = { store = 'local', key = 'prod-key' }\n"
+            "[app.blog.secrets]\napi_key = { store = 'local', key = 'prod-key' }\n\n"
+            "[[app.blog.client_class]]\nname = 'office'\naddresses = ['10.0.0.0/8']\n"
         )
         deployed = daemon.muructl(
             "deploy", *python, "--secret", "db_password=local:flag-pass", cwd=blog
@@ -339,6 +356,18 @@ app = 'blog'
             in said
         ), deployed
         assert "secret db_password (DB_PASSWORD): local:flag-pass (--secret)" in said, deployed
+
+        # Issue 1244: what the file set of the application's bindings
+        # and its own client classes is shown, and a class is removed
+        # by its name.
+
+        shown = daemon.muructl("app", "show", "blog").stdout
+        assert "secrets.api_key = local:prod-key" in shown, shown
+        assert "client_class.office = " in shown, shown
+        settings = json.loads(daemon.muructl("app", "show", "blog", "--json").stdout)
+        assert [json.loads(text)["name"] for text in settings["client_classes"]] == ["office"]
+        removed = daemon.muructl("app", "unset", "blog", "client_class.office").stdout
+        assert "client_class." not in removed and "secrets.api_key" in removed, removed
         daemon.muructl("apply", "-f", str(site))
 
         assert seen("shop") == {

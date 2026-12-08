@@ -636,6 +636,19 @@ impl Admin for Service {
         )
         .map_err(Status::invalid_argument)?;
 
+        // Section 4.14: the application's own classes, with their lists
+        // read as the daemon reads them, so that one that cannot be
+        // read refuses the change (issue 1244).
+
+        crate::clients::ClientPolicies::scoped(
+            given
+                .client_classes
+                .iter()
+                .map(|class| (class.clone(), std::path::PathBuf::from("/")))
+                .collect(),
+        )
+        .map_err(Status::invalid_argument)?;
+
         // A key both set and removed says two things at once.
 
         let set_keys: Vec<String> = given.lines().into_iter().map(|(key, _)| key).collect();
@@ -643,7 +656,7 @@ impl Admin for Service {
         if let Some(key) = request.unset.iter().find(|key| {
             set_keys
                 .iter()
-                .any(|set| set == *key || (key.as_str() == "env" && set.starts_with("env.")))
+                .any(|set| set == *key || set.starts_with(&format!("{key}.")))
         }) {
             return Err(Status::invalid_argument(format!(
                 "{key} is both set and removed"
@@ -675,10 +688,11 @@ impl Admin for Service {
             .map_err(internal)?
             .map_err(Status::invalid_argument)?;
 
-        // Section 4.6: the caps bound the releases that serve, so the
-        // edge is told now.
+        // Section 4.6: the caps bound the releases that serve, and
+        // section 4.14: so do the application's own client classes, so
+        // the edge is told now.
 
-        if settings.limits != before.limits {
+        if settings.limits != before.limits || settings.client_classes != before.client_classes {
             let (done, pushed) = oneshot::channel();
 
             self.handle

@@ -287,9 +287,16 @@ lists them:
 ```
 muructl app unset shop env.SHOP_DATABASE processes
 muructl app unset shop timeouts.hard_timeout memory.soft_limit
+muructl app unset shop secrets.db_password client_class.office
 muructl app unset shop --all
 muructl app show shop
 ```
+
+`muructl app show` lists what an applied file or `muru.deploy.toml` set
+as well: the [secrets the application's bindings
+name](secrets.md#binding-a-name) as `secrets.NAME`, and its own [client
+classes](client-classes.md) as `client_class.NAME`. `secrets` and
+`client_class` alone remove every one.
 
 The same settings go on an application's table in a file given to
 `muructl apply` (see [declaring applications in
