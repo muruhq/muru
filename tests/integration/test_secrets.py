@@ -98,6 +98,27 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
         assert stat.S_IMODE(written.stat().st_mode) == 0o600
         assert stat.S_IMODE(written.parent.stat().st_mode) == 0o700
 
+        # Setting the key again replaces the value in one step, leaving
+        # no other file in the store. A key that is not one file of the
+        # store is refused by set and by remove alike, so a removal
+        # reaches nothing outside the store.
+
+        daemon.muructl("secret", "set", "local", "db-password", stdin="hunter2\n")
+        assert [path.name for path in written.parent.iterdir()] == ["db-password"]
+        outside = secrets_dir / "outside"
+        outside.write_text("kept")
+
+        for command in (["set"], ["remove"]):
+            refused = daemon.muructl(
+                "secret", *command, "local", "../outside", check=False, stdin="x\n"
+            )
+            assert refused.returncode != 0
+            assert "is not a valid key" in refused.stderr, refused.stderr
+
+        assert outside.read_text() == "kept"
+        missing = daemon.muructl("secret", "remove", "local", "nothing", check=False)
+        assert "the key nothing has no value" in missing.stderr, missing.stderr
+
         assert daemon.deploy(
             "plain",
             PLAIN,

@@ -104,7 +104,7 @@ impl Store {
     pub async fn resolve(&self, key: &str) -> Result<String, String> {
         match &self.kind {
             Kind::File(directory) => {
-                if key.is_empty() || key.contains('/') || key.starts_with('.') {
+                if check_key(key).is_err() {
                     return Err(format!("secret {}/{key}: not a valid key", self.name));
                 }
 
@@ -179,25 +179,98 @@ impl Store {
     }
 }
 
-/// Write a secret's value to a file only its owner can read, for
-/// delivery as a file (section 10.8).
-pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
+/// Why a file store's value was not written or removed. No message
+/// holds a value.
+#[derive(Debug, thiserror::Error)]
+pub enum ValueError {
+    /// The key cannot name a value of a file store.
+    #[error("{0:?} is not a valid key: a key is not empty, has no / and does not start with a .")]
+    InvalidKey(String),
+    /// The key has no value to remove.
+    #[error("the key {0} has no value")]
+    NotFound(String),
+    /// The store's directory could not be written.
+    #[error("{}: {source}", path.display())]
+    Io {
+        /// The file or directory the step was on.
+        path: PathBuf,
+        /// What went wrong.
+        source: std::io::Error,
+    },
+}
+
+/// Check that `key` can name a value of a file store: it is not empty,
+/// has no `/` and does not start with a `.`, so that it is one file in
+/// the store's directory and never a path out of it. Every step that
+/// takes a key from outside checks it with this, a removal included
+/// (issue 1226).
+pub fn check_key(key: &str) -> Result<(), ValueError> {
+    if key.is_empty() || key.contains(['/', '\0']) || key.starts_with('.') {
+        return Err(ValueError::InvalidKey(key.to_owned()));
+    }
+
+    Ok(())
+}
+
+/// Set the value of `key` in the file store kept in `directory`, which
+/// is made, readable by its owner alone, when it does not exist.
+pub fn set_value(directory: &Path, key: &str, value: &str) -> Result<(), ValueError> {
+    check_key(key)?;
+
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| ValueError::Io { path, source }
+    };
+
+    std::fs::create_dir_all(directory).map_err(io(directory))?;
+    std::fs::set_permissions(
+        directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .map_err(io(directory))?;
+
+    let path = directory.join(key);
+    replace_file(&path, value, 0o600).map_err(io(&path))
+}
+
+/// Remove the value of `key` from the file store kept in `directory`.
+pub fn remove_value(directory: &Path, key: &str) -> Result<(), ValueError> {
+    check_key(key)?;
+    let path = directory.join(key);
+
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(ValueError::NotFound(key.to_owned()))
+        }
+        Err(source) => Err(ValueError::Io { path, source }),
+    }
+}
+
+/// Write `value` as the file `path` with the permissions `mode`, in
+/// place of whatever was there.
+fn replace_file(path: &Path, value: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    }
 
     let _ = std::fs::remove_file(path);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o400)
+        .mode(mode)
         .open(path)?;
-    file.write_all(value.as_bytes())?;
-    Ok(())
+    file.write_all(value.as_bytes())
+}
+
+/// Write a secret's value to a file only its owner can read, for
+/// delivery as a file (section 10.8).
+pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    }
+
+    replace_file(path, value, 0o400)
 }
 
 /// A directory of secrets delivered as files (section 10.8) for something
@@ -306,6 +379,65 @@ mod tests {
             },
         };
         assert!(failing.resolve("api").await.unwrap_err().contains("failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_stores_key_is_checked_by_a_write_and_a_removal() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("muru-secret-values-{}", std::process::id()));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("outside"), "kept").unwrap();
+
+        // A value is written with the owner's permissions alone, and a
+        // second write replaces it leaving nothing else in the store.
+
+        set_value(&store, "shop.db", "one").unwrap();
+        set_value(&store, "shop.db", "two").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.join("shop.db")).unwrap(),
+            "two"
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store.join("shop.db")), 0o600);
+        assert_eq!(mode(&store), 0o700);
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+
+        // A key that is not one file of the store is refused by a write
+        // and by a removal alike, and nothing outside is touched.
+
+        for key in ["", "../outside", "a/b", ".hidden", ".."] {
+            assert!(matches!(
+                set_value(&store, key, "x"),
+                Err(ValueError::InvalidKey(_))
+            ));
+            assert!(matches!(
+                remove_value(&store, key),
+                Err(ValueError::InvalidKey(_))
+            ));
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("outside")).unwrap(),
+            "kept"
+        );
+
+        remove_value(&store, "shop.db").unwrap();
+        assert!(matches!(
+            remove_value(&store, "shop.db"),
+            Err(ValueError::NotFound(_))
+        ));
+
+        // A file delivered to a release is written the same way, for
+        // its owner to read only.
+
+        let delivered = dir.join("files").join("TOKEN");
+        write_private(&delivered, "a").unwrap();
+        write_private(&delivered, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&delivered).unwrap(), "b");
+        assert_eq!(mode(&delivered), 0o400);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

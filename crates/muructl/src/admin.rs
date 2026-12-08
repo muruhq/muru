@@ -6220,35 +6220,17 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
 
     match command {
         SecretCommand::Set { key, .. } => {
-            anyhow::ensure!(
-                !key.is_empty() && !key.contains('/') && !key.starts_with('.'),
-                "{key:?} is not a valid key"
-            );
+            // The key is checked before standard input is read, so a
+            // mistyped one does not wait for a value.
+
+            muru_controller::secrets::check_key(&key)?;
             let mut value = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut value)
                 .context("reading the value from standard input")?;
             let value = value.trim_end_matches(['\n', '\r']);
             anyhow::ensure!(!value.is_empty(), "no value was given on standard input");
-            std::fs::create_dir_all(&directory)
-                .with_context(|| format!("creating {}", directory.display()))?;
-            std::fs::set_permissions(
-                &directory,
-                std::os::unix::fs::PermissionsExt::from_mode(0o700),
-            )?;
-            let path = directory.join(&key);
-            let _ = std::fs::remove_file(&path);
-            {
-                use std::io::Write as _;
-                use std::os::unix::fs::OpenOptionsExt as _;
-
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                file.write_all(value.as_bytes())?;
-            }
+            muru_controller::secrets::set_value(&directory, &key, value)
+                .with_context(|| format!("setting secret {store}/{key}"))?;
             println!("muru: secret {store}/{key} set");
         }
         SecretCommand::List { output, .. } => {
@@ -6282,9 +6264,8 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
             }
         }
         SecretCommand::Remove { key, .. } => {
-            let path = directory.join(&key);
-            std::fs::remove_file(&path)
-                .with_context(|| format!("secret {store}/{key} does not exist"))?;
+            muru_controller::secrets::remove_value(&directory, &key)
+                .with_context(|| format!("removing secret {store}/{key}"))?;
             println!("muru: secret {store}/{key} removed");
         }
     }
