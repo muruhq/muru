@@ -80,7 +80,7 @@ def test_no_continue_when_the_application_answers_without_reading(server: Server
     assert b"connection: close" in response.lower()
 
 
-def test_continue_is_sent_before_a_chunked_body_is_buffered(server: Server) -> None:
+def test_continue_is_sent_before_a_chunked_body_is_read(server: Server) -> None:
     with connect(server) as sock:
         sock.sendall(
             b"POST /input/read-all HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n"
@@ -93,7 +93,7 @@ def test_continue_is_sent_before_a_chunked_body_is_buffered(server: Server) -> N
     assert b"data=hello world;end" in response
 
 
-def test_chunked_body_is_buffered_and_content_length_set(server: Server) -> None:
+def test_chunked_body_is_streamed_with_no_content_length(server: Server) -> None:
     with connect(server) as sock:
         sock.sendall(
             b"POST /input/content-length-keys HTTP/1.1\r\nHost: t\r\n"
@@ -102,7 +102,7 @@ def test_chunked_body_is_buffered_and_content_length_set(server: Server) -> None
         )
         response = recv_until_closed(sock)
 
-    assert b"present=True,value=11,terminated=True,len=11;end" in response
+    assert b"present=False,value=MISSING,terminated=True,len=11;end" in response
 
 
 def test_empty_chunked_body(server: Server) -> None:
@@ -113,7 +113,7 @@ def test_empty_chunked_body(server: Server) -> None:
         )
         response = recv_until_closed(sock)
 
-    assert b"present=True,value=0,terminated=True,len=0;end" in response
+    assert b"present=False,value=MISSING,terminated=True,len=0;end" in response
 
 
 def test_large_chunked_body_arrives_intact(server: Server) -> None:

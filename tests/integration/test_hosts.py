@@ -283,6 +283,19 @@ def test_tls_listener_picks_the_certificate_by_name_and_redirects_when_asked(
     assert headers["location"] == f"https://echo.test:{secure}/info?x=1"
     assert daemon.request("/", host="shop.test").status == 200, "other hosts are not redirected"
 
+    # Asked to be permanent, the redirect is a 308 to the same place
+    # (issue 1239).
+
+    config.write_text(
+        config.read_text().replace("https_redirect = true", "https_redirect = 'permanent'")
+    )
+    permanent = apply(daemon, config)
+    assert permanent.returncode == 0, permanent.stdout + permanent.stderr
+    response = daemon.request("/info?x=1", host="echo.test")
+    assert response.status == 308
+    headers = {name.lower(): value for name, value in response.headers}
+    assert headers["location"] == f"https://echo.test:{secure}/info?x=1"
+
     # A host naming the address a connection arrives on is given it when
     # the client names no host, ahead of the first host's certificate.
 
@@ -406,14 +419,22 @@ def test_export_round_trips_hosts_and_routes_and_prune_removes_them(
     # Pruning the hosts is refused while several applications serve.
 
     config.write_text(APPLICATIONS)
-    refused = apply(daemon, config, "--prune")
+    refused = apply(daemon, config, "--prune=default")
     assert refused.returncode == 1 and "no hosts declared" in refused.stdout, refused.stdout
 
     # With one application left to serve, pruning removes routes, then
     # hosts, and the edge goes back to serving everything.
 
+    # The file's objects are default's, which a prune reaches by name
+    # (issue 1222), and the shop, which a file declared there, stays in
+    # it when the file comes to declare the shop alone.
+
     config.write_text(release("shop", SHOP))
-    pruned = apply(daemon, config, "--prune")
+    refused = apply(daemon, config, "--prune")
+    assert refused.returncode == 1, refused.stdout
+    assert "--prune would remove from the deployment default: " in refused.stdout, refused.stdout
+    assert "or say --prune=default" in refused.stdout, refused.stdout
+    pruned = apply(daemon, config, "--prune=default")
     assert pruned.returncode == 0, pruned.stdout + pruned.stderr
     actions = [
         line.split()[0]
@@ -625,7 +646,8 @@ def test_a_certificate_is_named_as_an_entry_of_the_store(tmp_path: Path) -> None
         assert {host["name"]: host.get("certificate") for host in listed}["shop"] == (
             "certs:shop-test"
         )
-        assert 'tls = "certs:shop-test"' in daemon.muructl("deployment", "export").stdout
+        exported = daemon.muructl("deployment", "export", "default").stdout
+        assert 'tls = "certs:shop-test"' in exported
 
         # An entry that is not there is refused, as a missing file is.
 

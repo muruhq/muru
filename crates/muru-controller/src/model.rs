@@ -577,6 +577,20 @@ impl GroupTimeouts {
 }
 
 /// What a release runs: its source and the settings fixed at creation
+/// Where a secret a release's project names is kept (ADR 0123): the
+/// store and key a binding gave it when the release was made, and the
+/// layer that bound it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundSecret {
+    /// The store, one the daemon's file declares.
+    pub store: String,
+    /// The key in the store.
+    pub key: String,
+    /// What bound it, as it is shown: `[app.shop.secrets]`, `deploy
+    /// flags` or `the daemon's default`.
+    pub from: String,
+}
+
 /// (ADR 0003). Scale is the one thing that changes live, later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseSpec {
@@ -649,6 +663,16 @@ pub struct ReleaseSpec {
     /// they existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<muru_config::RequestRule>,
+    /// The release's rewrite rules (section 4.23), as its table has
+    /// them, checked; none for a release recorded before they existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<muru_config::RewriteRule>,
+    /// The project's own client classes (section 4.14, ADR 0123), as
+    /// its table has them, checked: the rules tried last for a request
+    /// to the release that the node's rules left `default`. A list
+    /// file's path is relative to the release's source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_classes: Vec<muru_config::ClientClass>,
     /// Python logging defaults (section 11.4).
     #[serde(default)]
     pub logging: muru_config::PythonLogging,
@@ -704,6 +728,11 @@ pub struct ReleaseSpec {
     /// A second header honoured as X-Muru-Sendfile is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
+    /// Where each secret the release names is kept (ADR 0123), by the
+    /// secret's name, bound when the release was made: its variables, its
+    /// commands' and its services' are given the values from there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, BoundSecret>,
     /// The places the source's project declares (issue 1030), by name,
     /// as declared: a default is resolved against this release's own
     /// source, and the application's bindings replace it, at each start.
@@ -753,7 +782,9 @@ pub struct ReleaseSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, muru_config::Service>,
     /// Section 9.14: what the deploy recorded of where the code came
-    /// from, as checked against the limits; never in the environment.
+    /// from, as checked against the limits; not in the environment but
+    /// for `commit`, where a template asks for it as `${app:revision}`
+    /// (section 8.7.5).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
 }
@@ -1466,6 +1497,11 @@ pub struct EnvSpec {
     /// Whether the secret is delivered as a file named by NAME_FILE.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_file: bool,
+    /// The secret by the name the project gives it (ADR 0123), when the
+    /// value is one a binding finds: the release's `secrets` say which
+    /// store and key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_name: Option<String>,
     /// The place whose absolute path is the value (issue 1030), as a
     /// reference, `NAME:` or `NAME:SUBDIR`, resolved at each start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1498,6 +1534,14 @@ impl EnvSpec {
 
         if let Some(input) = &self.input {
             return format!("{}=input {input}", self.name);
+        }
+
+        if let Some(secret) = &self.secret_name {
+            return format!(
+                "{}=secret {secret}{}",
+                self.name,
+                if self.as_file { " as file" } else { "" }
+            );
         }
 
         match (&self.secret_store, &self.secret_key) {
@@ -1543,6 +1587,25 @@ impl EnvSpec {
             ));
         }
 
+        if !entry.secret.is_empty() {
+            if !entry.secret_store.is_empty() || !entry.place.is_empty() {
+                return Err(format!(
+                    "env {}: a secret is named, or given by its store and key, not both",
+                    entry.name
+                ));
+            }
+
+            muru_config::check_secret_name(&entry.secret)
+                .map_err(|error| format!("env {}: {error}", entry.name))?;
+
+            return Ok(Self {
+                value: None,
+                secret_name: Some(entry.secret.clone()),
+                as_file: entry.as_file,
+                ..Self::plain(&entry.name, "")
+            });
+        }
+
         if !entry.place.is_empty() {
             if !entry.secret_store.is_empty() {
                 return Err(format!(
@@ -1566,6 +1629,7 @@ impl EnvSpec {
             secret_store: (!entry.secret_store.is_empty()).then(|| entry.secret_store.clone()),
             secret_key: (!entry.secret_key.is_empty()).then(|| entry.secret_key.clone()),
             as_file: entry.as_file && !entry.secret_store.is_empty(),
+            secret_name: None,
             place: None,
             template: None,
             input: None,
@@ -1690,6 +1754,7 @@ impl EnvSpec {
             place: self.place.clone().unwrap_or_default(),
             template: self.template.clone().unwrap_or_default(),
             input: self.input.clone().unwrap_or_default(),
+            secret: self.secret_name.clone().unwrap_or_default(),
         }
     }
 
@@ -1701,6 +1766,7 @@ impl EnvSpec {
             secret_store: None,
             secret_key: None,
             as_file: false,
+            secret_name: None,
             place: None,
             template: None,
             input: None,
@@ -1708,9 +1774,31 @@ impl EnvSpec {
         }
     }
 
-    /// Whether the variable's value is a secret from a store.
+    /// Whether the variable's value is a secret: one from a store, or
+    /// one the project names.
     pub fn is_secret(&self) -> bool {
-        self.secret_store.is_some() && self.secret_key.is_some()
+        self.secret_name.is_some() || (self.secret_store.is_some() && self.secret_key.is_some())
+    }
+
+    /// Each variable of `env` with the store and key `bound` gives the
+    /// secret it names, for the values to be read from the stores.
+    pub fn stored_env(env: &[EnvSpec], bound: &BTreeMap<String, BoundSecret>) -> Vec<EnvSpec> {
+        env.iter().map(|entry| entry.stored(bound)).collect()
+    }
+
+    /// This variable with the store and key `bound` gives the secret it
+    /// names, as an operator's file writes it; itself when it names
+    /// none, or none that is bound.
+    pub fn stored(&self, bound: &BTreeMap<String, BoundSecret>) -> Self {
+        match self.secret_name.as_ref().and_then(|name| bound.get(name)) {
+            Some(binding) => Self {
+                secret_name: None,
+                secret_store: Some(binding.store.clone()),
+                secret_key: Some(binding.key.clone()),
+                ..self.clone()
+            },
+            None => self.clone(),
+        }
     }
 
     /// The names of the variables of `env` whose values are secrets from

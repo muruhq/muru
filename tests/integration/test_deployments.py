@@ -1,6 +1,8 @@
 """Named deployments (issue 936): a `deployment` key names a set of
-objects applied, pruned and removed together, with `default` for files
-without one and for what commands make."""
+objects applied, pruned and removed together. An application a deploy
+makes, or a file with no key declares alone, is a deployment of its own
+name (issues 1223 and 1222), and `default` holds what nothing else
+claims."""
 
 from __future__ import annotations
 
@@ -70,14 +72,21 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
         listed = json.loads(daemon.muructl("deployment", "list", "--json").stdout)
         return {entry["name"]: entry.get("apps", []) for entry in listed["deployments"]}
 
-    # What a command makes is default's, and one apply carries several
-    # deployments, a route in one naming a host another adds.
+    # What a deploy makes is a deployment of the application's name,
+    # what app set first makes is default's, and one apply carries
+    # several deployments, a route in one naming a host another adds.
 
     daemon.deploy("landing", SHOP)
-    assert "DEPLOYMENT" not in daemon.muructl("app", "list").stdout
+    assert deployments() == {"default": [], "landing": ["landing"]}
+    daemon.muructl("app", "set", "drafts", "--env", "MODE=draft")
     applied = apply("-f", str(files))
     assert applied.returncode == 0, said(applied)
-    assert deployments() == {"api": ["api"], "default": ["landing"], "shop": ["shop"]}
+    assert deployments() == {
+        "api": ["api"],
+        "default": ["drafts"],
+        "landing": ["landing"],
+        "shop": ["shop"],
+    }
 
     # The lists say whose each object is once a deployment is named,
     # and show one deployment's, and show prints one as its files would
@@ -92,7 +101,8 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
     assert ["api", "api"] in [line.split()[:2] for line in table], table
     assert {app["name"]: app["deployment"] for app in listed_as("app")} == {
         "api": "api",
-        "landing": "default",
+        "drafts": "default",
+        "landing": "landing",
         "shop": "shop",
     }
     assert [app["name"] for app in listed_as("app", "--deployment", "shop")] == ["shop"]
@@ -150,7 +160,7 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
     everything = apply("-f", str(files / "shop.toml"), "--prune=all", "--dry-run")
     assert everything.returncode == 2, said(everything)
     removed = {line.split()[1] for line in everything.stdout.splitlines() if "remove-app" in line}
-    assert removed == {"landing", "api"}, everything.stdout
+    assert removed == {"landing", "api", "drafts"}, everything.stdout
 
     # What the files keep may not name what the same apply removes: with
     # api's files alone, its route would be left on a host that goes.
@@ -163,7 +173,7 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
     ) in said(orphaned), said(orphaned)
 
     # A named deployment's settings are its files': app set is refused
-    # there, and works on what a command made.
+    # there, and works on what a deploy made, which no file states.
 
     theirs = daemon.muructl("app", "set", "api", "--processes", "2", check=False)
     assert theirs.returncode != 0
@@ -175,17 +185,32 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
     assert "warning" not in ours.stderr, ours.stderr
 
     # A named deployment takes an object from default by declaring it,
+    # and an application from the deployment a deploy named for it,
     # which the plan says, and the object is then its own.
 
     site = tmp_path / "site.toml"
     site.write_text(
         "deployment = 'site'\n\n[app.landing]\nserving = 'r1'\n\n[app.landing.env]\nMODE = 'live'\n"
+        "\n[app.drafts.env]\nMODE = 'draft'\n"
     )
     taken = apply("-f", str(site))
     assert taken.returncode == 0, said(taken)
-    assert "app landing moves from the deployment default to site" in said(taken), said(taken)
-    assert deployments() == {"api": ["api"], "default": [], "shop": ["shop"], "site": ["landing"]}
+    assert "app drafts moves from the deployment default to site" in said(taken), said(taken)
+    assert "app landing moves from the deployment landing to site" in said(taken), said(taken)
+    assert deployments() == {
+        "api": ["api"],
+        "default": [],
+        "shop": ["shop"],
+        "site": ["drafts", "landing"],
+    }
     assert daemon.muructl("app", "set", "landing", "--processes", "2", check=False).returncode != 0
+
+    # A deploy with no key leaves the application where a file put it,
+    # and says so.
+
+    kept = daemon.muructl("deploy", "landing", str(SHOP), "--python", sys.executable)
+    assert "landing: deployment site (kept: site declares it)" in said(kept), said(kept)
+    assert deployments()["site"] == ["drafts", "landing"]
 
     # A deployment is removed as a unit, after the ones that name it.
 
@@ -215,7 +240,7 @@ def test_deployments_own_what_they_declare(daemon: Daemon, tmp_path: Path) -> No
     assert not (data / "api").exists()
     assert remove("shop", "--yes").returncode == 0
     assert (data / "shop").exists()
-    assert deployments() == {"default": [], "site": ["landing"]}
+    assert deployments() == {"default": [], "site": ["drafts", "landing"]}
     assert "holds nothing" in remove("default", "--yes").stdout
 
 
@@ -265,11 +290,12 @@ def test_export_writes_a_deployment_to_a_file(daemon: Daemon, tmp_path: Path) ->
     def export(*arguments: str) -> subprocess.CompletedProcess[str]:
         return daemon.muructl("deployment", "export", *arguments, check=False)
 
-    # With no deployment named there is one file to write, as before.
+    # With nothing but default there is one file to write, with its key,
+    # so that it applies back as default.
 
-    daemon.deploy("landing", SHOP)
+    daemon.muructl("app", "set", "landing", "--env", "MODE=live")
     whole = tomllib.loads(export().stdout)
-    assert "deployment" not in whole and list(whole["app"]) == ["landing"], whole
+    assert whole["deployment"] == "default" and list(whole["app"]) == ["landing"], whole
 
     assert daemon.muructl("apply", "-f", str(files)).returncode == 0
     unnamed = export()
@@ -282,7 +308,7 @@ def test_export_writes_a_deployment_to_a_file(daemon: Daemon, tmp_path: Path) ->
     shop = tomllib.loads(export("shop").stdout)
     assert shop["deployment"] == "shop" and list(shop["app"]) == ["shop"], shop
     assert list(shop["host"]) == ["shop"] and [route["app"] for route in shop["route"]] == ["shop"]
-    assert "deployment" not in tomllib.loads(export("default").stdout)
+    assert tomllib.loads(export("default").stdout)["deployment"] == "default"
     assert export("nowhere").returncode != 0
 
     # A directory holds a file for each, and applies back unchanged.

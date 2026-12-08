@@ -125,7 +125,7 @@ EXPORT_DAY = { input = "day" }
 EXPORT_LABEL = { template = "export-${input:day}" }
 EXPORT_DIR = { place = "data:exports" }
 EXPORT_FILE = { template = "${place:data}/exports/${input:day}.csv" }
-EXPORT_KEY = { secret = { store = "vault", key = "shop/export-key" } }
+EXPORT_KEY = { secret = "export_key" }
 PATH = { template = "${place:tools}/bin:${env:PATH}" }
 ```
 
@@ -138,7 +138,7 @@ is run:
 | `{ input = "NAME" }` | The value the run has for the input NAME, whole |
 | `{ place = "NAME" }` or `{ place = "NAME:SUBDIR" }` | The absolute path of the [place](places.md) |
 | `{ template = "..." }` | The [template](environment.md#templates) with its places and variables in it, and each `${input:NAME}` replaced by the input's value |
-| `{ secret = { store = "...", key = "..." } }` | The [secret](secrets.md)'s value, or with `as = "file"` the path of a file that holds it, in `NAME_FILE` |
+| `{ secret = "NAME" }` | The value of the [secret](secrets.md) the project names NAME, or with `as = "file"` the path of a file that holds it, in `NAME_FILE` |
 
 `${env:NAME}` in a command's template is a variable of the release's
 environment or another variable of the command's table, and a
@@ -153,13 +153,13 @@ An input's value, a secret's value, a place's path and what
 `${env:NAME}` stands for are used as they are: nothing in them is read
 as a reference.
 
-A secret in a command's `env` is read from the daemon's stores when
-the command is run. Its value is not shown by `muructl command list`,
-in an event or in the run's record, and a file that holds one is
-removed when the run ends, or when the run is refused before it
-starts. A command run without the daemon, through
-`muructl run`, `muructl serve` or on its own, is refused when its `env`
-has a secret, and the message names the variable.
+A secret in a command's `env` is bound as the application's are: under
+a daemon to a store and key, which is read when the command is run,
+and under `muructl run`, `muructl serve` or a command run on its own to
+a variable or a file, or with no binding to the variable of the same
+name. Its value is not shown by `muructl command list`, in an event or
+in the run's record, and a file the daemon writes for one is removed
+when the run ends, or when the run is refused before it starts.
 
 A place a command's `env` names counts as used, so a place may be
 declared for a command alone.
@@ -604,11 +604,10 @@ What differs by where a command runs:
 | `--detach` | Runs on under the daemon | Refused | Refused |
 | `schedule` | Run by the daemon | Listed at start by `muructl run`, not run | Not run; a CronJob runs the command |
 
-A project whose `[tool.muru.env]` takes a value from a secret store is
-served by the daemon alone, and its commands are run there too, as is a
-command whose own `env` takes one. The
-secrets a container is given are in its environment or mounted as files,
-and a command sees them as the application does.
+A [secret](secrets.md) the project names is bound in each of the three
+as the application's is. The secrets a container is given are in its
+environment or mounted as files, and a command sees them as the
+application does.
 
 With an application named the command always goes to the daemon, which
 runs it with that release's own code and not with what is in the current

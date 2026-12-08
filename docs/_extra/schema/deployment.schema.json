@@ -16,6 +16,13 @@
           },
           "type": "array"
         },
+        "client_class": {
+          "description": "Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes.",
+          "items": {
+            "$ref": "#/$defs/ClientClass"
+          },
+          "type": "array"
+        },
         "concurrency": {
           "description": "Requests an ASGI worker's event loop takes at once, for every release, over the source's.",
           "format": "uint",
@@ -121,6 +128,13 @@
           },
           "type": "array"
         },
+        "secrets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretRef"
+          },
+          "description": "Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused.",
+          "type": "object"
+        },
         "service": {
           "additionalProperties": {
             "$ref": "#/$defs/ServiceOverride"
@@ -175,7 +189,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. Over the daemon's own `[vars]`.",
+          "description": "The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. Over the daemon's own `[vars]`.",
           "type": "object"
         }
       },
@@ -935,7 +949,7 @@
           "type": "string"
         },
         "path": {
-          "description": "An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.",
+          "description": "An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`.",
           "type": "string"
         },
         "template": {
@@ -1169,9 +1183,9 @@
           "type": "string"
         },
         "canonical_redirect": {
+          "$ref": "#/$defs/HostRedirect",
           "default": false,
-          "description": "Redirect requests for the host's other names to the canonical name.",
-          "type": "boolean"
+          "description": "Redirect requests for the host's other names to the canonical name: `true` or `\"temporary\"` answers 307, `\"permanent\"` answers 308, which a client remembers."
         },
         "compression": {
           "$ref": "#/$defs/Compression",
@@ -1194,9 +1208,9 @@
           "type": "object"
         },
         "https_redirect": {
+          "$ref": "#/$defs/HostRedirect",
           "default": false,
-          "description": "Redirect plain HTTP requests to HTTPS.",
-          "type": "boolean"
+          "description": "Redirect plain HTTP requests to HTTPS: `true` or `\"temporary\"` answers 307, `\"permanent\"` answers 308, which a client remembers."
         },
         "limits": {
           "$ref": "#/$defs/RequestCaps",
@@ -1251,6 +1265,19 @@
         }
       },
       "type": "object"
+    },
+    "HostRedirect": {
+      "anyOf": [
+        {
+          "description": "`true` redirects with 307, as `\"temporary\"` does; `false` does not redirect.",
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Redirect, with the status the word names."
+        }
+      ],
+      "description": "Whether a virtual host makes one of its own redirects, and whether a client may remember it: `true`, `\"temporary\"` or `\"permanent\"`. Both keep the method and the body."
     },
     "HostTimeouts": {
       "additionalProperties": false,
@@ -1956,6 +1983,21 @@
       },
       "type": "object"
     },
+    "RedirectLasting": {
+      "description": "How long a client may remember a redirect.",
+      "oneOf": [
+        {
+          "const": "temporary",
+          "description": "Asked again each time: 307, or 302 where the method becomes GET.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "Remembered by the client: 308, or 301 where the method becomes GET.",
+          "type": "string"
+        }
+      ]
+    },
     "Release": {
       "additionalProperties": false,
       "description": "A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes, which `muructl apply` reads. What a table leaves out comes from the `[tool.muru]` table of its source.",
@@ -2206,6 +2248,13 @@
           "$ref": "#/$defs/Restart",
           "description": "What happens when an `http` release's instance exits."
         },
+        "rewrite": {
+          "description": "Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees.",
+          "items": {
+            "$ref": "#/$defs/RewriteRule"
+          },
+          "type": "array"
+        },
         "scaling": {
           "$ref": "#/$defs/Scaling",
           "description": "How the default group is scaled; static when absent."
@@ -2347,6 +2396,11 @@
       "additionalProperties": false,
       "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
       "properties": {
+        "chunked_body": {
+          "default": "reject",
+          "description": "What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself.",
+          "type": "string"
+        },
         "compression": {
           "$ref": "#/$defs/Compression",
           "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
@@ -2397,6 +2451,11 @@
           "default": false,
           "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
           "type": "boolean"
+        },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them.",
+          "type": "string"
         },
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
@@ -2539,6 +2598,74 @@
         }
       ]
     },
+    "RewriteMethod": {
+      "description": "Whether a redirect has the client repeat its method and body.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The method and the body are sent again to the new place.",
+          "type": "string"
+        },
+        {
+          "const": "get",
+          "description": "The client asks the new place with a GET.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteQuery": {
+      "description": "What a rewrite rule does with the client's query string.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The client's query string goes with the request.",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "It is left off, and the one `to` carries, if any, is used.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "It follows the one `to` carries.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteRule": {
+      "additionalProperties": false,
+      "description": "A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.",
+      "properties": {
+        "from": {
+          "description": "The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent.",
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/RewriteMethod",
+          "default": "keep",
+          "description": "For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301."
+        },
+        "query": {
+          "$ref": "#/$defs/RewriteQuery",
+          "default": "keep",
+          "description": "What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries."
+        },
+        "redirect": {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Answer a redirect to `to` in place of serving it: `temporary` or `permanent`."
+        },
+        "to": {
+          "description": "Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
     "Route": {
       "additionalProperties": false,
       "description": "A route, one of the `[[route]]` entries: a path prefix of a virtual host to an application.",
@@ -2565,6 +2692,11 @@
         "case": {
           "default": "strict",
           "description": "`strict` (the default), which matches names as they are on disk, or `insensitive`.",
+          "type": "string"
+        },
+        "chunked_body": {
+          "default": "reject",
+          "description": "What becomes of a request body sent without a length, a chunked one, in place of what the application's rules say: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`. For a route to an application, and not with `upload`.",
           "type": "string"
         },
         "compression": {
@@ -2639,7 +2771,7 @@
           "description": "Methods the route refuses."
         },
         "mode": {
-          "description": "The site mode passed to the application as muru.mode, for example read-only.",
+          "description": "The site mode passed to the application as muru.site_mode, for example read-only.",
           "type": "string"
         },
         "name": {
@@ -2668,6 +2800,11 @@
           "description": "Whether a directory asked for without a trailing slash is redirected to the slash form.",
           "type": "boolean"
         },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`, in place of what the application's rules say: `reject` answers 415, `decode` has the edge decode gzip, zstd or br, and `pass` gives the application the body as the client sent it. For a route to an application.",
+          "type": "string"
+        },
         "request_headers": {
           "$ref": "#/$defs/RequestHeaders",
           "description": "Headers removed from, and set on, the route's requests before anything is asked to serve them, after the host's."
@@ -2675,6 +2812,10 @@
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
           "description": "Headers removed from, set on and added to every response to the route's requests, after the host's."
+        },
+        "rewrite": {
+          "$ref": "#/$defs/RouteRewrite",
+          "description": "Rewrite rules, one table or a list of them: requests the route takes whose path, as the client sent it, matches a rule's `from` are served as its `to`, any path of the route's host, or redirected there."
         },
         "spool_quota": {
           "default": "10GB",
@@ -2766,6 +2907,22 @@
         }
       },
       "type": "object"
+    },
+    "RouteRewrite": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RewriteRule",
+          "description": "One rule."
+        },
+        {
+          "description": "Rules in the order they are tried.",
+          "items": {
+            "$ref": "#/$defs/RewriteRule"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "A route's `rewrite`: one rule as a table, or a list of them."
     },
     "RouteTarget": {
       "additionalProperties": false,
@@ -2927,6 +3084,19 @@
       ],
       "type": "object"
     },
+    "SecretSource": {
+      "anyOf": [
+        {
+          "description": "The secret's name.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/SecretRef",
+          "description": "A store and a key in it."
+        }
+      ],
+      "description": "Which secret an `env` value is: the name a project gives it, which each mode binds, or a store and key, which only an operator's file may write."
+    },
     "SecretValue": {
       "additionalProperties": false,
       "description": "A secret reference in an `[env]` table.",
@@ -2937,8 +3107,8 @@
           "type": "string"
         },
         "secret": {
-          "$ref": "#/$defs/SecretRef",
-          "description": "The store and key."
+          "$ref": "#/$defs/SecretSource",
+          "description": "Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`."
         }
       },
       "required": [
@@ -3331,7 +3501,7 @@
       "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
       "properties": {
         "template": {
-          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
+          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares, `${app:NAME}` is the application the process belongs to (`${app:name}`, `${app:release}`, `${app:revision}`, the commit the release came from, empty when none is known, and `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
           "type": "string"
         }
       },

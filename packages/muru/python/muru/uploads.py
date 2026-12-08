@@ -86,9 +86,9 @@ def is_precheck(request: Mapping[str, Any]) -> bool:
     muru = _muru(request)
 
     if muru is not None:
-        return bool(muru.get("precheck", False))
+        return bool(muru.get("upload_precheck", False))
 
-    return bool(request.get("muru.precheck", False))
+    return bool(request.get("muru.upload_precheck", False))
 
 
 def _muru(request: Mapping[str, Any]) -> Mapping[str, Any] | None:

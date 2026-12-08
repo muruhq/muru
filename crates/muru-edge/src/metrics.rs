@@ -1500,6 +1500,7 @@ mod tests {
             application: Duration::from_millis(total_ms / 2),
             total: Duration::from_millis(total_ms),
             redirects: Vec::new(),
+            rewrites: Vec::new(),
             client_class: "default".to_owned(),
             websocket: None,
             handoff: None,

@@ -164,20 +164,14 @@ impl RunServices {
         // Issues 1030, 1031 and 1039: the service's own table over what
         // it starts from, its places among it, with its templates and
         // those of its command line resolved for each instance. A secret
-        // is resolved by a daemon from its stores, and there is none
-        // here: the value comes in the environment muructl has.
+        // is what the run binds its name to.
 
         let (specs, env) = crate::places::env_read(
             muru_config::templates::Scope::SERVICE,
             &table.env,
             &context.project,
             &context.places,
-            &|variable| {
-                format!(
-                    "env.{variable} is a secret reference, which a daemon resolves; here the \
-                     variable is given in the environment muructl is started with"
-                )
-            },
+            &context.secrets,
         )?;
 
         let mut table = table.clone();

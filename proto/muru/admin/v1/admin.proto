@@ -139,6 +139,19 @@ service Admin {
   rpc PruneLogs(PruneLogsRequest) returns (PruneLogsResponse);
 
   // The certificates of the daemon's store and those its hosts and listeners serve.
+  // Issue 1228: the values of a file secret store the
+  // daemon's file marks writable. A call names a store and a key, or an
+  // application and a secret by the name its project gives it, for which
+  // the daemon finds the store and key as a deploy would: the
+  // application's binding, then the daemon's default. A key is checked
+  // by every call, a removal included. No call gives a value back, and
+  // none is written to an event, a log, the state store or an export.
+  rpc SetSecret(SetSecretRequest) returns (Secret);
+  rpc RemoveSecret(RemoveSecretRequest) returns (Secret);
+  // The keys of a file store that have a value, or the secrets of one
+  // application, each with when it was last set and the applications'
+  // secrets that reach it; never a value.
+  rpc ListSecrets(ListSecretsRequest) returns (ListSecretsResponse);
   rpc ListCertificates(ListCertificatesRequest) returns (ListCertificatesResponse);
   // Issue a certificate into the store for the names given, or put a certificate and its key there.
   rpc PutCertificate(PutCertificateRequest) returns (PutCertificateResponse);
@@ -851,14 +864,78 @@ message AppSettings {
   optional uint32 max_unavailable = 24;      // workers a group may run under its count while workers are swapped
   map<string, string> services = 25;         // what the node changes of a service the releases declare, by the service's name: a JSON object with the keys autostart, instances, restart, stop_timeout, on_idle and env
   optional uint64 start_timeout_ms = 26;     // how long a start may take: the host loading the application, and each worker to its first report
+  map<string, SecretRef> secrets = 29;      // where the secrets the application's project names are kept on this node, by the secret's name: a store and a key, never a value (issue 1244)
+  repeated string client_classes = 30;       // the application's own client classes, in the order they are tried, each a JSON object with the keys of a [[client_class]] table; a list file's path is absolute. The classes given replace the ones set
   map<string, uint64> limits = 27;           // the operator's caps on what the application may ask for a request, by key: max_body_size in bytes, and queue_timeout, request_deadline, body_idle_timeout and response_idle_timeout in milliseconds; not a release setting, they apply to the releases that serve
 }
 
+// A store of the daemon's and a key in it.
+message SecretRef {
+  string store = 1;
+  string key = 2;
+}
+
+// A secret of an application, by the name its project gives it.
+message NamedSecret {
+  string app = 1;
+  string secret = 2;
+}
+
+// Set a secret's value. The value is text: the ends of lines after it
+// are removed, and it is not empty, has no NUL and is at most 65536
+// bytes. It replaces the old value in one step.
+message SetSecretRequest {
+  oneof target {
+    SecretRef stored = 1;            // a store and a key
+    NamedSecret named = 2;           // an application and a secret's name
+  }
+  string value = 3;
+}
+
+// Remove a secret's value. A key that has none is not found.
+message RemoveSecretRequest {
+  oneof target {
+    SecretRef stored = 1;
+    NamedSecret named = 2;
+  }
+}
+
+message ListSecretsRequest {
+  oneof scope {
+    string store = 1;                // every key of the file store that has a value, and each key an application's secret reaches there that has none
+    string app = 2;                  // each secret of the application: those its serving release names, or its newest when none serves, those its settings bind, and those set under the daemon's default
+  }
+}
+
+message ListSecretsResponse {
+  repeated Secret secrets = 1;       // by store and key
+}
+
+// One key of a store, never with its value.
+message Secret {
+  string store = 1;
+  string key = 2;
+  optional bool has_value = 3;       // whether the key has a value; absent for an exec store, whose command is not run to find out
+  optional uint64 set_unix_ms = 4;   // when a file store's value was last set
+  repeated SecretUse uses = 5;       // the applications' secrets a release made now would read from this key
+  bool writable = 6;                 // whether SetSecret and RemoveSecret may change it: its store is a file store marked writable
+}
+
+// A secret of an application that reaches a key.
+message SecretUse {
+  string app = 1;
+  string secret = 2;                 // the name the project gives it
+  repeated string variables = 3;     // the variables that take it, as the release looked at declares them; none when no release names the secret
+  string from = 4;                   // what binds it: [app.NAME.secrets], or the daemon's [secrets.default]
+}
+
 // Set some of an application's settings and remove others. The settings
-// in `set` replace those of the same key, a variable by its name, and
-// `unset` names keys to remove as the application's table names them:
-// processes, timeouts.hard_timeout, memory.soft_limit, env.NAME, or env
-// for every variable. A key both set and unset is refused.
+// in `set` replace those of the same key, a variable or a secret's
+// binding by its name, and `unset` names keys to remove as the
+// application's table names them: processes, timeouts.hard_timeout,
+// memory.soft_limit, env.NAME, or env for every variable, secrets.NAME
+// or secrets for every binding, client_class.NAME or client_class for
+// every class. A key both set and unset is refused.
 message SetAppSettingsRequest {
   string app = 1;
   AppSettings set = 2;
@@ -943,6 +1020,7 @@ message DeployRequest {
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
   string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
+  string packed_from = 73;                  // with stored_source or planned_source: the directory the source was packed from, which a deploy compares with the serving release's (issue 1223)
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -991,6 +1069,10 @@ message DeployPlan {
   repeated string file_changes = 22; // what that file would change of the application before the release is made, as an apply's plan words it
   StoredSource planned_source = 23; // with planned_source: the source as it would be stored, held when the daemon holds it already; its caller fills what it packed
   repeated string source_notes = 24; // what its caller found the packed source leaves out that the release names, each as a sentence (issue 1206)
+  string deployment = 25;           // the deployment the application would belong to (issue 1223)
+  string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
+  repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
+  repeated string warnings = 28;    // what the deploy would warn of: a serving release that came from another directory
 }
 
 // A command line a planned release would run (issue 1053): a managed
@@ -1050,6 +1132,7 @@ message EnvEntry {
   string place = 6;                 // the place whose path is the value, NAME: or NAME:SUBDIR
   string template = 7;              // the template the value is built from, otherwise empty
   string input = 8;                 // the input of a command whose value it is; a release's own variable takes none
+  string secret = 9;                // the secret by the name the project gives it, which the application's bindings or the daemon's default find a store and key for; without secret_store and secret_key
 }
 
 message ListReleasesRequest {
@@ -1434,6 +1517,13 @@ message Release {
   string named_error = 51;          // why its named places and vars cannot be resolved now, when they cannot; they are then not listed
   repeated string lowered = 52;     // each limit it asks for a request that a cap lowers now, as "/uploads asks for max_body_size 500MB; lowered to the cap of 100MB (the daemon's [limits])"
   StoredSource stored_source = 53;  // the source the daemon holds that it runs from (issue 865); absent for a release run from a directory given by path
+  string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
+  string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
+  repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
+  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a serving release that came from another directory
+  repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
+  repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
+  string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)
 }
 
 // One of a release's places or vars as a start resolves it now (issue
@@ -1682,6 +1772,8 @@ message ApplyConfigRequest {
   repeated string documents = 9;    // the files a deployment to a document, each with its deployment key, in place of document (issue 936)
   bool prune_all = 10;              // with prune: reach every deployment, those the documents do not name among them
   bool remove_data = 11;            // also remove the data directory of each application the apply removes (issue 943)
+  bool prune_default = 12;          // with prune: reach the deployment default when the documents name it, which a prune otherwise refuses to remove from (issue 1222)
+  repeated string document_files = 13; // the path of the file each of documents was read from, in their order, or empty; a document with no deployment key is one file (issue 1222)
 }
 
 message ListDeploymentsRequest {}
@@ -1702,6 +1794,7 @@ message ListDeploymentsResponse {
 message DiffConfigRequest {
   string document = 1;
   repeated string documents = 2;    // a deployment to a document, in place of document
+  repeated string document_files = 3; // the path of the file each of documents was read from, as an apply's
 }
 
 // What an apply would do, or did. With errors nothing is applied.
@@ -1769,6 +1862,8 @@ message Host {
   string access_log_query = 20;       // what the host's access records keep of the query string, when it says: keep, mask or drop
   string deployment = 21;             // the deployment that owns it (issue 943)
   bool automatic = 22;                // an application's automatic name on a user daemon's loopback listeners, which no file declares
+  bool https_redirect_permanent = 23; // the redirect to HTTPS is a 308, where it is otherwise a 307
+  bool canonical_redirect_permanent = 24; // the redirect to the canonical name is a 308
 }
 
 message ListRoutesRequest {}
@@ -1802,6 +1897,8 @@ message Route {
   string strip_prefix = 22;         // the leading part of the path the application lives under, as configured; none when empty
   string deployment = 23;           // the deployment that owns it (issue 943)
   bool automatic = 24;              // the route of an application's automatic name, which no file declares
+  string chunked_body = 25;         // reject or stream when the route says what becomes of a body without a length
+  string request_encoding = 26;     // reject, decode or pass when the route says what becomes of a body with a content coding
 }
 
 message ListServicesRequest {

@@ -235,7 +235,7 @@ def legacy(environ: dict[str, Any], start_response: Callable[..., Any]) -> Itera
         time.sleep(0.5)
 
     details = {
-        "state": environ["muru.state"],
+        "state": environ["muru.asgi_state"],
         "rest": environ["wsgi.input"].read().decode(),
         "script_name": environ["SCRIPT_NAME"],
         "path_info": environ["PATH_INFO"],

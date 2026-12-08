@@ -47,8 +47,8 @@ run = [
 inputs.who = { default = "nobody" }
 
 [tool.muru.commands.token.env]
-TOKEN = { secret = { store = "local", key = "word" } }
-COPY = { secret = { store = "local", key = "word" }, as = "file" }
+TOKEN = { secret = "word" }
+COPY = { secret = "word", as = "file" }
 
 [tool.muru.commands.backup]
 call = "ops:backup"
@@ -104,10 +104,15 @@ def backup(target, label="none"):
 
 
 def config(tmp_path: Path) -> str:
-    """The daemon's configuration: the store the commands' secrets are in
-    and the directory of the place the project declares."""
+    """The daemon's configuration: the store the commands' secrets are in,
+    by the names the project gives them, and the directory of the place
+    the project declares."""
 
-    return f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n[secrets.store.local]\nkind = 'file'\n"
+    return (
+        f"[places]\nworkdir = '{tmp_path / 'workdir'}'\n\n"
+        "[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+        "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n"
+    )
 
 
 def deployed(tmp_path: Path) -> Daemon:
@@ -120,6 +125,11 @@ def deployed(tmp_path: Path) -> Daemon:
     (tmp_path / "workdir").mkdir()
     (tmp_path / "daemon").mkdir()
     daemon = start_daemon(tmp_path / "daemon", config_extra=config(tmp_path))
+
+    # Issue 1228: a deploy is refused while a secret the project names
+    # has no value, a command's among them, so it is set first.
+
+    daemon.muructl("secret", "set", "local", "word", stdin="from-the-store")
     assert daemon.deploy("ops", project) == "muru: release ops@r1 is ready and serving"
     return daemon
 

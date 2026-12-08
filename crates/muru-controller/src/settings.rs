@@ -57,6 +57,9 @@ pub struct NodeSettings {
     pub overlay_webhook: Option<crate::triggers::Webhook>,
     /// The secret stores (section 10.8).
     pub secrets: Vec<crate::secrets::Store>,
+    /// `[secrets.default]` (ADR 0123): where a secret an application
+    /// names is kept when nothing binds it.
+    pub secret_default: Option<muru_config::SecretDefault>,
     /// Log rotation (section 11.3), or none for external rotation.
     pub rotation: Option<crate::rotation::Policy>,
     /// Whether a log file renamed away has its writer reopen it, with no
@@ -245,6 +248,35 @@ impl NodeSettings {
                 .map_err(|error| format!("[daemon.budget]: {error}"))?;
         let secrets = crate::secrets::Store::from_document(document, secrets_dir)
             .map_err(|error| format!("{error:#}"))?;
+        let secret_default = document
+            .secrets
+            .as_ref()
+            .and_then(|secrets| secrets.default.clone());
+
+        if let Some(default) = &secret_default {
+            default.check()?;
+
+            let Some(store) = secrets.iter().find(|store| store.name == default.store) else {
+                return Err(format!(
+                    "[secrets.default] store = {:?} names no store of [secrets.store]",
+                    default.store
+                ));
+            };
+
+            // A file store's key is one file's name in its directory.
+
+            if matches!(store.kind, crate::secrets::Kind::File(_))
+                && (default.key.contains('/') || default.key.starts_with('.'))
+            {
+                return Err(format!(
+                    "[secrets.default] key = {:?}: the store {} keeps each secret as a file \
+                     of its directory, so a key has no / and does not start with a .; \
+                     \"${{app:name}}.${{secret:name}}\" keeps each application's apart",
+                    default.key, default.store
+                ));
+            }
+        }
+
         let rotation = crate::rotation::Policy::from_table(document.logs.as_ref())
             .map_err(|error| format!("{error:#}"))?;
         let python_logging = document
@@ -279,6 +311,7 @@ impl NodeSettings {
             sinks: sinks_from(document)?,
             overlay_webhook,
             secrets,
+            secret_default,
             rotation,
             reopen_on_rename: document
                 .logs

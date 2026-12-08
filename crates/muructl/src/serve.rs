@@ -303,6 +303,20 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DURATION")]
     shutdown_budget: Option<String>,
 
+    /// What is served, as KEY=VALUE: commit=COMMIT gives the commit the
+    /// image was built from, which ${app:revision} stands for in the
+    /// project's templates, over the MURU_SERVE_METADATA_COMMIT
+    /// variable. commit is the one key.
+    #[arg(long = "metadata", value_name = "KEY=VALUE", value_parser = crate::release_metadata::parse_flag)]
+    metadata: Vec<(String, String)>,
+
+    /// Where the value of a secret the project names comes from, as
+    /// NAME=env:VARIABLE or NAME=file:PATH, over a
+    /// MURU_SERVE_SECRET_NAME variable, the secrets of the file --config
+    /// names and those of muru.serve.toml. Repeatable.
+    #[arg(long = "secret", value_name = "NAME=BINDING")]
+    secrets: Vec<String>,
+
     /// Start the application's host, workers, commands and services from
     /// a clean environment: PATH, HOME, USER, LOGNAME, LANG, LC_*, TZ and
     /// TMPDIR, what pass_env names, the project's [tool.muru.env] and
@@ -716,6 +730,14 @@ pub struct Mode {
     /// The static entries serve's layers give, laid over the project's
     /// own by path prefix (ADR 0108).
     pub statics: crate::statics::Laid,
+    /// The client classes the serve files give (issue 1172), the
+    /// highest level first: the file a flag or the variable names, then
+    /// muru.serve.toml. The project's own come after them.
+    pub classes: Vec<muru_controller::clients::Level>,
+    /// What the project's secrets are bound to (issue 1185): the
+    /// options, the variables, the file a flag or the variable names,
+    /// then muru.serve.toml.
+    pub secrets: crate::secret_bindings::Bindings,
     /// What the serve files set in place of the project's settings,
     /// when one is read.
     pub overlay: Option<Overlay>,
@@ -741,6 +763,11 @@ pub struct Mode {
     /// over them, the `MURU_SERVE_PLACE_NAME` and `MURU_SERVE_VAR_NAME`
     /// variables over those, and `--place` and `--var` over all three.
     pub given: crate::places::Given,
+    /// The commit the image was built from, which `${app:revision}`
+    /// stands for (issue 1246): `--metadata commit=COMMIT`, else the
+    /// `MURU_SERVE_METADATA_COMMIT` variable; none when neither gives
+    /// one.
+    pub revision: Option<String>,
     /// What was read from the container's limits, a line each, for the
     /// start and `--print-config`.
     pub start_lines: Vec<String>,
@@ -886,6 +913,28 @@ struct RunOnly {
     args: crate::RunArgs,
 }
 
+/// The commit `--metadata commit=COMMIT` gives, the last one given,
+/// else the `MURU_SERVE_METADATA_COMMIT` variable's (issue 1246); an
+/// empty one is none. A key that is not `commit` is refused, since
+/// nothing is recorded where there are no releases to record it with.
+fn revision(
+    flags: &[(String, String)],
+    read: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some((key, _)) = flags.iter().find(|(key, _)| key != "commit") {
+        anyhow::bail!("--metadata {key}: muructl serve takes commit=COMMIT alone");
+    }
+
+    let commit = match flags.last() {
+        Some((_, commit)) => Some(commit.clone()),
+        None => read(&format!("{ENV_PREFIX}METADATA_COMMIT")),
+    };
+
+    Ok(commit
+        .map(|commit| commit.trim().to_owned())
+        .filter(|commit| !commit.is_empty()))
+}
+
 /// Run `muructl serve`.
 pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Section 13.9: every line goes to standard output, a failure to
@@ -972,6 +1021,73 @@ fn read_serve_files(
     }
 
     Ok(files)
+}
+
+/// The client classes of the serve files as levels (issue 1172), the
+/// highest first: the last file read is the operator's, whose classes
+/// are tried first and replace those of the same name below. A list
+/// file is taken from the directory of the file that names it.
+fn class_levels(
+    project: &Path,
+    files: &[(PathBuf, muru_config::ServeFile)],
+) -> Vec<muru_controller::clients::Level> {
+    let committed = project.join(PROJECT_SERVE_FILE);
+    let committed = std::path::absolute(&committed).unwrap_or(committed);
+
+    files
+        .iter()
+        .rev()
+        .filter(|(_, file)| !file.client_class.is_empty())
+        .map(|(path, file)| {
+            let named = if *path == committed {
+                PROJECT_SERVE_FILE.to_owned()
+            } else {
+                format!("the serve file {}", path.display())
+            };
+
+            muru_controller::clients::Level {
+                classes: file.client_class.clone(),
+                directory: path
+                    .parent()
+                    .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+                definition: format!("the definition in {named}"),
+                by: named,
+            }
+        })
+        .collect()
+}
+
+/// What serve binds the project's secrets to (issue 1185), the highest
+/// layer first: the options, the `MURU_SERVE_SECRET_NAME` variables, the
+/// file a flag or the variable names, then muru.serve.toml. A relative
+/// file is taken from the directory of the file that names it.
+pub fn secret_bindings(
+    project: &Path,
+    files: &[(PathBuf, muru_config::ServeFile)],
+    options: &[String],
+) -> anyhow::Result<crate::secret_bindings::Bindings> {
+    let committed = project.join(PROJECT_SERVE_FILE);
+    let committed = std::path::absolute(&committed).unwrap_or(committed);
+    let mut bindings =
+        crate::secret_bindings::Bindings::new(&format!("{PROJECT_SERVE_FILE} [secrets]"));
+    bindings.options(options).map_err(anyhow::Error::msg)?;
+    bindings.variables().map_err(anyhow::Error::msg)?;
+
+    for (path, file) in files.iter().rev() {
+        let named = if *path == committed {
+            PROJECT_SERVE_FILE.to_owned()
+        } else {
+            format!("the serve file {}", path.display())
+        };
+
+        bindings.layer(
+            &file.secrets,
+            path.parent().unwrap_or_else(|| Path::new(".")),
+            &named,
+        );
+    }
+
+    Ok(bindings)
 }
 
 /// The warnings of a start (issue 1199): a muru.local.toml in the
@@ -1221,6 +1337,18 @@ pub struct ServeWay {
     pub files: Vec<(PathBuf, crate::places::Tables)>,
 }
 
+/// What serve binds the project's secrets to, for a command that takes
+/// its way (issue 1185): the variables, the serve file `config` or
+/// `MURU_SERVE_CONFIG` names, then muru.serve.toml.
+pub fn command_secrets(
+    project: &Path,
+    config: Option<&Path>,
+    read: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<crate::secret_bindings::Bindings> {
+    let files = read_serve_files(project, config, &read)?;
+    secret_bindings(project, &files, &[])
+}
+
 /// The settings a command takes: each flag, else what `serve` would use.
 pub fn command_settings(
     chdir: Option<&Path>,
@@ -1458,8 +1586,11 @@ fn prepare(
             static_dir: layered.text("static_dir").map(str::to_owned),
         },
         statics: layered.statics.clone(),
+        classes: class_levels(&project, &files),
+        secrets: secret_bindings(&project, &files, &args.secrets)?,
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
+        revision: revision(&args.metadata, &read)?,
         given: crate::places::serve_given(
             &project,
             &table
@@ -2004,6 +2135,30 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn the_commit_is_the_options_else_the_variables() {
+        let variable =
+            |name: &str| (name == "MURU_SERVE_METADATA_COMMIT").then(|| "abc".to_owned());
+        let none = |_: &str| None;
+        let flag = |commit: &str| vec![("commit".to_owned(), commit.to_owned())];
+
+        assert_eq!(revision(&[], &none).unwrap(), None);
+        assert_eq!(revision(&[], &variable).unwrap(), Some("abc".to_owned()));
+        assert_eq!(
+            revision(&flag("4f2a9c1"), &variable).unwrap(),
+            Some("4f2a9c1".to_owned())
+        );
+
+        // An empty commit is none, and commit is the one key.
+
+        assert_eq!(revision(&flag(""), &variable).unwrap(), None);
+        let refused = revision(&[("ref".to_owned(), "main".to_owned())], &none).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "--metadata ref: muructl serve takes commit=COMMIT alone"
+        );
+    }
 
     fn parse(argv: &[&str]) -> ServeArgs {
         #[derive(Parser)]

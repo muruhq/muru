@@ -1422,8 +1422,8 @@ pub(crate) fn build_scope<'py>(
     scope.set_item("root_path", String::from_utf8_lossy(&root_path).as_ref())?;
 
     // Headers as (name, value) byte pairs, names already lower case. A body
-    // the edge buffered has a length even when the client sent none
-    // (chunked_body = buffer in section 4.6).
+    // the edge holds whole, an upload's form, has a length the head
+    // carries; one streamed without a length has none (section 4.6).
 
     let headers = PyList::empty(py);
     let mut has_length = false;
@@ -1494,12 +1494,23 @@ pub(crate) fn build_scope<'py>(
         muru.set_item("max_body_size", head.max_body_size)?;
     }
 
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        muru.set_item("request_encoding", &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            muru.set_item("encoded_length", length)?;
+        }
+    }
+
     // Section 7.6: when the edge gives up on the request, in seconds
     // since the epoch, which a gRPC call's time_remaining() reads too
     // (section 6.13).
 
     if head.deadline_unix_ms != 0 {
-        muru.set_item("deadline", head.deadline_unix_ms as f64 / 1000.0)?;
+        muru.set_item("request_deadline", head.deadline_unix_ms as f64 / 1000.0)?;
     }
 
     // Section 4.11: the files the edge stored, read through
@@ -1513,7 +1524,7 @@ pub(crate) fn build_scope<'py>(
     }
 
     if head.precheck {
-        muru.set_item("precheck", true)?;
+        muru.set_item("upload_precheck", true)?;
     }
 
     // Sections 4.14 and 4.15: the client's class, and the route's site
@@ -1524,32 +1535,43 @@ pub(crate) fn build_scope<'py>(
     }
 
     if !head.mode.is_empty() {
-        muru.set_item("mode", &head.mode)?;
+        muru.set_item("site_mode", &head.mode)?;
     }
 
-    // Section 4.10: a request that arrived by internal redirect says so,
-    // with what the client asked for.
+    // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made
+    // for itself says which kind it is and what the client asked for.
 
     if let Some(internal) = &head.internal {
-        muru.set_item("internal", true)?;
+        muru.set_item("subrequest", &internal.subrequest)?;
+        muru.set_item("original_method", &internal.original_method)?;
 
-        // Section 4.16: an authentication sub-request describes the
-        // request it decides about instead.
+        // The path is decoded as the scope's own path is.
 
-        if internal.auth_request {
-            muru.set_item("auth_request", true)?;
-            muru.set_item("original_method", &internal.original_method)?;
-            muru.set_item("original_uri", &internal.original_uri)?;
-            muru.set_item("original_host", &internal.original_host)?;
-        } else {
-            muru.set_item("redirect_url", &internal.redirect_url)?;
-            muru.set_item("redirect_query_string", &internal.redirect_query_string)?;
-            muru.set_item("redirect_status", internal.redirect_status)?;
+        let original = wsgi::percent_decode(internal.original_path.as_bytes());
+        muru.set_item("original_path", String::from_utf8_lossy(&original).as_ref())?;
+        muru.set_item("original_query", &internal.original_query)?;
+        muru.set_item("original_host", &internal.original_host)?;
+
+        if internal.original_status != 0 {
+            muru.set_item("original_status", internal.original_status)?;
         }
 
         if !internal.error_reason.is_empty() {
             muru.set_item("error_reason", &internal.error_reason)?;
         }
+    }
+
+    // Section 4.23: a client's request a rewrite rule sent here says
+    // whose rule did and what the client asked for.
+
+    if let Some(rewritten) = &head.rewritten {
+        muru.set_item("rewritten_by", &rewritten.by)?;
+        muru.set_item("original_method", &rewritten.original_method)?;
+
+        let original = wsgi::percent_decode(rewritten.original_path.as_bytes());
+        muru.set_item("original_path", String::from_utf8_lossy(&original).as_ref())?;
+        muru.set_item("original_query", &rewritten.original_query)?;
+        muru.set_item("original_host", &rewritten.original_host)?;
     }
 
     if let Some(proxy) = &head.proxy {

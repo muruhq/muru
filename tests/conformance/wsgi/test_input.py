@@ -124,10 +124,8 @@ def test_input_is_terminated_and_content_length_is_set(server: Server) -> None:
 
 
 def test_chunked_body_is_terminated(server: Server) -> None:
-    # Section 4.6: with the default buffering the edge also sets
-    # CONTENT_LENGTH for chunked bodies. Until the edge buffers, only the
-    # PEP 3333 requirement is asserted: the stream is terminated and the
-    # body is complete.
+    # Section 4.6: a chunked body the application asked for arrives with
+    # no CONTENT_LENGTH, so the stream is terminated and read to its end.
 
     request = (
         b"POST /input/content-length-keys HTTP/1.1\r\nHost: t\r\nConnection: close\r\n"

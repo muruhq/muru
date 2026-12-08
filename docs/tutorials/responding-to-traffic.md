@@ -286,6 +286,11 @@ muructl apply -f snapshot.toml
 uv run load.py 60 60
 ```
 
+The apply warns that the overlay, which `respond.toml` declared last,
+is replaced by another file's: neither file has a `deployment` key, so
+both are the daemon's `default` deployment, and the warning is how one
+file's apply says it has changed what another file stated.
+
 The crawlers' answers stay 200s, from the snapshot. The condition fires,
 the overlay activates and the condition resolves about fifteen seconds
 later while the crawlers keep coming, but the overlay stays:
@@ -386,13 +391,15 @@ and the group scales in by the autoscaler's usual slow rules.
 
 ## Clean up
 
-Everything this tutorial deployed and applied is in the daemon's
-`default` deployment, since neither the commands nor the files named
-another. Remove it, with the application's data directory, then stop
-the daemon and everything it runs:
+The application is in a deployment of its own name, which `muructl
+deploy` gave it. What the files applied, none of which has a
+`deployment` key or declares an application, is in the daemon's
+`default` deployment. Remove both, the application with its data
+directory, then stop the daemon and everything it runs:
 
 ```
-muructl deployment remove default --data --yes
+muructl deployment remove default --yes
+muructl deployment remove shop --data --yes
 muructl daemon stop --shutdown
 ```
 

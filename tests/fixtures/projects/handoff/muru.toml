@@ -3,6 +3,12 @@ handoff = "asgi"
 hooks = "handoff_hooks"
 threads = 2
 
+# One test streams a body in pieces, with no length.
+
+[[requests]]
+paths = ["/body"]
+chunked_body = "stream"
+
 [mounts.plain]
 path = "/plain"
 entrypoint = "handoff:plain"

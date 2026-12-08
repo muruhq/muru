@@ -21,8 +21,14 @@ them, without hop-by-hop headers such as `Transfer-Encoding`. The
 A body with a `Content-Length` streams to the worker as it arrives, and
 the application reads it when it chooses, from `wsgi.input` or
 `receive()`. Little is held in between, so a slow reader slows the
-upload. A body sent without a length (chunked) is read in full by the
-edge first, so the application sees a length for it too.
+upload. A body sent without a length (chunked) is answered 411 unless a
+[rule](../howto/request-settings.md#bodies-sent-without-a-length) has
+the application take it, and then it streams the same way, with no
+length: the application reads to the end of the body.
+
+When a body stops before its end, because the client went away or
+stopped sending, a WSGI application's read of `wsgi.input` raises
+`OSError`, and an ASGI application receives `http.disconnect`.
 
 A client that sends `Expect: 100-continue` over HTTP/1.1 is told to go
 ahead when the application first reads the body. On a route with

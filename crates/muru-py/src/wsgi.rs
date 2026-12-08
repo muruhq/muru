@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use muru_proto::worker::v1 as pb;
 use pyo3::exceptions::{
-    PyBrokenPipeError, PyRuntimeError, PyStopIteration, PyTypeError, PyValueError,
+    PyBrokenPipeError, PyOSError, PyRuntimeError, PyStopIteration, PyTypeError, PyValueError,
 };
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -591,8 +591,17 @@ struct InputState {
     /// Where to announce the first read, when the client is waiting for
     /// 100 Continue before it sends the body (section 5.5).
     announce: Option<mpsc::Sender<Outgoing>>,
-    /// The soft timeout's way out of a wait for the body.
+    /// The soft timeout's way out of a wait for the body, which also
+    /// says whether the body stopped before its end.
     interrupt: Arc<Interrupt>,
+}
+
+/// What a read raises when the body stopped before its end (issue
+/// 1234): the client went away or stopped sending, or the edge gave the
+/// body up as malformed or too large. What arrived is not handed out as
+/// though it were the whole.
+fn cut_short() -> PyErr {
+    PyOSError::new_err("the request body ended before the client had sent all of it")
 }
 
 impl InputState {
@@ -640,11 +649,25 @@ impl InputState {
         }
     }
 
-    fn read(&mut self, py: Python<'_>, size: Option<usize>) -> Vec<u8> {
+    /// Whether the body has ended because it was cut short, once
+    /// nothing more of it is to come.
+    fn cut(&self) -> bool {
+        self.eof && self.pending.is_empty() && self.interrupt.body_cut()
+    }
+
+    fn read(&mut self, py: Python<'_>, size: Option<usize>) -> PyResult<Vec<u8>> {
         let mut out = Vec::new();
 
         loop {
-            if size.is_some_and(|size| out.len() >= size) || !self.fill(py) {
+            if size.is_some_and(|size| out.len() >= size) {
+                break;
+            }
+
+            if !self.fill(py) {
+                if self.cut() {
+                    return Err(cut_short());
+                }
+
                 break;
             }
 
@@ -654,14 +677,22 @@ impl InputState {
             out.extend_from_slice(&self.pending.split_to(want));
         }
 
-        out
+        Ok(out)
     }
 
-    fn readline(&mut self, py: Python<'_>, limit: Option<usize>) -> Vec<u8> {
+    fn readline(&mut self, py: Python<'_>, limit: Option<usize>) -> PyResult<Vec<u8>> {
         let mut out = Vec::new();
 
         loop {
-            if limit.is_some_and(|limit| out.len() >= limit) || !self.fill(py) {
+            if limit.is_some_and(|limit| out.len() >= limit) {
+                break;
+            }
+
+            if !self.fill(py) {
+                if self.cut() {
+                    return Err(cut_short());
+                }
+
                 break;
             }
 
@@ -678,7 +709,7 @@ impl InputState {
             }
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -728,36 +759,36 @@ fn optional_size(value: i64) -> Option<usize> {
 impl Input {
     /// Read up to `size` bytes, or everything that remains when `size` is negative.
     #[pyo3(signature = (size=-1))]
-    fn read<'py>(&self, py: Python<'py>, size: i64) -> Bound<'py, PyBytes> {
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
         let data = self
             .state
             .lock()
             .expect("input state poisoned")
-            .read(py, optional_size(size));
-        PyBytes::new(py, &data)
+            .read(py, optional_size(size))?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Read one line, up to `limit` bytes when `limit` is not negative.
     #[pyo3(signature = (limit=-1))]
-    fn readline<'py>(&self, py: Python<'py>, limit: i64) -> Bound<'py, PyBytes> {
+    fn readline<'py>(&self, py: Python<'py>, limit: i64) -> PyResult<Bound<'py, PyBytes>> {
         let data = self
             .state
             .lock()
             .expect("input state poisoned")
-            .readline(py, optional_size(limit));
-        PyBytes::new(py, &data)
+            .readline(py, optional_size(limit))?;
+        Ok(PyBytes::new(py, &data))
     }
 
     /// Read lines until the body ends, or until `hint` bytes have been read.
     #[pyo3(signature = (hint=-1))]
-    fn readlines<'py>(&self, py: Python<'py>, hint: i64) -> Vec<Bound<'py, PyBytes>> {
+    fn readlines<'py>(&self, py: Python<'py>, hint: i64) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let hint = optional_size(hint).filter(|&hint| hint > 0);
         let mut lines = Vec::new();
         let mut total = 0;
         let mut state = self.state.lock().expect("input state poisoned");
 
         loop {
-            let line = state.readline(py, None);
+            let line = state.readline(py, None)?;
 
             if line.is_empty() {
                 break;
@@ -771,7 +802,7 @@ impl Input {
             }
         }
 
-        lines
+        Ok(lines)
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -783,7 +814,7 @@ impl Input {
             .state
             .lock()
             .expect("input state poisoned")
-            .readline(py, None);
+            .readline(py, None)?;
 
         if line.is_empty() {
             Err(PyStopIteration::new_err(()))
@@ -913,8 +944,9 @@ fn build_environ<'py>(
         }
     }
 
-    // A body the edge buffered has a length even when the client sent
-    // none (chunked_body = buffer in section 4.6).
+    // A body the edge holds whole, an upload's form, has a length the
+    // head carries; one streamed without a length has none (section
+    // 4.6).
 
     if let Some(length) = head.content_length
         && environ.get_item(intern!(py, "CONTENT_LENGTH"))?.is_none()
@@ -963,6 +995,17 @@ fn build_environ<'py>(
         environ.set_item(intern!(py, "muru.max_body_size"), head.max_body_size)?;
     }
 
+    // Section 4.6: a body the edge decoded, with the coding it had and
+    // the length the client declared for it as sent, when it did.
+
+    if !head.request_encoding.is_empty() {
+        environ.set_item(intern!(py, "muru.request_encoding"), &head.request_encoding)?;
+
+        if let Some(length) = head.received_length {
+            environ.set_item(intern!(py, "muru.encoded_length"), length)?;
+        }
+    }
+
     // Section 4.11: the files the edge stored, read through
     // muru.uploads.files(), and the precheck that comes before them.
 
@@ -974,7 +1017,7 @@ fn build_environ<'py>(
     }
 
     if head.precheck {
-        environ.set_item(intern!(py, "muru.precheck"), true)?;
+        environ.set_item(intern!(py, "muru.upload_precheck"), true)?;
     }
 
     // Section 7.6: when the edge gives up on the request, in seconds
@@ -982,7 +1025,7 @@ fn build_environ<'py>(
 
     if head.deadline_unix_ms != 0 {
         environ.set_item(
-            intern!(py, "muru.deadline"),
+            intern!(py, "muru.request_deadline"),
             head.deadline_unix_ms as f64 / 1000.0,
         )?;
     }
@@ -995,43 +1038,61 @@ fn build_environ<'py>(
     }
 
     if !head.mode.is_empty() {
-        environ.set_item(intern!(py, "muru.mode"), &head.mode)?;
+        environ.set_item(intern!(py, "muru.site_mode"), &head.mode)?;
     }
 
-    // Section 4.10: a request that arrived by internal redirect carries
-    // the CGI REDIRECT_* variables for what the client asked for.
+    // Sections 4.10, 4.12 and 4.16 (issue 1237): a request the edge made
+    // for itself says which kind it is and what the client asked for.
 
     if let Some(internal) = &head.internal {
-        environ.set_item(intern!(py, "muru.internal"), true)?;
+        environ.set_item(intern!(py, "muru.subrequest"), &internal.subrequest)?;
+        environ.set_item(
+            intern!(py, "muru.original_method"),
+            &internal.original_method,
+        )?;
 
-        // Section 4.16: an authentication sub-request describes the
-        // request it decides about instead.
+        // The path is decoded as PATH_INFO is, its bytes as Latin-1.
 
-        if internal.auth_request {
-            environ.set_item(intern!(py, "muru.auth_request"), true)?;
-            environ.set_item(
-                intern!(py, "muru.original_method"),
-                &internal.original_method,
-            )?;
-            environ.set_item(intern!(py, "muru.original_uri"), &internal.original_uri)?;
-            environ.set_item(intern!(py, "muru.original_host"), &internal.original_host)?;
-        } else {
-            environ.set_item(intern!(py, "REDIRECT_URL"), &internal.redirect_url)?;
-            environ.set_item(
-                intern!(py, "REDIRECT_QUERY_STRING"),
-                &internal.redirect_query_string,
-            )?;
-            environ.set_item(
-                intern!(py, "REDIRECT_STATUS"),
-                internal.redirect_status.to_string(),
-            )?;
-        }
+        environ.set_item(
+            intern!(py, "muru.original_path"),
+            latin1(&percent_decode(internal.original_path.as_bytes())),
+        )?;
+        environ.set_item(intern!(py, "muru.original_query"), &internal.original_query)?;
+        environ.set_item(intern!(py, "muru.original_host"), &internal.original_host)?;
 
         // Section 4.12: an error page sub-request says which error.
+
+        if internal.original_status != 0 {
+            environ.set_item(
+                intern!(py, "muru.original_status"),
+                internal.original_status,
+            )?;
+        }
 
         if !internal.error_reason.is_empty() {
             environ.set_item(intern!(py, "muru.error_reason"), &internal.error_reason)?;
         }
+    }
+
+    // Section 4.23: a client's request a rewrite rule sent here says
+    // whose rule did and what the client asked for, with the same keys
+    // a sub-request has, which it is not.
+
+    if let Some(rewritten) = &head.rewritten {
+        environ.set_item(intern!(py, "muru.rewritten_by"), &rewritten.by)?;
+        environ.set_item(
+            intern!(py, "muru.original_method"),
+            &rewritten.original_method,
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_path"),
+            latin1(&percent_decode(rewritten.original_path.as_bytes())),
+        )?;
+        environ.set_item(
+            intern!(py, "muru.original_query"),
+            &rewritten.original_query,
+        )?;
+        environ.set_item(intern!(py, "muru.original_host"), &rewritten.original_host)?;
     }
 
     // Section 4.7: behind a trusted proxy, REMOTE_ADDR is the resolved
@@ -1228,7 +1289,7 @@ fn run_app<'py>(
     // Section 6.14: a request handed from ASGI brings its scope's state.
 
     if let Some(state) = &handoff.state {
-        environ.set_item(intern!(py, "muru.state"), state.bind(py))?;
+        environ.set_item(intern!(py, "muru.asgi_state"), state.bind(py))?;
     }
 
     // Section 6.9: muru.request_id() reads a context variable, set in

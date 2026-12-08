@@ -8,7 +8,7 @@ template built from places, other variables and the project's
 ```toml
 [tool.muru.env]
 SITE_HOST = "shop.example.com"
-API_KEY = { secret = { store = "vault", key = "shop/api-key" } }
+API_KEY = { secret = "api_key" }
 HF_HOME = { place = "models" }
 MODEL_CACHE = { template = "${place:models}/cache" }
 REPORT_URL = { template = "https://${env:SITE_HOST}/reports/" }
@@ -189,6 +189,7 @@ starts:
 | `${place:NAME}` | The absolute path of the place NAME |
 | `${env:NAME}` | The value of the variable NAME |
 | `${var:NAME}` | The [named value](#named-values) NAME |
+| `${app:NAME}` | What NAME says of [the application](#the-application-in-a-template) |
 | `$$` | A `$` |
 
 Any other `$` in a template is refused, and the message says where it
@@ -237,6 +238,41 @@ reference. `${env:NAME}` in a command's template is a variable of the
 release's environment or another variable of the command's own table.
 
 Braces mean nothing in a template: `{name}`, `{{` and `}}` are text.
+
+### The application in a template
+
+`${app:NAME}` is the application the template is filled for. NAME is
+one of four:
+
+| Reference | Is | Under `muructl run` and `muructl serve` |
+| --- | --- | --- |
+| `${app:name}` | The application's name, as `MURU_APP` | The same |
+| `${app:release}` | The release, such as `r3`, as `MURU_RELEASE` | `r1`, then `r2` and so on as a reload starts each release |
+| `${app:revision}` | The commit the release came from | The commit the project's git checkout is at under `run`; what `--metadata commit=COMMIT` or `MURU_SERVE_METADATA_COMMIT` gives under `serve` |
+| `${app:deployment}` | The [deployment](../how-it-works/configuration.md#deployments) that owns the application | The application's name |
+
+```toml
+[tool.muru.env]
+OTEL_SERVICE_NAME = { template = "${app:name}" }
+SENTRY_RELEASE = { template = "${app:name}@${app:revision}" }
+CACHE_PREFIX = { template = "${app:name}:${app:release}:" }
+```
+
+The revision of a daemon's release is the `commit` of its metadata,
+which `muructl deploy` fills from the git checkout the source is in and
+`--metadata commit=COMMIT` sets. When no commit is known the reference
+is empty: a deploy, its `--dry-run`, `muructl release show`, the start
+of a run and `--print-config` each say that the revision is unknown
+when a template names it.
+
+The reference is taken in an `env` template of the project, of an
+application's settings, of a release, of a command and of a service,
+in every argument of a command line, and in a [named
+value](#named-values). The values are those of the release being
+started, so every start of one release gives the same ones. A name
+other than the four is refused when the configuration is read, with
+the names the reference takes. A service of the node, which belongs to
+no application, takes none.
 
 ### Adding to a variable
 
@@ -335,6 +371,7 @@ Every value is a template, with no `template` key to say so:
 | --- | --- |
 | `${place:NAME}` | The absolute path of the place NAME |
 | `${var:NAME}` | The named value NAME |
+| `${app:NAME}` | What NAME says of [the application](#the-application-in-a-template) that uses the value |
 | `$$` | A `$` |
 
 Any other `$` is refused. A value takes no `${env:NAME}`, no
@@ -476,6 +513,9 @@ In an argument:
 - `${place:NAME}` is a place's absolute path.
 
 - `${var:NAME}` is a [named value](#named-values).
+
+- `${app:NAME}` is what NAME says of [the
+  application](#the-application-in-a-template).
 
 - `${env:NAME}` is a variable of the environment the process starts
   with, the process's own `env` table included. The variables Muru sets

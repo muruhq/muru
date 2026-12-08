@@ -45,11 +45,52 @@ pub fn messages(rules: &[muru_config::RequestRule]) -> Result<Vec<pb::RequestRul
                 .response_headers
                 .as_ref()
                 .map(crate::daemon::response_headers_message),
+            chunked_body: settings.chunked_body.unwrap_or_default(),
+            request_encoding: settings.request_encoding.unwrap_or_default(),
         });
     }
 
     muru_edge::rules::Rules::compile(&messages)?;
     Ok(messages)
+}
+
+/// Rewrite rules (section 4.23) as the edge takes them, in a snapshot or
+/// from a development run: checked as `muru_config::check_rewrite_rules`
+/// checks them and as the edge compiles them.
+pub fn rewrite_messages(
+    rules: &[muru_config::RewriteRule],
+) -> Result<Vec<pb::RewriteRule>, String> {
+    muru_config::check_rewrite_rules(rules)?;
+
+    let messages: Vec<pb::RewriteRule> = rules
+        .iter()
+        .map(|rule| pb::RewriteRule {
+            from: rule.from.clone(),
+            to: rule.to.clone(),
+            query: rule
+                .query
+                .map(|query| query.name().to_owned())
+                .unwrap_or_default(),
+            redirect: match rule.redirect {
+                Some(muru_config::RedirectLasting::Temporary) => "temporary".to_owned(),
+                Some(muru_config::RedirectLasting::Permanent) => "permanent".to_owned(),
+                None => String::new(),
+            },
+            get: rule.method == Some(muru_config::RewriteMethod::Get),
+        })
+        .collect();
+
+    muru_edge::rewrite::Rules::compile(&messages)?;
+    Ok(messages)
+}
+
+/// Rewrite rules as reports list them, one phrase each in order.
+pub fn describe_rewrite(rules: &[muru_config::RewriteRule]) -> String {
+    rules
+        .iter()
+        .map(muru_config::RewriteRule::describe)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// What a rule is for, as reports name it: its paths, `exact` and the
@@ -145,6 +186,14 @@ pub fn settings_of(rule: &muru_config::RequestRule) -> Vec<String> {
         parts.push(format!("hash {}", hash.join(",")));
     }
 
+    if let Some(mode) = &rule.chunked_body {
+        parts.push(format!("chunked_body {mode}"));
+    }
+
+    if let Some(mode) = &rule.request_encoding {
+        parts.push(format!("request_encoding {mode}"));
+    }
+
     if let Some(compression) = &rule.compression {
         parts.push(match compression.enabled {
             Some(false) => "compression off".to_owned(),
@@ -208,9 +257,18 @@ mod tests {
              paths = ['/events']\n\
              exact = true\n\
              compression = { enabled = false }\n\
-             response_headers = { set = { 'Cache-Control' = 'no-store' } }\n",
+             response_headers = { set = { 'Cache-Control' = 'no-store' } }\n\
+             \n\
+             [[requests]]\n\
+             paths = ['/ingest']\n\
+             chunked_body = 'stream'\n\
+             request_encoding = 'decode'\n",
         );
         let messages = messages(&rules).expect("checks");
+        assert_eq!(messages[2].chunked_body, "stream");
+        assert_eq!(messages[0].chunked_body, "");
+        assert_eq!(messages[2].request_encoding, "decode");
+        assert_eq!(messages[0].request_encoding, "");
 
         assert_eq!(messages[0].paths, ["/api/v1/sites/*/*/deploys"]);
         assert_eq!(messages[0].methods, ["POST"]);
@@ -238,7 +296,8 @@ mod tests {
             describe(&rules),
             "/api/v1/sites/*/*/deploys/ method post host Example.COM: max_body_size 100MB \
              request_deadline 10m upload raw precheck; /events exact: compression off \
-             response_headers Cache-Control"
+             response_headers Cache-Control; /ingest: chunked_body stream \
+             request_encoding decode"
         );
         assert_eq!(limits_of(&rules).len(), 1);
     }

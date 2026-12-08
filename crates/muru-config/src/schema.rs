@@ -199,6 +199,18 @@ struct LocalFile {
     /// A `dir` may be an absolute path.
     #[serde(rename = "static")]
     static_dirs: Option<Vec<crate::StaticDir>>,
+    /// Client classes for this machine's runs: rules tried, before the
+    /// project's `[[tool.muru.client_class]]`, for each request. A class
+    /// here takes the place of the project's class of the same name. A
+    /// list file is taken from this file's directory and read again
+    /// when it changes.
+    client_class: Option<Vec<crate::ClientClass>>,
+    /// Where the secrets the project names come from on this machine, by
+    /// the secret's name: `{ env = "VARIABLE" }` for another variable's
+    /// value, or `{ file = "PATH" }` for a file's contents. A secret
+    /// with no entry is the variable of its own name in the environment
+    /// the run gives the application.
+    secrets: Option<std::collections::BTreeMap<String, crate::SecretBinding>>,
 }
 
 /// The serve file as a schema sees it. The file is parsed by
@@ -237,6 +249,18 @@ struct ServeFile {
     /// The import report in this deployment, in place of the project's
     /// `import_report`.
     import_report: Option<bool>,
+    /// Client classes in this deployment. Those of muru.serve.toml are
+    /// tried before the project's `[[tool.muru.client_class]]`, and
+    /// those of the file `--config` names before both. A class takes
+    /// the place of a class of the same name below it. A list file is
+    /// taken from the directory of the file that names it and read
+    /// again when it changes.
+    client_class: Option<Vec<crate::ClientClass>>,
+    /// Where the secrets the project names come from in this deployment,
+    /// by the secret's name: `{ env = "VARIABLE" }` for another
+    /// variable's value, or `{ file = "PATH" }` for a file's contents. A
+    /// secret with no entry is the container's variable of its own name.
+    secrets: Option<std::collections::BTreeMap<String, crate::SecretBinding>>,
 }
 
 /// The `[build]` table of muru.local.toml.
@@ -579,7 +603,10 @@ pub fn reference(file: File) -> String {
         "<!-- Generated from crates/muru-config by tests/reference.rs; do not edit. -->\n\n\
          # {}\n\n{}\n\n\
          The JSON Schema of the same keys, for an editor that checks TOML against one, is \
-         `{SCHEMA_BASE}/{}.schema.json`.\n\n",
+         `{SCHEMA_BASE}/{}.schema.json`.\n\n\
+         [Configuration](../../how-it-works/configuration.md) says which settings are the \
+         node's and which are one application's, and how this file is laid with the \
+         others.\n\n",
         file.title(),
         file.introduction(),
         file.name(),

@@ -80,6 +80,7 @@ def test_the_background_service_tutorial(tmp_path: Path) -> None:
 
     try:
         daemon.muructl("daemon", "config", "set", "secrets.store.local.kind", "file")
+        daemon.muructl("daemon", "config", "set", "secrets.store.local.writable", "true")
         daemon.muructl("secret", "set", "local", "jobs-key", stdin="a-key-from-the-store\n")
         daemon.muructl("app", "set", "jobs", "--secret", "JOBS_KEY=local:jobs-key")
         deployed = daemon.deploy("jobs", project, "--wait-services")

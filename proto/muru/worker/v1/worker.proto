@@ -83,7 +83,7 @@ message RequestHead {
   optional uint64 content_length = 17;
   bool body_buffered = 18;
   uint64 max_body_size = 19;
-  InternalContext internal = 20;    // REDIRECT_* values, trusted redirect headers, error reason
+  InternalContext internal = 20;    // a request the edge made: its kind, the client's request, trusted redirect headers
   map<string, string> host_captures = 21;
   repeated UploadRef uploads = 22;  // descriptors passed with the request head
   bool precheck = 23;
@@ -92,10 +92,23 @@ message RequestHead {
   bool expect_continue = 26;        // the client waits for 100 Continue before sending the body (section 5.5)
   string server_name = 27;          // the virtual host name matched, or its canonical name (section 4.3); SERVER_NAME when set
   string client_class = 28;         // section 4.14: the class the edge assigned, default when no rule matched
-  string mode = 29;                 // section 4.15: the route's site mode, as muru.mode; none when empty
+  string mode = 29;                 // section 4.15: the route's site mode, as muru.site_mode; none when empty
   bool borrowed = 30;               // section 6.7: the edge gave the request a shared thread its mount borrows
   bool record = 31;                 // section 11.7: send a RECORD frame of the worker's part after the response
   repeated string precompressed = 32; // section 4.9: for GET and HEAD, the content codings the edge would serve a precompressed variant in, in its order; empty when it would serve none
+  string request_encoding = 33;     // section 4.6: the content coding the edge decodes the body from, gzip, zstd or br, whose Content-Encoding it removed; none when empty
+  optional uint64 received_length = 34; // the Content-Length the client declared for a body the edge decodes, which the headers no longer carry
+  Rewritten rewritten = 35;         // section 4.23: a client's request a rewrite rule sent to this path; none otherwise and on a request the edge made
+}
+
+// A client's own request that a rewrite rule sent to another path
+// (section 4.23): whose rule did, and the request as the client sent it.
+message Rewritten {
+  string by = 1;                    // route or project, as muru.rewritten_by
+  string original_method = 2;       // the client's method, as muru.original_method
+  string original_path = 3;         // the path the client asked for, as muru.original_path
+  string original_query = 4;        // its query string, as muru.original_query
+  string original_host = 5;         // the host the client asked for, as muru.original_host
 }
 
 // What a REQUEST frame opens (sections 5.6 and 6.13). A gRPC call's
@@ -127,20 +140,21 @@ message TlsInfo {
   string ja4 = 5;                   // the ClientHello's JA4 fingerprint (section 4.14), if it was read
 }
 
-// How a request arrived by internal redirect (section 4.10): what the
-// application that redirected it was asked for, and the trusted headers
-// it added.
+// A request the edge made for itself rather than passed on from the
+// client (sections 4.10, 4.12 and 4.16): why it made it, the client's
+// request it stands in for, and the trusted headers a redirecting
+// application added.
 message InternalContext {
-  string redirect_url = 1;          // the path the client asked for, as REDIRECT_URL
-  string redirect_query_string = 2; // its query string
-  uint32 redirect_status = 3;       // the status the redirecting application answered
+  reserved 7, 9;
+  string original_path = 1;         // the path the client asked for, as muru.original_path
+  string original_query = 2;        // its query string, as muru.original_query
+  uint32 original_status = 3;       // for an error page sub-request: the error's status, as muru.original_status; 0 otherwise
   repeated Header headers = 4;      // headers added with X-Muru-Redirect-Header-NAME
-  uint32 hop = 5;                   // 1 for the first redirect, up to the limit
+  uint32 hop = 5;                   // 1 for the first sub-request, up to the limit
   string error_reason = 6;          // for an error page sub-request (section 4.12): the reason of the error, as muru.error_reason
-  bool auth_request = 7;            // an authentication sub-request (section 4.16): muru.auth_request, with the original request below and no REDIRECT_* keys
-  string original_method = 8;       // the protected request's method, as muru.original_method
-  string original_uri = 9;          // its path and query, as muru.original_uri
-  string original_host = 10;        // the host it asked for, as muru.original_host
+  string original_method = 8;       // the client's method, as muru.original_method
+  string original_host = 10;        // the host the client asked for, as muru.original_host
+  string subrequest = 11;           // redirect, error_page or auth_check, as muru.subrequest
 }
 
 // Section 4.11: a file the edge received and stored for the request,

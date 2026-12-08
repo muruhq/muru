@@ -6,18 +6,22 @@ A developer's own settings for `muructl run`, in `muru.local.toml` beside the pr
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/local.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-local)=
 ## Top level
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `build` | table, {ref}`[build] <config-local-build>` |  | When `muructl run` builds the environment. |
+| `client_class` | array of tables, {ref}`[[client_class]] <config-local-client-class>` |  | Client classes for this machine's runs: rules tried, before the project's `[[tool.muru.client_class]]`, for each request. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes. |
 | `import_report` | boolean |  | The import report for this machine's runs, in place of the project's `import_report`. |
 | `instance` | string |  | The named instance the muructl commands run in this checkout reach, such as `muructl deploy` and `muructl status`, unless `--instance`, `--socket`, `MURU_INSTANCE` or `MURU_SOCKET` names another; a development run of the checkout still answers the commands it can. A key of this file alone, never of the project's. |
 | `instrumentation` | array of tables, {ref}`[[instrumentation]] <config-local-instrumentation>` |  | Instrumentation modules for this machine's runs, before the project's own. |
 | `lazy_imports` | boolean |  | Deferring imports with unwrapt for this machine's runs, in place of the project's `lazy_imports`. |
 | `places` | table of strings or tables, {ref}`[places.NAME] <config-local-places-name>` |  | Where the project's named places are on this machine, by name, over `[tool.muru.run.places]`: an absolute path, a path relative to this file's directory or a place reference, or a table with `path`, `create` and `mode`. |
 | `run` | table, {ref}`[run] <config-local-run>` |  | How `muructl run` serves the project, over `[tool.muru.run]`. |
+| `secrets` | table of tables, {ref}`[secrets.NAME] <config-local-secrets-name>` |  | Where the secrets the project names come from on this machine, by the secret's name: `{ env = "VARIABLE" }` for another variable's value, or `{ file = "PATH" }` for a file's contents. A secret with no entry is the variable of its own name in the environment the run gives the application. |
 | `static` | array of tables, {ref}`[[static]] <config-local-static>` |  | Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for this machine's runs, in place of the project's `tracing`. |
 | `vars` | table of strings |  | The values of the project's named values on this machine, by name, over `[tool.muru.run.vars]`: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
@@ -30,6 +34,26 @@ The `[build]` table of muru.local.toml.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `when` | string |  | When the environment is built before the application starts. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
+
+(config-local-client-class)=
+## `[[client_class]]`
+
+A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
+| `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
+| `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
+| `ja4_list` | string |  | A file of JA4 fingerprints, one a line, as for `user_agent_list`. |
+| `name` | string | required | The class's name, as logs, metrics, rate limits and applications see it. |
+| `user_agent` | array of strings |  | User-Agent substrings, compared without regard to case. |
+| `user_agent_list` | string |  | A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes. |
+| `user_agent_regex` | array of strings |  | Regular expressions matched against the User-Agent header. |
+| `verify` | string |  | `dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match. |
+| `verify_domains` | array of strings |  | The domains a verified name must be, or end in. |
 
 (config-local-instrumentation)=
 ## `[[instrumentation]]`
@@ -90,7 +114,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
-| `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
+| `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-local-run-limits)=
 ## `[run.limits]`
@@ -105,6 +129,16 @@ The operator's caps on the limits an application may ask for a request: a `limit
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
+
+(config-local-secrets-name)=
+## `[secrets.NAME]`
+
+Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | string |  | The environment variable whose value is the secret's. |
+| `file` | string |  | The file whose contents are the secret's. A relative path is taken from the directory of the file that names it. |
 
 (config-local-static)=
 ## `[[static]]`

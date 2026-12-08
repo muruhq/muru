@@ -79,8 +79,18 @@ processes = 1
 `host` names a [virtual host](virtual-hosts.md) by its configured name or
 by one of the names it answers to, written exactly, and under `muructl
 run` the name the request carries; `method` is compared in upper case;
-`client_class` names classes the daemon defines. A header condition is
-written once as a client class and the group names the class.
+`client_class` names [client classes](client-classes.md#where-classes-are-defined),
+which the project defines beside the group or the operator defines for
+every application:
+
+```toml
+[[tool.muru.client_class]]
+name = "ai-crawler"
+user_agent = ["GPTBot", "ClaudeBot"]
+```
+
+A header condition is written once as a client class and the group
+names the class.
 
 A group asking more of a request comes before one asking less: a group
 with two lists is tried before a group with one, and a group with a list

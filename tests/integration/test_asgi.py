@@ -8,6 +8,7 @@ application, disconnects and concurrency beyond any thread count.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import socket
@@ -21,8 +22,17 @@ from support import server as support
 
 
 @pytest.fixture(scope="module")
-def server() -> Iterator[support.Server]:
-    instance = support.start("plain_asgi:application", workers=1, threads=None)
+def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[support.Server]:
+    # One test sends a chunked body, which an application has to ask for.
+
+    project = support.streamed_project(tmp_path_factory.mktemp("asgi"), "plain_asgi")
+
+    # Another sends an encoded body for the edge to decode.
+
+    with (project / "muru.toml").open("a") as settings:
+        settings.write("\n[[requests]]\npaths = ['/info/decoded']\nrequest_encoding = 'decode'\n")
+
+    instance = support.start("plain_asgi:application", workers=1, threads=None, chdir=project)
 
     try:
         yield instance
@@ -128,7 +138,7 @@ def test_request_body_arrives_as_messages(server: support.Server) -> None:
     assert data["body_messages"] >= 1
 
 
-def test_chunked_request_body_is_buffered_with_a_length(server: support.Server) -> None:
+def test_chunked_request_body_is_streamed_with_no_length(server: support.Server) -> None:
     connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
 
     try:
@@ -143,7 +153,26 @@ def test_chunked_request_body_is_buffered_with_a_length(server: support.Server) 
         connection.close()
 
     assert data["body_length"] == 8
-    assert ["content-length", "8"] in data["scope"]["headers"]
+    assert not [pair for pair in data["scope"]["headers"] if pair[0] == "content-length"]
+
+
+def test_a_decoded_request_body_has_no_coding_and_no_length(server: support.Server) -> None:
+    text = b"muru " * 2000
+    sent = gzip.compress(text)
+    response = server.post("/info/decoded", sent, headers={"Content-Encoding": "gzip"})
+    assert response.status == 200, response.body
+    data = json.loads(response.body)
+
+    assert data["body_length"] == len(text)
+    names = [pair[0] for pair in data["scope"]["headers"]]
+    assert "content-encoding" not in names and "content-length" not in names
+    told = data["extensions"]["muru"]
+    assert (told["request_encoding"], told["encoded_length"]) == ("gzip", len(sent))
+
+    # A request the edge decodes nothing of is told nothing.
+
+    plain = json.loads(server.post("/info/decoded", text).body)
+    assert "request_encoding" not in plain["extensions"]["muru"]
 
 
 def test_streaming_response(server: support.Server) -> None:

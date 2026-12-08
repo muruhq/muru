@@ -834,6 +834,53 @@ pub fn check_mount_limits(
     Ok(())
 }
 
+/// Whether a virtual host makes one of its own redirects (section 4.3),
+/// and whether a client may remember it: `true`, `"temporary"` or
+/// `"permanent"`. Both keep the method and the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum HostRedirect {
+    /// `true` redirects with 307, as `"temporary"` does; `false` does
+    /// not redirect.
+    Flag(bool),
+    /// Redirect, with the status the word names.
+    Lasting(RedirectLasting),
+}
+
+/// How long a client may remember a redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectLasting {
+    /// Asked again each time: 307, or 302 where the method becomes GET.
+    Temporary,
+    /// Remembered by the client: 308, or 301 where the method becomes
+    /// GET.
+    Permanent,
+}
+
+impl Default for HostRedirect {
+    fn default() -> Self {
+        HostRedirect::Flag(false)
+    }
+}
+
+impl HostRedirect {
+    /// Whether the host does not redirect.
+    pub fn is_off(&self) -> bool {
+        matches!(self, HostRedirect::Flag(false))
+    }
+
+    /// Whether the host redirects.
+    pub fn is_on(&self) -> bool {
+        !self.is_off()
+    }
+
+    /// Whether the redirect is the permanent one, 308.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, HostRedirect::Lasting(RedirectLasting::Permanent))
+    }
+}
+
 /// A mount's own threads (section 6.7): a fixed pool, `threads = 4`, or a
 /// reserved minimum that borrows threads of the shared pool up to a
 /// maximum, `threads = { reserved = 2, max = 6 }`.
@@ -1159,6 +1206,23 @@ pub struct RequestRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = ["sha256"]))]
     pub hash: Option<Vec<String>>,
+    /// What becomes of a request body sent without a length, a chunked
+    /// one (section 4.6): `reject` answers 411, and `stream` passes it to
+    /// the application as it arrives, with no `CONTENT_LENGTH`, to be
+    /// read to its end. Not with `upload`, which receives such a body
+    /// itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub chunked_body: Option<String>,
+    /// What becomes of a request body with a `Content-Encoding` (section
+    /// 4.6): `reject` answers 415; `decode` has the edge decode gzip,
+    /// zstd or br, with `max_body_size` bounding the decoded body, which
+    /// the application reads to its end with no `CONTENT_LENGTH`, or
+    /// which an `upload` stores; `pass` gives the application the body
+    /// and the header as the client sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub request_encoding: Option<String>,
     /// How the responses are compressed (section 4.17), each key over
     /// the same key of the level beneath. It applies to the release's
     /// own static files as well.
@@ -1184,6 +1248,173 @@ pub struct RequestRuleSettings {
     pub limits: RequestLimitSettings,
     /// How uploads are received, when it says.
     pub upload: Option<UploadSettings>,
+    /// What becomes of a body without a length, when it says: `reject`
+    /// or `stream`.
+    pub chunked_body: Option<String>,
+    /// What becomes of a body with a content coding, when it says:
+    /// `reject`, `decode` or `pass`.
+    pub request_encoding: Option<String>,
+}
+
+/// A rewrite rule (section 4.23), one of the `[[tool.muru.rewrite]]`
+/// entries of a project, of a declared release's `rewrite`, or of a
+/// route's `rewrite`: a request whose whole path matches `from` is
+/// served as `to`, with its method and body kept, or with `redirect` is
+/// answered with a redirect there. A list's rules are tried in the order
+/// written and the first that matches is used; the path it gives is not
+/// tried against the list again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteRule {
+    /// The path the rule is for, whole: `{name}` stands for exactly one
+    /// segment and a last `{name...}` for the rest of the path, so
+    /// `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule
+    /// matches the path the release sees, a route's the path the client
+    /// sent.
+    pub from: String,
+    /// Where the request goes: a path with the captures of `from` in
+    /// it, or for a redirect an `http://` or `https://` URL as well. A
+    /// project's path is within the application.
+    pub to: String,
+    /// What becomes of the client's query string: `keep` (the
+    /// default), `drop`, or `merge`, which adds it to the one `to`
+    /// carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub query: Option<RewriteQuery>,
+    /// Answer a redirect to `to` in place of serving it: `temporary` or
+    /// `permanent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<RedirectLasting>,
+    /// For a redirect: `keep` (the default) has the client repeat its
+    /// method and body, with 307 or 308; `get` has it ask again with a
+    /// GET, with 302 or 301.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub method: Option<RewriteMethod>,
+}
+
+/// What a rewrite rule does with the client's query string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteQuery {
+    /// The client's query string goes with the request.
+    Keep,
+    /// It is left off, and the one `to` carries, if any, is used.
+    Drop,
+    /// It follows the one `to` carries.
+    Merge,
+}
+
+impl RewriteQuery {
+    /// The word as the configuration writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            RewriteQuery::Keep => "keep",
+            RewriteQuery::Drop => "drop",
+            RewriteQuery::Merge => "merge",
+        }
+    }
+}
+
+/// Whether a redirect has the client repeat its method and body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum RewriteMethod {
+    /// The method and the body are sent again to the new place.
+    Keep,
+    /// The client asks the new place with a GET.
+    Get,
+}
+
+/// A route's `rewrite`: one rule as a table, or a list of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RouteRewrite {
+    /// One rule.
+    One(RewriteRule),
+    /// Rules in the order they are tried.
+    Many(Vec<RewriteRule>),
+}
+
+impl RouteRewrite {
+    /// The rules, in order.
+    pub fn rules(&self) -> &[RewriteRule] {
+        match self {
+            RouteRewrite::One(rule) => std::slice::from_ref(rule),
+            RouteRewrite::Many(rules) => rules,
+        }
+    }
+}
+
+impl RewriteRule {
+    /// The status of the rule's redirect; none for an internal rewrite.
+    pub fn status(&self) -> Option<u16> {
+        let get = self.method == Some(RewriteMethod::Get);
+
+        self.redirect.map(|lasting| match (lasting, get) {
+            (RedirectLasting::Temporary, false) => 307,
+            (RedirectLasting::Temporary, true) => 302,
+            (RedirectLasting::Permanent, false) => 308,
+            (RedirectLasting::Permanent, true) => 301,
+        })
+    }
+
+    /// The rule as reports name it: its `from`.
+    pub fn name(&self) -> &str {
+        &self.from
+    }
+
+    /// What the rule does, as reports say it.
+    pub fn describe(&self) -> String {
+        let query = match self.query {
+            None | Some(RewriteQuery::Keep) => String::new(),
+            Some(query) => format!(", query {}", query.name()),
+        };
+
+        match self.status() {
+            Some(status) => format!("{} redirects {status} to {}{query}", self.from, self.to),
+            None => format!("{} is served as {}{query}", self.from, self.to),
+        }
+    }
+}
+
+/// Check rewrite rules (section 4.23): each template can be read, `to`
+/// uses only what `from` captures, `method` belongs to a redirect, only
+/// a redirect names a URL, and a `to` with a query string of its own
+/// says what becomes of the client's.
+pub fn check_rewrite_rules(rules: &[RewriteRule]) -> Result<(), String> {
+    for rule in rules {
+        let from = muru_common::rewrite::Template::parse(&rule.from)
+            .map_err(|error| format!("rewrite: from {error}"))?;
+        let to = muru_common::rewrite::Target::parse(&rule.to, &from)
+            .map_err(|error| format!("rewrite {}: to {error}", rule.from))?;
+
+        if rule.redirect.is_none() {
+            if rule.method.is_some() {
+                return Err(format!(
+                    "rewrite {}: method is for a redirect; set redirect, or leave method out",
+                    rule.from
+                ));
+            }
+
+            if to.is_url() {
+                return Err(format!(
+                    "rewrite {}: to is a URL, which only a redirect can go to; set redirect",
+                    rule.from
+                ));
+            }
+        }
+
+        if to.has_query() && matches!(rule.query, None | Some(RewriteQuery::Keep)) {
+            return Err(format!(
+                "rewrite {}: to carries a query string; set query to \"merge\" to add the client's to it, or \"drop\" to leave the client's off",
+                rule.from
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Check the rules for some of a release's requests (section 4.6), and
@@ -1248,12 +1479,17 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
         })
         .map_err(fail)?;
 
+        check_chunked_body(rule.chunked_body.as_deref(), upload.is_some()).map_err(fail)?;
+        check_request_encoding(rule.request_encoding.as_deref()).map_err(fail)?;
+
         if let Some(table) = &rule.response_headers {
             check_response_headers(table).map_err(fail)?;
         }
 
         let sets = !limits.is_empty()
             || upload.is_some()
+            || rule.chunked_body.is_some()
+            || rule.request_encoding.is_some()
             || rule.compression.is_some()
             || rule
                 .response_headers
@@ -1286,6 +1522,8 @@ pub fn check_request_rules(rules: &[RequestRule]) -> Result<Vec<RequestRuleSetti
             matches,
             limits,
             upload,
+            chunked_body: rule.chunked_body.clone(),
+            request_encoding: rule.request_encoding.clone(),
         };
 
         // Two rules that ask the same of the same path could not be
@@ -1508,6 +1746,11 @@ pub struct Release {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -1985,8 +2228,11 @@ impl EnvValue {
 pub struct TemplateValue {
     /// The text, in which `${place:NAME}` is a place's absolute path,
     /// `${env:NAME}` is the value of another variable the process
-    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares
-    /// and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
+    /// starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares,
+    /// `${app:NAME}` is the application the process belongs to
+    /// (`${app:name}`, `${app:release}`, `${app:revision}`, the commit
+    /// the release came from, empty when none is known, and
+    /// `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value
     /// it has without this entry; one to a variable that is not set, or
     /// to a secret, is refused. A command's table takes `${input:NAME}`
     /// too, and a service's `${service:index}` and `${service:run_dir}`.
@@ -2054,13 +2300,268 @@ pub fn check_env_place(name: &str, place: &str) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretValue {
-    /// The store and key.
-    pub secret: SecretRef,
+    /// Which secret. In a project's settings, the name the project gives
+    /// it, such as `db_password`: lowercase letters, digits and
+    /// underscores. Each way of running the application binds the name
+    /// to where the value comes from. In an operator's file, a name or
+    /// a table with the `store` and the `key`.
+    pub secret: SecretSource,
     /// How the value is delivered: `env` as the variable, or `file` as a
     /// file only the release's user can read, whose path is in `NAME_FILE`.
     #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "env"))]
     pub deliver: Option<String>,
+}
+
+/// Which secret an `env` value is (ADR 0123): the name a project gives
+/// it, which each mode binds, or a store and key, which only an
+/// operator's file may write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SecretSource {
+    /// The secret's name.
+    Named(String),
+    /// A store and a key in it.
+    Stored(SecretRef),
+}
+
+/// Check a secret's name: a lower-case identifier, as a place's is.
+pub fn check_secret_name(name: &str) -> Result<(), String> {
+    if named::identifier(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a secret's name: lowercase letters, digits and underscores, \
+             starting with a letter"
+        ))
+    }
+}
+
+/// Where a secret's value comes from under `muructl run` and `muructl
+/// serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml
+/// or the serve file: another variable's value, or a file's contents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBinding {
+    /// The environment variable whose value is the secret's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// The file whose contents are the secret's. A relative path is
+    /// taken from the directory of the file that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+impl SecretBinding {
+    /// A binding as an option or a variable gives it: `env:VARIABLE` or
+    /// `file:PATH`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.split_once(':') {
+            Some(("env", variable)) if valid_env_name(variable) => Ok(Self {
+                env: Some(variable.to_owned()),
+                file: None,
+            }),
+            Some(("file", path)) if !path.is_empty() => Ok(Self {
+                env: None,
+                file: Some(path.to_owned()),
+            }),
+            _ => Err(format!(
+                "{text:?} is not env:VARIABLE or file:PATH, the variable or the file the \
+                 secret's value comes from"
+            )),
+        }
+    }
+
+    /// The binding as it is shown: the variable, or the file.
+    pub fn describe(&self) -> String {
+        match (&self.env, &self.file) {
+            (Some(variable), _) => format!("the variable {variable}"),
+            (None, Some(file)) => format!("the file {file}"),
+            (None, None) => "nothing".to_owned(),
+        }
+    }
+}
+
+/// Check a `[secrets]` table of muru.local.toml or a serve file: each
+/// name a secret's, each binding a variable or a file and not both.
+pub fn check_secret_bindings(bindings: &BTreeMap<String, SecretBinding>) -> Result<(), String> {
+    for (name, binding) in bindings {
+        check_secret_name(name)?;
+
+        match (&binding.env, &binding.file) {
+            (Some(variable), None) if valid_env_name(variable) => {}
+            (Some(variable), None) => {
+                return Err(format!("{name}: env = {variable:?} is not a variable name"));
+            }
+            (None, Some(file)) if !file.is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "{name}: a secret is bound to a variable, env = \"NAME\", or to a file, \
+                     file = \"PATH\", and to one of them"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Why a project's settings cannot hold `secret = { store, key }` for
+/// the variable `name` of the table `table` (ADR 0123): a store and a
+/// key are facts about one node, and the operator decides which key an
+/// application reaches.
+fn stored_in_project(table: &str, name: &str) -> String {
+    format!(
+        "{table} {name}: a project names a secret and does not say where it is kept: write \
+         {name} = {{ secret = \"NAME\" }}, with a name of lowercase letters, digits and \
+         underscores such as {}, and bind the name where the application runs: [secrets] in \
+         {LOCAL_FILE} for muructl run, in muru.serve.toml or the serve file for muructl \
+         serve, and [app.NAME.secrets] in muru.deploy.toml or an applied file for a daemon",
+        name.to_ascii_lowercase()
+    )
+}
+
+/// Check the secrets a project's settings name (ADR 0123): each a name,
+/// never a store and key, in the application's `env`, a command's and a
+/// service's.
+pub fn check_project_secrets(table: &ToolMuru) -> Result<(), String> {
+    let tables =
+        std::iter::once(("[tool.muru.env]".to_owned(), &table.env))
+            .chain(
+                table.commands.iter().map(|(name, command)| {
+                    (format!("[tool.muru.commands.{name}.env]"), &command.env)
+                }),
+            )
+            .chain(
+                table.services.iter().map(|(name, service)| {
+                    (format!("[tool.muru.services.{name}.env]"), &service.env)
+                }),
+            );
+
+    for (label, env) in tables {
+        for (name, value) in env {
+            match value {
+                EnvValue::Secret(SecretValue {
+                    secret: SecretSource::Stored(_),
+                    ..
+                }) => return Err(stored_in_project(&label, name)),
+                EnvValue::Secret(SecretValue {
+                    secret: SecretSource::Named(secret),
+                    ..
+                }) => {
+                    check_secret_name(secret).map_err(|error| format!("{label} {name}: {error}"))?
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The secrets a project's settings name, each with the variables it is
+/// the value of, in the application's `env`, a command's and a
+/// service's.
+pub fn project_secrets(table: &ToolMuru) -> BTreeMap<String, Vec<String>> {
+    let mut names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let tables = std::iter::once(&table.env)
+        .chain(table.commands.values().map(|command| &command.env))
+        .chain(table.services.values().map(|service| &service.env));
+
+    for env in tables {
+        for (variable, value) in env {
+            if let EnvValue::Secret(SecretValue {
+                secret: SecretSource::Named(secret),
+                ..
+            }) = value
+            {
+                let variables = names.entry(secret.clone()).or_default();
+
+                if !variables.contains(variable) {
+                    variables.push(variable.clone());
+                }
+            }
+        }
+    }
+
+    names
+}
+
+/// The `[secrets.default]` table of the daemon's file (ADR 0123): where
+/// a secret an application names is found when nothing binds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDefault {
+    /// The store, one of `[secrets.store.NAME]`.
+    pub store: String,
+    /// The key in the store, a template in which `${app:name}` is the
+    /// application's name, `${secret:name}` the secret's and `$$` a `$`:
+    /// `${app:name}/${secret:name}` is `shop/db_password`. It must hold
+    /// `${secret:name}`.
+    pub key: String,
+}
+
+impl SecretDefault {
+    /// The key read as the template it is (issue 1245), which takes the
+    /// application's name and the secret's and nothing else.
+    fn template(&self) -> Result<templates::Template, String> {
+        templates::Template::read(
+            templates::Scope::SECRET_KEY,
+            "[secrets.default] key",
+            &self.key,
+        )
+    }
+
+    /// The key for the secret `name` of the application `app`.
+    pub fn key_for(&self, app: &str, name: &str) -> Result<String, String> {
+        self.template()?.value(|part| match part {
+            templates::Part::App(_) => Ok(app.to_owned()),
+            templates::Part::Own(templates::Kind::Secret, _) => Ok(name.to_owned()),
+            _ => Err(format!(
+                "[secrets.default] key {:?} has a reference a key does not take",
+                self.key
+            )),
+        })
+    }
+
+    /// The secret of the application `app` whose key is `key`, when the
+    /// template makes that key for one: what a listing says of a value
+    /// no release names yet (issue 1228).
+    pub fn secret_of(&self, app: &str, key: &str) -> Option<String> {
+        // The mark stands where the secret's name goes. No key holds
+        // it, so the text either side of it is the template's own.
+
+        const MARK: &str = "\0";
+        let filled = self.key_for(app, MARK).ok()?;
+        let (before, after) = filled.split_once(MARK)?;
+        let name = key.strip_prefix(before)?.strip_suffix(after)?;
+
+        (check_secret_name(name).is_ok() && self.key_for(app, name).ok()?.as_str() == key)
+            .then(|| name.to_owned())
+    }
+
+    /// Check the table: a store, and a key that is a template of the
+    /// application's name and the secret's and that names the secret.
+    pub fn check(&self) -> Result<(), String> {
+        if self.store.is_empty() {
+            return Err("[secrets.default] store names no store".to_owned());
+        }
+
+        let named = self
+            .template()?
+            .own()
+            .any(|(kind, _)| kind == templates::Kind::Secret);
+
+        if !named {
+            return Err(
+                "[secrets.default] key needs ${secret:name}, the secret's name, so that two \
+                 secrets are two keys"
+                    .to_owned(),
+            );
+        }
+
+        Ok(())
+    }
 }
 
 /// Which secret: a store declared in the daemon's file, and a key in it.
@@ -2396,6 +2897,11 @@ pub struct Secrets {
     /// Stores by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub store: BTreeMap<String, SecretStore>,
+    /// Where a secret an application names is found when neither its
+    /// table nor a flag binds it: a store and a key template. Without
+    /// it, every secret an application names needs a binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<SecretDefault>,
 }
 
 /// One `[secrets.store.NAME]` table.
@@ -2419,6 +2925,12 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]
     pub timeout: Option<String>,
+    /// For a file store, whether the daemon sets and removes its values
+    /// for the clients of the Admin API, `muructl secret` among them. A
+    /// store whose directory something else writes leaves it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("default" = false))]
+    pub writable: bool,
 }
 
 /// The `[timeouts]` table of a release or a `[tool.muru]` table (section
@@ -3041,10 +3553,11 @@ pub struct Host {
     /// The name the host is known by, for `use_canonical_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<String>,
-    /// Redirect plain HTTP requests to HTTPS.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Redirect plain HTTP requests to HTTPS: `true` or `"temporary"`
+    /// answers 307, `"permanent"` answers 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub https_redirect: bool,
+    pub https_redirect: HostRedirect,
     /// Give the application the canonical name as SERVER_NAME rather than
     /// the name matched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3067,10 +3580,11 @@ pub struct Host {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rate_limits: Vec<String>,
     /// Redirect requests for the host's other names to the canonical
-    /// name.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// name: `true` or `"temporary"` answers 307, `"permanent"` answers
+    /// 308, which a client remembers.
+    #[serde(default, skip_serializing_if = "HostRedirect::is_off")]
     #[schemars(extend("default" = false))]
-    pub canonical_redirect: bool,
+    pub canonical_redirect: HostRedirect,
     /// The most an application reached through the host may have for a
     /// request (section 4.6): caps on what it asks, within the daemon's
     /// `[limits]`. An application's own `limits` and a route's are used
@@ -3757,6 +4271,12 @@ pub struct Route {
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
+    /// Rewrite rules (section 4.23), one table or a list of them:
+    /// requests the route takes whose path, as the client sent it,
+    /// matches a rule's `from` are served as its `to`, any path of the
+    /// route's host, or redirected there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<RouteRewrite>,
     /// The most the route's application may have for a request (section
     /// 4.6): caps on what it asks, in place of the application's and
     /// the host's `limits` and within the daemon's `[limits]`. A cap
@@ -3804,6 +4324,22 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "10GB"))]
     pub spool_quota: Option<String>,
+    /// What becomes of a request body sent without a length, a chunked
+    /// one (section 4.6), in place of what the application's rules say:
+    /// `reject` answers 411, and `stream` passes it to the application
+    /// as it arrives, with no `CONTENT_LENGTH`. For a route to an
+    /// application, and not with `upload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub chunked_body: Option<String>,
+    /// What becomes of a request body with a `Content-Encoding` (section
+    /// 4.6), in place of what the application's rules say: `reject`
+    /// answers 415, `decode` has the edge decode gzip, zstd or br, and
+    /// `pass` gives the application the body as the client sent it. For
+    /// a route to an application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "reject"))]
+    pub request_encoding: Option<String>,
     /// The `[rate_limit.NAME]` tables applied to the route's requests
     /// (section 4.15), after the host's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3811,7 +4347,7 @@ pub struct Route {
     /// Methods the route refuses (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub methods: Option<Methods>,
-    /// The site mode passed to the application as muru.mode, for example
+    /// The site mode passed to the application as muru.site_mode, for example
     /// read-only (section 4.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -5217,6 +5753,53 @@ pub fn check_upload(route: &Route) -> Result<Option<UploadSettings>, String> {
 /// The most files one request may carry to a worker.
 pub const MAX_UPLOAD_FILES: u32 = 500;
 
+/// What `chunked_body` may be (section 4.6): what becomes of a request
+/// body sent without a length.
+pub const CHUNKED_BODY: [&str; 2] = ["reject", "stream"];
+
+/// Check a rule's or a route's `chunked_body`: one of `reject` and
+/// `stream`, and not beside `upload`, which receives a body without a
+/// length into the spool whatever this says.
+pub fn check_chunked_body(value: Option<&str>, upload: bool) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+
+    if !CHUNKED_BODY.contains(&value) {
+        return Err(format!(
+            "chunked_body must be reject or stream, not {value:?}"
+        ));
+    }
+
+    if upload {
+        return Err(
+            "chunked_body goes with no upload: an upload takes a body without a length as it is"
+                .to_owned(),
+        );
+    }
+
+    Ok(())
+}
+
+/// What `request_encoding` may be (section 4.6): what becomes of a
+/// request body with a content coding.
+pub const REQUEST_ENCODING: [&str; 3] = ["reject", "decode", "pass"];
+
+/// The content codings the edge decodes for `request_encoding =
+/// 'decode'`, as it names them to a client it refuses.
+pub const DECODED_ENCODINGS: [&str; 3] = ["gzip", "zstd", "br"];
+
+/// Check a rule's or a route's `request_encoding`: one of `reject`,
+/// `decode` and `pass`.
+pub fn check_request_encoding(value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(value) if !REQUEST_ENCODING.contains(&value) => Err(format!(
+            "request_encoding must be reject, decode or pass, not {value:?}"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A route's authentication sub-request (section 4.16): the edge sends a
 /// bodiless GET to an application path and serves the route only when
 /// that answers 2xx.
@@ -5768,7 +6351,7 @@ pub struct ErrorPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
     /// An application path the edge asks for the page, as an internal
-    /// sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.
+    /// sub-request that sees `muru.original_status` and `muru.error_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// The content type of a template.
@@ -6270,7 +6853,30 @@ pub fn check_node_service(table: &Service) -> Result<(), String> {
         }
     }
 
-    check_service(table)
+    check_service(table)?;
+
+    // Issue 1246: a node's service belongs to no application, so its
+    // templates name none.
+
+    let templated = table.env.iter().filter_map(|(name, value)| match value {
+        EnvValue::Template(value) => Some((format!("env {name}"), value.template.as_str())),
+        _ => None,
+    });
+    let texts = table
+        .texts()
+        .into_iter()
+        .map(|(key, _, text)| (key.to_owned(), text));
+
+    for (key, text) in templated.chain(texts) {
+        if let Some(name) = templates::app_in(text).first() {
+            return Err(format!(
+                "{key}: {text:?} has ${{app:{name}}}, which belongs in a template that is filled \
+                 for one application; a node's service belongs to none"
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Check a project's service, `[tool.muru.services.NAME]` or a declared
@@ -7439,7 +8045,9 @@ pub struct App {
     /// name, for every release of it, each in place of the one the
     /// project's `[tool.muru.vars]` declares: text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`. Over the daemon's own `[vars]`.
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`. Over the daemon's own
+    /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Environment variables every release deployed after this is
@@ -7505,6 +8113,20 @@ pub struct App {
     /// release deployed after this is applied takes them over its own.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service: BTreeMap<String, ServiceOverride>,
+    /// Client classes for this application alone (section 4.14): rules
+    /// tried, before the project's own, for a request to it that the
+    /// node's rules left `default`. A class here takes the place of the
+    /// project's class of the same name. A list file is taken from this
+    /// file's directory and read again when it changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_class: Vec<ClientClass>,
+    /// Where the secrets the application's project names are kept on
+    /// this node, by the secret's name: a store of the daemon's file and
+    /// a key in it. Every release deployed after this is applied takes
+    /// them. A secret with no entry here is found by the daemon's
+    /// `[secrets.default]`, and with neither the release is refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretRef>,
 }
 
 /// What a node's operator changes of a service a project declares, the
@@ -7675,6 +8297,8 @@ impl App {
             timeouts,
             memory,
             service,
+            client_class,
+            secrets,
         } = self;
 
         serving.is_some()
@@ -7704,6 +8328,8 @@ impl App {
             || timeouts.is_some()
             || memory.is_some()
             || !service.is_empty()
+            || !client_class.is_empty()
+            || !secrets.is_empty()
     }
 
     /// Take another table's own settings in place of this one's, and give
@@ -7739,6 +8365,8 @@ impl App {
             timeouts,
             memory,
             service,
+            client_class,
+            secrets,
         } = other;
 
         self.serving = serving;
@@ -7768,6 +8396,8 @@ impl App {
         self.timeouts = timeouts;
         self.memory = memory;
         self.service = service;
+        self.client_class = client_class;
+        self.secrets = secrets;
 
         (release, schedule)
     }
@@ -7889,8 +8519,10 @@ pub struct Document {
     /// Named values every application on the node may use, by name,
     /// from the daemon's own file: text in which `${var:NAME}` is
     /// another value of the table, `${place:NAME}` the absolute path of
-    /// a place of the `[places]` table and `$$` a `$`. An application's
-    /// own `[app.NAME.vars]` replaces one of the same name.
+    /// a place of the `[places]` table, `${app:NAME}` the application
+    /// that uses the value, by `name`, `release`, `revision` or
+    /// `deployment`, and `$$` a `$`. An application's own
+    /// `[app.NAME.vars]` replaces one of the same name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Log rotation and the access log (sections 11.2 and 11.3).
@@ -8380,6 +9012,13 @@ pub struct LocalFile {
     /// the same path prefix or added to them. A `dir` may be an absolute
     /// path, since the file is one machine's.
     pub static_dirs: Vec<StaticDir>,
+    /// The `[[client_class]]` rules (issue 1172): classes for this
+    /// machine's runs, tried before the project's own, each in place of
+    /// the project's class of the same name.
+    pub client_class: Vec<ClientClass>,
+    /// The `[secrets]` table (issue 1185): where the secrets the project
+    /// names come from on this machine, by the secret's name.
+    pub secrets: BTreeMap<String, SecretBinding>,
 }
 
 /// What `instance` in a project's committed file is told: which daemon a
@@ -8575,8 +9214,9 @@ pub struct RunSettings {
     /// The values of the project's named values for every checkout's
     /// run, by name, each in place of the one `[tool.muru.vars]`
     /// declares: text in which `${place:NAME}` is a place's absolute
-    /// path, `${var:NAME}` another named value and `$$` a `$`. A key of
-    /// the project's own run table; in muru.local.toml the table is
+    /// path, `${var:NAME}` another named value, `${app:NAME}` the
+    /// application, by `name`, `release`, `revision` or `deployment`,
+    /// and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is
     /// `[vars]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
@@ -8944,7 +9584,8 @@ pub struct ServeSettings {
     /// The values of the project's named values in the container, by
     /// name, each in place of the one `[tool.muru.vars]` declares: text
     /// in which `${place:NAME}` is a place's absolute path,
-    /// `${var:NAME}` another named value and `$$` a `$`.
+    /// `${var:NAME}` another named value, `${app:NAME}` the application,
+    /// by `name`, `release`, `revision` or `deployment`, and `$$` a `$`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, String>,
     /// Start the application's host, workers, commands and services from
@@ -9151,6 +9792,19 @@ pub struct ToolMuru {
     /// no rule covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<RequestRule>,
+    /// Rewrite rules (section 4.23): paths of the application served
+    /// as other paths of it, or redirected, tried in the order written
+    /// against the path the release sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrite: Vec<RewriteRule>,
+    /// The application's own client classes (section 4.14): rules that
+    /// name the class of a request to this application that the
+    /// operator's rules left `default`, for its worker groups and its
+    /// requests rules to match. A class of the same name in this mode's
+    /// file for the application, or in the operator's, takes this
+    /// one's place. A list file is taken from the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_class: Vec<ClientClass>,
     /// How Python logging is set up in the workers (section 11.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging: Option<Logging>,
@@ -9234,7 +9888,9 @@ pub struct ToolMuru {
     /// every argument of a command's `run`, a service's `command` and a
     /// managed server's `command`. A value is text in which
     /// `${place:NAME}` is a place's absolute path, `${var:NAME}` another
-    /// named value and `$$` a `$`, a table with `default`, or `{}` for a
+    /// named value, `${app:NAME}` the application, by `name`, `release`,
+    /// `revision` or `deployment`, and `$$` a `$`, a table with
+    /// `default`, or `{}` for a
     /// value every way of running must set. A named value is given to no
     /// process as a variable, and holds no secret.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -9559,10 +10215,12 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
                 | "places"
                 | "vars"
                 | "static"
+                | "client_class"
+                | "secrets"
         )
     }) {
         return Err(format!(
-            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars] and [[static]]; the application's settings belong in {there}"
+            "{key} is not a key of {LOCAL_FILE}, which takes only the [run] table, the when key of [build], [[instrumentation]], tracing, lazy_imports, import_report, instance, [places], [vars], [secrets], [[static]] and [[client_class]]; the application's settings belong in {there}"
         ));
     }
 
@@ -9677,7 +10335,55 @@ pub fn parse_local(text: &str, committed: Option<&Path>) -> Result<LocalFile, St
         places,
         vars,
         static_dirs: machine_static(&document)?,
+        client_class: machine_classes(&document)?,
+        secrets: machine_secrets(&document)?,
     })
+}
+
+/// The `[[client_class]]` rules of muru.local.toml or a serve file
+/// (issue 1172), each checked, with no name given twice.
+fn machine_classes(document: &toml::Table) -> Result<Vec<ClientClass>, String> {
+    let classes = match document.get("client_class") {
+        Some(entries) => entries
+            .clone()
+            .try_into::<Vec<ClientClass>>()
+            .map_err(|error| format!("[[client_class]] {error}"))?,
+        None => Vec::new(),
+    };
+
+    check_client_classes(&classes)?;
+    Ok(classes)
+}
+
+/// The `[secrets]` table of muru.local.toml or a serve file (issue
+/// 1185), checked.
+fn machine_secrets(document: &toml::Table) -> Result<BTreeMap<String, SecretBinding>, String> {
+    let secrets = match document.get("secrets") {
+        Some(secrets) => secrets
+            .clone()
+            .try_into::<BTreeMap<String, SecretBinding>>()
+            .map_err(|error| format!("[secrets] {error}"))?,
+        None => BTreeMap::new(),
+    };
+
+    check_secret_bindings(&secrets).map_err(|error| format!("[secrets] {error}"))?;
+    Ok(secrets)
+}
+
+/// Check a list of `[[client_class]]` rules that one file gives: each
+/// rule, and that no name is given twice.
+pub fn check_client_classes(classes: &[ClientClass]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+
+    for class in classes {
+        check_client_class(class)?;
+
+        if !seen.insert(class.name.as_str()) {
+            return Err(format!("client_class {} is declared twice", class.name));
+        }
+    }
+
+    Ok(())
 }
 
 /// The `[[static]]` entries of a file that is one machine's, a
@@ -9726,6 +10432,14 @@ pub struct ServeFile {
     pub lazy_imports: Option<bool>,
     /// `import_report`, in place of the project's.
     pub import_report: Option<bool>,
+    /// The `[[client_class]]` rules (issue 1172). Those of
+    /// muru.serve.toml are tried before the project's own; those of the
+    /// file `--config` names are tried before both. Each takes the place
+    /// of a class of the same name below it.
+    pub client_class: Vec<ClientClass>,
+    /// The `[secrets]` table (issue 1185): where the secrets the project
+    /// names come from in this deployment, by the secret's name.
+    pub secrets: BTreeMap<String, SecretBinding>,
 }
 
 /// What the serve file is called in a message.
@@ -9800,11 +10514,14 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
                 | "tracing"
                 | "lazy_imports"
                 | "import_report"
+                | "client_class"
+                | "secrets"
         )
     }) {
         return Err(format!(
             "{key} is not a key of {SERVE_FILE}, which takes only the [serve] table, [places], \
-             [vars], [[static]], [[instrumentation]], tracing, lazy_imports and import_report; \
+             [vars], [secrets], [[static]], [[instrumentation]], [[client_class]], tracing, \
+             lazy_imports and import_report; \
              the application's settings belong in the project's pyproject.toml or muru.toml"
         ));
     }
@@ -9877,6 +10594,8 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
         places,
         vars,
         static_dirs: machine_static(&document)?,
+        client_class: machine_classes(&document)?,
+        secrets: machine_secrets(&document)?,
         instrumentation,
         tracing,
         lazy_imports: flag("lazy_imports")?,
@@ -9900,6 +10619,8 @@ pub fn parse_muru_toml(text: &str) -> Result<ToolMuru, String> {
 /// A project's table with its `app` checked as an application name is
 /// (issue 1121).
 fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
+    check_project_secrets(&table)?;
+
     if let Some(app) = &table.app
         && !valid_name(app)
     {
@@ -10718,6 +11439,29 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn chunked_body_is_reject_or_stream_and_goes_with_no_upload() {
+        assert!(check_chunked_body(None, true).is_ok());
+        assert!(check_chunked_body(Some("reject"), false).is_ok());
+        assert!(check_chunked_body(Some("stream"), false).is_ok());
+
+        let error = check_chunked_body(Some("buffer"), false).unwrap_err();
+        assert!(error.contains("must be reject or stream"), "{error}");
+
+        let error = check_chunked_body(Some("stream"), true).unwrap_err();
+        assert!(error.contains("goes with no upload"), "{error}");
+    }
+
+    #[test]
+    fn request_encoding_is_reject_decode_or_pass() {
+        for value in [None, Some("reject"), Some("decode"), Some("pass")] {
+            assert!(check_request_encoding(value).is_ok());
+        }
+
+        let error = check_request_encoding(Some("gzip")).unwrap_err();
+        assert!(error.contains("must be reject, decode or pass"), "{error}");
+    }
+
+    #[test]
     fn upload_keys_are_checked() {
         for (keys, expected) in [
             ("upload = 'stream'", "upload must be multipart or raw"),
@@ -10931,6 +11675,40 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn a_hosts_redirects_say_whether_they_are_permanent() {
+        let host = |text: &str| toml::from_str::<Host>(text);
+
+        let off = host("").unwrap();
+        assert!(off.https_redirect.is_off() && off.canonical_redirect.is_off());
+        assert!(
+            host("https_redirect = false")
+                .unwrap()
+                .https_redirect
+                .is_off()
+        );
+
+        for text in ["https_redirect = true", "https_redirect = 'temporary'"] {
+            let redirect = host(text).unwrap().https_redirect;
+            assert!(redirect.is_on() && !redirect.is_permanent(), "{text}");
+        }
+
+        let permanent = host("canonical_redirect = 'permanent'").unwrap();
+        assert!(permanent.canonical_redirect.is_on());
+        assert!(permanent.canonical_redirect.is_permanent());
+        assert!(host("https_redirect = 'forever'").is_err());
+        assert!(host("https_redirect = 308").is_err());
+
+        // What was written is what is written back.
+
+        let text = toml::to_string(&permanent).unwrap();
+        assert!(
+            text.contains("canonical_redirect = \"permanent\""),
+            "{text}"
+        );
+        assert!(!text.contains("https_redirect"), "{text}");
+    }
+
+    #[test]
     fn a_document_round_trips_through_toml() {
         let mut document = Document {
             listener: vec![Listener {
@@ -10984,9 +11762,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
                     certificate: "certs/shop.pem".to_owned(),
                     key: "certs/shop-key.pem".to_owned(),
                 })),
-                https_redirect: true,
+                https_redirect: HostRedirect::Flag(true),
                 canonical: Some("shop.example.com".to_owned()),
-                canonical_redirect: true,
+                canonical_redirect: HostRedirect::Flag(true),
                 limits: Some(RequestCaps {
                     max_body_size: Some("1MB".to_owned()),
                     request_deadline: Some("30s".to_owned()),
@@ -11015,6 +11793,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             error_pages: BTreeMap::new(),
             error_override: None,
             auth: None,
+            rewrite: None,
             traffic: Some(Traffic {
                 split: BTreeMap::from([("r2".to_owned(), 10)]),
                 sticky: Some(true),
@@ -11045,6 +11824,8 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             max_files: Some(5),
             hash: Some(Vec::new()),
             precheck: Some(true),
+            chunked_body: None,
+            request_encoding: None,
             spool_quota: None,
             rate_limits: vec!["crawlers".to_owned()],
             methods: Some(Methods {
@@ -12283,6 +13064,71 @@ mod service_tests {
     }
 
     #[test]
+    fn the_secret_defaults_key_is_a_template_that_names_the_secret() {
+        let default = |key: &str| super::SecretDefault {
+            store: "local".to_owned(),
+            key: key.to_owned(),
+        };
+
+        let keyed = default("${app:name}.${secret:name}");
+        assert_eq!(keyed.check(), Ok(()));
+        assert_eq!(
+            keyed.key_for("shop", "db_password").unwrap(),
+            "shop.db_password"
+        );
+        assert_eq!(
+            default("prod/$$/${secret:name}")
+                .key_for("shop", "api_key")
+                .unwrap(),
+            "prod/$/api_key"
+        );
+
+        // The key names the secret, so that two secrets are two keys,
+        // and is refused as a template is: the form it once had is no
+        // reference.
+
+        assert_eq!(
+            default("${app:name}").check().unwrap_err(),
+            "[secrets.default] key needs ${secret:name}, the secret's name, so that two secrets \
+             are two keys"
+        );
+        assert_eq!(
+            default("${app}.${name}").check().unwrap_err(),
+            "[secrets.default] key \"${app}.${name}\" has ${app}, which is not ${app:name}, at \
+             character 1"
+        );
+        assert!(
+            default("${ap}.${secret:name}")
+                .key_for("shop", "x")
+                .is_err()
+        );
+
+        // Issue 1228: a key is read back as the secret it is for.
+
+        assert_eq!(
+            keyed.secret_of("shop", "shop.db_password").as_deref(),
+            Some("db_password")
+        );
+        assert_eq!(keyed.secret_of("blog", "shop.db_password"), None);
+        assert_eq!(keyed.secret_of("shop", "shop.Not-A-Name"), None);
+        assert_eq!(
+            default("${secret:name}-of-${app:name}")
+                .secret_of("shop", "api_key-of-shop")
+                .as_deref(),
+            Some("api_key")
+        );
+        assert_eq!(
+            super::SecretDefault {
+                store: String::new(),
+                key: "${secret:name}".to_owned(),
+            }
+            .check()
+            .unwrap_err(),
+            "[secrets.default] store names no store"
+        );
+    }
+
+    #[test]
     fn a_service_table_is_read_and_checked() {
         let document: Document = toml::from_str(
             "[service.redis]\ndescription = 'Cache'\n\
@@ -12510,6 +13356,20 @@ mod service_tests {
             check_node_service(&project.services["litestream"])
                 .unwrap_err()
                 .starts_with("required is for a service a project declares")
+        );
+
+        // Issue 1246: a project's service names its application in a
+        // template, and a node's, which belongs to none, does not.
+
+        let named = service(
+            "command = ['x', '--name', '${app:name}']\n\
+             env.RELEASE = { template = '${app:release}' }\n",
+        );
+        assert_eq!(check_project_service(&named), Ok(()));
+        assert_eq!(
+            check_node_service(&named).unwrap_err(),
+            "env RELEASE: \"${app:release}\" has ${app:release}, which belongs in a template \
+             that is filled for one application; a node's service belongs to none"
         );
 
         // A project's service runs as its application, inside its source.

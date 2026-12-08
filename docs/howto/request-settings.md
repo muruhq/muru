@@ -41,11 +41,113 @@ for a deadline unless the operator sets others, so the 2GB here needs
 | `websocket_max_message_size` | the largest message a client may send on a [WebSocket](asgi.md#websockets) |
 | `timeouts` | `queue_timeout`, `request_deadline`, `body_idle_timeout` and `response_idle_timeout`, as [timeouts](timeouts.md) describes |
 | `upload`, `precheck`, `max_file_size`, `max_files`, `hash` | that the edge receives the body and stores its files, as [uploads](uploads.md) describes |
+| `chunked_body` | whether a [body sent without a length](#bodies-sent-without-a-length) is refused or streamed to the application |
+| `request_encoding` | whether a [body sent with a `Content-Encoding`](#bodies-sent-with-a-content-encoding) is refused, decoded or passed on as sent |
 | `compression` | the [compression](compression.md) of the responses: `enabled`, `encodings`, `min_size`, `types`, `level` |
 | `response_headers` | headers removed from, set on and added to the responses, as [headers](headers.md) describes |
 
 A rule sets at least one of them. A key it leaves out is unchanged by
 it.
+
+## Bodies sent without a length
+
+A request body sent without a `Content-Length`, chunked over HTTP/1.1
+or with no length over HTTP/2, is answered 411 `length_required`, and
+the application is not called. A rule with `chunked_body = "stream"`
+has the application take such bodies:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/ingest"]
+match = { method = ["POST"] }
+chunked_body = "stream"
+max_body_size = "50MB"
+```
+
+The body then reaches the application as it arrives, with no length:
+
+- A WSGI application sees no `CONTENT_LENGTH` in the environ.
+  `wsgi.input_terminated` is `True`, and `wsgi.input.read()` returns
+  the body to its end.
+
+- An ASGI application sees no `content-length` header in the scope, and
+  reads `http.request` events until `more_body` is false.
+
+`max_body_size` is counted as the body arrives, and a body over it is
+answered 413. When the body stops before its end, a WSGI application's
+read raises `OSError` and the request is answered 408 or 400, so a part
+of a body is never taken for the whole.
+
+A framework that reads only `CONTENT_LENGTH`, as Django does under
+WSGI, sees an empty body without one, so leave such an application's
+paths at the default. `chunked_body = "reject"` in a narrower rule
+turns streaming off again for some of a wider rule's paths.
+
+An [upload](uploads.md) rule receives a body without a length as any
+other, and takes no `chunked_body`. Under the daemon an operator sets
+the key on a route to an application, in place of the rules':
+
+```toml
+[[route]]
+host = "site"
+path = "/ingest"
+app = "telemetry"
+chunked_body = "stream"
+```
+
+## Bodies sent with a Content-Encoding
+
+A request body sent with a `Content-Encoding`, a gzip compressed JSON
+document for example, is answered 415 `unsupported_encoding` with
+`Accept-Encoding: identity`, and the application is not called. A rule
+sets `request_encoding` to take such bodies:
+
+```toml
+[[tool.muru.requests]]
+paths = ["/api/events"]
+match = { method = ["POST"] }
+request_encoding = "decode"
+max_body_size = "20MB"
+```
+
+| Value | A body with a `Content-Encoding` |
+|---|---|
+| `reject` | is answered 415. The default |
+| `decode` | is decoded by Muru, and the application reads the decoded body |
+| `pass` | reaches the application as it was sent, with its `Content-Encoding` and `Content-Length`, for the application to decode |
+
+With `decode`, Muru decodes `gzip`, `zstd` and `br`. A body in another
+coding, or in more than one, is answered 415 with
+`Accept-Encoding: gzip, zstd, br`. The application receives the decoded
+body with no length:
+
+- The request has no `Content-Encoding` and no `Content-Length`, so a
+  WSGI application sees neither `HTTP_CONTENT_ENCODING` nor
+  `CONTENT_LENGTH` and reads `wsgi.input` to its end, and an ASGI
+  application reads `http.request` events until `more_body` is false.
+  `Content-MD5`, `Content-Digest` and `Repr-Digest` are removed with
+  them, since they describe the body as sent.
+
+- `muru.request_encoding` in the environ names the coding the body had,
+  and `muru.encoded_length` is the length the client declared for the
+  encoded body, when it declared one. An ASGI application finds
+  `request_encoding` and `encoded_length` in
+  `scope["extensions"]["muru"]`.
+
+`max_body_size` bounds the body as sent and as decoded. A small body
+that decodes to more than the limit is answered 413 once the limit is
+reached, and the rest is never decoded. A body that cannot be decoded
+is answered 400 `encoding_malformed`.
+
+A client that sends an encoded body without a `Content-Length` is
+answered 411 unless the request also has
+[`chunked_body = "stream"`](#bodies-sent-without-a-length) or is an
+upload.
+
+An [upload](uploads.md#compressed-uploads) rule takes
+`request_encoding` too. Under the daemon an operator sets the key on a
+route to an application, in place of the rules'. A route to an
+[upstream](upstreams.md) passes the body on as it was sent.
 
 ## Which requests a rule covers
 
@@ -73,7 +175,7 @@ max_body_size = "4KB"
 | --- | --- |
 | `method` | method, compared in upper case |
 | `host` | host: the name the request carries, or under the daemon the name of its [virtual host](virtual-hosts.md) |
-| `client_class` | [client class](client-classes.md), which the daemon defines |
+| `client_class` | [client class](client-classes.md#where-classes-are-defined), which the project or the operator defines |
 
 A request is covered when its path is under one of the rule's paths and
 every list the rule gives names its method, host or class. A rule with
@@ -190,6 +292,10 @@ response_headers = { set = { Cache-Control = "no-store" } }
 ### Crawlers
 
 ```toml
+[[tool.muru.client_class]]
+name = "ai-crawler"
+user_agent = ["GPTBot", "ClaudeBot"]
+
 [[tool.muru.requests]]
 match = { client_class = ["ai-crawler"] }
 timeouts = { request_deadline = "10s" }
@@ -212,6 +318,7 @@ each rule with what it sets, and then the caps:
 # requests /media/upload exact method POST: max_body_size 2GB, upload multipart, precheck, max_file_size 1GB.
 # requests /reports /api/*/export: request_deadline 300s.
 # requests client_class ai-crawler: request_deadline 10s, response_headers X-Robots-Tag.
+# client class ai-crawler: matches user_agent (the project).
 # The caps on what the application asks for a request: max_body_size 100MB (default), queue_timeout 30s (default), request_deadline 600s (default), body_idle_timeout 300s (default), response_idle_timeout 300s (default).
 # /media/upload exact method POST asks for max_body_size 2GB; lowered to the cap of 100MB (raise it with --max-body-size, or max_body_size in [run.limits] of muru.local.toml).
 ```

@@ -40,7 +40,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[tool.muru.commands.NAME]`, `[app.NAME.release.ID.commands.NAME]` | the application's pyproject.toml or muru.toml, or a release's table, which replaces the source's | commands the application declares (section 9.12) |
 | `[tool.muru.build]`, `[build]` | the application's pyproject.toml or muru.toml, a release's table, and muru.local.toml (`when` only) | when and how the release's environment is built (section 8.2) |
 | `[overlay.NAME]` | application files | overlays and triggers |
-| `[[client_class]]` | daemon or application files | classification rules |
+| `[[client_class]]` | daemon or application files; the serve file, muru.serve.toml and muru.local.toml | classification rules |
+| `[[tool.muru.client_class]]`, `[[app.NAME.client_class]]` | the project; application files and muru.deploy.toml | one application's own classification rules (section 4.14) |
 | `[rate_limit.NAME]` | daemon or application files | rate limits |
 
 ## C.2 Key settings
@@ -86,7 +87,10 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | websocket_max_message_size | asked by a release and a requests rule | 1MB | 4.18 |
 | limits (max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout, websocket_max_message_size): caps on what is asked, and the values of a route with no application | `[limits]`, host, application (`[app.NAME.limits]`), route, `[serve.limits]` in the serve file, `[run.limits]` in muru.local.toml; `--max-body-size`, `--websocket-max-message-size`, `--timeout` | 100MB, 30s, 10m, 5m, 5m, 64MB | 4.6 |
 | requests (paths, exact, match, and the keys a rule sets: max_body_size, timeouts, upload and its keys, compression, response_headers) | release, `[[tool.muru.requests]]` | none | 4.6 |
-| buffer_body, chunked_body, buffer_response | route and wider | off, buffer, on | 4.6 |
+| rewrite (from, to, query, redirect, method) | release, `[[tool.muru.rewrite]]`; route | none | 4.23 |
+| buffer_body, buffer_response | route and wider | off, on | 4.6 |
+| chunked_body | requests rule, route to an application | reject | 4.6 |
+| request_encoding | requests rule, route to an application | reject | 4.6 |
 | max_header_bytes, max_headers, header_read_timeout | `[limits]`, a listener's `limits` | 64KiB, 100, 30s | 4.6 |
 | upload, max_file_size, max_files, hash, precheck, spool_quota | route, and all but spool_quota a requests rule (spool_quota also in the daemon's [limits], for every application together, and `--spool-quota` of serve and run, 1GB) | off, unlimited, 100 (at most 500), [sha256], false, 10GB per application (none for the node) | 4.11 |
 | static (directory or release_path), index, fallback, listing, case (strict by default), cache, follow_symlinks, stat_cache | route | none | 4.9 |
@@ -97,7 +101,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | error_pages, error_override | global, host, application (release), route | built-in, off | 4.12 |
 | maintenance (exempt_paths, exempt_addresses, bypass_cookie, retry_after) | release, host | none, none, none, 60s | 4.12 |
 | accept_redirects_from, internal | route, mount | none, false | 4.10 |
-| names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false | 4.3 |
+| names, listeners, tls, canonical, https_redirect, use_canonical_name, canonical_redirect | host | none, all, none, none, false, false, false; the two redirects also take "temporary" (307, as true) or "permanent" (308) | 4.3 |
 | access_log, slow, access_log_exclude | `[logs]`, host, application | on, 1s, none | 11.2 |
 | access_log_format | `[logs]`, host | json | 11.2 |
 | access_log_file | host | none (`access.log`) | 11.2 |
@@ -111,7 +115,6 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | on_overflow, output_queue (every release's log relay, a managed server instance's too) | `[logs]` | drop_oldest, 1MB | 11.3 |
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
-| decompress_requests | route | false | 4.17 |
 | max_connections, max_connections_per_client, keep_alive_timeout, keep_alive_timeout_proxy, max_requests_per_connection, `http2.*` | `[limits]`, a listener's `limits` | see 4.18 | 4.18 |
 | high_water, min_idle_timeout, overload_reserve, `websocket.*` | listener, mount | see 4.18 | 4.18 |
 | auth (app or upstream, path, timeout, copy_headers, cache) | route | none | 4.16 |
@@ -129,7 +132,10 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | vars.NAME: a value, a template of `${place:NAME}`, `${var:NAME}` and `$$`, or { default }, or {} for none | `[tool.muru.vars]` | none | 8.7.3 |
 | vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, the serve file's `[vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
 | clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, the serve file's `[serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
-| `[secrets.store.NAME]` (kind, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
+| `[secrets.store.NAME]` (kind, command, timeout, writable), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
+| env values with secret = "NAME" and optional as = 'file' | project, its commands and services | none | 10.8 |
+| `[secrets]` NAME = { env } or { file }; `--secret NAME=env:VARIABLE\|file:PATH`; `MURU_SERVE_SECRET_NAME` | muru.local.toml, muru.serve.toml, serve file; run and serve flags; serve's environment | the variable of the same name, or NAME_FILE | 10.8 |
+| `[app.NAME.secrets]` NAME = { store, key }; `[secrets.default]` (store, key, a template of `${app:name}` and `${secret:name}`) | applied files and muru.deploy.toml; daemon file | no default | 10.8 |
 | bytecode | release | redirect | 8.2 |
 | commands.NAME: description, run (argv, each argument a template that takes `${input:NAME}`) or call (module:function), env (with `{ input = "NAME" }` as a value form), timeout, stop_timeout, exclusive; inputs.NAME: description, required, default, pattern, secret | release, `[tool.muru.commands]` | none; no timeout, stop_timeout 10s, not exclusive; inputs optional and not secret | 9.12 |
 

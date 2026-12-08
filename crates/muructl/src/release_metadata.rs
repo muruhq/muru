@@ -38,6 +38,65 @@ pub async fn from_git(source: &Path) -> Filled {
     }
 }
 
+/// The commit the checkout `source` is in has checked out, for a run's
+/// `${app:revision}` (issue 1246); none for a directory git does not
+/// track, a checkout with no commit, a machine without git and a git
+/// that does not answer within `GIT_LIMIT`. It is asked once for a
+/// project, at the run's start, and a reload has the same answer.
+pub fn commit(source: &Path) -> Option<String> {
+    static ASKED: std::sync::Mutex<Option<(std::path::PathBuf, Option<String>)>> =
+        std::sync::Mutex::new(None);
+
+    let mut asked = ASKED.lock().expect("commit poisoned");
+
+    match &*asked {
+        Some((known, commit)) if known == source => commit.clone(),
+        _ => {
+            let commit = head(source);
+            *asked = Some((source.to_owned(), commit.clone()));
+            commit
+        }
+    }
+}
+
+/// `git rev-parse HEAD` in `source`, without a runtime to wait on: the
+/// command is killed when it outlasts `GIT_LIMIT`.
+fn head(source: &Path) -> Option<String> {
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // The answer is one line, so the pipe never fills while this waits.
+
+    let deadline = std::time::Instant::now() + GIT_LIMIT;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    let mut written = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut written).ok()?;
+    let commit = written.trim();
+
+    (status.success() && !commit.is_empty()).then(|| commit.to_owned())
+}
+
 /// The fill itself: `Err(None)` for a directory git does not track, or
 /// no git at all, and `Err(Some(why))` for a git command that failed.
 async fn fill(source: &Path) -> Result<BTreeMap<String, String>, Option<String>> {

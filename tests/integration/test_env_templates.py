@@ -23,7 +23,7 @@ import pytest
 from support import server as support
 from support.daemon import start_daemon
 
-NAMES = ("SITE_HOST", "REPORT_URL", "MODEL_CACHE", "PATH", "GREETING_LINE", "LITERAL")
+NAMES = ("SITE_HOST", "REPORT_URL", "MODEL_CACHE", "PATH", "GREETING_LINE", "LITERAL", "APP_IS")
 
 APP = textwrap.dedent(
     f"""
@@ -80,12 +80,16 @@ PROJECT = textwrap.dedent(
     NOTE = { template = "${env:REPORT_URL} ${service:index}" }
     NOTE_FILE = { template = "${place:tools}/note-${service:index}" }
 
+    [tool.muru.vars]
+    prefix = "${app:name}/${app:release}"
+
     [tool.muru.env]
     SITE_HOST = "shop.example.com"
     REPORT_URL = { template = "https://${env:SITE_HOST}/reports/$$" }
     MODEL_CACHE = { template = "${place:models}/cache/${env:MURU_PLACE_TOOLS}" }
     PATH = { template = "${place:tools}/bin:${env:PATH}" }
     LITERAL = "${env:SITE_HOST} $HOME"
+    APP_IS = { template = "${var:prefix}/${app:deployment}/[${app:revision}]" }
     '''
 )
 
@@ -161,7 +165,12 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
 
     write_project(project, greeting)
     server = support.start(
-        None, workers=1, threads=1, chdir=project, env={"MURU_TEST_GREETING": "hello"}
+        None,
+        workers=1,
+        threads=1,
+        chdir=project,
+        env={"MURU_TEST_GREETING": "hello"},
+        reload=True,
     )
 
     try:
@@ -173,7 +182,18 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
             "REPORT_URL": "https://shop.example.com/reports/$",
             "GREETING_LINE": "hello, shop.example.com",
             "LITERAL": "${env:SITE_HOST} $HOME",
+            "APP_IS": "shop/r1/shop/[]",
         }
+
+        # Issue 1246: the application is named by a template and by a
+        # var alike. A run has no deployments, so the deployment is the
+        # application's name, and the project is in no git checkout, so
+        # the revision is empty, which the start says.
+
+        assert (
+            "note: the revision is unknown, so ${app:revision} is empty: the project is in "
+            "no git checkout with a commit"
+        ) in server.log(), server.log()
 
         # The interpreter's directory is put first, over what the
         # template gives, as under the daemon (issue 1055).
@@ -186,6 +206,18 @@ def test_a_run_resolves_a_projects_templates_against_its_own_environment(
         # its placeholders filled once they are resolved.
 
         assert noted(project) == "https://shop.example.com/reports/$ 0"
+
+        # A reload starts the next release, which its templates name.
+
+        (project / "app.py").write_text(APP + "\n# changed\n")
+        deadline = time.monotonic() + 30
+        named = ""
+
+        while not named.startswith("shop/r2/") and time.monotonic() < deadline:
+            time.sleep(0.1)
+            named = json.loads(server.get("/").body)["APP_IS"]
+
+        assert named == "shop/r2/shop/[]"
     finally:
         server.stop()
 
@@ -306,6 +338,7 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
             "MODEL_CACHE": f"{data / 'models' / 'cache'}/{project / 'tools'}",
             "GREETING_LINE": None,
             "LITERAL": "${env:SITE_HOST} $HOME",
+            "APP_IS": "shop/r1/shop/[]",
         }
         assert path.startswith(f"{interpreter}:/opt/shop/bin:{project / 'tools'}/bin:/"), path
         assert noted(project) == "https://app.example.com/reports/$ 0"
@@ -346,6 +379,18 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
         assert "env PATH = the template /opt/shop/bin:${env:PATH} (the application)" in planned
         assert f"      now /opt/shop/bin:{project / 'tools'}/bin:/" in planned, planned
 
+        # Issue 1246: what a template names of its application is filled
+        # for the release the deploy would make, in the deployment of
+        # its own name that the applied file placed the application in, and a revision that the
+        # templates name and no commit gives is said to be empty.
+
+        assert "      now shop/r2/shop/[]\n" in planned, planned
+        assert (
+            "the revision is unknown, so ${app:revision} is empty: the release records no commit"
+        ) in planned, planned
+        shown = daemon.muructl("release", "show", "shop@r1").stdout
+        assert "the revision is unknown, so ${app:revision} is empty" in shown, shown
+
         # Issue 1053: and each command line it would run, as written and
         # as a dry run resolves it, an input left for the run.
 
@@ -384,5 +429,30 @@ def test_the_daemon_resolves_a_releases_templates_at_each_start(tmp_path: Path) 
             'env USER_BIN: the template "${env:MURU_TEST_UNSET}/bin" refers to '
             "${env:MURU_TEST_UNSET}, which is not set"
         ) in failed, failed
+
+        # Issue 1246: a deploy that records a commit gives the release
+        # its revision, and says nothing of it.
+
+        deployed = daemon.muructl(
+            "deploy",
+            "shop",
+            str(project),
+            "--python",
+            sys.executable,
+            "--metadata",
+            "commit=4f2a9c1",
+        )
+        assert "revision is unknown" not in deployed.stdout + deployed.stderr
+        serving = [row for row in daemon.releases("shop") if row["serving"]]
+        newest = serving[0]["release"].split("@")[1]
+        daemon.wait_for_routing("shop")
+        deadline = time.monotonic() + 30
+        named = ""
+
+        while not named.endswith("[4f2a9c1]") and time.monotonic() < deadline:
+            time.sleep(0.1)
+            named = json.loads(daemon.get("/").body)["APP_IS"]
+
+        assert named == f"shop/{newest}/shop/[4f2a9c1]"
     finally:
         daemon.stop()

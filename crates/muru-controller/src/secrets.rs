@@ -34,7 +34,15 @@ pub struct Store {
     pub name: String,
     /// Where its values come from.
     pub kind: Kind,
+    /// Whether the daemon sets and removes its values for the clients
+    /// of the Admin API (issue 1228): a file store whose table says so.
+    pub writable: bool,
 }
+
+/// The longest value a secret may have, in bytes: more than a
+/// certificate chain with its key, and far less than would fill the
+/// environment a process starts with.
+pub const MAX_VALUE: usize = 64 * 1024;
 
 impl Store {
     /// The stores a daemon's `[secrets.store.NAME]` tables declare; a
@@ -90,13 +98,40 @@ impl Store {
                 ),
             };
 
+            anyhow::ensure!(
+                !table.writable || matches!(kind, Kind::File(_)),
+                "[secrets.store.{name}]: writable is a file store's, and this is an {} store, \
+                 whose values Muru does not keep",
+                table.kind
+            );
+
             stores.push(Self {
                 name: name.clone(),
                 kind,
+                writable: table.writable,
             });
         }
 
         Ok(stores)
+    }
+
+    /// The directory of a file store.
+    pub fn directory(&self) -> Option<&Path> {
+        match &self.kind {
+            Kind::File(directory) => Some(directory),
+            Kind::Env | Kind::Exec { .. } => None,
+        }
+    }
+
+    /// Whether `key` has a value, where that is known without running
+    /// anything: a file store's file, a variable of the daemon's
+    /// environment. An exec store's command is not run to find out.
+    pub fn has_value(&self, key: &str) -> Option<bool> {
+        match &self.kind {
+            Kind::File(directory) => Some(check_key(key).is_ok() && directory.join(key).is_file()),
+            Kind::Env => Some(std::env::var_os(key).is_some()),
+            Kind::Exec { .. } => None,
+        }
     }
 
     /// The value for a key, or why there is none; the message never
@@ -104,7 +139,7 @@ impl Store {
     pub async fn resolve(&self, key: &str) -> Result<String, String> {
         match &self.kind {
             Kind::File(directory) => {
-                if key.is_empty() || key.contains('/') || key.starts_with('.') {
+                if check_key(key).is_err() {
                     return Err(format!("secret {}/{key}: not a valid key", self.name));
                 }
 
@@ -179,25 +214,200 @@ impl Store {
     }
 }
 
-/// Write a secret's value to a file only its owner can read, for
-/// delivery as a file (section 10.8).
-pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
+/// Why a file store's value was not written or removed. No message
+/// holds a value.
+#[derive(Debug, thiserror::Error)]
+pub enum ValueError {
+    /// The key cannot name a value of a file store.
+    #[error("{0:?} is not a valid key: a key is not empty, has no / and does not start with a .")]
+    InvalidKey(String),
+    /// The key has no value to remove.
+    #[error("the key {0} has no value")]
+    NotFound(String),
+    /// No value was given, or nothing but the end of a line.
+    #[error("the value is empty")]
+    EmptyValue,
+    /// The value is longer than a secret may be.
+    #[error("the value is {0} bytes, and a secret is at most {MAX_VALUE}")]
+    TooLong(usize),
+    /// The value is not text a variable or a file of text can hold.
+    #[error("the value is not text: it has a NUL byte")]
+    NotText,
+    /// The store's directory could not be written.
+    #[error("{}: {source}", path.display())]
+    Io {
+        /// The file or directory the step was on.
+        path: PathBuf,
+        /// What went wrong.
+        source: std::io::Error,
+    },
+}
+
+/// Check that `key` can name a value of a file store: it is not empty,
+/// has no `/` and does not start with a `.`, so that it is one file in
+/// the store's directory and never a path out of it. Every step that
+/// takes a key from outside checks it with this, a removal included
+/// (issue 1226).
+pub fn check_key(key: &str) -> Result<(), ValueError> {
+    if key.is_empty() || key.contains(['/', '\0']) || key.starts_with('.') {
+        return Err(ValueError::InvalidKey(key.to_owned()));
+    }
+
+    Ok(())
+}
+
+/// A secret's value as it is kept (issue 1228): text, with the ends of
+/// lines after it removed, not empty and no longer than [`MAX_VALUE`].
+/// No message holds any of it.
+pub fn check_value(value: &str) -> Result<&str, ValueError> {
+    let value = value.trim_end_matches(['\n', '\r']);
+
+    if value.is_empty() {
+        return Err(ValueError::EmptyValue);
+    }
+
+    if value.len() > MAX_VALUE {
+        return Err(ValueError::TooLong(value.len()));
+    }
+
+    if value.contains('\0') {
+        return Err(ValueError::NotText);
+    }
+
+    Ok(value)
+}
+
+/// The keys of the file store kept in `directory` that have a value,
+/// in order, each with when it was last set in Unix milliseconds. A
+/// directory that does not exist has none. No value is read.
+pub fn list_values(directory: &Path) -> Result<Vec<(String, u64)>, ValueError> {
+    let io = |source| ValueError::Io {
+        path: directory.to_owned(),
+        source,
+    };
+
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io(error)),
+    };
+
+    let mut keys = Vec::new();
+
+    for entry in entries {
+        let entry = entry.map_err(io)?;
+
+        let Ok(key) = entry.file_name().into_string() else {
+            continue;
+        };
+
+        // What is no key, a temporary file of a write among it, and
+        // what is no file are not values.
+
+        let Ok(metadata) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+
+        if check_key(&key).is_err() || !metadata.is_file() {
+            continue;
+        }
+
+        let set = metadata
+            .modified()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_millis() as u64);
+        keys.push((key, set));
+    }
+
+    keys.sort();
+    Ok(keys)
+}
+
+/// Set the value of `key` in the file store kept in `directory`, which
+/// is made, readable by its owner alone, when it does not exist. The
+/// key and the value are checked here, for every caller. The value
+/// replaces the old one in one step, so a release that reads the key
+/// at the same moment gets the old value or the new one, never neither
+/// (issue 1243).
+pub fn set_value(directory: &Path, key: &str, value: &str) -> Result<(), ValueError> {
+    check_key(key)?;
+    let value = check_value(value)?;
+
+    let io = |path: &Path| {
+        let path = path.to_owned();
+        move |source| ValueError::Io { path, source }
+    };
+
+    std::fs::create_dir_all(directory).map_err(io(directory))?;
+    std::fs::set_permissions(
+        directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .map_err(io(directory))?;
+
+    let path = directory.join(key);
+    replace_file(&path, value, 0o600).map_err(io(&path))
+}
+
+/// Remove the value of `key` from the file store kept in `directory`.
+pub fn remove_value(directory: &Path, key: &str) -> Result<(), ValueError> {
+    check_key(key)?;
+    let path = directory.join(key);
+
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(ValueError::NotFound(key.to_owned()))
+        }
+        Err(source) => Err(ValueError::Io { path, source }),
+    }
+}
+
+/// Write `value` as the file `path` with the permissions `mode`, through
+/// a temporary file beside it that is renamed over it, so the file is
+/// never missing or half written. The temporary file's name starts with
+/// a `.`, which no key does.
+fn replace_file(path: &Path, value: &str, mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(value.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, path));
+
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+
+    written
+}
+
+/// Write a secret's value to a file only its owner can read, for
+/// delivery as a file (section 10.8).
+pub fn write_private(path: &Path, value: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     }
 
-    let _ = std::fs::remove_file(path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o400)
-        .open(path)?;
-    file.write_all(value.as_bytes())?;
-    Ok(())
+    replace_file(path, value, 0o400)
 }
 
 /// A directory of secrets delivered as files (section 10.8) for something
@@ -271,6 +481,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("db"), "hunter2\n").unwrap();
         let file = Store {
+            writable: false,
             name: "local".to_owned(),
             kind: Kind::File(dir.clone()),
         };
@@ -283,6 +494,7 @@ mod tests {
         assert!(file.resolve("../etc").await.is_err());
 
         let exec = Store {
+            writable: false,
             name: "cmd".to_owned(),
             kind: Kind::Exec {
                 command: vec![
@@ -299,6 +511,7 @@ mod tests {
 
         assert_eq!(exec.resolve("api").await.unwrap(), "value-api sh {key}");
         let failing = Store {
+            writable: false,
             name: "cmd".to_owned(),
             kind: Kind::Exec {
                 command: vec!["sh".to_owned(), "-c".to_owned(), "exit 3".to_owned()],
@@ -306,6 +519,121 @@ mod tests {
             },
         };
         assert!(failing.resolve("api").await.unwrap_err().contains("failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_stores_value_is_replaced_in_one_step_and_a_key_is_checked() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("muru-secret-values-{}", std::process::id()));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("outside"), "kept").unwrap();
+
+        // A value is written with the owner's permissions alone, and a
+        // second write replaces it leaving nothing else in the store.
+
+        set_value(&store, "shop.db", "one").unwrap();
+        set_value(&store, "shop.db", "two").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.join("shop.db")).unwrap(),
+            "two"
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&store.join("shop.db")), 0o600);
+        assert_eq!(mode(&store), 0o700);
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
+
+        // The old value stays until the new one is in place: the file
+        // is the same inode until the rename, never absent. A reader
+        // that has it open still reads the old value.
+
+        let mut reader = std::fs::File::open(store.join("shop.db")).unwrap();
+        set_value(&store, "shop.db", "three").unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut old).unwrap();
+        assert_eq!(old, "two");
+
+        // A key that is not one file of the store is refused by a write
+        // and by a removal alike, and nothing outside is touched.
+
+        for key in ["", "../outside", "a/b", ".hidden", ".."] {
+            assert!(matches!(
+                set_value(&store, key, "x"),
+                Err(ValueError::InvalidKey(_))
+            ));
+            assert!(matches!(
+                remove_value(&store, key),
+                Err(ValueError::InvalidKey(_))
+            ));
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("outside")).unwrap(),
+            "kept"
+        );
+
+        // Issue 1228: a value is text with the ends of lines after it
+        // removed, not empty and no longer than the limit, and what is
+        // refused leaves the old value.
+
+        set_value(&store, "shop.db", "four\r\n\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.join("shop.db")).unwrap(),
+            "four"
+        );
+        assert!(matches!(
+            set_value(&store, "shop.db", "\n"),
+            Err(ValueError::EmptyValue)
+        ));
+        assert!(matches!(
+            set_value(&store, "shop.db", &"x".repeat(MAX_VALUE + 1)),
+            Err(ValueError::TooLong(_))
+        ));
+        assert!(matches!(
+            set_value(&store, "shop.db", "a\0b"),
+            Err(ValueError::NotText)
+        ));
+        set_value(&store, "blog.db", &"x".repeat(MAX_VALUE)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.join("shop.db")).unwrap(),
+            "four"
+        );
+
+        // The listing is the keys with a value, never what is not one,
+        // and a store that was never written has none.
+
+        std::fs::create_dir(store.join("folder")).unwrap();
+        std::fs::write(store.join(".shop.db.1.2.tmp"), "left").unwrap();
+        let keys: Vec<String> = list_values(&store)
+            .unwrap()
+            .into_iter()
+            .map(|(key, set)| {
+                assert!(set > 0);
+                key
+            })
+            .collect();
+        assert_eq!(keys, ["blog.db", "shop.db"]);
+        assert!(list_values(&dir.join("absent")).unwrap().is_empty());
+        std::fs::remove_dir(store.join("folder")).unwrap();
+        std::fs::remove_file(store.join(".shop.db.1.2.tmp")).unwrap();
+        remove_value(&store, "blog.db").unwrap();
+
+        remove_value(&store, "shop.db").unwrap();
+        assert!(matches!(
+            remove_value(&store, "shop.db"),
+            Err(ValueError::NotFound(_))
+        ));
+
+        // A file delivered to a release is written the same way, for
+        // its owner to read only.
+
+        let delivered = dir.join("files").join("TOKEN");
+        write_private(&delivered, "a").unwrap();
+        write_private(&delivered, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&delivered).unwrap(), "b");
+        assert_eq!(mode(&delivered), 0o400);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

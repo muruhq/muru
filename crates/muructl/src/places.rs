@@ -471,6 +471,58 @@ pub fn var_uses(
     })
 }
 
+/// What a project's templates name of the application they are filled
+/// for (issue 1246), each one of `templates::App::NAMES`: in its `env`
+/// templates and command lines, those of its services and commands, and
+/// the values of its vars, declared and given.
+pub fn app_uses(
+    table: &muru_config::ToolMuru,
+    env: &BTreeMap<String, muru_config::EnvValue>,
+    given: &Given,
+) -> Vec<String> {
+    use muru_config::templates::app_in;
+
+    let of_value = |value: &muru_config::EnvValue| match value {
+        muru_config::EnvValue::Template(value) => app_in(&value.template),
+        _ => Vec::new(),
+    };
+
+    let declared = table.vars.values().filter_map(|var| var.default());
+    let set = given.vars.values().map(|var| var.value.as_str());
+
+    in_templates(table, env, &of_value, &|text| app_in(text))
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(declared.chain(set).flat_map(app_in))
+        .collect()
+}
+
+/// The application a run's or a container's templates are filled for
+/// (issue 1246): there are no deployments, so the deployment is the
+/// application's own name, the one a daemon gives an application that
+/// nothing else places.
+pub fn app(name: &str, release: &str, revision: Option<String>) -> muru_config::templates::App {
+    muru_config::templates::App {
+        name: name.to_owned(),
+        release: release.to_owned(),
+        revision: revision.unwrap_or_default(),
+        deployment: name.to_owned(),
+    }
+}
+
+/// What says that `${app:revision}` is empty, where a project's
+/// templates name it and no commit is known: `how` says what gives one.
+pub fn revision_unknown(how: &str) -> String {
+    format!("the revision is unknown, so ${{app:revision}} is empty: {how}")
+}
+
+/// What gives a development run its revision.
+pub const RUN_REVISION: &str = "the project is in no git checkout with a commit";
+
+/// What gives a container its revision.
+pub const SERVE_REVISION: &str =
+    "give the commit with --metadata commit=COMMIT or MURU_SERVE_METADATA_COMMIT";
+
 /// The one walk of a project's `env` tables and command lines for the
 /// names they refer to, places or vars: `of_value` gives those of an
 /// `env` value and `in_text` those of a text read as a template.
@@ -594,15 +646,15 @@ pub fn with_named(
 /// with the project's own place variables and what Muru sets, `set`, over
 /// it, as a daemon resolves a release's (issue 1055). What it starts
 /// from is `start`, the clean environment's base (issue 1052), or with
-/// none the environment muructl has. A secret is refused with `secret`,
-/// given the variable, since only a daemon resolves one.
+/// none the environment muructl has. A secret is what `secrets` binds
+/// its name to.
 pub fn env_values(
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
     start: Option<&[(String, String)]>,
     set: &[(String, String)],
-    secret: impl Fn(&str) -> String,
+    secrets: &crate::secret_bindings::Bindings,
 ) -> Result<Vec<(String, String)>, String> {
     // The environment is copied only for a template to refer to.
 
@@ -638,7 +690,7 @@ pub fn env_values(
         env,
         project,
         places,
-        &secret,
+        secrets,
     )?;
 
     muru_config::templates::resolve_over(
@@ -662,21 +714,24 @@ pub type EnvRead = (Vec<muru_controller::model::EnvSpec>, Vec<(String, String)>)
 /// uses (issue 1034): each variable as recorded, for the table's
 /// templates to be resolved from, and the value of each that is text or
 /// a place (`commands::values_without_stores`). `scope` says whose table
-/// it is, the project's own or a service's. A secret is refused with
-/// `secret`, given the variable.
+/// it is, the project's own or a service's. A secret is what `secrets`
+/// binds its name to.
 pub fn env_read(
     scope: muru_config::templates::Scope,
     env: &BTreeMap<String, muru_config::EnvValue>,
     project: &Path,
     places: &Places,
-    secret: &dyn Fn(&str) -> String,
+    secrets: &crate::secret_bindings::Bindings,
 ) -> Result<EnvRead, String> {
     let specs = env
         .iter()
         .map(|(name, value)| muru_controller::config::env_spec_from_table(scope, name, value))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let values = muru_controller::commands::values_without_stores(&specs, project, places, secret)?;
+    let values =
+        muru_controller::commands::values_without_stores(&specs, project, places, &|entry| {
+            secrets.deliver(entry)
+        })?;
 
     Ok((specs, values))
 }

@@ -635,6 +635,8 @@ pub struct Served {
     /// What the application's processes start from when the environment
     /// is clean (issue 1052); none when the run passes its own on.
     pub base: Option<Vec<(String, String)>>,
+    /// What the project's secrets are bound to (issue 1185).
+    pub secrets: std::sync::Arc<crate::secret_bindings::Bindings>,
 }
 
 impl Served {
@@ -671,13 +673,14 @@ impl RunState {
 
         crate::project_commands::Context {
             app: self.app.clone(),
+            places: self.places.clone().for_release(&release),
             release,
             project: self.project.clone(),
             python,
             pythonpath,
             env: self.served.env.clone(),
             base: self.served.base.clone(),
-            places: self.places.clone(),
+            secrets: std::sync::Arc::clone(&self.served.secrets),
         }
     }
 
@@ -2550,6 +2553,9 @@ impl Admin for Service {
         list_stored_sources(pb::ListStoredSourcesRequest) -> pb::ListStoredSourcesResponse, "muructl source stored";
         list_certificates(pb::ListCertificatesRequest) -> pb::ListCertificatesResponse, "muructl cert";
         put_certificate(pb::PutCertificateRequest) -> pb::PutCertificateResponse, "muructl cert";
+        set_secret(pb::SetSecretRequest) -> pb::Secret, "muructl secret";
+        remove_secret(pb::RemoveSecretRequest) -> pb::Secret, "muructl secret";
+        list_secrets(pb::ListSecretsRequest) -> pb::ListSecretsResponse, "muructl secret";
         remove_certificate(pb::RemoveCertificateRequest) -> pb::RemoveCertificateResponse, "muructl cert remove";
         prune_cache(pb::PruneCacheRequest) -> pb::RemoveCacheResponse, "muructl cache prune";
         clear_cache(pb::ClearCacheRequest) -> pb::RemoveCacheResponse, "muructl cache clear";

@@ -567,7 +567,7 @@ def runner(app: ASGIApp, loop: Loop, state: dict[str, Any]) -> Callable[[Any, An
 
     def run(scope: MutableMapping[str, Any], channel: Any) -> None:
         # The state is filled in place: a handoff to WSGI holds the same
-        # dictionary for environ["muru.state"].
+        # dictionary for environ["muru.asgi_state"].
 
         scope["state"].update(state)
         channel.started(event_loop.create_task(_serve(app, scope, channel)))

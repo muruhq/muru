@@ -615,8 +615,13 @@ impl Admin for Service {
         // full. A setting made here would be gone at their next apply,
         // with nothing failing until a release ran without it.
 
+        // ADR 0123: an application muructl deploy put in a deployment
+        // of its own has no file that states its table, unless the
+        // deploy read one, which the notice below then names.
+
         if let Some(deployment) = crate::deployments::stored(&self.handle.store)
             .get(&(crate::deployments::Kind::App, request.app.clone()))
+            && !self.handle.store.deployed(&request.app).unwrap_or(false)
         {
             return Err(Status::failed_precondition(format!(
                 "{app} belongs to the deployment {deployment}, whose files state its settings: \
@@ -631,6 +636,19 @@ impl Admin for Service {
         )
         .map_err(Status::invalid_argument)?;
 
+        // Section 4.14: the application's own classes, with their lists
+        // read as the daemon reads them, so that one that cannot be
+        // read refuses the change (issue 1244).
+
+        crate::clients::ClientPolicies::scoped(
+            given
+                .client_classes
+                .iter()
+                .map(|class| (class.clone(), std::path::PathBuf::from("/")))
+                .collect(),
+        )
+        .map_err(Status::invalid_argument)?;
+
         // A key both set and removed says two things at once.
 
         let set_keys: Vec<String> = given.lines().into_iter().map(|(key, _)| key).collect();
@@ -638,7 +656,7 @@ impl Admin for Service {
         if let Some(key) = request.unset.iter().find(|key| {
             set_keys
                 .iter()
-                .any(|set| set == *key || (key.as_str() == "env" && set.starts_with("env.")))
+                .any(|set| set == *key || set.starts_with(&format!("{key}.")))
         }) {
             return Err(Status::invalid_argument(format!(
                 "{key} is both set and removed"
@@ -670,10 +688,11 @@ impl Admin for Service {
             .map_err(internal)?
             .map_err(Status::invalid_argument)?;
 
-        // Section 4.6: the caps bound the releases that serve, so the
-        // edge is told now.
+        // Section 4.6: the caps bound the releases that serve, and
+        // section 4.14: so do the application's own client classes, so
+        // the edge is told now.
 
-        if settings.limits != before.limits {
+        if settings.limits != before.limits || settings.client_classes != before.client_classes {
             let (done, pushed) = oneshot::channel();
 
             self.handle
@@ -908,7 +927,8 @@ impl Admin for Service {
             ));
         }
 
-        let file = deploy_file(&request)
+        let owned = crate::deployments::placed(&self.handle.store);
+        let file = deploy_file(&request, &owned)
             .map_err(|refusals| Status::invalid_argument(refusals.join("\n")))?;
 
         let info = std::sync::Arc::clone(&self.handle.info);
@@ -917,6 +937,18 @@ impl Admin for Service {
             .await?
             .map_err(Status::invalid_argument)?;
 
+        // ADR 0123: the deployment the application belongs to, found
+        // before the file is applied, which records it.
+
+        let mut placing = self.placing(&request, file.as_ref());
+        let was_deployed = self.handle.store.deployed(&request.app).unwrap_or(false);
+        let classes = self.class_report(&request.app, &spec, file.as_ref());
+        placing.notes.extend(classes.replaced);
+        placing.warnings.extend(classes.warnings);
+        placing
+            .notes
+            .extend(crate::app_settings::secret_lines(&spec));
+
         // Issue 1200: what the file states of the application is written
         // first, so the release starts with the places and values it
         // binds.
@@ -924,6 +956,11 @@ impl Admin for Service {
         if let Some(file) = &file {
             self.apply_deploy_file(&request, file, &spec).await?;
         }
+
+        // Issue 1246: the release's templates name the deployment from
+        // its first start, before the placing is recorded.
+
+        let _placed = info.place([(request.app.clone(), placing.name.clone())]);
 
         let (created_tx, created_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
@@ -954,6 +991,9 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable("the daemon is stopping"))?
             .map_err(Status::invalid_argument)?;
 
+        self.record_placing(&request.app, &placing, file.is_some(), was_deployed)
+            .map_err(internal)?;
+
         // ADR 0082: an application applied files declare gets its
         // releases from them. A deploy on it works, for an emergency,
         // and its caller is told what the files will do with the release.
@@ -981,6 +1021,10 @@ impl Admin for Service {
 
             pb::Release {
                 notice,
+                deployment: placing.name.clone(),
+                deployment_origin: placing.phrase.clone(),
+                deploy_notes: placing.notes.clone(),
+                deploy_warnings: placing.warnings.clone(),
                 ..release_message(release, &self.handle)
             }
         };
@@ -1062,7 +1106,9 @@ impl Admin for Service {
         let downloads = provisioning.downloads_allowed();
         provisioning.isolation.no_downloads = true;
 
-        let file = match deploy_file(&request) {
+        let owned = crate::deployments::placed(store);
+
+        let file = match deploy_file(&request, &owned) {
             Ok(file) => file,
             Err(found) => {
                 refusals.extend(found);
@@ -1137,6 +1183,14 @@ impl Admin for Service {
 
         let after = after.as_ref();
 
+        // Issue 1246: the plan's templates name the deployment the
+        // deploy would place the application in.
+
+        let _placed = self.handle.info.place([(
+            request.app.clone(),
+            self.placing(&request, file.as_ref()).name,
+        )]);
+
         // Section 13.6: whether the release's memory fits the node's
         // budget, with the retained releases making way.
 
@@ -1191,7 +1245,28 @@ impl Admin for Service {
             }
         }
 
+        let mut placing = self.placing(&request, file.as_ref());
+
+        if let Some(spec) = &spec {
+            let classes = self.class_report(&request.app, spec, file.as_ref());
+            placing.notes.extend(classes.defined);
+            placing.notes.extend(classes.replaced);
+            placing.warnings.extend(classes.warnings);
+
+            // Issue 1246: a revision the templates name and the
+            // deploy would not record.
+
+            placing.notes.extend(crate::places::revision_note(spec));
+            placing
+                .notes
+                .extend(crate::app_settings::secret_lines(spec));
+        }
+
         Ok(Response::new(pb::DeployPlan {
+            deployment: placing.name,
+            deployment_origin: placing.phrase,
+            notes: placing.notes,
+            warnings: placing.warnings,
             planned_source,
             source_notes: Vec::new(),
             deploy_file: file.map(|file| file.path).unwrap_or_default(),
@@ -2559,6 +2634,99 @@ impl Admin for Service {
         Ok(Response::new(answer))
     }
 
+    async fn set_secret(
+        &self,
+        request: Request<pb::SetSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::set_secret_request::Target;
+
+        let request = request.into_inner();
+
+        let target = match request.target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::set(&state, &provisioning, &target, &request.value)
+        })
+        .await
+        .map_err(internal)??;
+
+        // Section 11.5: the change is an event that names the store and
+        // the key, and never the value.
+
+        self.handle.events.emit(
+            "secret.set",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was set", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn remove_secret(
+        &self,
+        request: Request<pb::RemoveSecretRequest>,
+    ) -> Result<Response<pb::Secret>, Status> {
+        use pb::remove_secret_request::Target;
+
+        let target = match request.into_inner().target {
+            Some(Target::Stored(stored)) => crate::secret_admin::Target::of(Some(stored), None),
+            Some(Target::Named(named)) => crate::secret_admin::Target::of(None, Some(named)),
+            None => crate::secret_admin::Target::of(None, None),
+        }?;
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let (found, answer) = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::remove(&state, &provisioning, &target)
+        })
+        .await
+        .map_err(internal)??;
+
+        self.handle.events.emit(
+            "secret.removed",
+            &found.store.name,
+            "notice",
+            &format!("the secret {} was removed", found.label()),
+        );
+
+        Ok(Response::new(answer))
+    }
+
+    async fn list_secrets(
+        &self,
+        request: Request<pb::ListSecretsRequest>,
+    ) -> Result<Response<pb::ListSecretsResponse>, Status> {
+        use pb::list_secrets_request::Scope;
+
+        let scope = match request.into_inner().scope {
+            Some(Scope::Store(store)) => crate::secret_admin::Scope::Store(store),
+            Some(Scope::App(app)) => crate::secret_admin::Scope::App(app),
+            None => {
+                return Err(Status::invalid_argument("name a store or an application"));
+            }
+        };
+
+        let state = Arc::clone(&self.handle.store);
+        let provisioning = self.handle.info.provisioning.clone();
+
+        let secrets = tokio::task::spawn_blocking(move || {
+            crate::secret_admin::list(&state, &provisioning, &scope)
+        })
+        .await
+        .map_err(internal)??;
+
+        Ok(Response::new(pb::ListSecretsResponse { secrets }))
+    }
+
     async fn list_certificates(
         &self,
         _: Request<pb::ListCertificatesRequest>,
@@ -3748,10 +3916,12 @@ impl Admin for Service {
                         .map(|tls| tls.shown().to_owned())
                         .unwrap_or_default(),
                     canonical: host.canonical.unwrap_or_default(),
-                    https_redirect: host.https_redirect,
+                    https_redirect: host.https_redirect.is_on(),
+                    https_redirect_permanent: host.https_redirect.is_permanent(),
                     use_canonical_name: host.use_canonical_name,
                     default: host.default,
-                    canonical_redirect: host.canonical_redirect,
+                    canonical_redirect: host.canonical_redirect.is_on(),
+                    canonical_redirect_permanent: host.canonical_redirect.is_permanent(),
                     max_body_size: cap_text(host.limits.as_ref(), "max_body_size"),
                     timeouts: timeouts_map(host.limits.as_ref()),
                     access_log: host.access_log.unwrap_or_default(),
@@ -3946,6 +4116,8 @@ impl Admin for Service {
                         (Some(mode), _) => mode.clone(),
                         (None, _) => String::new(),
                     },
+                    chunked_body: route.chunked_body.clone().unwrap_or_default(),
+                    request_encoding: route.request_encoding.clone().unwrap_or_default(),
                     max_body_size: cap_text(route.limits.as_ref(), "max_body_size"),
                     timeouts: timeouts_map(route.limits.as_ref()),
                     compression: compression_note(route.compression.as_ref()),
@@ -3980,15 +4152,21 @@ impl Admin for Service {
     ) -> Result<Response<pb::ConfigReport>, Status> {
         let request = request.into_inner();
 
-        let declared = match declared_by(&request.document, &request.documents) {
+        let declared = match declared_by(
+            &request.document,
+            &request.documents,
+            &request.document_files,
+            &crate::deployments::placed(&self.handle.store),
+        ) {
             Ok(declared) => declared,
             Err(error) => return Ok(Response::new(parse_failure(error))),
         };
 
-        let prune = match (request.prune, request.prune_all) {
-            (_, true) => crate::deployments::Prune::All,
-            (true, false) => crate::deployments::Prune::Files,
-            (false, false) => crate::deployments::Prune::No,
+        let prune = match (request.prune, request.prune_all, request.prune_default) {
+            (_, true, _) => crate::deployments::Prune::All,
+            (true, false, true) => crate::deployments::Prune::Default,
+            (true, false, false) => crate::deployments::Prune::Files,
+            (false, false, _) => crate::deployments::Prune::No,
         };
 
         // Section 10.10: an apply waits for the one under way to end, and
@@ -4052,6 +4230,25 @@ impl Admin for Service {
 
         let mut report = report_message(&plan);
 
+        // ADR 0123: the deployment of each file and where it came from.
+        // A dry run says it of every file; an apply of a file whose
+        // application is given a deployment of its own name by it.
+
+        let several = declared.filed.len() > 1;
+
+        for (index, filed) in declared.filed.iter().enumerate() {
+            let chosen = matches!(filed.origin, crate::deployments::Origin::Automatic(_));
+
+            if request.dry_run || chosen {
+                let line = if several && !filed.path.is_empty() {
+                    format!("{}: {}", filed.path, filed.line())
+                } else {
+                    filed.line()
+                };
+                report.notes.insert(index.min(report.notes.len()), line);
+            }
+        }
+
         if waited {
             report
                 .notes
@@ -4076,6 +4273,19 @@ impl Admin for Service {
 
         if request.dry_run {
             report.notes.extend(self.deploy_notes(&plan, &deploying));
+
+            // Issue 1246: a release whose templates name a revision it
+            // does not have says so before it is made.
+
+            report.notes.extend(
+                plan.changes
+                    .iter()
+                    .filter_map(|change| match &change.action {
+                        Action::Deploy { app, id, spec, .. } => crate::places::revision_note(spec)
+                            .map(|note| format!("{app}@{id}: {note}")),
+                        _ => None,
+                    }),
+            );
         }
 
         if !request.dry_run && plan.errors.is_empty() {
@@ -4177,7 +4387,12 @@ impl Admin for Service {
     ) -> Result<Response<pb::ConfigReport>, Status> {
         let request = request.into_inner();
 
-        let declared = match declared_by(&request.document, &request.documents) {
+        let declared = match declared_by(
+            &request.document,
+            &request.documents,
+            &request.document_files,
+            &crate::deployments::placed(&self.handle.store),
+        ) {
             Ok(declared) => declared,
             Err(error) => return Ok(Response::new(parse_failure(error))),
         };
@@ -4195,7 +4410,7 @@ impl Admin for Service {
         let mut plan = config::plan_declared(
             &self.handle.store,
             &declared,
-            crate::deployments::Prune::Files,
+            crate::deployments::Prune::Default,
             false,
             &defined,
             &self.handle.info.provisioning,
@@ -4322,7 +4537,10 @@ struct DeployFile {
 /// The file a deploy request carries, checked for what a deploy does not
 /// read; none when it carries no file, and the refusals when the file
 /// cannot be taken.
-fn deploy_file(request: &pb::DeployRequest) -> Result<Option<DeployFile>, Vec<String>> {
+fn deploy_file(
+    request: &pb::DeployRequest,
+    owned: &crate::deployments::Owners,
+) -> Result<Option<DeployFile>, Vec<String>> {
     if request.deploy_file.is_empty() {
         return Ok(None);
     }
@@ -4347,7 +4565,7 @@ fn deploy_file(request: &pb::DeployRequest) -> Result<Option<DeployFile>, Vec<St
     let table = document.app.entry(request.app.clone()).or_default();
     let settings = crate::app_settings::AppSettings::from_table(table)
         .map_err(|error| vec![format!("{path}: [app.{}]: {error}", request.app)])?;
-    let declared = crate::deployments::fold(vec![document])
+    let declared = crate::deployments::fold(vec![(document, String::new())], owned)
         .map_err(|error| vec![format!("{path}: {error}")])?;
 
     Ok(Some(DeployFile {
@@ -4358,6 +4576,76 @@ fn deploy_file(request: &pb::DeployRequest) -> Result<Option<DeployFile>, Vec<St
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
         path,
     }))
+}
+
+/// Where a deploy puts its application (ADR 0123), and what it says of
+/// it.
+struct Placing {
+    /// The deployment.
+    name: String,
+    /// How it was chosen.
+    origin: crate::deployments::Origin,
+    /// The same as a phrase, for the deploy's output.
+    phrase: String,
+    /// What else happens: the application moving out of `default`.
+    notes: Vec<String>,
+    /// What the deploy warns of: a serving release from another
+    /// directory.
+    warnings: Vec<String>,
+}
+
+/// The names of the node's client classes (section 4.14): the daemon's
+/// file's and the applied files'.
+fn node_classes(handle: &Handle) -> Vec<String> {
+    let mut names = handle
+        .info
+        .defined
+        .read()
+        .expect("defined names poisoned")
+        .client_classes
+        .clone();
+    names.extend(
+        handle
+            .store
+            .client_classes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, class)| class.name),
+    );
+    names
+}
+
+/// The application's own client classes that apply to a release's
+/// requests now (ADR 0123), in the order they are tried, each with
+/// where it is defined.
+fn own_classes(release: &Release, handle: &Handle) -> Vec<String> {
+    let own = handle
+        .store
+        .app(&release.app)
+        .map(|app| app.settings.client_classes)
+        .unwrap_or_default();
+
+    crate::clients::of_app(
+        &release.app,
+        &own,
+        &release.spec.client_classes,
+        &release.spec.source,
+        &node_classes(handle),
+    )
+    .sources
+    .into_iter()
+    .map(|(name, by)| format!("{name} ({by})"))
+    .collect()
+}
+
+/// What a deploy says of its application's client classes (ADR 0123).
+struct ClassReport {
+    /// Each class that stands, with the level that defines it.
+    defined: Vec<String>,
+    /// Each definition a level above replaces.
+    replaced: Vec<String>,
+    /// Each class a group or a requests rule names that nothing defines.
+    warnings: Vec<String>,
 }
 
 /// A planned change as one line, as a deploy's dry run lists what its
@@ -4480,6 +4768,16 @@ impl Service {
                 &layer,
             )?;
 
+            // Issue 1228: a key that is bound and has no value refuses
+            // the deploy and its dry run, where it once failed the
+            // release at its start. Every such secret is named.
+
+            let unset = crate::app_settings::unset_secrets(&spec, &provisioning.secret_stores());
+
+            if !unset.is_empty() {
+                return Err(unset.join("\n"));
+            }
+
             // Issue 1009: a node may run no services of a project.
 
             config::refuse_project_services(defined.services, &spec.services)
@@ -4488,6 +4786,176 @@ impl Service {
         })
         .await
         .map_err(|error| Status::internal(error.to_string()))
+    }
+
+    /// The names of the node's client classes (section 4.14): the
+    /// daemon's file's and the applied files'.
+    fn node_classes(&self) -> Vec<String> {
+        node_classes(&self.handle)
+    }
+
+    /// What a deploy says of its application's client classes (ADR
+    /// 0123, issue 1172): a note for each definition a level above
+    /// replaces, with a line for each class and where it is defined,
+    /// and a warning for each class a group or a requests rule names
+    /// that no level defines. The application's own are those the
+    /// deploy's file states, when it reads one, else those recorded.
+    fn class_report(
+        &self,
+        app: &str,
+        spec: &ReleaseSpec,
+        file: Option<&DeployFile>,
+    ) -> ClassReport {
+        let node = self.node_classes();
+
+        let own = match file {
+            Some(file) => file.settings.client_classes.clone(),
+            None => self
+                .handle
+                .store
+                .app(app)
+                .map(|app| app.settings.client_classes)
+                .unwrap_or_default(),
+        };
+
+        let layered = crate::clients::of_app(app, &own, &spec.client_classes, &spec.source, &node);
+        let groups: Vec<(String, Vec<String>)> = spec
+            .groups
+            .iter()
+            .map(|group| (group.name.clone(), group.client_class.clone()))
+            .collect();
+        let warnings = crate::clients::undefined(&groups, &spec.requests, &|class| {
+            node.iter().any(|name| name == class) || layered.names().any(|name| name == class)
+        });
+
+        ClassReport {
+            defined: layered
+                .sources
+                .iter()
+                .map(|(name, by)| format!("client class {name} of {app}: defined by {by}"))
+                .collect(),
+            replaced: layered.replaced,
+            warnings,
+        }
+    }
+
+    /// The deployment a deploy puts its application in (ADR 0123, issue
+    /// 1223): the one its file's key names; with no key the named
+    /// deployment that owns the application already, else one of the
+    /// application's name. With it, the note for an application that
+    /// leaves `default`, and the warning for a serving release that came
+    /// from another directory than this deploy's.
+    fn placing(&self, request: &pb::DeployRequest, file: Option<&DeployFile>) -> Placing {
+        use crate::deployments::{DEFAULT, Kind, Origin};
+
+        let store = &self.handle.store;
+        let owned = crate::deployments::stored(store);
+        let app = &request.app;
+
+        let (name, origin) = match file.and_then(|file| file.declared.filed.first()) {
+            Some(filed) => (filed.name.clone(), filed.origin.clone()),
+            None => crate::deployments::automatic(app, &crate::deployments::placed(store)),
+        };
+
+        let phrase = match (&origin, file) {
+            (Origin::Key, Some(file)) => format!("the deployment key of {}", file.label),
+            (Origin::Automatic(_), _) => "automatic: the application's name".to_owned(),
+            (Origin::Kept(_), _) if name == DEFAULT => {
+                "kept: an applied file declares it".to_owned()
+            }
+            (Origin::Kept(_), _) if name == *app => "kept".to_owned(),
+            (Origin::Kept(_), _) => format!("kept: {name} declares it"),
+            _ => String::new(),
+        };
+
+        let mut notes = Vec::new();
+        let record = store.app(app).ok();
+
+        if record.is_some() && name != DEFAULT && !owned.contains_key(&(Kind::App, app.clone())) {
+            notes.push(format!(
+                "app {app} moves from the deployment default to {name}"
+            ));
+        }
+
+        // The directory the source was read or packed from, for this
+        // deploy and for the release that serves: a snapshot is compared
+        // by where it came from, not where it is stored.
+
+        let packed_from = |digest: &str| {
+            self.sources()
+                .ok()
+                .and_then(|sources| sources.held(app, digest))
+                .map(|held| held.record.packed_from)
+                .unwrap_or_default()
+        };
+
+        let here = if !request.packed_from.is_empty() {
+            request.packed_from.clone()
+        } else if !request.source.is_empty() {
+            request.source.clone()
+        } else {
+            packed_from(&request.stored_source)
+        };
+
+        let serving = record
+            .and_then(|record| record.current)
+            .and_then(|id| store.release(app, &id).ok());
+        let mut warnings = Vec::new();
+
+        if let Some(serving) = serving {
+            let there = match &serving.spec.stored {
+                Some(digest) => packed_from(digest),
+                None => serving.spec.source.display().to_string(),
+            };
+
+            if !here.is_empty() && !there.is_empty() && here != there {
+                warnings.push(format!(
+                    "{app}'s serving release {} came from {there}; this deploy is from {here}, \
+                     and makes a release of the same application",
+                    serving.id
+                ));
+            }
+        }
+
+        Placing {
+            name,
+            origin,
+            phrase,
+            notes,
+            warnings,
+        }
+    }
+
+    /// Record where a deploy put its application: the deployment, which
+    /// the file's apply has recorded already when the deploy read one,
+    /// and whether the deploy chose it, which no applied file's table
+    /// then stands behind.
+    fn record_placing(
+        &self,
+        app: &str,
+        placing: &Placing,
+        file: bool,
+        was_deployed: bool,
+    ) -> Result<(), crate::store::StoreError> {
+        use crate::deployments::{DEFAULT, Kind, Origin};
+
+        let store = &self.handle.store;
+
+        match &placing.origin {
+            Origin::Automatic(_) | Origin::Key => {
+                if !file {
+                    let owners = crate::deployments::Owners::from([(
+                        (Kind::App, app.to_owned()),
+                        placing.name.clone(),
+                    )]);
+                    store.set_owners(&owners, &BTreeMap::new())?;
+                }
+
+                store.mark_deployed(app, placing.name != DEFAULT)
+            }
+            Origin::Kept(_) if file && was_deployed => store.mark_deployed(app, true),
+            _ => Ok(()),
+        }
     }
 
     /// The plan of a deploy's file (issue 1200): what an apply of the
@@ -4546,7 +5014,9 @@ impl Service {
         // With nothing to change, the deployment is still recorded.
 
         if plan.changes.is_empty() {
-            store.set_owners(&plan.owners).map_err(internal)?;
+            store
+                .set_owners(&plan.owners, &plan.files)
+                .map_err(internal)?;
         } else {
             let mut report = report_message(&plan);
             let service = Service {
@@ -4926,6 +5396,17 @@ impl Service {
         deploying: &Deploying,
         tls: bool,
     ) {
+        // Issue 1246: the releases' templates name the deployment the
+        // files place each application in, which is recorded once the
+        // apply is committed.
+
+        let placed = plan
+            .owners
+            .iter()
+            .filter(|((kind, _), _)| *kind == Kind::App)
+            .map(|((_, app), deployment)| (app.clone(), deployment.clone()));
+        let _placed = self.handle.info.place(placed);
+
         if let Err(error) = self.start_releases(plan, report, &mut prepared).await {
             self.undo(report, prepared, error).await;
             return;
@@ -4941,7 +5422,13 @@ impl Service {
 
         // ADR 0080: who owns what the files declared.
 
-        if let Err(error) = self.handle.store.set_owners(&plan.owners) {
+        for (kind, app) in plan.owners.keys() {
+            if *kind == Kind::App {
+                let _ = self.handle.store.mark_deployed(app, false);
+            }
+        }
+
+        if let Err(error) = self.handle.store.set_owners(&plan.owners, &plan.files) {
             tracing::warn!(%error, "recording the deployments of what was applied failed");
         }
 
@@ -5724,6 +6211,8 @@ struct Planned {
 fn declared_by(
     document: &str,
     documents: &[String],
+    files: &[String],
+    owned: &crate::deployments::Owners,
 ) -> Result<crate::deployments::Declared, String> {
     let texts: Vec<&str> = if documents.is_empty() {
         vec![document]
@@ -5732,10 +6221,14 @@ fn declared_by(
     };
     let parsed = texts
         .into_iter()
-        .map(muru_config::Document::parse)
+        .enumerate()
+        .map(|(index, text)| {
+            let file = files.get(index).cloned().unwrap_or_default();
+            muru_config::Document::parse(text).map(|document| (document, file))
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
-    crate::deployments::fold(parsed)
+    crate::deployments::fold(parsed, owned)
 }
 
 fn parse_failure(error: String) -> pb::ConfigReport {
@@ -6348,6 +6841,7 @@ fn planned_templates(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -6419,6 +6913,7 @@ fn planned_commands(
     let places = crate::places::release_places_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -6809,6 +7304,7 @@ fn release_listing_of(
     crate::places::release_listing_of(
         &handle.info.locations.state.path,
         planned_record(app, handle, record),
+        &handle.info.deployment_of(&handle.store, app),
         &handle.info.shared.read().expect("shared poisoned"),
         app,
         id,
@@ -6971,6 +7467,13 @@ fn release_message(release: Release, handle: &Handle) -> pb::Release {
     });
 
     pb::Release {
+        deployment: String::new(),
+        deployment_origin: String::new(),
+        deploy_notes: Vec::new(),
+        deploy_warnings: Vec::new(),
+        client_classes: own_classes(&release, handle),
+        secrets: crate::app_settings::secret_lines(&release.spec),
+        revision_note: crate::places::revision_note(&release.spec).unwrap_or_default(),
         stored_source,
         restart: server_restart.or_else(|| live.restart.as_ref().map(restart_status)),
         max_surge,

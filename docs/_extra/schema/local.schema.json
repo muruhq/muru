@@ -80,6 +80,85 @@
       },
       "type": "object"
     },
+    "ClientClass": {
+      "additionalProperties": false,
+      "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
+      "properties": {
+        "address_list": {
+          "description": "A file of addresses and networks, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "addresses": {
+          "description": "Client addresses and networks, such as 203.0.113.0/24.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cookies": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Cookies by name, each value matched by a regular expression.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers by name, each value matched by a regular expression: a CDN's verdict, say.",
+          "type": "object"
+        },
+        "ja4": {
+          "description": "JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ja4_list": {
+          "description": "A file of JA4 fingerprints, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The class's name, as logs, metrics, rate limits and applications see it.",
+          "type": "string"
+        },
+        "user_agent": {
+          "description": "User-Agent substrings, compared without regard to case.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "user_agent_list": {
+          "description": "A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes.",
+          "type": "string"
+        },
+        "user_agent_regex": {
+          "description": "Regular expressions matched against the User-Agent header.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verify": {
+          "description": "`dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match.",
+          "type": "string"
+        },
+        "verify_domains": {
+          "description": "The domains a verified name must be, or end in.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "Create": {
       "description": "Whether Muru makes a named place's directory when it is missing.",
       "oneOf": [
@@ -343,8 +422,23 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "SecretBinding": {
+      "additionalProperties": false,
+      "description": "Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.",
+      "properties": {
+        "env": {
+          "description": "The environment variable whose value is the secret's.",
+          "type": "string"
+        },
+        "file": {
+          "description": "The file whose contents are the secret's. A relative path is taken from the directory of the file that names it.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -431,6 +525,13 @@
       "$ref": "#/$defs/LocalBuild",
       "description": "When `muructl run` builds the environment."
     },
+    "client_class": {
+      "description": "Client classes for this machine's runs: rules tried, before the project's `[[tool.muru.client_class]]`, for each request. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes.",
+      "items": {
+        "$ref": "#/$defs/ClientClass"
+      },
+      "type": "array"
+    },
     "import_report": {
       "description": "The import report for this machine's runs, in place of the project's `import_report`.",
       "type": "boolean"
@@ -460,6 +561,13 @@
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, over `[tool.muru.run]`."
+    },
+    "secrets": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SecretBinding"
+      },
+      "description": "Where the secrets the project names come from on this machine, by the secret's name: `{ env = \"VARIABLE\" }` for another variable's value, or `{ file = \"PATH\" }` for a file's contents. A secret with no entry is the variable of its own name in the environment the run gives the application.",
+      "type": "object"
     },
     "static": {
       "description": "Directories of files this machine's runs serve, each in place of the project's entry with the same path prefix, or added to them. A `dir` may be an absolute path.",

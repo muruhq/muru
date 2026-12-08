@@ -45,11 +45,18 @@ upstream = 'reports'
 The request reaches the upstream re-serialised: the client's headers,
 less hop-by-hop ones, names with underscores and `X-Muru-*` headers, with
 `Host` as the client sent it, `X-Forwarded-For`, `X-Forwarded-Proto`,
-`X-Forwarded-Host`, `X-Real-IP` and `X-Request-ID` added. A body without
-a declared length is read in full first and sent with a `Content-Length`;
-a declared length is streamed. A message carrying both `Content-Length`
-and `Transfer-Encoding` is read by its `Transfer-Encoding` and re-framed,
-and an invalid `Content-Length` is refused with 400 before routing. The
+`X-Forwarded-Host`, `X-Real-IP` and `X-Request-ID` added. The body
+streams to the server as it arrives: with its `Content-Length` when the
+client sent one, and chunked when it did not (as HTTP/2 data with no
+length to an `h2c` or `h2` server), so the server decides whether it
+takes a body without a length. Such a body is counted against
+`max_body_size` on the way and answered 413 `body_too_large` when it
+passes it, and a client that stops sending for the body idle timeout is
+answered 408 `client_timeout`. A body with a `Content-Encoding` is
+passed on as it was sent, for the server to decode. A message carrying both `Content-Length`
+and `Transfer-Encoding` is read by its `Transfer-Encoding` and sent on
+chunked, and an invalid `Content-Length` is refused with 400 before
+routing. The
 path arrives as the client sent it, prefix included, unless the route
 strips part of it with `strip_prefix`: then the upstream is sent the
 rest of the path and the stripped part in `X-Forwarded-Prefix`, after
@@ -91,9 +98,8 @@ answers at all the response is 502 `upstream_failed` too.
 Connections are kept between requests for 60 seconds, or a second less
 than the server's `Keep-Alive: timeout` when it sends one. A server may
 still close a kept connection just as a request goes out on it. A GET,
-HEAD, OPTIONS, TRACE, PUT or DELETE request whose body is empty, or held
-whole because it had no declared length, is then sent once more on a new
-connection to the same address, and is marked `retried` in the access log
+HEAD, OPTIONS, TRACE, PUT or DELETE request whose body is empty is then
+sent once more on a new connection to the same address, and is marked `retried` in the access log
 and counted in `muru_request_retries_total`. Any other request is
 answered 502 `upstream_failed`.
 
@@ -180,8 +186,9 @@ traffic = { split = { 'upstream:legacy' = 90 }, sticky = true }
 
 An upstream can be the handler of an [authentication
 sub-request](auth-subrequests.md), and an upstream route can be guarded
-by one. The handler sees the original request in the `X-Original-Method`,
-`X-Original-URI` and `X-Original-Host` headers:
+by one. An upstream handler sees the client's request in the
+`X-Original-Method`, `X-Original-URI` (the path and query) and
+`X-Original-Host` headers, which a client can never supply:
 
 ```toml
 [[route]]

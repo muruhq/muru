@@ -349,5 +349,6 @@ later one's import.
 
 - **Keep credentials out of the settings.** Settings are configuration
   that exports and dry runs show. A licence key or a token goes in
-  `[tool.muru.env]`, as a [secret reference](secrets.md#references)
-  under the daemon, and the module reads it from the environment.
+  `[tool.muru.env]` as a [secret the project
+  names](secrets.md#naming-a-secret), and the module reads it from the
+  environment.

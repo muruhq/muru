@@ -53,6 +53,37 @@ struct Rule {
     empty_list: bool,
 }
 
+/// One application's own rules (ADR 0123), which its requests are tried
+/// against after the node's rules left them `default`. The rules can be
+/// replaced while the application serves, when a list file changes.
+#[derive(Debug, Default)]
+pub struct Scoped {
+    rules: std::sync::RwLock<Arc<Classifier>>,
+}
+
+impl Scoped {
+    /// The rules of `messages`, in order.
+    pub fn new(messages: &[pb::ClientClass]) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            rules: std::sync::RwLock::new(Arc::new(Classifier::from_messages(messages)?)),
+        }))
+    }
+
+    /// Put the rules of `messages` in place of those held; a rule that
+    /// cannot be read leaves them as they were.
+    pub fn replace(&self, messages: &[pb::ClientClass]) -> Result<(), String> {
+        let rules = Arc::new(Classifier::from_messages(messages)?);
+        *self.rules.write().expect("classes poisoned") = rules;
+        Ok(())
+    }
+
+    /// The rules in force now; none when the application has no rule.
+    pub fn current(&self) -> Option<Arc<Classifier>> {
+        let rules = self.rules.read().expect("classes poisoned");
+        (!rules.rules.is_empty()).then(|| Arc::clone(&rules))
+    }
+}
+
 impl Classifier {
     /// The rules a snapshot carries.
     pub fn from_messages(messages: &[pb::ClientClass]) -> Result<Self, String> {

@@ -377,7 +377,7 @@
           "type": "string"
         },
         "path": {
-          "description": "An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.",
+          "description": "An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`.",
           "type": "string"
         },
         "template": {
@@ -1014,6 +1014,25 @@
       ],
       "description": "One key part or several."
     },
+    "SecretDefault": {
+      "additionalProperties": false,
+      "description": "The `[secrets.default]` table of the daemon's file: where a secret an application names is found when nothing binds it.",
+      "properties": {
+        "key": {
+          "description": "The key in the store, a template in which `${app:name}` is the application's name, `${secret:name}` the secret's and `$$` a `$`: `${app:name}/${secret:name}` is `shop/db_password`. It must hold `${secret:name}`.",
+          "type": "string"
+        },
+        "store": {
+          "description": "The store, one of `[secrets.store.NAME]`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "store",
+        "key"
+      ],
+      "type": "object"
+    },
     "SecretStore": {
       "additionalProperties": false,
       "description": "One `[secrets.store.NAME]` table.",
@@ -1039,6 +1058,11 @@
           "default": "5s",
           "description": "For an exec store, how long the command may take.",
           "type": "string"
+        },
+        "writable": {
+          "default": false,
+          "description": "For a file store, whether the daemon sets and removes its values for the clients of the Admin API, `muructl secret` among them. A store whose directory something else writes leaves it off.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -1047,6 +1071,10 @@
       "additionalProperties": false,
       "description": "The `[secrets]` table of the daemon's file.",
       "properties": {
+        "default": {
+          "$ref": "#/$defs/SecretDefault",
+          "description": "Where a secret an application names is found when neither its table nor a flag binds it: a store and a key template. Without it, every secret an application names needs a binding."
+        },
         "store": {
           "additionalProperties": {
             "$ref": "#/$defs/SecretStore"
@@ -1251,7 +1279,7 @@
       "additionalProperties": {
         "type": "string"
       },
-      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
+      "description": "Named values every application on the node may use, by name, from the daemon's own file: text in which `${var:NAME}` is another value of the table, `${place:NAME}` the absolute path of a place of the `[places]` table, `${app:NAME}` the application that uses the value, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. An application's own `[app.NAME.vars]` replaces one of the same name.",
       "type": "object"
     }
   },

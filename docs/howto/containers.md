@@ -465,6 +465,7 @@ The file is read only when the flag or the variable names it, over
 | `[serve.limits]` | The operator's [caps](timeouts.md#the-operators-caps) on what the application asks for a request: `max_body_size`, `queue_timeout`, `request_deadline`, `body_idle_timeout`, `response_idle_timeout` and `websocket_max_message_size` |
 | `[places]`, `[vars]` | Where the project's [named places](places.md) are and what its [named values](environment.md#named-values) are, by name, over `[tool.muru.serve.places]` and `[tool.muru.serve.vars]`. A place may be an absolute path |
 | `[[static]]` | Static entries with every key of [`[[tool.muru.static]]`](static-files.md), each in place of the project's entry with the same path prefix, or added. A `dir` may be an absolute path |
+| `[[client_class]]` | [Client classes](client-classes.md#under-muructl-serve), tried before the project's own, each in place of a class of the same name below it. Those of the serve file come before those of `muru.serve.toml`. A list file is taken from the directory of the file that names it and read again when it changes |
 | `[[instrumentation]]` | [Instrumentation modules](instrumentation.md), which come before the project's |
 | `tracing`, `lazy_imports`, `import_report` | Each in place of the project's |
 
@@ -522,6 +523,24 @@ module with underscores as hyphens. `--name`, or
 `MURU_SERVE_NAME`, sets it. `muructl status`, the `app` label on the
 [metrics](metrics.md) and the `app` field of the logs use it, and
 `muructl run` names an application the same way.
+
+A [template](environment.md#the-application-in-a-template) of the
+project refers to the application as `${app:name}`, and to the commit
+the image was built from as `${app:revision}`. `muructl serve` takes
+the commit from `--metadata commit=COMMIT` or the
+`MURU_SERVE_METADATA_COMMIT` variable, which an image build sets:
+
+```dockerfile
+ARG COMMIT
+ENV MURU_SERVE_METADATA_COMMIT=$COMMIT
+```
+
+```
+docker build --build-arg COMMIT="$(git rev-parse HEAD)" -t registry.example.com/shop .
+```
+
+With neither, `${app:revision}` is empty, and the start says so when a
+template names it.
 
 ## Container limits
 
@@ -792,6 +811,11 @@ paths = ["/reports"]
 mounts = ["reports"]
 processes = 1
 ```
+
+Its [client classes](client-classes.md#where-classes-are-defined)
+apply too: a group or a `requests` rule matches the classes the
+project's `[[tool.muru.client_class]]` rules define, and those of
+`muru.serve.toml` and the serve file.
 
 Its [`requests` rules](request-settings.md) apply too: body sizes,
 timeouts, compression and response headers for some paths, and
@@ -1107,6 +1131,48 @@ not set, and says which.
 bound, and says which. The directory must be there at start unless the
 place says [`create`](places.md#making-the-directory). The application
 reads `MURU_PLACE_DATASETS`, and so does a command run in the image.
+
+## Secrets
+
+A [secret](secrets.md) the project names is the container's variable
+of the same name: `DB_PASSWORD` for `DB_PASSWORD = { secret =
+"db_password" }`. A Kubernetes Secret given as a variable needs nothing
+more:
+
+```yaml
+env:
+  - name: DB_PASSWORD
+    valueFrom:
+      secretKeyRef: { name: shop, key: db-password }
+```
+
+A Secret mounted as a file is bound in `muru.serve.toml`, in the image,
+or in the serve file:
+
+```toml
+# muru.serve.toml
+[secrets]
+api_key = { file = "/run/secrets/shop/api-key" }
+```
+
+```yaml
+volumeMounts:
+  - name: shop-secrets
+    mountPath: /run/secrets/shop
+    readOnly: true
+```
+
+For `API_KEY = { secret = "api_key", as = "file" }` the application is
+given `API_KEY_FILE=/run/secrets/shop/api-key`; without `as = "file"`
+it is given the file's contents as `API_KEY`. `--secret
+NAME=file:PATH`, `--secret NAME=env:VARIABLE` and a
+`MURU_SERVE_SECRET_NAME` variable bind a name over the files.
+
+`muructl serve` says where each value comes from as it starts, and does
+not start while a secret has none. [Configuration](../how-it-works/configuration.md#the-layers-in-each-mode)
+shows how the image's `muru.serve.toml`, the serve file and the
+project's settings are laid over each other. The values reach the application
+under a [clean environment](#a-clean-environment) too.
 
 ## Services beside the application
 

@@ -20,26 +20,27 @@ specification is maintained.
 | HTTP_* | request headers, after stripping and normalisation |
 | HTTPS | on for https |
 | REQUEST_ID | the request id, also in the access log |
-| REDIRECT_URL, REDIRECT_QUERY_STRING, REDIRECT_STATUS | on internal redirects and error page handlers |
 | wsgi.version, wsgi.url_scheme, wsgi.input, wsgi.errors | as PEP 3333; wsgi.errors writes to the worker's stderr stream |
 | wsgi.multithread, wsgi.multiprocess, wsgi.run_once | section 6.5 |
 | wsgi.input_terminated | always True |
 | wsgi.file_wrapper | the muru._native.FileWrapper class: block iteration, descriptor passing when the wrapper is returned as the iterable (section 6.5) |
 | muru.wsgi_to_asgi | the handoff object of section 6.14; its handoff() raises muru.HandoffNotEnabled unless the mount has handoff = 'asgi' |
-| muru.state | the ASGI scope state of a request handed from ASGI to WSGI (section 6.14) |
+| muru.asgi_state | the ASGI scope state of a request handed from ASGI to WSGI (section 6.14) |
 | muru.request_id, muru.release, muru.group, muru.mount | request and placement |
 | muru.proxy_addr | original peer when behind trusted proxies |
 | muru.host_captures | named groups from regular expression host names |
-| muru.internal, muru.error_reason | internal dispatch flag and the error reason for error handlers |
-| muru.precheck | true for upload precheck requests |
+| muru.subrequest | redirect, error_page or auth_check on a request the edge made for itself (sections 4.10, 4.12 and 4.16); absent on a client's own |
+| muru.rewritten_by | route or project on a client's request a rewrite rule sent to another path (section 4.23); absent otherwise |
+| muru.original_method, muru.original_path, muru.original_query, muru.original_host | on a request the edge made or a rewrite rule sent on: the request as the client sent it |
+| muru.original_status, muru.error_reason | on an error page request: the error's status, an integer, and its reason |
+| muru.upload_precheck | true for upload precheck requests |
 | muru.uploads | upload references, read through muru.uploads.files() |
 | muru.max_body_size | limit in effect |
-| muru.deadline | absolute request deadline (Unix time, seconds) |
+| muru.request_deadline | absolute request deadline (Unix time, seconds) |
 | muru.tls | dictionary of TLS details, present over HTTPS only: version (TLSv1.3 or TLSv1.2), cipher (the negotiated suite), server_name (the SNI, empty when the client sent none) alpn (the negotiated application protocol, empty when none) and ja4 (the JA4 fingerprint of the ClientHello, section 4.14, empty when it could not be read); client certificate details when configured |
 | muru.client_class | client class assigned by the edge (section 4.14) |
-| muru.mode | site mode such as read-only, usually set by an overlay (sections 4.15 and 9.10) |
+| muru.site_mode | site mode such as read-only, usually set by an overlay (sections 4.15 and 9.10) |
 | muru.overlays | names of overlays active for this request's route |
-| muru.auth_request, muru.original_method, muru.original_uri, muru.original_host | set on authentication sub-requests (section 4.16) |
 
 ## D.2 ASGI scope
 
@@ -76,7 +77,7 @@ The interface, process count and thread count are not variables (issue 852). Int
 | MURU_NO_INIT | set to 1, muructl as a container's PID 1 runs the command itself instead of forking the built-in init (section 6.10), for images that bring tini or use `docker run --init` |
 | NO_COLOR | disable coloured output |
 | MURU_STATE_DIR, MURU_RUN_DIR, MURU_LOG_DIR, MURU_CACHE_DIR | override file locations (section 13.8); MURU_STATE_DIR is also the user state location a development run keeps its places under. A relative value, of these and of MURU_DAEMON_CONFIG, is taken from the directory the command runs in, and muructl sets it back as the absolute path as it starts, so the processes it starts see that path |
-| MURU_SERVE_CONFIG, MURU_SERVE_* | the operator's serve file, which muructl serve, and a command run for the project that takes serve's way, read over the project's and over muru.serve.toml in the project directory settings (section 13.9, ADR 0108), and one variable per setting of serve's, the flag's name in upper snake case (sections 13.9 and 9.12); a command run for the project on its own reads the places and clean environment settings among them, with the serve table's, only when it takes serve's way (section 13.8, issue 1105). MURU_SERVE_PLACE_NAME binds the named place NAME (section 13.8), and MURU_SERVE_VAR_NAME sets the var NAME (sections 8.7.3 and 13.8), its value read as a declared var's is. MURU_SERVE_CLEAN_ENV, true or false, starts the application's processes from a clean environment, and MURU_SERVE_PASS_ENV, names and `PREFIX*` patterns separated by commas, says what is let through to it (section 8.7.4) |
+| MURU_SERVE_CONFIG, MURU_SERVE_* | the operator's serve file, which muructl serve, and a command run for the project that takes serve's way, read over the project's and over muru.serve.toml in the project directory settings (section 13.9, ADR 0108), and one variable per setting of serve's, the flag's name in upper snake case (sections 13.9 and 9.12); a command run for the project on its own reads the places and clean environment settings among them, with the serve table's, only when it takes serve's way (section 13.8, issue 1105). MURU_SERVE_PLACE_NAME binds the named place NAME (section 13.8), and MURU_SERVE_VAR_NAME sets the var NAME (sections 8.7.3 and 13.8), its value read as a declared var's is. MURU_SERVE_METADATA_COMMIT is the commit the image was built from, which `${app:revision}` stands for in the project's templates (section 8.7.5), under `--metadata commit=COMMIT`. MURU_SERVE_CLEAN_ENV, true or false, starts the application's processes from a clean environment, and MURU_SERVE_PASS_ENV, names and `PREFIX*` patterns separated by commas, says what is let through to it (section 8.7.4) |
 | MURU_COMMAND_AS | `run` or `serve`: the way a project's command run on its own takes, its places and clean environment settings `muructl run`'s or `muructl serve`'s, over what the environment's build record chooses, and under `--as` (sections 9.12 and 13.8, issue 1105) |
 | STATE_DIRECTORY, RUNTIME_DIRECTORY, LOGS_DIRECTORY, CACHE_DIRECTORY, CONFIGURATION_DIRECTORY | set by systemd from the unit's directory settings and used when present |
 | XDG_CONFIG_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR, XDG_CACHE_HOME | user-mode defaults on Linux |

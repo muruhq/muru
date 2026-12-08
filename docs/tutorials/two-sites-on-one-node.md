@@ -203,18 +203,20 @@ notes            yes      all        notes.localhost
 shop             yes      all        shop.localhost
 ```
 
-and `muructl deployment export` writes the hosts, routes and upstream beside
-the shop's release, as one file to keep.
+and `muructl deployment export --dir kept` writes two files to keep: the
+shop with its release, and the hosts, routes and upstream.
 
 ## Clean up
 
-Everything this tutorial deployed and applied is in the daemon's
-`default` deployment, since neither the commands nor the files named
-another. Remove it, with the shop's data directory, then stop the
-daemon and everything it runs:
+The shop is in a deployment of its own name, which `muructl deploy` gave
+it. The hosts, routes and upstream of `sites.toml`, a file with no
+`deployment` key and no application, are in the daemon's `default`
+deployment. Remove both, the shop with its data directory, then stop
+the daemon and everything it runs:
 
 ```
-muructl deployment remove default --data --yes
+muructl deployment remove default --yes
+muructl deployment remove shop --data --yes
 muructl daemon stop --shutdown
 ```
 

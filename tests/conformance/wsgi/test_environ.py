@@ -147,8 +147,8 @@ def test_muru_keys(server: Server) -> None:
 
     # When the edge gives up on the request, in seconds since the epoch.
 
-    assert kind(server, "muru.deadline") == "builtins.float"
-    assert time.time() < float(value(server, "muru.deadline")) < time.time() + 3600
+    assert kind(server, "muru.request_deadline") == "builtins.float"
+    assert time.time() < float(value(server, "muru.request_deadline")) < time.time() + 3600
 
 
 def test_all_http_keys_listed(server: Server) -> None:

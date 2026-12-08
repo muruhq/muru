@@ -422,6 +422,7 @@ fn workers(
     writer.whole("groups", !table.groups.is_empty());
     writer.whole("mounts", !table.mounts.is_empty());
     writer.whole("requests", !table.requests.is_empty());
+    writer.whole("rewrite", !table.rewrite.is_empty());
     writer.whole("logging", table.logging.is_some());
     writer.whole("max_body_size", table.max_body_size.is_some());
     writer.whole(
@@ -511,6 +512,7 @@ fn workers(
         mounts: table.mounts,
         static_dirs,
         requests: table.requests,
+        rewrite: table.rewrite,
         logging: table.logging,
         max_requests: writer.one(
             "max_requests",
@@ -768,10 +770,10 @@ fn env_from(request: &pb::DeployRequest) -> Vec<(String, muru_config::EnvValue)>
                 muru_config::EnvValue::Plain(entry.value.clone())
             } else {
                 muru_config::EnvValue::Secret(muru_config::SecretValue {
-                    secret: muru_config::SecretRef {
+                    secret: muru_config::SecretSource::Stored(muru_config::SecretRef {
                         store: entry.secret_store.clone(),
                         key: entry.secret_key.clone(),
-                    },
+                    }),
                     deliver: entry.as_file.then(|| "file".to_owned()),
                 })
             };
@@ -1022,7 +1024,8 @@ run = ['python', 'manage.py', 'migrate']
         assert!(matches!(
             &table.env["TOKEN"],
             muru_config::EnvValue::Secret(secret)
-                if secret.secret.store == "vault" && secret.deliver.as_deref() == Some("file")
+                if matches!(&secret.secret, muru_config::SecretSource::Stored(stored) if stored.store == "vault")
+                    && secret.deliver.as_deref() == Some("file")
         ));
         let dirs: Vec<(&str, &str)> = table
             .static_dirs

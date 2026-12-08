@@ -6,6 +6,8 @@ The keys an application ships with: the `[tool.muru]` table of its `pyproject.to
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/project.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-project-tool-muru)=
 ## `[tool.muru]`
 
@@ -16,6 +18,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `build` | table, {ref}`[tool.muru.build] <config-project-tool-muru-build>` |  | When and how the environment is built. |
 | `bytecode` | string | `"redirect"` | Where compiled bytecode goes under the daemon. `redirect`: A writable directory of the release's own under the state directory, so nothing lands in the source tree (the default). `source`: `__pycache__` beside the source, as Python does by default; what a release with precompiled bytecode uses. `off`: No bytecode is written. |
 | `cgi_local_redirect` | boolean | `false` | Treat a 200 response with a `Location` starting with `/` and no body as an internal redirect, the CGI convention. |
+| `client_class` | array of tables, {ref}`[[tool.muru.client_class]] <config-project-tool-muru-client-class>` |  | The application's own client classes: rules that name the class of a request to this application that the operator's rules left `default`, for its worker groups and its requests rules to match. A class of the same name in this mode's file for the application, or in the operator's, takes this one's place. A list file is taken from the project. |
 | `commands` | table of tables, {ref}`[tool.muru.commands.NAME] <config-project-tool-muru-commands-name>` |  | Commands the application declares, by name: run with the release on request, with inputs. |
 | `concurrency` | integer | `1000` | Requests an ASGI worker's event loop takes at once. |
 | `entrypoint` | string |  | The application as module:callable. |
@@ -49,6 +52,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `python` | string | found at start | The interpreter: a path, or a request in uv's syntax such as "3.13", "3.14t" or ">=3.12". |
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the registered services. |
 | `requests` | array of tables, {ref}`[[tool.muru.requests]] <config-project-tool-muru-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
+| `rewrite` | array of tables, {ref}`[[tool.muru.rewrite]] <config-project-tool-muru-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
@@ -61,7 +65,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `timeouts` | table, {ref}`[tool.muru.timeouts] <config-project-tool-muru-timeouts>` |  | The timeouts the host enforces on its workers, and those of a request the release serves, which the edge enforces. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` | `false` | Trace the application with wrapture: `true` to use the configuration wrapture finds itself, or a table naming the file. The project's environment needs the wrapture package. |
 | `tracing_middleware` | boolean | `false` | Wrap the entrypoint's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
-| `vars` | table of strings or tables, {ref}`[tool.muru.vars.NAME] <config-project-tool-muru-vars-name>` |  | Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret. |
+| `vars` | table of strings or tables, {ref}`[tool.muru.vars.NAME] <config-project-tool-muru-vars-name>` |  | Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret. |
 | `websocket_max_message_size` | string | `"1MB"` | The largest WebSocket message a client may send to the release, for example 16MB, which the edge enforces, closing the socket with 1009 for more. |
 
 (config-project-tool-muru-build)=
@@ -76,6 +80,26 @@ The `[tool.muru.build]` table: when and how the release's environment is built f
 | `groups` | array of strings |  | Dependency groups beyond the defaults; dev is never included. |
 | `source_builds` | boolean | `false` | Allow sdists to be built on the node. |
 | `when` | string | `auto`; `never` under `muructl run --allow-public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
+
+(config-project-tool-muru-client-class)=
+## `[[tool.muru.client_class]]`
+
+A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
+| `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
+| `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
+| `ja4_list` | string |  | A file of JA4 fingerprints, one a line, as for `user_agent_list`. |
+| `name` | string | required | The class's name, as logs, metrics, rate limits and applications see it. |
+| `user_agent` | array of strings |  | User-Agent substrings, compared without regard to case. |
+| `user_agent_list` | string |  | A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes. |
+| `user_agent_regex` | array of strings |  | Regular expressions matched against the User-Agent header. |
+| `verify` | string |  | `dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match. |
+| `verify_domains` | array of strings |  | The domains a verified name must be, or end in. |
 
 (config-project-tool-muru-commands-name)=
 ## `[tool.muru.commands.NAME]`
@@ -133,7 +157,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | The store and key. |
+| `secret` | string or table, {ref}`[tool.muru.env.NAME.secret] <config-project-tool-muru-env-name-secret>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-project-tool-muru-env-name-secret)=
 ## `[tool.muru.env.NAME.secret]`
@@ -165,7 +189,7 @@ The same keys apply at `[tool.muru.commands.NAME.env.NAME]` and `[tool.muru.serv
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares, `${app:NAME}` is the application the process belongs to (`${app:name}`, `${app:release}`, `${app:revision}`, the commit the release came from, empty when none is known, and `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
 
 (config-project-tool-muru-env-name-inputvalue)=
 ## `[tool.muru.env.NAME]`
@@ -197,7 +221,7 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
-| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
+| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-project-tool-muru-groups-name)=
@@ -356,6 +380,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself. |
 | `compression` | table, {ref}`[tool.muru.requests.compression] <config-project-tool-muru-requests-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
@@ -365,6 +390,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
 | `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
+| `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them. |
 | `response_headers` | table, {ref}`[tool.muru.requests.response_headers] <config-project-tool-muru-requests-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
 | `timeouts` | table, {ref}`[tool.muru.requests.timeouts] <config-project-tool-muru-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
@@ -406,6 +432,19 @@ The timeouts of one request that an application asks for, in the `timeouts` tabl
 | `request_deadline` | string | the release's, else 60s | Time a request may take to produce its response head. |
 | `response_idle_timeout` | string | the release's, else 60s | Time a worker may pause mid-response. |
 
+(config-project-tool-muru-rewrite)=
+## `[[tool.muru.rewrite]]`
+
+A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `from` | string | required | The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent. |
+| `method` | string | `"keep"` | For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301. `keep`: The method and the body are sent again to the new place. `get`: The client asks the new place with a GET. |
+| `query` | string | `"keep"` | What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries. `keep`: The client's query string goes with the request. `drop`: It is left off, and the one `to` carries, if any, is used. `merge`: It follows the one `to` carries. |
+| `redirect` | string |  | Answer a redirect to `to` in place of serving it: `temporary` or `permanent`. `temporary`: Asked again each time: 307, or 302 where the method becomes GET. `permanent`: Remembered by the client: 308, or 301 where the method becomes GET. |
+| `to` | string | required | Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application. |
+
 (config-project-tool-muru-run)=
 ## `[tool.muru.run]`
 
@@ -441,7 +480,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
-| `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
+| `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-project-tool-muru-run-places-name)=
 ## `[tool.muru.run.places.NAME]`
@@ -532,7 +571,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
-| `vars` | table of strings |  | The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. |
+| `vars` | table of strings |  | The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. |
 
 (config-project-tool-muru-services-name)=
 ## `[tool.muru.services.NAME]`
@@ -686,4 +725,4 @@ The table form of a var's declaration.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `default` | string |  | The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs. |
+| `default` | string |  | The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var, `${app:NAME}` is the application, by `name`, `release`, `revision` or `deployment`, and `$$` is a `$`. With none, the var must be set where the project runs. |

@@ -524,30 +524,36 @@ pub fn given(
             .map(Given::Value);
     }
 
-    if entry.secret_store.is_some() && entry.secret_key.is_some() {
+    if entry.is_secret() {
         return Ok(Given::Secret);
     }
 
     Ok(Given::Value(entry.value.clone().unwrap_or_default()))
 }
 
+/// What gives a secret's variables where there is no store.
+pub type SecretValues<'a> =
+    dyn Fn(&crate::model::EnvSpec) -> Result<Vec<(String, String)>, String> + 'a;
+
 /// The values an `env` table gives where there is no secret store, as
 /// in a development run, `muructl serve` and a command run on its own:
 /// each entry that is text or a place, the templates left for
-/// `templates::resolve_over`. A secret is refused with what `secret`
-/// says of the variable, since only a daemon resolves one.
+/// `templates::resolve_over`. A secret is what `secret` gives for its
+/// entry (ADR 0123): the variable and its value, or `NAME_FILE` and a
+/// path, from what the mode binds the secret's name to, or why it has
+/// none.
 pub fn values_without_stores(
     env: &[crate::model::EnvSpec],
     source: &Path,
     places: &crate::places::Places,
-    secret: &dyn Fn(&str) -> String,
+    secret: &SecretValues<'_>,
 ) -> Result<Vec<(String, String)>, String> {
     let mut values = Vec::with_capacity(env.len());
 
     for entry in env {
         match given(entry, source, places)? {
             Given::Value(value) => values.push((entry.name.clone(), value)),
-            Given::Secret => return Err(secret(&entry.name)),
+            Given::Secret => values.extend(secret(entry)?),
             Given::Template => {}
         }
     }
@@ -2327,7 +2333,7 @@ mod tests {
                 &specs,
                 Path::new("/srv/shop"),
                 &crate::places::Places::default(),
-                &|variable| format!("{variable} is a secret"),
+                &|entry| Err(format!("{} is a secret", entry.name)),
             )
             .expect("values"),
             names: &muru_config::templates::NoNames,
@@ -2427,9 +2433,10 @@ mod tests {
             ..EnvSpec::plain("TOKEN", "")
         });
         assert_eq!(
-            values_without_stores(&with_secret, source, &places, &|variable| format!(
-                "{variable} is a secret"
-            ))
+            values_without_stores(&with_secret, source, &places, &|entry| Err(format!(
+                "{} is a secret",
+                entry.name
+            )))
             .unwrap_err(),
             "TOKEN is a secret"
         );
@@ -2437,7 +2444,7 @@ mod tests {
         // What a store gave is laid in as it is, braces and all.
 
         let mut own =
-            values_without_stores(&specs, source, &places, &|_| String::new()).expect("values");
+            values_without_stores(&specs, source, &places, &|_| Ok(Vec::new())).expect("values");
         own.push(("TOKEN".to_owned(), "s3cr{et".to_owned()));
 
         let ready = super::declared(

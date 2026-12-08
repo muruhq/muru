@@ -51,9 +51,32 @@ class Upstream:
             def do_PUT(self) -> None:
                 self.answer()
 
+            def chunked(self) -> bytes:
+                """The body of a request sent with chunked encoding."""
+
+                body = b""
+
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+
+                    if size == 0:
+                        break
+
+                    body += self.rfile.read(size)
+                    self.rfile.readline()
+
+                while self.rfile.readline().strip():
+                    pass
+
+                return body
+
             def answer(self) -> None:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length else b""
+                if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                    body = self.chunked()
+                else:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = self.rfile.read(length) if length else b""
+
                 path = self.path.split("?")[0]
                 name = path.rstrip("/").rsplit("/", 1)[-1]
                 headers = {name.lower(): value for name, value in self.headers.items()}

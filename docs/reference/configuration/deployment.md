@@ -6,6 +6,8 @@ The keys of the files `muructl apply` reads, which say what the daemon serves: a
 
 The JSON Schema of the same keys, for an editor that checks TOML against one, is `https://docs.muruhq.dev/en/latest/schema/deployment.schema.json`.
 
+[Configuration](../../how-it-works/configuration.md) says which settings are the node's and which are one application's, and how this file is laid with the others.
+
 (config-deployment)=
 ## Top level
 
@@ -32,6 +34,7 @@ An application's table and its releases.
 | --- | --- | --- | --- |
 | `access_log` | string | the `[logs]` table's | Which of the application's requests the access log writes, over the `[logs]` table's choice: `on`, `errors` or `off`. |
 | `access_log_exclude` | array of strings |  | Paths whose requests to the application the access log leaves out, besides those the `[logs]` table names. |
+| `client_class` | array of tables, {ref}`[[client_class]] <config-deployment-client-class>` |  | Client classes for this application alone: rules tried, before the project's own, for a request to it that the node's rules left `default`. A class here takes the place of the project's class of the same name. A list file is taken from this file's directory and read again when it changes. |
 | `concurrency` | integer | the source's, else 1000 | Requests an ASGI worker's event loop takes at once, for every release, over the source's. |
 | `data_dir` | string | STATE/data/APP | The application's data directory, shared by every release, an absolute path; its media and uploads parts are made in it. |
 | `env` | table of strings or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-placevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-templatevalue>` or tables, {ref}`[app.NAME.env.NAME] <config-deployment-app-name-env-name-inputvalue>` |  | Environment variables every release deployed after this is applied takes, over the source's `[tool.muru.env]` and under the release's own; a secret is given by reference, never by value. |
@@ -49,6 +52,7 @@ An application's table and its releases.
 | `processes` | integer | the source's, else 1 | Worker processes for every release, over the source's. |
 | `release` | table of tables, {ref}`[app.NAME.release.ID] <config-deployment-app-name-release-id>` |  | Releases by identifier. |
 | `schedule` | array of tables, {ref}`[[app.NAME.schedule]] <config-deployment-app-name-schedule>` |  | Scheduled capacity. |
+| `secrets` | table of tables, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` |  | Where the secrets the application's project names are kept on this node, by the secret's name: a store of the daemon's file and a key in it. Every release deployed after this is applied takes them. A secret with no entry here is found by the daemon's `[secrets.default]`, and with neither the release is refused. |
 | `service` | table of tables, {ref}`[app.NAME.service.NAME] <config-deployment-app-name-service-name>` |  | What this node changes of the services the application's releases declare, by the service's name: every release deployed after this is applied takes them over its own. |
 | `serving` | string | the one release an apply adds, else the one that serves | The release that serves the application's traffic, a declared one or one the daemon has. The other releases an apply adds are started held, and naming a release the daemon has promotes it. An apply that adds more than one release of the application needs it. |
 | `slow` | string | the `[logs]` table's | How slow one of the application's requests is to be written under `access_log = "errors"`. |
@@ -58,7 +62,7 @@ An application's table and its releases.
 | `umask` | string | the daemon's own umask | The file creation mask, in octal, for example 027. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from `data_dir`. |
 | `user` | string | the daemon's own user | The user the application's hosts and workers run as, when the daemon runs as root. |
-| `vars` | table of strings |  | The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. Over the daemon's own `[vars]`. |
+| `vars` | table of strings |  | The values of the application's named values on this node, by name, for every release of it, each in place of the one the project's `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. Over the daemon's own `[vars]`. |
 
 (config-deployment-app-name-env-name)=
 ## `[app.NAME.env.NAME]`
@@ -70,17 +74,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `as` | string | `"env"` | How the value is delivered: `env` as the variable, or `file` as a file only the release's user can read, whose path is in `NAME_FILE`. |
-| `secret` | table, {ref}`[app.NAME.env.NAME.secret] <config-deployment-app-name-env-name-secret>` | required | The store and key. |
-
-(config-deployment-app-name-env-name-secret)=
-## `[app.NAME.env.NAME.secret]`
-
-Which secret: a store declared in the daemon's file, and a key in it.
-
-| Key | Type | Default | Description |
-| --- | --- | --- | --- |
-| `key` | string | required | The key within the store. |
-| `store` | string | required | The store's name. |
+| `secret` | string or table, {ref}`[app.NAME.secrets.NAME] <config-deployment-app-name-secrets-name>` | required | Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`. |
 
 (config-deployment-app-name-env-name-placevalue)=
 ## `[app.NAME.env.NAME]`
@@ -102,7 +96,7 @@ The same keys apply at `[service.NAME.env.NAME]`, `[app.NAME.release.ID.env.NAME
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
+| `template` | string | required | The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares, `${app:NAME}` is the application the process belongs to (`${app:name}`, `${app:release}`, `${app:revision}`, the commit the release came from, empty when none is known, and `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`. |
 
 (config-deployment-app-name-env-name-inputvalue)=
 ## `[app.NAME.env.NAME]`
@@ -210,6 +204,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `reflection` | boolean | `false` | Serve gRPC server reflection for the services the release's gRPC mounts register (default false). |
 | `requests` | array of tables, {ref}`[[app.NAME.release.ID.requests]] <config-deployment-app-name-release-id-requests>` |  | Rules for some of the release's requests: what they may do, their body size, timeouts, uploads, compression and response headers. The release's own keys are for every request no rule covers. |
 | `restart` | table, {ref}`[service.NAME.restart] <config-deployment-service-name-restart>` |  | What happens when an `http` release's instance exits. |
+| `rewrite` | array of tables, {ref}`[route.rewrite] <config-deployment-route-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `scaling` | table, {ref}`[app.NAME.release.ID.scaling] <config-deployment-app-name-release-id-scaling>` |  | How the default group is scaled; static when absent. |
 | `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the release's `source`, and `media:SUBDIR` from the media part. |
@@ -410,6 +405,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well. |
 | `exact` | boolean | `false` | Whether each of `paths` covers that path alone, and not the paths under it. |
 | `hash` | array of strings | `["sha256"]` | The digests computed while a file arrives: `sha256`, `sha384`, `sha512` or `sha1`. Needs `upload`. |
@@ -419,6 +415,7 @@ A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or 
 | `max_files` | integer | `100` | The most files of one request. Needs `upload`. |
 | `paths` | array of strings |  | Path patterns, matched against the path the release sees: each a prefix on segment boundaries, in which `*` stands for exactly one segment, so `/reports` covers `/reports` and every path under it and `/sites/*/deploys` covers `/sites/a/deploys`. Every path when absent, and then `match` is needed. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone before the body is read. Needs `upload`. |
+| `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to the responses. It applies to the release's own static files as well. |
 | `timeouts` | table, {ref}`[app.NAME.release.ID.requests.timeouts] <config-deployment-app-name-release-id-requests-timeouts>` |  | The timeouts of a request the rule covers. |
 | `upload` | string |  | Have the edge receive the upload before the application is asked: `multipart` for a form's files, or `raw` for a body that is one file. |
@@ -531,6 +528,18 @@ An `[[app.NAME.schedule]]` entry: capacity for a window, shorthand for an overla
 | `timezone` | string | the daemon's system time zone | The time zone of local times. |
 | `warm_up` | string |  | How long before each window the floor applies, such as 30m. |
 
+(config-deployment-app-name-secrets-name)=
+## `[app.NAME.secrets.NAME]`
+
+Which secret: a store declared in the daemon's file, and a key in it.
+
+The same keys apply at `[app.NAME.env.NAME.secret]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | string | required | The key within the store. |
+| `store` | string | required | The store's name. |
+
 (config-deployment-app-name-service-name)=
 ## `[app.NAME.service.NAME]`
 
@@ -566,6 +575,8 @@ The host's timeouts an application's table sets for its releases: those of a rel
 ## `[[client_class]]`
 
 A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.
+
+The same keys apply at `[[app.NAME.client_class]]`.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -608,12 +619,12 @@ A virtual host, the `[host.NAME]` table.
 | `access_log_format` | string | `access_log_format` in `[logs]` | How the host's records are written: `json` or `combined`. |
 | `access_log_query` | string | `access_log_query` in `[logs]` | What the host's records keep of the query string: `keep`, `mask` or `drop`. |
 | `canonical` | string |  | The name the host is known by, for `use_canonical_name`. |
-| `canonical_redirect` | boolean | `false` | Redirect requests for the host's other names to the canonical name. |
+| `canonical_redirect` | boolean or string | `false` | Redirect requests for the host's other names to the canonical name: `true` or `"temporary"` answers 307, `"permanent"` answers 308, which a client remembers. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How responses to the host's requests are compressed, each key replacing the daemon's `[compression]` value. A route's own replace them. |
 | `default` | boolean | `false` | Answer requests whose host matches no virtual host, which are otherwise refused with 421. |
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
-| `https_redirect` | boolean | `false` | Redirect plain HTTP requests to HTTPS. |
+| `https_redirect` | boolean or string | `false` | Redirect plain HTTP requests to HTTPS: `true` or `"temporary"` answers 307, `"permanent"` answers 308, which a client remembers. |
 | `limits` | table, {ref}`[app.NAME.limits] <config-deployment-app-name-limits>` |  | The most an application reached through the host may have for a request: caps on what it asks, within the daemon's `[limits]`. An application's own `limits` and a route's are used in their place. |
 | `listeners` | array of strings |  | The listener addresses it answers on; every listener when empty. |
 | `maintenance` | table, {ref}`[host.NAME.maintenance] <config-deployment-host-name-maintenance>` |  | What the host's maintenance mode lets through, while `muructl maintenance on --host` has it on. |
@@ -663,7 +674,7 @@ The same keys apply at `[route.error_pages.STATUS]`, `[app.NAME.release.ID.error
 | --- | --- | --- | --- |
 | `content_type` | string | `"text/html; charset=utf-8"` | The content type of a template. |
 | `file` | string |  | A file sent as the body, with the content type its name implies. A relative path is taken from the source directory for a release's own page (in `[tool.muru]`, `muru.toml` or the release's table), and from the file's directory for any other page in a file `muructl apply` reads, the daemon's own file included. |
-| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`. |
+| `path` | string |  | An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`. |
 | `template` | string |  | A MiniJinja template the edge renders for each error, such as `<h1>{{ status }} {{ title }}</h1>`. Its values are `status`, `title`, `reason`, `description`, `request_id`, `retry_after`, `host`, `path`, `method`, `scheme`, `query`, `url`, `app` and `release`. It is checked when the configuration is applied. |
 
 (config-deployment-host-name-maintenance)=
@@ -877,6 +888,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `auth` | table, {ref}`[route.auth] <config-deployment-route-auth>` |  | An authorisation decision the edge asks an application for before it serves the route. |
 | `cache` | table, {ref}`[route.cache] <config-deployment-route-cache>` |  | The cache headers files are sent with. |
 | `case` | string | `"strict"` | `strict` (the default), which matches names as they are on disk, or `insensitive`. |
+| `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one, in place of what the application's rules say: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`. For a route to an application, and not with `upload`. |
 | `compression` | table, {ref}`[host.NAME.compression] <config-deployment-host-name-compression>` |  | How the route's responses are compressed, each key replacing the host's, or else the daemon's `[compression]` value. |
 | `error_override` | table, {ref}`[host.NAME.error_override] <config-deployment-host-name-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[host.NAME.error_pages.STATUS] <config-deployment-host-name-error-pages-status>` |  | Custom error pages, by status or status:reason. |
@@ -890,14 +902,16 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | `max_file_size` | string |  | The largest uploaded file, for example 512MB; no limit without it. |
 | `max_files` | integer | `100` | The most files in one request. |
 | `methods` | table, {ref}`[route.methods] <config-deployment-route-methods>` |  | Methods the route refuses. |
-| `mode` | string |  | The site mode passed to the application as muru.mode, for example read-only. |
+| `mode` | string |  | The site mode passed to the application as muru.site_mode, for example read-only. |
 | `name` | string |  | A name for the route, unique among routes, by which overlays change it. |
 | `path` | string | `"/"` | The path prefix, `/` for everything. The longest prefix wins. It is written as text, such as `/café`, and matched against the request's decoded path. |
 | `precheck` | boolean | `false` | Ask the application with the request's headers alone first, and read the body only when it answers 2xx. |
 | `rate_limits` | array of strings |  | The `[rate_limit.NAME]` tables applied to the route's requests, after the host's. |
 | `redirect_slash` | boolean | `true` | Whether a directory asked for without a trailing slash is redirected to the slash form. |
+| `request_encoding` | string | `"reject"` | What becomes of a request body with a `Content-Encoding`, in place of what the application's rules say: `reject` answers 415, `decode` has the edge decode gzip, zstd or br, and `pass` gives the application the body as the client sent it. For a route to an application. |
 | `request_headers` | table, {ref}`[host.NAME.request_headers] <config-deployment-host-name-request-headers>` |  | Headers removed from, and set on, the route's requests before anything is asked to serve them, after the host's. |
 | `response_headers` | table, {ref}`[host.NAME.response_headers] <config-deployment-host-name-response-headers>` |  | Headers removed from, set on and added to every response to the route's requests, after the host's. |
+| `rewrite` | table, {ref}`[route.rewrite] <config-deployment-route-rewrite>` or array of tables, {ref}`[route.rewrite] <config-deployment-route-rewrite>` |  | Rewrite rules, one table or a list of them: requests the route takes whose path, as the client sent it, matches a rule's `from` are served as its `to`, any path of the route's host, or redirected there. |
 | `spool_quota` | string | `"10GB"` | What the application's stored uploads may hold at once when a request on the route arrives. |
 | `static` | string |  | The directory served by the edge, instead of an application. A relative path is taken from the file's directory. |
 | `strip_prefix` | string |  | The leading part of `path` that is where the application lives: `path` itself, or a leading part of it whole segments long, so `/sub` of `/sub/path` and never `/su`. An application's release gets it as SCRIPT_NAME, after a trusted X-Forwarded-Prefix and before a mount's path, and its mounts and worker groups are matched against the rest of the path. An upstream, a managed HTTP release or a detour is sent the rest of the path, with this part appended to X-Forwarded-Prefix. A static route takes it only with a fallback, which it applies to. Without it nothing is stripped. |
@@ -962,6 +976,21 @@ A route's method restrictions.
 | --- | --- | --- | --- |
 | `answer` | string | `"read_only"` | `read_only` (the default) answers 503 read_only; `method_not_allowed` answers 405 with the methods left in Allow. |
 | `deny` | array of strings |  | The methods refused, for example POST, PUT, PATCH and DELETE. |
+
+(config-deployment-route-rewrite)=
+## `[route.rewrite]`
+
+A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.
+
+The same keys apply at `[[route.rewrite]]` and `[[app.NAME.release.ID.rewrite]]`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `from` | string | required | The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent. |
+| `method` | string | `"keep"` | For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301. `keep`: The method and the body are sent again to the new place. `get`: The client asks the new place with a GET. |
+| `query` | string | `"keep"` | What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries. `keep`: The client's query string goes with the request. `drop`: It is left off, and the one `to` carries, if any, is used. `merge`: It follows the one `to` carries. |
+| `redirect` | string |  | Answer a redirect to `to` in place of serving it: `temporary` or `permanent`. `temporary`: Asked again each time: 307, or 302 where the method becomes GET. `permanent`: Remembered by the client: 308, or 301 where the method becomes GET. |
+| `to` | string | required | Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application. |
 
 (config-deployment-route-traffic)=
 ## `[route.traffic]`

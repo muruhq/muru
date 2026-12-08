@@ -306,7 +306,7 @@ def test_a_service_is_applied_run_and_managed_by_hand(daemon: Daemon, tmp_path: 
     # Pruned, a service is stopped and gone; its log is left.
 
     running = pids(daemon, "worker")[0]
-    pruned = apply(daemon, node, spare, "--prune").stdout
+    pruned = apply(daemon, node, spare, "--prune=default").stdout
     assert "remove-service  service worker" in pruned
     wait_for(lambda: not alive(running))
     assert list(services(daemon)) == ["spare"]

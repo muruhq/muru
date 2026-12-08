@@ -17,7 +17,7 @@ def wsgi_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> Ite
     body = json.dumps(
         {
             "class": environ.get("muru.client_class"),
-            "mode": environ.get("muru.mode"),
+            "mode": environ.get("muru.site_mode"),
             "method": environ["REQUEST_METHOD"],
             "release": muru.context().release,
         }
@@ -45,7 +45,11 @@ async def asgi_app(
 
     muru = scope.get("extensions", {}).get("muru", {})
     body = json.dumps(
-        {"class": muru.get("client_class"), "mode": muru.get("mode"), "method": scope["method"]}
+        {
+            "class": muru.get("client_class"),
+            "mode": muru.get("site_mode"),
+            "method": scope["method"],
+        }
     ).encode()
     await send(
         {

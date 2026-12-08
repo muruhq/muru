@@ -105,8 +105,10 @@ reported as a `service.daemonised` error: the processes it left are
 stopped and the service is `failed`. Most servers have an option for
 it, such as `--daemonize no` for Redis.
 
-Secrets belong in `env`, which takes a secret by reference. `command`
-takes none: a command line is visible to every user of the node. A
+Secrets belong in `env`, which takes a secret by reference: a service
+of the node names a store and key, and a project's service names a
+[secret of the project](secrets.md), bound as the application's are.
+`command` takes none: a command line is visible to every user of the node. A
 secret is resolved when the daemon starts the service: when it is
 applied, when the daemon starts, and on `muructl service start` and
 `muructl service restart`. An instance started again after an exit of

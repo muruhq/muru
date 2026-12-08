@@ -10,6 +10,7 @@ states and events are the same.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -113,7 +114,16 @@ def test_the_responding_to_traffic_tutorial(tmp_path: Path) -> None:
         wait_for(lambda: "state       pending: when has held for" in show(), every=0.25)
         assert "crawler-surge pending" in text(daemon, "condition", "list")
         wait_for(lambda: "state       firing since" in show())
-        assert "is 0.6" in show()
+
+        # Issue 1250: the figure is measured, 0.6667 only when the six
+        # threads of the load keep an even pace, so it is read and held
+        # to the condition's own threshold.
+
+        firing = show()
+        figure = re.search(r"\[5s\] > 0\.5 is ([0-9.]+)", firing)
+        assert figure is not None, firing
+        assert float(figure.group(1)) > 0.5
+
         wait_for(lambda: "state       resolved since" in show())
         output = stop(running)
         assert " x 429" not in output, output
@@ -162,7 +172,15 @@ def test_the_responding_to_traffic_tutorial(tmp_path: Path) -> None:
             in warned
         ), warned
         applied = text(daemon, "apply", "-f", str(project / "snapshot.toml"))
-        assert "warning" not in applied, applied
+        assert "takes shop's ai-crawler requests away" not in applied, applied
+
+        # Issue 1222: the overlay is default's and respond.toml declared
+        # it last, which the apply of another file says.
+
+        assert (
+            "muru: warning: overlay crawler-response in the deployment default is replaced; "
+            f"the last apply that declared it was of {(project / 'respond.toml').resolve()}"
+        ) in applied, applied
         running = load(60)
         wait_for(
             lambda: "active (condition) condition crawler-surge, latched, resolved" in overlays()

@@ -288,7 +288,7 @@ def test_static_routes_under_the_daemon_with_cache_headers_and_an_app_fallback(
 
         # The export round-trips the static route.
 
-        exported = daemon.muructl("deployment", "export").stdout
+        exported = daemon.muructl("deployment", "export", "default").stdout
         assert f"static = '{STATIC}'" in exported or f'static = "{STATIC}"' in exported
         assert "immutable = true" in exported
 

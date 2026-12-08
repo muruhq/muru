@@ -69,8 +69,14 @@ def body_limit(daemon: Daemon, host: str) -> int:
 
 def test_a_release_asks_and_the_operators_limits_cap_it(daemon: Daemon, tmp_path: Path) -> None:
     config = tmp_path / "site.toml"
+
+    # The file is default's by its key, so muructl app set may change the
+    # application's settings below.
+
     config.write_text(
-        f"""[app.echo.release.r1]
+        f"""deployment = 'default'
+
+[app.echo.release.r1]
 source = '{APPS}'
 python = '{sys.executable}'
 entrypoint = 'plain_wsgi:application'

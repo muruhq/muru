@@ -35,6 +35,10 @@ pub struct Host {
     pub listeners: Vec<String>,
     /// Plain HTTP requests are redirected to HTTPS.
     pub https_redirect: bool,
+    /// That redirect is a 308, where it is otherwise a 307.
+    pub https_permanent: bool,
+    /// The redirect to the canonical name is a 308.
+    pub canonical_permanent: bool,
     /// The name the application sees as SERVER_NAME.
     pub server_name: String,
     /// The host's error pages and override (section 4.12).
@@ -146,6 +150,9 @@ struct Route {
     auth: Option<Arc<crate::auth::Auth>>,
     /// How uploads are received before dispatch (section 4.11).
     upload: Option<Arc<crate::uploads::Policy>>,
+    /// What the route says of request bodies (section 4.6), in place
+    /// of the release's rules.
+    bodies: crate::body::Asked,
     /// The limits of the route's requests, over the host's (section
     /// 4.6).
     limits: crate::RequestLimits,
@@ -168,6 +175,9 @@ struct Route {
     methods: Option<Arc<crate::ratelimit::Methods>>,
     /// The site mode the application sees.
     mode: Option<Arc<str>>,
+    /// The route's rewrite rules (section 4.23), tried against the path
+    /// the client sent.
+    rewrite: crate::rewrite::Rules,
 }
 
 impl Route {
@@ -337,6 +347,10 @@ pub struct Selection {
     pub sendfile: Arc<Sendfile>,
     /// Maintenance mode, when the application is in it (section 4.12).
     pub maintenance: Option<Arc<Maintenance>>,
+    /// The class one of the application's own rules gave the request
+    /// (section 4.14), which the node's rules had left `default`; none
+    /// when the class is the node's.
+    pub client_class: Option<Arc<str>>,
     /// The upstream that takes the request instead of workers (section
     /// 4.13); `pool` is then empty.
     pub upstream: Option<Arc<Upstream>>,
@@ -369,6 +383,10 @@ pub struct Selection {
     /// Section 4.22: the request carries the preview of the release that
     /// serves it, its release and secret.
     pub previewed: bool,
+    /// Section 4.23: what a rewrite rule of the release makes of the
+    /// path, which the rest of the selection is already for; none when
+    /// no rule matched.
+    pub rewrite: Option<crate::rewrite::Outcome>,
 }
 
 /// Section 4.5: what is left of a path once a route's stripped part,
@@ -421,6 +439,12 @@ pub struct Client<'a> {
     pub virtual_host: Option<&'a str>,
     /// The request's method, which a worker group may be for.
     pub method: &'a str,
+    /// The JA4 fingerprint of the client's own TLS connection, which an
+    /// application's client classes may match (section 4.14).
+    pub ja4: Option<&'a str>,
+    /// Confirms the names of the addresses an application's client
+    /// classes verify; without it the application's rules are not tried.
+    pub verifier: Option<&'a Arc<crate::classify::Verifier>>,
 }
 
 /// An application's releases that may take requests: the serving one,
@@ -659,6 +683,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         redirects: RedirectFlags::default(),
         sendfile: upstream.sendfile(),
         maintenance: None,
+        client_class: None,
         upstream: Some(Arc::clone(upstream)),
         grpc_web: Arc::default(),
         static_path: None,
@@ -669,6 +694,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
         stripped: String::new(),
         scoped_out: false,
         previewed: false,
+        rewrite: None,
     }
 }
 
@@ -919,6 +945,11 @@ pub struct AppPools {
     cap: crate::RequestLimits,
     /// The release's rules for some of its requests (section 4.6).
     rules: Arc<crate::rules::Rules>,
+    /// The release's rewrite rules (section 4.23), tried against the
+    /// path it sees.
+    rewrite: Arc<crate::rewrite::Rules>,
+    /// The application's own client classes (section 4.14).
+    classes: Arc<crate::classify::Scoped>,
     /// Section 4.22: the release's secret, which a preview of it must
     /// carry; none on an edge that takes no previews.
     preview_secret: Option<Arc<str>>,
@@ -1066,6 +1097,8 @@ impl AppPools {
             limits: crate::RequestLimits::default(),
             cap: crate::RequestLimits::default(),
             rules: Arc::default(),
+            rewrite: Arc::default(),
+            classes: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1089,6 +1122,8 @@ impl AppPools {
             limits: crate::RequestLimits::default(),
             cap: crate::RequestLimits::default(),
             rules: Arc::default(),
+            rewrite: Arc::default(),
+            classes: Arc::default(),
             preview_secret: None,
             detour_paths: Arc::default(),
             sticky: false,
@@ -1222,12 +1257,50 @@ impl AppPools {
         self
     }
 
+    /// The same pools with the application's own client classes
+    /// (section 4.14).
+    pub fn with_classes(mut self, classes: Arc<crate::classify::Scoped>) -> Self {
+        self.classes = classes;
+        self
+    }
+
+    /// The class the application's own rules give a request the node's
+    /// rules left `default`; none when the node classed it, the
+    /// application has no rules, or none of them matches.
+    fn own_class(&self, client: &Client<'_>) -> Option<Arc<str>> {
+        if client.client_class != "default" {
+            return None;
+        }
+
+        let rules = self.classes.current()?;
+        let class = rules.classify(client.peer, client.headers, client.ja4, client.verifier?);
+        (&*class != "default").then_some(class)
+    }
+
     /// The same pools with the release's rules for some of its
     /// requests (section 4.6), which a rule the edge cannot read
     /// refuses.
     pub fn with_requests(mut self, rules: &[pb::RequestRule]) -> Result<Self, String> {
         self.rules = Arc::new(crate::rules::Rules::compile(rules)?);
         Ok(self)
+    }
+
+    /// The same pools with the release's rewrite rules (section 4.23),
+    /// which a rule the edge cannot read refuses.
+    pub fn with_rewrite(mut self, rules: &[pb::RewriteRule]) -> Result<Self, String> {
+        self.rewrite = Arc::new(crate::rewrite::Rules::compile(rules)?);
+        Ok(self)
+    }
+
+    /// What the release's rewrite rules make of a client's own request
+    /// for `path`, the path the release sees; none when no rule matches
+    /// or the release is a detour, whose run applies its own.
+    fn rewritten(&self, path: &str) -> Option<crate::rewrite::Outcome> {
+        if self.is_detour() {
+            return None;
+        }
+
+        self.rewrite.apply(path)
     }
 
     /// The request deadlines the release and its rules set, for the
@@ -1253,13 +1326,57 @@ impl AppPools {
     /// what it may do (section 4.6). An internal mount (section 4.10) is reached only
     /// by a redirect from the release's own application, or from one it
     /// accepts: a client's request for it, or an unaccepted redirect,
-    /// gets nothing.
+    /// gets nothing. A client's own request is first tried against the
+    /// release's rewrite rules (section 4.23): the selection is then for
+    /// the path the rule gives, any mount of the release open to it, and
+    /// carries what the rule made of the request.
     pub fn select(
         &self,
         path: &str,
         client: &Client<'_>,
         origin: Option<&Origin>,
     ) -> Option<Selection> {
+        let Some(outcome) = origin.is_none().then(|| self.rewritten(path)).flatten() else {
+            return self.select_as(path, client, origin);
+        };
+
+        // A redirect is the answer whatever would have served the path;
+        // a rewrite goes on as the release's own request for the target,
+        // as a redirect of its own would (section 4.10).
+
+        let mut selection = if outcome.redirect.is_some() {
+            self.select_as(path, client, origin)
+                .or_else(|| self.select_as("/", client, origin))
+        } else {
+            let own = Origin {
+                app: self.app.clone(),
+                release: self.release.clone(),
+                privileged: false,
+            };
+            self.select_as(&outcome.location, client, Some(&own))
+        }?;
+
+        selection.rewrite = Some(outcome);
+        Some(selection)
+    }
+
+    /// The selection for `path` as it stands, with no rule tried.
+    fn select_as(
+        &self,
+        path: &str,
+        client: &Client<'_>,
+        origin: Option<&Origin>,
+    ) -> Option<Selection> {
+        // Section 4.14: a request the node's rules left default is tried
+        // against the application's own, and its groups and rules then
+        // see the class those gave it.
+
+        let own = self.own_class(client);
+        let classed = Client {
+            client_class: own.as_deref().unwrap_or(client.client_class),
+            ..*client
+        };
+        let client = &classed;
         let carried = client.host.map(normalise);
         let rules = self.rules.apply(path, client, carried.as_deref());
 
@@ -1279,6 +1396,7 @@ impl AppPools {
                 redirects: RedirectFlags::default(),
                 sendfile: server.sendfile(),
                 maintenance: self.maintenance.clone(),
+                client_class: own.clone(),
                 upstream: Some(Arc::clone(server)),
                 grpc_web: Arc::default(),
                 static_path: None,
@@ -1292,6 +1410,7 @@ impl AppPools {
                 stripped: String::new(),
                 scoped_out: false,
                 previewed: self.previewed_in(client.headers),
+                rewrite: None,
             });
         }
 
@@ -1363,6 +1482,7 @@ impl AppPools {
             }),
             sendfile: Arc::default(),
             maintenance: self.maintenance.clone(),
+            client_class: own.clone(),
             upstream: None,
             grpc_web: Arc::clone(&self.grpc_web),
             static_path,
@@ -1373,6 +1493,7 @@ impl AppPools {
             stripped: String::new(),
             scoped_out: false,
             previewed: self.previewed_in(client.headers),
+            rewrite: None,
         })
     }
 
@@ -1551,6 +1672,23 @@ pub struct Site<'a> {
 
 /// Where a request goes.
 pub enum Decision {
+    /// Section 4.23: a rule of the route rewrote the path, and the
+    /// request is to be routed again as one for the path it gives.
+    Rewrite {
+        /// What the rule made of the request.
+        outcome: crate::rewrite::Outcome,
+    },
+    /// Section 4.23: a rule answers the request with a redirect.
+    Answer {
+        /// What the rule made of the request.
+        outcome: crate::rewrite::Outcome,
+        /// Whose rule it was.
+        level: crate::rewrite::Level,
+        /// What goes in front of a path in Location: for a release's
+        /// rule the part the route strips, which is the application's
+        /// mount point, and nothing for a route's.
+        prefix: String,
+    },
     /// To this pool and mount, with the name the application sees as
     /// SERVER_NAME.
     Serve {
@@ -1565,6 +1703,9 @@ pub enum Decision {
         auth: Option<Arc<crate::auth::Auth>>,
         /// How the route's uploads are received (section 4.11).
         upload: Option<Arc<crate::uploads::Policy>>,
+        /// What becomes of the request's body (section 4.6): the
+        /// route's keys, then the release's rules'.
+        bodies: crate::body::Asked,
         /// What bounds the request's limits (section 4.6): what its
         /// application asks, under the route's, the application's and
         /// the host's caps.
@@ -1583,6 +1724,9 @@ pub enum Decision {
         https: bool,
         /// To this name.
         canonical: Option<String>,
+        /// With 308, which a client remembers, where it is otherwise
+        /// 307.
+        permanent: bool,
     },
     /// The host is in maintenance mode (section 4.12) and the request is
     /// not one its exemptions let through (503).
@@ -1792,7 +1936,13 @@ impl Routing {
             .with_sticky(app.sticky)
             .with_static_dirs(static_paths_of(app)?)
             .with_requests(&app.requests)
-            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?;
+            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?
+            .with_rewrite(&app.rewrite)
+            .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?
+            .with_classes(
+                crate::classify::Scoped::new(&app.client_classes)
+                    .map_err(|error| anyhow::anyhow!("{}@{}: {error}", app.app, app.release))?,
+            );
 
             // Section 9.9: a managed HTTP release's instances stand in
             // for its workers, as an upstream named after the release.
@@ -2054,6 +2204,8 @@ impl Routing {
                 label: Arc::from(host.name.as_str()),
                 listeners: host.listeners.clone(),
                 https_redirect: host.https_redirect,
+                https_permanent: host.https_redirect_permanent,
+                canonical_permanent: host.canonical_redirect_permanent,
                 server_name,
                 errors: Arc::new(errors),
                 rate_limits: named_limits(&host.rate_limits, &format!("host {}", host.name)),
@@ -2177,12 +2329,20 @@ impl Routing {
                     traffic,
                     internal: route.internal,
                     accept_redirects_from: route.accept_redirects_from.clone(),
+                    rewrite: crate::rewrite::Rules::compile(&route.rewrite).map_err(|error| {
+                        anyhow::anyhow!("route {}{}: {error}", route.host, route.path)
+                    })?,
                     errors: Arc::new(errors),
                     auth,
                     upload: route
                         .upload
                         .as_ref()
                         .and_then(crate::uploads::Policy::from_message),
+                    bodies: crate::body::Asked::from_keys(
+                        &route.chunked_body,
+                        &route.request_encoding,
+                    )
+                    .unwrap_or_default(),
                     limits: crate::RequestLimits::from_message(route.limits.as_ref()),
                     rate_limits: named_limits(
                         &route.rate_limits,
@@ -2565,6 +2725,35 @@ impl Routing {
         client: &Client<'_>,
         origin: Option<&Origin>,
     ) -> Decision {
+        self.decide(name, path, listener, tls, client, origin, false)
+    }
+
+    /// The same for a client's request that a route's rule has
+    /// rewritten to `path` (section 4.23): no route's rules are tried
+    /// again, and an internal route is open to it, since the operator
+    /// sent it there.
+    pub fn select_rewritten(
+        &self,
+        name: Option<&str>,
+        path: &str,
+        listener: &str,
+        tls: bool,
+        client: &Client<'_>,
+    ) -> Decision {
+        self.decide(name, path, listener, tls, client, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)] // each is a distinct fact of the request
+    fn decide(
+        &self,
+        name: Option<&str>,
+        path: &str,
+        listener: &str,
+        tls: bool,
+        client: &Client<'_>,
+        origin: Option<&Origin>,
+        rewritten: bool,
+    ) -> Decision {
         if self.no_host {
             return Decision::NoHost;
         }
@@ -2599,21 +2788,35 @@ impl Routing {
             };
 
             return match selection {
-                Some(selection) => Decision::Serve {
-                    request_limits: crate::Bounds {
-                        asked: selection.limits,
-                        app: selection.cap,
-                        ..Default::default()
-                    },
-                    upload: selection.rules.upload.clone(),
-                    selection,
-                    server_name: None,
-                    cookies,
-                    auth: None,
-                    limits: Vec::new(),
-                    methods: None,
-                    mode: None,
-                },
+                Some(mut selection) => {
+                    if let Some(outcome) = selection
+                        .rewrite
+                        .take_if(|outcome| outcome.redirect.is_some())
+                    {
+                        return Decision::Answer {
+                            outcome,
+                            level: crate::rewrite::Level::Project,
+                            prefix: String::new(),
+                        };
+                    }
+
+                    Decision::Serve {
+                        request_limits: crate::Bounds {
+                            asked: selection.limits,
+                            app: selection.cap,
+                            ..Default::default()
+                        },
+                        upload: selection.rules.upload.clone(),
+                        bodies: selection.rules.bodies,
+                        selection,
+                        server_name: None,
+                        cookies,
+                        auth: None,
+                        limits: Vec::new(),
+                        methods: None,
+                        mode: None,
+                    }
+                }
                 None => Decision::InternalOnly,
             };
         }
@@ -2651,7 +2854,17 @@ impl Routing {
                 .cloned();
 
             if https || canonical.is_some() {
-                return Decision::Redirect { https, canonical };
+                // One redirect may do both, and is permanent only when
+                // each part it does is (issue 1239).
+
+                let permanent = (!https || host.https_permanent)
+                    && (canonical.is_none() || host.canonical_permanent);
+
+                return Decision::Redirect {
+                    https,
+                    canonical,
+                    permanent,
+                };
             }
 
             // Section 4.12: a host in maintenance answers 503 for every
@@ -2675,13 +2888,31 @@ impl Routing {
         };
 
         match origin {
-            None if route.internal => return Decision::InternalOnly,
+            None if route.internal && !rewritten => return Decision::InternalOnly,
             Some(origin) if !origin.privileged && !route.accepts(&origin.app) => {
                 return Decision::NotAccepted {
                     app: origin.app.clone(),
                 };
             }
             _ => {}
+        }
+
+        // Section 4.23: the route's rules are tried once, against the
+        // path the client sent.
+
+        if origin.is_none()
+            && !rewritten
+            && let Some(outcome) = route.rewrite.apply(path)
+        {
+            return if outcome.redirect.is_some() {
+                Decision::Answer {
+                    outcome,
+                    level: crate::rewrite::Level::Route,
+                    prefix: String::new(),
+                }
+            } else {
+                Decision::Rewrite { outcome }
+            };
         }
 
         let mut cookies = Vec::new();
@@ -2771,7 +3002,21 @@ impl Routing {
             }
         };
 
-        let selection = route.stripping(selection);
+        let mut selection = route.stripping(selection);
+
+        // Section 4.23: a rule of the release that redirects is the
+        // answer, to a path under the application's mount point.
+
+        if let Some(outcome) = selection
+            .rewrite
+            .take_if(|outcome| outcome.redirect.is_some())
+        {
+            return Decision::Answer {
+                outcome,
+                level: crate::rewrite::Level::Project,
+                prefix: route.strip.clone(),
+            };
+        }
 
         // SERVER_NAME is the name the request matched with, or the
         // canonical name when the host says so (section 4.3).
@@ -2789,6 +3034,7 @@ impl Routing {
             .upload
             .clone()
             .or_else(|| selection.rules.upload.clone());
+        let bodies = route.bodies.or(selection.rules.bodies);
 
         // Section 4.6: an application asks and the route's limits cap
         // it; nothing behind an upstream can ask, so there the route's
@@ -2814,6 +3060,7 @@ impl Routing {
             cookies,
             auth: route.auth.clone(),
             upload,
+            bodies,
             request_limits,
             selection,
             limits: host
@@ -2896,6 +3143,26 @@ impl Routing {
                             &self.upstreams,
                             &self.preview_values,
                         );
+
+                        // Section 4.23: a detour's paths are matched
+                        // against the path as the serving release's
+                        // rules rewrite it, since which release serves
+                        // is what is being decided.
+
+                        let rewritten = origin
+                            .is_none()
+                            .then(|| releases.serving.rewritten(path))
+                            .flatten()
+                            .filter(|outcome| outcome.redirect.is_none())
+                            .map(|outcome| {
+                                let stripped = scope.path.strip_suffix(path).unwrap_or(scope.path);
+                                format!("{stripped}{}", outcome.location)
+                            });
+
+                        let scope = Scope {
+                            path: rewritten.as_deref().unwrap_or(scope.path),
+                            route: scope.route,
+                        };
                         let (chosen, scoped_out) =
                             within_scope(chosen, releases, policy, scope, client);
 
@@ -2916,6 +3183,7 @@ impl Routing {
                 redirects: RedirectFlags::default(),
                 sendfile: Arc::default(),
                 maintenance: None,
+                client_class: None,
                 upstream: None,
                 grpc_web: Arc::default(),
                 static_path: None,
@@ -2926,6 +3194,7 @@ impl Routing {
                 stripped: String::new(),
                 scoped_out: false,
                 previewed: false,
+                rewrite: None,
             }),
         }
     }
@@ -3281,6 +3550,8 @@ mod tests {
             host: None,
             virtual_host: None,
             method: "GET",
+            ja4: None,
+            verifier: None,
         }
     }
 
@@ -3301,6 +3572,8 @@ mod tests {
         match decision {
             Decision::Serve { server_name, .. } => server_name,
             Decision::Redirect { .. } => Some("redirect".to_owned()),
+            Decision::Rewrite { .. } => Some("rewrite".to_owned()),
+            Decision::Answer { .. } => Some("rule redirect".to_owned()),
             Decision::Maintenance { .. } => Some("maintenance".to_owned()),
             Decision::Misdirected | Decision::NoHost => Some("421".to_owned()),
             Decision::NoRoute => Some("404".to_owned()),
@@ -3425,7 +3698,9 @@ mod tests {
         // a host that only insists on HTTPS redirects to nothing else.
 
         match select(&routing, Some("blog.example.com:8080"), "/", plain, false) {
-            Decision::Redirect { https, canonical } => {
+            Decision::Redirect {
+                https, canonical, ..
+            } => {
                 assert!(!https);
                 assert_eq!(canonical.as_deref(), Some("www.example.com"));
             }
@@ -3433,11 +3708,39 @@ mod tests {
         }
 
         match select(&routing, Some("shop.example.com"), "/", plain, false) {
-            Decision::Redirect { https, canonical } => {
+            Decision::Redirect {
+                https, canonical, ..
+            } => {
                 assert!(https);
                 assert_eq!(canonical, None);
             }
             _ => panic!("not redirected"),
+        }
+
+        // One redirect that does both is permanent only when both are
+        // (issue 1239).
+
+        for (https, canonical, expected) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut snapshot = snapshot.clone();
+            snapshot.hosts[1].https_redirect = true;
+            snapshot.hosts[1].https_redirect_permanent = https;
+            snapshot.hosts[1].canonical_redirect_permanent = canonical;
+            let routing = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(Routing::from_snapshot(&snapshot, None))
+                .unwrap();
+
+            match select(&routing, Some("blog.example.com:8080"), "/", plain, false) {
+                Decision::Redirect { permanent, .. } => {
+                    assert_eq!(permanent, expected, "{https} {canonical}");
+                }
+                _ => panic!("not redirected"),
+            }
         }
 
         // An edge that stops waits for the longest deadline a request
@@ -3809,6 +4112,11 @@ mod tests {
                 app: "shop".to_owned(),
                 release: "r1".to_owned(),
                 serving: true,
+                rewrite: vec![pb::RewriteRule {
+                    from: "/app/a/{rest...}".to_owned(),
+                    to: "/app/api/{rest...}".to_owned(),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
             detour("dev-a", "aa", "/app/api"),
@@ -3856,6 +4164,11 @@ mod tests {
         assert_eq!(served("/app/admin", None), to("dev-b", false));
         assert_eq!(served("/app/apiary", None), to("r1", false));
         assert_eq!(served("/_muru/toolbar/toolbar.js", None), to("r1", false));
+
+        // Section 4.23: its paths are matched against what the serving
+        // release's rewrite rules make of the request.
+
+        assert_eq!(served("/app/a/users", None), to("dev-a", false));
 
         // A preview reaches its detour only under its paths, and its
         // toolbar's; elsewhere the serving release serves, and says so.

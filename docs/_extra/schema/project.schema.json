@@ -159,6 +159,85 @@
       },
       "type": "object"
     },
+    "ClientClass": {
+      "additionalProperties": false,
+      "description": "A `[[client_class]]` rule. A request gets the class when every input the rule names matches, each input matching when any of its entries does; rules are tried in order and a request that matches none is class `default`.",
+      "properties": {
+        "address_list": {
+          "description": "A file of addresses and networks, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "addresses": {
+          "description": "Client addresses and networks, such as 203.0.113.0/24.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cookies": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Cookies by name, each value matched by a regular expression.",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Request headers by name, each value matched by a regular expression: a CDN's verdict, say.",
+          "type": "object"
+        },
+        "ja4": {
+          "description": "JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ja4_list": {
+          "description": "A file of JA4 fingerprints, one a line, as for `user_agent_list`.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The class's name, as logs, metrics, rate limits and applications see it.",
+          "type": "string"
+        },
+        "user_agent": {
+          "description": "User-Agent substrings, compared without regard to case.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "user_agent_list": {
+          "description": "A file of User-Agent substrings, one a line, relative to the configuration file's directory and read again when it changes.",
+          "type": "string"
+        },
+        "user_agent_regex": {
+          "description": "Regular expressions matched against the User-Agent header.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verify": {
+          "description": "`dns` confirms the client's address by reverse and forward lookup against `verify_domains`; until it is confirmed the rule does not match.",
+          "type": "string"
+        },
+        "verify_domains": {
+          "description": "The domains a verified name must be, or end in.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "CommandInput": {
       "additionalProperties": false,
       "description": "An input a command takes.",
@@ -391,7 +470,7 @@
     "Declaration2": {
       "anyOf": [
         {
-          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`.",
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var, `${app:NAME}` is the application, by `name`, `release`, `revision` or `deployment`, and `$$` is a `$`.",
           "type": "string"
         },
         {
@@ -429,7 +508,7 @@
       "description": "The table form of a var's declaration.",
       "properties": {
         "default": {
-          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var and `$$` is a `$`. With none, the var must be set where the project runs.",
+          "description": "The value: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` is another var, `${app:NAME}` is the application, by `name`, `release`, `revision` or `deployment`, and `$$` is a `$`. With none, the var must be set where the project runs.",
           "type": "string"
         }
       },
@@ -496,7 +575,7 @@
           "type": "string"
         },
         "path": {
-          "description": "An application path the edge asks for the page, as an internal sub-request that sees `REDIRECT_STATUS` and `muru.error_reason`.",
+          "description": "An application path the edge asks for the page, as an internal sub-request that sees `muru.original_status` and `muru.error_reason`.",
           "type": "string"
         },
         "template": {
@@ -1070,10 +1149,30 @@
       },
       "type": "object"
     },
+    "RedirectLasting": {
+      "description": "How long a client may remember a redirect.",
+      "oneOf": [
+        {
+          "const": "temporary",
+          "description": "Asked again each time: 307, or 302 where the method becomes GET.",
+          "type": "string"
+        },
+        {
+          "const": "permanent",
+          "description": "Remembered by the client: 308, or 301 where the method becomes GET.",
+          "type": "string"
+        }
+      ]
+    },
     "RequestRule": {
       "additionalProperties": false,
       "description": "A rule for some of a release's requests, one of the `[[tool.muru.requests]]` or `[[app.NAME.release.ID.requests]]` entries: which requests it is for, selected as a worker group selects its own, and what those requests may do. A request takes each key from the rule that ranks first among those that match it and set the key, then from the release's own table. A rule asking with more `match` lists ranks before one asking with fewer; among rules asking as much, the path with more segments does, and between two of a length the one with a literal segment where the other first has `*`. A rule without `paths` ranks as `/`.",
       "properties": {
+        "chunked_body": {
+          "default": "reject",
+          "description": "What becomes of a request body sent without a length, a chunked one: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`, to be read to its end. Not with `upload`, which receives such a body itself.",
+          "type": "string"
+        },
         "compression": {
           "$ref": "#/$defs/Compression",
           "description": "How the responses are compressed, each key over the same key of the level beneath. It applies to the release's own static files as well."
@@ -1124,6 +1223,11 @@
           "default": false,
           "description": "Ask the application with the request's headers alone before the body is read. Needs `upload`.",
           "type": "boolean"
+        },
+        "request_encoding": {
+          "default": "reject",
+          "description": "What becomes of a request body with a `Content-Encoding`: `reject` answers 415; `decode` has the edge decode gzip, zstd or br, with `max_body_size` bounding the decoded body, which the application reads to its end with no `CONTENT_LENGTH`, or which an `upload` stores; `pass` gives the application the body and the header as the client sent them.",
+          "type": "string"
         },
         "response_headers": {
           "$ref": "#/$defs/ResponseHeaders",
@@ -1265,6 +1369,74 @@
           "type": "string"
         }
       ]
+    },
+    "RewriteMethod": {
+      "description": "Whether a redirect has the client repeat its method and body.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The method and the body are sent again to the new place.",
+          "type": "string"
+        },
+        {
+          "const": "get",
+          "description": "The client asks the new place with a GET.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteQuery": {
+      "description": "What a rewrite rule does with the client's query string.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The client's query string goes with the request.",
+          "type": "string"
+        },
+        {
+          "const": "drop",
+          "description": "It is left off, and the one `to` carries, if any, is used.",
+          "type": "string"
+        },
+        {
+          "const": "merge",
+          "description": "It follows the one `to` carries.",
+          "type": "string"
+        }
+      ]
+    },
+    "RewriteRule": {
+      "additionalProperties": false,
+      "description": "A rewrite rule, one of the `[[tool.muru.rewrite]]` entries of a project, of a declared release's `rewrite`, or of a route's `rewrite`: a request whose whole path matches `from` is served as `to`, with its method and body kept, or with `redirect` is answered with a redirect there. A list's rules are tried in the order written and the first that matches is used; the path it gives is not tried against the list again.",
+      "properties": {
+        "from": {
+          "description": "The path the rule is for, whole: `{name}` stands for exactly one segment and a last `{name...}` for the rest of the path, so `/p/{id}` matches `/p/7` and not `/p/7/edit`. A project's rule matches the path the release sees, a route's the path the client sent.",
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/RewriteMethod",
+          "default": "keep",
+          "description": "For a redirect: `keep` (the default) has the client repeat its method and body, with 307 or 308; `get` has it ask again with a GET, with 302 or 301."
+        },
+        "query": {
+          "$ref": "#/$defs/RewriteQuery",
+          "default": "keep",
+          "description": "What becomes of the client's query string: `keep` (the default), `drop`, or `merge`, which adds it to the one `to` carries."
+        },
+        "redirect": {
+          "$ref": "#/$defs/RedirectLasting",
+          "description": "Answer a redirect to `to` in place of serving it: `temporary` or `permanent`."
+        },
+        "to": {
+          "description": "Where the request goes: a path with the captures of `from` in it, or for a redirect an `http://` or `https://` URL as well. A project's path is within the application.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
     },
     "RunPort": {
       "anyOf": [
@@ -1438,7 +1610,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
+          "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
           "type": "object"
         }
       },
@@ -1585,6 +1757,19 @@
       ],
       "type": "object"
     },
+    "SecretSource": {
+      "anyOf": [
+        {
+          "description": "The secret's name.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/SecretRef",
+          "description": "A store and a key in it."
+        }
+      ],
+      "description": "Which secret an `env` value is: the name a project gives it, which each mode binds, or a store and key, which only an operator's file may write."
+    },
     "SecretValue": {
       "additionalProperties": false,
       "description": "A secret reference in an `[env]` table.",
@@ -1595,8 +1780,8 @@
           "type": "string"
         },
         "secret": {
-          "$ref": "#/$defs/SecretRef",
-          "description": "The store and key."
+          "$ref": "#/$defs/SecretSource",
+          "description": "Which secret. In a project's settings, the name the project gives it, such as `db_password`: lowercase letters, digits and underscores. Each way of running the application binds the name to where the value comes from. In an operator's file, a name or a table with the `store` and the `key`."
         }
       },
       "required": [
@@ -1856,7 +2041,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`.",
+          "description": "The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`.",
           "type": "object"
         }
       },
@@ -2134,7 +2319,7 @@
       "description": "A template in an `[env]` table: the variable is given the text with its references replaced, each time a process starts. A value written as a string is never a template.",
       "properties": {
         "template": {
-          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
+          "description": "The text, in which `${place:NAME}` is a place's absolute path, `${env:NAME}` is the value of another variable the process starts with, `${var:NAME}` is a value `[tool.muru.vars]` declares, `${app:NAME}` is the application the process belongs to (`${app:name}`, `${app:release}`, `${app:revision}`, the commit the release came from, empty when none is known, and `${app:deployment}`) and `$$` is a `$`. Any other `$` is refused. A reference to the variable's own name is the value it has without this entry; one to a variable that is not set, or to a secret, is refused. A command's table takes `${input:NAME}` too, and a service's `${service:index}` and `${service:run_dir}`.",
           "type": "string"
         }
       },
@@ -2267,6 +2452,13 @@
       "default": false,
       "description": "Treat a 200 response with a `Location` starting with `/` and no body as an internal redirect, the CGI convention.",
       "type": "boolean"
+    },
+    "client_class": {
+      "description": "The application's own client classes: rules that name the class of a request to this application that the operator's rules left `default`, for its worker groups and its requests rules to match. A class of the same name in this mode's file for the application, or in the operator's, takes this one's place. A list file is taken from the project.",
+      "items": {
+        "$ref": "#/$defs/ClientClass"
+      },
+      "type": "array"
     },
     "commands": {
       "additionalProperties": {
@@ -2453,6 +2645,13 @@
       },
       "type": "array"
     },
+    "rewrite": {
+      "description": "Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees.",
+      "items": {
+        "$ref": "#/$defs/RewriteRule"
+      },
+      "type": "array"
+    },
     "run": {
       "$ref": "#/$defs/RunSettings",
       "description": "How `muructl run` serves the project, which the daemon ignores."
@@ -2522,7 +2721,7 @@
       "additionalProperties": {
         "$ref": "#/$defs/Declaration2"
       },
-      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
+      "description": "Values declared once by name, which a template refers to as `${var:NAME}`: in a `template` value of an `env` table and in every argument of a command's `run`, a service's `command` and a managed server's `command`. A value is text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`, a table with `default`, or `{}` for a value every way of running must set. A named value is given to no process as a variable, and holds no secret.",
       "type": "object"
     },
     "websocket_max_message_size": {
