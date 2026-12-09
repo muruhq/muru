@@ -2812,6 +2812,17 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub local_names: Option<bool>,
+    /// The room a file system that the daemon writes to must have left,
+    /// as a share of its size such as `10%`, which holds for its inodes
+    /// too, or as a size such as `1GB`. The daemon checks once a
+    /// minute: a file system that goes under it raises the event
+    /// `disk.low`, and one that rises a tenth above it again raises
+    /// `disk.recovered`. `muructl status` marks a file system under it
+    /// as low, and `muructl doctor` warns of one. `0%` turns the
+    /// warning off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10%"))]
+    pub disk_warning: Option<String>,
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how

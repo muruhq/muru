@@ -183,6 +183,7 @@ websockets 0 open
 cpu      no CPU quota, 10 CPUs from cpuset.cpus.effective
 memory   no memory.max
 caps     max_body_size 100MB (built-in), queue_timeout 30s (built-in), request_deadline 10m (built-in), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+disk     /run/muru (run, spool) 55.1GB free of 58.4GB
 data     none: muructl serve was given no data directory; --data-dir or MURU_SERVE_DATA_DIR names one
 ```
 

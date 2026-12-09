@@ -511,6 +511,21 @@ message Status {
   string budget_memory_from = 30;   // where that limit comes from: file (the daemon's configuration file) or cgroup (the daemon's own cgroup); empty with none
   repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
   repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
+  repeated FileSystem file_systems = 33; // the file systems the directories written to are on, each once, read when asked (issue 1258)
+}
+
+// A file system that directories of Muru's are on (issue 1258), as
+// statvfs says it when asked. Directories on one device are one file
+// system, so a client counts none twice.
+message FileSystem {
+  string device = 1;                // the file system's identity: the device's major and minor numbers, as 8:1
+  string path = 2;                  // the first directory of Muru's on it: the state, run, log and cache directories, then envs, uv-cache, python, sources, static and spool beneath the state directory, then each application's data directory
+  repeated string dirs = 3;         // what of Muru's is on it: state, run, log, cache, envs, uv-cache, python, sources, static, spool, data:APP, and media:APP and uploads:APP where they are outside the data directory; a run's and a serve's are run, state, spool and data
+  uint64 size_bytes = 4;            // the file system's size
+  uint64 avail_bytes = 5;           // the room for an unprivileged user, without root's reserve
+  uint64 inodes = 6;                // how many inodes it has; 0 where the file system reports none
+  uint64 inodes_avail = 7;          // the inodes an unprivileged user may still take
+  bool low = 8;                     // under the warning threshold, [daemon] disk_warning; a run's and a serve's is 10 %
 }
 
 // A cap in force on what an application may ask for a request (issue

@@ -1223,6 +1223,23 @@ pub async fn processes(
 }
 
 impl Info {
+    /// The file systems the daemon's directories are on now (issue
+    /// 1258), each marked low when under `[daemon] disk_warning`. It
+    /// asks the file systems, so it is for the blocking pool.
+    pub fn file_systems(
+        &self,
+        apps: &[crate::model::App],
+    ) -> Vec<muru_proto::admin::v1::FileSystem> {
+        let dirs = crate::filesystems::daemon_dirs(
+            &self.locations,
+            self.provisioning.isolation.python_install_dir.as_deref(),
+            apps,
+        );
+        let threshold = *self.disk_warning.read().expect("warning poisoned");
+
+        crate::filesystems::systems(&dirs, &threshold)
+    }
+
     /// The deployment that owns the application `app` (issue 1246):
     /// the one a deploy or an apply under way places it in, else the
     /// one the store has (`deployments::of_app`).
@@ -1270,6 +1287,49 @@ impl Drop for Placed {
     }
 }
 
+/// Check the file systems the daemon writes to against `[daemon]
+/// disk_warning` (issue 1258), now and once a minute: `disk.low` for
+/// one that has gone under it and `disk.recovered` for one that has
+/// risen a margin above it again. What was low is kept here, in memory,
+/// so a daemon that starts on a low file system says so once.
+async fn watch_disks(info: Arc<Info>, store: Arc<Store>, events: Events) {
+    let mut watch = crate::filesystems::Watch::default();
+    let mut interval = tokio::time::interval(crate::filesystems::CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+
+        // Asking a file system can block, so it is off the runtime.
+
+        let asked = {
+            let info = Arc::clone(&info);
+            let store = Arc::clone(&store);
+
+            tokio::task::spawn_blocking(move || {
+                info.file_systems(&store.apps().unwrap_or_default())
+            })
+            .await
+        };
+
+        let Ok(systems) = asked else {
+            continue;
+        };
+
+        let threshold = *info.disk_warning.read().expect("warning poisoned");
+
+        for change in watch.check(&systems, &threshold) {
+            let level = if change.kind == "disk.low" {
+                "warning"
+            } else {
+                "info"
+            };
+
+            events.emit(change.kind, &change.subject, level, &change.message);
+        }
+    }
+}
+
 /// Facts about the running daemon, for status.
 pub struct Info {
     /// Where everything lives.
@@ -1309,6 +1369,9 @@ pub struct Info {
     /// `[daemon] max_source_size`, the largest source archive stored
     /// (issue 865), in bytes, as a reload may change it.
     pub max_source_size: std::sync::atomic::AtomicU64,
+    /// `[daemon] disk_warning`, the room a file system must have left,
+    /// read at each check and each status (issue 1258).
+    pub disk_warning: std::sync::RwLock<crate::filesystems::Threshold>,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -2865,6 +2928,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
+        disk_warning: std::sync::RwLock::new(settings.disk_warning),
         local_names: settings.local_names,
         listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
@@ -2908,6 +2972,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         underway: underway.clone(),
         runs: runs.clone(),
     };
+
+    // Issue 1258: the file systems are checked against the warning
+    // threshold now and once a minute.
+
+    let disks = tokio::spawn(watch_disks(
+        Arc::clone(&info),
+        Arc::clone(&store),
+        events.clone(),
+    ));
 
     // The metrics listener (section 11.1), on an internal address.
 
@@ -3585,6 +3658,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         scraper.abort();
     }
 
+    disks.abort();
     daemon.sinks.stop();
 
     if let Some(pages) = pages {
@@ -5311,6 +5385,20 @@ impl Daemon {
             report.changed("[daemon] max_source_size", "at the next source stored");
         } else {
             report.unchanged("[daemon] max_source_size");
+        }
+
+        // Issue 1258: the room a file system must have left, read at
+        // each check.
+
+        let warning = std::mem::replace(
+            &mut *self.info.disk_warning.write().expect("warning poisoned"),
+            settings.disk_warning,
+        );
+
+        if warning != settings.disk_warning {
+            report.changed("[daemon] disk_warning", "at the next check");
+        } else {
+            report.unchanged("[daemon] disk_warning");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.
@@ -7206,6 +7294,47 @@ impl Daemon {
                     count as f64,
                 ));
             }
+        }
+
+        // Issue 1258: the file systems the daemon writes to, asked at
+        // each scrape off the runtime, and left out when one does not
+        // answer in time, so a file system that hangs holds nothing up.
+
+        let asked = {
+            let info = Arc::clone(&self.info);
+            let store = Arc::clone(&self.store);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    info.file_systems(&store.apps().unwrap_or_default())
+                }),
+            )
+            .await
+        };
+
+        if let Ok(Ok(systems)) = asked {
+            samples.extend(crate::filesystems::samples(&systems));
+        }
+
+        // The cgroup's figures as last read, and the node's memory
+        // budget, each where there is one.
+
+        if let Some(limits) = &*self.info.cgroup_limits.lock().expect("limits poisoned") {
+            samples.extend(crate::filesystems::cgroup_samples(limits));
+        }
+
+        let budget_memory = {
+            let defined = self.info.defined.read().expect("defined names poisoned");
+            defined.budget.budget.memory
+        };
+
+        if let Some(memory) = budget_memory {
+            samples.push(muru_edge::metrics::Sample::new(
+                "muru_budget_memory_bytes",
+                &[],
+                memory as f64,
+            ));
         }
 
         muru_edge::metrics::render(&muru_edge::metrics::aggregate(samples))

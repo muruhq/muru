@@ -2036,19 +2036,65 @@ fn check_disk(installation: &Installation, report: &mut Report) {
         }
     }
 
-    if !failed {
-        report.pass(
+    // Issue 1258: each file system the daemon writes to that is under
+    // the threshold the daemon warns at, by the daemon's own reckoning.
+
+    let threshold = disk_warning_in_file(&locations.config.path);
+    let apps = installation
+        .store
+        .as_ref()
+        .and_then(|store| store.apps().ok())
+        .unwrap_or_default();
+    let dirs = muru_controller::filesystems::daemon_dirs(locations, None, &apps);
+    let low: Vec<String> = muru_controller::filesystems::systems(&dirs, &threshold)
+        .iter()
+        .filter(|system| system.low)
+        .map(|system| muru_controller::filesystems::low_message(system, &threshold))
+        .collect();
+
+    if failed {
+        for message in low {
+            report.warn(CHECK, message, Some("muructl release prune"));
+        }
+
+        return;
+    }
+
+    let found = match room.is_empty() {
+        true => "no location exists yet".to_owned(),
+        false => format!(
+            "each location belongs to {} and has room: {} free",
+            muru_controller::processes::user_name(owner),
+            room.join(", ")
+        ),
+    };
+
+    // A file system that is low is not a fault, and whoever runs the
+    // node should know.
+
+    if low.is_empty() {
+        report.pass(CHECK, found);
+    } else {
+        report.warn(
             CHECK,
-            match room.is_empty() {
-                true => "no location exists yet".to_owned(),
-                false => format!(
-                    "each location belongs to {} and has room: {} free",
-                    muru_controller::processes::user_name(owner),
-                    room.join(", ")
-                ),
-            },
+            format!("{found}; {}", low.join("; ")),
+            Some("muructl release prune"),
         );
     }
+}
+
+/// The room a file system must have left, as the daemon's configuration
+/// file sets it in `[daemon] disk_warning`, or the default where the
+/// file sets none or cannot be read.
+fn disk_warning_in_file(config: &Path) -> muru_controller::filesystems::Threshold {
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+        .and_then(|document| {
+            let warning = document.get("daemon")?.get("disk_warning")?.as_str()?;
+            muru_controller::filesystems::Threshold::parse(warning).ok()
+        })
+        .unwrap_or_default()
 }
 
 /// The memory limit the daemon's configuration file gives the node's

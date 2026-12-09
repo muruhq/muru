@@ -4915,6 +4915,7 @@ pub async fn show_status(
         }
 
         print!("{}", caps_line(&status.caps));
+        print!("{}", disk_lines(&status.file_systems));
 
         if let Some(data) = &data {
             print!("{}", data_lines(data, false));
@@ -4972,6 +4973,7 @@ pub async fn show_status(
     }
 
     print!("{}", caps_line(&status.caps));
+    print!("{}", disk_lines(&status.file_systems));
 
     if let Some(data) = &data {
         println!("app      {}", data.app);
@@ -5003,6 +5005,22 @@ fn caps_line(caps: &[pb::RequestCap]) -> String {
         .collect();
 
     format!("caps     {}\n", caps.join(", "))
+}
+
+/// The file systems an instance's directories are on, a line each of
+/// `muructl status` (issue 1258): where it is, what of Muru's is on it
+/// and its room, marked when it is under the warning threshold.
+fn disk_lines(systems: &[pb::FileSystem]) -> String {
+    systems
+        .iter()
+        .map(|system| {
+            format!(
+                "disk     {}{}\n",
+                muru_controller::filesystems::describe(system),
+                if system.low { ", low" } else { "" }
+            )
+        })
+        .collect()
 }
 
 /// The caps in force for an application, as `muructl app show` and

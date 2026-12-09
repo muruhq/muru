@@ -115,6 +115,9 @@ pub struct NodeSettings {
     /// `[daemon] max_source_size`: the largest source archive stored,
     /// and the most one may unpack to, in bytes (issue 865).
     pub max_source_size: u64,
+    /// `[daemon] disk_warning`: the room a file system the daemon writes
+    /// to must have left (issue 1258).
+    pub disk_warning: crate::filesystems::Threshold,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -345,6 +348,7 @@ impl NodeSettings {
             keep_command_runs: keep_command_runs_from(daemon)?,
             keep_releases: daemon.and_then(|table| table.keep_releases),
             max_source_size: max_source_size_from(daemon)?,
+            disk_warning: disk_warning_from(daemon)?,
             local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
             budget,
             tools: document.tools.clone().unwrap_or_default(),
@@ -791,6 +795,18 @@ fn keep_command_runs_from(daemon: Option<&muru_config::Daemon>) -> Result<usize,
         Some(0) => Err("[daemon] keep_command_runs must be at least 1".to_owned()),
         Some(keep) => Ok(keep as usize),
     }
+}
+
+/// `[daemon] disk_warning`, or the default.
+fn disk_warning_from(
+    daemon: Option<&muru_config::Daemon>,
+) -> Result<crate::filesystems::Threshold, String> {
+    let text = daemon
+        .and_then(|table| table.disk_warning.as_deref())
+        .unwrap_or(crate::filesystems::DEFAULT_WARNING);
+
+    crate::filesystems::Threshold::parse(text)
+        .map_err(|error| format!("[daemon] disk_warning: {error}"))
 }
 
 /// `[daemon] max_source_size` in bytes, or the default.

@@ -511,7 +511,20 @@ impl Admin for Service {
             &crate::caps::node_from(&info.caps_stated.read().expect("caps poisoned")),
         );
 
+        // Issue 1258: the file systems its directories are on, asked
+        // now, off the runtime.
+
+        let file_systems = {
+            let info = Arc::clone(&self.handle.info);
+            let apps = apps.clone();
+
+            tokio::task::spawn_blocking(move || info.file_systems(&apps))
+                .await
+                .map_err(internal)?
+        };
+
         Ok(Response::new(pb::Status {
+            file_systems,
             caps,
             services,
             budget_memory,
