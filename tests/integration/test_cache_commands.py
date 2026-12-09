@@ -5,6 +5,7 @@ daemon and with none running."""
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -149,3 +150,68 @@ def test_cache_list_through_a_daemon_and_without_one(tmp_path: Path) -> None:
     names = {item["name"] for item in answer["daemon"]["removed"]}
     assert names == {"uv-cache/alice", f"{version}/cp313"}, answer
     assert not (state / "uv-cache/alice").exists()
+
+
+def test_the_daemon_prunes_its_cache_after_an_upgrade_and_a_removal(tmp_path: Path) -> None:
+    # Issue 1202: with prune_cache set, the runtime libraries of other
+    # versions go when the daemon starts as another version than the
+    # one that last ran, and after releases are removed.
+
+    state = tmp_path / "state"
+    stale = state / "runtime/0.9.0/cp313"
+    write(stale / "muru/__init__.py")
+    daemon = start_daemon(tmp_path, config_extra="[daemon]\nprune_cache = true\n")
+
+    try:
+        # No daemon recorded its version on the state directory before.
+
+        line = daemon.wait_for_log("after an upgrade (subject=cache)")
+        assert "removed runtime libraries 0.9.0/cp313, giving back" in daemon.log(), line
+        assert not stale.exists()
+
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "node: [daemon] prune_cache = true (daemon configuration)" in effective, effective
+
+        # One prune after the removal, and none for a start that
+        # removed nothing.
+
+        for _ in range(3):
+            daemon.deploy("shop", SHOP, "--processes", "1", "--retain", "0")
+
+        write(stale / "muru/__init__.py")
+        daemon.muructl("release", "remove", "shop@r1", "--yes")
+        daemon.wait_for_log("after releases were removed (subject=cache)")
+        assert not stale.exists()
+
+        # A prune by hand through the daemon is recorded the same way.
+
+        write(stale / "muru/__init__.py")
+        daemon.muructl("cache", "prune", "daemon", "--yes")
+        daemon.wait_for_log("by hand (subject=cache)")
+        assert daemon.events().count("cache.pruned") == 3
+    finally:
+        daemon.stop()
+
+    # The same version starts again and prunes nothing; told another
+    # version ran last, it prunes and names it.
+
+    write(stale / "muru/__init__.py")
+    again = start_daemon(tmp_path, config_extra="[daemon]\nprune_cache = true\n")
+
+    try:
+        assert again.muructl("status").returncode == 0
+    finally:
+        again.stop()
+
+    assert stale.exists()
+
+    with sqlite3.connect(state / "muru.sqlite") as store:
+        store.execute("UPDATE node_state SET value = '0.9.0' WHERE key = 'daemon_version'")
+
+    upgraded = start_daemon(tmp_path, config_extra="[daemon]\nprune_cache = true\n")
+
+    try:
+        upgraded.wait_for_log("after an upgrade from version 0.9.0 (subject=cache)")
+        assert not stale.exists()
+    finally:
+        upgraded.stop()

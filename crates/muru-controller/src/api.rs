@@ -28,6 +28,7 @@ pub async fn serve(
     handle: Handle,
     shutdown: oneshot::Receiver<()>,
     mut retained: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut upkept: tokio::sync::mpsc::UnboundedReceiver<crate::cache::Upkeep>,
 ) -> anyhow::Result<impl std::future::Future<Output = anyhow::Result<()>>> {
     // Unix socket paths are limited to about a hundred bytes, which a
     // deep runtime directory can exceed (section 13.8 keeps the defaults
@@ -62,8 +63,23 @@ pub async fn serve(
 
         retention.settle_sources_at_start().await;
 
-        while let Some(app) = retained.recv().await {
-            retention.apply_retention(&app).await;
+        // Issue 1202: the cache is looked at once as the daemon starts,
+        // for what an upgrade left stale, and after releases are
+        // removed.
+
+        retention.prune_cache_at_start().await;
+
+        loop {
+            tokio::select! {
+                app = retained.recv() => {
+                    let Some(app) = app else { break };
+                    retention.apply_retention(&app).await;
+                }
+                told = upkept.recv() => {
+                    let Some(told) = told else { break };
+                    retention.upkeep(told, &mut upkept).await;
+                }
+            }
         }
     });
 
@@ -1601,6 +1617,10 @@ impl Admin for Service {
                 .join("; ");
         }
 
+        if !planned.is_empty() {
+            self.told_removed();
+        }
+
         // Section 8.8: every source the daemon held for it goes, those
         // no release ever ran from among them.
 
@@ -2854,16 +2874,12 @@ impl Admin for Service {
         request: Request<pb::PruneCacheRequest>,
     ) -> Result<Response<pb::RemoveCacheResponse>, Status> {
         let request = request.into_inner();
-        let releases = self.handle.store.releases(None).map_err(internal)?;
-        let locations = self.handle.info.locations.clone();
         let named = |text: String| (!text.is_empty()).then_some(text);
         let (version, tag) = (named(request.version), named(request.tag));
 
-        let answer = tokio::task::spawn_blocking(move || {
-            crate::cache::prune_state(&locations, &releases, version, tag, request.dry_run)
-        })
-        .await
-        .map_err(internal)?;
+        let answer = self
+            .prune_cache_for(crate::cache::Why::ByHand, version, tag, request.dry_run)
+            .await?;
 
         Ok(Response::new(answer))
     }
@@ -4530,6 +4546,12 @@ impl Admin for Service {
             layers.extend(config::route_layers(&self.handle.store, &document, &limits));
             layers.extend(named_layers(&document, &self.handle));
 
+            // Issue 1202: whether the node prunes its cache.
+
+            layers.push(crate::settings::prune_cache_layer(
+                *self.handle.info.prune_cache.read().expect("cache poisoned"),
+            ));
+
             // Issue 1157: the releases kept of each application, with
             // where the number is set.
 
@@ -5132,6 +5154,114 @@ impl Service {
         store
             .mark_settings_deployed(&request.app, &file.path)
             .map_err(internal)
+    }
+
+    /// Issue 1202: tell the upkeep of the cache that releases were
+    /// removed. It prunes once the action that removed them has ended.
+    fn told_removed(&self) {
+        let _ = self.handle.info.upkeep.send(crate::cache::Upkeep::Removed);
+    }
+
+    /// Issue 1202: record the version of the daemon that runs on the
+    /// state directory, and prune the cache when the daemon that last
+    /// ran was of another.
+    async fn prune_cache_at_start(&self) {
+        let store = &self.handle.store;
+        let version = env!("CARGO_PKG_VERSION");
+
+        let recorded = match store.node_value(crate::cache::DAEMON_VERSION) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(%error, "reading the version of the daemon that last ran failed");
+                return;
+            }
+        };
+
+        if !crate::cache::upgraded(recorded.as_deref(), version) {
+            return;
+        }
+
+        if let Err(error) = store.set_node_value(crate::cache::DAEMON_VERSION, version) {
+            tracing::warn!(%error, "recording the version of the daemon failed");
+        }
+
+        self.prune_cache_when_set(crate::cache::Why::Upgrade(recorded))
+            .await;
+    }
+
+    /// Issue 1202: act on what the upkeep of the cache was told. A
+    /// removal is acted on once the action that made it has ended, and
+    /// one prune covers every release that action removed.
+    async fn upkeep(
+        &self,
+        told: crate::cache::Upkeep,
+        upkept: &mut tokio::sync::mpsc::UnboundedReceiver<crate::cache::Upkeep>,
+    ) {
+        match told {
+            crate::cache::Upkeep::Removed => {
+                drop(self.applying.lock().await);
+
+                while let Ok(crate::cache::Upkeep::Removed) = upkept.try_recv() {}
+
+                self.prune_cache_when_set(crate::cache::Why::Removed).await;
+            }
+        }
+    }
+
+    /// Issue 1202: prune the daemon's cache as `muructl cache prune
+    /// daemon` does, when `[daemon] prune_cache` says to. What went is
+    /// an event, and so is a prune that fails, which is nothing more.
+    async fn prune_cache_when_set(&self, why: crate::cache::Why) {
+        let (prune, _) = *self.handle.info.prune_cache.read().expect("cache poisoned");
+
+        if !prune {
+            return;
+        }
+
+        if let Err(error) = self.prune_cache_for(why.clone(), None, None, false).await {
+            self.handle.events.emit(
+                "cache.prune_failed",
+                "cache",
+                "warning",
+                &format!("the prune {} failed: {}", why.describe(), error.message()),
+            );
+        }
+    }
+
+    /// Prune the daemon's cache: the runtime libraries of other
+    /// versions, or of the version or tag named, and, with neither
+    /// named, the downloaded Pythons no release uses. What went is a
+    /// `cache.pruned` event saying `why`, and what could not be removed
+    /// a `cache.prune_failed` one.
+    async fn prune_cache_for(
+        &self,
+        why: crate::cache::Why,
+        version: Option<String>,
+        tag: Option<String>,
+        dry_run: bool,
+    ) -> Result<pb::RemoveCacheResponse, Status> {
+        let releases = self.handle.store.releases(None).map_err(internal)?;
+        let locations = self.handle.info.locations.clone();
+
+        let answer = tokio::task::spawn_blocking(move || {
+            crate::cache::prune_state(&locations, &releases, version, tag, dry_run)
+        })
+        .await
+        .map_err(internal)?;
+
+        if let Some(message) = crate::cache::pruned_message(&answer, &why) {
+            self.handle
+                .events
+                .emit("cache.pruned", "cache", "notice", &message);
+        }
+
+        if let Some(message) = crate::cache::failed_message(&answer, &why) {
+            self.handle
+                .events
+                .emit("cache.prune_failed", "cache", "warning", &message);
+        }
+
+        Ok(answer)
     }
 
     /// The releases kept of an application beside the serving and
@@ -5854,6 +5984,7 @@ impl Service {
         self.handle
             .events
             .emit("release.removed", &format!("{app}@{id}"), "notice", why);
+        self.told_removed();
 
         for failure in self.remove_files(app, id, keep_logs).await {
             tracing::warn!("removing a file of {app}@{id} failed: {failure}");
@@ -6024,6 +6155,14 @@ impl Service {
             for failure in self.settle_sources(app, Vec::new()).await {
                 tracing::warn!("removing an unused source of {app} failed: {failure}");
             }
+        }
+
+        if answer
+            .removed
+            .iter()
+            .any(|release| release.error.is_empty())
+        {
+            self.told_removed();
         }
 
         settle_freed(&mut answer);

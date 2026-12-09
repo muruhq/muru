@@ -318,7 +318,52 @@ Remove 2 items, freeing 122.7MB? [y/N]
 
 Name `user` or `daemon` for one area. `--version` or `--tag` removes
 just the runtime libraries of that version or interpreter tag, muructl's
-own included. Muru never prunes on its own.
+own included.
+
+### Having the daemon prune
+
+`prune_cache` in the `[daemon]` table of the daemon's configuration
+file has the daemon prune its own data itself, as `muructl cache prune
+daemon` does:
+
+```toml
+[daemon]
+keep_releases = 3
+prune_cache = true
+```
+
+It is off unless set. With it, the daemon prunes at the two moments its
+data goes stale:
+
+- **When it starts as another version of Muru** than the daemon that
+  last ran on its state directory, after an upgrade in place or a
+  restart on a new package. The runtime libraries of the version before
+  stay while a release still runs with them.
+
+- **After releases are removed,** by `keep_releases`, `muructl release
+  prune`, `muructl release remove`, `muructl app remove` or `muructl
+  apply --prune`. One prune follows each of those, however many
+  releases it removed.
+
+What goes is what the command removes: runtime libraries of other
+versions and downloaded Pythons that no release uses. What a release
+uses stays, whatever the release's state, a stopped one included.
+
+A prune that removed something raises the [event](events.md)
+`cache.pruned`, which names what went, the space given back and why the
+prune ran. A prune by hand through the daemon raises it too:
+
+```
+   431 10:02:41 notice   cache.pruned         cache                    removed runtime libraries 1.0.0/cp313; Pythons cpython-3.12-linux-x86_64-gnu, giving back 122.7MB, after releases were removed
+```
+
+A prune that fails raises the warning `cache.prune_failed` and changes
+nothing else: the start or the removal before it stands.
+
+`muructl deployment show --effective` lists `prune_cache` with where it
+is set, and `muructl daemon reload` reads a change. The user cache is
+pruned only by hand, and a development run and `muructl serve` have no
+such setting.
 
 ### Clearing an area
 

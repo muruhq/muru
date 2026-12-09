@@ -322,6 +322,11 @@
           },
           "type": "array"
         },
+        "prune_cache": {
+          "default": false,
+          "description": "Whether the daemon removes from its cache the runtime libraries of other versions of Muru and the downloaded Pythons that no release uses, as `muructl cache prune daemon` does. It does so when it starts as another version of Muru than the daemon that last ran on its state directory, and after releases are removed. What a release uses is never removed. A prune that removes something raises the event `cache.pruned`, and one that fails `cache.prune_failed`.",
+          "type": "boolean"
+        },
         "services": {
           "$ref": "#/$defs/ServicesAccepted",
           "default": "all",

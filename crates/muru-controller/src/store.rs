@@ -213,6 +213,10 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
     device INTEGER NOT NULL,
     inode INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ";
 
 /// The key of the record of the file that declared an object of
@@ -261,7 +265,7 @@ impl Default for EventRetention {
 }
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop the oldest beyond `max_count`, which is at least 1,
@@ -370,7 +374,8 @@ impl Store {
         // (issue 486), and version 26 what is kept of an application's
         // services across its releases (issue 488), and version 27 each
         // run's grace after SIGTERM (issue 997), added to an older table
-        // here.
+        // here. Version 30 has what the node remembers of itself by name
+        // (issue 1202), the version of the daemon that last ran first.
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -1908,6 +1913,41 @@ impl Store {
             let last: Option<i64> =
                 connection.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
             Ok(last.unwrap_or(0) as u64)
+        })
+    }
+
+    /// What the node remembers of itself under `key` (issue 1202), such
+    /// as the version of the daemon that last ran; none when nothing was
+    /// ever recorded.
+    pub fn node_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.with(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT value FROM node_state WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Record `value` under `key` as what the node remembers of itself.
+    pub fn set_node_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO node_state (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget what the node remembers under `key`.
+    pub fn remove_node_value(&self, key: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute("DELETE FROM node_state WHERE key = ?1", [key])?;
+            Ok(())
         })
     }
 

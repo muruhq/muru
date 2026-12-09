@@ -382,6 +382,16 @@ The number is of releases kept beside the one serving and the one a
 rollback restores, which are never removed, nor is a release that is
 running.
 
+Set `prune_cache` beside it and the daemon also removes the runtime
+libraries of other versions of Muru and the downloaded Pythons that no
+release uses, after Muru is upgraded and after releases are removed:
+
+```toml
+[daemon]
+keep_releases = 3
+prune_cache = true
+```
+
 By hand:
 
 | Command | Does |

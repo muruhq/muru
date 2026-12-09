@@ -61,6 +61,11 @@ The daemon raises `disk.low` when a file system its directories are on
 has less room than [`disk_warning`](disk-space.md#a-warning-before-one-fills)
 allows, and `disk.recovered` when it has room again.
 
+A prune of the daemon's [cache](disk-space.md#having-the-daemon-prune)
+that removed something raises `cache.pruned`, with what went, the space
+given back and why it ran, and one that fails raises the warning
+`cache.prune_failed`.
+
 ## How long events are kept
 
 Events are kept in the state store by age, with a cap on how many. The

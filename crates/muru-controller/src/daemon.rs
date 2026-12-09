@@ -1366,6 +1366,13 @@ pub struct Info {
     /// that sets none of its own (issue 1157), as a reload may change
     /// it.
     pub keep_releases: std::sync::RwLock<Option<u32>>,
+    /// `[daemon] prune_cache`, whether the daemon prunes its cache after
+    /// an upgrade and after releases are removed (issue 1202), with
+    /// whether the file states it, as a reload may change it.
+    pub prune_cache: std::sync::RwLock<(bool, bool)>,
+    /// Issue 1202: where the upkeep of the cache is told of what may
+    /// have left something stale in it, a removal of releases first.
+    pub upkeep: mpsc::UnboundedSender<crate::cache::Upkeep>,
     /// `[daemon] max_source_size`, the largest source archive stored
     /// (issue 865), in bytes, as a reload may change it.
     pub max_source_size: std::sync::atomic::AtomicU64,
@@ -2930,6 +2937,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // The admin API on its socket.
 
     let (commands, mut inbox) = mpsc::channel::<Command>(64);
+    let (upkeep, upkept) = mpsc::unbounded_channel();
     let handle_commands = commands.clone();
     let info = Arc::new(Info {
         locations: locations.clone(),
@@ -2945,6 +2953,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
+        prune_cache: std::sync::RwLock::new(settings.prune_cache),
+        upkeep,
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
         disk_warning: std::sync::RwLock::new(settings.disk_warning),
         rotation_layers: std::sync::RwLock::new(settings.rotation_layers.clone()),
@@ -3086,7 +3096,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let (retention, retained) = mpsc::unbounded_channel();
 
-    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained).await {
+    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained, upkept).await {
         Ok(api) => api,
         Err(error) => {
             remove_pid_file(&locations);
@@ -5402,6 +5412,19 @@ impl Daemon {
             );
         } else {
             report.unchanged("[daemon] keep_releases");
+        }
+
+        // Issue 1202: whether the cache is pruned, read at each prune.
+
+        let pruned = std::mem::replace(
+            &mut *self.info.prune_cache.write().expect("cache poisoned"),
+            settings.prune_cache,
+        );
+
+        if pruned != settings.prune_cache {
+            report.changed("[daemon] prune_cache", "when releases are next removed");
+        } else {
+            report.unchanged("[daemon] prune_cache");
         }
 
         // Issue 865: the largest source taken, read at each upload.

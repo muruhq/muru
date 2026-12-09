@@ -2808,6 +2808,17 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every release is kept"))]
     pub keep_releases: Option<u32>,
+    /// Whether the daemon removes from its cache the runtime libraries
+    /// of other versions of Muru and the downloaded Pythons that no
+    /// release uses, as `muructl cache prune daemon` does. It does so
+    /// when it starts as another version of Muru than the daemon that
+    /// last ran on its state directory, and after releases are
+    /// removed. What a release uses is never removed. A prune that
+    /// removes something raises the event `cache.pruned`, and one that
+    /// fails `cache.prune_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub prune_cache: Option<bool>,
     /// The largest source archive the daemon stores, and the most one
     /// may unpack to, as a size such as `500MB` or `2GB`. A source
     /// larger than this is refused as it arrives.
