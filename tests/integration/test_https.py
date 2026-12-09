@@ -191,6 +191,8 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
             str(certificate(cache)),
             "--tls-key",
             str(cache / "certs" / "localhost-key.pem"),
+            "--host",
+            "menu.test",
         ],
         env={"MURU_STATE_DIR": str(cache), **no_authority},
         https=True,
@@ -199,6 +201,11 @@ def test_certificate_is_reused_and_can_be_given_explicitly(
     try:
         assert explicit.request_tls("GET", "/", certificate(cache)).status == 200
         assert f"muru: TLS certificate from {certificate(cache)}" in explicit.log()
+
+        # Issue 1277: a --host name that is not under .localhost is
+        # shown as well.
+
+        assert re.search(rf"muru: {APP} is at https://menu\.test:\d+/\n", explicit.log())
     finally:
         explicit.stop()
 
