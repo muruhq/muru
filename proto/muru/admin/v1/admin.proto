@@ -1639,8 +1639,18 @@ message ListEventsRequest {
 
 message ListEventsResponse {
   repeated Event events = 1;
+  // When `after` is above 0 and events after it are past retention and
+  // were removed: the first and last of their sequence numbers, so the
+  // oldest event kept is the one after `past_retention_last`. Both 0
+  // otherwise.
+  uint64 past_retention_first = 2;
+  uint64 past_retention_last = 3;
 }
 
+// When `after` is above 0 and events after it are past retention and
+// were removed, the stream's first event stands for them: a warning of
+// type events.past_retention, kept nowhere, whose sequence is that of the
+// last event removed and whose message gives the range.
 message WatchEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 last = 2;                  // when set, the newest this many after it first, not all

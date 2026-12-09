@@ -237,6 +237,68 @@ def test_a_receiver_outage_delays_nothing_but_delivery(tmp_path: Path, receiver:
         daemon.stop()
 
 
+def test_events_are_capped_by_count_and_a_sink_too_far_behind_says_what_it_skipped(
+    tmp_path: Path, receiver: Receiver
+) -> None:
+    # Issue 1256: the store keeps at most max_count events. A sink whose
+    # receiver is down falls further behind than that, and once it
+    # delivers again it records what was removed underneath it.
+
+    daemon = start_daemon(
+        tmp_path,
+        listeners=[(support.free_port(), False)],
+        config_extra="[events]\nmax_count = 20\n"
+        + sink_config(receiver.port, types="['logs.*', 'events.*']"),
+    )
+
+    def kept() -> list[int]:
+        answer = json.loads(daemon.muructl("events", "--after", "0", "--json").stdout)
+        return [int(event["sequence"]) for event in answer["events"]]
+
+    try:
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "#   node: [events] keep = 7d (default)" in effective, effective
+        assert "#   node: [events] max_count = 20 (daemon configuration)" in effective
+
+        receiver.refuse = True
+
+        for _ in range(30):
+            daemon.muructl("logs", "reopen")
+
+        # Never more than 20, a run of numbers with none missing, and a
+        # reader that goes on from one that has gone is told the range.
+
+        sequences = kept()
+        assert len(sequences) == 20, sequences
+        assert sequences == list(range(sequences[0], sequences[0] + 20))
+        listed = daemon.muructl("events", "--after", "1")
+        assert (
+            f"muru: warning: events 2 to {sequences[0] - 1} are past retention and were "
+            f"removed: the oldest kept is {sequences[0]}" in listed.stderr
+        ), listed.stderr
+        assert "past retention" not in daemon.muructl("events", "--after", "0").stderr
+
+        answer = json.loads(daemon.muructl("events", "--after", "1", "--json").stdout)
+        assert int(answer["past_retention_first"]) == 2
+        assert int(answer["past_retention_last"]) == sequences[0] - 1
+
+        # The receiver is back: the sink says what it skipped, as a
+        # warning that is delivered too, and carries on from the oldest
+        # kept.
+
+        receiver.refuse = False
+        wait_for(lambda: "dev.muru.events.sink.lost" in receiver.types())
+        lost = next(
+            event for event in receiver.events() if event["type"] == "dev.muru.events.sink.lost"
+        )
+        assert lost["subject"] == "ops" and lost["level"] == "warning"
+        assert "were removed before delivery to" in lost["data"]["message"]
+        assert "max_count" in lost["data"]["message"]
+        assert daemon.events().count("events.sink.lost") == 1
+    finally:
+        daemon.stop()
+
+
 def test_the_cursor_survives_a_daemon_restart(tmp_path: Path, receiver: Receiver) -> None:
     listeners = [(support.free_port(), False)]
     config = sink_config(receiver.port, types="['release.*']")

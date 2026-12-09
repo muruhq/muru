@@ -2444,7 +2444,11 @@ impl Admin for Service {
             self.state.events.after(request.after, limit)
         };
 
-        Ok(Response::new(pb::ListEventsResponse { events }))
+        Ok(Response::new(pb::ListEventsResponse {
+            events,
+            past_retention_first: 0,
+            past_retention_last: 0,
+        }))
     }
 
     async fn watch_events(

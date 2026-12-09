@@ -172,6 +172,8 @@ releases              3
 routes                4
 ...
 
+events   4311 kept, the oldest 18220 of 2026-10-18T06:14:09.220Z
+
 CHECKS
 ok      integrity     SQLite finds the database sound
 ok      foreign keys  every row names rows that exist
@@ -200,9 +202,14 @@ ok      rule          no route, host, overlay, rate limit, worker group or rollo
   FAILED  rule          each application's serving and previous release exist: application shop serves r9, which is no release
   ```
 
+The `events` line says how many events the store keeps and the sequence
+number and time of the oldest, which is how far back `muructl events`
+reaches; the [events guide](events.md#how-long-events-are-kept) says
+what decides it.
+
 `--json` prints the same as one document, with `path`, `bytes`,
-`wal_bytes`, `schema_version`, `expected_schema_version`, `tables` and
-`checks`.
+`wal_bytes`, `schema_version`, `expected_schema_version`, `tables`,
+`events`, `oldest_event` and `checks`.
 
 To look at a store elsewhere, `--dump-schema` prints its schema as SQL
 and `--copy FILE` writes a copy of the whole store:

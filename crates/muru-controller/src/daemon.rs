@@ -1372,6 +1372,13 @@ pub struct Info {
     /// `[daemon] disk_warning`, the room a file system must have left,
     /// read at each check and each status (issue 1258).
     pub disk_warning: std::sync::RwLock<crate::filesystems::Threshold>,
+    /// The `[logs]` table's rotation keys as `muructl deployment show
+    /// --effective` lists them (issue 1260), as a reload may change
+    /// them.
+    pub rotation_layers: std::sync::RwLock<Vec<String>>,
+    /// `[events]` keep and max_count: how long events are kept (issue
+    /// 1256), as a reload may change them.
+    pub event_retention: std::sync::RwLock<crate::store::EventRetention>,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -2469,6 +2476,16 @@ struct Daemon {
     renames: crate::renames::Watch,
     rename_check: Duration,
     rename_due: Instant,
+    /// Section 11.3: when the archives of every log are next held to
+    /// the policy's count and age, and where each prune says what it
+    /// removed.
+    logs_prune_due: Instant,
+    pruned: (
+        mpsc::UnboundedSender<Vec<muru_proto::admin::v1::PrunedFile>>,
+        mpsc::UnboundedReceiver<Vec<muru_proto::admin::v1::PrunedFile>>,
+    ),
+    /// Section 11.5: when the events past the age kept are next removed.
+    events_due: Instant,
     /// Section 13.3: what SIGTERM means, and how a shutdown runs.
     shutdown: crate::shutdown::Policy,
     /// The service user (ADR 0026), when this daemon is root: whom the
@@ -2742,6 +2759,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
     // Section 11.5: each sink delivers from its own cursor, so nothing
@@ -2929,6 +2947,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
         disk_warning: std::sync::RwLock::new(settings.disk_warning),
+        rotation_layers: std::sync::RwLock::new(settings.rotation_layers.clone()),
+        event_retention: std::sync::RwLock::new(settings.events),
         local_names: settings.local_names,
         listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
@@ -3107,10 +3127,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         ),
     }
 
+    // Section 11.3: what each prune of the archives removes comes back
+    // here, for the event that says so.
+
+    let pruned = mpsc::unbounded_channel();
+
     let rotation = settings
         .rotation
         .clone()
-        .map(|policy| restored_rotator(policy, &store));
+        .map(|policy| restored_rotator(policy, &store).report_pruned(pruned.0.clone()));
 
     // Section 11.3: the files last seen at the logs' paths, so that a
     // rename made while the daemon was stopped is noticed at its first
@@ -3151,6 +3176,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         renames,
         rename_check: config.rename_check,
         rename_due: Instant::now(),
+        logs_prune_due: Instant::now(),
+        pruned,
+        events_due: Instant::now(),
         shutdown: settings.shutdown.clone(),
         service,
         debug_exec: settings.debug_exec,
@@ -3468,7 +3496,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.expire_sticky().await;
                 daemon.expire_retained().await;
                 daemon.rotate_logs();
+                daemon.prune_logs();
                 daemon.watch_renames();
+                daemon.remove_old_events();
                 daemon.expire_access_overrides().await;
 
                 let samples = match daemon.edge.metrics().await {
@@ -5401,6 +5431,22 @@ impl Daemon {
             report.unchanged("[daemon] disk_warning");
         }
 
+        // Section 11.5: how long events are kept. The count holds from
+        // the next event recorded, the age from the next removal.
+
+        let retention = std::mem::replace(
+            &mut *self.info.event_retention.write().expect("events poisoned"),
+            settings.events,
+        );
+        self.store.set_event_max_count(settings.events.max_count);
+
+        if retention != settings.events {
+            self.events_due = Instant::now();
+            report.changed("[events] keep and max_count", "from the next event");
+        } else {
+            report.unchanged("[events] keep and max_count");
+        }
+
         // Section 11.5: sinks start, stop and restart on their cursors.
 
         let sink_changes = self.sinks.reconcile(settings.sinks);
@@ -5461,10 +5507,19 @@ impl Daemon {
             match (settings.rotation, self.rotation.as_mut()) {
                 (Some(policy), Some(rotator)) => rotator.set_policy(policy),
                 (Some(policy), None) => {
-                    self.rotation = Some(restored_rotator(policy, &self.store));
+                    self.rotation = Some(
+                        restored_rotator(policy, &self.store).report_pruned(self.pruned.0.clone()),
+                    );
                 }
                 (None, _) => self.rotation = None,
             }
+
+            // An age or a count that changed holds from now, for the
+            // logs that are not being written too.
+
+            self.logs_prune_due = Instant::now();
+            *self.info.rotation_layers.write().expect("logs poisoned") =
+                settings.rotation_layers.clone();
 
             report.changed(
                 "[logs] rotation",
@@ -17720,6 +17775,36 @@ impl Daemon {
         }
     }
 
+    /// Section 11.5: once a minute, remove the events older than
+    /// `[events] keep`, oldest first. The newest event stays, and so
+    /// does what a sink of the file has yet to deliver, which `[events]
+    /// max_count` alone bounds, as each event is recorded.
+    fn remove_old_events(&mut self) {
+        /// How often events past the age kept are removed.
+        const EVERY: Duration = Duration::from_secs(60);
+
+        let now = Instant::now();
+
+        if now < self.events_due {
+            return;
+        }
+
+        self.events_due = now + EVERY;
+        let keep = self
+            .info
+            .event_retention
+            .read()
+            .expect("events poisoned")
+            .keep;
+        let cutoff = now_unix_ms().saturating_sub(keep.as_millis() as u64);
+
+        match self.store.remove_events_before(cutoff, &self.sinks.names()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "removed events past the age kept"),
+            Err(error) => tracing::warn!(%error, "removing events past the age kept failed"),
+        }
+    }
+
     /// Section 11.3: rotate the log files that are due, by size or by the
     /// clock, then have every writer reopen its file by name.
     fn rotate_logs(&mut self) {
@@ -17763,6 +17848,58 @@ impl Daemon {
         }
 
         self.after_rotation(&rotated);
+    }
+
+    /// Section 11.3: when the daemon starts and once an hour, remove
+    /// the archives of every log that the policy no longer keeps, by
+    /// count or by age, since a log nothing writes to is not rotated
+    /// and its archives must still age out; and say what this and the
+    /// prunes after each rotation removed, in one `logs.pruned` event
+    /// with the bytes given back.
+    fn prune_logs(&mut self) {
+        /// How often every log's archives are held to the policy.
+        const EVERY: Duration = Duration::from_secs(3600);
+
+        let Some(policy) = self
+            .rotation
+            .as_ref()
+            .map(|rotator| rotator.policy().clone())
+        else {
+            return;
+        };
+
+        let now = Instant::now();
+
+        if now >= self.logs_prune_due {
+            self.logs_prune_due = now + EVERY;
+            let directory = self.locations.logs.path.clone();
+            let pruned = self.pruned.0.clone();
+            let policy = policy.clone();
+
+            tokio::task::spawn_blocking(move || {
+                let removed =
+                    crate::rotation::prune_all(&directory, &policy, std::time::SystemTime::now());
+
+                if !removed.is_empty() {
+                    let _ = pruned.send(removed);
+                }
+            });
+        }
+
+        let mut removed = Vec::new();
+
+        while let Ok(files) = self.pruned.1.try_recv() {
+            removed.extend(files);
+        }
+
+        if !removed.is_empty() {
+            self.events.emit(
+                "logs.pruned",
+                "logs",
+                "info",
+                &crate::rotation::pruned_message(&removed, &policy),
+            );
+        }
     }
 
     /// Have the writers reopen what was rotated, and say so.

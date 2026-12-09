@@ -2581,7 +2581,9 @@ pub struct SecretRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    /// `built-in` (the default) or `external`, for logrotate.
+    /// `built-in` (the default) or `external`, for logrotate. With
+    /// `external` the daemon rotates and removes nothing, and `size`,
+    /// `every`, `keep`, `max_age` and `compress` are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "built-in"))]
     pub rotate: Option<String>,
@@ -2593,10 +2595,19 @@ pub struct Logs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "daily"))]
     pub every: Option<String>,
-    /// Archives kept per log.
+    /// The most archives kept per log, the newest. An archive beyond
+    /// them is removed, as is one older than `max_age`, whichever
+    /// removes it first. 14 when neither `keep` nor `max_age` is set;
+    /// with `max_age` alone, there is no limit by count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = 14))]
+    #[schemars(extend("x-default" = "14, or no limit when `max_age` is set"))]
     pub keep: Option<usize>,
+    /// Remove an archive last written longer ago than this, as a
+    /// duration such as `7d` or `36h`. The daemon checks after each
+    /// rotation, when it starts and once an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "archives are kept whatever their age"))]
+    pub max_age: Option<String>,
     /// How archives are compressed: `zstd` (the default), `gzip` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "zstd"))]
@@ -3273,10 +3284,24 @@ pub enum SinkKind {
 
 words!(SinkKind { Webhook => "webhook" });
 
-/// The `[events]` table: the sinks events are pushed to.
+/// The `[events]` table (section 11.5): how long the daemon keeps its
+/// events, and the sinks they are pushed to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Events {
+    /// How long events are kept, as a duration such as `7d` or `36h`.
+    /// The daemon removes older ones once a minute, oldest first. The
+    /// newest event is always kept, and events a webhook sink has yet
+    /// to deliver are kept past this, up to `max_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "7d"))]
+    pub keep: Option<String>,
+    /// The most events kept, at least 1. Past it the oldest are removed
+    /// as each new one is recorded, whatever their age and whether or
+    /// not a sink has delivered them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 100_000))]
+    pub max_count: Option<u64>,
     /// The sinks, each an `[[events.sink]]` entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sink: Vec<EventSink>,
@@ -8551,7 +8576,7 @@ pub struct Document {
     /// The metrics listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-    /// Event sinks.
+    /// How long events are kept, and the event sinks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Events>,
     /// The dashboard.

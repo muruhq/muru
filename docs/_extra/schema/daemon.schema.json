@@ -440,8 +440,20 @@
     },
     "Events": {
       "additionalProperties": false,
-      "description": "The `[events]` table: the sinks events are pushed to.",
+      "description": "The `[events]` table: how long the daemon keeps its events, and the sinks they are pushed to.",
       "properties": {
+        "keep": {
+          "default": "7d",
+          "description": "How long events are kept, as a duration such as `7d` or `36h`. The daemon removes older ones once a minute, oldest first. The newest event is always kept, and events a webhook sink has yet to deliver are kept past this, up to `max_count`.",
+          "type": "string"
+        },
+        "max_count": {
+          "default": 100000,
+          "description": "The most events kept, at least 1. Past it the oldest are removed as each new one is recorded, whatever their age and whether or not a sink has delivered them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "sink": {
           "description": "The sinks, each an `[[events.sink]]` entry.",
           "items": {
@@ -778,11 +790,16 @@
           "type": "string"
         },
         "keep": {
-          "default": 14,
-          "description": "Archives kept per log.",
+          "description": "The most archives kept per log, the newest. An archive beyond them is removed, as is one older than `max_age`, whichever removes it first. 14 when neither `keep` nor `max_age` is set; with `max_age` alone, there is no limit by count.",
           "format": "uint",
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-default": "14, or no limit when `max_age` is set"
+        },
+        "max_age": {
+          "description": "Remove an archive last written longer ago than this, as a duration such as `7d` or `36h`. The daemon checks after each rotation, when it starts and once an hour.",
+          "type": "string",
+          "x-default": "archives are kept whatever their age"
         },
         "on_overflow": {
           "default": "drop_oldest",
@@ -801,7 +818,7 @@
         },
         "rotate": {
           "default": "built-in",
-          "description": "`built-in` (the default) or `external`, for logrotate.",
+          "description": "`built-in` (the default) or `external`, for logrotate. With `external` the daemon rotates and removes nothing, and `size`, `every`, `keep`, `max_age` and `compress` are refused.",
           "type": "string"
         },
         "size": {
@@ -1221,7 +1238,7 @@
     },
     "events": {
       "$ref": "#/$defs/Events",
-      "description": "Event sinks."
+      "description": "How long events are kept, and the event sinks."
     },
     "limits": {
       "$ref": "#/$defs/Limits",

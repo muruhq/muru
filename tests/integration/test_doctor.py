@@ -377,6 +377,9 @@ def test_doctor_store_checks_the_store_dumps_its_schema_and_copies_it(base: Path
         assert document["schema_version"] == document["expected_schema_version"] == 29
         assert document["tables"]["releases"] == 1 and document["tables"]["apps"] == 1
         assert document["bytes"] > 0
+        assert document["events"] == document["tables"]["events"] > 0
+        assert document["oldest_event"]["sequence"] == 1
+        assert document["oldest_event"]["time"].endswith("Z")
         names = [check["check"] for check in document["checks"]]
         assert names[:3] == ["integrity", "foreign keys", "schema"]
         assert names.count("rule") == 7
@@ -384,6 +387,7 @@ def test_doctor_store_checks_the_store_dumps_its_schema_and_copies_it(base: Path
         text = doctor(daemon, "store")
         assert text.returncode == 0, text.stdout + text.stderr
         assert "TABLES\n" in text.stdout
+        assert re.search(r"^events   \d+ kept, the oldest 1 of \S+Z$", text.stdout, re.M)
         assert "ok      schema        version 29, as this muructl expects" in text.stdout
 
         schema = doctor(daemon, "store", "--dump-schema")
