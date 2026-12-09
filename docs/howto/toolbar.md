@@ -446,7 +446,7 @@ and change nothing. Each has a threshold, at or past which it is shown:
 | a long wait for a thread | Timing | a WSGI request waited 100 ms or more for a thread of its worker; the hint names `threads` (`--threads`) |
 | garbage collection | Timing | collections during the request took 50 ms or more in all, or there were 20 or more of them |
 | modules loaded on first use | Timing | the modules the worker loaded for the first time during the request, with the request's waits on modules other requests were loading, took 25% or more of its total time, and at least 50 ms; the hint names the longest and `preload_modules`, which loads them before the worker serves |
-| an answer of Muru's own | Errors | Muru answered the request itself for a timeout or a size limit, such as 504 `deadline` or 413 `body_too_large`; the hint names the setting, such as `request_deadline` (`--timeout deadline=` for a run) |
+| an answer of Muru's own | Errors | Muru answered the request itself for a timeout or a size limit, such as 504 `deadline` or 413 `body_too_large`; the hint names the setting. For a limit the application asks for, such as `request_deadline` or `max_body_size`, it names where the application sets it, in `[tool.muru]` or a `[[tool.muru.requests]]` rule, and then the cap on it (`--timeout deadline=` or `--max-body-size` for a run), which lowers the limit and never raises it. For a worker's timeout, such as `soft_timeout`, it names the setting and the option that sets it (`--timeout soft=` for a run) |
 
 At most 3 hints of one kind are shown, the strongest first. The same
 hints are the first panel of the record's JSON, `hints`, and of
