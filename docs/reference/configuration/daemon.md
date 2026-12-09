@@ -278,11 +278,12 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 | `access_log_query` | string | `"keep"` | What the access log's records keep of each request's query string, in the target and the internal redirects, in either format: `keep` (the default) writes it as it came, `mask` writes the values of secret parameters, such as `token` or `password`, as `***`, and `drop` writes the path alone. |
 | `compress` | string | `"zstd"` | How archives are compressed: `zstd` (the default), `gzip` or `off`. |
 | `every` | string | `"daily"` | Rotate by the clock: `off`, `hourly`, `daily` (the default) or `weekly`, at the period's start in UTC. |
-| `keep` | integer | `14` | Archives kept per log. |
+| `keep` | integer | 14, or no limit when `max_age` is set | The most archives kept per log, the newest. An archive beyond them is removed, as is one older than `max_age`, whichever removes it first. 14 when neither `keep` nor `max_age` is set; with `max_age` alone, there is no limit by count. |
+| `max_age` | string | archives are kept whatever their age | Remove an archive last written longer ago than this, as a duration such as `7d` or `36h`. The daemon checks after each rotation, when it starts and once an hour. |
 | `on_overflow` | string | `"drop_oldest"` | What happens when a worker's output queue is full: `drop_oldest` (the default) drops its oldest lines to make room, and writes a line saying how many where they were; `block` makes that worker wait on its own output until there is room. |
 | `output_queue` | string | `"1MB"` | How much of a worker's output, or the host's, may wait to be written, for example 1MB, at least 64KB. |
 | `reopen_on_rename` | boolean | `true` | Notice that something has renamed a log file away, such as logrotate, and have its writer open it again by name, checking every few seconds, so no `postrotate` command is needed. |
-| `rotate` | string | `"built-in"` | `built-in` (the default) or `external`, for logrotate. |
+| `rotate` | string | `"built-in"` | `built-in` (the default) or `external`, for logrotate. With `external` the daemon rotates and removes nothing, and `size`, `every`, `keep`, `max_age` and `compress` are refused. |
 | `size` | string |  | Rotate a file that reaches this size, for example 100MB. |
 | `slow` | string | `"1s"` | How slow a request is to be written under `access_log = "errors"`. |
 | `timestamps` | boolean | `false` | Put the full UTC time in front of every line the daemon writes to standard output and standard error, as `--timestamps` does, for a supervisor that stamps nothing. Files always carry the time. |

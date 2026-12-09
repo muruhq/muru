@@ -2581,7 +2581,9 @@ pub struct SecretRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    /// `built-in` (the default) or `external`, for logrotate.
+    /// `built-in` (the default) or `external`, for logrotate. With
+    /// `external` the daemon rotates and removes nothing, and `size`,
+    /// `every`, `keep`, `max_age` and `compress` are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "built-in"))]
     pub rotate: Option<String>,
@@ -2593,10 +2595,19 @@ pub struct Logs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "daily"))]
     pub every: Option<String>,
-    /// Archives kept per log.
+    /// The most archives kept per log, the newest. An archive beyond
+    /// them is removed, as is one older than `max_age`, whichever
+    /// removes it first. 14 when neither `keep` nor `max_age` is set;
+    /// with `max_age` alone, there is no limit by count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = 14))]
+    #[schemars(extend("x-default" = "14, or no limit when `max_age` is set"))]
     pub keep: Option<usize>,
+    /// Remove an archive last written longer ago than this, as a
+    /// duration such as `7d` or `36h`. The daemon checks after each
+    /// rotation, when it starts and once an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "archives are kept whatever their age"))]
+    pub max_age: Option<String>,
     /// How archives are compressed: `zstd` (the default), `gzip` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "zstd"))]

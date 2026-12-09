@@ -70,6 +70,9 @@ pub struct NodeSettings {
     pub secret_default: Option<muru_config::SecretDefault>,
     /// Log rotation (section 11.3), or none for external rotation.
     pub rotation: Option<crate::rotation::Policy>,
+    /// The rotation keys in force as `muructl deployment show
+    /// --effective` lists them, each with whether the file states it.
+    pub rotation_layers: Vec<String>,
     /// Whether a log file renamed away has its writer reopen it, with no
     /// signal (`[logs] reopen_on_rename`, section 11.3).
     pub reopen_on_rename: bool,
@@ -325,6 +328,7 @@ impl NodeSettings {
             overlay_webhook,
             secrets,
             secret_default,
+            rotation_layers: rotation_layers(document.logs.as_ref(), rotation.as_ref()),
             rotation,
             reopen_on_rename: document
                 .logs
@@ -587,6 +591,71 @@ pub fn event_retention_layers(retention: &crate::store::EventRetention) -> Vec<S
             "node: [events] max_count = {} ({})",
             retention.max_count,
             node_layer(retention.max_count_stated)
+        ),
+    ]
+}
+
+/// The lines `muructl deployment show --effective` gives for the
+/// rotation of the node's logs (issue 1260): each key of the policy in
+/// force with whether the daemon's file states it, or `rotate` alone
+/// when rotation is external.
+fn rotation_layers(
+    table: Option<&muru_config::Logs>,
+    policy: Option<&crate::rotation::Policy>,
+) -> Vec<String> {
+    use crate::rotation::{Compress, Every};
+
+    let stated = |pick: fn(&muru_config::Logs) -> bool| node_layer(table.is_some_and(pick));
+    let rotate = stated(|logs| logs.rotate.is_some());
+
+    let Some(policy) = policy else {
+        return vec![format!("node: [logs] rotate = external ({rotate})")];
+    };
+
+    let every = match policy.every {
+        Every::Off => "off",
+        Every::Hourly => "hourly",
+        Every::Daily => "daily",
+        Every::Weekly => "weekly",
+    };
+
+    let compress = match policy.compress {
+        Compress::Off => "off",
+        Compress::Zstd => "zstd",
+        Compress::Gzip => "gzip",
+    };
+
+    // A count left out means 14, or no limit by count beside an age.
+
+    let keep = match (policy.keep, table.is_some_and(|logs| logs.keep.is_some())) {
+        (Some(keep), stated) => format!("{keep} ({})", node_layer(stated)),
+        (None, _) => "no limit (max_age is set)".to_owned(),
+    };
+
+    vec![
+        format!("node: [logs] rotate = built-in ({rotate})"),
+        format!(
+            "node: [logs] size = {} ({})",
+            policy
+                .size
+                .map_or_else(|| "none".to_owned(), muru_config::format_size),
+            stated(|logs| logs.size.is_some())
+        ),
+        format!(
+            "node: [logs] every = {every} ({})",
+            stated(|logs| logs.every.is_some())
+        ),
+        format!("node: [logs] keep = {keep}"),
+        format!(
+            "node: [logs] max_age = {} ({})",
+            policy
+                .max_age
+                .map_or_else(|| "none".to_owned(), duration_text),
+            stated(|logs| logs.max_age.is_some())
+        ),
+        format!(
+            "node: [logs] compress = {compress} ({})",
+            stated(|logs| logs.compress.is_some())
         ),
     ]
 }
@@ -1256,6 +1325,45 @@ mod tests {
         assert_eq!(
             refused("[events]\nmax_count = 0\n"),
             "[events] max_count must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_rotation_keys_in_force_are_listed_with_where_each_comes_from() {
+        // Issue 1260: an age alone leaves no limit by count.
+
+        assert_eq!(
+            settings("").unwrap().rotation_layers,
+            [
+                "node: [logs] rotate = built-in (default)",
+                "node: [logs] size = none (default)",
+                "node: [logs] every = daily (default)",
+                "node: [logs] keep = 14 (default)",
+                "node: [logs] max_age = none (default)",
+                "node: [logs] compress = zstd (default)"
+            ]
+        );
+        assert_eq!(
+            settings("[logs]\nsize = '100MB'\nmax_age = '7d'\n")
+                .unwrap()
+                .rotation_layers[1..5],
+            [
+                "node: [logs] size = 100MB (daemon configuration)",
+                "node: [logs] every = daily (default)",
+                "node: [logs] keep = no limit (max_age is set)",
+                "node: [logs] max_age = 7d (daemon configuration)"
+            ]
+        );
+        assert_eq!(
+            settings("[logs]\nrotate = 'external'\n")
+                .unwrap()
+                .rotation_layers,
+            ["node: [logs] rotate = external (daemon configuration)"]
+        );
+        assert!(
+            settings("[logs]\nrotate = 'external'\nkeep = 3\n")
+                .unwrap_err()
+                .contains("so keep cannot be set with it: remove it")
         );
     }
 

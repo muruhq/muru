@@ -790,11 +790,16 @@
           "type": "string"
         },
         "keep": {
-          "default": 14,
-          "description": "Archives kept per log.",
+          "description": "The most archives kept per log, the newest. An archive beyond them is removed, as is one older than `max_age`, whichever removes it first. 14 when neither `keep` nor `max_age` is set; with `max_age` alone, there is no limit by count.",
           "format": "uint",
           "minimum": 0,
-          "type": "integer"
+          "type": "integer",
+          "x-default": "14, or no limit when `max_age` is set"
+        },
+        "max_age": {
+          "description": "Remove an archive last written longer ago than this, as a duration such as `7d` or `36h`. The daemon checks after each rotation, when it starts and once an hour.",
+          "type": "string",
+          "x-default": "archives are kept whatever their age"
         },
         "on_overflow": {
           "default": "drop_oldest",
@@ -813,7 +818,7 @@
         },
         "rotate": {
           "default": "built-in",
-          "description": "`built-in` (the default) or `external`, for logrotate.",
+          "description": "`built-in` (the default) or `external`, for logrotate. With `external` the daemon rotates and removes nothing, and `size`, `every`, `keep`, `max_age` and `compress` are refused.",
           "type": "string"
         },
         "size": {

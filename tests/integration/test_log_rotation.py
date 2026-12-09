@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Callable
@@ -194,6 +195,50 @@ def test_logs_are_rotated_by_size_compressed_and_pruned(tmp_path: Path) -> None:
         wait_for(pruned, "the archives to be pruned", timeout=60, describe=state)
         time.sleep(1.0)
         assert len([p for p in archives(logs, "access.log") if p.suffix == ".gz"]) <= 2
+
+        # What went is an event, with the bytes given back.
+
+        def said() -> list[str]:
+            events = daemon.muructl("events", "--lines", "1000").stdout
+            return [line for line in events.splitlines() if " logs.pruned " in line]
+
+        wait_for(lambda: bool(said()), "the prune to be an event", describe=state)
+        assert all("beyond keep = 2" in line and ", freeing " in line for line in said())
+    finally:
+        daemon.stop()
+
+
+def test_archives_older_than_max_age_are_removed_when_the_daemon_starts(tmp_path: Path) -> None:
+    # Issue 1260: an archive of a log nothing rotates still ages out. With
+    # max_age alone there is no limit by count, so the young ones stay
+    # however many there are.
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    old = logs / "access.log.20200101-000000.zst"
+    old.write_bytes(b"x" * 2048)
+    three_days_ago = time.time() - 3 * 86_400
+    os.utime(old, (three_days_ago, three_days_ago))
+    young = [logs / f"access.log.20200102-0000{n:02}.zst" for n in range(16)]
+
+    for path in young:
+        path.write_bytes(b"x")
+
+    daemon = start_daemon(tmp_path, config_extra="[logs]\nmax_age = '2d'\n")
+
+    try:
+        wait_for(lambda: not old.exists(), "the old archive to be removed")
+        assert all(path.exists() for path in young)
+        wait_for(
+            lambda: (
+                "pruned 1 archive, freeing 2.0KB: 1 older than max_age = 2d"
+                in daemon.muructl("events").stdout
+            ),
+            "the prune to be an event",
+        )
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "#   node: [logs] max_age = 2d (daemon configuration)" in effective, effective
+        assert "#   node: [logs] keep = no limit (max_age is set)" in effective
     finally:
         daemon.stop()
 
@@ -249,7 +294,7 @@ def test_external_rotation_leaves_the_files_alone_and_a_rename_is_reopened(
 ) -> None:
     daemon = start_daemon(
         tmp_path,
-        config_extra="[logs]\nrotate = 'external'\nsize = '1KB'\n",
+        config_extra="[logs]\nrotate = 'external'\n",
         env={"MURU_RENAME_CHECK_MS": "200"},
     )
     logs = tmp_path / "logs"
@@ -299,3 +344,11 @@ def test_a_bad_logs_table_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="every must be off, hourly, daily or weekly"):
         start_daemon(tmp_path, config_extra="[logs]\nevery = 'fortnightly'\n")
+
+    # External rotation takes none of the keys that say how the daemon
+    # rotates or what it keeps.
+
+    with pytest.raises(RuntimeError, match="so size, max_age cannot be set with it: remove them"):
+        start_daemon(
+            tmp_path, config_extra="[logs]\nrotate = 'external'\nsize = '1KB'\nmax_age = '7d'\n"
+        )

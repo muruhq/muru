@@ -2480,9 +2480,10 @@ impl Admin for Service {
                 "logs",
                 "info",
                 &format!(
-                    "pruned {} file{}",
+                    "pruned {} file{}, freeing {}",
                     answer.removed.len(),
-                    if answer.removed.len() == 1 { "" } else { "s" }
+                    if answer.removed.len() == 1 { "" } else { "s" },
+                    crate::disk::human_size(answer.freed)
                 ),
             );
         }
@@ -4537,6 +4538,19 @@ impl Admin for Service {
                     layers.push(format!("{name}: keep_releases = {keep} ({layer})"));
                 }
             }
+
+            // Issue 1260: how the node rotates its logs and what it
+            // keeps of them.
+
+            layers.extend(
+                self.handle
+                    .info
+                    .rotation_layers
+                    .read()
+                    .expect("logs poisoned")
+                    .iter()
+                    .cloned(),
+            );
 
             // Issue 1256: how long the node keeps its events.
 

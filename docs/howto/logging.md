@@ -644,18 +644,15 @@ release's log and, when it was started in the background, its own. A
 file is rotated when the period changes (daily, at midnight UTC, by
 default) or when it reaches `size`, if one is set: the daemon renames
 it, has every writer open its file again by name, compresses the archive
-in the background (`.zst` by default) and keeps the newest `keep`
-archives. A `logs.rotated` event names what was rotated.
+in the background (`.zst` by default) and removes the archives it no
+longer [keeps](#how-many-archives-are-kept). A `logs.rotated` event
+names what was rotated.
 
 An archive's name is the log's with the UTC time of the rotation, as
 `access.log.20261025-000000`, and `.zst` or `.gz` once it is compressed.
 A rotation in a second that already has an archive of the log takes the
 next second's time. The names are the same whether the size, the clock
 or `muructl logs rotate` rotated the file, and are not configurable.
-
-`keep` counts every archive of a log, whatever rotated it. With `size`
-set, a busy day can make several archives, so the archives kept can
-cover fewer days than `keep` is.
 
 The daemon records the period each file was last seen in, in its state
 store, and compares against that record whenever it checks the file, so
@@ -669,7 +666,8 @@ rotated again by a later restart in the same period.
 [logs]
 every = 'daily'          # off, hourly, daily or weekly, at the period's start in UTC
 size = '100MB'           # also rotate a file that reaches this
-keep = 14                # archives kept per log
+keep = 14                # the most archives kept per log
+max_age = '7d'           # remove archives older than this
 compress = 'zstd'        # zstd, gzip or off
 reopen_on_rename = true  # reopen a file something else renamed away
 ```
@@ -680,8 +678,64 @@ check, and a changed period rotates each file once, as a period's end
 does. The [daemon guide](daemon.md#reloading-the-configuration) lists
 what else a reload applies.
 
+### How many archives are kept
+
+`keep` is a count and `max_age` an age, and either or both may be set:
+
+| `keep` | `max_age` | Archives kept of each log |
+| --- | --- | --- |
+| not set | not set | the newest 14 |
+| `keep = 30` | not set | the newest 30 |
+| not set | `max_age = '7d'` | every one of the last 7 days, however many |
+| `keep = 30` | `max_age = '7d'` | those of the last 7 days, and never more than the newest 30 |
+
+- `keep` counts every archive of a log, whatever rotated it. With `size`
+  set, a busy day can make several archives, so the archives kept can
+  cover fewer days than `keep` is.
+
+- `max_age` is a duration such as `36h`, `7d` or `30d`. An archive's age
+  is the time since it was last written, its modification time, which
+  is when the log was rotated and the archive compressed. `muructl logs
+  prune --older-than` judges an archive the same way.
+
+The daemon removes archives after each rotation, when it starts and once
+an hour, so the archives of a log that is no longer written to age out
+too. A `logs.pruned` event says how many it removed, the bytes given
+back and why:
+
+```
+  812 00:00:02 info     logs.pruned          logs                     pruned 3 archives, freeing 41.2MB: 1 beyond keep = 30, 2 older than max_age = 7d
+```
+
+Both settings cover the archives of the logs the daemon rotates. The
+files of a command's runs are kept by
+[`keep_command_runs`](commands.md), and a live log is never removed.
+`muructl deployment show --effective` lists the rotation settings in
+force, with where each comes from:
+
+```
+#   node: [logs] rotate = built-in (default)
+#   node: [logs] size = 100MB (daemon configuration)
+#   node: [logs] every = daily (default)
+#   node: [logs] keep = no limit (max_age is set)
+#   node: [logs] max_age = 7d (daemon configuration)
+#   node: [logs] compress = zstd (default)
+```
+
+### Rotation by logrotate
+
 `rotate = 'external'` turns the built-in rotation off for logrotate, or
-anything else that renames the files. Every log the daemon writes
+anything else that renames the files. The daemon then rotates nothing
+and removes no archive, and `size`, `every`, `keep`, `max_age` and
+`compress` in the same table are refused, since what rotates the files
+decides those:
+
+```toml
+[logs]
+rotate = 'external'
+```
+
+Every log the daemon writes
 follows the same rule: once a file is renamed away, its writer opens it
 again by name, so lines go to a new file and the renamed one is
 complete. The edge reopens the access log, the files virtual hosts name

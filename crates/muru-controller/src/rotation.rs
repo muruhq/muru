@@ -1,11 +1,21 @@
 //! Built-in log rotation (design specification section 11.3): the daemon
 //! renames a log that has reached its size or its period, has every
 //! writer reopen its file by name, compresses the renamed file in the
-//! background and keeps a bounded number of archives.
+//! background and removes the archives past the count or the age it
+//! keeps.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
+
+use muru_proto::admin::v1 as pb;
+use tokio::sync::mpsc;
+
+/// Held while an archive is compressed and while archives are counted
+/// and removed, so a prune never counts an archive twice, once as the
+/// file being compressed and once as its compressed form.
+static ARCHIVES: Mutex<()> = Mutex::new(());
 
 /// When a log is rotated by the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,10 +49,20 @@ pub struct Policy {
     pub size: Option<u64>,
     /// Rotate by the clock.
     pub every: Every,
-    /// Archives kept per log.
-    pub keep: usize,
+    /// The most archives kept per log, the newest; none for no limit by
+    /// count, which is what `max_age` alone gives (issue 1260).
+    pub keep: Option<usize>,
+    /// Archives last written longer ago than this are removed, when
+    /// set.
+    pub max_age: Option<Duration>,
     /// How archives are compressed.
     pub compress: Compress,
+}
+
+impl Policy {
+    /// The archives kept per log where the table gives neither `keep`
+    /// nor `max_age`.
+    pub const KEEP: usize = 14;
 }
 
 impl Default for Policy {
@@ -50,7 +70,8 @@ impl Default for Policy {
         Self {
             size: None,
             every: Every::Daily,
-            keep: 14,
+            keep: Some(Self::KEEP),
+            max_age: None,
             compress: Compress::Zstd,
         }
     }
@@ -58,7 +79,10 @@ impl Default for Policy {
 
 impl Policy {
     /// The policy a `[logs]` table describes, or none when rotation is
-    /// external.
+    /// external. With `rotate = "external"` the keys that say how the
+    /// daemon rotates and what it keeps are refused (issue 1260), since
+    /// whatever rotates the files decides both and a key left in the
+    /// table would say something that does not hold.
     pub fn from_table(table: Option<&muru_config::Logs>) -> anyhow::Result<Option<Self>> {
         let Some(table) = table else {
             return Ok(Some(Self::default()));
@@ -66,13 +90,56 @@ impl Policy {
 
         match table.rotate.as_deref() {
             None | Some("built-in") => {}
-            Some("external") => return Ok(None),
+            Some("external") => {
+                let stated: Vec<&str> = [
+                    ("size", table.size.is_some()),
+                    ("every", table.every.is_some()),
+                    ("keep", table.keep.is_some()),
+                    ("max_age", table.max_age.is_some()),
+                    ("compress", table.compress.is_some()),
+                ]
+                .into_iter()
+                .filter_map(|(key, stated)| stated.then_some(key))
+                .collect();
+
+                anyhow::ensure!(
+                    stated.is_empty(),
+                    "[logs] rotate = \"external\" leaves rotating the logs, and what is kept of \
+                     them, to whatever rotates them, so {} cannot be set with it: remove {}",
+                    stated.join(", "),
+                    if stated.len() == 1 { "it" } else { "them" }
+                );
+
+                return Ok(None);
+            }
             Some(other) => {
                 anyhow::bail!("[logs] rotate must be built-in or external, not {other:?}")
             }
         }
 
+        let max_age = match &table.max_age {
+            Some(text) => {
+                let age = muru_config::parse_duration(text)
+                    .map_err(|error| anyhow::anyhow!("[logs] max_age: {error}"))?;
+                anyhow::ensure!(
+                    !age.is_zero(),
+                    "[logs] max_age must be more than nothing, for example 7d"
+                );
+                Some(age)
+            }
+            None => None,
+        };
+
         let defaults = Self::default();
+
+        // With an age and no count, archives are kept by age alone.
+
+        let keep = match (table.keep, max_age) {
+            (Some(keep), _) => Some(keep),
+            (None, Some(_)) => None,
+            (None, None) => defaults.keep,
+        };
+
         Ok(Some(Self {
             size: match &table.size {
                 Some(text) => Some(
@@ -91,7 +158,8 @@ impl Policy {
                     "[logs] every must be off, hourly, daily or weekly, not {other:?}"
                 ),
             },
-            keep: table.keep.unwrap_or(defaults.keep),
+            keep,
+            max_age,
             compress: match table.compress.as_deref() {
                 None => defaults.compress,
                 Some("off") => Compress::Off,
@@ -114,6 +182,9 @@ pub struct Rotator {
     periods: HashMap<PathBuf, String>,
     /// The records changed since they were last taken for the state store.
     changed: Vec<(String, String)>,
+    /// Where the archives removed after a rotation are reported, for
+    /// the daemon's `logs.pruned` event.
+    pruned: Option<mpsc::UnboundedSender<Vec<pb::PrunedFile>>>,
 }
 
 impl Rotator {
@@ -133,7 +204,14 @@ impl Rotator {
                 .map(|(path, period)| (PathBuf::from(path), period))
                 .collect(),
             changed: Vec::new(),
+            pruned: None,
         }
+    }
+
+    /// Report the archives removed after each rotation to `pruned`.
+    pub fn report_pruned(mut self, pruned: mpsc::UnboundedSender<Vec<pb::PrunedFile>>) -> Self {
+        self.pruned = Some(pruned);
+        self
     }
 
     /// The policy in force.
@@ -175,8 +253,8 @@ impl Rotator {
     }
 
     /// Rotate a file: rename it with a timestamp, compress the archive in
-    /// the background, and keep only the newest archives. Returns the
-    /// archive's path, before compression.
+    /// the background, and remove the archives the policy no longer
+    /// keeps. Returns the archive's path, before compression.
     pub fn rotate(&self, path: &Path, now: SystemTime) -> std::io::Result<PathBuf> {
         let archive = archive_path(path, now);
         std::fs::rename(path, &archive)?;
@@ -211,8 +289,11 @@ impl Rotator {
             .truncate(true)
             .open(path)?;
 
+        let _archives = ARCHIVES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let finished = compress(&archive, self.policy.compress)?;
-        prune(path, self.policy.keep);
+        prune(path, &self.policy, now);
         Ok(finished)
     }
 
@@ -221,12 +302,21 @@ impl Rotator {
         let policy = self.policy.clone();
         let base = path.to_path_buf();
         let renamed = archive.clone();
+        let pruned = self.pruned.clone();
         tokio::task::spawn_blocking(move || {
+            let _archives = ARCHIVES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
             if let Err(error) = compress(&renamed, policy.compress).map(drop) {
                 tracing::warn!(%error, path = %renamed.display(), "compressing a rotated log failed");
             }
 
-            prune(&base, policy.keep);
+            let removed = prune(&base, &policy, SystemTime::now());
+
+            if let (false, Some(pruned)) = (removed.is_empty(), pruned) {
+                let _ = pruned.send(removed);
+            }
         });
         Ok(archive)
     }
@@ -370,35 +460,136 @@ fn compress(archive: &Path, how: Compress) -> std::io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Keep only the newest `keep` archives of a log, by name, which sorts
-/// by time since the stamp leads.
-fn prune(base: &Path, keep: usize) {
-    let Some(directory) = base.parent() else {
-        return;
-    };
-    let Some(name) = base
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-    else {
-        return;
-    };
-
-    let prefix = format!("{name}.");
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let mut archives: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|candidate| candidate.starts_with(&prefix) && candidate.len() > prefix.len())
-        .filter(|candidate| candidate[prefix.len()..].starts_with(|c: char| c.is_ascii_digit()))
-        .collect();
-    archives.sort();
-
-    while archives.len() > keep {
-        let oldest = archives.remove(0);
-        let _ = std::fs::remove_file(directory.join(oldest));
+/// What the policy says to remove, as `muructl logs prune` takes it:
+/// the archives beyond the newest `keep`, and those last written before
+/// `max_age` ago.
+fn rules(policy: &Policy, now: SystemTime) -> crate::log_files::PruneRules {
+    crate::log_files::PruneRules {
+        keep: policy
+            .keep
+            .map(|keep| u32::try_from(keep).unwrap_or(u32::MAX)),
+        older_than: policy.max_age.and_then(|age| now.checked_sub(age)),
+        orphaned: false,
     }
+}
+
+/// Remove the archives of the log at `base` that the policy no longer
+/// keeps: those beyond the newest `keep`, by name, which sorts by time
+/// since the stamp leads, and those older than `max_age`, by when they
+/// were last written, as `muructl logs prune` judges both (issue 1260).
+/// Returns what was removed, named within the log's directory.
+fn prune(base: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
+    let (Some(directory), Some(name)) = (
+        base.parent(),
+        base.file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    ) else {
+        return Vec::new();
+    };
+
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+
+    let mut archives: Vec<crate::log_files::Archive> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let candidate = entry.file_name().into_string().ok()?;
+            let metadata = entry.metadata().ok()?;
+            let archived = crate::log_files::archive_base(&candidate) == Some(name.as_str());
+
+            (archived && metadata.is_file()).then(|| crate::log_files::Archive {
+                name: candidate,
+                size: metadata.len(),
+                modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                orphaned: false,
+            })
+        })
+        .collect();
+    archives.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let log = crate::log_files::LogFile {
+        name,
+        kind: crate::log_files::Kind::Release,
+        app: String::new(),
+        release: String::new(),
+        hosts: Vec::new(),
+        size: 0,
+        present: true,
+        modified: SystemTime::UNIX_EPOCH,
+        archives,
+        orphaned: false,
+    };
+
+    let mut planned = crate::log_files::plan_prune(&[log], &rules(policy, now), None);
+    crate::log_files::carry_out_prune(directory, &mut planned);
+    removed_of(planned)
+}
+
+/// Remove the archives the policy no longer keeps of every log in the
+/// log directory (issue 1260), as the daemon does when it starts and
+/// once an hour, since a log that is not written is not rotated and its
+/// archives must still age out. A command's runs' files are left, as
+/// `muructl logs prune` leaves them. Returns what was removed, named
+/// within the log directory.
+pub fn prune_all(directory: &Path, policy: &Policy, now: SystemTime) -> Vec<pb::PrunedFile> {
+    let _archives = ARCHIVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let logs = match crate::log_files::list(directory, None) {
+        Ok(logs) => logs,
+        Err(error) => {
+            tracing::warn!(%error, "reading the log directory to prune it failed");
+            return Vec::new();
+        }
+    };
+
+    let mut planned = crate::log_files::plan_prune(&logs, &rules(policy, now), None);
+    crate::log_files::carry_out_prune(directory, &mut planned);
+    removed_of(planned)
+}
+
+/// The planned files that were removed, with a warning for each that
+/// could not be.
+fn removed_of(planned: Vec<pb::PrunedFile>) -> Vec<pb::PrunedFile> {
+    let (removed, failed): (Vec<_>, Vec<_>) =
+        planned.into_iter().partition(|file| file.error.is_empty());
+
+    for file in failed {
+        tracing::warn!(name = %file.name, error = %file.error, "removing a log archive failed");
+    }
+
+    removed
+}
+
+/// What a `logs.pruned` event says of the archives the daemon removed
+/// by its policy: how many, the bytes given back, and how many went for
+/// the count and how many for their age.
+pub fn pruned_message(removed: &[pb::PrunedFile], policy: &Policy) -> String {
+    let bytes: u64 = removed.iter().map(|file| file.size).sum();
+    let by_count = removed.iter().filter(|file| file.why == "keep").count();
+    let by_age = removed.len() - by_count;
+    let mut reasons = Vec::new();
+
+    if let (true, Some(keep)) = (by_count > 0, policy.keep) {
+        reasons.push(format!("{by_count} beyond keep = {keep}"));
+    }
+
+    if let (true, Some(age)) = (by_age > 0, policy.max_age) {
+        reasons.push(format!(
+            "{by_age} older than max_age = {}",
+            crate::settings::duration_text(age)
+        ));
+    }
+
+    format!(
+        "pruned {} archive{}, freeing {}: {}",
+        removed.len(),
+        if removed.len() == 1 { "" } else { "s" },
+        crate::disk::human_size(bytes),
+        reasons.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -429,7 +620,8 @@ mod tests {
         let rotator = Rotator::new(Policy {
             size: None,
             every: Every::Daily,
-            keep: 2,
+            keep: Some(2),
+            max_age: None,
             compress: Compress::Off,
         });
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
@@ -452,7 +644,8 @@ mod tests {
         let mut rotator = Rotator::new(Policy {
             size: Some(20),
             every: Every::Hourly,
-            keep: 2,
+            keep: Some(2),
+            max_age: None,
             compress: Compress::Off,
         });
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
@@ -480,7 +673,8 @@ mod tests {
         let policy = Policy {
             size: None,
             every: Every::Daily,
-            keep: 2,
+            keep: Some(2),
+            max_age: None,
             compress: Compress::Off,
         };
         let day_one = SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
@@ -525,7 +719,8 @@ mod tests {
         let rotator = Rotator::new(Policy {
             size: None,
             every: Every::Off,
-            keep: 5,
+            keep: Some(5),
+            max_age: None,
             compress: Compress::Off,
         });
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_000_000);
@@ -537,38 +732,164 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), b"two");
     }
 
-    #[test]
-    fn pruning_keeps_the_newest_archives() {
-        let dir = std::env::temp_dir().join(format!("muru-prune-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("b.log");
+    /// A policy that keeps `keep` archives and those younger than
+    /// `max_age`.
+    fn keeping(keep: Option<usize>, max_age: Option<Duration>) -> Policy {
+        Policy {
+            size: None,
+            every: Every::Daily,
+            keep,
+            max_age,
+            compress: Compress::Off,
+        }
+    }
 
-        for stamp in [
-            "20260101-000000.zst",
-            "20260102-000000.zst",
-            "20260103-000000",
+    /// A log `b.log` with four archives last written 4, 3, 2 and 1 days
+    /// before `now`, and another log's archive.
+    fn four_archives(directory: &Path, now: SystemTime) -> PathBuf {
+        let day = Duration::from_secs(86_400);
+
+        for (name, age) in [
+            ("b.log.20260101-000000.zst", 4),
+            ("b.log.20260102-000000.zst", 3),
+            ("b.log.20260103-000000.gz", 2),
+            ("b.log.20260104-000000", 1),
+            ("other.log.20260101-000000", 4),
         ] {
-            std::fs::write(dir.join(format!("b.log.{stamp}")), "x").unwrap();
+            let file = std::fs::File::create(directory.join(name)).unwrap();
+            file.set_len(10).unwrap();
+            file.set_modified(now - day * age).unwrap();
         }
 
-        std::fs::write(dir.join("b.log"), "current").unwrap();
-        std::fs::write(dir.join("other.log.20260101-000000"), "x").unwrap();
-        prune(&log, 2);
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
+        std::fs::write(directory.join("b.log"), "current").unwrap();
+        directory.join("b.log")
+    }
+
+    /// The files of a directory, by name.
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().into_string().unwrap())
             .collect();
         names.sort();
+        names
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let log = four_archives(dir.path(), now);
+        let policy = keeping(Some(2), None);
+        let removed = prune(&log, &policy, now);
         assert_eq!(
-            names,
-            vec![
+            names(dir.path()),
+            [
                 "b.log",
-                "b.log.20260102-000000.zst",
-                "b.log.20260103-000000",
+                "b.log.20260103-000000.gz",
+                "b.log.20260104-000000",
                 "other.log.20260101-000000"
             ]
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            pruned_message(&removed, &policy),
+            "pruned 2 archives, freeing 20B: 2 beyond keep = 2"
+        );
+    }
+
+    #[test]
+    fn archives_go_for_their_age_or_the_count_whichever_removes_them_first() {
+        // Issue 1260: with an age alone there is no limit by count.
+
+        let day = Duration::from_secs(86_400);
+        let now = SystemTime::now();
+        let dir = tempfile::tempdir().unwrap();
+        let log = four_archives(dir.path(), now);
+        assert!(prune(&log, &keeping(None, Some(day * 5)), now).is_empty());
+        let policy = keeping(None, Some(day * 7 / 2));
+        let removed = prune(&log, &policy, now);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "b.log.20260101-000000.zst");
+        assert_eq!(
+            pruned_message(&removed, &policy),
+            "pruned 1 archive, freeing 10B: 1 older than max_age = 84h"
+        );
+
+        // With both, the count takes the oldest and the age what is
+        // left that is too old; another log's archives are its own.
+
+        let policy = keeping(Some(2), Some(day * 3 / 2));
+        let removed = prune(&log, &policy, now);
+        let why: Vec<(&str, &str)> = removed
+            .iter()
+            .map(|file| (file.name.as_str(), file.why.as_str()))
+            .collect();
+        assert_eq!(
+            why,
+            [
+                ("b.log.20260102-000000.zst", "keep"),
+                ("b.log.20260103-000000.gz", "older_than")
+            ]
+        );
+        assert_eq!(
+            pruned_message(&removed, &policy),
+            "pruned 2 archives, freeing 20B: 1 beyond keep = 2, 1 older than max_age = 36h"
+        );
+        assert_eq!(
+            names(dir.path()),
+            [
+                "b.log",
+                "b.log.20260104-000000",
+                "other.log.20260101-000000"
+            ]
+        );
+
+        // Every log of the directory, as at the daemon's start and each
+        // hour.
+
+        let removed = prune_all(dir.path(), &policy, now);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "other.log.20260101-000000");
+        assert_eq!(names(dir.path()), ["b.log", "b.log.20260104-000000"]);
+    }
+
+    #[test]
+    fn the_table_gives_the_count_the_age_or_both() {
+        let policy = |text: &str| {
+            let table: muru_config::Logs = toml::from_str(text).unwrap();
+            Policy::from_table(Some(&table))
+        };
+        let week = Some(Duration::from_secs(7 * 86_400));
+
+        let neither = policy("").unwrap().unwrap();
+        assert_eq!((neither.keep, neither.max_age), (Some(14), None));
+        let age = policy("max_age = '7d'").unwrap().unwrap();
+        assert_eq!((age.keep, age.max_age), (None, week));
+        let both = policy("max_age = '7d'\nkeep = 30").unwrap().unwrap();
+        assert_eq!((both.keep, both.max_age), (Some(30), week));
+        assert!(policy("max_age = '0s'").is_err());
+        assert!(policy("max_age = 'a week'").is_err());
+
+        // External rotation takes none of the keys that say how the
+        // daemon rotates or what it keeps.
+
+        assert_eq!(
+            policy("rotate = 'external'\nreopen_on_rename = false").unwrap(),
+            None
+        );
+        assert_eq!(
+            policy("rotate = 'external'\nmax_age = '7d'")
+                .unwrap_err()
+                .to_string(),
+            "[logs] rotate = \"external\" leaves rotating the logs, and what is kept of them, \
+             to whatever rotates them, so max_age cannot be set with it: remove it"
+        );
+        assert!(
+            policy("rotate = 'external'\nsize = '1MB'\nkeep = 3")
+                .unwrap_err()
+                .to_string()
+                .contains("so size, keep cannot be set with it: remove them")
+        );
     }
 }
