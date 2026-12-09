@@ -3273,10 +3273,24 @@ pub enum SinkKind {
 
 words!(SinkKind { Webhook => "webhook" });
 
-/// The `[events]` table: the sinks events are pushed to.
+/// The `[events]` table (section 11.5): how long the daemon keeps its
+/// events, and the sinks they are pushed to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Events {
+    /// How long events are kept, as a duration such as `7d` or `36h`.
+    /// The daemon removes older ones once a minute, oldest first. The
+    /// newest event is always kept, and events a webhook sink has yet
+    /// to deliver are kept past this, up to `max_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "7d"))]
+    pub keep: Option<String>,
+    /// The most events kept, at least 1. Past it the oldest are removed
+    /// as each new one is recorded, whatever their age and whether or
+    /// not a sink has delivered them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 100_000))]
+    pub max_count: Option<u64>,
     /// The sinks, each an `[[events.sink]]` entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sink: Vec<EventSink>,
@@ -8551,7 +8565,7 @@ pub struct Document {
     /// The metrics listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-    /// Event sinks.
+    /// How long events are kept, and the event sinks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Events>,
     /// The dashboard.

@@ -26,7 +26,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[logging.python]` | daemon file, application, release | Python logging defaults |
 | `[logs]` | daemon file | log rotation for the node, the access log, the log relays' queues |
 | `[shutdown]` | daemon file | what SIGTERM means (`on_sigterm`), the delay the edge keeps accepting for and the budget the whole shutdown fits (section 13.3) |
-| `[[events.sink]]` | daemon file | event sinks |
+| `[events]`, `[[events.sink]]` | daemon file | how long events are kept, and the event sinks |
 | `[host.NAME]` | application files | virtual hosts |
 | `[[route]]` | application files | routes |
 | `[upstream.NAME]` | application files | HTTP upstreams |
@@ -114,6 +114,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | wsgi_multiprocess, wsgi_multithread | release | auto | 6.5 |
 | logging.python level, format, request_id, capture_warnings, loggers, warnings | global (the daemon's `[logging.python]`, read when a host starts), application, release, merged key by key with `loggers` by name and `warnings` added, the more specific layer's last | WARNING (Python default), standard, false, false, none, none | 11.4 |
 | rotate, size, every, keep, compress, reopen_on_rename (rotation of every log the node writes; an archive is named `NAME.YYYYMMDD-HHMMSS`, UTC, with `.zst` or `.gz`) | `[logs]` | rotate built-in (or external), size unset, every daily, keep 14 archives a log, compress zstd; reopen_on_rename true (checked every 5 s and at start, under the daemon) | 11.3 |
+| keep, max_count (events older than `keep` are removed once a minute, and the oldest beyond `max_count` as each event is recorded; the newest is always kept, and what a sink has yet to deliver is kept past `keep`) | `[events]` | 7d, 100000 | 11.5 |
 | on_overflow, output_queue (every release's log relay, a managed server instance's too) | `[logs]` | drop_oldest, 1MB | 11.3 |
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
@@ -166,7 +167,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | Releases | release.created, release.building, release.built, release.build_failed, release.loaded, release.state_changed, release.removed, release.retention, release.retention_failed, source.stored, source.removed, rollout.started, rollout.step, rollout.capacity, rollout.gate_failed, rollout.completed, rollout.rolled_back, deploy.freeze_overridden, release.idle, release.woken |
 | Processes | host.started, host.exited, worker.started, worker.ready, worker.exited, worker.oom_killed, worker.recycled, worker.timeout_killed, worker.loop_stalled, worker.gil_stalled, worker.restarted, worker.swap_waiting, restart.started, restart.finished, host.events_dropped, server.started, server.ready, server.exited, server.failed, server.crash_looping, server.gave_up, server.unresponsive, server.memory_stopped, service.started, service.ready, service.exited, service.failed, service.not_ready, service.unresponsive, service.memory_stopped, service.crash_looping, service.gave_up, service.daemonised, service.stopped, service.killed, service.restart_stopped, service.adopted, service.changed, service.user_is_root, service.user_not_applied |
 | Capacity | scaling.decision, scaling.denied_by_budget, churn_budget.exhausted, schedule.activated, schedule.expired, schedule.end_refused, schedule.over_budget |
-| Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.issued, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronised, clock.synchronised, disk.low, disk.recovered |
+| Platform | daemon.started, daemon.upgraded, daemon.restarted, edge.replaced, snapshot.applied, snapshot.rejected, certificate.renewed, certificate.issued, certificate.expiring, logs.reopened, logs.rotated, logs.truncated, logs.pruned, clock.unsynchronised, clock.synchronised, disk.low, disk.recovered, events.sink.failing, events.sink.recovered, events.sink.lost, events.past_retention (sent to a watcher, never stored) |
 | Warnings | preload.unsafe_import, preload.fell_back, release.import_failed, memory.leak_suspected, upload_spool.full, upstream.unhealthy, upstream.unusable, output.dropping, output.held, output.failing, output.caught_up, output.relay_restarting |
 | Overlays | overlay.activated, overlay.ended, overlay.skipped, overlay.would_activate, overlay.warming, overlay.promoted, overlay.end_refused |
 | Clients | ratelimit.enforcing, client_class.list_reloaded |

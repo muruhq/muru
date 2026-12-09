@@ -3025,8 +3025,21 @@ impl Admin for Service {
         }
         .map_err(internal)?;
 
+        // Issue 1256: a reader that goes on from a number whose
+        // successors retention has removed is told which have gone.
+
+        let (past_retention_first, past_retention_last) = match request.after {
+            0 => (0, 0),
+            after => store
+                .events_removed_after(after)
+                .map_err(internal)?
+                .unwrap_or((0, 0)),
+        };
+
         Ok(Response::new(pb::ListEventsResponse {
             events: events.into_iter().map(event_message).collect(),
+            past_retention_first,
+            past_retention_last,
         }))
     }
 
@@ -4524,6 +4537,17 @@ impl Admin for Service {
                     layers.push(format!("{name}: keep_releases = {keep} ({layer})"));
                 }
             }
+
+            // Issue 1256: how long the node keeps its events.
+
+            layers.extend(crate::settings::event_retention_layers(
+                &self
+                    .handle
+                    .info
+                    .event_retention
+                    .read()
+                    .expect("events poisoned"),
+            ));
 
             (attributions, layers)
         } else {

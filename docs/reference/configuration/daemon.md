@@ -20,7 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `dashboard` | table, {ref}`[dashboard] <config-daemon-dashboard>` |  | The dashboard. |
 | `error_override` | table, {ref}`[error_override] <config-daemon-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[error_pages.STATUS] <config-daemon-error-pages-status>` |  | Custom error pages, by status or status:reason. |
-| `events` | table, {ref}`[events] <config-daemon-events>` |  | Event sinks. |
+| `events` | table, {ref}`[events] <config-daemon-events>` |  | How long events are kept, and the event sinks. |
 | `limits` | table, {ref}`[limits] <config-daemon-limits>` |  | Limits in force everywhere. |
 | `listener` | array of tables, {ref}`[[listener]] <config-daemon-listener>` |  | Listeners. |
 | `logging` | table, {ref}`[logging] <config-daemon-logging>` |  | Python logging defaults for every release, under each application's and release's own, from the daemon's own file. Read when a host starts. |
@@ -145,10 +145,12 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 (config-daemon-events)=
 ## `[events]`
 
-The `[events]` table: the sinks events are pushed to.
+The `[events]` table: how long the daemon keeps its events, and the sinks they are pushed to.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `keep` | string | `"7d"` | How long events are kept, as a duration such as `7d` or `36h`. The daemon removes older ones once a minute, oldest first. The newest event is always kept, and events a webhook sink has yet to deliver are kept past this, up to `max_count`. |
+| `max_count` | integer | `100000` | The most events kept, at least 1. Past it the oldest are removed as each new one is recorded, whatever their age and whether or not a sink has delivered them. |
 | `sink` | array of tables, {ref}`[[events.sink]] <config-daemon-events-sink>` |  | The sinks, each an `[[events.sink]]` entry. |
 
 (config-daemon-events-sink)=

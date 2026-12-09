@@ -2,7 +2,10 @@
 //! every event they are filtered to as a signed CloudEvents request. Each
 //! sink delivers in order from a cursor the store keeps, retrying until
 //! the receiver answers, so an outage or a daemon restart loses nothing
-//! and a receiver sees every event at least once.
+//! and a receiver sees every event at least once. Events a sink has yet
+//! to deliver are kept past the age events are kept to, up to the most
+//! kept; a sink further behind than that says what it skipped with an
+//! `events.sink.lost` warning (issue 1256).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -180,6 +183,21 @@ pub(crate) fn rfc3339(unix_ms: u64) -> String {
     format!("{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
 }
 
+/// What an `events.sink.lost` warning says of the events from `first`
+/// to `last` that a sink never took.
+fn lost_message(url: &Uri, first: u64, last: u64) -> String {
+    let which = if first == last {
+        format!("1 event, {first}, was")
+    } else {
+        format!("{} events, {first} to {last}, were", last - first + 1)
+    };
+
+    format!(
+        "{which} removed before delivery to {url}: the sink was further behind than \
+         [events] max_count keeps"
+    )
+}
+
 fn backoff(failures: u32) -> Duration {
     let seconds = 1u64 << failures.saturating_sub(1).min(6);
     Duration::from_secs(seconds).min(MAX_BACKOFF)
@@ -332,6 +350,13 @@ pub async fn run(webhook: Webhook, store: Arc<Store>, events: Events) {
         // taken; the cursor moves after each.
 
         loop {
+            // Events removed since the cursor was last moved are said
+            // first, and the cursor is past them once they are.
+
+            events.emit_sink_lost(&webhook.name, |first, last| {
+                lost_message(&webhook.url, first, last)
+            });
+
             let cursor = match store.sink_cursor(&webhook.name) {
                 Ok(cursor) => cursor.unwrap_or(0),
                 Err(error) => {
@@ -564,6 +589,54 @@ mod tests {
                 .unwrap_err()
                 .contains("loud")
         );
+    }
+
+    #[test]
+    fn a_sink_behind_the_most_kept_says_what_it_skipped_once() {
+        // Issue 1256: a sink at event 2 of a store that keeps 5, with
+        // 9 recorded, has lost 3 and 4; the warning is itself an event,
+        // which pushes 5 out, so that one is lost too.
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store.set_event_max_count(5);
+        let events = Events::new(Arc::clone(&store));
+        let sink = webhook(&[], &[]);
+
+        for _ in 0..2 {
+            events.emit("release.ready", "shop@r1", "info", "ready");
+        }
+
+        store.set_sink_cursor(&sink.name, 2).unwrap();
+        let describe = |first, last| lost_message(&sink.url, first, last);
+        events.emit_sink_lost(&sink.name, describe);
+        assert_eq!(store.last_event_sequence().unwrap(), 2, "nothing lost yet");
+
+        for _ in 0..7 {
+            events.emit("release.ready", "shop@r1", "info", "ready");
+        }
+
+        events.emit_sink_lost(&sink.name, describe);
+        let lost = store.events_latest(0, 1).unwrap().remove(0);
+        assert_eq!(
+            (lost.sequence, lost.kind.as_str()),
+            (10, "events.sink.lost")
+        );
+        assert_eq!(lost.level, "warning");
+        assert_eq!(lost.subject, "ops");
+        assert_eq!(
+            lost.message,
+            "3 events, 3 to 5, were removed before delivery to http://127.0.0.1:1/hook: \
+             the sink was further behind than [events] max_count keeps"
+        );
+
+        // The cursor is past them, so the next event read is the oldest
+        // kept and nothing is said twice.
+
+        assert_eq!(store.sink_cursor(&sink.name).unwrap(), Some(5));
+        assert_eq!(store.events_after(5, 1).unwrap()[0].sequence, 6);
+        events.emit_sink_lost(&sink.name, describe);
+        assert_eq!(store.last_event_sequence().unwrap(), 10);
+        assert!(lost_message(&sink.url, 7, 7).starts_with("1 event, 7, was removed"));
     }
 
     #[test]

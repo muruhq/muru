@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
@@ -57,6 +58,9 @@ pub struct NodeSettings {
     pub dashboard: Option<SocketAddr>,
     /// The webhooks events are delivered to (section 11.5).
     pub sinks: Vec<crate::sinks::Webhook>,
+    /// How long events are kept (`[events]` keep and max_count, section
+    /// 11.5).
+    pub events: crate::store::EventRetention,
     /// The overlays' signed webhook (section 9.10), or none.
     pub overlay_webhook: Option<crate::triggers::Webhook>,
     /// The secret stores (section 10.8).
@@ -317,6 +321,7 @@ impl NodeSettings {
             metrics: metrics_from(document, overrides.metrics)?,
             dashboard: dashboard_from(document, overrides.dashboard)?,
             sinks: sinks_from(document)?,
+            events: event_retention_from(document)?,
             overlay_webhook,
             secrets,
             secret_default,
@@ -539,6 +544,84 @@ fn sinks_from(document: &muru_config::Document) -> Result<Vec<crate::sinks::Webh
     }
 
     Ok(sinks)
+}
+
+/// A duration in the largest unit that states it exactly, as the
+/// configuration writes one: `7d`, `36h`, `90m`, else as
+/// [`muru_config::format_duration`] has it.
+pub(crate) fn duration_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+
+    if duration.subsec_nanos() != 0 || seconds == 0 {
+        return muru_config::format_duration(duration);
+    }
+
+    [(86_400, "d"), (3600, "h"), (60, "m")]
+        .into_iter()
+        .find(|(unit, _)| seconds.is_multiple_of(*unit))
+        .map_or_else(
+            || format!("{seconds}s"),
+            |(unit, suffix)| format!("{}{suffix}", seconds / unit),
+        )
+}
+
+/// Where a setting of the node's comes from, as `muructl deployment show
+/// --effective` names it: the daemon's file when that states it.
+fn node_layer(stated: bool) -> &'static str {
+    match stated {
+        true => "daemon configuration",
+        false => "default",
+    }
+}
+
+/// The lines `muructl deployment show --effective` gives for how long
+/// events are kept, each with whether the daemon's file states it.
+pub fn event_retention_layers(retention: &crate::store::EventRetention) -> Vec<String> {
+    vec![
+        format!(
+            "node: [events] keep = {} ({})",
+            duration_text(retention.keep),
+            node_layer(retention.keep_stated)
+        ),
+        format!(
+            "node: [events] max_count = {} ({})",
+            retention.max_count,
+            node_layer(retention.max_count_stated)
+        ),
+    ]
+}
+
+/// How long events are kept, from the `[events]` table, with the
+/// defaults for what it leaves out.
+fn event_retention_from(
+    document: &muru_config::Document,
+) -> Result<crate::store::EventRetention, String> {
+    let mut retention = crate::store::EventRetention::default();
+
+    let Some(events) = &document.events else {
+        return Ok(retention);
+    };
+
+    if let Some(text) = &events.keep {
+        retention.keep =
+            muru_config::parse_duration(text).map_err(|error| format!("[events] keep: {error}"))?;
+        retention.keep_stated = true;
+
+        if retention.keep.is_zero() {
+            return Err("[events] keep must be more than nothing, for example 7d".to_owned());
+        }
+    }
+
+    if let Some(max_count) = events.max_count {
+        retention.max_count = max_count;
+        retention.max_count_stated = true;
+
+        if max_count == 0 {
+            return Err("[events] max_count must be at least 1".to_owned());
+        }
+    }
+
+    Ok(retention)
 }
 
 /// Section 6.13: the listeners that limit cleartext HTTP/2, checked.
@@ -1137,6 +1220,43 @@ mod tests {
 
         let kept = read("[condition.busy]\nwhen = \"queue_depth{app='shop'} > 5\"\n");
         assert!(kept.is_ok(), "{:?}", kept.err());
+    }
+
+    #[test]
+    fn the_events_table_says_how_long_events_are_kept() {
+        // Issue 1256: by age, capped by count, with defaults for both.
+
+        let defaults = settings("").unwrap().events;
+        assert_eq!(defaults, crate::store::EventRetention::default());
+        assert_eq!(
+            event_retention_layers(&defaults),
+            [
+                "node: [events] keep = 7d (default)",
+                "node: [events] max_count = 100000 (default)"
+            ]
+        );
+
+        let stated = settings("[events]\nkeep = '36h'\nmax_count = 500\n")
+            .unwrap()
+            .events;
+        assert_eq!(stated.keep, Duration::from_secs(36 * 3600));
+        assert_eq!(
+            event_retention_layers(&stated),
+            [
+                "node: [events] keep = 36h (daemon configuration)",
+                "node: [events] max_count = 500 (daemon configuration)"
+            ]
+        );
+        assert_eq!(duration_text(Duration::from_millis(1500)), "1500ms");
+        assert_eq!(duration_text(Duration::from_secs(90)), "90s");
+
+        let refused = |text: &str| settings(text).unwrap_err();
+        assert!(refused("[events]\nkeep = 'a week'\n").starts_with("[events] keep: "));
+        assert!(refused("[events]\nkeep = '0s'\n").contains("more than nothing"));
+        assert_eq!(
+            refused("[events]\nmax_count = 0\n"),
+            "[events] max_count must be at least 1"
+        );
     }
 
     #[test]

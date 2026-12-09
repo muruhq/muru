@@ -12911,6 +12911,20 @@ pub(crate) fn format_time(unix_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Say on standard error which of the events asked for are past
+/// retention and were removed, when a listing says some are.
+fn warn_past_retention(answer: &pb::ListEventsResponse) {
+    if answer.past_retention_last > 0 {
+        eprintln!(
+            "muru: warning: {}",
+            muru_controller::events::past_retention_message(
+                answer.past_retention_first,
+                answer.past_retention_last
+            )
+        );
+    }
+}
+
 /// Show or follow the events: the newest `lines` of them, or with
 /// `after` the first `lines` after that sequence number.
 pub async fn events(
@@ -12945,6 +12959,8 @@ pub async fn events(
         if json {
             return print_answer(&answer);
         }
+
+        warn_past_retention(&answer);
 
         for line in events_table(&answer.events) {
             println!("{line}");
@@ -12985,14 +13001,14 @@ pub async fn events(
                 })
                 .await
                 .map_err(explain)?
-                .into_inner()
-                .events;
+                .into_inner();
+            warn_past_retention(&page);
 
-            if page.is_empty() {
+            if page.events.is_empty() {
                 break;
             }
 
-            backlog.extend(page);
+            backlog.extend(page.events);
         },
     }
 

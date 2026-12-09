@@ -1372,6 +1372,9 @@ pub struct Info {
     /// `[daemon] disk_warning`, the room a file system must have left,
     /// read at each check and each status (issue 1258).
     pub disk_warning: std::sync::RwLock<crate::filesystems::Threshold>,
+    /// `[events]` keep and max_count: how long events are kept (issue
+    /// 1256), as a reload may change them.
+    pub event_retention: std::sync::RwLock<crate::store::EventRetention>,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -2469,6 +2472,8 @@ struct Daemon {
     renames: crate::renames::Watch,
     rename_check: Duration,
     rename_due: Instant,
+    /// Section 11.5: when the events past the age kept are next removed.
+    events_due: Instant,
     /// Section 13.3: what SIGTERM means, and how a shutdown runs.
     shutdown: crate::shutdown::Policy,
     /// The service user (ADR 0026), when this daemon is root: whom the
@@ -2742,6 +2747,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
     // Section 11.5: each sink delivers from its own cursor, so nothing
@@ -2929,6 +2935,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
         disk_warning: std::sync::RwLock::new(settings.disk_warning),
+        event_retention: std::sync::RwLock::new(settings.events),
         local_names: settings.local_names,
         listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
@@ -3151,6 +3158,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         renames,
         rename_check: config.rename_check,
         rename_due: Instant::now(),
+        events_due: Instant::now(),
         shutdown: settings.shutdown.clone(),
         service,
         debug_exec: settings.debug_exec,
@@ -3469,6 +3477,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.expire_retained().await;
                 daemon.rotate_logs();
                 daemon.watch_renames();
+                daemon.remove_old_events();
                 daemon.expire_access_overrides().await;
 
                 let samples = match daemon.edge.metrics().await {
@@ -5399,6 +5408,22 @@ impl Daemon {
             report.changed("[daemon] disk_warning", "at the next check");
         } else {
             report.unchanged("[daemon] disk_warning");
+        }
+
+        // Section 11.5: how long events are kept. The count holds from
+        // the next event recorded, the age from the next removal.
+
+        let retention = std::mem::replace(
+            &mut *self.info.event_retention.write().expect("events poisoned"),
+            settings.events,
+        );
+        self.store.set_event_max_count(settings.events.max_count);
+
+        if retention != settings.events {
+            self.events_due = Instant::now();
+            report.changed("[events] keep and max_count", "from the next event");
+        } else {
+            report.unchanged("[events] keep and max_count");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.
@@ -17717,6 +17742,36 @@ impl Daemon {
             && let Err(error) = self.store.set_log_files_seen(&seen)
         {
             tracing::warn!(%error, "recording the log files last seen failed");
+        }
+    }
+
+    /// Section 11.5: once a minute, remove the events older than
+    /// `[events] keep`, oldest first. The newest event stays, and so
+    /// does what a sink of the file has yet to deliver, which `[events]
+    /// max_count` alone bounds, as each event is recorded.
+    fn remove_old_events(&mut self) {
+        /// How often events past the age kept are removed.
+        const EVERY: Duration = Duration::from_secs(60);
+
+        let now = Instant::now();
+
+        if now < self.events_due {
+            return;
+        }
+
+        self.events_due = now + EVERY;
+        let keep = self
+            .info
+            .event_retention
+            .read()
+            .expect("events poisoned")
+            .keep;
+        let cutoff = now_unix_ms().saturating_sub(keep.as_millis() as u64);
+
+        match self.store.remove_events_before(cutoff, &self.sinks.names()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "removed events past the age kept"),
+            Err(error) => tracing::warn!(%error, "removing events past the age kept failed"),
         }
     }
 

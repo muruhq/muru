@@ -30,7 +30,6 @@ forward from after a sequence number instead, the first 200 after it, and
 then each event as it happens; with `--after N` it prints every event
 after that sequence number first, so a watcher that reconnects misses
 nothing.
-Events are kept in the state store, the last ten thousand of them.
 
 A release's host raises the events about its workers, and it goes on
 serving and replacing workers while the daemon is stopped, restarting or
@@ -61,6 +60,60 @@ release's log has a line for every event either way.
 The daemon raises `disk.low` when a file system its directories are on
 has less room than [`disk_warning`](disk-space.md#a-warning-before-one-fills)
 allows, and `disk.recovered` when it has room again.
+
+## How long events are kept
+
+Events are kept in the state store by age, with a cap on how many. The
+`[events]` table of the daemon's configuration file sets both:
+
+```toml
+[events]
+keep = "7d"          # events older than this are removed
+max_count = 100000   # never more than this many
+```
+
+Those are the defaults. `keep` is a duration such as `36h` or `30d`, and
+`max_count` is at least 1; 100,000 events take about 10 MB of the state
+store. `muructl daemon reload` reads both again.
+
+- Once a minute the daemon removes the events older than `keep`, oldest
+  first. An event a host held while the daemon was stopped has an
+  earlier time than the events recorded before it, so everything up to
+  the newest event older than `keep` goes with it.
+
+- When an event is recorded and there are more than `max_count`, the
+  oldest go, whatever their age.
+
+- The newest event is always kept, however old it is.
+
+- Events a [webhook](#webhooks) has yet to deliver are kept past `keep`
+  for as long as the sink is in the file, up to `max_count`.
+
+Sequence numbers are never used again, and the events kept are always a
+run of them with none missing. A listing from a sequence number whose
+successors have been removed says so:
+
+```
+$ muructl events --after 40
+muru: warning: events 41 to 1203 are past retention and were removed: the oldest kept is 1204
+  1204 09:12:44 info     worker.recycled      shop@r3                  worker 2 (pid 6120) recycled after 10000 requests
+```
+
+`--after 0` lists from the oldest kept and warns of nothing. With
+`--json` the answer carries the range as `past_retention_first` and
+`past_retention_last`, both 0 when nothing asked for has gone.
+
+`muructl deployment show --effective` lists both settings with where
+each comes from, `daemon configuration` or `default`, and [`muructl
+doctor store`](doctor.md#the-state-store) reports how many events are
+kept and the oldest:
+
+```
+#   node: [events] keep = 7d (default)
+#   node: [events] max_count = 20000 (daemon configuration)
+```
+
+## Development runs
 
 A [development run](run-settings.md) and `muructl serve` answer `muructl
 events` too, for the events their hosts raise: workers started,
@@ -136,3 +189,17 @@ was added. After three failed attempts in a row the daemon records an
 `events.sink.failing` warning, and an `events.sink.recovered` notice when
 deliveries get through again; both are delivered to the sink too, when
 its filters allow.
+
+Events a sink has yet to deliver are not removed for their age, but
+`max_count` still bounds them. A sink that is down for long enough to
+fall more than `max_count` events behind skips the ones removed: when it
+next delivers, the daemon first records an `events.sink.lost` warning
+that says how many events the sink skipped and their sequence numbers,
+then delivers from the oldest kept.
+
+```
+  120431 08:02:11 warning  events.sink.lost     ops                      318 events, 20114 to 20431, were removed before delivery to https://hooks.example.com/muru: the sink was further behind than [events] max_count keeps
+```
+
+A sink taken out of the file holds nothing back, though its cursor
+stays in the state store.

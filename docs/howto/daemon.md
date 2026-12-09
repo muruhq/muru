@@ -2288,6 +2288,10 @@ file again, checks it whole, and applies what changed:
   and one whose entry changed is restarted; a sink's cursor stays in the
   state store, so one that comes back delivers what it missed;
 
+- the `[events]` table's `keep` and `max_count`, which say [how long
+  events are kept](events.md#how-long-events-are-kept), from the next
+  event recorded;
+
 - the certificate and key files of every applied TLS host, read again
   and, when changed, sent to the edge; the [virtual hosts
   guide](virtual-hosts.md#tls) has the detail;

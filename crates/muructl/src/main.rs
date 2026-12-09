@@ -361,7 +361,8 @@ enum Command {
         follow: bool,
 
         /// List forward from after this sequence number, the oldest kept
-        /// with 0, instead of the newest events.
+        /// with 0, instead of the newest events. A warning says which
+        /// of the events after it are no longer kept.
         #[arg(long)]
         after: Option<u64>,
 

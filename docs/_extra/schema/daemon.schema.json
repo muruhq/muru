@@ -440,8 +440,20 @@
     },
     "Events": {
       "additionalProperties": false,
-      "description": "The `[events]` table: the sinks events are pushed to.",
+      "description": "The `[events]` table: how long the daemon keeps its events, and the sinks they are pushed to.",
       "properties": {
+        "keep": {
+          "default": "7d",
+          "description": "How long events are kept, as a duration such as `7d` or `36h`. The daemon removes older ones once a minute, oldest first. The newest event is always kept, and events a webhook sink has yet to deliver are kept past this, up to `max_count`.",
+          "type": "string"
+        },
+        "max_count": {
+          "default": 100000,
+          "description": "The most events kept, at least 1. Past it the oldest are removed as each new one is recorded, whatever their age and whether or not a sink has delivered them.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "sink": {
           "description": "The sinks, each an `[[events.sink]]` entry.",
           "items": {
@@ -1221,7 +1233,7 @@
     },
     "events": {
       "$ref": "#/$defs/Events",
-      "description": "Event sinks."
+      "description": "How long events are kept, and the event sinks."
     },
     "limits": {
       "$ref": "#/$defs/Limits",

@@ -2328,7 +2328,21 @@ pub(crate) struct StoreReport {
     expected_schema_version: i64,
     /// Each table with its rows.
     tables: BTreeMap<String, u64>,
+    /// How many events are kept, and the oldest of them.
+    #[serde(default)]
+    events: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oldest_event: Option<OldestEvent>,
     checks: Vec<Check>,
+}
+
+/// The oldest event a store keeps.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct OldestEvent {
+    sequence: u64,
+    time_unix_ms: u64,
+    /// The same as text, in UTC.
+    time: String,
 }
 
 /// Check the store at `path`, opened read-only.
@@ -2422,6 +2436,7 @@ pub(crate) fn examine_store(path: &Path) -> anyhow::Result<StoreReport> {
         .into_iter()
         .collect();
     let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let (events, oldest_event) = store.events_kept().unwrap_or((0, None));
 
     Ok(StoreReport {
         ok: report.checks.iter().all(|check| check.ok),
@@ -2431,6 +2446,12 @@ pub(crate) fn examine_store(path: &Path) -> anyhow::Result<StoreReport> {
         schema_version: version,
         expected_schema_version: SCHEMA_VERSION,
         tables,
+        events,
+        oldest_event: oldest_event.map(|event| OldestEvent {
+            sequence: event.sequence,
+            time_unix_ms: event.time_unix_ms,
+            time: Moment::new(event.time_unix_ms, "event", String::new()).time,
+        }),
         checks: report.checks,
     })
 }
@@ -2452,6 +2473,16 @@ fn print_store(report: &StoreReport) {
         .map(|(name, rows)| vec![name.clone(), rows.to_string()])
         .collect();
     crate::instances::print_table(&rows);
+    println!();
+
+    match &report.oldest_event {
+        Some(oldest) => println!(
+            "events   {} kept, the oldest {} of {}",
+            report.events, oldest.sequence, oldest.time
+        ),
+        None => println!("events   none kept"),
+    }
+
     println!();
     print_checks(&report.checks);
 }
