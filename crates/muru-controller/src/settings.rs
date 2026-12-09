@@ -7,6 +7,7 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
@@ -35,6 +36,10 @@ pub struct NodeSettings {
     pub listeners: Vec<(SocketAddr, bool)>,
     /// The `[limits]` table with the defaults for the rest (section 4.6).
     pub limits: muru_edge::Limits,
+    /// Which of the caps on what an application may ask for a request
+    /// the `[limits]` table states, in the order of `caps::KEYS`; the
+    /// others are built-in (issue 1255).
+    pub caps_stated: [bool; crate::caps::COUNT],
     /// Section 6.13: the listeners that limit cleartext HTTP/2 to some
     /// clients, with those clients.
     pub h2c: Vec<pb::H2cPolicy>,
@@ -53,6 +58,9 @@ pub struct NodeSettings {
     pub dashboard: Option<SocketAddr>,
     /// The webhooks events are delivered to (section 11.5).
     pub sinks: Vec<crate::sinks::Webhook>,
+    /// How long events are kept (`[events]` keep and max_count, section
+    /// 11.5).
+    pub events: crate::store::EventRetention,
     /// The overlays' signed webhook (section 9.10), or none.
     pub overlay_webhook: Option<crate::triggers::Webhook>,
     /// The secret stores (section 10.8).
@@ -62,6 +70,9 @@ pub struct NodeSettings {
     pub secret_default: Option<muru_config::SecretDefault>,
     /// Log rotation (section 11.3), or none for external rotation.
     pub rotation: Option<crate::rotation::Policy>,
+    /// The rotation keys in force as `muructl deployment show
+    /// --effective` lists them, each with whether the file states it.
+    pub rotation_layers: Vec<String>,
     /// Whether a log file renamed away has its writer reopen it, with no
     /// signal (`[logs] reopen_on_rename`, section 11.3).
     pub reopen_on_rename: bool,
@@ -108,9 +119,19 @@ pub struct NodeSettings {
     /// that sets none of its own are kept beside the serving and
     /// rollback ones (issue 1157); none when every release is kept.
     pub keep_releases: Option<u32>,
+    /// `[daemon] prune_cache`: whether the daemon prunes its cache
+    /// after an upgrade and after releases are removed (issue 1202),
+    /// with whether the file states it.
+    pub prune_cache: (bool, bool),
+    /// `[daemon.uv_cache]`: how the uv caches the daemon builds with are
+    /// kept within bounds (issue 1257).
+    pub uv_cache: crate::uv_cache::Settings,
     /// `[daemon] max_source_size`: the largest source archive stored,
     /// and the most one may unpack to, in bytes (issue 865).
     pub max_source_size: u64,
+    /// `[daemon] disk_warning`: the room a file system the daemon writes
+    /// to must have left (issue 1258).
+    pub disk_warning: crate::filesystems::Threshold,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -302,6 +323,7 @@ impl NodeSettings {
         Ok(Self {
             listeners,
             limits: limits_from(document)?,
+            caps_stated: crate::caps::node_stated(document.limits.as_ref()),
             h2c: h2c_from(document)?,
             listener_limits: listener_limits_from(document)?,
             listener_proxies: listener_proxies_from(document)?,
@@ -309,9 +331,11 @@ impl NodeSettings {
             metrics: metrics_from(document, overrides.metrics)?,
             dashboard: dashboard_from(document, overrides.dashboard)?,
             sinks: sinks_from(document)?,
+            events: event_retention_from(document)?,
             overlay_webhook,
             secrets,
             secret_default,
+            rotation_layers: rotation_layers(document.logs.as_ref(), rotation.as_ref()),
             rotation,
             reopen_on_rename: document
                 .logs
@@ -339,7 +363,15 @@ impl NodeSettings {
             vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
             keep_releases: daemon.and_then(|table| table.keep_releases),
+            prune_cache: (
+                daemon.and_then(|table| table.prune_cache).unwrap_or(false),
+                daemon.is_some_and(|table| table.prune_cache.is_some()),
+            ),
+            uv_cache: crate::uv_cache::Settings::from_table(
+                daemon.and_then(|table| table.uv_cache.as_ref()),
+            )?,
             max_source_size: max_source_size_from(daemon)?,
+            disk_warning: disk_warning_from(daemon)?,
             local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
             budget,
             tools: document.tools.clone().unwrap_or_default(),
@@ -530,6 +562,159 @@ fn sinks_from(document: &muru_config::Document) -> Result<Vec<crate::sinks::Webh
     }
 
     Ok(sinks)
+}
+
+/// A duration in the largest unit that states it exactly, as the
+/// configuration writes one: `7d`, `36h`, `90m`, else as
+/// [`muru_config::format_duration`] has it.
+pub(crate) fn duration_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+
+    if duration.subsec_nanos() != 0 || seconds == 0 {
+        return muru_config::format_duration(duration);
+    }
+
+    [(86_400, "d"), (3600, "h"), (60, "m")]
+        .into_iter()
+        .find(|(unit, _)| seconds.is_multiple_of(*unit))
+        .map_or_else(
+            || format!("{seconds}s"),
+            |(unit, suffix)| format!("{}{suffix}", seconds / unit),
+        )
+}
+
+/// Where a setting of the node's comes from, as `muructl deployment show
+/// --effective` names it: the daemon's file when that states it.
+pub(crate) fn node_layer(stated: bool) -> &'static str {
+    match stated {
+        true => "daemon configuration",
+        false => "default",
+    }
+}
+
+/// The line `muructl deployment show --effective` gives for the
+/// pruning of the daemon's cache (issue 1202), with whether the
+/// daemon's file states it.
+pub fn prune_cache_layer((prune, stated): (bool, bool)) -> String {
+    format!(
+        "node: [daemon] prune_cache = {prune} ({})",
+        node_layer(stated)
+    )
+}
+
+/// The lines `muructl deployment show --effective` gives for how long
+/// events are kept, each with whether the daemon's file states it.
+pub fn event_retention_layers(retention: &crate::store::EventRetention) -> Vec<String> {
+    vec![
+        format!(
+            "node: [events] keep = {} ({})",
+            duration_text(retention.keep),
+            node_layer(retention.keep_stated)
+        ),
+        format!(
+            "node: [events] max_count = {} ({})",
+            retention.max_count,
+            node_layer(retention.max_count_stated)
+        ),
+    ]
+}
+
+/// The lines `muructl deployment show --effective` gives for the
+/// rotation of the node's logs (issue 1260): each key of the policy in
+/// force with whether the daemon's file states it, or `rotate` alone
+/// when rotation is external.
+fn rotation_layers(
+    table: Option<&muru_config::Logs>,
+    policy: Option<&crate::rotation::Policy>,
+) -> Vec<String> {
+    use crate::rotation::{Compress, Every};
+
+    let stated = |pick: fn(&muru_config::Logs) -> bool| node_layer(table.is_some_and(pick));
+    let rotate = stated(|logs| logs.rotate.is_some());
+
+    let Some(policy) = policy else {
+        return vec![format!("node: [logs] rotate = external ({rotate})")];
+    };
+
+    let every = match policy.every {
+        Every::Off => "off",
+        Every::Hourly => "hourly",
+        Every::Daily => "daily",
+        Every::Weekly => "weekly",
+    };
+
+    let compress = match policy.compress {
+        Compress::Off => "off",
+        Compress::Zstd => "zstd",
+        Compress::Gzip => "gzip",
+    };
+
+    // A count left out means 14, or no limit by count beside an age.
+
+    let keep = match (policy.keep, table.is_some_and(|logs| logs.keep.is_some())) {
+        (Some(keep), stated) => format!("{keep} ({})", node_layer(stated)),
+        (None, _) => "no limit (max_age is set)".to_owned(),
+    };
+
+    vec![
+        format!("node: [logs] rotate = built-in ({rotate})"),
+        format!(
+            "node: [logs] size = {} ({})",
+            policy
+                .size
+                .map_or_else(|| "none".to_owned(), muru_config::format_size),
+            stated(|logs| logs.size.is_some())
+        ),
+        format!(
+            "node: [logs] every = {every} ({})",
+            stated(|logs| logs.every.is_some())
+        ),
+        format!("node: [logs] keep = {keep}"),
+        format!(
+            "node: [logs] max_age = {} ({})",
+            policy
+                .max_age
+                .map_or_else(|| "none".to_owned(), duration_text),
+            stated(|logs| logs.max_age.is_some())
+        ),
+        format!(
+            "node: [logs] compress = {compress} ({})",
+            stated(|logs| logs.compress.is_some())
+        ),
+    ]
+}
+
+/// How long events are kept, from the `[events]` table, with the
+/// defaults for what it leaves out.
+fn event_retention_from(
+    document: &muru_config::Document,
+) -> Result<crate::store::EventRetention, String> {
+    let mut retention = crate::store::EventRetention::default();
+
+    let Some(events) = &document.events else {
+        return Ok(retention);
+    };
+
+    if let Some(text) = &events.keep {
+        retention.keep =
+            muru_config::parse_duration(text).map_err(|error| format!("[events] keep: {error}"))?;
+        retention.keep_stated = true;
+
+        if retention.keep.is_zero() {
+            return Err("[events] keep must be more than nothing, for example 7d".to_owned());
+        }
+    }
+
+    if let Some(max_count) = events.max_count {
+        retention.max_count = max_count;
+        retention.max_count_stated = true;
+
+        if max_count == 0 {
+            return Err("[events] max_count must be at least 1".to_owned());
+        }
+    }
+
+    Ok(retention)
 }
 
 /// Section 6.13: the listeners that limit cleartext HTTP/2, checked.
@@ -786,6 +971,18 @@ fn keep_command_runs_from(daemon: Option<&muru_config::Daemon>) -> Result<usize,
         Some(0) => Err("[daemon] keep_command_runs must be at least 1".to_owned()),
         Some(keep) => Ok(keep as usize),
     }
+}
+
+/// `[daemon] disk_warning`, or the default.
+fn disk_warning_from(
+    daemon: Option<&muru_config::Daemon>,
+) -> Result<crate::filesystems::Threshold, String> {
+    let text = daemon
+        .and_then(|table| table.disk_warning.as_deref())
+        .unwrap_or(crate::filesystems::DEFAULT_WARNING);
+
+    crate::filesystems::Threshold::parse(text)
+        .map_err(|error| format!("[daemon] disk_warning: {error}"))
 }
 
 /// `[daemon] max_source_size` in bytes, or the default.
@@ -1116,6 +1313,100 @@ mod tests {
 
         let kept = read("[condition.busy]\nwhen = \"queue_depth{app='shop'} > 5\"\n");
         assert!(kept.is_ok(), "{:?}", kept.err());
+    }
+
+    #[test]
+    fn the_events_table_says_how_long_events_are_kept() {
+        // Issue 1256: by age, capped by count, with defaults for both.
+
+        let defaults = settings("").unwrap().events;
+        assert_eq!(defaults, crate::store::EventRetention::default());
+        assert_eq!(
+            event_retention_layers(&defaults),
+            [
+                "node: [events] keep = 7d (default)",
+                "node: [events] max_count = 100000 (default)"
+            ]
+        );
+
+        let stated = settings("[events]\nkeep = '36h'\nmax_count = 500\n")
+            .unwrap()
+            .events;
+        assert_eq!(stated.keep, Duration::from_secs(36 * 3600));
+        assert_eq!(
+            event_retention_layers(&stated),
+            [
+                "node: [events] keep = 36h (daemon configuration)",
+                "node: [events] max_count = 500 (daemon configuration)"
+            ]
+        );
+        assert_eq!(duration_text(Duration::from_millis(1500)), "1500ms");
+        assert_eq!(duration_text(Duration::from_secs(90)), "90s");
+
+        let refused = |text: &str| settings(text).unwrap_err();
+        assert!(refused("[events]\nkeep = 'a week'\n").starts_with("[events] keep: "));
+        assert!(refused("[events]\nkeep = '0s'\n").contains("more than nothing"));
+        assert_eq!(
+            refused("[events]\nmax_count = 0\n"),
+            "[events] max_count must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_cache_is_pruned_only_when_the_file_says_so() {
+        // Issue 1202.
+
+        let unset = settings("").unwrap();
+        assert_eq!(unset.prune_cache, (false, false));
+        assert_eq!(
+            prune_cache_layer(unset.prune_cache),
+            "node: [daemon] prune_cache = false (default)"
+        );
+
+        let set = settings("[daemon]\nprune_cache = true\n").unwrap();
+        assert_eq!(
+            prune_cache_layer(set.prune_cache),
+            "node: [daemon] prune_cache = true (daemon configuration)"
+        );
+    }
+
+    #[test]
+    fn the_rotation_keys_in_force_are_listed_with_where_each_comes_from() {
+        // Issue 1260: an age alone leaves no limit by count.
+
+        assert_eq!(
+            settings("").unwrap().rotation_layers,
+            [
+                "node: [logs] rotate = built-in (default)",
+                "node: [logs] size = none (default)",
+                "node: [logs] every = daily (default)",
+                "node: [logs] keep = 14 (default)",
+                "node: [logs] max_age = none (default)",
+                "node: [logs] compress = zstd (default)"
+            ]
+        );
+        assert_eq!(
+            settings("[logs]\nsize = '100MB'\nmax_age = '7d'\n")
+                .unwrap()
+                .rotation_layers[1..5],
+            [
+                "node: [logs] size = 100MB (daemon configuration)",
+                "node: [logs] every = daily (default)",
+                "node: [logs] keep = no limit (max_age is set)",
+                "node: [logs] max_age = 7d (daemon configuration)"
+            ]
+        );
+        assert_eq!(
+            settings("[logs]\nrotate = 'external'\n")
+                .unwrap()
+                .rotation_layers,
+            ["node: [logs] rotate = external (daemon configuration)"]
+        );
+        assert!(
+            settings("[logs]\nrotate = 'external'\nkeep = 3\n")
+                .unwrap_err()
+                .contains("so keep cannot be set with it: remove it")
+        );
     }
 
     #[test]

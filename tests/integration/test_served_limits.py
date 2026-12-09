@@ -336,3 +336,104 @@ def test_a_run_gives_the_project_what_it_asks_under_the_caps_of_its_options(
     )
     assert refused.returncode != 0
     assert "limits" in refused.stderr, refused.stderr
+
+
+def test_the_admin_api_gives_the_caps_in_force(tmp_path: Path) -> None:
+    """Issue 1255: the status, an application and a deploy's plan carry the
+    caps, each with the layer it comes from."""
+
+    daemon = start_daemon(
+        tmp_path, config_extra='[limits]\nmax_body_size = "100MB"\nrequest_deadline = "5m"\n'
+    )
+    node = "the daemon's [limits]"
+
+    def caps(document: dict[str, object], field: str) -> dict[tuple[str, str, str], dict[str, str]]:
+        listed = document[field]
+        assert isinstance(listed, list)
+        return {(cap["key"], cap["host"], cap["path"]): cap for cap in listed}
+
+    def by_default(found: dict[tuple[str, str, str], dict[str, str]]) -> dict[str, tuple[str, str]]:
+        return {
+            key: (cap["text"], cap["from"]) for (key, host, _), cap in found.items() if not host
+        }
+
+    built_in = {
+        "queue_timeout": ("30s", "built-in"),
+        "body_idle_timeout": ("5m", "built-in"),
+        "response_idle_timeout": ("5m", "built-in"),
+        "websocket_max_message_size": ("64MB", "built-in"),
+    }
+    of_node = {
+        "max_body_size": ("100MB", node),
+        "request_deadline": ("5m", node),
+        **built_in,
+    }
+
+    try:
+        # The node's: every key, the daemon's where its table states it.
+
+        status = json.loads(daemon.muructl("status", "--json").stdout)
+        assert by_default(caps(status, "caps")) == of_node, status
+        assert caps(status, "caps")["request_deadline", "", ""]["value"] == 300_000
+        shown = daemon.muructl("status").stdout
+        assert "caps     max_body_size 100MB (daemon), queue_timeout 30s (built-in)" in shown, shown
+
+        # A plan for an application not yet created carries the node's,
+        # though the release asks for nothing a cap lowers.
+
+        project = tmp_path / "project"
+        project.mkdir()
+        shutil.copy(support.FIXTURES / "plain_wsgi.py", project / "app.py")
+        (project / "pyproject.toml").write_text("[tool.muru]\nentrypoint = 'app:application'\n")
+        deploy = ["deploy", "demo", str(project), "--python", sys.executable]
+        plan = json.loads(daemon.muructl(*deploy, "--dry-run", "--json").stdout)
+        assert plan["lowered"] == [], plan
+        assert by_default(caps(plan, "caps_in_force")) == of_node, plan
+        assert f"    request_deadline 5m ({node})" in daemon.muructl(*deploy, "--dry-run").stdout
+
+        # An application's own cap, a host's and a route's are each
+        # given where they are in force: the host's body cap is not,
+        # since the application states one.
+
+        daemon.muructl(*deploy)
+        daemon.muructl("app", "set", "demo", "--limit", "max_body_size=50MB")
+        config = tmp_path / "site.toml"
+        config.write_text(
+            """deployment = 'default'
+
+[host.site]
+names = ["site.test"]
+limits = { max_body_size = "20MB", queue_timeout = "2s" }
+
+[[route]]
+host = "site"
+app = "demo"
+
+[[route]]
+host = "site"
+path = "/up"
+app = "demo"
+limits = { max_body_size = "1GB", request_deadline = "10s" }
+"""
+        )
+        applied = apply(daemon, config)
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+
+        app = json.loads(daemon.muructl("app", "show", "demo", "--json").stdout)
+        assert app["limits"] == {"max_body_size": 50 * 1024 * 1024}, app
+        found = caps(app, "caps_in_force")
+        assert by_default(found) == {**of_node, "max_body_size": ("50MB", "the application")}, app
+        specific = {key: (cap["text"], cap["from"]) for key, cap in found.items() if key[1]}
+        assert specific == {
+            ("queue_timeout", "site", ""): ("2s", "host site"),
+            ("max_body_size", "site", "/up"): ("100MB", node),
+            ("request_deadline", "site", "/up"): ("10s", "route site/up"),
+        }, app
+
+        shown = daemon.muructl("app", "show", "demo").stdout
+        assert "  max_body_size 50MB (the application)" in shown, shown
+        assert "  request_deadline 10s by route site/up (route site/up)" in shown, shown
+        plan = json.loads(daemon.muructl(*deploy, "--dry-run", "--json").stdout)
+        assert caps(plan, "caps_in_force") == found, plan
+    finally:
+        daemon.stop()

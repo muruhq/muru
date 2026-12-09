@@ -7,6 +7,75 @@ application's [data directory](data-directory.md), which every release
 shares, is not a release's and goes only with the application, when
 asked.
 
+## Room on the file systems
+
+`muructl status` has a `disk` line for each file system that the
+daemon's directories are on, with where it is, what of Muru's is on it,
+and its room:
+
+```console
+$ muructl status
+...
+disk     /var/lib/muru (state, run, log, cache, envs, uv-cache, sources, spool) 4.1GB free of 10.0GB
+disk     /srv/site/data (data:site) 1.2GB free of 20.0GB, low
+```
+
+The daemon asks each directory it writes to which file system it is
+on: the state, run, log and cache directories, the directories `envs`,
+`uv-cache`, `python`, `sources`, `static` and `spool` in the state
+directory, and each application's [data directory](data-directory.md)
+as `data:APP`, with its media and uploads parts as `media:APP` and
+`uploads:APP` where they are outside it. Directories on one file system
+are one line, so a volume mounted on a directory inside the state
+directory has a line of its own. A directory that does not exist yet is
+on no line.
+
+The figures are read when the status is asked for, so a volume that was
+resized shows its new size at once. The room is what the daemon's user
+may write, without the part a file system keeps for root. Where a
+directory is not on a volume of a fixed size, the figures are those of
+the file system it is on: for a Kubernetes `emptyDir` with a
+`sizeLimit` that is the node's disk, not the limit.
+
+With `--json` the file systems are `file_systems`, each with `device`,
+`path`, `dirs`, `size_bytes`, `avail_bytes`, `inodes`, `inodes_avail`
+and `low`. The admin API gives the same on `GetStatus`, and the
+[metrics](metrics.md#what-is-reported) carry them as
+`muru_filesystem_size_bytes`, `muru_filesystem_avail_bytes`,
+`muru_filesystem_inodes` and `muru_filesystem_inodes_avail`. A
+development run and `muructl serve` list theirs in `muructl status`, and
+carry them in their metrics: the run directory, a run's files as
+`state`, the upload spool and the data directory.
+
+### A warning before one fills
+
+`disk_warning` in the `[daemon]` table of the daemon's configuration
+file is the room a file system must have left: a share of its size,
+which holds for its inodes too, or a size.
+
+```toml
+[daemon]
+disk_warning = "10%"
+```
+
+It is `10%` unless set, and `1GB` is a size. The daemon checks as it
+starts and once a minute. A file system that goes under the threshold
+is marked `low` in the status and raises the [event](events.md)
+`disk.low`, a warning that names the file system, what of Muru's is on
+it and the room left. Its subject is the first of the directories on
+the file system, as the `disk` line lists them:
+
+```
+   412 09:14:02 warning  disk.low             data:site                the file system at /srv/site/data (data:site) has 1.2GB free of 20.0GB and 1310210 inodes free of 1310720, under the 10% of [daemon] disk_warning
+```
+
+When the file system has a tenth more than the threshold again, the
+daemon raises `disk.recovered`. A file system that stays low raises
+`disk.low` once, and once more each time the daemon starts while it is
+low. `0%` turns the warning off, and `muructl daemon reload` takes a
+changed value at the next check. [`muructl doctor`](doctor.md) warns of
+each file system under the threshold.
+
 ## Seeing what releases take
 
 ```console
@@ -223,10 +292,18 @@ USER CACHE in /home/me/.cache/muru
   total 9.4MB
 DAEMON DATA in /home/me/.local/state/muru
   1.0.0/cp313                                 4.7MB  in use by the release shop@r5
-  uv-cache/shop                             412.0MB
+  uv-cache/daemon                           412.0MB  38.1MB only in the cache, 373.9MB shared with environments
   python/cpython-3.13-linux-x86_64-gnu      130.2MB  in use by the release shop@r5
   total 546.9MB
 ```
+
+The daemon builds each release's environment with a uv cache of its
+own, one for each user that releases run as, under `uv-cache` in the
+state directory. uv hard-links an environment's files from the cache,
+so a file an environment uses takes its space once. The line of a uv
+cache says how much of it only the cache holds, which is what cleaning
+it gives back, and how much environments share, which stays while they
+do.
 
 Name `user` or `daemon` to show one. The user cache is the one `muructl
 run` uses; `--cache-dir` names another. The daemon's data comes from the
@@ -249,7 +326,149 @@ Remove 2 items, freeing 122.7MB? [y/N]
 
 Name `user` or `daemon` for one area. `--version` or `--tag` removes
 just the runtime libraries of that version or interpreter tag, muructl's
-own included. Muru never prunes on its own.
+own included.
+
+### Having the daemon prune
+
+`prune_cache` in the `[daemon]` table of the daemon's configuration
+file has the daemon prune its own data itself, as `muructl cache prune
+daemon` does:
+
+```toml
+[daemon]
+keep_releases = 3
+prune_cache = true
+```
+
+It is off unless set. With it, the daemon prunes at the two moments its
+data goes stale:
+
+- **When it starts as another version of Muru** than the daemon that
+  last ran on its state directory, after an upgrade in place or a
+  restart on a new package. The runtime libraries of the version before
+  stay while a release still runs with them.
+
+- **After releases are removed,** by `keep_releases`, `muructl release
+  prune`, `muructl release remove`, `muructl app remove` or `muructl
+  apply --prune`. One prune follows each of those, however many
+  releases it removed.
+
+What goes is what the command removes: runtime libraries of other
+versions and downloaded Pythons that no release uses. What a release
+uses stays, whatever the release's state, a stopped one included.
+
+A prune that removed something raises the [event](events.md)
+`cache.pruned`, which names what went, the space given back and why the
+prune ran. A prune by hand through the daemon raises it too:
+
+```
+   431 10:02:41 notice   cache.pruned         cache                    removed runtime libraries 1.0.0/cp313; Pythons cpython-3.12-linux-x86_64-gnu, giving back 122.7MB, after releases were removed
+```
+
+A prune that fails raises the warning `cache.prune_failed` and changes
+nothing else: the start or the removal before it stands.
+
+`muructl deployment show --effective` lists `prune_cache` with where it
+is set, and `muructl daemon reload` reads a change. The user cache is
+pruned only by hand, and a development run and `muructl serve` have no
+such setting.
+
+### Keeping the uv caches within bounds
+
+A uv cache keeps every version of every package that a build
+downloaded. The `[daemon.uv_cache]` table of the daemon's configuration
+file says what the daemon does about that, for each of its uv caches:
+
+```toml
+[daemon.uv_cache]
+mode = "prune"
+max_size = "1GB"
+max_age = "30d"
+```
+
+`mode` is what happens to a cache between builds:
+
+- **`keep`**, the default: the cache persists, and nothing is cleaned
+  from it unless `max_size` or `max_age` is set.
+
+- **`prune`**: after releases are removed, the daemon cleans each
+  package that a removed release was built with, at a version that no
+  release still kept on that cache was built with. A package whose
+  version changed since, or that no kept release uses, goes, and the
+  next build downloads it again if it needs it. The daemon then runs
+  `uv cache prune`, which removes what nothing in the cache points to.
+
+- **`per-build`**: each build has a cache of its own beside the
+  environment it builds, removed when the build ends, whether or not
+  it succeeded. Nothing accumulates, and every build downloads
+  everything. `max_size` and `max_age` are refused with it, and a cache
+  that builds shared before stays as it is until cleaned by hand.
+
+The two limits clean a whole cache, with `keep` and with `prune`:
+
+- **`max_size`** is the most a cache may hold of its own: the files no
+  environment shares, as `muructl cache list` shows them. The daemon
+  measures a cache after each build on it and after releases are
+  removed, and cleans it whole when it is over.
+
+- **`max_age`** is the longest a cache goes without a whole clean. The
+  daemon checks when it starts and once an hour. A cache never cleaned
+  whole counts from when the daemon first had the setting.
+
+A whole clean empties the cache. The environments of the releases keep
+their files, and the next build downloads what it needs.
+
+The daemon never cleans a cache while a build uses it: a clean waits
+for the builds on that cache to end, and a build that starts meanwhile
+waits for the clean.
+
+A clean by lock removes every cached version of a package, with wheels
+built from a source distribution and from a git repository. It leaves
+the clone of a git repository and the packages that were downloaded
+only to build another, which go with a whole clean.
+
+On a node with `offline = true` in its `[tools]` table a build installs
+only from the uv cache, so a package cleaned from the cache cannot be
+installed again there.
+
+A clean that gave space back raises the event `cache.pruned`, with the
+cache as its subject, how it was cleaned, the space given back and why.
+The space is that of the files whose last link went, which is less than
+uv reports when environments share them:
+
+```
+   502 11:20:07 notice   cache.pruned         uv-cache/daemon          cleaned the packages idna, urllib3 by lock, giving back 1.4MB, after releases were removed
+   731 16:45:30 notice   cache.pruned         uv-cache/daemon          cleaned whole, giving back 1.1GB, since it held 1.1GB of its own, over max_size = 1GB
+```
+
+A clean that fails raises the warning `cache.prune_failed` and changes
+nothing else: the build, the removal or the start before it stands.
+
+`muructl cache prune daemon --uv` has the daemon clean its uv caches by
+lock now, as `prune` does after a removal, and `--uv=all` cleans each
+whole. Both go through the daemon, which waits for the builds that use
+a cache, so they need it running:
+
+```console
+$ muructl cache prune daemon --uv=all
+DAEMON DATA in /var/lib/muru
+  uv-cache/daemon: whole (38.1MB)
+Remove 1 item, freeing 38.1MB? [y/N]
+```
+
+`muructl deployment show --effective` lists the three settings with
+where each is set, and `muructl daemon reload` reads a change.
+
+Some settings to start from:
+
+| Node | Settings |
+| --- | --- |
+| A user daemon on a laptop | none, or `max_size = "10GB"` as a ceiling |
+| A site that deploys often inside a storage limit | `mode = "prune"`, `max_size = "1GB"`, `max_age = "30d"` |
+| A site that wants the least disk used | `mode = "per-build"` |
+
+`muructl run`, `muructl build` and `muructl serve` use your own uv
+cache, and none of this applies to them.
 
 ### Clearing an area
 

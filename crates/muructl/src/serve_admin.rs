@@ -32,6 +32,9 @@ pub struct Health {
     min_ready: usize,
     /// Whether `/status` is served.
     status: bool,
+    /// The file systems and the cgroup for `/metrics`, which are given
+    /// from the start (issue 1261).
+    system: Arc<crate::run_admin::SystemSamples>,
     /// Set once preload has finished and the first workers are ready.
     started: AtomicBool,
     /// Set when SIGTERM or SIGINT arrives.
@@ -66,11 +69,16 @@ pub struct Serving {
 
 impl Health {
     /// Probes that require `min_ready` workers, with `/status` when
-    /// `status` is set.
-    pub fn new(min_ready: usize, status: bool) -> Arc<Self> {
+    /// `status` is set, and metrics that carry `system`'s samples.
+    pub fn new(
+        min_ready: usize,
+        status: bool,
+        system: Arc<crate::run_admin::SystemSamples>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             min_ready,
             status,
+            system,
             started: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             host_heard: AtomicU64::new(now_ms()),
@@ -163,7 +171,26 @@ impl Health {
         Ok(())
     }
 
-    fn answer(&self, path: &str) -> (StatusCode, &'static str, String) {
+    /// The metrics: the file systems and the cgroup from the start,
+    /// since neither waits on the application and the room on a volume
+    /// matters most when a start fails, and the request figures with
+    /// them once the application is served.
+    async fn metrics(&self) -> String {
+        match self.serving.get() {
+            Some(serving) => {
+                crate::run_admin::metrics_text(
+                    &serving.pools,
+                    &serving.access_log,
+                    &serving.connections,
+                    &self.system,
+                )
+                .await
+            }
+            None => self.system.text().await,
+        }
+    }
+
+    async fn answer(&self, path: &str) -> (StatusCode, &'static str, String) {
         let text = "text/plain; charset=utf-8";
 
         match path {
@@ -195,22 +222,11 @@ impl Health {
                     format!("not ready: {reason}\n"),
                 ),
             },
-            "/metrics" => match self.serving.get() {
-                Some(serving) => (
-                    StatusCode::OK,
-                    muru_controller::metrics::TEXT_FORMAT,
-                    crate::run_admin::metrics_text(
-                        &serving.pools,
-                        &serving.access_log,
-                        &serving.connections,
-                    ),
-                ),
-                None => (
-                    StatusCode::OK,
-                    muru_controller::metrics::TEXT_FORMAT,
-                    String::new(),
-                ),
-            },
+            "/metrics" => (
+                StatusCode::OK,
+                muru_controller::metrics::TEXT_FORMAT,
+                self.metrics().await,
+            ),
             "/status" if self.status => (
                 StatusCode::OK,
                 "application/json",
@@ -313,13 +329,13 @@ where
 {
     let service = service_fn(move |request: Request<Incoming>| {
         let health = Arc::clone(&health);
-        async move { Ok::<_, std::convert::Infallible>(respond(&request, &health)) }
+        async move { Ok::<_, std::convert::Infallible>(respond(&request, &health).await) }
     });
 
     let _ = http1::Builder::new().serve_connection(io, service).await;
 }
 
-fn respond(request: &Request<Incoming>, health: &Health) -> Response<Full<Bytes>> {
+async fn respond(request: &Request<Incoming>, health: &Health) -> Response<Full<Bytes>> {
     if request.method() != Method::GET && request.method() != Method::HEAD {
         return Response::builder()
             .status(StatusCode::METHOD_NOT_ALLOWED)
@@ -327,7 +343,7 @@ fn respond(request: &Request<Incoming>, health: &Health) -> Response<Full<Bytes>
             .expect("a valid response");
     }
 
-    let (status, content_type, body) = health.answer(request.uri().path());
+    let (status, content_type, body) = health.answer(request.uri().path()).await;
 
     Response::builder()
         .status(status)

@@ -213,6 +213,17 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
     device INTEGER NOT NULL,
     inode INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uv_cache_builds (
+    cache TEXT NOT NULL,
+    app TEXT NOT NULL,
+    release TEXT NOT NULL,
+    packages TEXT NOT NULL,
+    PRIMARY KEY (cache, app, release)
+);
 ";
 
 /// The key of the record of the file that declared an object of
@@ -221,17 +232,55 @@ fn declared_key(kind: crate::deployments::Kind, key: &str) -> String {
     format!("{} {key}", kind.as_str())
 }
 
-/// How many events are kept.
-const EVENT_RETENTION: u64 = 10_000;
+/// How long events are kept (section 11.5, issue 1256): by age, capped
+/// by count, as the daemon file's `[events]` table says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventRetention {
+    /// `keep`: events older than this are removed, oldest first.
+    pub keep: std::time::Duration,
+    /// `max_count`: never more events than this, whatever their age.
+    pub max_count: u64,
+    /// Whether the file states `keep`, for the listing of what is in
+    /// force.
+    pub keep_stated: bool,
+    /// Whether the file states `max_count`.
+    pub max_count_stated: bool,
+}
+
+impl EventRetention {
+    /// The age events are kept to where the file gives none: 7 days.
+    pub const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
+
+    /// The most events kept where the file gives none. A store filled
+    /// with 100,000 events of the kinds a busy node raises (workers
+    /// recycled, started and ready, scaling, rotations, rollouts and
+    /// command runs, 76 bytes of text each on average) grew by 97 bytes
+    /// an event, so this many are about 10 MB, and 20 MB were every
+    /// message twice as long.
+    pub const MAX_COUNT: u64 = 100_000;
+}
+
+impl Default for EventRetention {
+    fn default() -> Self {
+        Self {
+            keep: Self::KEEP,
+            max_count: Self::MAX_COUNT,
+            keep_stated: false,
+            max_count_stated: false,
+        }
+    }
+}
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
-/// is given, and drop those past retention. A time ahead of the clock is
-/// taken as now.
+/// is given, and drop the oldest beyond `max_count`, which is at least 1,
+/// so the event inserted stays. A time ahead of the clock is taken as
+/// now.
 fn insert_event(
     connection: &Connection,
+    max_count: u64,
     kind: &str,
     subject: &str,
     level: &'static str,
@@ -247,7 +296,7 @@ fn insert_event(
     let sequence = connection.last_insert_rowid() as u64;
     connection.execute(
         "DELETE FROM events WHERE sequence <= ?1",
-        [sequence.saturating_sub(EVENT_RETENTION) as i64],
+        [sequence.saturating_sub(max_count.max(1)) as i64],
     )?;
 
     Ok(Event {
@@ -282,6 +331,9 @@ pub struct HostEvent<'a> {
 /// The store.
 pub struct Store {
     connection: Mutex<Connection>,
+    /// The most events kept (`[events] max_count`), which each insert
+    /// of one holds the table to.
+    event_max_count: std::sync::atomic::AtomicU64,
 }
 
 impl Store {
@@ -329,7 +381,10 @@ impl Store {
         // (issue 486), and version 26 what is kept of an application's
         // services across its releases (issue 488), and version 27 each
         // run's grace after SIGTERM (issue 997), added to an older table
-        // here.
+        // here. Version 30 has what the node remembers of itself by name
+        // (issue 1202), the version of the daemon that last ran first,
+        // and what the lock of each build on a uv cache named (issue
+        // 1257).
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -347,6 +402,7 @@ impl Store {
 
         Ok(Self {
             connection: Mutex::new(connection),
+            event_max_count: std::sync::atomic::AtomicU64::new(EventRetention::MAX_COUNT),
         })
     }
 
@@ -380,6 +436,7 @@ impl Store {
 
         Ok(Self {
             connection: Mutex::new(connection),
+            event_max_count: std::sync::atomic::AtomicU64::new(EventRetention::MAX_COUNT),
         })
     }
 
@@ -592,6 +649,7 @@ impl Store {
 
         Ok(Self {
             connection: Mutex::new(connection),
+            event_max_count: std::sync::atomic::AtomicU64::new(EventRetention::MAX_COUNT),
         })
     }
 
@@ -1856,12 +1914,104 @@ impl Store {
     }
 
     /// The sequence number of the last event: a version of the whole
-    /// store, since every change to it is an event.
+    /// store, since every change to it is an event. Retention never
+    /// removes the newest event (issue 1256), so the version never goes
+    /// back.
     pub fn state_version(&self) -> Result<u64, StoreError> {
         self.with(|connection| {
             let last: Option<i64> =
                 connection.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
             Ok(last.unwrap_or(0) as u64)
+        })
+    }
+
+    /// What the node remembers of itself under `key` (issue 1202), such
+    /// as the version of the daemon that last ran; none when nothing was
+    /// ever recorded.
+    pub fn node_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.with(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT value FROM node_state WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Record `value` under `key` as what the node remembers of itself.
+    pub fn set_node_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO node_state (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget what the node remembers under `key`.
+    pub fn remove_node_value(&self, key: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute("DELETE FROM node_state WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    /// Record what the lock of a release named when it was built on the
+    /// uv cache `cache` (issue 1257), in place of an earlier build of a
+    /// release of that name.
+    pub fn record_uv_build(
+        &self,
+        cache: &str,
+        app: &str,
+        release: &str,
+        packages: &str,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO uv_cache_builds (cache, app, release, packages) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(cache, app, release) \
+                 DO UPDATE SET packages = excluded.packages",
+                params![cache, app, release, packages],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The builds recorded on a uv cache: each release with what its
+    /// lock named, whether or not the release is still there.
+    pub fn uv_builds(&self, cache: &str) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT app, release, packages FROM uv_cache_builds WHERE cache = ?1 \
+                 ORDER BY app, release",
+            )?;
+            let rows = statement
+                .query_map([cache], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Forget the builds of the releases named on a uv cache, once what
+    /// they left in it has been cleaned.
+    pub fn forget_uv_builds(
+        &self,
+        cache: &str,
+        releases: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            for (app, release) in releases {
+                connection.execute(
+                    "DELETE FROM uv_cache_builds WHERE cache = ?1 AND app = ?2 AND release = ?3",
+                    params![cache, app, release],
+                )?;
+            }
+
+            Ok(())
         })
     }
 
@@ -1883,8 +2033,8 @@ impl Store {
         })
     }
 
-    /// Append an event and return it with its sequence number. Events past
-    /// the retention count are dropped, oldest first.
+    /// Append an event and return it with its sequence number. Events
+    /// beyond the most kept are dropped, oldest first.
     pub fn append_event(
         &self,
         kind: &str,
@@ -1908,8 +2058,18 @@ impl Store {
         message: &str,
         happened_unix_ms: Option<u64>,
     ) -> Result<Event, StoreError> {
+        let max_count = self.event_max_count();
+
         self.with(|connection| {
-            insert_event(connection, kind, subject, level, message, happened_unix_ms)
+            insert_event(
+                connection,
+                max_count,
+                kind,
+                subject,
+                level,
+                message,
+                happened_unix_ms,
+            )
         })
     }
 
@@ -1931,6 +2091,7 @@ impl Store {
             happened_unix_ms,
         } = *raised;
 
+        let max_count = self.event_max_count();
         let mut connection = self.connection.lock().expect("store poisoned");
         let transaction = connection.transaction()?;
         let last: Option<(i64, i64)> = transaction
@@ -1949,6 +2110,7 @@ impl Store {
 
         let event = insert_event(
             &transaction,
+            max_count,
             kind,
             &format!("{app}@{release}"),
             level,
@@ -1976,6 +2138,142 @@ impl Store {
                 connection.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
             Ok(latest.unwrap_or(0) as u64)
         })
+    }
+
+    /// The most events kept, which each insert holds the table to.
+    pub fn event_max_count(&self) -> u64 {
+        self.event_max_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the most events kept (`[events] max_count`, at least 1), from
+    /// the next event recorded.
+    pub fn set_event_max_count(&self, max_count: u64) {
+        self.event_max_count
+            .store(max_count.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Remove the events older than `cutoff_unix_ms` (section 11.5,
+    /// issue 1256) and return how many went. Only ever the oldest, by
+    /// sequence, so the numbers kept have no gaps: an event a host held
+    /// carries an earlier time under a later number, so the age is
+    /// judged by sequence, and everything up to the newest event older
+    /// than the cutoff goes. The newest event stays whatever its age,
+    /// since its number is the store's version, and so does everything
+    /// after the cursor of each sink of `sinks`, the sinks configured
+    /// now, which has yet to deliver it; `max_count` alone bounds those.
+    pub fn remove_events_before(
+        &self,
+        cutoff_unix_ms: u64,
+        sinks: &[String],
+    ) -> Result<u64, StoreError> {
+        self.with(|connection| {
+            let aged: Option<i64> = connection.query_row(
+                "SELECT MAX(sequence) FROM events WHERE time_unix_ms < ?1",
+                [cutoff_unix_ms as i64],
+                |row| row.get(0),
+            )?;
+            let newest: Option<i64> =
+                connection.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
+
+            let (Some(aged), Some(newest)) = (aged, newest) else {
+                return Ok(0);
+            };
+
+            let mut through = aged.min(newest - 1);
+
+            for sink in sinks {
+                let delivered: Option<i64> = connection
+                    .query_row(
+                        "SELECT delivered FROM event_sinks WHERE name = ?1",
+                        [sink],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+
+                if let Some(delivered) = delivered {
+                    through = through.min(delivered);
+                }
+            }
+
+            let removed =
+                connection.execute("DELETE FROM events WHERE sequence <= ?1", [through])?;
+            Ok(removed as u64)
+        })
+    }
+
+    /// How many events are kept, and the oldest of them.
+    pub fn events_kept(&self) -> Result<(u64, Option<Event>), StoreError> {
+        let count: i64 = self.with(|connection| {
+            connection
+                .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+                .map_err(StoreError::from)
+        })?;
+        let oldest = self.events_after(0, 1)?.into_iter().next();
+        Ok((count as u64, oldest))
+    }
+
+    /// The events after `after` that retention has removed, as the first
+    /// and last of their sequence numbers, or none when the event
+    /// numbered `after + 1` is kept or is still to come.
+    pub fn events_removed_after(&self, after: u64) -> Result<Option<(u64, u64)>, StoreError> {
+        self.with(|connection| removed_after(connection, after))
+    }
+
+    /// Record that a sink was so far behind that events after its cursor
+    /// were removed before it took them (issue 1256): an event of type
+    /// `events.sink.lost` whose message `describe` makes of the first
+    /// and last sequence numbers lost, with the sink's cursor moved past
+    /// them in the same transaction, so the loss is said once. Recording
+    /// the event can itself push the oldest event out, which is then
+    /// one of those lost. Returns the event, or none when nothing after
+    /// the cursor has gone.
+    pub fn append_sink_lost(
+        &self,
+        sink: &str,
+        describe: impl FnOnce(u64, u64) -> String,
+    ) -> Result<Option<Event>, StoreError> {
+        let max_count = self.event_max_count();
+        let mut connection = self.connection.lock().expect("store poisoned");
+        let transaction = connection.transaction()?;
+        let delivered: Option<i64> = transaction
+            .query_row(
+                "SELECT delivered FROM event_sinks WHERE name = ?1",
+                [sink],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let Some(cursor) = delivered.map(|delivered| delivered as u64) else {
+            return Ok(None);
+        };
+
+        let Some((first, mut last)) = removed_after(&transaction, cursor)? else {
+            return Ok(None);
+        };
+
+        // The event about to be recorded takes the next number, and the
+        // insert removes everything `max_count` or more behind it.
+
+        let newest: i64 =
+            transaction.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
+        last = last.max((newest as u64 + 1).saturating_sub(max_count));
+
+        let event = insert_event(
+            &transaction,
+            max_count,
+            "events.sink.lost",
+            sink,
+            "warning",
+            &describe(first, last),
+            None,
+        )?;
+        transaction.execute(
+            "UPDATE event_sinks SET delivered = ?2 WHERE name = ?1",
+            params![sink, last as i64],
+        )?;
+        transaction.commit()?;
+        Ok(Some(event))
     }
 
     /// The sequence of the last event a sink delivered, or none for a
@@ -2386,6 +2684,18 @@ impl Store {
                 .map_err(StoreError::from)
         })
     }
+}
+
+/// The events after `after` that are no longer kept, as the first and
+/// last of their sequence numbers.
+fn removed_after(connection: &Connection, after: u64) -> Result<Option<(u64, u64)>, StoreError> {
+    let oldest: Option<i64> =
+        connection.query_row("SELECT MIN(sequence) FROM events", [], |row| row.get(0))?;
+
+    Ok(oldest
+        .map(|oldest| oldest as u64)
+        .filter(|&oldest| oldest > after + 1)
+        .map(|oldest| (after + 1, oldest - 1)))
 }
 
 fn level_from(text: String) -> &'static str {
@@ -3619,6 +3929,91 @@ pub(crate) mod tests {
             .map(|event| event.time_unix_ms)
             .collect();
         assert_eq!(times, [held.time_unix_ms, ahead.time_unix_ms]);
+    }
+
+    /// A store with an event at each of `times`, Unix milliseconds, in
+    /// that order.
+    fn store_with_events_at(times: &[u64]) -> Store {
+        let store = Store::in_memory().unwrap();
+
+        for &time in times {
+            store
+                .append_event_at("worker.recycled", "shop@r1", "info", "recycled", Some(time))
+                .unwrap();
+        }
+
+        store
+    }
+
+    /// The sequence numbers of the events a store keeps.
+    fn sequences_kept(store: &Store) -> Vec<u64> {
+        store
+            .events_after(0, 100)
+            .unwrap()
+            .iter()
+            .map(|event| event.sequence)
+            .collect()
+    }
+
+    #[test]
+    fn events_older_than_the_age_kept_go_oldest_first_by_sequence() {
+        // Issue 1256: event 4 was held by a host and carries a time
+        // earlier than 3's, so everything up to it goes when it is past
+        // the cutoff, and the numbers kept have no gap.
+
+        let store = store_with_events_at(&[1_000, 2_000, 5_000, 2_500, 6_000, 7_000]);
+        assert_eq!(store.remove_events_before(1_000, &[]).unwrap(), 0);
+        assert_eq!(store.remove_events_before(3_000, &[]).unwrap(), 4);
+        assert_eq!(sequences_kept(&store), [5, 6]);
+        assert_eq!(store.events_removed_after(2).unwrap(), Some((3, 4)));
+        assert_eq!(store.events_removed_after(4).unwrap(), None);
+        assert_eq!(store.events_removed_after(9).unwrap(), None);
+
+        let (count, oldest) = store.events_kept().unwrap();
+        assert_eq!((count, oldest.map(|event| event.sequence)), (2, Some(5)));
+
+        // The newest stays whatever its age, so the store's version
+        // never goes back, and nothing breaks the rule on gaps.
+
+        assert_eq!(store.remove_events_before(u64::MAX / 2, &[]).unwrap(), 1);
+        assert_eq!(sequences_kept(&store), [6]);
+        assert_eq!(store.state_version().unwrap(), 6);
+        assert_eq!(store.remove_events_before(u64::MAX / 2, &[]).unwrap(), 0);
+        assert!(
+            store
+                .rule_breaks()
+                .unwrap()
+                .iter()
+                .all(|(_, breaks)| breaks.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_configured_sink_behind_holds_events_past_their_age_up_to_the_most_kept() {
+        let store = store_with_events_at(&[1_000, 2_000, 3_000, 4_000, 5_000]);
+        store.set_sink_cursor("ops", 2).unwrap();
+        store.set_sink_cursor("gone", 1).unwrap();
+        let configured = ["ops".to_owned(), "new".to_owned()];
+
+        // What ops has yet to deliver stays; a sink the file no longer
+        // has, and one with no cursor yet, hold nothing back.
+
+        assert_eq!(store.remove_events_before(4_500, &configured).unwrap(), 2);
+        assert_eq!(sequences_kept(&store), [3, 4, 5]);
+        assert_eq!(store.remove_events_before(4_500, &[]).unwrap(), 2);
+        assert_eq!(sequences_kept(&store), [5]);
+
+        // The count is not held back: the oldest go as events arrive.
+
+        store.set_event_max_count(3);
+
+        for _ in 0..2 {
+            store
+                .append_event("worker.recycled", "shop@r1", "info", "recycled")
+                .unwrap();
+        }
+
+        assert_eq!(sequences_kept(&store), [5, 6, 7]);
     }
 
     #[test]

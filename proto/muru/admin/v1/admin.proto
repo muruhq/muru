@@ -510,6 +510,35 @@ message Status {
   optional uint64 budget_memory = 29; // the memory limit of the node's budget in bytes; absent when the node has none
   string budget_memory_from = 30;   // where that limit comes from: file (the daemon's configuration file) or cgroup (the daemon's own cgroup); empty with none
   repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
+  repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
+  repeated FileSystem file_systems = 33; // the file systems the directories written to are on, each once, read when asked (issue 1258)
+}
+
+// A file system that directories of Muru's are on (issue 1258), as
+// statvfs says it when asked. Directories on one device are one file
+// system, so a client counts none twice.
+message FileSystem {
+  string device = 1;                // the file system's identity: the device's major and minor numbers, as 8:1
+  string path = 2;                  // the first directory of Muru's on it: the state, run, log and cache directories, then envs, uv-cache, python, sources, static and spool beneath the state directory, then each application's data directory
+  repeated string dirs = 3;         // what of Muru's is on it: state, run, log, cache, envs, uv-cache, python, sources, static, spool, data:APP, and media:APP and uploads:APP where they are outside the data directory; a run's and a serve's are run, state, spool and data
+  uint64 size_bytes = 4;            // the file system's size
+  uint64 avail_bytes = 5;           // the room for an unprivileged user, without root's reserve
+  uint64 inodes = 6;                // how many inodes it has; 0 where the file system reports none
+  uint64 inodes_avail = 7;          // the inodes an unprivileged user may still take
+  bool low = 8;                     // under the warning threshold, [daemon] disk_warning; a run's and a serve's is 10 %
+}
+
+// A cap in force on what an application may ask for a request (issue
+// 1255): the limit's key, the cap and the layer it comes from. A cap
+// with a host holds for requests by that host, one with a path as well
+// for requests by that route, and one with neither for the rest.
+message RequestCap {
+  string key = 1;                   // max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout or websocket_max_message_size
+  uint64 value = 2;                 // bytes for a size, milliseconds for a duration
+  string text = 3;                  // as the configuration writes it: 100MB, 5m
+  string from = 4;                  // the layer: the daemon's [limits], built-in, the application, host HOST, route HOST/PATH, or what set a run's or a serve's (a table, an option or a variable)
+  string host = 5;                  // for a host's or a route's cap; empty otherwise
+  string path = 6;                  // for a route's cap, the route's path with any client classes it is for; empty otherwise
 }
 
 // A service's name and state, for the status.
@@ -830,6 +859,7 @@ message App {
   string maintenance_overlay = 11;  // the active overlay whose maintenance setting is in force, if one is (issue 757)
   AppSettings settings = 12;        // the release settings every release deployed from now takes (issue 899)
   string deployment = 13;           // the deployment that owns it (issue 943)
+  repeated RequestCap caps_in_force = 14; // on GetApp: the caps in force on what its releases may ask for a request, the six keys for a request no host or route caps, then each host's and each route's that reaches it and states one (issue 1255)
 }
 
 // An application's own release settings (issue 899): what every release
@@ -1073,6 +1103,7 @@ message DeployPlan {
   string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
   repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
   repeated string warnings = 28;    // what the deploy would warn of: a serving release that came from another directory
+  repeated RequestCap caps_in_force = 29; // the caps in force on what the release may ask for a request, as GetApp gives them, the node's alone for an application not yet created; given whether or not anything is lowered (issue 1255)
 }
 
 // A command line a planned release would run (issue 1053): a managed
@@ -1608,8 +1639,18 @@ message ListEventsRequest {
 
 message ListEventsResponse {
   repeated Event events = 1;
+  // When `after` is above 0 and events after it are past retention and
+  // were removed: the first and last of their sequence numbers, so the
+  // oldest event kept is the one after `past_retention_last`. Both 0
+  // otherwise.
+  uint64 past_retention_first = 2;
+  uint64 past_retention_last = 3;
 }
 
+// When `after` is above 0 and events after it are past retention and
+// were removed, the stream's first event stands for them: a warning of
+// type events.past_retention, kept nowhere, whose sequence is that of the
+// last event removed and whose message gives the range.
 message WatchEventsRequest {
   uint64 after = 1;                 // sequence number; 0 for the oldest kept
   uint32 last = 2;                  // when set, the newest this many after it first, not all
@@ -2377,12 +2418,15 @@ message CacheEntry {
   string in_use = 7;                // what uses it, when something does
   uint64 freed = 8;                 // what removing it gives back
   string error = 9;                 // why it could not be removed
+  uint64 only = 10;                 // of a uv cache: the bytes of the files only it holds, which no environment shares
+  string detail = 11;               // of a uv cache a prune cleans: how, the packages named by lock or whole
 }
 
 message PruneCacheRequest {
   string version = 1;               // only runtime libraries of this version
   string tag = 2;                   // only runtime libraries of this interpreter tag
   bool dry_run = 3;                 // only list what would go
+  string uv = 4;                    // also clean each uv cache: "packages", those no kept release's lock names, or "all", the whole cache; not with version or tag
 }
 
 message ClearCacheRequest {

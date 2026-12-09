@@ -96,7 +96,7 @@ development run's directory of files that no live run names.
 | `releases` | No host's record names a process that is gone for a release the store says runs, no host runs for a release the store says is stopped, and every host's files belong to a release the store holds. |
 | `edge` | The edge that answers is the process the daemon and its record name, and the routing it serves is the routing the daemon last sent it. |
 | `versions` | The daemon and its edge run the version of this `muructl`. A release keeps the runtime library it started with through an [upgrade](upgrading.md#releases), so the releases on another version are named and are no failure. |
-| `disk` | Each of the state, run, log and cache directories belongs to the daemon's user, who may write to it, no other user may write to the run directory, and each has 64MB free or more. |
+| `disk` | Each of the state, run, log and cache directories belongs to the daemon's user, who may write to it, no other user may write to the run directory, and each has 64MB free or more. A file system the daemon's directories are on that is under [`disk_warning`](disk-space.md#a-warning-before-one-fills) is a warning. |
 | `budget` | Always: it says where the node's memory limit comes from, and warns when there is none. |
 
 A check that fails says what it found, and names the command that puts
@@ -172,6 +172,8 @@ releases              3
 routes                4
 ...
 
+events   4311 kept, the oldest 18220 of 2026-10-18T06:14:09.220Z
+
 CHECKS
 ok      integrity     SQLite finds the database sound
 ok      foreign keys  every row names rows that exist
@@ -200,9 +202,14 @@ ok      rule          no route, host, overlay, rate limit, worker group or rollo
   FAILED  rule          each application's serving and previous release exist: application shop serves r9, which is no release
   ```
 
+The `events` line says how many events the store keeps and the sequence
+number and time of the oldest, which is how far back `muructl events`
+reaches; the [events guide](events.md#how-long-events-are-kept) says
+what decides it.
+
 `--json` prints the same as one document, with `path`, `bytes`,
-`wal_bytes`, `schema_version`, `expected_schema_version`, `tables` and
-`checks`.
+`wal_bytes`, `schema_version`, `expected_schema_version`, `tables`,
+`events`, `oldest_event` and `checks`.
 
 To look at a store elsewhere, `--dump-schema` prints its schema as SQL
 and `--copy FILE` writes a copy of the whole store:

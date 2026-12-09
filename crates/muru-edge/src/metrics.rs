@@ -396,6 +396,51 @@ pub const FAMILIES: &[Family] = &[
         kind: Kind::Gauge,
         help: "The routing snapshot in force at the edge.",
     },
+    Family {
+        name: "muru_filesystem_size_bytes",
+        kind: Kind::Gauge,
+        help: "The size of each file system that directories Muru writes to are on, by its device and those directories.",
+    },
+    Family {
+        name: "muru_filesystem_avail_bytes",
+        kind: Kind::Gauge,
+        help: "The room left on each of those file systems for an unprivileged user.",
+    },
+    Family {
+        name: "muru_filesystem_inodes",
+        kind: Kind::Gauge,
+        help: "How many inodes each of those file systems has, where it counts them.",
+    },
+    Family {
+        name: "muru_filesystem_inodes_avail",
+        kind: Kind::Gauge,
+        help: "The inodes left on each of those file systems for an unprivileged user.",
+    },
+    Family {
+        name: "muru_cgroup_memory_max_bytes",
+        kind: Kind::Gauge,
+        help: "The memory limit of the cgroup the instance runs in, where it has one.",
+    },
+    Family {
+        name: "muru_cgroup_memory_used_bytes",
+        kind: Kind::Gauge,
+        help: "The memory the cgroup the instance runs in uses, less inactive file pages.",
+    },
+    Family {
+        name: "muru_cgroup_memory_headroom_bytes",
+        kind: Kind::Gauge,
+        help: "The memory the memory guard keeps free in the cgroup, where it has a limit.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_quota",
+        kind: Kind::Gauge,
+        help: "The CPU quota of the cgroup the instance runs in, in CPUs, where it has one.",
+    },
+    Family {
+        name: "muru_budget_memory_bytes",
+        kind: Kind::Gauge,
+        help: "The memory limit of the node's budget, where it has one.",
+    },
 ];
 
 /// Section 13.10: each worker's requests completed, as the edge counts

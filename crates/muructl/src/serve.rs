@@ -422,6 +422,10 @@ impl std::fmt::Display for Value {
 #[derive(Debug, Default)]
 struct Layered {
     values: BTreeMap<&'static str, (Value, String)>,
+    /// Where each item of a list merged by name came from (issue
+    /// 1262), by the list's key and the item's name: the layer that
+    /// last gave the item, kept while later layers give others.
+    items: BTreeMap<(&'static str, String), String>,
     /// The static entries the layers give, over the project's own
     /// `[[tool.muru.static]]`, by path prefix.
     statics: crate::statics::Laid,
@@ -436,15 +440,18 @@ const BY_NAME_KEYS: &[&str] = &["timeout", "memory"];
 /// a variable or an option gives the whole list.
 const ADDED_KEYS: &[&str] = &["pass_env", "access_log_exclude"];
 
+/// The name of a `NAME=VALUE` item of a list merged by name.
+fn item_name(item: &str) -> String {
+    item.split_once('=')
+        .map_or(item, |(name, _)| name)
+        .trim()
+        .to_owned()
+}
+
 /// `under` with the items of `over` laid on it by name: an item of
 /// `over` takes the place of the item with its name, or is added.
 fn by_name(under: Vec<String>, over: Vec<String>) -> Vec<String> {
-    let name = |item: &str| {
-        item.split_once('=')
-            .map_or(item, |(name, _)| name)
-            .trim()
-            .to_owned()
-    };
+    let name = item_name;
 
     let mut merged: Vec<String> = under
         .into_iter()
@@ -474,12 +481,44 @@ impl Layered {
         matches!(self.values.get(key), Some((Value::Flag(true), _)))
     }
 
+    /// Where the item `name` of the list `key`, one merged by name,
+    /// came from: the layer that gave the item in force.
+    fn item_source(&self, key: &'static str, name: &str) -> Option<&str> {
+        self.items.get(&(key, name.to_owned())).map(String::as_str)
+    }
+
+    /// The layer that set each cap on what the application asks for a
+    /// request (section 4.6, issue 1262), in the caps' order: the two
+    /// sizes from their keys, each request timeout from its item of
+    /// `timeout`. None where nothing set the cap, and for an option,
+    /// which the run names itself.
+    fn cap_sources(&self) -> crate::CapSources {
+        let named = |source: Option<&str>| {
+            source
+                .filter(|source| *source != crate::print_config::COMMAND_LINE)
+                .map(str::to_owned)
+        };
+
+        let size = |key: &str| named(self.values.get(key).map(|(_, source)| source.as_str()));
+        let timeout = |name: &str| named(self.item_source("timeout", name));
+
+        [
+            size("max_body_size"),
+            timeout("queue"),
+            timeout("deadline"),
+            timeout("body_idle"),
+            timeout("response_idle"),
+            size("websocket_max_message_size"),
+        ]
+    }
+
     /// Lay `layer` over what is there (ADR 0108). A value takes the
     /// place of the one beneath, except that `timeout` and `memory` are
     /// merged by name, a file's `pass_env` and `access_log_exclude` add
     /// to those of the file beneath, and a static entry in the short
     /// form takes the place of the entry with its prefix. A list made of
-    /// two layers names both.
+    /// two layers names both, and each item of a list merged by name
+    /// keeps the layer that gave it.
     fn lay(
         &mut self,
         layer: BTreeMap<&'static str, Value>,
@@ -498,6 +537,12 @@ impl Layered {
                 }
 
                 continue;
+            }
+
+            if let (true, Value::List(over)) = (BY_NAME_KEYS.contains(&key), &value) {
+                for item in over {
+                    self.items.insert((key, item_name(item)), source.to_owned());
+                }
             }
 
             let merged = match (self.values.remove(key), value) {
@@ -1741,9 +1786,14 @@ fn prepare(
         argv.extend(["--python".to_owned(), python]);
     }
 
-    let run_args = RunOnly::try_parse_from(&argv)
+    let mut run_args = RunOnly::try_parse_from(&argv)
         .map(|parsed| parsed.args)
         .map_err(|error| anyhow::anyhow!("{}", error.to_string().trim()))?;
+
+    // Issue 1262: the caps reach the run as options whatever layer set
+    // them, so the layer of each goes with them, for the status.
+
+    run_args.cap_sources = layered.cap_sources();
     Ok((run_args, mode, layered))
 }
 
@@ -2135,6 +2185,70 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn an_item_of_a_list_merged_by_name_keeps_the_layer_that_gave_it() {
+        // Issue 1262: the serve file gives two request timeouts, the
+        // variable one of them again and the command line a third.
+
+        let timeouts = |items: &[&str]| -> BTreeMap<&'static str, Value> {
+            let items = items.iter().map(|item| (*item).to_owned()).collect();
+            [("timeout", Value::List(items))].into()
+        };
+
+        let file = "[serve.limits] in /etc/muru/serve.toml";
+        let mut layered = Layered::default();
+        layered
+            .lay(timeouts(&["deadline=5m", "queue=20s"]), file, true)
+            .expect("the file's");
+        layered
+            .lay(timeouts(&["queue=10s"]), "MURU_SERVE_TIMEOUT", false)
+            .expect("the variable's");
+
+        // An item a later layer leaves alone keeps its layer, and one
+        // it gives again is that layer's.
+
+        assert_eq!(layered.item_source("timeout", "deadline"), Some(file));
+        assert_eq!(
+            layered.item_source("timeout", "queue"),
+            Some("MURU_SERVE_TIMEOUT")
+        );
+        assert_eq!(layered.item_source("timeout", "body_idle"), None);
+        assert_eq!(
+            layered.values["timeout"].1,
+            format!("{file}, MURU_SERVE_TIMEOUT")
+        );
+
+        // The caps' sources follow, in the caps' order. An option's is
+        // left to the run, which names the option.
+
+        layered
+            .lay(
+                timeouts(&["body_idle=1m"]),
+                crate::print_config::COMMAND_LINE,
+                false,
+            )
+            .expect("the option's");
+        layered
+            .lay(
+                [("max_body_size", Value::Text("20MB".to_owned()))].into(),
+                "MURU_SERVE_MAX_BODY_SIZE",
+                false,
+            )
+            .expect("the size");
+
+        assert_eq!(
+            layered.cap_sources(),
+            [
+                Some("MURU_SERVE_MAX_BODY_SIZE".to_owned()),
+                Some("MURU_SERVE_TIMEOUT".to_owned()),
+                Some(file.to_owned()),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
 
     #[test]
     fn the_commit_is_the_options_else_the_variables() {

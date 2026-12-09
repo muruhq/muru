@@ -20,7 +20,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `dashboard` | table, {ref}`[dashboard] <config-daemon-dashboard>` |  | The dashboard. |
 | `error_override` | table, {ref}`[error_override] <config-daemon-error-override>` |  | Replace the application's own error responses with error pages. |
 | `error_pages` | table of tables, {ref}`[error_pages.STATUS] <config-daemon-error-pages-status>` |  | Custom error pages, by status or status:reason. |
-| `events` | table, {ref}`[events] <config-daemon-events>` |  | Event sinks. |
+| `events` | table, {ref}`[events] <config-daemon-events>` |  | How long events are kept, and the event sinks. |
 | `limits` | table, {ref}`[limits] <config-daemon-limits>` |  | Limits in force everywhere. |
 | `listener` | array of tables, {ref}`[[listener]] <config-daemon-listener>` |  | Listeners. |
 | `logging` | table, {ref}`[logging] <config-daemon-logging>` |  | Python logging defaults for every release, under each application's and release's own, from the daemon's own file. Read when a host starts. |
@@ -91,13 +91,16 @@ The `[daemon]` table of the daemon's file: how the daemon itself runs.
 | `budget` | table, {ref}`[daemon.budget] <config-daemon-daemon-budget>` |  | The node's budget across every application. |
 | `debug_exec` | boolean | `false` | Allow `muructl debug exec`, which runs code in a worker; off unless set. |
 | `detours` | boolean | `false` | Let `muructl detour run` put a development run behind this daemon's edge as a release of an application; off unless set, read when the daemon starts, and refused by a system daemon. |
+| `disk_warning` | string | `"10%"` | The room a file system that the daemon writes to must have left, as a share of its size such as `10%`, which holds for its inodes too, or as a size such as `1GB`. The daemon checks once a minute: a file system that goes under it raises the event `disk.low`, and one that rises a tenth above it again raises `disk.recovered`. `muructl status` marks a file system under it as low, and `muructl doctor` warns of one. `0%` turns the warning off. |
 | `keep_command_runs` | integer | `20` | How many runs of each of an application's commands are kept, with their output, once they have ended; at least 1. |
 | `keep_releases` | integer | every release is kept | How many of an application's releases are kept beside the one that serves and the one a rollback restores, for every application that sets no `keep_releases` of its own. After a release takes all of an application's traffic the daemon removes the older ones, as `muructl release prune --keep` does, with their logs. Unset, nothing is removed. |
 | `local_names` | boolean | `true` | Whether a user daemon answers `APP.localhost` and `*.APP.localhost` for every application that serves, on each listener bound to a loopback address, as a host of that name with a route at `/` to the application would. A name a declared host claims goes to that host. The system daemon answers no such names. Read when the daemon starts. |
 | `max_source_size` | string | `"1GB"` | The largest source archive the daemon stores, and the most one may unpack to, as a size such as `500MB` or `2GB`. A source larger than this is refused as it arrives. |
 | `pass_env` | array of strings |  | Variables of the daemon's own environment passed to a release's host, workers, commands and managed servers, beside `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`. Each is a name, or a name with a `*` suffix such as `AWS_*`. A release's own variables override them. |
+| `prune_cache` | boolean | `false` | Whether the daemon removes from its cache the runtime libraries of other versions of Muru and the downloaded Pythons that no release uses, as `muructl cache prune daemon` does. It does so when it starts as another version of Muru than the daemon that last ran on its state directory, and after releases are removed. What a release uses is never removed. A prune that removes something raises the event `cache.pruned`, and one that fails `cache.prune_failed`. |
 | `services` | string | `"all"` | Which services this node runs: `all`, those of applied files and those its applications' projects declare; `node`, only those of applied files; or `none`. What is not run is refused when it is applied or deployed. `all`: The node's own and those its applications' projects declare. `node`: Only the node's own, from `[service.NAME]` in applied files. `none`: None. |
 | `user` | string | `"muru"` | The service user: whom a daemon that runs as root starts the edge, and the applications that name no user of their own, as. Never root. |
+| `uv_cache` | table, {ref}`[daemon.uv_cache] <config-daemon-daemon-uv-cache>` |  | How the uv caches the daemon builds environments with are kept within bounds. |
 
 (config-daemon-daemon-budget)=
 ## `[daemon.budget]`
@@ -109,6 +112,17 @@ The `[daemon.budget]` table: what the releases on the node may hold between them
 | `cpu` | number |  | CPU cores the workers use, as measured. Omitted, it is the quota of the daemon's cgroup's cpu.max, read at each decision, and off without one. |
 | `memory` | string |  | Memory for the hosts, the workers, managed server instances and services, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
 | `workers` | integer |  | Worker processes and managed server instances; off when omitted. |
+
+(config-daemon-daemon-uv-cache)=
+## `[daemon.uv_cache]`
+
+The `[daemon.uv_cache]` table of the daemon's file: how the uv caches the daemon builds environments with, one for each user releases run as, are kept within bounds. A cache is never cleaned while a build uses it. A clean that gave space back raises the event `cache.pruned`, and one that fails `cache.prune_failed`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_age` | string | no limit | Clean a whole cache when it was last cleaned whole longer ago than this, as a duration such as `30d`. A cache never cleaned counts from when the daemon first has the setting. The daemon checks when it starts and once an hour. Refused with `per-build`. |
+| `max_size` | string | no limit | Clean a whole cache when the files only it holds, those no environment shares through a hard link, come to more than this, as a size such as `1GB`. The daemon checks after each build and after releases are removed. Refused with `per-build`. |
+| `mode` | string | `"keep"` | What happens to a cache between builds. `keep`: it persists, and only `max_size` and `max_age` clean it. `prune`: after releases are removed, each package that a removed release was built with, at a version no release still kept on the cache was built with, is cleaned from it with `uv cache clean`, and then `uv cache prune` is run. `per-build`: each build has a cache of its own, removed when the build ends, so every build downloads everything. `keep`: The cache persists. `prune`: Packages no kept release was built with are cleaned after releases are removed. `per-build`: Each build has a cache of its own. |
 
 (config-daemon-dashboard)=
 ## `[dashboard]`
@@ -144,10 +158,12 @@ A custom error page: one entry of an `error_pages` table, keyed by status (`404`
 (config-daemon-events)=
 ## `[events]`
 
-The `[events]` table: the sinks events are pushed to.
+The `[events]` table: how long the daemon keeps its events, and the sinks they are pushed to.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
+| `keep` | string | `"7d"` | How long events are kept, as a duration such as `7d` or `36h`. The daemon removes older ones once a minute, oldest first. The newest event is always kept, and events a webhook sink has yet to deliver are kept past this, up to `max_count`. |
+| `max_count` | integer | `100000` | The most events kept, at least 1. Past it the oldest are removed as each new one is recorded, whatever their age and whether or not a sink has delivered them. |
 | `sink` | array of tables, {ref}`[[events.sink]] <config-daemon-events-sink>` |  | The sinks, each an `[[events.sink]]` entry. |
 
 (config-daemon-events-sink)=
@@ -275,11 +291,12 @@ The `[logs]` table of the daemon's file: how the daemon rotates the log files it
 | `access_log_query` | string | `"keep"` | What the access log's records keep of each request's query string, in the target and the internal redirects, in either format: `keep` (the default) writes it as it came, `mask` writes the values of secret parameters, such as `token` or `password`, as `***`, and `drop` writes the path alone. |
 | `compress` | string | `"zstd"` | How archives are compressed: `zstd` (the default), `gzip` or `off`. |
 | `every` | string | `"daily"` | Rotate by the clock: `off`, `hourly`, `daily` (the default) or `weekly`, at the period's start in UTC. |
-| `keep` | integer | `14` | Archives kept per log. |
+| `keep` | integer | 14, or no limit when `max_age` is set | The most archives kept per log, the newest. An archive beyond them is removed, as is one older than `max_age`, whichever removes it first. 14 when neither `keep` nor `max_age` is set; with `max_age` alone, there is no limit by count. |
+| `max_age` | string | archives are kept whatever their age | Remove an archive last written longer ago than this, as a duration such as `7d` or `36h`. The daemon checks after each rotation, when it starts and once an hour. |
 | `on_overflow` | string | `"drop_oldest"` | What happens when a worker's output queue is full: `drop_oldest` (the default) drops its oldest lines to make room, and writes a line saying how many where they were; `block` makes that worker wait on its own output until there is room. |
 | `output_queue` | string | `"1MB"` | How much of a worker's output, or the host's, may wait to be written, for example 1MB, at least 64KB. |
 | `reopen_on_rename` | boolean | `true` | Notice that something has renamed a log file away, such as logrotate, and have its writer open it again by name, checking every few seconds, so no `postrotate` command is needed. |
-| `rotate` | string | `"built-in"` | `built-in` (the default) or `external`, for logrotate. |
+| `rotate` | string | `"built-in"` | `built-in` (the default) or `external`, for logrotate. With `external` the daemon rotates and removes nothing, and `size`, `every`, `keep`, `max_age` and `compress` are refused. |
 | `size` | string |  | Rotate a file that reaches this size, for example 100MB. |
 | `slow` | string | `"1s"` | How slow a request is to be written under `access_log = "errors"`. |
 | `timestamps` | boolean | `false` | Put the full UTC time in front of every line the daemon writes to standard output and standard error, as `--timestamps` does, for a supervisor that stamps nothing. Files always carry the time. |

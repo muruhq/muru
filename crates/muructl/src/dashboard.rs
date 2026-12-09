@@ -51,6 +51,8 @@ pub struct Inputs {
     pub connections: muru_edge::ConnectionCounts,
     /// The access log.
     pub access_log: Arc<AccessLog>,
+    /// The file systems and the cgroup, for the metrics.
+    pub system: Arc<crate::run_admin::SystemSamples>,
     /// Recent host and worker output.
     pub logs: Logs,
     /// What the Processes section shows (section 13.10).
@@ -81,8 +83,17 @@ pub async fn start(
     let pools = Arc::clone(&inputs.pools);
     let access_log = Arc::clone(&inputs.access_log);
     let connections = inputs.connections.clone();
-    let metrics: MetricsSource =
-        Arc::new(move || crate::run_admin::metrics_text(&pools, &access_log, &connections));
+    let system = Arc::clone(&inputs.system);
+    let metrics: MetricsSource = Arc::new(move || {
+        let pools = Arc::clone(&pools);
+        let access_log = Arc::clone(&access_log);
+        let connections = connections.clone();
+        let system = Arc::clone(&system);
+
+        Box::pin(async move {
+            crate::run_admin::metrics_text(&pools, &access_log, &connections, &system).await
+        })
+    });
 
     // Section 10.7: a point of history a second for the charts, from
     // the same counters the metrics show.

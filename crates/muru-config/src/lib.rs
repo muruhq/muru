@@ -2581,7 +2581,9 @@ pub struct SecretRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Logs {
-    /// `built-in` (the default) or `external`, for logrotate.
+    /// `built-in` (the default) or `external`, for logrotate. With
+    /// `external` the daemon rotates and removes nothing, and `size`,
+    /// `every`, `keep`, `max_age` and `compress` are refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "built-in"))]
     pub rotate: Option<String>,
@@ -2593,10 +2595,19 @@ pub struct Logs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "daily"))]
     pub every: Option<String>,
-    /// Archives kept per log.
+    /// The most archives kept per log, the newest. An archive beyond
+    /// them is removed, as is one older than `max_age`, whichever
+    /// removes it first. 14 when neither `keep` nor `max_age` is set;
+    /// with `max_age` alone, there is no limit by count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = 14))]
+    #[schemars(extend("x-default" = "14, or no limit when `max_age` is set"))]
     pub keep: Option<usize>,
+    /// Remove an archive last written longer ago than this, as a
+    /// duration such as `7d` or `36h`. The daemon checks after each
+    /// rotation, when it starts and once an hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "archives are kept whatever their age"))]
+    pub max_age: Option<String>,
     /// How archives are compressed: `zstd` (the default), `gzip` or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "zstd"))]
@@ -2797,6 +2808,21 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every release is kept"))]
     pub keep_releases: Option<u32>,
+    /// Whether the daemon removes from its cache the runtime libraries
+    /// of other versions of Muru and the downloaded Pythons that no
+    /// release uses, as `muructl cache prune daemon` does. It does so
+    /// when it starts as another version of Muru than the daemon that
+    /// last ran on its state directory, and after releases are
+    /// removed. What a release uses is never removed. A prune that
+    /// removes something raises the event `cache.pruned`, and one that
+    /// fails `cache.prune_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub prune_cache: Option<bool>,
+    /// How the uv caches the daemon builds environments with are kept
+    /// within bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_cache: Option<UvCache>,
     /// The largest source archive the daemon stores, and the most one
     /// may unpack to, as a size such as `500MB` or `2GB`. A source
     /// larger than this is refused as it arrives.
@@ -2812,6 +2838,79 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = true))]
     pub local_names: Option<bool>,
+    /// The room a file system that the daemon writes to must have left,
+    /// as a share of its size such as `10%`, which holds for its inodes
+    /// too, or as a size such as `1GB`. The daemon checks once a
+    /// minute: a file system that goes under it raises the event
+    /// `disk.low`, and one that rises a tenth above it again raises
+    /// `disk.recovered`. `muructl status` marks a file system under it
+    /// as low, and `muructl doctor` warns of one. `0%` turns the
+    /// warning off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "10%"))]
+    pub disk_warning: Option<String>,
+}
+
+/// The `[daemon.uv_cache]` table of the daemon's file (section 8.2): how
+/// the uv caches the daemon builds environments with, one for each user
+/// releases run as, are kept within bounds. A cache is never cleaned
+/// while a build uses it. A clean that gave space back raises the event
+/// `cache.pruned`, and one that fails `cache.prune_failed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UvCache {
+    /// What happens to a cache between builds. `keep`: it persists, and
+    /// only `max_size` and `max_age` clean it. `prune`: after releases
+    /// are removed, each package that a removed release was built with,
+    /// at a version no release still kept on the cache was built with,
+    /// is cleaned from it with `uv cache clean`, and then `uv cache
+    /// prune` is run. `per-build`: each build has a cache of its own,
+    /// removed when the build ends, so every build downloads
+    /// everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub mode: Option<UvCacheMode>,
+    /// Clean a whole cache when the files only it holds, those no
+    /// environment shares through a hard link, come to more than this,
+    /// as a size such as `1GB`. The daemon checks after each build and
+    /// after releases are removed. Refused with `per-build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "no limit"))]
+    pub max_size: Option<String>,
+    /// Clean a whole cache when it was last cleaned whole longer ago
+    /// than this, as a duration such as `30d`. A cache never cleaned
+    /// counts from when the daemon first has the setting. The daemon
+    /// checks when it starts and once an hour. Refused with
+    /// `per-build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "no limit"))]
+    pub max_age: Option<String>,
+}
+
+/// What happens to a uv cache of the daemon's between builds: the
+/// `mode` of `[daemon.uv_cache]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum UvCacheMode {
+    /// The cache persists.
+    #[default]
+    Keep,
+    /// Packages no kept release was built with are cleaned after
+    /// releases are removed.
+    Prune,
+    /// Each build has a cache of its own.
+    PerBuild,
+}
+
+impl UvCacheMode {
+    /// The mode as it is written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Prune => "prune",
+            Self::PerBuild => "per-build",
+        }
+    }
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how
@@ -3262,10 +3361,24 @@ pub enum SinkKind {
 
 words!(SinkKind { Webhook => "webhook" });
 
-/// The `[events]` table: the sinks events are pushed to.
+/// The `[events]` table (section 11.5): how long the daemon keeps its
+/// events, and the sinks they are pushed to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Events {
+    /// How long events are kept, as a duration such as `7d` or `36h`.
+    /// The daemon removes older ones once a minute, oldest first. The
+    /// newest event is always kept, and events a webhook sink has yet
+    /// to deliver are kept past this, up to `max_count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "7d"))]
+    pub keep: Option<String>,
+    /// The most events kept, at least 1. Past it the oldest are removed
+    /// as each new one is recorded, whatever their age and whether or
+    /// not a sink has delivered them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = 100_000))]
+    pub max_count: Option<u64>,
     /// The sinks, each an `[[events.sink]]` entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sink: Vec<EventSink>,
@@ -8540,7 +8653,7 @@ pub struct Document {
     /// The metrics listener.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-    /// Event sinks.
+    /// How long events are kept, and the event sinks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<Events>,
     /// The dashboard.

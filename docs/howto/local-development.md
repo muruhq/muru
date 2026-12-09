@@ -382,6 +382,26 @@ The number is of releases kept beside the one serving and the one a
 rollback restores, which are never removed, nor is a release that is
 running.
 
+Set `prune_cache` beside it and the daemon also removes the runtime
+libraries of other versions of Muru and the downloaded Pythons that no
+release uses, after Muru is upgraded and after releases are removed:
+
+```toml
+[daemon]
+keep_releases = 3
+prune_cache = true
+```
+
+The daemon builds with a uv cache of its own under its state directory,
+beside the uv cache your own commands use. `max_size` in
+`[daemon.uv_cache]` puts a ceiling on what it holds that no environment
+shares, and the daemon cleans the cache whole when it goes over:
+
+```toml
+[daemon.uv_cache]
+max_size = "10GB"
+```
+
 By hand:
 
 | Command | Does |
@@ -391,6 +411,7 @@ By hand:
 | `muructl source stored shop` | Shows the copies the daemon stores, their size and the releases made from each |
 | `muructl logs prune --orphaned` | Removes the logs of releases that are gone |
 | `muructl cache prune` | Removes runtime libraries of other versions and downloaded Pythons no release uses |
+| `muructl cache prune daemon --uv` | Has the daemon clean from its uv cache the packages no kept release was built with; `--uv=all` cleans all of it |
 
 None of them touches your working directory or a data directory.
 [Disk space](disk-space.md) covers each.

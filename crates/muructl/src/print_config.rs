@@ -870,16 +870,10 @@ fn cap_notes(args: &crate::RunArgs, resolved: &crate::Resolved, serve: bool) -> 
         .into_iter()
         .enumerate()
         .map(|(index, value)| {
-            // Serve gives the run its caps as options, whatever layer
-            // set them, and its rows above say which did.
+            // The layer that set it, which for a serve is the option,
+            // the variable or the table that did (issue 1262).
 
-            let set = match (from[index], serve, index) {
-                (None, _, _) => DEFAULT,
-                (Some(_), true, 0) => "max_body_size above",
-                (Some(_), true, 5) => "websocket_max_message_size above",
-                (Some(_), true, _) => "timeout above",
-                (Some(from), false, _) => from,
-            };
+            let set = from[index].as_deref().unwrap_or(DEFAULT);
 
             format!(
                 "{} {} ({set})",

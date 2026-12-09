@@ -88,6 +88,19 @@ impl Events {
         }
     }
 
+    /// Record that the sink named was so far behind that events after
+    /// its cursor were removed before it took them (issue 1256), as an
+    /// `events.sink.lost` warning whose message `describe` makes of the
+    /// first and last numbers lost, and tell the watchers. Nothing is
+    /// recorded when nothing after the cursor has gone.
+    pub fn emit_sink_lost(&self, sink: &str, describe: impl FnOnce(u64, u64) -> String) {
+        match self.in_order(|| self.store.append_sink_lost(sink, describe)) {
+            Ok(Some(event)) => log(&event),
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, "recording an event failed"),
+        }
+    }
+
     /// Record an event with `append` and hand what it recorded to the
     /// watchers, both under the order lock.
     fn in_order(
@@ -113,7 +126,9 @@ impl Events {
     /// every stored one, read a page at a time until caught up, or with
     /// `last` only the newest that many of them. A watcher that falls
     /// behind the live events reads the store again from where it was,
-    /// so it misses none.
+    /// so it misses none that are kept. When events after a sequence
+    /// number above 0 are past retention (issue 1256), the watch sends
+    /// [`past_retention`] in their place before the oldest kept.
     pub fn watch(
         &self,
         after: u64,
@@ -134,6 +149,40 @@ impl Events {
         };
 
         futures::stream::unfold(feed, Feed::next)
+    }
+}
+
+/// What a watcher is sent in place of the events from `first` to `last`,
+/// which it asked for and retention has removed (issue 1256): a warning
+/// of type `events.past_retention` that is in no store, numbered `last`,
+/// so a watcher that goes on from its number goes on from the oldest
+/// kept.
+pub fn past_retention(first: u64, last: u64) -> Event {
+    Event {
+        sequence: last,
+        time_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64),
+        kind: "events.past_retention".to_owned(),
+        subject: "events".to_owned(),
+        level: "warning",
+        message: past_retention_message(first, last),
+    }
+}
+
+/// What a reader is told of the events from `first` to `last` that it
+/// asked for and are no longer kept.
+pub fn past_retention_message(first: u64, last: u64) -> String {
+    if first == last {
+        format!(
+            "event {first} is past retention and was removed: the oldest kept is {}",
+            last + 1
+        )
+    } else {
+        format!(
+            "events {first} to {last} are past retention and were removed: the oldest kept is {}",
+            last + 1
+        )
     }
 }
 
@@ -181,6 +230,23 @@ impl Feed {
             // read the newest `last` when that many were asked for.
 
             if self.reading {
+                // Asked to go on from a number whose successors have
+                // been removed, the watcher is told before anything else.
+
+                if self.after > 0 {
+                    match self.store.events_removed_after(self.after) {
+                        Ok(Some((first, last))) => {
+                            self.after = last;
+                            return Some((Ok(past_retention(first, last)), self));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.failed = true;
+                            return Some((Err(error), self));
+                        }
+                    }
+                }
+
                 let page = match std::mem::take(&mut self.last) {
                     0 => self.store.events_after(self.after, Self::PAGE),
                     last => self.store.events_latest(self.after, last),
@@ -265,6 +331,42 @@ mod tests {
 
         let mut watch = Box::pin(events.watch(2500, 0));
         assert_eq!(sequences(&mut watch, 2).await, [2501, 2502]);
+    }
+
+    #[tokio::test]
+    async fn a_watch_from_before_the_oldest_kept_is_told_what_has_gone() {
+        // Issue 1256: of 8 events a store that keeps 5 has 4 to 8.
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store.set_event_max_count(5);
+        let events = Events::new(Arc::clone(&store));
+
+        for number in 0..8 {
+            events.emit("release.ready", "shop@r1", "info", &number.to_string());
+        }
+
+        let mut watch = Box::pin(events.watch(1, 0));
+        let told = watch.next().await.unwrap().unwrap();
+        assert_eq!((told.sequence, told.level), (3, "warning"));
+        assert_eq!(told.kind, "events.past_retention");
+        assert_eq!(
+            told.message,
+            "events 2 to 3 are past retention and were removed: the oldest kept is 4"
+        );
+        assert_eq!(sequences(&mut watch, 5).await, [4, 5, 6, 7, 8]);
+
+        // From the oldest kept, from 0 and from the newest, nothing is
+        // said.
+
+        for after in [0, 3] {
+            let mut watch = Box::pin(events.watch(after, 0));
+            assert_eq!(sequences(&mut watch, 1).await, [4]);
+        }
+
+        assert_eq!(
+            past_retention_message(2, 2),
+            "event 2 is past retention and was removed: the oldest kept is 3"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

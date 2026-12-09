@@ -4914,6 +4914,9 @@ pub async fn show_status(
             print_limits(limits);
         }
 
+        print!("{}", caps_line(&status.caps));
+        print!("{}", disk_lines(&status.file_systems));
+
         if let Some(data) = &data {
             print!("{}", data_lines(data, false));
         }
@@ -4969,12 +4972,73 @@ pub async fn show_status(
         print_limits(limits);
     }
 
+    print!("{}", caps_line(&status.caps));
+    print!("{}", disk_lines(&status.file_systems));
+
     if let Some(data) = &data {
         println!("app      {}", data.app);
         print!("{}", data_lines(data, false));
     }
 
     Ok(())
+}
+
+/// The node's caps on what an application may ask for a request, as
+/// one line of `muructl status` (issue 1255): each key with its cap
+/// and, in brackets, what it comes from, the daemon's `[limits]` as
+/// `daemon`. Nothing for an answer that carries none.
+fn caps_line(caps: &[pb::RequestCap]) -> String {
+    if caps.is_empty() {
+        return String::new();
+    }
+
+    let caps: Vec<String> = caps
+        .iter()
+        .map(|cap| {
+            let from = match cap.from.as_str() {
+                muru_controller::caps::NODE => "daemon",
+                from => from,
+            };
+
+            format!("{} {} ({from})", cap.key, cap.text)
+        })
+        .collect();
+
+    format!("caps     {}\n", caps.join(", "))
+}
+
+/// The file systems an instance's directories are on, a line each of
+/// `muructl status` (issue 1258): where it is, what of Muru's is on it
+/// and its room, marked when it is under the warning threshold.
+fn disk_lines(systems: &[pb::FileSystem]) -> String {
+    systems
+        .iter()
+        .map(|system| {
+            format!(
+                "disk     {}{}\n",
+                muru_controller::filesystems::describe(system),
+                if system.low { ", low" } else { "" }
+            )
+        })
+        .collect()
+}
+
+/// The caps in force for an application, as `muructl app show` and
+/// `muructl deploy --dry-run` list them (issue 1255), a line a cap:
+/// the key, the cap and what it comes from, with the host or the route
+/// whose requests it holds for when it is not every request's.
+fn caps_in_force_lines(caps: &[pb::RequestCap]) -> Vec<String> {
+    caps.iter()
+        .map(|cap| {
+            let scope = match (cap.host.as_str(), cap.path.as_str()) {
+                ("", _) => String::new(),
+                (host, "") => format!(" by host {host}"),
+                (host, path) => format!(" by route {host}{path}"),
+            };
+
+            format!("{} {}{scope} ({})", cap.key, cap.text, cap.from)
+        })
+        .collect()
 }
 
 /// A cgroup's limits and the memory guard, as `muructl status` prints
@@ -7274,6 +7338,17 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         println!("  {line}");
     }
 
+    // Issue 1255: the caps in force on what it may ask, whether or not
+    // one lowers anything.
+
+    if !plan.caps_in_force.is_empty() {
+        println!("  the caps on what it may ask for a request:");
+    }
+
+    for line in caps_in_force_lines(&plan.caps_in_force) {
+        println!("    {line}");
+    }
+
     if plan.builds {
         println!("  an environment would be built from the source's uv.lock");
     }
@@ -9022,11 +9097,31 @@ pub async fn app_show(app: String, socket: SocketArgs, json: bool) -> anyhow::Re
         .into_inner();
     let settings = answer.settings.unwrap_or_default();
 
+    // Issue 1255: the caps in force on what its releases may ask for a
+    // request, beside its own settings.
+
     if json {
-        return print_answer(&settings);
+        #[derive(serde::Serialize)]
+        struct WithCaps<'a> {
+            #[serde(flatten)]
+            settings: &'a pb::AppSettings,
+            caps_in_force: &'a [pb::RequestCap],
+        }
+
+        return print_answer(&WithCaps {
+            settings: &settings,
+            caps_in_force: &answer.caps_in_force,
+        });
     }
 
-    print_app_settings(&app, &settings)
+    print_app_settings(&app, &settings)?;
+    println!("caps in force on what its releases ask for a request:");
+
+    for line in caps_in_force_lines(&answer.caps_in_force) {
+        println!("  {line}");
+    }
+
+    Ok(())
 }
 
 /// What `app set` and `app unset` say: that the change waits for the next
@@ -12816,6 +12911,20 @@ pub(crate) fn format_time(unix_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Say on standard error which of the events asked for are past
+/// retention and were removed, when a listing says some are.
+fn warn_past_retention(answer: &pb::ListEventsResponse) {
+    if answer.past_retention_last > 0 {
+        eprintln!(
+            "muru: warning: {}",
+            muru_controller::events::past_retention_message(
+                answer.past_retention_first,
+                answer.past_retention_last
+            )
+        );
+    }
+}
+
 /// Show or follow the events: the newest `lines` of them, or with
 /// `after` the first `lines` after that sequence number.
 pub async fn events(
@@ -12850,6 +12959,8 @@ pub async fn events(
         if json {
             return print_answer(&answer);
         }
+
+        warn_past_retention(&answer);
 
         for line in events_table(&answer.events) {
             println!("{line}");
@@ -12890,14 +13001,14 @@ pub async fn events(
                 })
                 .await
                 .map_err(explain)?
-                .into_inner()
-                .events;
+                .into_inner();
+            warn_past_retention(&page);
 
-            if page.is_empty() {
+            if page.events.is_empty() {
                 break;
             }
 
-            backlog.extend(page);
+            backlog.extend(page.events);
         },
     }
 
@@ -15135,7 +15246,8 @@ pub enum CacheCommand {
 
     /// Remove what is stale: runtime libraries of other versions, or of
     /// the version or tag named, and downloaded Pythons no release uses.
-    /// Asks first; without a terminal it needs --yes.
+    /// With --uv the daemon also cleans its uv caches. Asks first;
+    /// without a terminal it needs --yes.
     Prune(Box<CachePruneArgs>),
 
     /// Remove everything in an area that is not in use. It is re-created
@@ -15159,6 +15271,21 @@ pub struct CachePruneArgs {
     /// version included.
     #[arg(long, value_name = "TAG")]
     tag: Option<String>,
+
+    /// Also have the daemon clean each of its uv caches once no build
+    /// uses it: of the packages that removed releases were built with
+    /// and no kept release is, or with --uv=all the whole cache. Needs
+    /// the daemon running.
+    #[arg(
+        long,
+        value_name = "WHAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "packages",
+        value_parser = ["packages", "all"],
+        conflicts_with_all = ["version", "tag"]
+    )]
+    uv: Option<String>,
 
     /// Only list what would be removed.
     #[arg(long)]
@@ -15372,7 +15499,24 @@ pub async fn cache_list(args: CacheListArgs) -> anyhow::Result<()> {
                 format!("  in use by {}", entry.in_use)
             };
 
-            println!("  {:<40} {:>9}{used}", entry.name, human_size(entry.size));
+            // What only a uv cache holds is what a clean of it gives
+            // back; environments share the rest.
+
+            let shared = if entry.kind == muru_controller::cache::UV_CACHE {
+                format!(
+                    "  {} only in the cache, {} shared with environments",
+                    human_size(entry.only),
+                    human_size(entry.size.saturating_sub(entry.only))
+                )
+            } else {
+                String::new()
+            };
+
+            println!(
+                "  {:<40} {:>9}{shared}{used}",
+                entry.name,
+                human_size(entry.size)
+            );
         }
 
         println!("  total {}", human_size(report.total));
@@ -15421,10 +15565,15 @@ async fn daemon_cache_prune(
                 version: args.version.clone().unwrap_or_default(),
                 tag: args.tag.clone().unwrap_or_default(),
                 dry_run,
+                uv: args.uv.clone().unwrap_or_default(),
             })
             .await
             .map_err(explain)?
             .into_inner()),
+        CacheWay::Files(_, _) if args.uv.is_some() => anyhow::bail!(
+            "the uv caches are cleaned by the daemon, which waits for the builds that use them, \
+             and no daemon is running"
+        ),
         CacheWay::Files(locations, releases) => Ok(muru_controller::cache::prune_state(
             locations,
             releases,
@@ -15497,7 +15646,21 @@ fn show_cache_plan(removal: &CacheRemoval, dry_run: bool) {
     print(format!("{} in {}", removal.title, removal.answer.directory));
 
     for item in &removal.answer.removed {
-        print(format!("  {} ({})", item.name, human_size(item.freed)));
+        // A uv cache is cleaned, not removed: of some packages, where
+        // what that gives back is known once it is done, or whole.
+
+        if item.detail.is_empty() {
+            print(format!("  {} ({})", item.name, human_size(item.freed)));
+        } else if removal.answer.dry_run && item.freed == 0 {
+            print(format!("  {}: {}", item.name, item.detail));
+        } else {
+            print(format!(
+                "  {}: {} ({})",
+                item.name,
+                item.detail,
+                human_size(item.freed)
+            ));
+        }
     }
 
     for item in &removal.answer.left {
@@ -15629,6 +15792,13 @@ fn print_cache_plans(removals: Vec<CacheRemoval>) -> anyhow::Result<()> {
 
 /// Remove what is stale.
 pub async fn cache_prune(args: CachePruneArgs) -> anyhow::Result<()> {
+    if args.uv.is_some() && args.area != Some(CacheArea::Daemon) {
+        anyhow::bail!(
+            "--uv cleans the daemon's uv caches: name the daemon's area, muructl cache prune \
+             daemon --uv"
+        );
+    }
+
     let way = if args.area == Some(CacheArea::User) {
         None
     } else {

@@ -44,7 +44,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | GetConfigSchema | GET /v1/config:schema | JSON Schema |
 | GetEffectiveConfig | GET /v1/apps/{app}/releases/{release}:effective | merged settings with sources |
 | Deploy | POST /v1/apps/{app}:deploy | create a release and apply the default strategy |
-| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing; with `planned_source`, a digest, the plan of a snapshot not yet stored, made from the directory and reported under the stored tree's path (section 9.18) |
+| PlanDeploy | POST /v1/apps/{app}:planDeploy | what that deploy would do, and what would refuse it, changing nothing; with `planned_source`, a digest, the plan of a snapshot not yet stored, made from the directory and reported under the stored tree's path (section 9.18); always with `caps_in_force`, the caps on what the release may ask for a request as GetApp gives them, beside `lowered` (section 4.6, issue 1255) |
 | StoreSource | POST /v1/apps/{app}/sources | client-streaming: a header naming the application, the archive's digest and size, then the archive's bytes; answers with the stored source, or the one already held; with `check`, whether it is held and nothing more (section 8.9) |
 | ListStoredSources | GET /v1/sources | the stored sources, of one application or all, with what each takes on disk and the releases using it |
 | Rollback | POST /v1/apps/{app}:rollback | restore the previous traffic policy |
@@ -53,7 +53,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | DrainRelease | POST /v1/apps/{app}/releases/{release}:drain | drain with timeouts |
 | RemoveRelease | DELETE /v1/apps/{app}/releases/{release} | remove one release, the protected ones of 9.1 refused, or say what it would free |
 | RemoveApp | DELETE /v1/apps/{app} | drain what runs and remove the application and its releases, refused while a route sends it traffic, or say what would go |
-| SetAppSettings | PATCH /v1/apps/{app}/settings | set and remove the application's own release settings, which the releases deployed after take (section 3.3, issue 899); creates the application; GetApp returns them, the secret bindings and the application's own client classes among them (issue 1244) |
+| SetAppSettings | PATCH /v1/apps/{app}/settings | set and remove the application's own release settings, which the releases deployed after take (section 3.3, issue 899); creates the application; GetApp returns them, the secret bindings and the application's own client classes among them (issue 1244), and with them `caps_in_force`, the caps in force on what the application's releases may ask for a request (section 4.6, issue 1255) |
 | PruneReleases | POST /v1/apps/{app}/releases:prune | remove old releases by the rules of 9.1, of an application or of all, or list what would go |
 | SetScale | POST /v1/apps/{app}/releases/{release}:scale | sizes, bounds, temporary floors |
 | GetScaleStatus | GET /v1/apps/{app}/releases/{release}/scale | signals, decisions, churn |
@@ -78,15 +78,15 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PutCertificate | PUT /v1/certificates/{cert} | issue the entry for the names given, or store the chain and key given, checked to go together; `localhost` is refused; the edge is given the certificate when a host or listener names the entry |
 | RemoveCertificate | DELETE /v1/certificates/{cert} | remove the entry, refused while a host or listener names it |
 | ListCache | GET /v1/cache | what the daemon's re-creatable data takes and what uses each entry |
-| PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go |
+| PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go; with `uv`, also clean each uv cache once no build uses it, of the packages no kept release's lock names (`packages`) or whole (`all`), each among what was removed with how it was cleaned (section 8.2) |
 | ClearCache | POST /v1/cache:clear | remove everything in the daemon's re-creatable data that is not in use, or list it |
 | GetMetrics | GET /metrics | the Prometheus text exposition (11.1) |
 | SetLogLevel | POST /v1/apps/{app}/releases/{release}:loglevel | time-limited logger levels |
 | OverrideAccessLog | POST /v1/access-log:override | time-limited changes to which requests the access log writes, listed or reset |
 | DumpStacks | POST /v1/.../workers/{worker}:stacks | Python stacks |
 | NoteBundle | POST /v1/debug:bundle | say that a diagnostic bundle is being made, with what it is limited to and its window, which is recorded as the event debug.bundle (11.9); the collection is the command's own |
-| WatchEvents | GET /v1/events (Server-Sent Events) | event stream from a sequence number |
-| GetStatus | GET /v1/status | daemon, edges, snapshot version, and where the daemon's state, run, log and cache directories and its configuration file are; the instance's `instance_id`, `name` and `hostname` (section 13.8) |
+| WatchEvents | GET /v1/events (Server-Sent Events) | event stream from a sequence number; when events after it are past retention, an `events.past_retention` warning stands for them first (section 11.5) |
+| GetStatus | GET /v1/status | daemon, edges, snapshot version, and where the daemon's state, run, log and cache directories and its configuration file are; the instance's `instance_id`, `name` and `hostname` (section 13.8); `caps`, the node's caps on what an application may ask for a request, the six keys each as a RequestCap with its `key`, `value`, `text` and `from`, the daemon's `[limits]` or built-in, and on a run's or a serve's admin socket the table, option or variable that set it (section 4.6, issues 1255 and 1262); `file_systems`, the file systems the directories written to are on, each once as a FileSystem with its `device`, `path`, `dirs`, `size_bytes`, `avail_bytes`, `inodes`, `inodes_avail` and `low`, asked when the call is made (section 11.11, issue 1258) |
 | ApplicationUrls | GET /v1/apps/{app}:urls | every URL the application can be reached at, best first, worked out from the routing: each route to it, on each virtual host the route belongs to, under each of the host's names but wildcards, on each listener the host uses; the default route (shortest path) first, a canonical name before the others, HTTPS before HTTP, ties by the listeners' and hosts' order; each with its scheme, name, port, path, route, host, listener, bound address, whether the name is canonical and how it was chosen (issue 815). A development run answers that it needs the daemon, since its URLs come from its registry record |
 | ReloadDaemonConfig | POST /v1/daemon:reload | re-read the daemon configuration |
 | UpgradeDaemon | POST /v1/daemon:upgrade | re-exec and replace edges |

@@ -173,6 +173,12 @@ def test_metrics_are_served_beside_the_pages(dashboard: tuple[support.Server, in
     ), text
     assert "muru_snapshot_version 0\n" in text, text
 
+    # Issue 1261: the file systems the run writes to, and no cgroup
+    # figures, which a development run does not read.
+
+    assert re.search(r'^muru_filesystem_size_bytes\{device="[^"]+",dirs="[^"]*\brun\b', text, re.M)
+    assert "muru_cgroup_" not in text, text
+
 
 def test_the_development_dashboard_serves_the_history(
     dashboard: tuple[support.Server, int],

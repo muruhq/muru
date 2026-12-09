@@ -349,8 +349,13 @@ def test_the_socket_is_found_by_project_or_named(runtime: Path, tmp_path: Path) 
         third = start(runtime)
 
         try:
+            # The run names the others after its admin socket line, which is
+            # all start() waits for, so the test waits for this line too.
+
             older = f"--instance run:{first.port}"
-            assert "another development run of this project is listening" in third.log()
+            assert third.wait_for_log("another development run of this project is listening"), (
+                third.log()
+            )
             assert older in third.log(), third.log()
             reached = muructl(runtime, "status", cwd=support.FIXTURES)
             assert str(third.admin_socket()) in reached.stdout

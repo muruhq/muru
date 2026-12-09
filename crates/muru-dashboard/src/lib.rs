@@ -668,8 +668,9 @@ pub fn uptime(elapsed: Duration) -> String {
     }
 }
 
-/// Produces the Prometheus text exposition for `/metrics` (section 11.1).
-pub type MetricsSource = Arc<dyn Fn() -> String + Send + Sync>;
+/// Produces the Prometheus text exposition for `/metrics` (section 11.1),
+/// asked for at each scrape.
+pub type MetricsSource = Arc<dyn Fn() -> BoxFuture<String> + Send + Sync>;
 
 /// The content type of the Prometheus text exposition.
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -902,7 +903,7 @@ async fn respond(request: &Request<Incoming>, sources: RunSources<'_>) -> Respon
     }
 
     match request.uri().path() {
-        "/metrics" => metrics_response(metrics()),
+        "/metrics" => metrics_response(metrics().await),
         "/" => page(IndexPage { data: &source() }.render()),
         "/fragment/overview" => page(OverviewFragment { data: &source() }.render()),
         "/fragment/requests" => page(RequestsFragment { data: &source() }.render()),

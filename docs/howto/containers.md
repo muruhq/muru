@@ -481,6 +481,17 @@ environment variable or a flag still changes one setting over the file.
 The keys are listed in the [serve file
 reference](../reference/configuration/serve.md).
 
+`muructl status` in the container lists the [caps in
+force](timeouts.md#the-caps-in-force), each with what set it: the flag,
+the variable, or `[serve.limits]` with the file it is in, and `built-in`
+for a cap nothing set. With `--json` that is each cap's `from`.
+
+```console
+$ muructl status
+...
+caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIMEOUT), request_deadline 90s ([serve.limits] in /etc/shop/serve.toml), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+```
+
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `ENTRYPOINT` or `PATH` | the working directory | a `module:callable`, or the project directory |
@@ -905,8 +916,20 @@ reaches it and a busy application never delays it:
 | `/livez` | the edge responds and the host is alive; a pod whose workers are all busy is alive | a liveness probe |
 | `/readyz` | at least `--min-ready` workers are ready in each worker group that is not optional, and the container is not stopping | a readiness probe |
 | `/startupz` | the application has loaded and the first workers are ready | a startup probe |
-| `/metrics` | always, with the [metrics](metrics.md) in Prometheus text format | scraping |
+| `/metrics` | always, with the [metrics](metrics.md) in Prometheus text format: the file systems and the container's limits from the start, the request figures once the application is served | scraping |
 | `/status` | with `--admin-status`: the release, its workers and groups, and the settings worked out, as JSON | looking at a running container |
+
+Beside the request and worker figures, `/metrics` carries the container
+itself. `muru_filesystem_size_bytes`, `muru_filesystem_avail_bytes`,
+`muru_filesystem_inodes` and `muru_filesystem_inodes_avail` give the
+size and the room of each file system the run directory, the upload
+spool and the data directory are on. With a cgroup v2,
+`muru_cgroup_memory_max_bytes`, `muru_cgroup_memory_used_bytes`,
+`muru_cgroup_memory_headroom_bytes` and `muru_cgroup_cpu_quota` give the
+[container's limits](#container-limits) as the last memory check read
+them, each absent where the container has no such limit. These families
+are served from the moment the admin port answers, before the
+application is served, and the request figures join them once it is.
 
 The port answers anyone who can reach it. In Kubernetes a NetworkPolicy
 limits who that is. It must listen on an address the kubelet can reach,

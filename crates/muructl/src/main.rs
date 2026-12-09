@@ -361,7 +361,8 @@ enum Command {
         follow: bool,
 
         /// List forward from after this sequence number, the oldest kept
-        /// with 0, instead of the newest events.
+        /// with 0, instead of the newest events. A warning says which
+        /// of the events after it are no longer kept.
         #[arg(long)]
         after: Option<u64>,
 
@@ -972,6 +973,12 @@ struct RunArgs {
     /// (section 13.12).
     #[arg(skip)]
     detour: bool,
+
+    /// Set by `muructl serve`, which gives the run its caps on a request
+    /// as options whichever of its layers set them: the layer that set
+    /// each, for the status (section 4.6, issue 1262).
+    #[arg(skip)]
+    cap_sources: CapSources,
 
     /// One process and one thread, serving without forking, for debuggers.
     /// Implies --processes 1 --threads 1.
@@ -2438,21 +2445,24 @@ fn group_memory(
     }
 }
 
+/// What set each cap on what the application may ask for a request, in
+/// the caps' order, where something other than an option did.
+pub(crate) type CapSources = [Option<String>; muru_controller::caps::COUNT];
+
 /// The caps on what the application may ask for a request (section
 /// 4.6, ADR 0110), with where each was raised or lowered from the
 /// built-in cap: `[run.limits]` in muru.local.toml, and over it
 /// `--max-body-size` and the four request timeouts of `--timeout`,
 /// which under `muructl serve` carry the serve file's `[serve.limits]`
-/// and the variables too.
+/// and the variables too, each then named by the layer serve says set
+/// it (issue 1262).
 pub(crate) fn request_caps(
     args: &RunArgs,
     resolved: &Resolved,
-) -> (
-    muru_edge::RequestValues,
-    [Option<&'static str>; muru_controller::caps::COUNT],
-) {
+) -> (muru_edge::RequestValues, CapSources) {
     let mut caps = muru_edge::RequestValues::CAPS;
-    let mut from = [None; muru_controller::caps::COUNT];
+    let mut from: [Option<&str>; muru_controller::caps::COUNT] =
+        [None; muru_controller::caps::COUNT];
     let local = &resolved.serving.caps;
 
     if let Some(size) = local.max_body_size {
@@ -2504,7 +2514,56 @@ pub(crate) fn request_caps(
         from[index] = Some("--timeout");
     }
 
-    (caps, from)
+    // A cap an option carries for another of serve's layers is named
+    // by that layer.
+
+    let mut named = CapSources::default();
+
+    for (index, option) in from.into_iter().enumerate() {
+        named[index] = option.map(|option| {
+            args.cap_sources[index]
+                .clone()
+                .unwrap_or_else(|| option.to_owned())
+        });
+    }
+
+    (caps, named)
+}
+
+/// The directories a run or a serve writes to, whose file systems its
+/// status gives (issue 1258): its run directory, a development run's
+/// files in the user state location, the upload spool and the
+/// application's data directory, with the media and uploads parts
+/// where they are outside it.
+pub(crate) fn status_dirs(
+    run_dir: &Path,
+    state: Option<&Path>,
+    spool: &Path,
+    data: Option<&muru_config::places::DataDirs>,
+) -> Vec<muru_controller::filesystems::Dir> {
+    use muru_controller::filesystems::{Dir, data_dirs};
+
+    let mut dirs = vec![Dir::new("run", run_dir)];
+    dirs.extend(state.map(|state| Dir::new("state", state)));
+    dirs.push(Dir::new("spool", spool));
+    dirs.extend(data.into_iter().flat_map(|data| data_dirs(data, None)));
+    dirs
+}
+
+/// The caps as a run's or a serve's status gives them (issue 1255),
+/// each with what set it: `[run.limits]` or the option for a run; for a
+/// serve the option, the variable, or the table of the serve file or
+/// the project that did (issue 1262); and built-in where nothing did.
+pub(crate) fn status_caps(
+    args: &RunArgs,
+    resolved: &Resolved,
+) -> Vec<muru_proto::admin::v1::RequestCap> {
+    use muru_controller::caps;
+
+    let (node, from) = request_caps(args, resolved);
+    let from = from.map(|from| from.unwrap_or_else(|| caps::BUILT_IN.to_owned()));
+
+    caps::node_caps(&caps::values(&node), &from)
 }
 
 /// How a run or a serve raises each of the five caps, as a message
@@ -6044,9 +6103,36 @@ async fn run_with(
     // application loads, the startup and readiness probes failing until
     // it is served.
 
+    // Section 4.11 (issue 1151): where the edge stores the uploads a
+    // rule of the project has it receive. A serve spools in its run
+    // directory. A development run spools beside its hosts' regular
+    // files, in the user state location, which is on disk where its
+    // sockets' directory may be held in memory.
+
+    let spool_dir = match &serve {
+        Some(mode) => mode.run_dir.join("spool"),
+        None => files_dir.join("spool"),
+    };
+
+    // Section 11.1 (issue 1261): what the metrics say of the file
+    // systems the run writes to and, under serve, of the cgroup, from
+    // the limits the memory check keeps. One value for the admin
+    // socket, the serve's admin port and the dashboard.
+
+    let system = run_admin::SystemSamples::new(
+        status_dirs(
+            &run_dir,
+            serve.is_none().then_some(files_dir.as_path()),
+            &spool_dir,
+            resolved.places.data.as_ref(),
+        ),
+        serve_limits::SharedReport::default(),
+    );
+
     let health = match &serve {
         Some(mode) => {
-            let health = serve_admin::Health::new(mode.min_ready, mode.admin_status);
+            let health =
+                serve_admin::Health::new(mode.min_ready, mode.admin_status, Arc::clone(&system));
 
             if let Some(address) = mode.admin_listen {
                 let bound = serve_admin::listen(address, std::sync::Arc::clone(&health)).await?;
@@ -6176,17 +6262,6 @@ async fn run_with(
         (Some(mode), _) => mode.trust.clone(),
         (None, Some(_)) => muru_edge::proxy::Trust::detour(),
         (None, None) => muru_edge::proxy::Trust::loopback(),
-    };
-
-    // Section 4.11 (issue 1151): where the edge stores the uploads a
-    // rule of the project has it receive. A serve spools in its run
-    // directory. A development run spools beside its hosts' regular
-    // files, in the user state location, which is on disk where its
-    // sockets' directory may be held in memory.
-
-    let spool_dir = match &serve {
-        Some(mode) => mode.run_dir.join("spool"),
-        None => files_dir.join("spool"),
     };
 
     let spool_quota = match &serve {
@@ -6505,6 +6580,7 @@ async fn run_with(
                 .collect()
         },
         Arc::clone(&release_number),
+        system.limits(),
     );
     run_processes.host(current.pid(), current.relay_pid());
 
@@ -6640,6 +6716,7 @@ async fn run_with(
                 pools: edge.pools(),
                 connections: edge.connections(),
                 access_log: edge.access_log(),
+                system: Arc::clone(&system),
                 logs: logs.clone(),
                 processes: Arc::clone(&run_processes),
                 recorder: recorder.clone(),
@@ -6789,6 +6866,8 @@ async fn run_with(
             places: resolved.places.clone(),
             named: resolved.listing(),
             spool: Some(spool_dir.clone()),
+            caps: status_caps(&args, &resolved),
+            system: Arc::clone(&system),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {

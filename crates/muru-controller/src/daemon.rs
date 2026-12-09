@@ -1223,6 +1223,23 @@ pub async fn processes(
 }
 
 impl Info {
+    /// The file systems the daemon's directories are on now (issue
+    /// 1258), each marked low when under `[daemon] disk_warning`. It
+    /// asks the file systems, so it is for the blocking pool.
+    pub fn file_systems(
+        &self,
+        apps: &[crate::model::App],
+    ) -> Vec<muru_proto::admin::v1::FileSystem> {
+        let dirs = crate::filesystems::daemon_dirs(
+            &self.locations,
+            self.provisioning.isolation.python_install_dir.as_deref(),
+            apps,
+        );
+        let threshold = *self.disk_warning.read().expect("warning poisoned");
+
+        crate::filesystems::systems(&dirs, &threshold)
+    }
+
     /// The deployment that owns the application `app` (issue 1246):
     /// the one a deploy or an apply under way places it in, else the
     /// one the store has (`deployments::of_app`).
@@ -1270,6 +1287,49 @@ impl Drop for Placed {
     }
 }
 
+/// Check the file systems the daemon writes to against `[daemon]
+/// disk_warning` (issue 1258), now and once a minute: `disk.low` for
+/// one that has gone under it and `disk.recovered` for one that has
+/// risen a margin above it again. What was low is kept here, in memory,
+/// so a daemon that starts on a low file system says so once.
+async fn watch_disks(info: Arc<Info>, store: Arc<Store>, events: Events) {
+    let mut watch = crate::filesystems::Watch::default();
+    let mut interval = tokio::time::interval(crate::filesystems::CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+
+        // Asking a file system can block, so it is off the runtime.
+
+        let asked = {
+            let info = Arc::clone(&info);
+            let store = Arc::clone(&store);
+
+            tokio::task::spawn_blocking(move || {
+                info.file_systems(&store.apps().unwrap_or_default())
+            })
+            .await
+        };
+
+        let Ok(systems) = asked else {
+            continue;
+        };
+
+        let threshold = *info.disk_warning.read().expect("warning poisoned");
+
+        for change in watch.check(&systems, &threshold) {
+            let level = if change.kind == "disk.low" {
+                "warning"
+            } else {
+                "info"
+            };
+
+            events.emit(change.kind, &change.subject, level, &change.message);
+        }
+    }
+}
+
 /// Facts about the running daemon, for status.
 pub struct Info {
     /// Where everything lives.
@@ -1279,6 +1339,9 @@ pub struct Info {
     pub listeners: std::sync::RwLock<Vec<(SocketAddr, bool)>>,
     /// The node's limits (section 4.6), as a reload may change them.
     pub limits: std::sync::RwLock<muru_edge::Limits>,
+    /// Which of the node's caps on a request the `[limits]` table
+    /// states, as a reload may change them (issue 1255).
+    pub caps_stated: std::sync::RwLock<[bool; crate::caps::COUNT]>,
     /// When the daemon started, Unix milliseconds.
     pub started_unix_ms: u64,
     /// The edge process's pid, for status.
@@ -1303,9 +1366,32 @@ pub struct Info {
     /// that sets none of its own (issue 1157), as a reload may change
     /// it.
     pub keep_releases: std::sync::RwLock<Option<u32>>,
+    /// `[daemon] prune_cache`, whether the daemon prunes its cache after
+    /// an upgrade and after releases are removed (issue 1202), with
+    /// whether the file states it, as a reload may change it.
+    pub prune_cache: std::sync::RwLock<(bool, bool)>,
+    /// `[daemon.uv_cache]`, how the uv caches builds use are kept
+    /// within bounds (issue 1257), as a reload may change it.
+    pub uv_cache: std::sync::RwLock<crate::uv_cache::Settings>,
+    /// Issue 1257: the lock of each uv cache, shared by the builds on
+    /// it and held alone by a clean of it.
+    pub uv_locks: crate::uv_cache::Locks,
+    /// Issue 1202: where the upkeep of the cache is told of what may
+    /// have left something stale in it, a removal of releases first.
+    pub upkeep: mpsc::UnboundedSender<crate::cache::Upkeep>,
     /// `[daemon] max_source_size`, the largest source archive stored
     /// (issue 865), in bytes, as a reload may change it.
     pub max_source_size: std::sync::atomic::AtomicU64,
+    /// `[daemon] disk_warning`, the room a file system must have left,
+    /// read at each check and each status (issue 1258).
+    pub disk_warning: std::sync::RwLock<crate::filesystems::Threshold>,
+    /// The `[logs]` table's rotation keys as `muructl deployment show
+    /// --effective` lists them (issue 1260), as a reload may change
+    /// them.
+    pub rotation_layers: std::sync::RwLock<Vec<String>>,
+    /// `[events]` keep and max_count: how long events are kept (issue
+    /// 1256), as a reload may change them.
+    pub event_retention: std::sync::RwLock<crate::store::EventRetention>,
     /// `[daemon] local_names`: whether a user daemon answers
     /// `APP.localhost` on its loopback listeners (issue 1198).
     pub local_names: bool,
@@ -2048,12 +2134,42 @@ impl StartContext {
             &format!("from {}", spec.source.join("uv.lock").display()),
         );
 
-        // The directories the build writes, owned by the release's user:
-        // the application's environments and a uv cache of its own.
+        // Issue 1257: the cache the build uses is its user's, shared
+        // with that user's other builds and never cleaned while one
+        // uses it, or with `per-build` one of its own beside the
+        // environment, removed when the build ends.
 
         let user =
             identity.map_or_else(|| "daemon".to_owned(), |identity| identity.uid.to_string());
-        let cache = self.locations.state.path.join("uv-cache").join(&user);
+        let bounds = *self.info.uv_cache.read().expect("uv cache poisoned");
+
+        let (cache, building) = if bounds.persists() {
+            let building = self.info.uv_locks.of(&user).read_owned().await;
+            let named = std::fs::read_to_string(spec.source.join("uv.lock"))
+                .map(|text| crate::uv_cache::lock_packages(&text))
+                .unwrap_or_default();
+
+            if let Err(error) =
+                self.store
+                    .record_uv_build(&user, app, id, &crate::uv_cache::to_record(&named))
+            {
+                tracing::warn!(%error, "recording what the lock of {subject} names failed");
+            }
+
+            let cache = self
+                .locations
+                .state
+                .path
+                .join(crate::uv_cache::DIR)
+                .join(&user);
+            (cache, Some(building))
+        } else {
+            (crate::uv_cache::build_dir(&environment), None)
+        };
+
+        // The directories the build writes, owned by the release's user:
+        // the application's environments and the uv cache.
+
         let parent = environment
             .parent()
             .map(Path::to_path_buf)
@@ -2073,7 +2189,7 @@ impl StartContext {
         // managed server as for workers (issue 1218); a spec without one,
         // made with provisioning off, leaves it to uv.
 
-        let isolation = self.info.provisioning.build_isolation(cache);
+        let isolation = self.info.provisioning.build_isolation(cache.clone());
         let build = muru_provision::Build {
             project: spec.source.clone(),
             python: (!spec.python.as_os_str().is_empty())
@@ -2099,6 +2215,13 @@ impl StartContext {
                 .map_err(|error| format!("opening {}: {error}", log_path.display()))?;
             let mut command = build.command(&uv, &isolation);
 
+            // Issue 1268: an environment's files are hard links into the
+            // cache wherever uv would clone or copy them by default, so
+            // a file both hold takes its space once and a link count
+            // says what only the cache holds (section 8.2).
+
+            command.env("UV_LINK_MODE", "hardlink");
+
             // The build runs as the release's user, so it has that user's
             // home too and not the daemon's (section 8.7).
 
@@ -2122,9 +2245,24 @@ impl StartContext {
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string());
 
-        outcome?;
+        // The cache is free for a clean again, and told that it may have
+        // grown; the cache of one build goes, whether or not it built.
+
+        match building {
+            Some(building) => {
+                drop(building);
+                let _ = self.info.upkeep.send(crate::cache::Upkeep::Built {
+                    cache: user.clone(),
+                });
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&cache);
+            }
+        }
+
+        outcome??;
 
         // Issue 1105: the record of the build, a deployment one, owned
         // by the release's user as the environment is.
@@ -2403,6 +2541,16 @@ struct Daemon {
     renames: crate::renames::Watch,
     rename_check: Duration,
     rename_due: Instant,
+    /// Section 11.3: when the archives of every log are next held to
+    /// the policy's count and age, and where each prune says what it
+    /// removed.
+    logs_prune_due: Instant,
+    pruned: (
+        mpsc::UnboundedSender<Vec<muru_proto::admin::v1::PrunedFile>>,
+        mpsc::UnboundedReceiver<Vec<muru_proto::admin::v1::PrunedFile>>,
+    ),
+    /// Section 11.5: when the events past the age kept are next removed.
+    events_due: Instant,
     /// Section 13.3: what SIGTERM means, and how a shutdown runs.
     shutdown: crate::shutdown::Policy,
     /// The service user (ADR 0026), when this daemon is root: whom the
@@ -2676,6 +2824,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         tracing::warn!("{refusal}; the limit applies to no request for that class");
     }
 
+    store.set_event_max_count(settings.events.max_count);
     let events = Events::new(Arc::clone(&store));
 
     // Section 11.5: each sink delivers from its own cursor, so nothing
@@ -2846,11 +2995,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // The admin API on its socket.
 
     let (commands, mut inbox) = mpsc::channel::<Command>(64);
+    let (upkeep, upkept) = mpsc::unbounded_channel();
     let handle_commands = commands.clone();
     let info = Arc::new(Info {
         locations: locations.clone(),
         listeners: std::sync::RwLock::new(listeners.clone()),
         limits: std::sync::RwLock::new(settings.limits.clone()),
+        caps_stated: std::sync::RwLock::new(settings.caps_stated),
         started_unix_ms: crate::model::now_unix_ms(),
         edge_pid: std::sync::atomic::AtomicU32::new(edge.pid().unwrap_or(0)),
         snapshot_version: edge.sent_version(),
@@ -2860,7 +3011,14 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         defined: std::sync::RwLock::new(defined),
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
+        prune_cache: std::sync::RwLock::new(settings.prune_cache),
+        uv_cache: std::sync::RwLock::new(settings.uv_cache),
+        uv_locks: crate::uv_cache::Locks::default(),
+        upkeep,
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
+        disk_warning: std::sync::RwLock::new(settings.disk_warning),
+        rotation_layers: std::sync::RwLock::new(settings.rotation_layers.clone()),
+        event_retention: std::sync::RwLock::new(settings.events),
         local_names: settings.local_names,
         listener_certificates: std::sync::RwLock::new(settings.listener_certificates.clone()),
         interfaces: Interfaces::default(),
@@ -2904,6 +3062,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         underway: underway.clone(),
         runs: runs.clone(),
     };
+
+    // Issue 1258: the file systems are checked against the warning
+    // threshold now and once a minute.
+
+    let disks = tokio::spawn(watch_disks(
+        Arc::clone(&info),
+        Arc::clone(&store),
+        events.clone(),
+    ));
 
     // The metrics listener (section 11.1), on an internal address.
 
@@ -2989,7 +3156,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let (retention, retained) = mpsc::unbounded_channel();
 
-    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained).await {
+    let api = match crate::api::serve(socket.clone(), handle, api_stopped, retained, upkept).await {
         Ok(api) => api,
         Err(error) => {
             remove_pid_file(&locations);
@@ -3030,10 +3197,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         ),
     }
 
+    // Section 11.3: what each prune of the archives removes comes back
+    // here, for the event that says so.
+
+    let pruned = mpsc::unbounded_channel();
+
     let rotation = settings
         .rotation
         .clone()
-        .map(|policy| restored_rotator(policy, &store));
+        .map(|policy| restored_rotator(policy, &store).report_pruned(pruned.0.clone()));
 
     // Section 11.3: the files last seen at the logs' paths, so that a
     // rename made while the daemon was stopped is noticed at its first
@@ -3074,6 +3246,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         renames,
         rename_check: config.rename_check,
         rename_due: Instant::now(),
+        logs_prune_due: Instant::now(),
+        pruned,
+        events_due: Instant::now(),
         shutdown: settings.shutdown.clone(),
         service,
         debug_exec: settings.debug_exec,
@@ -3391,7 +3566,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.expire_sticky().await;
                 daemon.expire_retained().await;
                 daemon.rotate_logs();
+                daemon.prune_logs();
                 daemon.watch_renames();
+                daemon.remove_old_events();
                 daemon.expire_access_overrides().await;
 
                 let samples = match daemon.edge.metrics().await {
@@ -3581,6 +3758,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         scraper.abort();
     }
 
+    disks.abort();
     daemon.sinks.stop();
 
     if let Some(pages) = pages {
@@ -5185,6 +5363,7 @@ impl Daemon {
         self.error_override = settings.error_override;
         self.limits = settings.limits;
         *self.info.limits.write().expect("limits poisoned") = self.limits.clone();
+        *self.info.caps_stated.write().expect("caps poisoned") = settings.caps_stated;
         self.access_log = settings.access_log;
         self.h2c = settings.h2c;
         self.listener_limits = settings.listener_limits;
@@ -5295,6 +5474,36 @@ impl Daemon {
             report.unchanged("[daemon] keep_releases");
         }
 
+        // Issue 1202: whether the cache is pruned, read at each prune.
+
+        let pruned = std::mem::replace(
+            &mut *self.info.prune_cache.write().expect("cache poisoned"),
+            settings.prune_cache,
+        );
+
+        if pruned != settings.prune_cache {
+            report.changed("[daemon] prune_cache", "when releases are next removed");
+        } else {
+            report.unchanged("[daemon] prune_cache");
+        }
+
+        // Issue 1257: how the uv caches are bounded, read at each build
+        // and each clean.
+
+        let bounded = std::mem::replace(
+            &mut *self.info.uv_cache.write().expect("uv cache poisoned"),
+            settings.uv_cache,
+        );
+
+        if bounded != settings.uv_cache {
+            report.changed(
+                "[daemon.uv_cache]",
+                "from the next build, removal of releases and hourly check",
+            );
+        } else {
+            report.unchanged("[daemon.uv_cache]");
+        }
+
         // Issue 865: the largest source taken, read at each upload.
 
         let largest = self.info.max_source_size.swap(
@@ -5306,6 +5515,36 @@ impl Daemon {
             report.changed("[daemon] max_source_size", "at the next source stored");
         } else {
             report.unchanged("[daemon] max_source_size");
+        }
+
+        // Issue 1258: the room a file system must have left, read at
+        // each check.
+
+        let warning = std::mem::replace(
+            &mut *self.info.disk_warning.write().expect("warning poisoned"),
+            settings.disk_warning,
+        );
+
+        if warning != settings.disk_warning {
+            report.changed("[daemon] disk_warning", "at the next check");
+        } else {
+            report.unchanged("[daemon] disk_warning");
+        }
+
+        // Section 11.5: how long events are kept. The count holds from
+        // the next event recorded, the age from the next removal.
+
+        let retention = std::mem::replace(
+            &mut *self.info.event_retention.write().expect("events poisoned"),
+            settings.events,
+        );
+        self.store.set_event_max_count(settings.events.max_count);
+
+        if retention != settings.events {
+            self.events_due = Instant::now();
+            report.changed("[events] keep and max_count", "from the next event");
+        } else {
+            report.unchanged("[events] keep and max_count");
         }
 
         // Section 11.5: sinks start, stop and restart on their cursors.
@@ -5368,10 +5607,19 @@ impl Daemon {
             match (settings.rotation, self.rotation.as_mut()) {
                 (Some(policy), Some(rotator)) => rotator.set_policy(policy),
                 (Some(policy), None) => {
-                    self.rotation = Some(restored_rotator(policy, &self.store));
+                    self.rotation = Some(
+                        restored_rotator(policy, &self.store).report_pruned(self.pruned.0.clone()),
+                    );
                 }
                 (None, _) => self.rotation = None,
             }
+
+            // An age or a count that changed holds from now, for the
+            // logs that are not being written too.
+
+            self.logs_prune_due = Instant::now();
+            *self.info.rotation_layers.write().expect("logs poisoned") =
+                settings.rotation_layers.clone();
 
             report.changed(
                 "[logs] rotation",
@@ -7203,6 +7451,47 @@ impl Daemon {
             }
         }
 
+        // Issue 1258: the file systems the daemon writes to, asked at
+        // each scrape off the runtime, and left out when one does not
+        // answer in time, so a file system that hangs holds nothing up.
+
+        let asked = {
+            let info = Arc::clone(&self.info);
+            let store = Arc::clone(&self.store);
+
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    info.file_systems(&store.apps().unwrap_or_default())
+                }),
+            )
+            .await
+        };
+
+        if let Ok(Ok(systems)) = asked {
+            samples.extend(crate::filesystems::samples(&systems));
+        }
+
+        // The cgroup's figures as last read, and the node's memory
+        // budget, each where there is one.
+
+        if let Some(limits) = &*self.info.cgroup_limits.lock().expect("limits poisoned") {
+            samples.extend(crate::filesystems::cgroup_samples(limits));
+        }
+
+        let budget_memory = {
+            let defined = self.info.defined.read().expect("defined names poisoned");
+            defined.budget.budget.memory
+        };
+
+        if let Some(memory) = budget_memory {
+            samples.push(muru_edge::metrics::Sample::new(
+                "muru_budget_memory_bytes",
+                &[],
+                memory as f64,
+            ));
+        }
+
         muru_edge::metrics::render(&muru_edge::metrics::aggregate(samples))
     }
 
@@ -7259,33 +7548,54 @@ impl Daemon {
             .collect();
         remove_stale_hosts(&self.locations, &may_run);
 
-        for app in apps {
-            // A release in a running state is taken over when its host is
-            // still there and listening; otherwise it is gone with the
-            // previous daemon.
+        // A release in a running state is taken over when its host is
+        // still there and listening; otherwise it is gone with the
+        // previous daemon. Issue 1267: every application's hosts are
+        // taken over before the edge is given anything, so no snapshot
+        // holds some of the applications that served and not the rest.
+        // Until the first one the edge keeps the previous daemon's
+        // routing.
 
-            if let Ok(releases) = self.store.releases(Some(&app.name)) {
-                for release in releases.iter().filter(|release| release.state.is_running()) {
-                    if self.adopt_host(&release.app, &release.id).await {
-                        continue;
-                    }
+        for app in &apps {
+            let Ok(releases) = self.store.releases(Some(&app.name)) else {
+                continue;
+            };
 
-                    // Its record names no host that is there, so its
-                    // files are stale. Its sockets are left: a process
-                    // that could not be taken over may still hold them.
-
-                    let stale = self.locations.host_files(release.number);
-                    let _ = std::fs::remove_dir_all(stale);
-
-                    let _ = self.store.set_release_state(
-                        &release.app,
-                        &release.id,
-                        ReleaseState::Stopped,
-                        "the daemon restarted",
-                    );
+            for release in releases.iter().filter(|release| release.state.is_running()) {
+                if self.adopt_host(&release.app, &release.id).await {
+                    continue;
                 }
-            }
 
+                // Its record names no host that is there, so its
+                // files are stale. Its sockets are left: a process
+                // that could not be taken over may still hold them.
+
+                let stale = self.locations.host_files(release.number);
+                let _ = std::fs::remove_dir_all(stale);
+
+                let _ = self.store.set_release_state(
+                    &release.app,
+                    &release.id,
+                    ReleaseState::Stopped,
+                    "the daemon restarted",
+                );
+            }
+        }
+
+        // Each application whose serving release was taken over serves
+        // from the first snapshot on.
+
+        for app in &apps {
+            if let Some(current) = &app.current
+                && self
+                    .running
+                    .contains_key(&(app.name.clone(), current.clone()))
+            {
+                self.serving.insert(app.name.clone(), current.clone());
+            }
+        }
+
+        for app in apps {
             let Some(current) = app.current.clone() else {
                 continue;
             };
@@ -17586,6 +17896,36 @@ impl Daemon {
         }
     }
 
+    /// Section 11.5: once a minute, remove the events older than
+    /// `[events] keep`, oldest first. The newest event stays, and so
+    /// does what a sink of the file has yet to deliver, which `[events]
+    /// max_count` alone bounds, as each event is recorded.
+    fn remove_old_events(&mut self) {
+        /// How often events past the age kept are removed.
+        const EVERY: Duration = Duration::from_secs(60);
+
+        let now = Instant::now();
+
+        if now < self.events_due {
+            return;
+        }
+
+        self.events_due = now + EVERY;
+        let keep = self
+            .info
+            .event_retention
+            .read()
+            .expect("events poisoned")
+            .keep;
+        let cutoff = now_unix_ms().saturating_sub(keep.as_millis() as u64);
+
+        match self.store.remove_events_before(cutoff, &self.sinks.names()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "removed events past the age kept"),
+            Err(error) => tracing::warn!(%error, "removing events past the age kept failed"),
+        }
+    }
+
     /// Section 11.3: rotate the log files that are due, by size or by the
     /// clock, then have every writer reopen its file by name.
     fn rotate_logs(&mut self) {
@@ -17629,6 +17969,58 @@ impl Daemon {
         }
 
         self.after_rotation(&rotated);
+    }
+
+    /// Section 11.3: when the daemon starts and once an hour, remove
+    /// the archives of every log that the policy no longer keeps, by
+    /// count or by age, since a log nothing writes to is not rotated
+    /// and its archives must still age out; and say what this and the
+    /// prunes after each rotation removed, in one `logs.pruned` event
+    /// with the bytes given back.
+    fn prune_logs(&mut self) {
+        /// How often every log's archives are held to the policy.
+        const EVERY: Duration = Duration::from_secs(3600);
+
+        let Some(policy) = self
+            .rotation
+            .as_ref()
+            .map(|rotator| rotator.policy().clone())
+        else {
+            return;
+        };
+
+        let now = Instant::now();
+
+        if now >= self.logs_prune_due {
+            self.logs_prune_due = now + EVERY;
+            let directory = self.locations.logs.path.clone();
+            let pruned = self.pruned.0.clone();
+            let policy = policy.clone();
+
+            tokio::task::spawn_blocking(move || {
+                let removed =
+                    crate::rotation::prune_all(&directory, &policy, std::time::SystemTime::now());
+
+                if !removed.is_empty() {
+                    let _ = pruned.send(removed);
+                }
+            });
+        }
+
+        let mut removed = Vec::new();
+
+        while let Ok(files) = self.pruned.1.try_recv() {
+            removed.extend(files);
+        }
+
+        if !removed.is_empty() {
+            self.events.emit(
+                "logs.pruned",
+                "logs",
+                "info",
+                &crate::rotation::pruned_message(&removed, &policy),
+            );
+        }
     }
 
     /// Have the writers reopen what was rotated, and say so.
