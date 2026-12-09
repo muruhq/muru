@@ -640,12 +640,22 @@ starts again. The daemon records the `access_log.changed` and
 
 The daemon rotates its log files itself: the access log and the files
 virtual hosts name for their own records, the edge's own log, each
-release's log and, when it was started in the background, its own. A file is rotated when the period changes (daily, at midnight UTC,
-by default) or when it reaches `size`, if one is set: the daemon renames
-it with a timestamp (`access.log.20261025-000000`), has every writer open
-its file again by name, compresses the archive in the background
-(`.zst` by default) and keeps the newest `keep` archives. A
-`logs.rotated` event names what was rotated.
+release's log and, when it was started in the background, its own. A
+file is rotated when the period changes (daily, at midnight UTC, by
+default) or when it reaches `size`, if one is set: the daemon renames
+it, has every writer open its file again by name, compresses the archive
+in the background (`.zst` by default) and keeps the newest `keep`
+archives. A `logs.rotated` event names what was rotated.
+
+An archive's name is the log's with the UTC time of the rotation, as
+`access.log.20261025-000000`, and `.zst` or `.gz` once it is compressed.
+A rotation in a second that already has an archive of the log takes the
+next second's time. The names are the same whether the size, the clock
+or `muructl logs rotate` rotated the file, and are not configurable.
+
+`keep` counts every archive of a log, whatever rotated it. With `size`
+set, a busy day can make several archives, so the archives kept can
+cover fewer days than `keep` is.
 
 The daemon records the period each file was last seen in, in its state
 store, and compares against that record whenever it checks the file, so

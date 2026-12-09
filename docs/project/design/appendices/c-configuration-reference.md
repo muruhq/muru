@@ -23,7 +23,8 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | `[dashboard]` | daemon file | the loopback address the dashboard and JSON gateway are served on (`listen`), none by default |
 | `[overlay_webhook]` | daemon file | the address of the overlays' signed webhook (`listen`) and its key (`secret` or `secret_file`), none by default |
 | `[limits]` | global, host, application, route | the caps on a request's limits and timeouts, and the node's connection limits |
-| `[logging.access]`, `[logging.apps]`, `[logging.python]` | global, application, release | sinks, formats, rotation, Python defaults |
+| `[logging.python]` | daemon file, application, release | Python logging defaults |
+| `[logs]` | daemon file | log rotation for the node, the access log, the log relays' queues |
 | `[shutdown]` | daemon file | what SIGTERM means (`on_sigterm`), the delay the edge keeps accepting for and the budget the whole shutdown fits (section 13.3) |
 | `[[events.sink]]` | daemon file | event sinks |
 | `[host.NAME]` | application files | virtual hosts |
@@ -112,7 +113,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | schedules (name, start and end or cron and duration, timezone, group, min_workers, max_workers, warm_up, scale_in, freeze_deploys) | application, group | none | 7.5 |
 | wsgi_multiprocess, wsgi_multithread | release | auto | 6.5 |
 | logging.python level, format, request_id, capture_warnings, loggers, warnings | global (the daemon's `[logging.python]`, read when a host starts), application, release, merged key by key with `loggers` by name and `warnings` added, the more specific layer's last | WARNING (Python default), standard, false, false, none, none | 11.4 |
-| rotate (size, every, keep, compress, naming), reopen_on_rename | log sinks | daily, 14, zstd, built-in; reopen_on_rename true (checked every 5 s and at start, under the daemon) | 11.3 |
+| rotate, size, every, keep, compress, reopen_on_rename (rotation of every log the node writes; an archive is named `NAME.YYYYMMDD-HHMMSS`, UTC, with `.zst` or `.gz`) | `[logs]` | rotate built-in (or external), size unset, every daily, keep 14 archives a log, compress zstd; reopen_on_rename true (checked every 5 s and at start, under the daemon) | 11.3 |
 | on_overflow, output_queue (every release's log relay, a managed server instance's too) | `[logs]` | drop_oldest, 1MB | 11.3 |
 | readiness, liveness (path, timeout, expect, required, interval, failures), checks | mount, release | none (built-in signals only) | 9.11 |
 | compression (enabled, encodings, min_size, types, level) | global, host, requests rule, route | enabled, br zstd gzip, 1KB, text and JSON types, default | 4.17 |
