@@ -2215,6 +2215,13 @@ impl StartContext {
                 .map_err(|error| format!("opening {}: {error}", log_path.display()))?;
             let mut command = build.command(&uv, &isolation);
 
+            // Issue 1268: an environment's files are hard links into the
+            // cache wherever uv would clone or copy them by default, so
+            // a file both hold takes its space once and a link count
+            // says what only the cache holds (section 8.2).
+
+            command.env("UV_LINK_MODE", "hardlink");
+
             // The build runs as the release's user, so it has that user's
             // home too and not the daemon's (section 8.7).
 
