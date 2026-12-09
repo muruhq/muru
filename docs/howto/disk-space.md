@@ -43,9 +43,9 @@ and `low`. The admin API gives the same on `GetStatus`, and the
 [metrics](metrics.md#what-is-reported) carry them as
 `muru_filesystem_size_bytes`, `muru_filesystem_avail_bytes`,
 `muru_filesystem_inodes` and `muru_filesystem_inodes_avail`. A
-development run and `muructl serve` list theirs in `muructl status`: the
-run directory, a run's files as `state`, the upload spool and the data
-directory.
+development run and `muructl serve` list theirs in `muructl status`, and
+carry them in their metrics: the run directory, a run's files as
+`state`, the upload spool and the data directory.
 
 ### A warning before one fills
 

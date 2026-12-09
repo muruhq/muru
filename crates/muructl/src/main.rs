@@ -6087,9 +6087,36 @@ async fn run_with(
     // application loads, the startup and readiness probes failing until
     // it is served.
 
+    // Section 4.11 (issue 1151): where the edge stores the uploads a
+    // rule of the project has it receive. A serve spools in its run
+    // directory. A development run spools beside its hosts' regular
+    // files, in the user state location, which is on disk where its
+    // sockets' directory may be held in memory.
+
+    let spool_dir = match &serve {
+        Some(mode) => mode.run_dir.join("spool"),
+        None => files_dir.join("spool"),
+    };
+
+    // Section 11.1 (issue 1261): what the metrics say of the file
+    // systems the run writes to and, under serve, of the cgroup, from
+    // the limits the memory check keeps. One value for the admin
+    // socket, the serve's admin port and the dashboard.
+
+    let system = run_admin::SystemSamples::new(
+        status_dirs(
+            &run_dir,
+            serve.is_none().then_some(files_dir.as_path()),
+            &spool_dir,
+            resolved.places.data.as_ref(),
+        ),
+        serve_limits::SharedReport::default(),
+    );
+
     let health = match &serve {
         Some(mode) => {
-            let health = serve_admin::Health::new(mode.min_ready, mode.admin_status);
+            let health =
+                serve_admin::Health::new(mode.min_ready, mode.admin_status, Arc::clone(&system));
 
             if let Some(address) = mode.admin_listen {
                 let bound = serve_admin::listen(address, std::sync::Arc::clone(&health)).await?;
@@ -6219,17 +6246,6 @@ async fn run_with(
         (Some(mode), _) => mode.trust.clone(),
         (None, Some(_)) => muru_edge::proxy::Trust::detour(),
         (None, None) => muru_edge::proxy::Trust::loopback(),
-    };
-
-    // Section 4.11 (issue 1151): where the edge stores the uploads a
-    // rule of the project has it receive. A serve spools in its run
-    // directory. A development run spools beside its hosts' regular
-    // files, in the user state location, which is on disk where its
-    // sockets' directory may be held in memory.
-
-    let spool_dir = match &serve {
-        Some(mode) => mode.run_dir.join("spool"),
-        None => files_dir.join("spool"),
     };
 
     let spool_quota = match &serve {
@@ -6548,6 +6564,7 @@ async fn run_with(
                 .collect()
         },
         Arc::clone(&release_number),
+        system.limits(),
     );
     run_processes.host(current.pid(), current.relay_pid());
 
@@ -6683,6 +6700,7 @@ async fn run_with(
                 pools: edge.pools(),
                 connections: edge.connections(),
                 access_log: edge.access_log(),
+                system: Arc::clone(&system),
                 logs: logs.clone(),
                 processes: Arc::clone(&run_processes),
                 recorder: recorder.clone(),
@@ -6833,12 +6851,7 @@ async fn run_with(
             named: resolved.listing(),
             spool: Some(spool_dir.clone()),
             caps: status_caps(&args, &resolved, serve.is_some()),
-            dirs: status_dirs(
-                &run_dir,
-                serve.is_none().then_some(files_dir.as_path()),
-                &spool_dir,
-                resolved.places.data.as_ref(),
-            ),
+            system: Arc::clone(&system),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {
