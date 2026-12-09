@@ -910,6 +910,35 @@ impl Shared {
         true
     }
 
+    /// Tell the edge that a debugger holds the request a thread serves
+    /// at a breakpoint (section 5.5), so the edge stops its deadline's
+    /// clock. Returns the request's id, for letting it go, or none when
+    /// the thread serves no request of its own, as on the event loop.
+    pub fn hold_thread(&self, thread: u64) -> Option<String> {
+        let active = self.active.lock().expect("active requests poisoned");
+        let info = active.values().find(|info| info.thread == Some(thread))?;
+
+        if let Some(outgoing) = &info.outgoing {
+            let _ = outgoing.try_send(crate::wsgi::Outgoing::Hold { held: true });
+        }
+
+        Some(info.request_id.clone())
+    }
+
+    /// Tell the edge that the debugger has let the request go, when it
+    /// is still in flight: its deadline's clock runs again.
+    pub fn release_request(&self, request_id: &str) {
+        let active = self.active.lock().expect("active requests poisoned");
+
+        if let Some(outgoing) = active
+            .values()
+            .find(|info| info.request_id == request_id)
+            .and_then(|info| info.outgoing.as_ref())
+        {
+            let _ = outgoing.try_send(crate::wsgi::Outgoing::Hold { held: false });
+        }
+    }
+
     /// Interrupt every request past the soft timeout that has not been
     /// interrupted yet (section 7.6): a WSGI request gets the timeout
     /// exception injected into its thread and its bridge waits woken, an

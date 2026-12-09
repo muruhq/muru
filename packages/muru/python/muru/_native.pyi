@@ -100,6 +100,12 @@ def requests() -> list[dict[str, Any]]:
 def suspend_timeouts() -> bool:
     """Take the calling thread's request out of the timeouts while a debugger holds it."""
 
+def hold_request() -> str | None:
+    """Tell the edge a debugger holds the calling thread's request, and return its id."""
+
+def release_request(request_id: str) -> None:
+    """Tell the edge the debugger has let go of the request `hold_request` named."""
+
 def loop_beat() -> None:
     """Tell the loop stall watchdog that the event loop has run."""
 

@@ -135,7 +135,7 @@ Every worker has a control connection to its host, and the host to the daemon, s
 **Stepping in.**
 
 - `muructl debug attach`: a pdb session in a worker, carried as a byte stream over the admin API. The worker is drained and pinned while the session lasts, its timeouts are suspended, the thread being debugged stays off the pool, and a maximum session length ends a forgotten session. With `--dap` the same tunnel carries the Debug Adapter Protocol for debugpy, so an IDE attaches through muructl rather than through a port.
-- `breakpoint()` in application code: the runtime library's breakpoint hook waits for a `muructl debug attach`, raising an event that names the worker, file and line, and gives up after a timeout. Outside Muru the hook does nothing special, so the call is safe to leave in.
+- `breakpoint()` in application code: the runtime library's breakpoint hook waits for a `muructl debug attach`, raising an event that names the worker, file and line, and gives up after a timeout. A request with a thread of its own is taken out of the soft and hard timeouts and held at the edge, whose clock for the request deadline stops until the wait ends with nobody attached or the session that took it ends (`_native.hold_request` and `release_request`, section 5.5, ADR 0135), so a session longer than the deadline still answers its request; for a request on the event loop the event's line says that its timeouts and deadline still run. Outside Muru the hook does nothing special, so the call is safe to leave in.
 - `muructl debug exec -- CODE`: run a snippet in a worker and return its output. Admin role, audited, and off in production unless enabled.
 
 **State and configuration.**

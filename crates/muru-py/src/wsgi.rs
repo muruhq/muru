@@ -111,6 +111,13 @@ pub enum Outgoing {
         /// Handed to the event loop rather than to the thread pool.
         to_loop: bool,
     },
+    /// A debugger holds the request at a breakpoint, or has let it go
+    /// (section 5.5): the edge is told with a HOLD frame, while nothing
+    /// of the response has gone out, and stops the deadline's clock.
+    Hold {
+        /// Held now, rather than let go.
+        held: bool,
+    },
     /// The request is over: the application returned and its iterable was
     /// closed. Sent explicitly, because the `start_response` object that
     /// also holds a sender can outlive the request when a framework keeps

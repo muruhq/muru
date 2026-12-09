@@ -16,8 +16,8 @@ service Worker {
 }
 
 // Payload of a HELLO frame, exchanged once per connection in both directions
-// (section 5.2). The worker fills in every field; the edge sends only the
-// version.
+// (section 5.2). The worker fills in every field but holds; the edge sends
+// only the version and holds.
 message Hello {
   string protocol_version = 1;
   string worker_type = 2;           // wsgi or asgi: the side the default mount runs on
@@ -31,6 +31,7 @@ message Hello {
   repeated string websocket_mounts = 10; // the named mounts that accept websocket scopes (section 6.14)
   uint32 worker = 11;               // its index within its group, which the edge names it by in the access log and its reports
   bool records = 12;                // sends a RECORD frame after a response whose head asked for one (section 11.7)
+  bool holds = 13;                  // from the edge: it takes HOLD frames, so a worker sends none to an edge that does not say so (section 5.5)
 }
 
 // A named mount (section 6.7): the side it runs on, whose count its
@@ -378,6 +379,14 @@ message Detach {
     TARGET_THREADS = 1;             // now on an application thread: slots
   }
   Target target = 1;
+}
+
+// Payload of a HOLD frame, worker to edge, sent before the response head:
+// a debugger holds the request at a breakpoint, or has let it go, so the
+// edge stops the request deadline's clock for as long as it is held
+// (section 5.5, issue 1276).
+message Hold {
+  bool held = 1;                    // held now; false once the debugger has let it go
 }
 
 message StatusRequest {}

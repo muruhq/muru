@@ -1140,6 +1140,9 @@ impl Signals {
     }
 }
 
+/// Whether the edge takes HOLD frames, as its HELLO said (section 5.5).
+static EDGE_HOLDS: AtomicBool = AtomicBool::new(false);
+
 async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::with_capacity(32 * 1024, FdReader::new(read_half));
@@ -1154,6 +1157,11 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
             if !same_major(&hello.protocol_version) {
                 return;
             }
+
+            // Section 5.5: an edge that takes HOLD frames says so, and
+            // every connection is the one edge's.
+
+            EDGE_HOLDS.store(hello.holds, Ordering::Relaxed);
         }
         _ => return,
     }
@@ -1170,6 +1178,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         .as_ref()
         .is_some_and(|asgi| asgi.runner.is_some());
     let hello = pb::Hello {
+        holds: false,
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         worker_type: if default_is_asgi { "asgi" } else { "wsgi" }.to_owned(),
         slots: if shared.uses_threads() {
@@ -1493,22 +1502,31 @@ async fn handle_request(
     let mut first: Option<Outgoing> = None;
 
     if websocket {
-        match out_rx.recv().await {
-            Some(Outgoing::Handoff { .. }) => {
-                let channel = slot.channel().expect("a handoff sets the channel first");
-                write_detach(writer, true).await?;
-                return handle_websocket(
-                    reader,
-                    writer,
-                    Output::Open(None, out_rx),
-                    shared,
-                    channel,
-                    &done,
-                    request_id,
-                )
-                .await;
+        loop {
+            match out_rx.recv().await {
+                Some(Outgoing::Handoff { .. }) => {
+                    let channel = slot.channel().expect("a handoff sets the channel first");
+                    write_detach(writer, true).await?;
+                    return handle_websocket(
+                        reader,
+                        writer,
+                        Output::Open(None, out_rx),
+                        shared,
+                        channel,
+                        &done,
+                        request_id,
+                    )
+                    .await;
+                }
+
+                // A breakpoint before the handoff or the response: the
+                // edge is told, and the wait for either goes on.
+                Some(Outgoing::Hold { held }) => write_hold(writer, held).await?,
+                other => {
+                    first = other;
+                    break;
+                }
             }
-            other => first = other,
         }
     }
 
@@ -2536,6 +2554,15 @@ async fn write_response_after(
             }
             Some(Some(Outgoing::Finished)) => unreachable!("mapped to the end of output above"),
             Some(Some(Outgoing::Handoff { .. })) => unreachable!("written above"),
+            Some(Some(Outgoing::Hold { held })) => {
+                // Section 5.5: the deadline the edge stops bounds its
+                // wait for the head, so once the head has gone, or the
+                // edge does not take the frame, nothing is said.
+
+                if !head_written && !ended && !upgraded {
+                    write_hold(writer, held).await?;
+                }
+            }
             Some(Some(Outgoing::Continue)) => {
                 // The application is reading the body. The edge may pass
                 // that on as 100 Continue (section 5.5); after the response
@@ -2607,7 +2634,17 @@ async fn write_response_after(
     }
 }
 
-/// End a WebSocket from the worker's side (section 5.6).
+/// Tell the edge a debugger holds the request at a breakpoint, or has
+/// let it go (section 5.5), when the edge said it takes the frame.
+async fn write_hold(writer: &mut Writer, held: bool) -> io::Result<()> {
+    if !EDGE_HOLDS.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let hold = pb::Hold { held }.encode_to_vec();
+    frame::write(writer, kind::HOLD, 0, hold.into()).await
+}
+
 /// Tell the edge a request moved to the event loop, or to the thread
 /// pool (section 6.14).
 async fn write_detach(writer: &mut Writer, to_loop: bool) -> io::Result<()> {
