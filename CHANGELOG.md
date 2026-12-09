@@ -9,6 +9,33 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a44 (2026-12-09)
+
+### Added
+
+- Added `[daemon] prune_cache` to the daemon's file: with it the daemon removes the runtime libraries of other versions of Muru and the downloaded Pythons that no release uses, as `muructl cache prune daemon` does, when it starts as another version than the daemon that last ran and after releases are removed. A prune that removed something is a `cache.pruned` event with the space given back and why it ran, which a prune by hand through the daemon raises too, and one that fails is a `cache.prune_failed` warning. `muructl deployment show --effective` lists the setting. ([#1202](https://github.com/muruhq/muru/issues/1202))
+- Added the caps in force on what an application may ask for a request to the admin API and `muructl`: `GetStatus` and `muructl status` give the node's, each from the daemon's `[limits]` or built-in, and `GetApp`, `PlanDeploy`, `muructl app show` and `muructl deploy --dry-run` give an application's as `caps_in_force`, with the virtual hosts' and routes' that reach it. ([#1255](https://github.com/muruhq/muru/issues/1255))
+- Added the `[daemon.uv_cache]` table to the daemon's file, which keeps the uv caches the daemon builds with within bounds. `mode = "prune"` cleans, after releases are removed, the packages no kept release was built with, `mode = "per-build"` gives each build a cache that goes when it ends, and `max_size` and `max_age` clean a whole cache by what only it holds and by the time since its last whole clean. A cache is never cleaned while a build uses it, and a clean that gave space back is a `cache.pruned` event. `muructl cache prune daemon --uv` and `--uv=all` clean by hand through the daemon, `muructl cache list` shows how much of each uv cache only the cache holds, and `muructl deployment show --effective` lists the settings. ([#1257](https://github.com/muruhq/muru/issues/1257))
+- Added the file systems the daemon's directories are on to `GetStatus` and `muructl status`, each once with its size, room and inodes, and to the metrics as `muru_filesystem_*`, with the cgroup's figures as `muru_cgroup_*` and the node's memory budget as `muru_budget_memory_bytes`. `[daemon] disk_warning`, 10% unless set, is the room a file system must have left: the daemon raises `disk.low` when one goes under it and `disk.recovered` when it has room again, and `muructl doctor` warns of one. ([#1258](https://github.com/muruhq/muru/issues/1258))
+- Added `[logs] max_age` to the daemon's file: built-in rotation removes an archive older than it, beside the count `keep` holds each log to, after each rotation, when the daemon starts and once an hour. With `max_age` alone there is no limit by count. What the daemon removes is a `logs.pruned` event with the bytes given back, and `muructl deployment show --effective` lists the rotation settings in force. ([#1260](https://github.com/muruhq/muru/issues/1260))
+- Added the file system families (`muru_filesystem_*`) to the metrics of `muructl serve` and of a development run, for the directories their status lists, and the cgroup families (`muru_cgroup_*`) to a serve's in a cgroup v2. A serve's `/metrics` gives them from the moment its admin port answers, before the application is served. ([#1261](https://github.com/muruhq/muru/issues/1261))
+
+### Changed
+
+- `[logs] rotate = "external"` now refuses `size`, `every`, `keep`, `max_age` and `compress` in the same table, which it used to ignore, since whatever rotates the files decides them. ([#1260](https://github.com/muruhq/muru/issues/1260))
+- Changed the caps on a request in a `muructl serve`'s status to name what set each (`--max-body-size`, `MURU_SERVE_TIMEOUT`, `[serve.limits]` with its file) in place of `the serve's settings`, each of the four request timeouts by the layer that gave it. `muructl serve --print-config` names the same in its line of caps. ([#1262](https://github.com/muruhq/muru/issues/1262))
+
+### Fixed
+
+- Events are now kept by age, 7 days unless `[events] keep` in the daemon's file says otherwise, with `[events] max_count`, 100,000 by default, as a cap, in place of the newest 10,000. A webhook sink that is behind holds back removal by age, and one further behind than `max_count` records an `events.sink.lost` warning with the events it skipped. `muructl events --after N`, `ListEvents` and `WatchEvents` say when events after N are no longer kept, `muructl deployment show --effective` lists both settings, and `muructl doctor store` reports how many events are kept and the oldest. ([#1256](https://github.com/muruhq/muru/issues/1256))
+- A daemon that starts and takes over the applications a previous one left serving now takes over every application's hosts before it gives the edge any routing. It used to send the edge routing after each application, so that for a moment the edge had only some of them, and where no hosts were declared it sent every request to the one application it had. ([#1267](https://github.com/muruhq/muru/issues/1267))
+- The daemon now builds environments with `UV_LINK_MODE=hardlink`, so an environment's files are hard links into the daemon's uv cache on macOS too, where uv cloned them. A file both hold takes its space once, and `muructl cache list` shows it as shared with environments. ([#1268](https://github.com/muruhq/muru/issues/1268))
+
+### Documentation
+
+- The logging guide says how a rotated log's archive is named, the log's name with the UTC time of the rotation and `.zst` or `.gz`, and that `keep` counts every archive of a log whatever rotated it. ([#1259](https://github.com/muruhq/muru/issues/1259))
+
+
 ## 0.1.0a43 (2026-12-08)
 
 ### Added
