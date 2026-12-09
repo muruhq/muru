@@ -241,11 +241,12 @@ muru: blog: deployment blog (automatic: the application's name)
 ```
 
 A second checkout of a project names the same application, so a deploy
-from it makes the next release of that application, and says so:
+from it makes the next release of that application:
 
 ```console
 $ cd ~/work/shop-feature && muructl deploy
-muru: warning: shop's serving release r7 came from /Users/you/work/shop; this deploy is from /Users/you/work/shop-feature, and makes a release of the same application
+muru: shop: deployment shop (kept)
+muru: release shop@r8 is ready and serving
 ```
 
 To run the second copy beside the first, give it a name of its own,

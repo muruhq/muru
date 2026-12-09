@@ -7985,7 +7985,6 @@ fn request_from(app: &str, table: &ReleaseTable, source: &str) -> pb::DeployRequ
         app: app.to_owned(),
         source: source.to_owned(),
         planned_source: String::new(),
-        packed_from: String::new(),
         stored_source: table
             .source
             .as_ref()

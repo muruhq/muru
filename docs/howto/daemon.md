@@ -451,17 +451,17 @@ under another `deployment` key takes it, and the plan notes the move.
 
 The application's name is what it is on the node, whichever directory
 it is deployed from. A deploy from another directory than the serving
-release's makes a release of the same application, and warns:
+release's, such as the next of a directory per release or a second
+checkout, makes the next release of the same application:
 
 ```console
 $ cd ~/work/shop-feature && muructl deploy
-muru: warning: shop's serving release r7 came from /home/dev/work/shop; this deploy is from /home/dev/work/shop-feature, and makes a release of the same application
 muru: shop: deployment shop (kept)
+muru: release shop@r8 is ready and serving
 ```
 
-`deploy --dry-run` prints the same warning. For a snapshot, the
-directory compared is the one the source was packed from. To run the
-second checkout beside the first, give it a name of its own: `muructl
+To run the second checkout beside the first, give it a name of its
+own: `muructl
 deploy shop-feature`, or `app = "shop-feature"` in that checkout's
 `[tool.muru]`.
 

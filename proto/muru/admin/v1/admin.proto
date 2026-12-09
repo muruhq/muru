@@ -1050,7 +1050,8 @@ message DeployRequest {
   string deploy_file_path = 70;             // where that file is, for messages and as the layer of what it sets
   string stored_source = 71;                // the digest of a source the daemon holds for the application, as StoreSource answered it, in place of source (issue 865)
   string planned_source = 72;               // PlanDeploy alone: the digest of the archive source would be packed into, for the plan of a deploy that would store it first (issue 1206); the plan is made from the directory and names the stored source's directory where the release would have it
-  string packed_from = 73;                  // with stored_source or planned_source: the directory the source was packed from, which a deploy compares with the serving release's (issue 1223)
+  reserved 73;                              // was packed_from: a deploy no longer compares its directory with the serving release's (issue 1279)
+  reserved "packed_from";
 }
 
 // The restart table of an http release: when an instance that exited is
@@ -1102,7 +1103,7 @@ message DeployPlan {
   string deployment = 25;           // the deployment the application would belong to (issue 1223)
   string deployment_origin = 26;    // how it was chosen, as a phrase: the file's key, automatic, or kept from the application's owner
   repeated string notes = 27;       // what else the deploy would do: the application moving out of the deployment default
-  repeated string warnings = 28;    // what the deploy would warn of: a serving release that came from another directory
+  repeated string warnings = 28;    // what the deploy would warn of: a client class a group or a rule names that nothing defines
   repeated RequestCap caps_in_force = 29; // the caps in force on what the release may ask for a request, as GetApp gives them, the node's alone for an application not yet created; given whether or not anything is lowered (issue 1255)
 }
 
@@ -1551,7 +1552,7 @@ message Release {
   string deployment = 54;           // from a deploy: the deployment the application belongs to (issue 1223)
   string deployment_origin = 55;    // from a deploy: how it was chosen, as a phrase
   repeated string deploy_notes = 56; // from a deploy: what else it did, the application moving out of the deployment default
-  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a serving release that came from another directory
+  repeated string deploy_warnings = 57; // from a deploy: what it warns of, a client class a group or a rule names that nothing defines
   repeated string client_classes = 58; // the application's own client classes that apply to the release's requests now, in the order they are tried, each as "NAME (where it is defined)"
   repeated string secrets = 59;     // each secret the release names, the variables that take it and the store and key it is bound to, as "secret db_password (DB_PASSWORD): vault:shop/db_password ([app.shop.secrets])"; never the value
   string revision_note = 60;        // set when its templates name ${app:revision} and its metadata records no commit, so the reference is empty: what says so (issue 1246)

@@ -4726,8 +4726,8 @@ struct Placing {
     phrase: String,
     /// What else happens: the application moving out of `default`.
     notes: Vec<String>,
-    /// What the deploy warns of: a serving release from another
-    /// directory.
+    /// What the deploy warns of: a class a group or a rule names that
+    /// nothing defines.
     warnings: Vec<String>,
 }
 
@@ -5014,52 +5014,12 @@ impl Service {
             ));
         }
 
-        // The directory the source was read or packed from, for this
-        // deploy and for the release that serves: a snapshot is compared
-        // by where it came from, not where it is stored.
-
-        let packed_from = |digest: &str| {
-            self.sources()
-                .ok()
-                .and_then(|sources| sources.held(app, digest))
-                .map(|held| held.record.packed_from)
-                .unwrap_or_default()
-        };
-
-        let here = if !request.packed_from.is_empty() {
-            request.packed_from.clone()
-        } else if !request.source.is_empty() {
-            request.source.clone()
-        } else {
-            packed_from(&request.stored_source)
-        };
-
-        let serving = record
-            .and_then(|record| record.current)
-            .and_then(|id| store.release(app, &id).ok());
-        let mut warnings = Vec::new();
-
-        if let Some(serving) = serving {
-            let there = match &serving.spec.stored {
-                Some(digest) => packed_from(digest),
-                None => serving.spec.source.display().to_string(),
-            };
-
-            if !here.is_empty() && !there.is_empty() && here != there {
-                warnings.push(format!(
-                    "{app}'s serving release {} came from {there}; this deploy is from {here}, \
-                     and makes a release of the same application",
-                    serving.id
-                ));
-            }
-        }
-
         Placing {
             name,
             origin,
             phrase,
             notes,
-            warnings,
+            warnings: Vec::new(),
         }
     }
 

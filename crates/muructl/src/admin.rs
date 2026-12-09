@@ -6730,7 +6730,6 @@ impl ReleaseArgs {
     /// gives them.
     pub(crate) fn request(self, app: &str, source: &str, python: String) -> pb::DeployRequest {
         pb::DeployRequest {
-            packed_from: String::new(),
             deploy_file: String::new(),
             deploy_file_path: String::new(),
             metadata: std::collections::BTreeMap::new(),
@@ -6984,7 +6983,6 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         if let Some(snapshot) = &snapshot {
             request.planned_source = snapshot.packed.digest.clone();
-            request.packed_from = source.display().to_string();
         }
 
         let mut plan = client
@@ -7045,7 +7043,6 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         request.source = String::new();
         request.stored_source = stored.digest;
-        request.packed_from = source.display().to_string();
     }
 
     let release = client.deploy(request).await.map_err(explain)?.into_inner();

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0128 and ADR 0132
 date: 2026-12-07
 ---
 
@@ -376,3 +376,9 @@ replaced as plain text, is superseded by
 [ADR 0128](0128-the-key-of-the-secret-default-is-a-template.md): the key
 is a template of `${app:name}` and `${secret:name}`. The default
 itself, where it is set and what it binds, stands.
+
+The last clause of principle 9, that a deploy from another directory
+than the serving release's says so, is superseded by
+[ADR 0132](0132-a-deploy-does-not-compare-its-directory-with-the-serving-releases.md):
+a deploy does not compare directories. The rest of the principle
+stands.
