@@ -183,27 +183,33 @@ def test_logs_are_rotated_by_size_compressed_and_pruned(tmp_path: Path) -> None:
             describe=state,
         )
 
-        # Only the newest archives are kept.
-
-        def pruned() -> bool:
-            for _ in range(60):
-                daemon.get("/catalogue")
-
-            kept = [path for path in archives(logs, "access.log") if path.suffix == ".gz"]
-            return len(kept) >= 2 and len(archives(logs, "access.log")) <= 3
-
-        wait_for(pruned, "the archives to be pruned", timeout=60, describe=state)
-        time.sleep(1.0)
-        assert len([p for p in archives(logs, "access.log") if p.suffix == ".gz"]) <= 2
-
-        # What went is an event, with the bytes given back.
+        # The requests go on until a third rotation passes keep = 2 and the
+        # oldest archive is pruned, which is an event with the bytes given
+        # back. Two archives alone are within keep, so their count says
+        # nothing about a prune: the event is what is waited for.
 
         def said() -> list[str]:
             events = daemon.muructl("events", "--lines", "1000").stdout
             return [line for line in events.splitlines() if " logs.pruned " in line]
 
-        wait_for(lambda: bool(said()), "the prune to be an event", describe=state)
+        def pruned() -> bool:
+            for _ in range(60):
+                daemon.get("/catalogue")
+
+            return bool(said())
+
+        wait_for(pruned, "the archives to be pruned", timeout=60, describe=state)
         assert all("beyond keep = 2" in line and ", freeing " in line for line in said())
+
+        # With the requests stopped, only the newest archives are kept: a
+        # rotation compresses its archive before it prunes, so a third can
+        # be there for a moment.
+
+        wait_for(
+            lambda: len([p for p in archives(logs, "access.log") if p.suffix == ".gz"]) <= 2,
+            "two compressed archives",
+            describe=state,
+        )
     finally:
         daemon.stop()
 

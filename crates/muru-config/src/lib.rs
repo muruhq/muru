@@ -2808,6 +2808,21 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every release is kept"))]
     pub keep_releases: Option<u32>,
+    /// Whether the daemon removes from its cache the runtime libraries
+    /// of other versions of Muru and the downloaded Pythons that no
+    /// release uses, as `muructl cache prune daemon` does. It does so
+    /// when it starts as another version of Muru than the daemon that
+    /// last ran on its state directory, and after releases are
+    /// removed. What a release uses is never removed. A prune that
+    /// removes something raises the event `cache.pruned`, and one that
+    /// fails `cache.prune_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = false))]
+    pub prune_cache: Option<bool>,
+    /// How the uv caches the daemon builds environments with are kept
+    /// within bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_cache: Option<UvCache>,
     /// The largest source archive the daemon stores, and the most one
     /// may unpack to, as a size such as `500MB` or `2GB`. A source
     /// larger than this is refused as it arrives.
@@ -2834,6 +2849,68 @@ pub struct Daemon {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "10%"))]
     pub disk_warning: Option<String>,
+}
+
+/// The `[daemon.uv_cache]` table of the daemon's file (section 8.2): how
+/// the uv caches the daemon builds environments with, one for each user
+/// releases run as, are kept within bounds. A cache is never cleaned
+/// while a build uses it. A clean that gave space back raises the event
+/// `cache.pruned`, and one that fails `cache.prune_failed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UvCache {
+    /// What happens to a cache between builds. `keep`: it persists, and
+    /// only `max_size` and `max_age` clean it. `prune`: after releases
+    /// are removed, each package that a removed release was built with,
+    /// at a version no release still kept on the cache was built with,
+    /// is cleaned from it with `uv cache clean`, and then `uv cache
+    /// prune` is run. `per-build`: each build has a cache of its own,
+    /// removed when the build ends, so every build downloads
+    /// everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "keep"))]
+    pub mode: Option<UvCacheMode>,
+    /// Clean a whole cache when the files only it holds, those no
+    /// environment shares through a hard link, come to more than this,
+    /// as a size such as `1GB`. The daemon checks after each build and
+    /// after releases are removed. Refused with `per-build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "no limit"))]
+    pub max_size: Option<String>,
+    /// Clean a whole cache when it was last cleaned whole longer ago
+    /// than this, as a duration such as `30d`. A cache never cleaned
+    /// counts from when the daemon first has the setting. The daemon
+    /// checks when it starts and once an hour. Refused with
+    /// `per-build`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "no limit"))]
+    pub max_age: Option<String>,
+}
+
+/// What happens to a uv cache of the daemon's between builds: the
+/// `mode` of `[daemon.uv_cache]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum UvCacheMode {
+    /// The cache persists.
+    #[default]
+    Keep,
+    /// Packages no kept release was built with are cleaned after
+    /// releases are removed.
+    Prune,
+    /// Each build has a cache of its own.
+    PerBuild,
+}
+
+impl UvCacheMode {
+    /// The mode as it is written.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Prune => "prune",
+            Self::PerBuild => "per-build",
+        }
+    }
 }
 
 /// The `[tools]` table of the daemon's file (section 8.4): uv, and how

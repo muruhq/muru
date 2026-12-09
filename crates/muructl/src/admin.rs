@@ -15246,7 +15246,8 @@ pub enum CacheCommand {
 
     /// Remove what is stale: runtime libraries of other versions, or of
     /// the version or tag named, and downloaded Pythons no release uses.
-    /// Asks first; without a terminal it needs --yes.
+    /// With --uv the daemon also cleans its uv caches. Asks first;
+    /// without a terminal it needs --yes.
     Prune(Box<CachePruneArgs>),
 
     /// Remove everything in an area that is not in use. It is re-created
@@ -15270,6 +15271,21 @@ pub struct CachePruneArgs {
     /// version included.
     #[arg(long, value_name = "TAG")]
     tag: Option<String>,
+
+    /// Also have the daemon clean each of its uv caches once no build
+    /// uses it: of the packages that removed releases were built with
+    /// and no kept release is, or with --uv=all the whole cache. Needs
+    /// the daemon running.
+    #[arg(
+        long,
+        value_name = "WHAT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "packages",
+        value_parser = ["packages", "all"],
+        conflicts_with_all = ["version", "tag"]
+    )]
+    uv: Option<String>,
 
     /// Only list what would be removed.
     #[arg(long)]
@@ -15483,7 +15499,24 @@ pub async fn cache_list(args: CacheListArgs) -> anyhow::Result<()> {
                 format!("  in use by {}", entry.in_use)
             };
 
-            println!("  {:<40} {:>9}{used}", entry.name, human_size(entry.size));
+            // What only a uv cache holds is what a clean of it gives
+            // back; environments share the rest.
+
+            let shared = if entry.kind == muru_controller::cache::UV_CACHE {
+                format!(
+                    "  {} only in the cache, {} shared with environments",
+                    human_size(entry.only),
+                    human_size(entry.size.saturating_sub(entry.only))
+                )
+            } else {
+                String::new()
+            };
+
+            println!(
+                "  {:<40} {:>9}{shared}{used}",
+                entry.name,
+                human_size(entry.size)
+            );
         }
 
         println!("  total {}", human_size(report.total));
@@ -15532,10 +15565,15 @@ async fn daemon_cache_prune(
                 version: args.version.clone().unwrap_or_default(),
                 tag: args.tag.clone().unwrap_or_default(),
                 dry_run,
+                uv: args.uv.clone().unwrap_or_default(),
             })
             .await
             .map_err(explain)?
             .into_inner()),
+        CacheWay::Files(_, _) if args.uv.is_some() => anyhow::bail!(
+            "the uv caches are cleaned by the daemon, which waits for the builds that use them, \
+             and no daemon is running"
+        ),
         CacheWay::Files(locations, releases) => Ok(muru_controller::cache::prune_state(
             locations,
             releases,
@@ -15608,7 +15646,21 @@ fn show_cache_plan(removal: &CacheRemoval, dry_run: bool) {
     print(format!("{} in {}", removal.title, removal.answer.directory));
 
     for item in &removal.answer.removed {
-        print(format!("  {} ({})", item.name, human_size(item.freed)));
+        // A uv cache is cleaned, not removed: of some packages, where
+        // what that gives back is known once it is done, or whole.
+
+        if item.detail.is_empty() {
+            print(format!("  {} ({})", item.name, human_size(item.freed)));
+        } else if removal.answer.dry_run && item.freed == 0 {
+            print(format!("  {}: {}", item.name, item.detail));
+        } else {
+            print(format!(
+                "  {}: {} ({})",
+                item.name,
+                item.detail,
+                human_size(item.freed)
+            ));
+        }
     }
 
     for item in &removal.answer.left {
@@ -15740,6 +15792,13 @@ fn print_cache_plans(removals: Vec<CacheRemoval>) -> anyhow::Result<()> {
 
 /// Remove what is stale.
 pub async fn cache_prune(args: CachePruneArgs) -> anyhow::Result<()> {
+    if args.uv.is_some() && args.area != Some(CacheArea::Daemon) {
+        anyhow::bail!(
+            "--uv cleans the daemon's uv caches: name the daemon's area, muructl cache prune \
+             daemon --uv"
+        );
+    }
+
     let way = if args.area == Some(CacheArea::User) {
         None
     } else {

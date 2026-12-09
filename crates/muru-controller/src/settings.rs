@@ -119,6 +119,13 @@ pub struct NodeSettings {
     /// that sets none of its own are kept beside the serving and
     /// rollback ones (issue 1157); none when every release is kept.
     pub keep_releases: Option<u32>,
+    /// `[daemon] prune_cache`: whether the daemon prunes its cache
+    /// after an upgrade and after releases are removed (issue 1202),
+    /// with whether the file states it.
+    pub prune_cache: (bool, bool),
+    /// `[daemon.uv_cache]`: how the uv caches the daemon builds with are
+    /// kept within bounds (issue 1257).
+    pub uv_cache: crate::uv_cache::Settings,
     /// `[daemon] max_source_size`: the largest source archive stored,
     /// and the most one may unpack to, in bytes (issue 865).
     pub max_source_size: u64,
@@ -356,6 +363,13 @@ impl NodeSettings {
             vars: vars_from(document, path)?,
             keep_command_runs: keep_command_runs_from(daemon)?,
             keep_releases: daemon.and_then(|table| table.keep_releases),
+            prune_cache: (
+                daemon.and_then(|table| table.prune_cache).unwrap_or(false),
+                daemon.is_some_and(|table| table.prune_cache.is_some()),
+            ),
+            uv_cache: crate::uv_cache::Settings::from_table(
+                daemon.and_then(|table| table.uv_cache.as_ref()),
+            )?,
             max_source_size: max_source_size_from(daemon)?,
             disk_warning: disk_warning_from(daemon)?,
             local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
@@ -571,11 +585,21 @@ pub(crate) fn duration_text(duration: Duration) -> String {
 
 /// Where a setting of the node's comes from, as `muructl deployment show
 /// --effective` names it: the daemon's file when that states it.
-fn node_layer(stated: bool) -> &'static str {
+pub(crate) fn node_layer(stated: bool) -> &'static str {
     match stated {
         true => "daemon configuration",
         false => "default",
     }
+}
+
+/// The line `muructl deployment show --effective` gives for the
+/// pruning of the daemon's cache (issue 1202), with whether the
+/// daemon's file states it.
+pub fn prune_cache_layer((prune, stated): (bool, bool)) -> String {
+    format!(
+        "node: [daemon] prune_cache = {prune} ({})",
+        node_layer(stated)
+    )
 }
 
 /// The lines `muructl deployment show --effective` gives for how long
@@ -1325,6 +1349,24 @@ mod tests {
         assert_eq!(
             refused("[events]\nmax_count = 0\n"),
             "[events] max_count must be at least 1"
+        );
+    }
+
+    #[test]
+    fn the_cache_is_pruned_only_when_the_file_says_so() {
+        // Issue 1202.
+
+        let unset = settings("").unwrap();
+        assert_eq!(unset.prune_cache, (false, false));
+        assert_eq!(
+            prune_cache_layer(unset.prune_cache),
+            "node: [daemon] prune_cache = false (default)"
+        );
+
+        let set = settings("[daemon]\nprune_cache = true\n").unwrap();
+        assert_eq!(
+            prune_cache_layer(set.prune_cache),
+            "node: [daemon] prune_cache = true (daemon configuration)"
         );
     }
 

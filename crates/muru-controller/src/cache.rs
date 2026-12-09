@@ -22,6 +22,122 @@ pub const UV_CACHE: &str = "uv_cache";
 /// A Python uv downloaded for the daemon.
 pub const PYTHON: &str = "python";
 
+/// What the upkeep of the daemon's cache is told (issue 1202).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upkeep {
+    /// Releases were removed, so a Python or a runtime library may have
+    /// lost its last user, and a uv cache may hold what none needs.
+    Removed,
+    /// A build on the uv cache named ended (issue 1257), so the cache
+    /// may hold more of its own than `max_size` allows.
+    Built {
+        /// The cache, by the name of its directory.
+        cache: String,
+    },
+}
+
+/// Why a prune of the daemon's cache ran, as its events say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// The daemon started as another version of Muru than the one that
+    /// last ran on the state directory, which is given when recorded.
+    Upgrade(Option<String>),
+    /// Releases were removed.
+    Removed,
+    /// `muructl cache prune` asked.
+    ByHand,
+}
+
+impl Why {
+    /// The reason as an event's message ends with it.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Upgrade(Some(before)) => {
+                format!("after an upgrade from version {before}")
+            }
+            Self::Upgrade(None) => "after an upgrade".to_owned(),
+            Self::Removed => "after releases were removed".to_owned(),
+            Self::ByHand => "by hand".to_owned(),
+        }
+    }
+}
+
+/// The key the store keeps the version of the daemon that last ran
+/// under (`Store::node_value`).
+pub const DAEMON_VERSION: &str = "daemon_version";
+
+/// Whether a daemon of `version` starting on a state directory whose
+/// last daemon was of `recorded` starts after an upgrade (issue 1202).
+/// A state directory with no version recorded was last run by a Muru
+/// from before the record was kept, or by none, where a prune finds
+/// nothing.
+pub fn upgraded(recorded: Option<&str>, version: &str) -> bool {
+    recorded != Some(version)
+}
+
+/// The message of the `cache.pruned` event for a prune that removed
+/// something: what went, by kind, the bytes given back and why it ran.
+/// None when nothing went.
+pub fn pruned_message(answer: &pb::RemoveCacheResponse, why: &Why) -> Option<String> {
+    let gone: Vec<&pb::CacheEntry> = answer
+        .removed
+        .iter()
+        .filter(|item| item.error.is_empty())
+        .collect();
+
+    if gone.is_empty() || answer.dry_run {
+        return None;
+    }
+
+    let mut parts = Vec::new();
+
+    for (kind, what) in [
+        (RUNTIME, "runtime libraries"),
+        (PYTHON, "Pythons"),
+        (UV_CACHE, "uv caches"),
+        (CERTS, "certificates"),
+    ] {
+        let names: Vec<&str> = gone
+            .iter()
+            .filter(|item| item.kind == kind)
+            .map(|item| match item.name.rsplit_once('/') {
+                Some((_, name)) if kind != RUNTIME => name,
+                _ => item.name.as_str(),
+            })
+            .collect();
+
+        if !names.is_empty() {
+            parts.push(format!("{what} {}", names.join(", ")));
+        }
+    }
+
+    Some(format!(
+        "removed {}, giving back {}, {}",
+        parts.join("; "),
+        crate::disk::human_size(answer.freed),
+        why.describe()
+    ))
+}
+
+/// The message of the `cache.prune_failed` event for what a prune could
+/// not remove, or none when nothing failed.
+pub fn failed_message(answer: &pb::RemoveCacheResponse, why: &Why) -> Option<String> {
+    let failed: Vec<String> = answer
+        .removed
+        .iter()
+        .filter(|item| !item.error.is_empty())
+        .map(|item| format!("{}: {}", item.name, item.error))
+        .collect();
+
+    (!failed.is_empty()).then(|| {
+        format!(
+            "the prune {} could not remove {}",
+            why.describe(),
+            failed.join("; ")
+        )
+    })
+}
+
 /// One thing an area holds.
 fn entry(kind: &str, name: String, path: &Path) -> pb::CacheEntry {
     pb::CacheEntry {
@@ -241,6 +357,15 @@ pub fn report(directory: &Path, mut entries: Vec<pb::CacheEntry>) -> pb::ListCac
         let mut measure = Measure::default();
         measure.add(Path::new(&item.path));
         item.size = measure.total().used;
+
+        // Issue 1257: what only a uv cache holds is what a clean of it
+        // gives back; the rest an environment shares through a hard
+        // link.
+
+        if item.kind == UV_CACHE {
+            item.only = measure.total().freed;
+        }
+
         together.merge(&measure);
     }
 
@@ -465,6 +590,53 @@ mod tests {
             entries,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_start_as_another_version_than_the_last_is_an_upgrade() {
+        // Issue 1202: no version recorded counts, since the Muru that
+        // ran last kept no record.
+
+        assert!(upgraded(Some("1.0.0"), "1.1.0"));
+        assert!(upgraded(None, "1.1.0"));
+        assert!(!upgraded(Some("1.1.0"), "1.1.0"));
+    }
+
+    #[test]
+    fn a_prune_says_what_went_by_kind_what_it_gave_back_and_why() {
+        let gone = |kind: &str, name: &str, error: &str| pb::CacheEntry {
+            error: error.to_owned(),
+            ..other(kind, name, "")
+        };
+        let mut answer = pb::RemoveCacheResponse {
+            removed: vec![
+                gone(RUNTIME, "1.0.0/cp313", ""),
+                gone(PYTHON, "python/cpython-3.12.1", ""),
+                gone(PYTHON, "python/cpython-3.13.0", "permission denied"),
+            ],
+            freed: 3 << 20,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            pruned_message(&answer, &Why::Upgrade(Some("1.0.0".to_owned()))).unwrap(),
+            "removed runtime libraries 1.0.0/cp313; Pythons cpython-3.12.1, giving back 3.0MB, \
+             after an upgrade from version 1.0.0"
+        );
+        assert_eq!(
+            failed_message(&answer, &Why::Removed).unwrap(),
+            "the prune after releases were removed could not remove python/cpython-3.13.0: \
+             permission denied"
+        );
+
+        // Nothing gone is no event, and neither is a dry run.
+
+        answer.dry_run = true;
+        assert_eq!(pruned_message(&answer, &Why::ByHand), None);
+        answer.dry_run = false;
+        answer.removed.clear();
+        assert_eq!(pruned_message(&answer, &Why::ByHand), None);
+        assert_eq!(failed_message(&answer, &Why::ByHand), None);
     }
 
     #[test]

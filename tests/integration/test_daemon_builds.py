@@ -5,8 +5,11 @@ build mode and a failed build."""
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -79,6 +82,46 @@ def test_a_source_with_a_lock_and_no_venv_is_built_before_it_starts(
     assert any("[build] uv sync" in line for line in shown), shown
     untimed = [line for line in shown if not TIMED.match(line)]
     assert not untimed, untimed
+
+
+def test_an_environment_is_hard_linked_from_the_daemons_uv_cache(
+    offline_daemon: Daemon, tmp_path: Path
+) -> None:
+    # Issue 1268: a file the environment and the cache both hold is one
+    # file, so the cache listing knows what only the cache holds. The
+    # dependency is a wheel beside the project, which needs no network.
+
+    wheel = tmp_path / "dep-1.0-py3-none-any.whl"
+    record = "dep.py,,\ndep-1.0.dist-info/METADATA,,\ndep-1.0.dist-info/WHEEL,,\n"
+
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("dep.py", "VALUE = 1\n" * 4096)
+        archive.writestr(
+            "dep-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: dep\nVersion: 1.0\n"
+        )
+        archive.writestr(
+            "dep-1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        archive.writestr("dep-1.0.dist-info/RECORD", record + "dep-1.0.dist-info/RECORD,,\n")
+
+    source = prov.project(tmp_path / "hello")
+    text = (source / "pyproject.toml").read_text()
+    (source / "pyproject.toml").write_text(
+        text.replace("requires-python", "dependencies = ['dep']\nrequires-python")
+        + f"\n[tool.uv.sources]\ndep = {{ path = '{wheel}' }}\n"
+    )
+    subprocess.run(["uv", "lock", "--offline", "--project", str(source)], check=True)
+
+    daemon = offline_daemon
+    assert daemon.deploy("hello", source) == "muru: release hello@r1 is ready and serving"
+    environment = tmp_path / "daemon" / "state" / "envs" / "hello" / "r1"
+    installed = next(environment.glob("lib/python*/site-packages/dep.py"))
+    assert installed.stat().st_nlink >= 2, "the environment's file is the cache's"
+
+    listed = json.loads(daemon.muructl("cache", "list", "daemon", "--json").stdout)
+    cache = next(item for item in listed["daemon"]["entries"] if item["kind"] == "uv_cache")
+    assert cache["size"] - cache["only"] >= installed.stat().st_size, cache
 
 
 def test_the_wheel_directory_may_come_from_the_environment(tmp_path: Path) -> None:

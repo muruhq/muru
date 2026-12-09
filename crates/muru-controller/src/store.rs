@@ -213,6 +213,17 @@ CREATE TABLE IF NOT EXISTS log_files_seen (
     device INTEGER NOT NULL,
     inode INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS uv_cache_builds (
+    cache TEXT NOT NULL,
+    app TEXT NOT NULL,
+    release TEXT NOT NULL,
+    packages TEXT NOT NULL,
+    PRIMARY KEY (cache, app, release)
+);
 ";
 
 /// The key of the record of the file that declared an object of
@@ -261,7 +272,7 @@ impl Default for EventRetention {
 }
 
 /// The schema this build writes.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Insert an event that happened at `happened_unix_ms`, or now when none
 /// is given, and drop the oldest beyond `max_count`, which is at least 1,
@@ -370,7 +381,10 @@ impl Store {
         // (issue 486), and version 26 what is kept of an application's
         // services across its releases (issue 488), and version 27 each
         // run's grace after SIGTERM (issue 997), added to an older table
-        // here.
+        // here. Version 30 has what the node remembers of itself by name
+        // (issue 1202), the version of the daemon that last ran first,
+        // and what the lock of each build on a uv cache named (issue
+        // 1257).
 
         let version: Option<i64> = connection
             .query_row("SELECT version FROM schema LIMIT 1", [], |row| row.get(0))
@@ -1908,6 +1922,96 @@ impl Store {
             let last: Option<i64> =
                 connection.query_row("SELECT MAX(sequence) FROM events", [], |row| row.get(0))?;
             Ok(last.unwrap_or(0) as u64)
+        })
+    }
+
+    /// What the node remembers of itself under `key` (issue 1202), such
+    /// as the version of the daemon that last ran; none when nothing was
+    /// ever recorded.
+    pub fn node_value(&self, key: &str) -> Result<Option<String>, StoreError> {
+        self.with(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT value FROM node_state WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Record `value` under `key` as what the node remembers of itself.
+    pub fn set_node_value(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO node_state (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget what the node remembers under `key`.
+    pub fn remove_node_value(&self, key: &str) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute("DELETE FROM node_state WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    /// Record what the lock of a release named when it was built on the
+    /// uv cache `cache` (issue 1257), in place of an earlier build of a
+    /// release of that name.
+    pub fn record_uv_build(
+        &self,
+        cache: &str,
+        app: &str,
+        release: &str,
+        packages: &str,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO uv_cache_builds (cache, app, release, packages) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(cache, app, release) \
+                 DO UPDATE SET packages = excluded.packages",
+                params![cache, app, release, packages],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The builds recorded on a uv cache: each release with what its
+    /// lock named, whether or not the release is still there.
+    pub fn uv_builds(&self, cache: &str) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT app, release, packages FROM uv_cache_builds WHERE cache = ?1 \
+                 ORDER BY app, release",
+            )?;
+            let rows = statement
+                .query_map([cache], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Forget the builds of the releases named on a uv cache, once what
+    /// they left in it has been cleaned.
+    pub fn forget_uv_builds(
+        &self,
+        cache: &str,
+        releases: &[(String, String)],
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            for (app, release) in releases {
+                connection.execute(
+                    "DELETE FROM uv_cache_builds WHERE cache = ?1 AND app = ?2 AND release = ?3",
+                    params![cache, app, release],
+                )?;
+            }
+
+            Ok(())
         })
     }
 

@@ -78,7 +78,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PutCertificate | PUT /v1/certificates/{cert} | issue the entry for the names given, or store the chain and key given, checked to go together; `localhost` is refused; the edge is given the certificate when a host or listener names the entry |
 | RemoveCertificate | DELETE /v1/certificates/{cert} | remove the entry, refused while a host or listener names it |
 | ListCache | GET /v1/cache | what the daemon's re-creatable data takes and what uses each entry |
-| PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go |
+| PruneCache | POST /v1/cache:prune | remove runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses, leaving what is in use, or list what would go; with `uv`, also clean each uv cache once no build uses it, of the packages no kept release's lock names (`packages`) or whole (`all`), each among what was removed with how it was cleaned (section 8.2) |
 | ClearCache | POST /v1/cache:clear | remove everything in the daemon's re-creatable data that is not in use, or list it |
 | GetMetrics | GET /metrics | the Prometheus text exposition (11.1) |
 | SetLogLevel | POST /v1/apps/{app}/releases/{release}:loglevel | time-limited logger levels |
