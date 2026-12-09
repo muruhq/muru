@@ -64,7 +64,9 @@ allows, and `disk.recovered` when it has room again.
 A prune of the daemon's [cache](disk-space.md#having-the-daemon-prune)
 that removed something raises `cache.pruned`, with what went, the space
 given back and why it ran, and one that fails raises the warning
-`cache.prune_failed`.
+`cache.prune_failed`. A clean of one of its
+[uv caches](disk-space.md#keeping-the-uv-caches-within-bounds) raises
+the same two, with the cache as the subject.
 
 ## How long events are kept
 

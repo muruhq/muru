@@ -26,8 +26,14 @@ pub const PYTHON: &str = "python";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upkeep {
     /// Releases were removed, so a Python or a runtime library may have
-    /// lost its last user.
+    /// lost its last user, and a uv cache may hold what none needs.
     Removed,
+    /// A build on the uv cache named ended (issue 1257), so the cache
+    /// may hold more of its own than `max_size` allows.
+    Built {
+        /// The cache, by the name of its directory.
+        cache: String,
+    },
 }
 
 /// Why a prune of the daemon's cache ran, as its events say it.
@@ -351,6 +357,15 @@ pub fn report(directory: &Path, mut entries: Vec<pb::CacheEntry>) -> pb::ListCac
         let mut measure = Measure::default();
         measure.add(Path::new(&item.path));
         item.size = measure.total().used;
+
+        // Issue 1257: what only a uv cache holds is what a clean of it
+        // gives back; the rest an environment shares through a hard
+        // link.
+
+        if item.kind == UV_CACHE {
+            item.only = measure.total().freed;
+        }
+
         together.merge(&measure);
     }
 

@@ -123,6 +123,9 @@ pub struct NodeSettings {
     /// after an upgrade and after releases are removed (issue 1202),
     /// with whether the file states it.
     pub prune_cache: (bool, bool),
+    /// `[daemon.uv_cache]`: how the uv caches the daemon builds with are
+    /// kept within bounds (issue 1257).
+    pub uv_cache: crate::uv_cache::Settings,
     /// `[daemon] max_source_size`: the largest source archive stored,
     /// and the most one may unpack to, in bytes (issue 865).
     pub max_source_size: u64,
@@ -364,6 +367,9 @@ impl NodeSettings {
                 daemon.and_then(|table| table.prune_cache).unwrap_or(false),
                 daemon.is_some_and(|table| table.prune_cache.is_some()),
             ),
+            uv_cache: crate::uv_cache::Settings::from_table(
+                daemon.and_then(|table| table.uv_cache.as_ref()),
+            )?,
             max_source_size: max_source_size_from(daemon)?,
             disk_warning: disk_warning_from(daemon)?,
             local_names: daemon.and_then(|table| table.local_names).unwrap_or(true),
@@ -579,7 +585,7 @@ pub(crate) fn duration_text(duration: Duration) -> String {
 
 /// Where a setting of the node's comes from, as `muructl deployment show
 /// --effective` names it: the daemon's file when that states it.
-fn node_layer(stated: bool) -> &'static str {
+pub(crate) fn node_layer(stated: bool) -> &'static str {
     match stated {
         true => "daemon configuration",
         false => "default",

@@ -7,11 +7,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from support import provisioning as prov
 from support import server as support
-from support.daemon import SHOP, start_daemon
+from support.daemon import SHOP, Daemon, start_daemon
 
 
 def muructl(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -215,3 +217,114 @@ def test_the_daemon_prunes_its_cache_after_an_upgrade_and_a_removal(tmp_path: Pa
         assert not stale.exists()
     finally:
         upgraded.stop()
+
+
+def uv_plan(daemon: Daemon, *flags: str) -> dict[str, Any]:
+    """What a prune with --uv would do to the daemon's one uv cache, or did."""
+
+    answer = json.loads(daemon.muructl("cache", "prune", "daemon", *flags, "--json").stdout)
+    entries = [item for item in answer["daemon"]["removed"] if item["kind"] == "uv_cache"]
+    assert [item["name"] for item in entries] == ["uv-cache/daemon"], answer
+    return entries[0]
+
+
+def test_the_daemon_keeps_its_uv_cache_within_bounds(tmp_path: Path) -> None:
+    # Issue 1257: packages cleaned by what the locks of kept releases
+    # name, a whole clean over max_size and past max_age, and a cache
+    # for each build. Nothing here needs the network: the project has
+    # no dependencies.
+
+    wheels = prov.build_wheel(tmp_path, prov.muructl_version())
+    base = tmp_path / "daemon"
+    base.mkdir()
+    state = base / "state"
+    cache = state / "uv-cache/daemon"
+    tools = f"\n[tools]\noffline = true\nwheel_dir = '{wheels}'\n"
+    env = {"MURU_OFFLINE": "1", "UV_NO_GROUP": ""}
+    daemon = start_daemon(
+        base, config_extra=tools + "\n[daemon.uv_cache]\nmode = 'keep'\n", env=env
+    )
+    config = base / "muru.toml"
+    listener = config.read_text().split("[tools]")[0]
+
+    def bump(source: Path, version: str) -> None:
+        text = (source / "pyproject.toml").read_text()
+        (source / "pyproject.toml").write_text(text.replace("0.0.0", version))
+        subprocess.run(["uv", "lock", "--offline", "--project", str(source)], check=True)
+
+    try:
+        # r1 is built from one lock and r2 and r3 from another.
+
+        source = prov.locked_project(tmp_path / "hello")
+        daemon.deploy("hello", source, "--retain", "0")
+        bump(source, "0.0.1")
+        daemon.deploy("hello", source, "--retain", "0")
+        daemon.deploy("hello", source, "--retain", "0")
+
+        effective = daemon.muructl("deployment", "show", "--effective").stdout
+        assert "node: [daemon.uv_cache] mode = keep (daemon configuration)" in effective
+        assert "node: [daemon.uv_cache] max_size = none (default)" in effective, effective
+
+        listed = json.loads(daemon.muructl("cache", "list", "daemon", "--json").stdout)
+        entry = by_name(listed["daemon"])["uv-cache/daemon"]
+        assert 0 < entry["only"] <= entry["size"], entry
+        assert "only in the cache, " in daemon.muructl("cache", "list", "daemon").stdout
+
+        # With keep nothing is cleaned when r1 goes; by hand, what r1's
+        # lock named and no kept lock does is cleaned, once.
+
+        assert uv_plan(daemon, "--uv", "--dry-run")["detail"] == "unused entries"
+        daemon.muructl("release", "remove", "hello@r1", "--yes")
+        assert uv_plan(daemon, "--uv", "--dry-run")["detail"] == "the package hello by lock"
+        cleaned = uv_plan(daemon, "--uv", "--yes")
+        assert cleaned["detail"] == "the package hello by lock" and not cleaned.get("error")
+        assert uv_plan(daemon, "--uv", "--dry-run")["detail"] == "unused entries"
+
+        # With prune the removal cleans it, and over max_size the cache
+        # is cleaned whole after a build.
+
+        bounded = "\n[daemon.uv_cache]\nmode = 'prune'\nmax_size = '32KB'\n"
+        config.write_text(listener + tools + bounded)
+        daemon.muructl("daemon", "reload")
+        bump(source, "0.0.2")
+        daemon.deploy("hello", source, "--retain", "0")
+        daemon.deploy("hello", source, "--retain", "0")
+        daemon.muructl("release", "remove", "hello@r2", "--yes")
+        deadline = time.monotonic() + 20
+
+        while uv_plan(daemon, "--uv", "--dry-run")["detail"] != "unused entries":
+            assert time.monotonic() < deadline, daemon.log()
+            time.sleep(0.1)
+
+        write(cache / "junk/blob", b"x" * 256 * 1024)
+        daemon.deploy("hello", source, "--retain", "0")
+        daemon.wait_for_log("over max_size = 32KB (subject=uv-cache/daemon)")
+        assert not (cache / "junk").exists()
+        assert daemon.request("/").status == 200
+
+        # A cache for each build goes when the build ends.
+
+        config.write_text(listener + tools + "\n[daemon.uv_cache]\nmode = 'per-build'\n")
+        daemon.muructl("daemon", "reload")
+        write(cache / "junk/blob", b"x" * 256 * 1024)
+        daemon.deploy("hello", source, "--retain", "0")
+        built = sorted(path.name for path in (state / "envs/hello").iterdir())
+        assert not [name for name in built if name.startswith(".")], built
+        assert (cache / "junk").exists(), "the shared cache is left as it was"
+    finally:
+        daemon.stop()
+
+    # A cache whose last whole clean is older than max_age is cleaned
+    # whole as the daemon starts.
+
+    with sqlite3.connect(state / "muru.sqlite") as store:
+        store.execute("UPDATE node_state SET value = '1' WHERE key = 'uv_cache_cleaned:daemon'")
+
+    aged = "\n[daemon.uv_cache]\nmax_age = '1d'\n"
+    again = start_daemon(base, config_extra=tools + aged, env=env)
+
+    try:
+        again.wait_for_log("over max_age = 1d ago (subject=uv-cache/daemon)")
+        assert not (cache / "junk").exists()
+    finally:
+        again.stop()

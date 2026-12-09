@@ -336,6 +336,10 @@
           "default": "muru",
           "description": "The service user: whom a daemon that runs as root starts the edge, and the applications that name no user of their own, as. Never root.",
           "type": "string"
+        },
+        "uv_cache": {
+          "$ref": "#/$defs/UvCache",
+          "description": "How the uv caches the daemon builds environments with are kept within bounds."
         }
       },
       "type": "object"
@@ -1197,6 +1201,48 @@
         }
       },
       "type": "object"
+    },
+    "UvCache": {
+      "additionalProperties": false,
+      "description": "The `[daemon.uv_cache]` table of the daemon's file: how the uv caches the daemon builds environments with, one for each user releases run as, are kept within bounds. A cache is never cleaned while a build uses it. A clean that gave space back raises the event `cache.pruned`, and one that fails `cache.prune_failed`.",
+      "properties": {
+        "max_age": {
+          "description": "Clean a whole cache when it was last cleaned whole longer ago than this, as a duration such as `30d`. A cache never cleaned counts from when the daemon first has the setting. The daemon checks when it starts and once an hour. Refused with `per-build`.",
+          "type": "string",
+          "x-default": "no limit"
+        },
+        "max_size": {
+          "description": "Clean a whole cache when the files only it holds, those no environment shares through a hard link, come to more than this, as a size such as `1GB`. The daemon checks after each build and after releases are removed. Refused with `per-build`.",
+          "type": "string",
+          "x-default": "no limit"
+        },
+        "mode": {
+          "$ref": "#/$defs/UvCacheMode",
+          "default": "keep",
+          "description": "What happens to a cache between builds. `keep`: it persists, and only `max_size` and `max_age` clean it. `prune`: after releases are removed, each package that a removed release was built with, at a version no release still kept on the cache was built with, is cleaned from it with `uv cache clean`, and then `uv cache prune` is run. `per-build`: each build has a cache of its own, removed when the build ends, so every build downloads everything."
+        }
+      },
+      "type": "object"
+    },
+    "UvCacheMode": {
+      "description": "What happens to a uv cache of the daemon's between builds: the `mode` of `[daemon.uv_cache]`.",
+      "oneOf": [
+        {
+          "const": "keep",
+          "description": "The cache persists.",
+          "type": "string"
+        },
+        {
+          "const": "prune",
+          "description": "Packages no kept release was built with are cleaned after releases are removed.",
+          "type": "string"
+        },
+        {
+          "const": "per-build",
+          "description": "Each build has a cache of its own.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$id": "https://docs.muruhq.dev/en/latest/schema/daemon.schema.json",

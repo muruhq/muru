@@ -100,6 +100,7 @@ The `[daemon]` table of the daemon's file: how the daemon itself runs.
 | `prune_cache` | boolean | `false` | Whether the daemon removes from its cache the runtime libraries of other versions of Muru and the downloaded Pythons that no release uses, as `muructl cache prune daemon` does. It does so when it starts as another version of Muru than the daemon that last ran on its state directory, and after releases are removed. What a release uses is never removed. A prune that removes something raises the event `cache.pruned`, and one that fails `cache.prune_failed`. |
 | `services` | string | `"all"` | Which services this node runs: `all`, those of applied files and those its applications' projects declare; `node`, only those of applied files; or `none`. What is not run is refused when it is applied or deployed. `all`: The node's own and those its applications' projects declare. `node`: Only the node's own, from `[service.NAME]` in applied files. `none`: None. |
 | `user` | string | `"muru"` | The service user: whom a daemon that runs as root starts the edge, and the applications that name no user of their own, as. Never root. |
+| `uv_cache` | table, {ref}`[daemon.uv_cache] <config-daemon-daemon-uv-cache>` |  | How the uv caches the daemon builds environments with are kept within bounds. |
 
 (config-daemon-daemon-budget)=
 ## `[daemon.budget]`
@@ -111,6 +112,17 @@ The `[daemon.budget]` table: what the releases on the node may hold between them
 | `cpu` | number |  | CPU cores the workers use, as measured. Omitted, it is the quota of the daemon's cgroup's cpu.max, read at each decision, and off without one. |
 | `memory` | string |  | Memory for the hosts, the workers, managed server instances and services, as a size such as 12GB. Omitted, it is the daemon's cgroup's memory.max less a headroom of 10% (at least 128MB), read at each decision, and off without one. |
 | `workers` | integer |  | Worker processes and managed server instances; off when omitted. |
+
+(config-daemon-daemon-uv-cache)=
+## `[daemon.uv_cache]`
+
+The `[daemon.uv_cache]` table of the daemon's file: how the uv caches the daemon builds environments with, one for each user releases run as, are kept within bounds. A cache is never cleaned while a build uses it. A clean that gave space back raises the event `cache.pruned`, and one that fails `cache.prune_failed`.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max_age` | string | no limit | Clean a whole cache when it was last cleaned whole longer ago than this, as a duration such as `30d`. A cache never cleaned counts from when the daemon first has the setting. The daemon checks when it starts and once an hour. Refused with `per-build`. |
+| `max_size` | string | no limit | Clean a whole cache when the files only it holds, those no environment shares through a hard link, come to more than this, as a size such as `1GB`. The daemon checks after each build and after releases are removed. Refused with `per-build`. |
+| `mode` | string | `"keep"` | What happens to a cache between builds. `keep`: it persists, and only `max_size` and `max_age` clean it. `prune`: after releases are removed, each package that a removed release was built with, at a version no release still kept on the cache was built with, is cleaned from it with `uv cache clean`, and then `uv cache prune` is run. `per-build`: each build has a cache of its own, removed when the build ends, so every build downloads everything. `keep`: The cache persists. `prune`: Packages no kept release was built with are cleaned after releases are removed. `per-build`: Each build has a cache of its own. |
 
 (config-daemon-dashboard)=
 ## `[dashboard]`

@@ -2323,6 +2323,11 @@ file again, checks it whole, and applies what changed:
 
 - the [node's budget](scaling.md#the-nodes-budget), `[daemon.budget]`;
 
+- `[daemon] prune_cache` and the `[daemon.uv_cache]` table, which say
+  what the daemon [removes from its cache](disk-space.md#having-the-daemon-prune)
+  and how it [bounds its uv caches](disk-space.md#keeping-the-uv-caches-within-bounds),
+  from the next removal of releases, build and hourly check;
+
 - the dashboard's `actions` switch, `[dashboard] actions`;
 
 - `[daemon] pass_env`, for releases started from then on;

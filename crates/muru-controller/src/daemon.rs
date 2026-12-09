@@ -1370,6 +1370,12 @@ pub struct Info {
     /// an upgrade and after releases are removed (issue 1202), with
     /// whether the file states it, as a reload may change it.
     pub prune_cache: std::sync::RwLock<(bool, bool)>,
+    /// `[daemon.uv_cache]`, how the uv caches builds use are kept
+    /// within bounds (issue 1257), as a reload may change it.
+    pub uv_cache: std::sync::RwLock<crate::uv_cache::Settings>,
+    /// Issue 1257: the lock of each uv cache, shared by the builds on
+    /// it and held alone by a clean of it.
+    pub uv_locks: crate::uv_cache::Locks,
     /// Issue 1202: where the upkeep of the cache is told of what may
     /// have left something stale in it, a removal of releases first.
     pub upkeep: mpsc::UnboundedSender<crate::cache::Upkeep>,
@@ -2128,12 +2134,42 @@ impl StartContext {
             &format!("from {}", spec.source.join("uv.lock").display()),
         );
 
-        // The directories the build writes, owned by the release's user:
-        // the application's environments and a uv cache of its own.
+        // Issue 1257: the cache the build uses is its user's, shared
+        // with that user's other builds and never cleaned while one
+        // uses it, or with `per-build` one of its own beside the
+        // environment, removed when the build ends.
 
         let user =
             identity.map_or_else(|| "daemon".to_owned(), |identity| identity.uid.to_string());
-        let cache = self.locations.state.path.join("uv-cache").join(&user);
+        let bounds = *self.info.uv_cache.read().expect("uv cache poisoned");
+
+        let (cache, building) = if bounds.persists() {
+            let building = self.info.uv_locks.of(&user).read_owned().await;
+            let named = std::fs::read_to_string(spec.source.join("uv.lock"))
+                .map(|text| crate::uv_cache::lock_packages(&text))
+                .unwrap_or_default();
+
+            if let Err(error) =
+                self.store
+                    .record_uv_build(&user, app, id, &crate::uv_cache::to_record(&named))
+            {
+                tracing::warn!(%error, "recording what the lock of {subject} names failed");
+            }
+
+            let cache = self
+                .locations
+                .state
+                .path
+                .join(crate::uv_cache::DIR)
+                .join(&user);
+            (cache, Some(building))
+        } else {
+            (crate::uv_cache::build_dir(&environment), None)
+        };
+
+        // The directories the build writes, owned by the release's user:
+        // the application's environments and the uv cache.
+
         let parent = environment
             .parent()
             .map(Path::to_path_buf)
@@ -2153,7 +2189,7 @@ impl StartContext {
         // managed server as for workers (issue 1218); a spec without one,
         // made with provisioning off, leaves it to uv.
 
-        let isolation = self.info.provisioning.build_isolation(cache);
+        let isolation = self.info.provisioning.build_isolation(cache.clone());
         let build = muru_provision::Build {
             project: spec.source.clone(),
             python: (!spec.python.as_os_str().is_empty())
@@ -2202,9 +2238,24 @@ impl StartContext {
                 .map_err(|error| error.to_string())
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string());
 
-        outcome?;
+        // The cache is free for a clean again, and told that it may have
+        // grown; the cache of one build goes, whether or not it built.
+
+        match building {
+            Some(building) => {
+                drop(building);
+                let _ = self.info.upkeep.send(crate::cache::Upkeep::Built {
+                    cache: user.clone(),
+                });
+            }
+            None => {
+                let _ = std::fs::remove_dir_all(&cache);
+            }
+        }
+
+        outcome??;
 
         // Issue 1105: the record of the build, a deployment one, owned
         // by the release's user as the environment is.
@@ -2954,6 +3005,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         python_logging: std::sync::RwLock::new(settings.python_logging.clone()),
         keep_releases: std::sync::RwLock::new(settings.keep_releases),
         prune_cache: std::sync::RwLock::new(settings.prune_cache),
+        uv_cache: std::sync::RwLock::new(settings.uv_cache),
+        uv_locks: crate::uv_cache::Locks::default(),
         upkeep,
         max_source_size: std::sync::atomic::AtomicU64::new(settings.max_source_size),
         disk_warning: std::sync::RwLock::new(settings.disk_warning),
@@ -5425,6 +5478,23 @@ impl Daemon {
             report.changed("[daemon] prune_cache", "when releases are next removed");
         } else {
             report.unchanged("[daemon] prune_cache");
+        }
+
+        // Issue 1257: how the uv caches are bounded, read at each build
+        // and each clean.
+
+        let bounded = std::mem::replace(
+            &mut *self.info.uv_cache.write().expect("uv cache poisoned"),
+            settings.uv_cache,
+        );
+
+        if bounded != settings.uv_cache {
+            report.changed(
+                "[daemon.uv_cache]",
+                "from the next build, removal of releases and hourly check",
+            );
+        } else {
+            report.unchanged("[daemon.uv_cache]");
         }
 
         // Issue 865: the largest source taken, read at each upload.

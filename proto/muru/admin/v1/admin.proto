@@ -2418,12 +2418,15 @@ message CacheEntry {
   string in_use = 7;                // what uses it, when something does
   uint64 freed = 8;                 // what removing it gives back
   string error = 9;                 // why it could not be removed
+  uint64 only = 10;                 // of a uv cache: the bytes of the files only it holds, which no environment shares
+  string detail = 11;               // of a uv cache a prune cleans: how, the packages named by lock or whole
 }
 
 message PruneCacheRequest {
   string version = 1;               // only runtime libraries of this version
   string tag = 2;                   // only runtime libraries of this interpreter tag
   bool dry_run = 3;                 // only list what would go
+  string uv = 4;                    // also clean each uv cache: "packages", those no kept release's lock names, or "all", the whole cache; not with version or tag
 }
 
 message ClearCacheRequest {

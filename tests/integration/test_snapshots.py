@@ -489,6 +489,23 @@ def test_a_root_daemons_release_user_reads_a_snapshot_and_cannot_write_to_it() -
         refused = daemon.muru("exec", "hello", "--", "python", "-c", "open('written', 'w')")
         assert refused.returncode != 0, refused.stdout
         assert "Permission denied" in refused.stdout + refused.stderr, refused.stderr
+
+        # Issue 1257: the build used that user's uv cache, which the
+        # daemon cleans as that user, so what uv leaves stays theirs.
+
+        cache = daemon.base / "state" / "uv-cache" / str(release_user.pw_uid)
+        cleaned = daemon.muru("cache", "prune", "daemon", "--uv=all", "--yes", "--json")
+        assert cleaned.returncode == 0, cleaned.stdout + cleaned.stderr
+        entries = json.loads(cleaned.stdout)["daemon"]["removed"]
+        entry = next(item for item in entries if item["kind"] == "uv_cache")
+        assert entry["name"] == f"uv-cache/{cache.name}" and not entry.get("error"), entry
+        others = subprocess.run(
+            ["sudo", "-n", "find", str(cache), "!", "-user", "daemon"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert others.stdout == "", others.stdout
     finally:
         daemon.stop()
         subprocess.run(["sudo", "-n", "rm", "-rf", str(daemon.base)], check=False)

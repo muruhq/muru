@@ -74,6 +74,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | budget.workers, budget.memory, budget.cpu | `[daemon]` | off | 7.4 |
 | max_source_size (the largest source archive the daemon stores, and the largest tree one unpacks to) | `[daemon]` | 1GB | 8.9 |
 | prune_cache (the daemon prunes stale runtime libraries and unused Pythons from its state directory at a start as another version of Muru and after releases are removed) | `[daemon]` | false | 13.8 |
+| uv_cache.mode, uv_cache.max_size, uv_cache.max_age (how each uv cache the daemon builds with is bounded: `keep`, `prune` by what kept releases' locks name after releases are removed, or `per-build`; a whole clean over `max_size` of files only the cache holds, or when the last whole clean is older than `max_age`; the limits are refused with `per-build`) | `[daemon.uv_cache]` | keep, no limit, no limit | 8.2 |
 | disk_warning (the room a file system the daemon writes to must have left, a share such as 10% or a size such as 1GB, under which `disk.low` is raised) | `[daemon]` | 10% | 11.11 |
 | on_sigterm, delay, budget | `[shutdown]` | shutdown when the daemon is a container's main process and detach otherwise, 0s, 8s | 13.3 |
 | min_workers = 0 (scale to zero), host_idle_timeout | group; host_idle_timeout in the release's own scaling table | none, off | 7.4 |

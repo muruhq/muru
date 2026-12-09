@@ -2063,12 +2063,13 @@ fn specs() -> Vec<Spec> {
         },
         Spec {
             name: "prune_cache",
-            description: "Remove what is stale from the cache areas: runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses. dry_run lists what would go; anything else is refused unless yes is true.",
+            description: "Remove what is stale from the cache areas: runtime libraries of other versions, or of the version or tag named, and downloaded Pythons no release uses. With uv and the daemon's area, the daemon also cleans its uv caches. dry_run lists what would go; anything else is refused unless yes is true.",
             changes: true,
             properties: json!({
                 "area": {"type": "string", "enum": ["user", "daemon"]},
                 "version": {"type": "string"},
                 "tag": {"type": "string"},
+                "uv": {"type": "string", "enum": ["packages", "all"], "description": "Also clean the daemon's uv caches: of the packages no kept release was built with, or all of each"},
                 "dry_run": {"type": "boolean"},
                 "yes": {"type": "boolean", "description": "Confirm the removal; without it only dry_run succeeds"},
             }),
@@ -2083,6 +2084,10 @@ fn specs() -> Vec<Spec> {
                 );
                 command.extend(option(arguments, "version", "--version"));
                 command.extend(option(arguments, "tag", "--tag"));
+
+                if let Some(what) = arguments.get("uv").and_then(Value::as_str) {
+                    command.push(format!("--uv={what}"));
+                }
 
                 for (key, name) in [("dry_run", "--dry-run"), ("yes", "--yes")] {
                     if flag(arguments, key) {
