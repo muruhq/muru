@@ -1904,7 +1904,7 @@ message Host {
   string access_log_file = 19;        // the file in the log directory that takes the host's access records, when it names one
   string access_log_query = 20;       // what the host's access records keep of the query string, when it says: keep, mask or drop
   string deployment = 21;             // the deployment that owns it (issue 943)
-  bool automatic = 22;                // an application's automatic name on a user daemon's loopback listeners, which no file declares
+  bool automatic = 22;                // an application's automatic name on a user daemon's loopback listeners, which no file declares; its deployment is empty
   bool https_redirect_permanent = 23; // the redirect to HTTPS is a 308, where it is otherwise a 307
   bool canonical_redirect_permanent = 24; // the redirect to the canonical name is a 308
 }
@@ -1939,7 +1939,7 @@ message Route {
   string response_headers = 21;     // what the route removes from, sets on and adds to responses, as one phrase
   string strip_prefix = 22;         // the leading part of the path the application lives under, as configured; none when empty
   string deployment = 23;           // the deployment that owns it (issue 943)
-  bool automatic = 24;              // the route of an application's automatic name, which no file declares
+  bool automatic = 24;              // a route of an application's automatic name, which no file declares; its deployment is empty
   string chunked_body = 25;         // reject or stream when the route says what becomes of a body without a length
   string request_encoding = 26;     // reject, decode or pass when the route says what becomes of a body with a content coding
 }

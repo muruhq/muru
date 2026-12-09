@@ -3987,19 +3987,28 @@ impl Admin for Service {
         let owners = self.handle.store.ownership().map_err(internal)?;
 
         // Section 4.3: a user daemon's automatic names, after the
-        // declared hosts.
+        // declared hosts. Issue 1278: an automatic host is in no
+        // deployment, and is in maintenance when the declared host it
+        // is like is.
 
-        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let mut local = crate::local_names::of(&self.handle.store, &self.handle.info);
         let declared = hosts.len();
+        let automatic = std::mem::take(&mut local.hosts);
         Ok(Response::new(pb::ListHostsResponse {
             hosts: hosts
                 .into_iter()
-                .chain(local.hosts)
+                .chain(automatic)
                 .enumerate()
                 .map(|(index, (name, host))| pb::Host {
                     automatic: index >= declared,
-                    deployment: owner_of(&owners, Kind::Host, &name),
-                    maintenance: maintenance.iter().any(|(host, _)| *host == name),
+                    deployment: if index >= declared {
+                        String::new()
+                    } else {
+                        owner_of(&owners, Kind::Host, &name)
+                    },
+                    maintenance: maintenance
+                        .iter()
+                        .any(|(host, _)| *host == name || local.like.get(&name) == Some(host)),
                     access_log_format: host.access_log_format.clone().unwrap_or_default(),
                     access_log_file: host.access_log_file.clone().unwrap_or_default(),
                     access_log_query: host.access_log_query.clone().unwrap_or_default(),
@@ -4156,6 +4165,9 @@ impl Admin for Service {
         let routes = self.handle.store.routes().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
         let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+
+        // Issue 1278: an automatic route is in no deployment.
+
         let declared = routes.len();
         Ok(Response::new(pb::ListRoutesResponse {
             routes: routes
@@ -4164,11 +4176,15 @@ impl Admin for Service {
                 .enumerate()
                 .map(|(index, route)| pb::Route {
                     automatic: index >= declared,
-                    deployment: owner_of(
-                        &owners,
-                        Kind::Route,
-                        &crate::deployments::route_key(&route.host, &route.key()),
-                    ),
+                    deployment: if index >= declared {
+                        String::new()
+                    } else {
+                        owner_of(
+                            &owners,
+                            Kind::Route,
+                            &crate::deployments::route_key(&route.host, &route.key()),
+                        )
+                    },
                     client_classes: route.classes().to_vec(),
                     strip_prefix: route.strip_prefix.clone().unwrap_or_default(),
                     traffic_classes: route
