@@ -105,6 +105,7 @@ def test_several_serving_without_hosts_is_answered_421(tmp_path: Path) -> None:
     try:
         apply(first, tmp_path, HOSTS + release("shop") + release("other"))
         assert first.request("/", host="other.test").status == 200
+        before = first.snapshot_version()
     finally:
         first.stop(shutdown=False)
 
@@ -115,6 +116,11 @@ def test_several_serving_without_hosts_is_answered_421(tmp_path: Path) -> None:
     second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port, config_extra=NO_NAMES)
 
     try:
+        # The edge keeps the first daemon's routing until the second has
+        # taken over both hosts and sent its own.
+
+        second.wait_for_snapshot_after(before)
+
         answered = second.request("/", host="shop.test")
         assert answered.status == 421, answered.body
         assert b"no_host" in answered.body

@@ -7448,33 +7448,54 @@ impl Daemon {
             .collect();
         remove_stale_hosts(&self.locations, &may_run);
 
-        for app in apps {
-            // A release in a running state is taken over when its host is
-            // still there and listening; otherwise it is gone with the
-            // previous daemon.
+        // A release in a running state is taken over when its host is
+        // still there and listening; otherwise it is gone with the
+        // previous daemon. Issue 1267: every application's hosts are
+        // taken over before the edge is given anything, so no snapshot
+        // holds some of the applications that served and not the rest.
+        // Until the first one the edge keeps the previous daemon's
+        // routing.
 
-            if let Ok(releases) = self.store.releases(Some(&app.name)) {
-                for release in releases.iter().filter(|release| release.state.is_running()) {
-                    if self.adopt_host(&release.app, &release.id).await {
-                        continue;
-                    }
+        for app in &apps {
+            let Ok(releases) = self.store.releases(Some(&app.name)) else {
+                continue;
+            };
 
-                    // Its record names no host that is there, so its
-                    // files are stale. Its sockets are left: a process
-                    // that could not be taken over may still hold them.
-
-                    let stale = self.locations.host_files(release.number);
-                    let _ = std::fs::remove_dir_all(stale);
-
-                    let _ = self.store.set_release_state(
-                        &release.app,
-                        &release.id,
-                        ReleaseState::Stopped,
-                        "the daemon restarted",
-                    );
+            for release in releases.iter().filter(|release| release.state.is_running()) {
+                if self.adopt_host(&release.app, &release.id).await {
+                    continue;
                 }
-            }
 
+                // Its record names no host that is there, so its
+                // files are stale. Its sockets are left: a process
+                // that could not be taken over may still hold them.
+
+                let stale = self.locations.host_files(release.number);
+                let _ = std::fs::remove_dir_all(stale);
+
+                let _ = self.store.set_release_state(
+                    &release.app,
+                    &release.id,
+                    ReleaseState::Stopped,
+                    "the daemon restarted",
+                );
+            }
+        }
+
+        // Each application whose serving release was taken over serves
+        // from the first snapshot on.
+
+        for app in &apps {
+            if let Some(current) = &app.current
+                && self
+                    .running
+                    .contains_key(&(app.name.clone(), current.clone()))
+            {
+                self.serving.insert(app.name.clone(), current.clone());
+            }
+        }
+
+        for app in apps {
             let Some(current) = app.current.clone() else {
                 continue;
             };

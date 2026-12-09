@@ -311,6 +311,33 @@ class Daemon:
             if line.startswith("muru_snapshot_version ")
         )
 
+    def wait_for_snapshot_after(self, version: int, timeout: float = 20.0) -> None:
+        """Wait until the edge serves a snapshot later than `version`, the
+        one the daemon last sent.
+
+        A daemon that takes over an edge answers its socket while it is
+        still taking over the hosts, and the edge keeps the previous
+        daemon's routing until the first snapshot of the new one; a test
+        of the restored routing waits for it.
+        """
+
+        deadline = time.monotonic() + timeout
+
+        while True:
+            sent = json.loads(self.muructl("status", "--json").stdout).get("snapshot_version", 0)
+            served = self.snapshot_version()
+
+            if served > version and served == sent:
+                return
+
+            if time.monotonic() > deadline:
+                raise AssertionError(
+                    f"the edge serves snapshot {served}, the daemon sent {sent}, "
+                    f"and neither is past {version}"
+                )
+
+            time.sleep(0.05)
+
     def wait_for_state(self, release: str, state: str, timeout: float = 20.0) -> None:
         """Wait until the release is in the state, as `release list` shows it.
 
