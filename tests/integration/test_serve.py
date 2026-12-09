@@ -529,7 +529,8 @@ def test_print_config_names_where_each_setting_came_from(tmp_path: Path) -> None
 
     assert (
         "# The caps on what the application asks for a request: max_body_size 50MB "
-        "(max_body_size above), queue_timeout 30s (default), request_deadline 90s (timeout above)"
+        f"([serve.limits] in {mounted}), queue_timeout 30s (default), "
+        f"request_deadline 90s ([serve.limits] in {mounted})"
     ) in output, output
 
     config.write_text(config.read_text().replace("slow = '2s'", "max_body_size = '1MB'"))
@@ -803,7 +804,25 @@ run = [
 inputs.name = { default = 'pod' }
 """
     )
-    serve = start(tmp_path, "--chdir", str(project), "--log-format", "json", app=None)
+
+    # Issue 1262: three of its caps on a request, each from another
+    # layer: the serve file, a variable and an option.
+
+    mounted = tmp_path / "mounted.toml"
+    mounted.write_text("[serve.limits]\nrequest_deadline = '90s'\nqueue_timeout = '20s'\n")
+    serve = start(
+        tmp_path,
+        "--chdir",
+        str(project),
+        "--log-format",
+        "json",
+        "--config",
+        str(mounted),
+        "--max-body-size",
+        "20MB",
+        env={"MURU_SERVE_TIMEOUT": "queue=10s"},
+        app=None,
+    )
 
     def run(
         *arguments: str, cwd: Path = tmp_path, run_dir: Path | None = None
@@ -854,10 +873,18 @@ inputs.name = { default = 'pod' }
         status = json.loads(run("status", "--json").stdout)
         own = ["--", "python", "-c", "import os; print(os.environ.get('MURU_INSTANCE_ID'))"]
 
-        # Issue 1255: a serve's status carries its caps on a request.
+        # Issue 1255: a serve's status carries its caps on a request,
+        # each with the layer that set it (issue 1262): the variable's
+        # queue timeout lies over the serve file's, whose deadline stays.
 
-        assert len(status["caps"]) == 6, status
-        assert {cap["from"] for cap in status["caps"]} <= {"built-in", "the serve's settings"}
+        assert {cap["key"]: (cap["text"], cap["from"]) for cap in status["caps"]} == {
+            "max_body_size": ("20MB", "--max-body-size"),
+            "queue_timeout": ("10s", "MURU_SERVE_TIMEOUT"),
+            "request_deadline": ("90s", f"[serve.limits] in {mounted}"),
+            "body_idle_timeout": ("5m", "built-in"),
+            "response_idle_timeout": ("5m", "built-in"),
+            "websocket_max_message_size": ("64MB", "built-in"),
+        }, status
         here = run("exec", *own, cwd=project, run_dir=elsewhere)
         assert (here.returncode, here.stdout) == (0, f"{status['instance_id']}\n"), here.stderr
         chosen = run("exec", "--instance", status["instance_id"][:12], *own, run_dir=elsewhere)

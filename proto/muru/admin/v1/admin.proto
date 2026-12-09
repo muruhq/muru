@@ -536,7 +536,7 @@ message RequestCap {
   string key = 1;                   // max_body_size, queue_timeout, request_deadline, body_idle_timeout, response_idle_timeout or websocket_max_message_size
   uint64 value = 2;                 // bytes for a size, milliseconds for a duration
   string text = 3;                  // as the configuration writes it: 100MB, 5m
-  string from = 4;                  // the layer: the daemon's [limits], built-in, the application, host HOST, route HOST/PATH, or what set a run's or a serve's
+  string from = 4;                  // the layer: the daemon's [limits], built-in, the application, host HOST, route HOST/PATH, or what set a run's or a serve's (a table, an option or a variable)
   string host = 5;                  // for a host's or a route's cap; empty otherwise
   string path = 6;                  // for a route's cap, the route's path with any client classes it is for; empty otherwise
 }

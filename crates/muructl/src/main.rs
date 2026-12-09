@@ -974,6 +974,12 @@ struct RunArgs {
     #[arg(skip)]
     detour: bool,
 
+    /// Set by `muructl serve`, which gives the run its caps on a request
+    /// as options whichever of its layers set them: the layer that set
+    /// each, for the status (section 4.6, issue 1262).
+    #[arg(skip)]
+    cap_sources: CapSources,
+
     /// One process and one thread, serving without forking, for debuggers.
     /// Implies --processes 1 --threads 1.
     #[arg(long)]
@@ -2439,21 +2445,24 @@ fn group_memory(
     }
 }
 
+/// What set each cap on what the application may ask for a request, in
+/// the caps' order, where something other than an option did.
+pub(crate) type CapSources = [Option<String>; muru_controller::caps::COUNT];
+
 /// The caps on what the application may ask for a request (section
 /// 4.6, ADR 0110), with where each was raised or lowered from the
 /// built-in cap: `[run.limits]` in muru.local.toml, and over it
 /// `--max-body-size` and the four request timeouts of `--timeout`,
 /// which under `muructl serve` carry the serve file's `[serve.limits]`
-/// and the variables too.
+/// and the variables too, each then named by the layer serve says set
+/// it (issue 1262).
 pub(crate) fn request_caps(
     args: &RunArgs,
     resolved: &Resolved,
-) -> (
-    muru_edge::RequestValues,
-    [Option<&'static str>; muru_controller::caps::COUNT],
-) {
+) -> (muru_edge::RequestValues, CapSources) {
     let mut caps = muru_edge::RequestValues::CAPS;
-    let mut from = [None; muru_controller::caps::COUNT];
+    let mut from: [Option<&str>; muru_controller::caps::COUNT] =
+        [None; muru_controller::caps::COUNT];
     let local = &resolved.serving.caps;
 
     if let Some(size) = local.max_body_size {
@@ -2505,7 +2514,20 @@ pub(crate) fn request_caps(
         from[index] = Some("--timeout");
     }
 
-    (caps, from)
+    // A cap an option carries for another of serve's layers is named
+    // by that layer.
+
+    let mut named = CapSources::default();
+
+    for (index, option) in from.into_iter().enumerate() {
+        named[index] = option.map(|option| {
+            args.cap_sources[index]
+                .clone()
+                .unwrap_or_else(|| option.to_owned())
+        });
+    }
+
+    (caps, named)
 }
 
 /// The directories a run or a serve writes to, whose file systems its
@@ -2529,23 +2551,17 @@ pub(crate) fn status_dirs(
 }
 
 /// The caps as a run's or a serve's status gives them (issue 1255),
-/// each with what set it: `[run.limits]` or the option for a run, the
-/// serve's settings for a serve, whose flags, variables and serve file
-/// reach the run as options, and built-in where nothing did.
+/// each with what set it: `[run.limits]` or the option for a run; for a
+/// serve the option, the variable, or the table of the serve file or
+/// the project that did (issue 1262); and built-in where nothing did.
 pub(crate) fn status_caps(
     args: &RunArgs,
     resolved: &Resolved,
-    serve: bool,
 ) -> Vec<muru_proto::admin::v1::RequestCap> {
     use muru_controller::caps;
 
     let (node, from) = request_caps(args, resolved);
-
-    let from = from.map(|from| match from {
-        None => caps::BUILT_IN.to_owned(),
-        Some(_) if serve => "the serve's settings".to_owned(),
-        Some(from) => from.to_owned(),
-    });
+    let from = from.map(|from| from.unwrap_or_else(|| caps::BUILT_IN.to_owned()));
 
     caps::node_caps(&caps::values(&node), &from)
 }
@@ -6850,7 +6866,7 @@ async fn run_with(
             places: resolved.places.clone(),
             named: resolved.listing(),
             spool: Some(spool_dir.clone()),
-            caps: status_caps(&args, &resolved, serve.is_some()),
+            caps: status_caps(&args, &resolved),
             system: Arc::clone(&system),
         });
 

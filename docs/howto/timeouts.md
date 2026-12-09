@@ -189,8 +189,21 @@ caps     max_body_size 100MB (daemon), queue_timeout 30s (built-in), request_dea
 ```
 
 Under `muructl run` a cap comes from `[run.limits]` or the option that
-set it, and under `muructl serve` from `the serve's settings`, its
-flags, variables and serve file together.
+set it. Under `muructl serve` each cap names what set it: the option,
+the variable, or `[serve.limits]` with the file it is in. Each of the
+four request timeouts names its own, so a variable that sets one leaves
+the others with the serve file's:
+
+```console
+$ MURU_SERVE_TIMEOUT=queue=10s muructl serve --config /etc/shop/serve.toml --max-body-size 20MB
+...
+$ muructl status
+...
+caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIMEOUT), request_deadline 90s ([serve.limits] in /etc/shop/serve.toml), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+```
+
+`muructl serve --print-config` names the same for each cap in its line
+of caps.
 
 `muructl app show` lists the caps in force for one application beneath
 its settings, and `muructl deploy --dry-run` lists them for the

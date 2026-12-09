@@ -481,6 +481,17 @@ environment variable or a flag still changes one setting over the file.
 The keys are listed in the [serve file
 reference](../reference/configuration/serve.md).
 
+`muructl status` in the container lists the [caps in
+force](timeouts.md#the-caps-in-force), each with what set it: the flag,
+the variable, or `[serve.limits]` with the file it is in, and `built-in`
+for a cap nothing set. With `--json` that is each cap's `from`.
+
+```console
+$ muructl status
+...
+caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIMEOUT), request_deadline 90s ([serve.limits] in /etc/shop/serve.toml), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+```
+
 | Flag | Default | Effect |
 | --- | --- | --- |
 | `ENTRYPOINT` or `PATH` | the working directory | a `module:callable`, or the project directory |

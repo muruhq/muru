@@ -501,7 +501,7 @@ muructl serve runs one application as one release in one container, configured f
 
   | Setting | How a higher layer combines with a lower one |
   | --- | --- |
-  | `timeout`, `memory` | By name, at every layer: an item `NAME=VALUE` takes the place of the item with its name, and the others stay. `MURU_SERVE_TIMEOUT=hard=60s` keeps the project's other timeouts |
+  | `timeout`, `memory` | By name, at every layer: an item `NAME=VALUE` takes the place of the item with its name, and the others stay. `MURU_SERVE_TIMEOUT=hard=60s` keeps the project's other timeouts. Each item keeps the layer that gave it (issue 1262): the row `--print-config` prints for the list names every layer that gave an item of it, and the caps line beneath and a cap's `from` in the status name the one layer whose item is in force (section 4.6) |
   | Static entries | By path prefix, at every layer: an entry takes the place of the entry with its prefix, whole, or is added |
   | `pass_env`, `access_log_exclude` | The serve file adds to the project's list. A variable or an option gives the whole list, in place of what the files gave |
   | `trusted_proxy`, `services` | Replaced |
