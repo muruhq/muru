@@ -335,8 +335,9 @@ pub struct RunState {
     /// with what set it (issue 1255).
     pub caps: Vec<pb::RequestCap>,
     /// The directories the run writes to, whose file systems its status
-    /// gives (issue 1258).
-    pub dirs: Vec<muru_controller::filesystems::Dir>,
+    /// gives (issue 1258), and what its metrics say of them and of the
+    /// cgroup (issue 1261).
+    pub system: Arc<SystemSamples>,
 }
 
 /// The import reports of a run's last few loads (section 6.18), each
@@ -428,7 +429,8 @@ struct Seen {
 }
 
 impl RunProcesses {
-    /// What the run lists, before its host has announced any worker.
+    /// What the run lists, before its host has announced any worker,
+    /// with the report the limits are kept in under `muructl serve`.
     pub fn new(
         mode: &'static str,
         app: String,
@@ -436,6 +438,7 @@ impl RunProcesses {
         groups: Vec<String>,
         listeners: Vec<SocketAddr>,
         release: Arc<AtomicU32>,
+        limits: crate::serve_limits::SharedReport,
     ) -> Arc<Self> {
         Arc::new(Self {
             mode,
@@ -447,7 +450,7 @@ impl RunProcesses {
             release,
             live: muru_controller::processes::Live::default(),
             cpu: Arc::default(),
-            limits: Arc::default(),
+            limits,
             scaling: std::sync::OnceLock::new(),
             seen: Mutex::default(),
         })
@@ -1059,14 +1062,90 @@ fn worker_event_samples() -> Vec<muru_edge::metrics::Sample> {
         .collect()
 }
 
+/// What a run's and a serve's metrics say of where they run (section
+/// 11.1, issue 1261), beside the request figures: the file systems
+/// their directories are on and, under `muructl serve` in a cgroup v2,
+/// the cgroup's figures. Built once at the start and shared by the
+/// admin socket, the serve's admin port and the dashboard, so the three
+/// agree.
+pub struct SystemSamples {
+    /// The directories the run writes to, which its status gives too.
+    pub dirs: Vec<muru_controller::filesystems::Dir>,
+    /// The container's limits as the memory check last read them; none
+    /// for a development run and outside a cgroup v2.
+    limits: crate::serve_limits::SharedReport,
+}
+
+impl SystemSamples {
+    /// How long a scrape waits for the file systems to answer, which is
+    /// what the daemon's waits.
+    const FILE_SYSTEMS: Duration = Duration::from_secs(2);
+
+    /// The samples of `dirs`' file systems and of the limits `limits`
+    /// holds.
+    pub fn new(
+        dirs: Vec<muru_controller::filesystems::Dir>,
+        limits: crate::serve_limits::SharedReport,
+    ) -> Arc<Self> {
+        Arc::new(Self { dirs, limits })
+    }
+
+    /// The report the limits are kept in, for the memory check to fill.
+    pub fn limits(&self) -> crate::serve_limits::SharedReport {
+        Arc::clone(&self.limits)
+    }
+
+    /// The samples now: the file systems asked off the runtime and left
+    /// out when one does not answer in time, so a file system that
+    /// hangs holds no scrape up, then the cgroup's figures as last
+    /// read, with no read of the cgroup for the scrape.
+    pub async fn samples(&self) -> Vec<muru_edge::metrics::Sample> {
+        let mut samples = Vec::new();
+
+        let asked = {
+            let dirs = self.dirs.clone();
+
+            tokio::time::timeout(
+                Self::FILE_SYSTEMS,
+                tokio::task::spawn_blocking(move || {
+                    muru_controller::filesystems::systems(
+                        &dirs,
+                        &muru_controller::filesystems::Threshold::default(),
+                    )
+                }),
+            )
+            .await
+        };
+
+        if let Ok(Ok(systems)) = asked {
+            samples.extend(muru_controller::filesystems::samples(&systems));
+        }
+
+        if let Some(limits) = &*self.limits.lock().expect("limits report poisoned") {
+            samples.extend(muru_controller::filesystems::cgroup_samples(limits));
+        }
+
+        samples
+    }
+
+    /// The Prometheus text of these samples alone, which is what a
+    /// serve's `/metrics` gives until its application is served.
+    pub async fn text(&self) -> String {
+        render(&aggregate(self.samples().await))
+    }
+}
+
 /// The Prometheus text of a run: the edge's request metrics, the pools'
-/// and the listeners', and the workers replaced and gone, which
-/// `/metrics` on the dashboard shows too.
-pub fn metrics_text(
+/// and the listeners', the workers replaced and gone, and what `system`
+/// gives of the file systems and the cgroup, which `/metrics` on the
+/// dashboard shows too.
+pub async fn metrics_text(
     pools: &Pools,
     access_log: &AccessLog,
     connections: &muru_edge::ConnectionCounts,
+    system: &SystemSamples,
 ) -> String {
+    let system = system.samples().await;
     let routing = pools.current();
     let samples = access_log
         .metrics()
@@ -1076,7 +1155,8 @@ pub fn metrics_text(
         .chain(connections.samples())
         .chain(worker_event_samples())
         .chain(output_dropped_samples())
-        .chain(load_samples());
+        .chain(load_samples())
+        .chain(system);
     render(&aggregate(samples))
 }
 
@@ -1732,7 +1812,7 @@ impl Admin for Service {
         // now, off the runtime. A run has no threshold of its own, so
         // one is low under the daemon's default.
 
-        let dirs = state.dirs.clone();
+        let dirs = state.system.dirs.clone();
         let file_systems = tokio::task::spawn_blocking(move || {
             muru_controller::filesystems::systems(
                 &dirs,
@@ -2109,7 +2189,13 @@ impl Admin for Service {
     ) -> Result<Response<pb::MetricsText>, Status> {
         let state = &self.state;
         Ok(Response::new(pb::MetricsText {
-            text: metrics_text(&state.pools, &state.access_log, &state.connections),
+            text: metrics_text(
+                &state.pools,
+                &state.access_log,
+                &state.connections,
+                &state.system,
+            )
+            .await,
         }))
     }
 
@@ -2622,6 +2708,40 @@ impl Admin for Service {
 #[cfg(test)]
 mod tests {
     use super::RunEvents;
+
+    #[tokio::test]
+    async fn the_system_samples_have_file_systems_and_a_cgroup_only_with_a_report() {
+        // Issue 1261: a development run has no limits report, so its
+        // metrics carry the file systems alone.
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let dirs = vec![muru_controller::filesystems::Dir::new("run", dir.path())];
+        let system = super::SystemSamples::new(dirs, Default::default());
+        let text = system.text().await;
+        assert!(text.contains("\nmuru_filesystem_size_bytes{"), "{text}");
+        assert!(text.contains("dirs=\"run\"} "), "{text}");
+        assert!(!text.contains("muru_cgroup_"), "{text}");
+
+        // A serve's memory check fills the report: the cgroup's figures
+        // are then given as it last read them.
+
+        *system.limits().lock().expect("limits") = Some(super::pb::CgroupLimits {
+            memory_max: 1 << 30,
+            memory_used: 1 << 20,
+            headroom: 128 << 20,
+            ..Default::default()
+        });
+        let text = system.text().await;
+        assert!(
+            text.contains("\nmuru_cgroup_memory_max_bytes 1073741824\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nmuru_cgroup_memory_headroom_bytes 134217728\n"),
+            "{text}"
+        );
+        assert!(!text.contains("muru_cgroup_cpu_quota"), "{text}");
+    }
 
     #[test]
     fn a_detour_is_named_by_its_id_through_every_reload() {
