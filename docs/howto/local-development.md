@@ -202,7 +202,6 @@ every project you deploy, each under its application's name:
 # the user daemon's muru.toml
 [secrets.store.local]
 kind = "file"
-writable = true
 
 [secrets.default]
 store = "local"

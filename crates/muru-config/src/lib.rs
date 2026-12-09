@@ -3024,12 +3024,6 @@ pub struct SecretStore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]
     pub timeout: Option<String>,
-    /// For a file store, whether the daemon sets and removes its values
-    /// for the clients of the Admin API, `muructl secret` among them. A
-    /// store whose directory something else writes leaves it off.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[schemars(extend("default" = false))]
-    pub writable: bool,
 }
 
 /// The `[timeouts]` table of a release or a `[tool.muru]` table (section

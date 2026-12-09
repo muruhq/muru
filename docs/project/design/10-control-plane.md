@@ -128,7 +128,6 @@ Applications need credentials, and the configuration model refers to them by nam
 ```toml
 [secrets.store.local]
 kind = 'file'
-writable = true
 
 [secrets.store.ci]
 kind = 'env'
@@ -153,11 +152,11 @@ timeout = '5s'
 
   The application's settings cross the Admin API whole (issue 1244): `pb::AppSettings` carries the bindings as `secrets`, a map from the secret's name to a store and key, and the application's own client classes (section 4.14) as `client_classes`, each a JSON object with a table's keys, as `services` are carried. `GetApp` gives both, `SetAppSettings` takes both, a binding replacing the one of its name and the classes given replacing the ones set, and `unset` takes `secrets.NAME`, `secrets`, `client_class.NAME` and `client_class`. A change of the classes is published to the edge at once, as a change of the caps is. `muructl app set --secret NAME=STORE:KEY` sends a binding when NAME is a lower-case identifier with no `:file`, and otherwise the variable it always sent, which `bind_secrets` still takes as a binding when it has a secret's name.
 
-- **Values through the Admin API (issue 1228, ADR 0129).** A client that reaches a daemon only through the Admin API gives a secret its value with `SetSecret`, removes it with `RemoveSecret` and lists with `ListSecrets` (`secret_admin`). The rules:
+- **Values through the Admin API (issues 1228 and 1253, ADRs 0129 and 0133).** A client that reaches a daemon only through the Admin API gives a secret its value with `SetSecret`, removes it with `RemoveSecret` and lists with `ListSecrets` (`secret_admin`). The rules:
 
   - *What a call names.* A `oneof`: a store and a key, or an application and a secret by the name its project gives it. For the second the daemon finds the store and key as a deploy that gives no binding does (`app_settings::binding_of`: the application's binding, then `[secrets.default]`), so a client never learns the key layout. The application need not exist, so a value can be set before the first deploy.
 
-  - *What may be written.* Only a file store whose table has `writable = true`, which is false by default and refused on an env or exec store when the file is read. A store whose `path` is a directory another process fills is left unmarked and is only read.
+  - *What may be written.* Any file store; an env or exec store is refused, since Muru does not keep its values. No key of a store's table says whether it is written (ADR 0133): `writable` is not a key, and a file that has it is refused as any unknown key is. A store whose `path` is a directory another process fills is kept from Muru's writes by the directory: a read-only mount, or an owner other than the daemon's user with no write permission for it. A write or a removal the system refuses for that (`EROFS`, `EACCES`, `EPERM`) is `FAILED_PRECONDITION` with a message that names the store, its directory and that the daemon's user cannot write it (`ValueError::unwritable`). The helper makes a store's directory when it is not there, mode 0700; one that exists keeps its owner's permission bits and loses its group's and others', so a directory its owner made read-only stays read-only.
 
   - *Keys and values.* One helper in `secrets` checks a key (not empty, no `/`, no leading `.`) for every call, a removal included, since the daemon removes with its own rights and an unchecked key would reach files outside the store. A value is text with the ends of lines after it removed, not empty, without a NUL and at most `secrets::MAX_VALUE` (65536 bytes). It is written to a temporary file in the store's directory and renamed over the key.
 
@@ -169,7 +168,7 @@ timeout = '5s'
 
   - *A changed value* reaches an application with a new release, as before: nothing starts a release's host again to read its secrets afresh.
 
-  - *`muructl secret`* goes through the API when a daemon is reached, an instance on another machine included, and works on the store's files with the same helper only when none runs, where `writable` is not consulted since nothing but the files' permissions stands between the user and them. `--app APP NAME` gives the application and secret form.
+  - *`muructl secret`* goes through the API when a daemon is reached, an instance on another machine included, and works on the store's files with the same helper only when none runs, so the command gives the same answer either way; a directory that cannot be written is refused with the same message, naming the user running the command in place of the daemon's. `--app APP NAME` gives the application and secret form.
 
   A secret the project does not name is not set this way, and the calls get a permission of their own with roles (issue 146).
 

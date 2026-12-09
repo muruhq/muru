@@ -139,8 +139,8 @@ service Admin {
   rpc PruneLogs(PruneLogsRequest) returns (PruneLogsResponse);
 
   // The certificates of the daemon's store and those its hosts and listeners serve.
-  // Issue 1228: the values of a file secret store the
-  // daemon's file marks writable. A call names a store and a key, or an
+  // Issues 1228 and 1253: the values of a file secret store. A call
+  // names a store and a key, or an
   // application and a secret by the name its project gives it, for which
   // the daemon finds the store and key as a deploy would: the
   // application's binding, then the daemon's default. A key is checked
@@ -948,7 +948,8 @@ message Secret {
   optional bool has_value = 3;       // whether the key has a value; absent for an exec store, whose command is not run to find out
   optional uint64 set_unix_ms = 4;   // when a file store's value was last set
   repeated SecretUse uses = 5;       // the applications' secrets a release made now would read from this key
-  bool writable = 6;                 // whether SetSecret and RemoveSecret may change it: its store is a file store marked writable
+  reserved 6;                        // was writable: any file store is written, and a directory that cannot be is refused when it is tried (issue 1253)
+  reserved "writable";
 }
 
 // A secret of an application that reaches a key.

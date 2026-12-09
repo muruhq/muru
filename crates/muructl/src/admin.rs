@@ -6337,8 +6337,7 @@ async fn secret_way(socket: &SocketArgs, files: &DaemonFileArgs) -> anyhow::Resu
 }
 
 /// The file store `store` of the daemon's file, for writing it with no
-/// daemon running: its directory and whether its table marks it
-/// writable.
+/// daemon running.
 fn secret_store_files(
     locations: &Locations,
     store: &str,
@@ -6381,6 +6380,22 @@ fn secret_value() -> anyhow::Result<String> {
     muru_controller::secrets::check_value(&value)
         .map_err(|error| anyhow::anyhow!("{error}: give the value on standard input"))?;
     Ok(value)
+}
+
+/// Why a write or a removal of the store's files failed, with no
+/// daemon running: a directory this user cannot write is named with its
+/// store, as the daemon names it for its own user (issue 1253).
+fn secret_files_error(
+    stored: &pb::SecretRef,
+    doing: &str,
+    error: muru_controller::secrets::ValueError,
+) -> anyhow::Error {
+    let label = format!("{}/{}", stored.store, stored.key);
+
+    match error.unwritable(&stored.store, "the user running this command") {
+        Some(unwritable) => anyhow::anyhow!("secret {label}: {unwritable}"),
+        None => anyhow::Error::new(error).context(format!("{doing} secret {label}")),
+    }
 }
 
 /// One line of a listing: the key, whether and when it was set, and
@@ -6459,14 +6474,8 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                     let store = secret_store_files(&locations, &stored.store)?;
                     let directory = store.directory().expect("a file store");
 
-                    muru_controller::secrets::set_value(
-                        directory,
-                        &stored.key,
-                        &secret_value()?,
-                    )
-                    .with_context(|| {
-                        format!("setting secret {}/{}", stored.store, stored.key)
-                    })?;
+                    muru_controller::secrets::set_value(directory, &stored.key, &secret_value()?)
+                        .map_err(|error| secret_files_error(&stored, "setting", error))?;
 
                     pb::Secret {
                         store: stored.store,
@@ -6524,7 +6533,6 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                                 has_value: Some(true),
                                 set_unix_ms: Some(set),
                                 uses: Vec::new(),
-                                writable: found.writable,
                             })
                             .collect(),
                     }
@@ -6576,9 +6584,8 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                     let store = secret_store_files(&locations, &stored.store)?;
                     let directory = store.directory().expect("a file store");
 
-                    muru_controller::secrets::remove_value(directory, &stored.key).with_context(
-                        || format!("removing secret {}/{}", stored.store, stored.key),
-                    )?;
+                    muru_controller::secrets::remove_value(directory, &stored.key)
+                        .map_err(|error| secret_files_error(&stored, "removing", error))?;
 
                     pb::Secret {
                         store: stored.store,
