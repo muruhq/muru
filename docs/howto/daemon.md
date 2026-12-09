@@ -282,7 +282,8 @@ of the application from when it is set, the serving one included, and
 The entrypoint, interface, interpreter and the other settings that say
 what the code is stay with the source and the deploy, as do the tables.
 `muructl app unset` removes settings by key, and `muructl app show`
-lists them:
+lists them, with the [caps in force](timeouts.md#the-caps-in-force) on
+what the application's releases may ask for a request beneath them:
 
 ```
 muructl app unset shop env.SHOP_DATABASE processes
@@ -1574,7 +1575,15 @@ logs     /var/log/muru
 cache    /var/cache/muru
 apps     2 (3 releases)
 websockets 0 open
+caps     max_body_size 100MB (built-in), queue_timeout 30s (built-in), request_deadline 10m (built-in), body_idle_timeout 5m (built-in), response_idle_timeout 5m (built-in), websocket_max_message_size 64MB (built-in)
+disk     /var/lib/muru (state, envs, uv-cache, sources, spool) 41.2GB free of 98.0GB
+disk     /run/muru (run) 1.9GB free of 2.0GB
 ```
+
+The `caps` line lists the node's [caps on what an application may ask
+for a request](timeouts.md#the-caps-in-force), each with what it comes
+from. Each `disk` line is a [file system the daemon's directories are
+on](disk-space.md#room-on-the-file-systems), with its room.
 
 With no daemon running, `muructl daemon status` says so, names where a
 daemon started with the same location options and environment would

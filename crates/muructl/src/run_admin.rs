@@ -331,6 +331,12 @@ pub struct RunState {
     pub named: muru_controller::places::Listing,
     /// The upload spool.
     pub spool: Option<PathBuf>,
+    /// The caps on what the application may ask for a request, each
+    /// with what set it (issue 1255).
+    pub caps: Vec<pb::RequestCap>,
+    /// The directories the run writes to, whose file systems its status
+    /// gives (issue 1258).
+    pub dirs: Vec<muru_controller::filesystems::Dir>,
 }
 
 /// The import reports of a run's last few loads (section 6.18), each
@@ -1721,7 +1727,24 @@ impl Admin for Service {
         _: Request<pb::GetStatusRequest>,
     ) -> Result<Response<pb::Status>, Status> {
         let state = &self.state;
+
+        // Issue 1258: the file systems its directories are on, asked
+        // now, off the runtime. A run has no threshold of its own, so
+        // one is low under the daemon's default.
+
+        let dirs = state.dirs.clone();
+        let file_systems = tokio::task::spawn_blocking(move || {
+            muru_controller::filesystems::systems(
+                &dirs,
+                &muru_controller::filesystems::Threshold::default(),
+            )
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?;
+
         Ok(Response::new(pb::Status {
+            file_systems,
+            caps: state.caps.clone(),
             services: Vec::new(),
             budget_memory: None,
             budget_memory_from: String::new(),

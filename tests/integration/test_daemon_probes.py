@@ -141,6 +141,15 @@ max_workers = 2
         status = daemon.muructl("status").stdout
         assert "(memory from memory.max 1.0GB less 128MB of headroom" in status, status
 
+        # Issue 1258: the metrics carry the cgroup's figures and the
+        # node's memory budget.
+
+        metrics = daemon.muructl("metrics").stdout
+        assert f"muru_cgroup_memory_max_bytes {1 << 30}" in metrics, metrics
+        assert f"muru_cgroup_memory_headroom_bytes {128 << 20}" in metrics, metrics
+        assert "\nmuru_cgroup_memory_used_bytes " in metrics, metrics
+        assert f"muru_budget_memory_bytes {(1 << 30) - (128 << 20)}" in metrics, metrics
+
         # One worker takes 120MB; then less than the headroom is left.
 
         assert daemon.get("/grow?mb=120").status == 200

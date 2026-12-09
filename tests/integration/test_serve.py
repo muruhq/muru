@@ -817,6 +817,11 @@ inputs.name = { default = 'pod' }
         elsewhere = support.short_dir("muru-none-")
         status = json.loads(run("status", "--json").stdout)
         own = ["--", "python", "-c", "import os; print(os.environ.get('MURU_INSTANCE_ID'))"]
+
+        # Issue 1255: a serve's status carries its caps on a request.
+
+        assert len(status["caps"]) == 6, status
+        assert {cap["from"] for cap in status["caps"]} <= {"built-in", "the serve's settings"}
         here = run("exec", *own, cwd=project, run_dir=elsewhere)
         assert (here.returncode, here.stdout) == (0, f"{status['instance_id']}\n"), here.stderr
         chosen = run("exec", "--instance", status["instance_id"][:12], *own, run_dir=elsewhere)

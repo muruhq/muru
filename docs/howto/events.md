@@ -58,6 +58,10 @@ dropped: its log says when that begins, and a `host.events_dropped`
 warning, recorded ahead of the events it kept, says how many. The
 release's log has a line for every event either way.
 
+The daemon raises `disk.low` when a file system its directories are on
+has less room than [`disk_warning`](disk-space.md#a-warning-before-one-fills)
+allows, and `disk.recovered` when it has room again.
+
 A [development run](run-settings.md) and `muructl serve` answer `muructl
 events` too, for the events their hosts raise: workers started,
 recycled, replaced or exited, requests past a timeout or the deadline,

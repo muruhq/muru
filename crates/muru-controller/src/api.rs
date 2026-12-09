@@ -503,7 +503,29 @@ impl Admin for Service {
             })
             .collect();
 
+        // Issue 1255: the node's caps on what an application may ask
+        // for a request, each from the daemon's table or built-in.
+
+        let caps = crate::caps::node_caps(
+            &crate::caps::values(&info.limits.read().expect("limits poisoned").caps),
+            &crate::caps::node_from(&info.caps_stated.read().expect("caps poisoned")),
+        );
+
+        // Issue 1258: the file systems its directories are on, asked
+        // now, off the runtime.
+
+        let file_systems = {
+            let info = Arc::clone(&self.handle.info);
+            let apps = apps.clone();
+
+            tokio::task::spawn_blocking(move || info.file_systems(&apps))
+                .await
+                .map_err(internal)?
+        };
+
         Ok(Response::new(pb::Status {
+            file_systems,
+            caps,
             services,
             budget_memory,
             budget_memory_from,
@@ -592,6 +614,7 @@ impl Admin for Service {
         let maintenance = app_maintenance(&self.handle.store).map_err(internal)?(&app.name);
         let owners = self.handle.store.ownership().map_err(internal)?;
         Ok(Response::new(pb::App {
+            caps_in_force: self.caps_in_force(&app.name),
             deployment: owner_of(&owners, Kind::App, &app.name),
             ..app_message(app, maintenance)
         }))
@@ -1263,6 +1286,7 @@ impl Admin for Service {
         }
 
         Ok(Response::new(pb::DeployPlan {
+            caps_in_force: self.caps_in_force(&request.app),
             deployment: placing.name,
             deployment_origin: placing.phrase,
             notes: placing.notes,
@@ -6334,6 +6358,7 @@ fn app_maintenance(
 fn app_message(app: crate::model::App, (maintenance, by): (bool, String)) -> pb::App {
     pb::App {
         deployment: String::new(),
+        caps_in_force: Vec::new(),
         name: app.name,
         current_release: app.current.unwrap_or_default(),
         previous_release: app.previous.unwrap_or_default(),
@@ -6350,6 +6375,19 @@ fn app_message(app: crate::model::App, (maintenance, by): (bool, String)) -> pb:
 }
 
 impl Service {
+    /// Issue 1255: the caps in force on what an application may ask
+    /// for a request, the node's alone for one that does not exist.
+    fn caps_in_force(&self, app: &str) -> Vec<pb::RequestCap> {
+        let info = &self.handle.info;
+
+        crate::caps::in_force_for(
+            &self.handle.store,
+            app,
+            &info.limits.read().expect("limits poisoned"),
+            &info.caps_stated.read().expect("caps poisoned"),
+        )
+    }
+
     /// The release named, or the application's current release when none
     /// is; checked to exist.
     /// Section 9.6: the applications whose deploys and rollouts an active

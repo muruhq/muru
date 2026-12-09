@@ -2507,6 +2507,48 @@ pub(crate) fn request_caps(
     (caps, from)
 }
 
+/// The directories a run or a serve writes to, whose file systems its
+/// status gives (issue 1258): its run directory, a development run's
+/// files in the user state location, the upload spool and the
+/// application's data directory, with the media and uploads parts
+/// where they are outside it.
+pub(crate) fn status_dirs(
+    run_dir: &Path,
+    state: Option<&Path>,
+    spool: &Path,
+    data: Option<&muru_config::places::DataDirs>,
+) -> Vec<muru_controller::filesystems::Dir> {
+    use muru_controller::filesystems::{Dir, data_dirs};
+
+    let mut dirs = vec![Dir::new("run", run_dir)];
+    dirs.extend(state.map(|state| Dir::new("state", state)));
+    dirs.push(Dir::new("spool", spool));
+    dirs.extend(data.into_iter().flat_map(|data| data_dirs(data, None)));
+    dirs
+}
+
+/// The caps as a run's or a serve's status gives them (issue 1255),
+/// each with what set it: `[run.limits]` or the option for a run, the
+/// serve's settings for a serve, whose flags, variables and serve file
+/// reach the run as options, and built-in where nothing did.
+pub(crate) fn status_caps(
+    args: &RunArgs,
+    resolved: &Resolved,
+    serve: bool,
+) -> Vec<muru_proto::admin::v1::RequestCap> {
+    use muru_controller::caps;
+
+    let (node, from) = request_caps(args, resolved);
+
+    let from = from.map(|from| match from {
+        None => caps::BUILT_IN.to_owned(),
+        Some(_) if serve => "the serve's settings".to_owned(),
+        Some(from) => from.to_owned(),
+    });
+
+    caps::node_caps(&caps::values(&node), &from)
+}
+
 /// How a run or a serve raises each of the five caps, as a message
 /// that says a request was lowered names it.
 pub(crate) fn cap_options(serve: bool) -> [String; muru_controller::caps::COUNT] {
@@ -6789,6 +6831,13 @@ async fn run_with(
             places: resolved.places.clone(),
             named: resolved.listing(),
             spool: Some(spool_dir.clone()),
+            caps: status_caps(&args, &resolved, serve.is_some()),
+            dirs: status_dirs(
+                &run_dir,
+                serve.is_none().then_some(files_dir.as_path()),
+                &spool_dir,
+                resolved.places.data.as_ref(),
+            ),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {

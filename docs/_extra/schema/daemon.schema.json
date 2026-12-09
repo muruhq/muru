@@ -286,6 +286,11 @@
           "description": "Let `muructl detour run` put a development run behind this daemon's edge as a release of an application; off unless set, read when the daemon starts, and refused by a system daemon.",
           "type": "boolean"
         },
+        "disk_warning": {
+          "default": "10%",
+          "description": "The room a file system that the daemon writes to must have left, as a share of its size such as `10%`, which holds for its inodes too, or as a size such as `1GB`. The daemon checks once a minute: a file system that goes under it raises the event `disk.low`, and one that rises a tenth above it again raises `disk.recovered`. `muructl status` marks a file system under it as low, and `muructl doctor` warns of one. `0%` turns the warning off.",
+          "type": "string"
+        },
         "keep_command_runs": {
           "default": 20,
           "description": "How many runs of each of an application's commands are kept, with their output, once they have ended; at least 1.",

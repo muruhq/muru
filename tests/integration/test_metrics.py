@@ -126,7 +126,7 @@ def test_the_listener_comes_from_the_configuration_file(tmp_path: Path) -> None:
     daemon = start_daemon(
         tmp_path,
         listeners=[(support.free_port(), False)],
-        config_extra=f"[metrics]\nlisten = '127.0.0.1:{port}'\n",
+        config_extra=f"[metrics]\nlisten = '127.0.0.1:{port}'\n\n[daemon]\ndisk_warning = '100%'\n",
     )
 
     try:
@@ -135,6 +135,36 @@ def test_the_listener_comes_from_the_configuration_file(tmp_path: Path) -> None:
         assert headers["content-type"] == TEXT_FORMAT
         assert "muru_snapshot_version" in body
         assert "muru_requests_total" not in body
+
+        # Issue 1258: the status gives the file system the state
+        # directory is on, once, with what else of the daemon's is on
+        # it, and the metrics give the same as one series.
+
+        answer = json.loads(daemon.muructl("status", "--json").stdout)
+        systems = [system for system in answer["file_systems"] if "state" in system["dirs"]]
+        assert len(systems) == 1, answer
+        (system,) = systems
+        assert system["path"] == str(tmp_path / "state"), system
+        assert system["size_bytes"] >= system["avail_bytes"] > 0, system
+        devices = [system["device"] for system in answer["file_systems"]]
+        assert len(devices) == len(set(devices)), answer
+        labels = f'device="{system["device"]}",dirs="{",".join(system["dirs"])}"'
+        assert f"muru_filesystem_size_bytes{{{labels}}} {system['size_bytes']}" in body, body
+        assert f"muru_filesystem_avail_bytes{{{labels}}} " in body, body
+
+        # Every file system is under a threshold of all of it, so the
+        # status marks it low, and the daemon said so once as it started.
+
+        assert system["low"], system
+        shown = daemon.muructl("status").stdout
+        assert re.search(rf"^disk     {re.escape(system['path'])} \(state.*, low$", shown, re.M)
+        wait_for(lambda: "disk.low" in daemon.events())
+        low = [
+            line
+            for line in daemon.muructl("events").stdout.splitlines()
+            if "disk.low" in line and system["path"] + " (" in line
+        ]
+        assert len(low) == 1 and "under the 100% of [daemon] disk_warning" in low[0], low
     finally:
         daemon.stop()
 

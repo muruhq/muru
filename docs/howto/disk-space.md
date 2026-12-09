@@ -7,6 +7,75 @@ application's [data directory](data-directory.md), which every release
 shares, is not a release's and goes only with the application, when
 asked.
 
+## Room on the file systems
+
+`muructl status` has a `disk` line for each file system that the
+daemon's directories are on, with where it is, what of Muru's is on it,
+and its room:
+
+```console
+$ muructl status
+...
+disk     /var/lib/muru (state, run, log, cache, envs, uv-cache, sources, spool) 4.1GB free of 10.0GB
+disk     /srv/site/data (data:site) 1.2GB free of 20.0GB, low
+```
+
+The daemon asks each directory it writes to which file system it is
+on: the state, run, log and cache directories, the directories `envs`,
+`uv-cache`, `python`, `sources`, `static` and `spool` in the state
+directory, and each application's [data directory](data-directory.md)
+as `data:APP`, with its media and uploads parts as `media:APP` and
+`uploads:APP` where they are outside it. Directories on one file system
+are one line, so a volume mounted on a directory inside the state
+directory has a line of its own. A directory that does not exist yet is
+on no line.
+
+The figures are read when the status is asked for, so a volume that was
+resized shows its new size at once. The room is what the daemon's user
+may write, without the part a file system keeps for root. Where a
+directory is not on a volume of a fixed size, the figures are those of
+the file system it is on: for a Kubernetes `emptyDir` with a
+`sizeLimit` that is the node's disk, not the limit.
+
+With `--json` the file systems are `file_systems`, each with `device`,
+`path`, `dirs`, `size_bytes`, `avail_bytes`, `inodes`, `inodes_avail`
+and `low`. The admin API gives the same on `GetStatus`, and the
+[metrics](metrics.md#what-is-reported) carry them as
+`muru_filesystem_size_bytes`, `muru_filesystem_avail_bytes`,
+`muru_filesystem_inodes` and `muru_filesystem_inodes_avail`. A
+development run and `muructl serve` list theirs in `muructl status`: the
+run directory, a run's files as `state`, the upload spool and the data
+directory.
+
+### A warning before one fills
+
+`disk_warning` in the `[daemon]` table of the daemon's configuration
+file is the room a file system must have left: a share of its size,
+which holds for its inodes too, or a size.
+
+```toml
+[daemon]
+disk_warning = "10%"
+```
+
+It is `10%` unless set, and `1GB` is a size. The daemon checks as it
+starts and once a minute. A file system that goes under the threshold
+is marked `low` in the status and raises the [event](events.md)
+`disk.low`, a warning that names the file system, what of Muru's is on
+it and the room left. Its subject is the first of the directories on
+the file system, as the `disk` line lists them:
+
+```
+   412 09:14:02 warning  disk.low             data:site                the file system at /srv/site/data (data:site) has 1.2GB free of 20.0GB and 1310210 inodes free of 1310720, under the 10% of [daemon] disk_warning
+```
+
+When the file system has a tenth more than the threshold again, the
+daemon raises `disk.recovered`. A file system that stays low raises
+`disk.low` once, and once more each time the daemon starts while it is
+low. `0%` turns the warning off, and `muructl daemon reload` takes a
+changed value at the next check. [`muructl doctor`](doctor.md) warns of
+each file system under the threshold.
+
 ## Seeing what releases take
 
 ```console

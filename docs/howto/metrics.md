@@ -98,6 +98,15 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
 | `muru_snapshot_version` | gauge | | the routing snapshot in force at the edge, 0 in development mode |
+| `muru_filesystem_size_bytes` | gauge | device, dirs | the size of each [file system the daemon's directories are on](disk-space.md#room-on-the-file-systems); `device` is the file system's device and `dirs` what of Muru's is on it, joined by commas, so each file system is one series |
+| `muru_filesystem_avail_bytes` | gauge | device, dirs | the room left on it for the daemon's user |
+| `muru_filesystem_inodes` | gauge | device, dirs | how many inodes it has; absent for a file system that counts none |
+| `muru_filesystem_inodes_avail` | gauge | device, dirs | the inodes left on it for the daemon's user |
+| `muru_cgroup_memory_max_bytes` | gauge | | the memory limit of the cgroup the daemon runs in; absent without a cgroup v2 or a limit |
+| `muru_cgroup_memory_used_bytes` | gauge | | the memory that cgroup uses, less inactive file pages; absent without a cgroup v2 |
+| `muru_cgroup_memory_headroom_bytes` | gauge | | the memory the [memory guard](memory.md) keeps free in it; absent without a limit |
+| `muru_cgroup_cpu_quota` | gauge | | the cgroup's CPU quota in CPUs; absent without one |
+| `muru_budget_memory_bytes` | gauge | | the memory limit of the [node's budget](scaling.md); absent when the node has none |
 
 A request answered before any release serves, or refused by the routing
 tables, carries no application or release labels. One the edge refuses
@@ -105,6 +114,9 @@ after routing it to an application, for a rate limit, a method
 restriction or maintenance, carries that application's labels. One
 answered from a static directory carries none, including one a [client
 class's route](overlays.md#what-an-overlay-changes) sends to a snapshot.
+
+The file system, cgroup and budget families are the daemon's: a
+development run and `muructl serve` do not report them.
 
 Some figures are read from these families rather than exported on their
 own: the time requests wait for a worker is the `queue` phase of

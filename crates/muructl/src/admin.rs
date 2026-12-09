@@ -4914,6 +4914,9 @@ pub async fn show_status(
             print_limits(limits);
         }
 
+        print!("{}", caps_line(&status.caps));
+        print!("{}", disk_lines(&status.file_systems));
+
         if let Some(data) = &data {
             print!("{}", data_lines(data, false));
         }
@@ -4969,12 +4972,73 @@ pub async fn show_status(
         print_limits(limits);
     }
 
+    print!("{}", caps_line(&status.caps));
+    print!("{}", disk_lines(&status.file_systems));
+
     if let Some(data) = &data {
         println!("app      {}", data.app);
         print!("{}", data_lines(data, false));
     }
 
     Ok(())
+}
+
+/// The node's caps on what an application may ask for a request, as
+/// one line of `muructl status` (issue 1255): each key with its cap
+/// and, in brackets, what it comes from, the daemon's `[limits]` as
+/// `daemon`. Nothing for an answer that carries none.
+fn caps_line(caps: &[pb::RequestCap]) -> String {
+    if caps.is_empty() {
+        return String::new();
+    }
+
+    let caps: Vec<String> = caps
+        .iter()
+        .map(|cap| {
+            let from = match cap.from.as_str() {
+                muru_controller::caps::NODE => "daemon",
+                from => from,
+            };
+
+            format!("{} {} ({from})", cap.key, cap.text)
+        })
+        .collect();
+
+    format!("caps     {}\n", caps.join(", "))
+}
+
+/// The file systems an instance's directories are on, a line each of
+/// `muructl status` (issue 1258): where it is, what of Muru's is on it
+/// and its room, marked when it is under the warning threshold.
+fn disk_lines(systems: &[pb::FileSystem]) -> String {
+    systems
+        .iter()
+        .map(|system| {
+            format!(
+                "disk     {}{}\n",
+                muru_controller::filesystems::describe(system),
+                if system.low { ", low" } else { "" }
+            )
+        })
+        .collect()
+}
+
+/// The caps in force for an application, as `muructl app show` and
+/// `muructl deploy --dry-run` list them (issue 1255), a line a cap:
+/// the key, the cap and what it comes from, with the host or the route
+/// whose requests it holds for when it is not every request's.
+fn caps_in_force_lines(caps: &[pb::RequestCap]) -> Vec<String> {
+    caps.iter()
+        .map(|cap| {
+            let scope = match (cap.host.as_str(), cap.path.as_str()) {
+                ("", _) => String::new(),
+                (host, "") => format!(" by host {host}"),
+                (host, path) => format!(" by route {host}{path}"),
+            };
+
+            format!("{} {}{scope} ({})", cap.key, cap.text, cap.from)
+        })
+        .collect()
 }
 
 /// A cgroup's limits and the memory guard, as `muructl status` prints
@@ -7274,6 +7338,17 @@ fn print_deploy_plan(plan: &pb::DeployPlan) {
         println!("  {line}");
     }
 
+    // Issue 1255: the caps in force on what it may ask, whether or not
+    // one lowers anything.
+
+    if !plan.caps_in_force.is_empty() {
+        println!("  the caps on what it may ask for a request:");
+    }
+
+    for line in caps_in_force_lines(&plan.caps_in_force) {
+        println!("    {line}");
+    }
+
     if plan.builds {
         println!("  an environment would be built from the source's uv.lock");
     }
@@ -9022,11 +9097,31 @@ pub async fn app_show(app: String, socket: SocketArgs, json: bool) -> anyhow::Re
         .into_inner();
     let settings = answer.settings.unwrap_or_default();
 
+    // Issue 1255: the caps in force on what its releases may ask for a
+    // request, beside its own settings.
+
     if json {
-        return print_answer(&settings);
+        #[derive(serde::Serialize)]
+        struct WithCaps<'a> {
+            #[serde(flatten)]
+            settings: &'a pb::AppSettings,
+            caps_in_force: &'a [pb::RequestCap],
+        }
+
+        return print_answer(&WithCaps {
+            settings: &settings,
+            caps_in_force: &answer.caps_in_force,
+        });
     }
 
-    print_app_settings(&app, &settings)
+    print_app_settings(&app, &settings)?;
+    println!("caps in force on what its releases ask for a request:");
+
+    for line in caps_in_force_lines(&answer.caps_in_force) {
+        println!("  {line}");
+    }
+
+    Ok(())
 }
 
 /// What `app set` and `app unset` say: that the change waits for the next
