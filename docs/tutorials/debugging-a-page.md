@@ -106,8 +106,8 @@ to open the record:
 
 ![The toolbar open at the Timing panel of the list page](images/debugging-a-page/timing.png)
 
-Each tab is a panel of the record: Timing, its phases, from waiting for
-a worker to sending the response; Where, the worker and thread that
+Each tab is a panel of the record: Timing, its phases, from arriving at
+Muru to sending the response; Where, the worker and thread that
 served it; Response, its status, headers and compression; and Logs,
 what the application logged while serving it. Nearly all of the list's
 time is in the worker, running the application.

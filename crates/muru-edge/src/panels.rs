@@ -953,8 +953,8 @@ fn modules(worker: &admin::WorkerPart, by: f64) -> admin::PanelTable {
                     load.module,
                     if load.deferred { " (deferred)" } else { "" }
                 ),
-                millis(by + load.at_ms),
-                millis(load.ms),
+                fine(by + load.at_ms),
+                fine(load.ms),
                 load.trigger.clone(),
             ],
         })
@@ -1042,7 +1042,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
     };
 
     if worker.thread_wait > 0.0 {
-        row("waiting for a thread", millis(worker.thread_wait));
+        row("waiting for a thread", fine(worker.thread_wait));
     }
 
     if worker.gil_waits > 0 {
@@ -1050,7 +1050,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "waiting for the GIL",
             format!(
                 "{} in {}",
-                millis(worker.gil_wait),
+                fine(worker.gil_wait),
                 counted(worker.gil_waits, "wait")
             ),
         );
@@ -1075,7 +1075,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
                 format!(
                     "{} of {name} in {}",
                     generation.collections,
-                    millis(generation.ms)
+                    fine(generation.ms)
                 )
             })
             .collect();
@@ -1083,7 +1083,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "garbage collection",
             format!(
                 "{} in {}: {}",
-                millis(ms),
+                fine(ms),
                 counted(collections, "collection"),
                 generations.join(", ")
             ),
@@ -1095,7 +1095,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "modules loaded on first use",
             format!(
                 "{} in {}",
-                millis(worker.modules_ms),
+                fine(worker.modules_ms),
                 counted(worker.modules_loaded, "module")
             ),
         );
@@ -1111,7 +1111,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "waiting for an import",
             format!(
                 "{} in {}: {}",
-                millis(worker.import_waits.iter().map(|wait| wait.ms).sum()),
+                fine(worker.import_waits.iter().map(|wait| wait.ms).sum()),
                 counted(
                     u32::try_from(worker.import_waits.len()).unwrap_or(u32::MAX),
                     "wait"
@@ -1128,10 +1128,10 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "event loop held",
             format!(
                 "{} in {}, the longest {} from {} on the worker's clock",
-                millis(held.iter().map(|stretch| stretch.ms).sum()),
+                fine(held.iter().map(|stretch| stretch.ms).sum()),
                 counted(u32::try_from(held.len()).unwrap_or(u32::MAX), "stretch"),
-                millis(worker.loop_lag),
-                millis(worker.loop_lag_at)
+                fine(worker.loop_lag),
+                fine(worker.loop_lag_at)
             ),
         );
     }
@@ -1909,13 +1909,13 @@ mod tests {
             html.contains("<caption>During the request</caption>"),
             "{html}"
         );
-        assert!(html.contains("0.4ms in 3 waits"), "{html}");
+        assert!(html.contains("0.4 ms in 3 waits"), "{html}");
         assert!(
-            html.contains("1.5ms in 1 collection: 1 of generation 2 in 1.5ms"),
+            html.contains("1.5 ms in 1 collection: 1 of generation 2 in 1.5 ms"),
             "{html}"
         );
         assert!(
-            html.contains("9.0ms in 1 stretch, the longest 9.0ms from 4.0ms"),
+            html.contains("9.0 ms in 1 stretch, the longest 9.0 ms from 4.0 ms"),
             "{html}"
         );
 
@@ -1947,7 +1947,7 @@ mod tests {
             "{html}"
         );
         assert!(
-            html.contains("98ms in 1 wait: shop.reports, loaded by request 01ALOADER"),
+            html.contains("98.0 ms in 1 wait: shop.reports, loaded by request 01ALOADER"),
             "{html}"
         );
     }
@@ -1991,7 +1991,7 @@ mod tests {
         // The table counts them, and each is a row below it, the nested
         // one indented and the one past the limit counted.
 
-        assert!(html.contains("1.5ms in 4 modules"), "{html}");
+        assert!(html.contains("1.5 ms in 4 modules"), "{html}");
         assert!(
             html.contains("<summary>Modules loaded on first use</summary>"),
             "{html}"
