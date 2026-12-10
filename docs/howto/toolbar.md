@@ -350,6 +350,11 @@ stands out in the rest, which [has a section of its own](#hints):
   - **event loop held**, each stretch during the request in which the
     worker's event loop did not get to run. It says the loop was
     blocked, by this request or another one on it, not what blocked it.
+    So it can lie over the request's wait for the event loop, which
+    other requests caused, and over its own running, when it is the
+    one blocking. The worker sees a hold by a timer on the loop, due
+    every half second, running late: a stretch starts when the timer
+    was due, and the loop may have been held from before that.
 
   Beside them is **importing modules**: each module the request loaded
   for the first time in this worker, from the import that asked for it

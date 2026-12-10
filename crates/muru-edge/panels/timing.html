@@ -49,7 +49,7 @@
 <dt>finishing</dt><dd>Until the body's <code>close()</code> returned, or the ASGI application returned.</dd>
 <dt>importing modules</dt><dd>Each module the request loaded for the first time in this worker, from its import to the end of its code, with the modules it imported in turn inside it. A second request needing the same modules does not load them again. Loading them before the workers start is what <code>preload_modules</code> does.</dd>
 <dt>waiting for an import</dt><dd>Each time the request waited for a module that another request's thread was loading for the first time.</dd>
-<dt>event loop held</dt><dd>Each stretch during the request in which the worker's event loop did not get to run: it was blocked, by this request or another.</dd>
+<dt>event loop held</dt><dd>Each stretch during the request in which the worker's event loop did not get to run: it was blocked, by this request or another, so it can lie over this request's wait for the loop, which others caused, and over its own running, when it is the one blocking. The worker sees a hold by a timer on the loop, due every half second, running late, so a stretch is drawn from when the timer was due and the loop may have been held from before that.</dd>
 <dt>crossing back</dt><dd>From the worker producing the response's status and headers until Muru had read them.</dd>
 <dt><em>response head at the edge</em></dt><dd>The moment the response's status and headers came back from the worker.</dd>
 <dt>sending the response</dt><dd>From then until the last byte was sent to the client.</dd>
