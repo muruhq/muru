@@ -14,16 +14,17 @@
 
   // The phases in the order a request goes through them, which is the
   // order a point carries them in from its tenth value, each with the
-  // group its colour comes from: Muru's own, waiting, the application.
+  // group its colour comes from: Muru's own, queued for a worker,
+  // delayed inside it, the application.
 
   var phases = [
     { key: "edge", label: "edge", group: "muru" },
-    { key: "queue", label: "queue", group: "waiting" },
+    { key: "queue", label: "queue", group: "queued" },
     { key: "transit", label: "transit", group: "muru" },
-    { key: "pickup", label: "pickup", group: "waiting" },
-    { key: "gil", label: "gil", group: "waiting" },
+    { key: "pickup", label: "pickup", group: "delayed" },
+    { key: "gil", label: "gil", group: "delayed" },
     { key: "prepare", label: "prepare", group: "muru" },
-    { key: "loop", label: "loop", group: "waiting" },
+    { key: "loop", label: "loop", group: "delayed" },
     { key: "handler", label: "handler", group: "app" },
     { key: "return", label: "return", group: "muru" },
     { key: "body", label: "body", group: "app" },
@@ -87,7 +88,8 @@
       three: "#946200",
       four: dark ? "#9fb3c8" : "#627d98",
       muru: dark ? ["#3b82f6", "#60a5fa", "#93c5fd", "#bfdbfe"] : ["#1d4ed8", "#2f6fed", "#60a5fa", "#93c5fd"],
-      waiting: dark ? ["#f59e0b", "#fbbf24", "#f97316", "#ef4444"] : ["#b45309", "#d97706", "#ea580c", "#b42318"],
+      queued: dark ? ["#a78bfa"] : ["#7c3aed"],
+      delayed: dark ? ["#fbbf24", "#f97316", "#ef4444"] : ["#d97706", "#ea580c", "#b42318"],
       app: dark ? ["#34d399", "#6ee7b7"] : ["#0f6b3a", "#34a06a"],
     };
   }
@@ -182,7 +184,7 @@
     }
 
     var c = colours();
-    var used = { muru: 0, waiting: 0, app: 0 };
+    var used = { muru: 0, queued: 0, delayed: 0, app: 0 };
     var coloured = phases.map(function (phase) {
       var shades = c[phase.group];
       var colour = shades[used[phase.group] % shades.length];

@@ -143,11 +143,16 @@ pub struct Summary {
     pub muru: String,
     /// That as a share of the mean total time.
     pub muru_share: String,
-    /// What a request spent waiting, on average: the `queue`, `pickup`,
-    /// `gil` and `loop` phases.
-    pub waiting: String,
+    /// What a request spent waiting for a worker, on average: the
+    /// `queue` phase.
+    pub queued: String,
     /// That as a share of the mean total time.
-    pub waiting_share: String,
+    pub queued_share: String,
+    /// What a request spent inside its worker before the application
+    /// was called, on average: the `pickup`, `gil` and `loop` phases.
+    pub delayed: String,
+    /// That as a share of the mean total time.
+    pub delayed_share: String,
     /// The share of the last minute's periods in which the cgroup's CPU
     /// quota stopped it, as a percentage; empty when it did not.
     pub throttled: String,
@@ -162,12 +167,15 @@ impl Summary {
             Some(breakdown) => {
                 self.muru = history::describe_ms(breakdown.muru_ms);
                 self.muru_share = breakdown.share(breakdown.muru_ms);
-                self.waiting = history::describe_ms(breakdown.waiting_ms);
-                self.waiting_share = breakdown.share(breakdown.waiting_ms);
+                self.queued = history::describe_ms(breakdown.queued_ms);
+                self.queued_share = breakdown.share(breakdown.queued_ms);
+                self.delayed = history::describe_ms(breakdown.delayed_ms);
+                self.delayed_share = breakdown.share(breakdown.delayed_ms);
             }
             None => {
                 self.muru = "-".to_owned();
-                self.waiting = "-".to_owned();
+                self.queued = "-".to_owned();
+                self.delayed = "-".to_owned();
             }
         }
 
@@ -1734,7 +1742,8 @@ mod tests {
     use askama::Template;
 
     // Issue 1297: a recent request's row draws its phases as a bar, and
-    // is marked when it mostly waited, which the filter shows alone.
+    // is marked when it was mostly queued or mostly delayed, which the
+    // filters show alone.
 
     #[test]
     fn a_recent_request_is_drawn_as_a_bar_of_its_phases() {
@@ -1774,8 +1783,8 @@ mod tests {
 
         let rows: Vec<&str> = page.matches("<tr class=\"request").collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!(page.matches(r#"<tr class="request waited">"#).count(), 1);
-        let waited = page.find(r#"<tr class="request waited">"#).unwrap();
+        assert_eq!(page.matches(r#"<tr class="request queued">"#).count(), 1);
+        let waited = page.find(r#"<tr class="request queued">"#).unwrap();
         assert!(page[waited..].contains("queued"));
         assert!(!page[waited..].contains("quick"));
 
@@ -1789,7 +1798,7 @@ mod tests {
         let page = super::NodeRequestsFragment { data: &node }
             .render()
             .unwrap();
-        assert!(page.contains(r#"<tr class="request waited">"#));
+        assert!(page.contains(r#"<tr class="request queued">"#));
         assert!(page.contains(r#"<i class="ph-queue" style="width:90.0%"></i>"#));
     }
 

@@ -100,12 +100,13 @@ def test_fragments_and_assets(dashboard: tuple[support.Server, int]) -> None:
         assert body
 
     # Issue 1297: a recent request's row draws its phases as a bar, and
-    # the page has the filter for the requests that mostly waited.
+    # the page has the filters for the requests mostly queued or delayed.
 
     assert _server.get("/response/list").status == 200
     requests = fetch(port, "/fragment/requests")[2].decode()
     assert '<tr class="request' in requests and '<i class="ph-handler"' in requests
-    assert 'id="waited-only"' in fetch(port, "/")[2].decode()
+    page = fetch(port, "/")[2].decode()
+    assert 'id="queued-only"' in page and 'id="delayed-only"' in page
 
     status, headers, body = fetch(port, "/static/htmx.min.js")
     assert status == 200
@@ -246,7 +247,8 @@ def test_the_development_dashboard_serves_the_history(
 
     overview = fetch(port, "/fragment/overview")[2].decode()
     assert re.search(r'<div class="label">Muru</div><div class="value">\d+ µs</div>', overview)
-    assert '<div class="label">Waiting</div>' in overview, overview
+    assert '<div class="label">Queued</div>' in overview, overview
+    assert '<div class="label">Delayed</div>' in overview, overview
     assert "Throttled" not in overview, overview
 
     # A run exports what its workers say of themselves, as the daemon

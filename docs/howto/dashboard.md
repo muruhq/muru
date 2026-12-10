@@ -15,7 +15,7 @@ WebSockets open, charts of requests, errors, latency and what is open
 over time, recent requests and the host's and workers' output, refreshed every two seconds, with no
 sign-in. The In flight tile counts requests not yet answered, as the
 `muru_requests_in_flight` metric does, with the WebSockets open in the
-tile beside it. The Muru and Waiting tiles and the charts of where the
+tile beside it. The Muru, Queued and Delayed tiles and the charts of where the
 time went and of what requests waited for, and the bar each recent
 request draws of its phases, are
 [described below](#where-the-time-went). The workers table shows each worker's busy slots of its
@@ -162,11 +162,18 @@ Two tiles of the last minute:
   time at the edge before it waited for a worker, and crossing to the
   worker and back (the `edge`, `transit` and `return` phases). It is
   given in microseconds, with its share of the mean total time.
-- **Waiting** is what a request spent waiting, on average: for a
-  worker, for a thread, for the GIL and for the event loop (the
-  `queue`, `pickup`, `gil` and `loop` phases), with its share.
+- **Queued** is what a request spent waiting for a worker, on average
+  (the `queue` phase), with its share. It grows when every slot of a
+  group is busy, which more processes or threads, or the
+  [autoscaler](scaling.md), answer.
+- **Delayed** is what a request spent inside its worker before the
+  application was called, on average: waiting for a thread to pick it
+  up, for the GIL, and under ASGI for the event loop to run it (the
+  `pickup`, `gil` and `loop` phases), with its share. It grows with
+  how the worker's Python is shared out between its requests, which
+  its threads, processes and concurrency settle.
 
-A third tile, **Throttled**, is there when the
+A fourth tile, **Throttled**, is there when the
 [CPU quota stopped the container](containers.md#a-cpu-quota-that-stops-the-container)
 in the last minute, with the share of the quota's periods in which it
 did.
@@ -204,9 +211,13 @@ for the event loop, and through garbage collections. A request no
 worker timed, as one the edge answered itself, has its queue and
 application times alone.
 
-"Only the requests that mostly waited", above the table, leaves the
-requests that spent over half of their total time waiting: in the
-queue, for a thread, for the GIL and for the event loop. It stays set as the table refreshes.
+Two boxes above the table leave the requests that spent over half of
+their total time in one place. "queued" leaves those that waited for a
+worker for that long, and "delayed" those that waited inside their
+worker: for a thread, for the GIL and for the event loop. With both
+set, the requests that were either are left. They stay set as the
+table refreshes. In the bar the queue is purple and the three delays
+are amber to red, so the two are told apart at a glance.
 
 ### Latency by group
 

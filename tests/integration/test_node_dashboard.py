@@ -118,10 +118,10 @@ def test_pages_show_the_node_its_releases_requests_events_and_logs(
         assert body
 
     # Issue 1297: a recent request's row draws its phases as a bar, with
-    # a filter for the requests that mostly waited, and the overview has
+    # filters for the requests mostly queued or delayed, and the overview has
     # the last minute's requests by worker group.
 
-    assert 'id="waited-only"' in page
+    assert 'id="queued-only"' in page and 'id="delayed-only"' in page
     requests = fetch(port, "/fragment/node/requests")[2].decode()
     assert '<tr class="request' in requests and '<i class="ph-handler"' in requests
     assert re.search(r'<div class="phasebar" title="edge \d+\.\d\d ms, ', requests)

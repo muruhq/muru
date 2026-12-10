@@ -27,8 +27,12 @@ pub const PHASES: [&str; 10] = [
 /// the worker's link adds to a request.
 pub const MURU_PHASES: [&str; 3] = ["edge", "transit", "return"];
 
-/// The phases a request spends waiting for something to run it.
-pub const WAITING_PHASES: [&str; 4] = ["queue", "pickup", "gil", "loop"];
+/// The phase a request spends waiting for a worker.
+pub const QUEUE_PHASES: [&str; 1] = ["queue"];
+
+/// The phases in which a request is delayed inside its worker before
+/// the application is called.
+pub const DELAY_PHASES: [&str; 3] = ["pickup", "gil", "loop"];
 
 /// One moment in the history.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -250,8 +254,10 @@ pub struct Breakdown {
     pub total_ms: f64,
     /// Mean time in `MURU_PHASES`, milliseconds.
     pub muru_ms: f64,
-    /// Mean time in `WAITING_PHASES`, milliseconds.
-    pub waiting_ms: f64,
+    /// Mean time in `QUEUE_PHASES`, milliseconds.
+    pub queued_ms: f64,
+    /// Mean time in `DELAY_PHASES`, milliseconds.
+    pub delayed_ms: f64,
 }
 
 impl Breakdown {
@@ -275,7 +281,8 @@ impl Breakdown {
         Some(Self {
             total_ms: mean(&|point| point.total_ms),
             muru_ms: mean(&|point| point.in_phases(&MURU_PHASES)),
-            waiting_ms: mean(&|point| point.in_phases(&WAITING_PHASES)),
+            queued_ms: mean(&|point| point.in_phases(&QUEUE_PHASES)),
+            delayed_ms: mean(&|point| point.in_phases(&DELAY_PHASES)),
         })
     }
 
@@ -529,7 +536,8 @@ mod tests {
         assert!(near(point.phases_ms[phase("edge")], 0.02), "{point:?}");
         assert_eq!(point.phases_ms[phase("loop")], 0.0);
         assert!(near(point.in_phases(&MURU_PHASES), 0.02), "{point:?}");
-        assert!(near(point.in_phases(&WAITING_PHASES), 0.5), "{point:?}");
+        assert!(near(point.in_phases(&QUEUE_PHASES), 0.5), "{point:?}");
+        assert_eq!(point.in_phases(&DELAY_PHASES), 0.0);
 
         // Every new wait fell in (1 ms, 10 ms].
 
@@ -553,8 +561,9 @@ mod tests {
         });
         let breakdown = history.breakdown().unwrap();
         assert!(near(breakdown.muru_ms, 0.02), "{breakdown:?}");
-        assert!(near(breakdown.waiting_ms, 0.5), "{breakdown:?}");
-        assert_eq!(breakdown.share(breakdown.waiting_ms), "10% of the total");
+        assert!(near(breakdown.queued_ms, 0.5), "{breakdown:?}");
+        assert_eq!(breakdown.delayed_ms, 0.0);
+        assert_eq!(breakdown.share(breakdown.queued_ms), "10% of the total");
         assert_eq!(breakdown.share(breakdown.muru_ms), "under 1% of the total");
         assert_eq!(describe_ms(breakdown.muru_ms), "20 µs");
         assert_eq!(History::new().breakdown(), None);

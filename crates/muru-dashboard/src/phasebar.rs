@@ -32,12 +32,12 @@ pub struct Times {
 /// with the group its colour comes from.
 pub const PHASES: [(&str, &str); 10] = [
     ("edge", "muru"),
-    ("queue", "waiting"),
+    ("queue", "queued"),
     ("transit", "muru"),
-    ("pickup", "waiting"),
-    ("gil", "waiting"),
+    ("pickup", "delayed"),
+    ("gil", "delayed"),
     ("prepare", "muru"),
-    ("loop", "waiting"),
+    ("loop", "delayed"),
     ("handler", "app"),
     ("return", "muru"),
     ("body", "app"),
@@ -60,10 +60,12 @@ pub struct PhaseBar {
     /// Each phase in milliseconds, and the waits over the whole request
     /// where there were any, as the bar's title.
     pub title: String,
-    /// The request waited for more than half of its total: for a
-    /// worker, for a thread, for the GIL, for the event loop and for
-    /// the collector.
-    pub waited: bool,
+    /// The request waited for a worker for more than half of its
+    /// total.
+    pub queued: bool,
+    /// The request was delayed inside its worker for more than half of
+    /// its total: for a thread, for the GIL and for the event loop.
+    pub delayed: bool,
 }
 
 fn ms(duration: Duration) -> String {
@@ -156,12 +158,14 @@ pub fn bar(times: &Times) -> PhaseBar {
         }
     }
 
-    let waiting = times.queue + pickup.unwrap_or_default() + gil_wait + loop_held;
+    let delay = pickup.unwrap_or_default() + gil_wait + loop_held;
+    let mostly = |part: Duration| !times.total.is_zero() && part > times.total / 2;
 
     PhaseBar {
         spans,
         title: title.join(", "),
-        waited: !times.total.is_zero() && waiting > times.total / 2,
+        queued: mostly(times.queue),
+        delayed: mostly(delay),
     }
 }
 
@@ -205,31 +209,33 @@ mod tests {
             made.title
                 .starts_with("edge 0.50 ms, queue 1.00 ms, transit 0.10 ms")
         );
-        assert!(!made.waited);
+        assert!(!made.queued && !made.delayed);
     }
 
     #[test]
-    fn a_request_that_waited_for_over_half_its_time_is_marked() {
-        let waited = |times: Times| bar(&times).waited;
+    fn a_request_mostly_queued_or_mostly_delayed_is_marked_as_which() {
+        let queued = |times: Times| bar(&times).queued;
+        let delayed = |times: Times| bar(&times).delayed;
         let total = Duration::from_millis(10);
 
         // The queue alone.
 
-        assert!(waited(Times {
+        assert!(queued(Times {
             total,
             queue: Duration::from_millis(6),
             ..Times::default()
         }));
-        assert!(!waited(Times {
+        assert!(!queued(Times {
             total,
             queue: Duration::from_millis(5),
             ..Times::default()
         }));
 
-        // The waits over the whole request count, and take in the phase
-        // of the same name instead of adding to it.
+        // The delay inside the worker is apart from the queue. The waits
+        // the worker totalled count, and take in the phase of the same
+        // name instead of adding to it.
 
-        assert!(waited(Times {
+        assert!(delayed(Times {
             total,
             queue: Duration::from_millis(1),
             phases: [
@@ -246,7 +252,7 @@ mod tests {
             gil_wait: micros(4500),
             ..Times::default()
         }));
-        assert!(!waited(Times {
+        assert!(!delayed(Times {
             total,
             queue: Duration::from_millis(1),
             phases: [
@@ -263,7 +269,7 @@ mod tests {
             gil_wait: micros(2500),
             ..Times::default()
         }));
-        assert!(waited(Times {
+        assert!(delayed(Times {
             total,
             phases: [None, None, None, None, None, micros(1000), None, None, None],
             loop_held: micros(5500),
@@ -273,7 +279,7 @@ mod tests {
         // The collector's time is in part the request's own work, and
         // is not a wait.
 
-        assert!(!waited(Times {
+        assert!(!delayed(Times {
             total,
             phases: [None, None, None, None, None, micros(1000), None, None, None],
             loop_held: micros(3000),
