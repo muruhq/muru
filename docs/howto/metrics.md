@@ -43,6 +43,9 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 10 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) over its whole length, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
+| `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
+| `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
 | `muru_response_bytes_total` | counter | app, release, listener | body bytes sent to clients, counted the same way |
@@ -230,6 +233,34 @@ The edge and the worker time `transit` and `return` between them, each
 reading the machine's monotonic clock. Where the two cannot be
 compared, as for a worker in a time namespace of its own, those two
 phases are not observed and the others are.
+
+### What a request waited for
+
+The phases end at the response head, and a request goes on waiting
+after its application has started. Three more histograms hold what each
+request waited for over its whole length, as its worker measured it and
+told the edge with the end of the response:
+
+| Metric | Holds |
+| --- | --- |
+| `muru_request_gil_wait_seconds` | the request's waits for the GIL, summed: as a thread took it, which is also its `gil` phase, and each time the worker woke its task on an event loop |
+| `muru_request_gc_pause_seconds` | the time of the garbage collections that ran in the worker while the request was in flight, each of which stops every thread of the worker |
+| `muru_request_loop_held_seconds` | the time an ASGI request waited for the event loop to run its task: as it started, which is also its `loop` phase, and each time the worker woke it, with more of the request body or with room to send more of the response |
+
+These are not further phases. The waits after the application started
+are inside `handler` or `body`, and are not taken out of them.
+
+A worker measures a GIL wait where it hands the interpreter back to
+application code. A thread that loses the GIL to another in the middle
+of the application's own Python waits too, and that wait is the
+interpreter's own doing, which the worker does not see: it is in
+`handler` and in the worker's CPU, and `muru_gil_wait_seconds` rising
+across a worker's threads is the sign of it. A request whose response
+was cut short, or that Muru answered itself, has no totals.
+
+`muru_gil_wait_seconds`, `muru_gc_pause_seconds` and
+`muru_loop_lag_seconds` say the same of a whole worker, since it
+started. These say which requests paid, and how much each.
 
 ### Reading the phases
 

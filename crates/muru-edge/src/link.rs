@@ -1041,6 +1041,7 @@ async fn handshake(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
+        totals: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -1761,6 +1762,7 @@ impl Recording {
             application: Duration::ZERO,
             total: Duration::ZERO,
             phases: Default::default(),
+            waits: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
                 .rewritten
@@ -2652,6 +2654,20 @@ async fn handle_inner(
 
             match next {
                 Ok(Some(next)) if next.kind == kind::CONTINUE => back.continue_request(),
+
+                // Section 5.3: what the request waited for, sent ahead
+                // of a head that ends the response with it.
+                Ok(Some(next)) if next.kind == kind::TOTALS => {
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        let totals = pb::End::decode(next.payload).unwrap_or_default();
+                        recording.record.waits.take(&totals);
+                    }
+                }
                 Ok(Some(next)) if next.kind == kind::HOLD => {
                     let hold = pb::Hold::decode(next.payload).unwrap_or_default();
                     deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
@@ -2706,6 +2722,16 @@ async fn handle_inner(
                     }
 
                     let end = pb::End::decode(next.payload).unwrap_or_default();
+
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        recording.record.waits.take(&end);
+                    }
+
                     return failing.worker_failed(end);
                 }
                 Ok(Some(next)) if next.kind == kind::STOPPING => {
@@ -3306,6 +3332,9 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
             // A response set aside for another is not waited for longer
             // because a debugger holds its request (section 5.5).
             Ok(Ok(Some(next))) if next.kind == kind::HOLD => {}
+
+            // Nor is anything made of what its request waited for.
+            Ok(Ok(Some(next))) if next.kind == kind::TOTALS => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -4026,6 +4055,17 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 state.held = pb::Hold::decode(next.payload).unwrap_or_default().held;
                 continue;
             }
+
+            // Section 5.3: what the request waited for, sent ahead of
+            // the frame whose END flag ends the response.
+            Ok(Some(next)) if next.kind == kind::TOTALS => {
+                if let Some(recording) = state.recording.as_mut() {
+                    let totals = pb::End::decode(next.payload).unwrap_or_default();
+                    recording.record.waits.take(&totals);
+                }
+
+                continue;
+            }
             Ok(Some(next)) if next.kind == kind::BODY => {
                 state.bytes += next.payload.len() as u64;
 
@@ -4060,6 +4100,11 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             }
             Ok(Some(next)) if next.kind == kind::END => {
                 let end = pb::End::decode(next.payload).unwrap_or_default();
+
+                if let Some(recording) = state.recording.as_mut() {
+                    recording.record.waits.take(&end);
+                }
+
                 state.end().await;
 
                 if end.error.is_empty() {

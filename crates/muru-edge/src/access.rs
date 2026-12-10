@@ -673,6 +673,38 @@ impl Phases {
     }
 }
 
+/// What a request waited for over its whole length (section 5.3), as
+/// the worker measured it and said with the response's end. Each is
+/// none where it does not apply, as a GIL wait on a build without one,
+/// and all are none when the worker said nothing: a response the edge
+/// made, one cut short, or a worker from before the totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waits {
+    /// The request's waits for the GIL, summed, the one as it started
+    /// (its `gil` phase) included.
+    pub gil_wait: Option<Duration>,
+    /// How many times it waited.
+    pub gil_waits: Option<u32>,
+    /// The time of the garbage collections that ran while it was in
+    /// flight.
+    pub gc_pause: Option<Duration>,
+    /// ASGI: the time it waited for the event loop to run its task, at
+    /// its start (its `loop` phase) and at each wake since.
+    pub loop_held: Option<Duration>,
+}
+
+impl Waits {
+    /// Take the totals a worker sent, on an END frame or a TOTALS frame.
+    pub fn take(&mut self, end: &muru_proto::worker::v1::End) {
+        let micros = |total: Option<u64>| total.map(Duration::from_micros);
+
+        self.gil_wait = micros(end.gil_wait_us).or(self.gil_wait);
+        self.gil_waits = end.gil_waits.or(self.gil_waits);
+        self.gc_pause = micros(end.gc_pause_us).or(self.gc_pause);
+        self.loop_held = micros(end.loop_held_us).or(self.loop_held);
+    }
+}
+
 /// One request, as logged.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -731,6 +763,8 @@ pub struct Record {
     pub total: Duration,
     /// Where the time went, phase by phase.
     pub phases: Phases,
+    /// What the request waited for over its whole length.
+    pub waits: Waits,
     /// The targets the request was redirected to internally (section
     /// 4.10), in order; empty when it was served where it arrived.
     pub redirects: Vec<String>,
@@ -2152,6 +2186,40 @@ mod tests {
     }
 
     #[test]
+    fn what_a_request_waited_for_crosses_the_link_with_its_end() {
+        use muru_proto::worker::v1 as worker;
+        use prost::Message as _;
+
+        let written = worker::End {
+            gil_wait_us: Some(3_500),
+            gil_waits: Some(4),
+            gc_pause_us: Some(0),
+            loop_held_us: None,
+            ..Default::default()
+        };
+        let end = worker::End::decode(written.encode_to_vec().as_slice()).expect("the end decodes");
+        assert_eq!(end, written);
+
+        let mut waits = Waits::default();
+        waits.take(&end);
+
+        assert_eq!(waits.gil_wait, Some(Duration::from_micros(3_500)));
+        assert_eq!(waits.gil_waits, Some(4));
+        assert_eq!(waits.gc_pause, Some(Duration::ZERO));
+        assert_eq!(waits.loop_held, None);
+
+        // An END frame from a worker that says nothing of them, after a
+        // TOTALS frame that did, leaves them as they were.
+
+        waits.take(&worker::End::default());
+        assert_eq!(waits.gil_waits, Some(4));
+
+        let mut none = Waits::default();
+        none.take(&worker::End::default());
+        assert_eq!(none, Waits::default());
+    }
+
+    #[test]
     fn a_head_from_a_clock_that_reads_later_than_the_edges_has_no_return() {
         use muru_proto::worker::v1 as worker;
 
@@ -2261,6 +2329,7 @@ mod tests {
             application: Duration::ZERO,
             total,
             phases: Phases::default(),
+            waits: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),

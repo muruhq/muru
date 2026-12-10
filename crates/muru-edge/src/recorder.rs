@@ -924,6 +924,7 @@ pub(crate) mod tests {
             application: Duration::from_micros(17_900),
             total: Duration::from_micros(18_400),
             phases: Default::default(),
+            waits: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),

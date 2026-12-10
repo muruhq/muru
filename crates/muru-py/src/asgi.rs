@@ -135,7 +135,14 @@ pub struct Channel {
     trace: Option<Arc<crate::record::Trace>>,
     /// Where the request's time goes before its head (section 5.3).
     timing: Option<Arc<crate::timing::Timing>>,
+    /// The timing as the resolver takes it with each wake of the task.
+    tally: Option<Py<LoopTally>>,
 }
+
+/// A request's timing, as a wake of its task carries it to the resolver
+/// on the event loop, which tells it how long the wake waited there.
+#[pyclass(frozen, module = "muru._native")]
+pub struct LoopTally(Arc<crate::timing::Timing>);
 
 impl Channel {
     /// The channel of one request, whose output goes to `tx` and whose
@@ -179,6 +186,9 @@ impl Channel {
             timed_out: AtomicBool::new(false),
             cancelled: Arc::new(AtomicBool::new(false)),
             trace,
+            tally: timing
+                .as_ref()
+                .and_then(|timing| Py::new(py, LoopTally(Arc::clone(timing))).ok()),
             timing,
         }
     }
@@ -188,6 +198,19 @@ impl Channel {
         if let Some(trace) = &self.trace {
             trace.gil(waited);
         }
+
+        if let Some(timing) = &self.timing {
+            timing.gil_waited(waited);
+        }
+    }
+
+    /// What a wake of the request's task carries to the resolver, so
+    /// that the task's wait for the event loop is timed (section 5.3):
+    /// the request's tally and when the wake was scheduled. None once
+    /// the request has no timing.
+    fn wake_marks(&self, py: Python<'_>) -> Option<(Py<LoopTally>, u64)> {
+        let tally = self.tally.as_ref()?.clone_ref(py);
+        Some((tally, muru_proto::clock::monotonic_ns()))
     }
 
     /// The request's output stream.
@@ -470,9 +493,10 @@ impl Channel {
             self.gil_waited(waited);
             let delivered =
                 message_dict(py, message, self.websocket, self.grpc).and_then(|value| {
+                    let marks = self.wake_marks(py);
                     self.event_loop.bind(py).call_method1(
                         "call_soon_threadsafe",
-                        (self.resolver.bind(py), waiter.bind(py), value),
+                        (self.resolver.bind(py), waiter.bind(py), value, marks),
                     )
                 });
 
@@ -520,6 +544,7 @@ impl Channel {
             let tx = self.tx.clone();
             let event_loop = self.event_loop.clone_ref(py);
             let resolver = self.resolver.clone_ref(py);
+            let tally = self.tally.as_ref().map(|tally| tally.clone_ref(py));
             let rest: Vec<Outgoing> = std::iter::once(item).chain(items).collect();
             self.runtime.spawn(async move {
                 for item in rest {
@@ -529,9 +554,10 @@ impl Channel {
                 }
 
                 Python::attach(|py| {
+                    let marks = tally.map(|tally| (tally, muru_proto::clock::monotonic_ns()));
                     let woken = event_loop.bind(py).call_method1(
                         "call_soon_threadsafe",
-                        (resolver.bind(py), waiter.bind(py), py.None()),
+                        (resolver.bind(py), waiter.bind(py), py.None(), marks),
                     );
 
                     if let Err(error) = woken {
@@ -1163,9 +1189,21 @@ impl Channel {
 }
 
 /// Complete `future` with `value` unless it is already done (cancelled,
-/// for instance). Scheduled on the loop with call_soon_threadsafe.
+/// for instance). Scheduled on the loop with call_soon_threadsafe, with
+/// the `marks` of a request's wake when it has a timing: its tally and
+/// when the wake was scheduled, which says how long the wake waited for
+/// the event loop (section 5.3).
 #[pyfunction]
-pub fn resolve_future(future: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(signature = (future, value, marks = None))]
+pub fn resolve_future(
+    future: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+    marks: Option<(PyRef<'_, LoopTally>, u64)>,
+) -> PyResult<()> {
+    if let Some((tally, scheduled)) = marks {
+        tally.0.loop_waited(scheduled);
+    }
+
     if !future.call_method0("done")?.is_truthy()? {
         future.call_method1("set_result", (value,))?;
     }
@@ -1710,12 +1748,15 @@ pub fn start(
             request,
             tokio::runtime::Handle::current(),
         );
-        channel.gil_waited(waited);
 
         // Section 5.3: this thread started the request, then waited for
         // the GIL.
 
         let timing = channel.timing.clone();
+
+        if let Some(trace) = &channel.trace {
+            trace.gil(waited);
+        }
 
         if let Some(timing) = &timing {
             timing.picked_up(ready_mono_ns, waited);

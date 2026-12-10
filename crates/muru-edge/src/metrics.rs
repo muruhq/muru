@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{Phases, Record};
+use crate::access::{Phases, Record, Waits};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -120,6 +120,21 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_request_phase_seconds",
         kind: Kind::Histogram,
         help: "Where a request's time went, phase by phase from the edge to the application and back, with buckets from 10 microseconds.",
+    },
+    Family {
+        name: "muru_request_gil_wait_seconds",
+        kind: Kind::Histogram,
+        help: "How long each request waited for the GIL over its whole length, as its worker measured it, with buckets from 10 microseconds.",
+    },
+    Family {
+        name: "muru_request_gc_pause_seconds",
+        kind: Kind::Histogram,
+        help: "The time of the garbage collections that ran in the worker while each request was in flight, with buckets from 10 microseconds.",
+    },
+    Family {
+        name: "muru_request_loop_held_seconds",
+        kind: Kind::Histogram,
+        help: "How long each ASGI request waited for its worker's event loop to run its task, at its start and at each wake, with buckets from 10 microseconds.",
     },
     Family {
         name: "muru_request_bytes_total",
@@ -695,12 +710,47 @@ impl PhaseTimes {
     }
 }
 
+/// A group's histograms of what its requests waited for over their
+/// whole length (section 5.3).
+#[derive(Debug, Clone)]
+struct WaitTimes {
+    gil_wait: Histogram,
+    gc_pause: Histogram,
+    loop_held: Histogram,
+}
+
+impl Default for WaitTimes {
+    fn default() -> Self {
+        Self {
+            gil_wait: Histogram::with(&FINE_BUCKETS),
+            gc_pause: Histogram::with(&FINE_BUCKETS),
+            loop_held: Histogram::with(&FINE_BUCKETS),
+        }
+    }
+}
+
+impl WaitTimes {
+    fn observe(&mut self, waits: &Waits) {
+        for (histogram, wait) in [
+            (&mut self.gil_wait, waits.gil_wait),
+            (&mut self.gc_pause, waits.gc_pause),
+            (&mut self.loop_held, waits.loop_held),
+        ] {
+            if let Some(wait) = wait {
+                histogram.observe(wait);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     requests: BTreeMap<RequestKey, u64>,
     durations: BTreeMap<DurationKey, Durations>,
     /// Where the requests' time went, by group.
     phases: BTreeMap<DurationKey, PhaseTimes>,
+    /// What the requests waited for, by group.
+    waits: BTreeMap<DurationKey, WaitTimes>,
     /// Requests sent to a second worker (section 4.8), by group.
     retries: BTreeMap<DurationKey, u64>,
     in_flight: BTreeMap<ReleaseKey, i64>,
@@ -836,6 +886,14 @@ impl Metrics {
                 .observe(&record.phases);
         }
 
+        if record.waits != Waits::default() {
+            inner
+                .waits
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.waits);
+        }
+
         let durations = inner.durations.entry(by_group).or_default();
         durations.total.observe(record.total);
 
@@ -964,6 +1022,21 @@ impl Metrics {
                 let mut labels = key.labels();
                 labels.push(("phase".to_owned(), (*phase).to_owned()));
                 histogram.samples("muru_request_phase_seconds", &labels, &mut samples);
+            }
+        }
+
+        for (key, waits) in &inner.waits {
+            for (name, histogram) in [
+                ("muru_request_gil_wait_seconds", &waits.gil_wait),
+                ("muru_request_gc_pause_seconds", &waits.gc_pause),
+                ("muru_request_loop_held_seconds", &waits.loop_held),
+            ] {
+                // A wait none of the group's requests could have, as the
+                // GIL's on a build without one, has no series.
+
+                if histogram.count > 0 {
+                    histogram.samples(name, &key.labels(), &mut samples);
+                }
             }
         }
 
@@ -1622,6 +1695,7 @@ mod tests {
             application: Duration::from_millis(total_ms / 2),
             total: Duration::from_millis(total_ms),
             phases: Default::default(),
+            waits: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),
@@ -1695,6 +1769,36 @@ mod tests {
             )),
             "{text}"
         );
+    }
+
+    #[test]
+    fn what_a_request_waited_for_is_observed_where_its_worker_said() {
+        let metrics = Metrics::default();
+        let mut waited = record(200, "", Some(0), 20);
+        waited.waits = Waits {
+            gil_wait: Some(Duration::from_millis(3)),
+            gil_waits: Some(2),
+            gc_pause: Some(Duration::ZERO),
+            loop_held: None,
+        };
+        metrics.observe(&waited);
+        metrics.observe(&record(200, "", Some(0), 20));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_gil_wait_seconds_bucket{{{labels},le=\"0.0025\"}} 0\n"),
+            format!("muru_request_gil_wait_seconds_bucket{{{labels},le=\"0.005\"}} 1\n"),
+            format!("muru_request_gil_wait_seconds_count{{{labels}}} 1\n"),
+            format!("muru_request_gc_pause_seconds_bucket{{{labels},le=\"0.00001\"}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // No request of the group waited for an event loop.
+
+        assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
     }
 
     #[test]

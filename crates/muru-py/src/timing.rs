@@ -9,8 +9,13 @@
 //! the edge reads too (`muru_proto::clock`), so the first and the last
 //! stretch, the request head's crossing and the response head's, can be
 //! told from one reading on each side.
+//!
+//! The timing also sums what the request waited for over its whole
+//! length, which the worker reports as the response ends: its waits for
+//! the GIL, the garbage collections that ran meanwhile, and its waits
+//! for the event loop.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_proto::clock::{crossing, monotonic_ns};
@@ -40,6 +45,24 @@ pub struct Timing {
     /// marks before the application describe its first interface, and
     /// the second takes none of them again.
     handed: AtomicBool,
+    /// The request's waits for the GIL so far, in nanoseconds, and how
+    /// many: where the worker measures a wait on the request's behalf,
+    /// which is as a thread takes it and each time the event loop is
+    /// woken for it.
+    gil_wait: AtomicU64,
+    gil_waits: AtomicU32,
+    /// Its waits for the event loop after its task started, in
+    /// nanoseconds: from the worker scheduling a wake of the task to the
+    /// loop running it.
+    loop_wait: AtomicU64,
+    /// The time the worker had spent collecting garbage when the request
+    /// started, in nanoseconds.
+    gc_before: u64,
+}
+
+/// The time the worker has spent collecting garbage, in nanoseconds.
+fn gc_nanos() -> u64 {
+    crate::gc::totals().iter().map(|(_, nanos)| nanos).sum()
 }
 
 impl Timing {
@@ -60,6 +83,10 @@ impl Timing {
             running: AtomicU64::new(0),
             head: AtomicU64::new(0),
             handed: AtomicBool::new(false),
+            gil_wait: AtomicU64::new(0),
+            gil_waits: AtomicU32::new(0),
+            loop_wait: AtomicU64::new(0),
+            gc_before: gc_nanos(),
         }
     }
 
@@ -75,6 +102,12 @@ impl Timing {
     /// A thread started the request at `ready`, a reading of the
     /// monotonic clock, and then waited `waited` for the GIL.
     pub fn picked_up(&self, ready: u64, waited: Duration) {
+        self.gil_waited(waited);
+        self.started(ready, waited);
+    }
+
+    /// The marks of a thread starting the request.
+    fn started(&self, ready: u64, waited: Duration) {
         if self.open() {
             Self::mark(&self.picked, ready);
             Self::mark(
@@ -103,6 +136,54 @@ impl Timing {
     /// is on its way, or http.response.start was sent.
     pub fn head(&self) {
         Self::mark(&self.head, monotonic_ns());
+    }
+
+    /// The request's thread, or the event loop on its behalf, waited
+    /// `waited` for the GIL. A build without a GIL has no such wait.
+    pub fn gil_waited(&self, waited: Duration) {
+        if crate::signals::gil_enabled() {
+            let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+            self.gil_wait.fetch_add(nanos, Ordering::Relaxed);
+            self.gil_waits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The event loop ran a wake of the request's task that the worker
+    /// scheduled at `scheduled`, a reading of the monotonic clock.
+    pub fn loop_waited(&self, scheduled: u64) {
+        let waited = monotonic_ns().saturating_sub(scheduled);
+        self.loop_wait.fetch_add(waited, Ordering::Relaxed);
+    }
+
+    /// Fill in what the request waited for over its whole length, on the
+    /// message that goes with the response's end.
+    pub fn fill_totals(&self, end: &mut pb::End) {
+        self.fill_totals_with(end, crate::signals::gil_enabled(), gc_nanos());
+    }
+
+    fn fill_totals_with(&self, end: &mut pb::End, gil: bool, gc_now: u64) {
+        if gil {
+            end.gil_wait_us = Some(self.gil_wait.load(Ordering::Relaxed) / 1_000);
+            end.gil_waits = Some(self.gil_waits.load(Ordering::Relaxed));
+        }
+
+        end.gc_pause_us = Some(gc_now.saturating_sub(self.gc_before) / 1_000);
+
+        // A request that ran on the event loop waited for it as it
+        // started, which is its `loop` phase too, and at each wake since.
+
+        let called = self.called.load(Ordering::Relaxed);
+        let running = self.running.load(Ordering::Relaxed);
+        let woken = self.loop_wait.load(Ordering::Relaxed);
+
+        if running != 0 || woken != 0 {
+            let first = if running != 0 && called != 0 {
+                running.saturating_sub(called)
+            } else {
+                0
+            };
+            end.loop_held_us = Some(first.saturating_add(woken) / 1_000);
+        }
     }
 
     /// The request was handed to the worker's other interface.
@@ -152,7 +233,7 @@ mod tests {
     #[test]
     fn the_stretches_of_a_wsgi_request_follow_one_another() {
         let timing = Timing::decoded_at(1_000_000, 1_020_000);
-        timing.picked_up(1_050_000, Duration::from_micros(5));
+        timing.started(1_050_000, Duration::from_micros(5));
         Timing::mark(&timing.called, 1_075_000);
         Timing::mark(&timing.head, 2_075_000);
 
@@ -170,7 +251,7 @@ mod tests {
     #[test]
     fn an_asgi_request_waits_for_the_loop_before_its_handler() {
         let timing = Timing::decoded_at(0, 1_000_000);
-        timing.picked_up(1_010_000, Duration::from_micros(2));
+        timing.started(1_010_000, Duration::from_micros(2));
         Timing::mark(&timing.called, 1_030_000);
         Timing::mark(&timing.running, 4_030_000);
         Timing::mark(&timing.head, 4_530_000);
@@ -194,13 +275,13 @@ mod tests {
     #[test]
     fn a_request_handed_across_keeps_the_marks_of_its_first_interface() {
         let timing = Timing::decoded_at(0, 1_000);
-        timing.picked_up(2_000, Duration::ZERO);
+        timing.started(2_000, Duration::ZERO);
         Timing::mark(&timing.called, 3_000);
         timing.hand_off();
 
         // The second interface's start is not the request's.
 
-        timing.picked_up(9_000_000, Duration::from_millis(1));
+        timing.started(9_000_000, Duration::from_millis(1));
         timing.running();
         timing.head();
 
@@ -209,6 +290,43 @@ mod tests {
         assert_eq!(head.pickup_us, Some(1));
         assert_eq!(head.loop_us, None);
         assert!(head.handler_us.is_some());
+    }
+
+    #[test]
+    fn the_totals_sum_what_the_request_waited_for() {
+        let timing = Timing::decoded_at(0, 1_000_000);
+        timing.gil_wait.store(3_500_000, Ordering::Relaxed);
+        timing.gil_waits.store(4, Ordering::Relaxed);
+        Timing::mark(&timing.called, 2_000_000);
+        Timing::mark(&timing.running, 2_400_000);
+        timing.loop_wait.store(1_600_000, Ordering::Relaxed);
+
+        let mut end = pb::End::default();
+        timing.fill_totals_with(&mut end, true, timing.gc_before + 250_000);
+
+        assert_eq!(end.gil_wait_us, Some(3_500));
+        assert_eq!(end.gil_waits, Some(4));
+        assert_eq!(end.gc_pause_us, Some(250));
+
+        // The wait as the task started, 400 µs, and the wakes since.
+
+        assert_eq!(end.loop_held_us, Some(2_000));
+    }
+
+    #[test]
+    fn a_wait_that_does_not_apply_is_absent_from_the_totals() {
+        // A WSGI request on a build without a GIL.
+
+        let timing = Timing::decoded_at(0, 1_000_000);
+        Timing::mark(&timing.called, 2_000_000);
+
+        let mut end = pb::End::default();
+        timing.fill_totals_with(&mut end, false, timing.gc_before);
+
+        assert_eq!(end.gil_wait_us, None);
+        assert_eq!(end.gil_waits, None);
+        assert_eq!(end.loop_held_us, None);
+        assert_eq!(end.gc_pause_us, Some(0));
     }
 
     #[test]

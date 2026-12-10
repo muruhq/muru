@@ -17,7 +17,7 @@ service Worker {
 
 // Payload of a HELLO frame, exchanged once per connection in both directions
 // (section 5.2). The worker fills in every field but holds; the edge sends
-// only the version and holds.
+// only the version, holds and totals.
 message Hello {
   string protocol_version = 1;
   string worker_type = 2;           // wsgi or asgi: the side the default mount runs on
@@ -32,6 +32,7 @@ message Hello {
   uint32 worker = 11;               // its index within its group, which the edge names it by in the access log and its reports
   bool records = 12;                // sends a RECORD frame after a response whose head asked for one (section 11.7)
   bool holds = 13;                  // from the edge: it takes HOLD frames, so a worker sends none to an edge that does not say so (section 5.5)
+  bool totals = 14;                 // from the edge: it takes TOTALS frames, so a worker sends none to an edge that does not say so (section 5.3)
 }
 
 // A named mount (section 6.7): the side it runs on, whose count its
@@ -233,6 +234,14 @@ message End {
   string error = 2;                 // non-empty when the body is incomplete
   string reason = 3;                // Appendix C.3 reason when the worker failed before its response head, for example app_error
   string detail = 4;                // the traceback or similar, shown by the edge in development mode only
+  // Section 5.3: what the request waited for over its whole length, as
+  // the worker measured it up to the response's last frame. Each is
+  // absent where it does not apply. The same message, with these fields
+  // alone, is the payload of a TOTALS frame.
+  optional uint64 gil_wait_us = 5;  // its waits for the GIL, summed, the one as it started included; absent on a build without a GIL
+  optional uint32 gil_waits = 6;    // how many
+  optional uint64 gc_pause_us = 7;  // the time of the garbage collections that ran while it was in flight
+  optional uint64 loop_held_us = 8; // ASGI: the time it waited for the event loop to run its task, at its start and each time the worker woke it
 }
 
 // Payload of a CLOSE frame in either direction: the end of a WebSocket

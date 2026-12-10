@@ -1162,6 +1162,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
             // every connection is the one edge's.
 
             EDGE_HOLDS.store(hello.holds, Ordering::Relaxed);
+            EDGE_TOTALS.store(hello.totals, Ordering::Relaxed);
         }
         _ => return,
     }
@@ -1179,6 +1180,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         .is_some_and(|asgi| asgi.runner.is_some());
     let hello = pb::Hello {
         holds: false,
+        totals: false,
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         worker_type: if default_is_asgi { "asgi" } else { "wsgi" }.to_owned(),
         slots: if shared.uses_threads() {
@@ -2345,7 +2347,15 @@ async fn write_response_after(
                 let data = buffer.split().freeze();
                 sent += data.len() as u64;
                 let end = content_length == Some(sent);
-                write_body(writer, &mut pending_head, &mut head_written, data, end).await?;
+                write_body(
+                    writer,
+                    &mut pending_head,
+                    &mut head_written,
+                    data,
+                    end,
+                    timing,
+                )
+                .await?;
                 ended |= end;
                 deadline = None;
             }
@@ -2364,7 +2374,15 @@ async fn write_response_after(
                     let data = buffer.split().freeze();
                     sent += data.len() as u64;
                     let short = content_length.is_some_and(|length| sent < length);
-                    write_body(writer, &mut pending_head, &mut head_written, data, !short).await?;
+                    write_body(
+                        writer,
+                        &mut pending_head,
+                        &mut head_written,
+                        data,
+                        !short,
+                        timing,
+                    )
+                    .await?;
 
                     if !short {
                         return Ok(());
@@ -2376,7 +2394,7 @@ async fn write_response_after(
                         frame::write(writer, kind::RESPONSE, 0, head).await?;
                         head_written = true;
                     } else {
-                        return frame::write(writer, kind::RESPONSE, flag::END, head).await;
+                        return write_ending(writer, kind::RESPONSE, head, timing).await;
                     }
                 }
 
@@ -2388,6 +2406,7 @@ async fn write_response_after(
                 }
 
                 let mut end = pb::End::default();
+                fill_totals(&mut end, timing);
 
                 if let Some(length) = content_length.filter(|&length| sent < length) {
                     end.error = format!(
@@ -2465,7 +2484,7 @@ async fn write_response_after(
                     // No body will follow; send the head now and finish.
 
                     let head = pending_head.take().unwrap_or_default();
-                    frame::write(writer, kind::RESPONSE, flag::END, head).await?;
+                    write_ending(writer, kind::RESPONSE, head, timing).await?;
                     head_written = true;
                     ended = true;
                 }
@@ -2497,13 +2516,22 @@ async fn write_response_after(
                             &mut head_written,
                             buffered,
                             false,
+                            timing,
                         )
                         .await?;
                     }
 
                     sent += data.len() as u64;
                     let end = content_length == Some(sent);
-                    write_body(writer, &mut pending_head, &mut head_written, data, end).await?;
+                    write_body(
+                        writer,
+                        &mut pending_head,
+                        &mut head_written,
+                        data,
+                        end,
+                        timing,
+                    )
+                    .await?;
                     ended |= end;
                 } else {
                     buffer.extend_from_slice(&data);
@@ -2512,8 +2540,15 @@ async fn write_response_after(
                         let buffered = buffer.split().freeze();
                         sent += buffered.len() as u64;
                         let end = content_length == Some(sent);
-                        write_body(writer, &mut pending_head, &mut head_written, buffered, end)
-                            .await?;
+                        write_body(
+                            writer,
+                            &mut pending_head,
+                            &mut head_written,
+                            buffered,
+                            end,
+                            timing,
+                        )
+                        .await?;
                         ended |= end;
                         deadline = None;
                     } else if deadline.is_none() {
@@ -2544,6 +2579,7 @@ async fn write_response_after(
                         &mut head_written,
                         buffered,
                         false,
+                        timing,
                     )
                     .await?;
                 }
@@ -2567,6 +2603,11 @@ async fn write_response_after(
                 }
                 .encode_to_vec();
                 let flags = if end { flag::END } else { 0 };
+
+                if end && let Some(totals) = totals_frame(timing) {
+                    writer.write_all(&totals).await?;
+                }
+
                 let encoded = frame::encode(kind::FILE, flags, &hint);
                 muru_proto::descriptors::write_with_fd(writer, &encoded, fd.as_fd()).await?;
                 drop(fd);
@@ -2635,6 +2676,7 @@ async fn write_response_after(
                         &mut head_written,
                         buffered,
                         false,
+                        timing,
                     )
                     .await?;
                 }
@@ -2644,14 +2686,14 @@ async fn write_response_after(
                 // edge answers with its error page.
 
                 pending_head.take();
-                let end = pb::End {
+                let mut end = pb::End {
                     error,
                     reason,
                     detail,
                     ..Default::default()
-                }
-                .encode_to_vec();
-                return frame::write(writer, kind::END, 0, end.into()).await;
+                };
+                fill_totals(&mut end, timing);
+                return frame::write(writer, kind::END, 0, end.encode_to_vec().into()).await;
             }
         }
     }
@@ -2696,36 +2738,99 @@ async fn write_close(
     frame::write(writer, kind::CLOSE, 0, close.encode_to_vec().into()).await
 }
 
+/// Whether the edge takes TOTALS frames, as its HELLO said (section 5.3).
+static EDGE_TOTALS: AtomicBool = AtomicBool::new(false);
+
+/// Put what the request waited for over its whole length on the END
+/// frame that ends its response (section 5.3), for an edge that reads it.
+fn fill_totals(end: &mut pb::End, timing: Option<&crate::timing::Timing>) {
+    if let Some(timing) = timing
+        && EDGE_TOTALS.load(Ordering::Relaxed)
+    {
+        timing.fill_totals(end);
+    }
+}
+
+/// The TOTALS frame that goes before a frame whose END flag ends the
+/// response, encoded: what the request waited for over its whole length,
+/// which a response with no END frame has nowhere else to say. None for
+/// an edge that does not take the frame, and without a timing.
+fn totals_frame(timing: Option<&crate::timing::Timing>) -> Option<BytesMut> {
+    let timing = timing.filter(|_| EDGE_TOTALS.load(Ordering::Relaxed))?;
+    let mut totals = pb::End::default();
+    timing.fill_totals(&mut totals);
+    Some(frame::encode(kind::TOTALS, 0, &totals.encode_to_vec()))
+}
+
+/// Write a frame that ends the response with its END flag, after the
+/// request's totals, in one write.
+async fn write_ending(
+    writer: &mut Writer,
+    kind: u8,
+    payload: Bytes,
+    timing: Option<&crate::timing::Timing>,
+) -> io::Result<()> {
+    let Some(mut buffer) = totals_frame(timing) else {
+        return frame::write(writer, kind, flag::END, payload).await;
+    };
+
+    buffer.reserve(frame::HEADER_LEN + payload.len());
+    frame::put_header(&mut buffer, kind, flag::END, payload.len());
+    buffer.put_slice(&payload);
+    writer.write_all(&buffer).await
+}
+
 /// Write a body chunk, with the response head in the same write when it is
-/// still pending, and the END flag when this is the last chunk.
+/// still pending, and the END flag when this is the last chunk, which the
+/// request's totals then go before.
 async fn write_body(
     writer: &mut Writer,
     pending_head: &mut Option<Bytes>,
     head_written: &mut bool,
     data: Bytes,
     end: bool,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let flags = if end { flag::END } else { 0 };
+    let totals = if end { totals_frame(timing) } else { None };
+    let small = data.len() <= SMALL_PAYLOAD;
 
-    match pending_head.take() {
-        Some(head) => {
-            *head_written = true;
+    // The head, the totals and a small chunk go in one write.
 
-            if data.len() <= SMALL_PAYLOAD {
-                let mut buffer =
-                    BytesMut::with_capacity(2 * frame::HEADER_LEN + head.len() + data.len());
-                frame::put_header(&mut buffer, kind::RESPONSE, 0, head.len());
-                buffer.put_slice(&head);
-                frame::put_header(&mut buffer, kind::BODY, flags, data.len());
-                buffer.put_slice(&data);
-                writer.write_all(&buffer).await
-            } else {
-                frame::write(writer, kind::RESPONSE, 0, head).await?;
-                frame::write(writer, kind::BODY, flags, data).await
-            }
+    if pending_head.is_some() || (totals.is_some() && small) {
+        let head = pending_head.take();
+        *head_written |= head.is_some();
+        let mut buffer = BytesMut::with_capacity(
+            3 * frame::HEADER_LEN
+                + head.as_ref().map_or(0, Bytes::len)
+                + totals.as_ref().map_or(0, BytesMut::len)
+                + if small { data.len() } else { 0 },
+        );
+
+        if let Some(head) = &head {
+            frame::put_header(&mut buffer, kind::RESPONSE, 0, head.len());
+            buffer.put_slice(head);
         }
-        None => frame::write(writer, kind::BODY, flags, data).await,
+
+        if let Some(totals) = &totals {
+            buffer.put_slice(totals);
+        }
+
+        if small {
+            frame::put_header(&mut buffer, kind::BODY, flags, data.len());
+            buffer.put_slice(&data);
+            return writer.write_all(&buffer).await;
+        }
+
+        writer.write_all(&buffer).await?;
+        return frame::write(writer, kind::BODY, flags, data).await;
     }
+
+    if let Some(totals) = &totals {
+        writer.write_all(totals).await?;
+    }
+
+    frame::write(writer, kind::BODY, flags, data).await
 }
 
 #[cfg(test)]

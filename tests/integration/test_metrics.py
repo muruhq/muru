@@ -13,6 +13,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -455,5 +456,103 @@ def test_a_thread_that_waits_for_the_gil_is_in_the_gil_phase() -> None:
         _buckets, total, count = phase(text, "plain-wsgi", "gil")
         assert count == 6, text
         assert total > 0.0, text
+    finally:
+        server.stop()
+
+
+def waits(text: str, app: str, name: str) -> tuple[dict[str, int], float, int]:
+    """One of the histograms of what an application's requests waited for."""
+
+    labels = f'app="{app}",release="r1",group="default"'
+    return histogram(text, f"muru_request_{name}_seconds", labels)
+
+
+def test_a_request_woken_behind_a_busy_event_loop_counts_the_wait() -> None:
+    """An ASGI request that waits for the rest of its body while another
+    request runs Python on the loop: the body arrives, and the request
+    waits for the loop to give it to the application. That wait is in
+    its loop held total, and not in its loop phase, which ended when its
+    task started."""
+
+    server = support.start("plain_asgi:application", workers=1)
+
+    try:
+        assert server.get("/").status == 200
+
+        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as client:
+            client.sendall(
+                b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n"
+                b"Connection: close\r\n\r\nfirst"
+            )
+            time.sleep(0.2)
+            spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.4"))
+            spinning.start()
+            time.sleep(0.1)
+            client.sendall(b" rest")
+            answer = b""
+
+            while piece := client.recv(65536):
+                answer += piece
+
+            spinning.join()
+
+        assert answer.startswith(b"HTTP/1.1 200"), answer
+        assert answer.endswith(b"first rest"), answer
+
+        text = run_metrics(server)
+        _buckets, at_start, started = phase(text, "plain-asgi", "loop")
+        buckets, held, count = waits(text, "plain-asgi", "loop_held")
+        assert count == started == 3, text
+
+        # About 300 ms of the other request's Python were still to run
+        # when the rest of the body arrived.
+
+        assert held - at_start >= 0.1, (held, at_start)
+        assert count - buckets["0.1"] == 1, buckets
+
+        # The buckets are the phases', from 10 microseconds, and every
+        # request says what the collector cost it, which is mostly nothing.
+
+        assert "0.00001" in buckets, buckets
+        assert waits(text, "plain-asgi", "gc_pause")[2] == 3
+
+        if not support.workers_have_a_gil():
+            assert "muru_request_gil_wait_seconds" not in text
+    finally:
+        server.stop()
+
+
+def test_a_request_that_waits_for_the_gil_counts_the_wait() -> None:
+    """A WSGI worker with four threads, three of them running Python
+    without a pause: a fourth request waits for the GIL to start, and its
+    wait is counted for it."""
+
+    if not support.workers_have_a_gil():
+        pytest.skip("the workers have no GIL to wait for")
+
+    server = support.start("plain_wsgi:application", workers=1, threads=4)
+
+    try:
+        spinning = [
+            threading.Thread(target=lambda: server.get("/spin?seconds=0.5")) for _ in range(3)
+        ]
+
+        for thread in spinning:
+            thread.start()
+
+        time.sleep(0.15)
+        assert server.get("/").status == 200
+
+        for thread in spinning:
+            thread.join()
+
+        text = run_metrics(server)
+        _buckets, total, count = waits(text, "plain-wsgi", "gil_wait")
+        assert count == 4, text
+        assert total > 0.0, text
+
+        # A WSGI request waits for no event loop.
+
+        assert "muru_request_loop_held_seconds" not in text
     finally:
         server.stop()
