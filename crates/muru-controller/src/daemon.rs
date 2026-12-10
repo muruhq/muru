@@ -2483,6 +2483,8 @@ struct Daemon {
     cgroup: Option<crate::cgroup::Limits>,
     guard: crate::guard::Guard,
     guard_checked: Option<(Instant, Duration)>,
+    /// The cgroup's `cpu.stat` over the last minute (issue 1295).
+    throttling: crate::cgroup::Throttling,
     /// When the managed server instances and the services were last
     /// measured (issues 996 and 1008).
     supervised_measured: Option<Instant>,
@@ -3305,6 +3307,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         cgroup: crate::cgroup::Limits::read(),
         guard: crate::guard::Guard::default(),
         guard_checked: None,
+        throttling: crate::cgroup::Throttling::default(),
         supervised_measured: None,
     };
 
@@ -15689,6 +15692,8 @@ impl Daemon {
             None => crate::guard::Action::Nothing,
         };
 
+        let throttled = self.throttling.record(now, read.cpu_stat);
+
         *self.info.cgroup_limits.lock().expect("limits poisoned") = Some(crate::guard::report(
             &read,
             memory,
@@ -15696,6 +15701,7 @@ impl Daemon {
             holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
+            throttled,
         ));
 
         match action {
@@ -17115,6 +17121,17 @@ impl Daemon {
 
                     let now = Instant::now();
 
+                    // Issue 1295: how much the CPU quota stopped the
+                    // daemon's cgroup, which the workers are in.
+
+                    let throttled = self
+                        .info
+                        .cgroup_limits
+                        .lock()
+                        .expect("limits poisoned")
+                        .as_ref()
+                        .and_then(|limits| limits.cpu_throttled_share);
+
                     match &running.signals_from {
                         None => running.signals_from = Some((now, workers.clone())),
                         Some((at, _)) if now.saturating_duration_since(*at) < SIGNAL_WINDOW => {}
@@ -17122,13 +17139,14 @@ impl Daemon {
                             let elapsed = now.saturating_duration_since(*at);
 
                             for group in &mut running.scalers {
-                                let signals = crate::scaling::WorkerSignals::between(
+                                let mut signals = crate::scaling::WorkerSignals::between(
                                     before,
                                     &workers,
                                     &group.name,
                                     elapsed,
                                     group.threads,
                                 );
+                                signals.throttled_share = throttled;
                                 let near = group.memory_limit.is_some_and(|(measure, limit)| {
                                     workers
                                         .iter()

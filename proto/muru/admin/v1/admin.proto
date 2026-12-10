@@ -425,6 +425,11 @@ message CgroupLimits {
   string last_replaced = 12;        // what it last acted on: app@release worker NAME (pid N), or the managed server or service instance it stopped; empty for none
   uint64 last_replaced_unix_ms = 13;  // when the guard last replaced a worker or stopped an instance
   uint64 instances_memory = 14;     // what the managed server and service instances' process groups hold, added up
+  uint64 cpu_periods = 15;          // cpu.stat's nr_periods: the enforcement periods passed; 0 without a quota or when not read
+  uint64 cpu_throttled_periods = 16;  // cpu.stat's nr_throttled: the periods in which the quota stopped the cgroup
+  uint64 cpu_throttled_us = 17;     // cpu.stat's throttled_usec: how long the quota has stopped it for
+  uint64 cpu_usage_us = 18;         // cpu.stat's usage_usec: the CPU time the cgroup has used
+  optional double cpu_throttled_share = 19;  // the share of the last minute's periods that were throttled, 0 to 1; absent without a quota or before two readings
 }
 
 message InstanceFigures {

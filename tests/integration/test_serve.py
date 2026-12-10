@@ -1046,6 +1046,106 @@ def test_the_guard_and_status_follow_a_memory_limit_changed_while_serving(
         subprocess.run(["sudo", "-n", "rmdir", str(cgroup)], check=False)
 
 
+@pytest.mark.requires_root
+@pytest.mark.requires_linux
+def test_a_cpu_quota_that_stops_the_serve_is_counted_and_shown(tmp_path: Path) -> None:
+    """Issue 1295: a cgroup of its own whose cpu.max comes down to a
+    tenth of a CPU under a serve given work that takes a whole one. The
+    kernel stops the cgroup each period, cpu.stat counts it, and the
+    metrics and the status carry what it counted. Needs a cgroup v2 root
+    can write, as in the Linux virtual machine; not in CI."""
+
+    root = Path("/sys/fs/cgroup")
+    assert (root / "cgroup.controllers").is_file(), "cgroup v2 is needed"
+    cgroup = root / f"muru-test-{os.getpid()}-{tmp_path.name}"
+    subprocess.run(["sudo", "-n", "mkdir", str(cgroup)], check=True)
+    serve: Serve | None = None
+
+    def counter(metrics: str, name: str) -> float:
+        for line in metrics.splitlines():
+            if line.startswith(f"{name} "):
+                return float(line.split()[1])
+
+        raise AssertionError(f"no {name} in {metrics}")
+
+    try:
+        # Two CPUs to start with, so the start is not what is stopped.
+
+        sudo_write(cgroup / "cpu.max", "200000 100000")
+
+        def into_cgroup(command: list[str]) -> list[str]:
+            joined = " ".join(f"'{part}'" for part in command)
+            return [
+                "sh",
+                "-c",
+                f"echo $$ | sudo -n tee {cgroup}/cgroup.procs >/dev/null && exec {joined}",
+            ]
+
+        serve = start(
+            tmp_path,
+            "--admin-status",
+            "--memory",
+            "check_interval=1s",
+            wrap=into_cgroup,
+        )
+        serve.wait_for("2 CPUs from cpu.max 200000 100000")
+
+        def limits() -> dict[str, Any]:
+            return dict(json.loads(serve.admin("/status")[1])["limits"])
+
+        deadline = time.monotonic() + 10
+
+        while "muru_cgroup_cpu_periods_total" not in serve.admin("/metrics")[1]:
+            assert time.monotonic() < deadline, serve.admin("/metrics")[1]
+            time.sleep(0.2)
+
+        before = serve.admin("/metrics")[1]
+
+        # A fifth of a second of Python on a tenth of a CPU is stopped
+        # in every period it runs through. The quota goes back up after,
+        # so that reading what was counted is not stopped as well.
+
+        sudo_write(cgroup / "cpu.max", "10000 100000")
+        assert serve.get("/spin?seconds=0.2")[0] == 200
+        sudo_write(cgroup / "cpu.max", "200000 100000")
+        deadline = time.monotonic() + 15
+
+        while True:
+            after = serve.admin("/metrics")[1]
+            grew = {
+                name: counter(after, name) - counter(before, name)
+                for name in (
+                    "muru_cgroup_cpu_periods_total",
+                    "muru_cgroup_cpu_throttled_periods_total",
+                    "muru_cgroup_cpu_throttled_seconds_total",
+                    "muru_cgroup_cpu_usage_seconds_total",
+                )
+            }
+
+            if all(growth > 0 for growth in grew.values()):
+                break
+
+            assert time.monotonic() < deadline, grew
+            time.sleep(0.5)
+
+        assert (
+            grew["muru_cgroup_cpu_throttled_periods_total"] <= grew["muru_cgroup_cpu_periods_total"]
+        ), grew
+
+        # The status has the counters, and the share of the last
+        # minute's periods that muructl status shows beside the quota.
+
+        shown = limits()
+        assert shown["cpu_throttled_periods"] > 0, shown
+        assert shown["cpu_usage_us"] > 0, shown
+        assert 0 < shown["cpu_throttled_share"] <= 1, shown
+    finally:
+        if serve is not None:
+            serve.stop()
+
+        subprocess.run(["sudo", "-n", "rmdir", str(cgroup)], check=False)
+
+
 def test_a_scaling_policy_scales_the_serve_out_under_load_and_back_in(tmp_path: Path) -> None:
     """Section 13.9: a project's scaling policy applies under serve, as
     under the daemon, and `muructl scale status` answers inside it."""

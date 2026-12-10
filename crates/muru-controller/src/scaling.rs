@@ -176,6 +176,11 @@ pub struct WorkerSignals {
     /// collection of a collector that takes the whole heap); none
     /// without any. Many means short-lived reference cycles.
     pub gc_freed_per_young: Option<f64>,
+    /// The share of the last minute's enforcement periods in which the
+    /// CPU quota of the cgroup the workers run in stopped it (section
+    /// 11.1); none without a quota. It is the cgroup's and so the same
+    /// for every group, set by what reads the cgroup.
+    pub throttled_share: Option<f64>,
 }
 
 impl WorkerSignals {
@@ -265,6 +270,7 @@ impl WorkerSignals {
             handoff_queue_wait_p95_ms: p95_ms(&handoff_wait),
             gc_share: mean(&gc),
             gc_freed_per_young: (young.0 > 0).then(|| young.1 as f64 / young.0 as f64),
+            throttled_share: None,
         }
     }
 }
@@ -385,6 +391,22 @@ pub fn diagnose(
             "memory",
             "memory bound",
             "fewer threads per worker, or a higher memory limit",
+        );
+    }
+
+    // Issue 1295: a cgroup stopped by its CPU quota stops every worker
+    // in it mid-request, so the queue, the GIL wait, the loop lag and
+    // the busy slots all rise together and each rule below would name
+    // its own. The quota is named before them, for a group that has
+    // work, and more workers are not suggested: they share the quota.
+
+    let working = utilization >= 0.1 || queued >= 1.0;
+
+    if working && signals.throttled_share.unwrap_or(0.0) >= crate::cgroup::THROTTLED_SHARE {
+        return diagnosis(
+            "throttled",
+            "throttled by the cgroup's CPU quota",
+            "a higher CPU quota; more workers under the same quota are throttled more",
         );
     }
 
@@ -2484,6 +2506,29 @@ mod tests {
         };
 
         assert_eq!(diagnose(0.9, None, &collecting, false).bottleneck, "gc");
+
+        // Issue 1295: a CPU quota that stops the cgroup raises every
+        // other signal with it, so it is named before them, unless the
+        // group has no work or under a twentieth of the periods were
+        // throttled.
+
+        let throttled = WorkerSignals {
+            throttled_share: Some(0.4),
+            ..collecting.clone()
+        };
+        let diagnosis = diagnose(0.9, Some(200.0), &throttled, false);
+        assert_eq!(diagnosis.bottleneck, "throttled");
+        assert_eq!(diagnosis.summary, "throttled by the cgroup's CPU quota");
+        assert!(diagnosis.advice.starts_with("a higher CPU quota"));
+        assert_eq!(diagnose(0.9, None, &throttled, true).bottleneck, "memory");
+        assert_eq!(diagnose(0.05, None, &throttled, false).bottleneck, "gc");
+
+        let seldom = WorkerSignals {
+            throttled_share: Some(0.04),
+            ..busy_cpu.clone()
+        };
+        assert_eq!(diagnose(0.9, None, &seldom, false).bottleneck, "cpu");
+
         assert_eq!(diagnose(0.9, None, &busy_cpu, false).bottleneck, "cpu");
         assert_eq!(diagnose(0.9, None, &contended, false).bottleneck, "gil");
         assert_eq!(diagnose(0.9, Some(200.0), &quiet, false).bottleneck, "io");

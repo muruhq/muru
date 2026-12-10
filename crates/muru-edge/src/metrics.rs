@@ -457,6 +457,26 @@ pub const FAMILIES: &[Family] = &[
         help: "The CPU quota of the cgroup the instance runs in, in CPUs, where it has one.",
     },
     Family {
+        name: "muru_cgroup_cpu_usage_seconds_total",
+        kind: Kind::Counter,
+        help: "The CPU time the cgroup the instance runs in has used.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_periods_total",
+        kind: Kind::Counter,
+        help: "The enforcement periods of the cgroup's CPU quota that have passed, where it has one.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_throttled_periods_total",
+        kind: Kind::Counter,
+        help: "The periods in which the cgroup used its whole CPU quota and was stopped.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_throttled_seconds_total",
+        kind: Kind::Counter,
+        help: "How long the cgroup's CPU quota has stopped it for.",
+    },
+    Family {
         name: "muru_budget_memory_bytes",
         kind: Kind::Gauge,
         help: "The memory limit of the node's budget, where it has one.",

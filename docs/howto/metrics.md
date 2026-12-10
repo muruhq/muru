@@ -110,6 +110,10 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_cgroup_memory_used_bytes` | gauge | | the memory that cgroup uses, less inactive file pages; absent without a cgroup v2 |
 | `muru_cgroup_memory_headroom_bytes` | gauge | | the memory the [memory guard](memory.md) keeps free in it; absent without a limit |
 | `muru_cgroup_cpu_quota` | gauge | | the cgroup's CPU quota in CPUs; absent without one |
+| `muru_cgroup_cpu_usage_seconds_total` | counter | | the CPU time that cgroup has used, from its `cpu.stat`; absent without a cgroup v2 |
+| `muru_cgroup_cpu_periods_total` | counter | | the enforcement periods of the CPU quota that have passed; absent without a quota |
+| `muru_cgroup_cpu_throttled_periods_total` | counter | | the periods in which the cgroup used its whole quota and was stopped until the next; absent without a quota |
+| `muru_cgroup_cpu_throttled_seconds_total` | counter | | how long the quota has stopped the cgroup for; absent without a quota |
 | `muru_budget_memory_bytes` | gauge | | the memory limit of the [node's budget](scaling.md); absent when the node has none |
 
 A request answered before any release serves, or refused by the routing
@@ -295,6 +299,21 @@ the worker's event loop and not at the edge. Lowering the group's
 [`concurrency`](asgi.md#one-event-loop-per-worker) moves that wait
 to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
+
+Every phase high at once, `queue`, `gil`, `loop` and `handler`
+together, is the mark of a CPU quota. A cgroup that has used its quota
+for a period is stopped until the next, workers and edge alike, and
+whatever a request was doing then takes that much longer. The share of
+the periods in which that happened:
+
+```
+rate(muru_cgroup_cpu_throttled_periods_total[5m])
+  / rate(muru_cgroup_cpu_periods_total[5m])
+```
+
+Above a few percent, raise the
+[container's CPU limit](containers.md#a-cpu-quota-that-stops-the-container).
+More workers under the same quota use it up sooner.
 
 ## Saturation for an autoscaler
 

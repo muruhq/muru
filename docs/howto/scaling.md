@@ -610,6 +610,7 @@ in the next release:
 | Diagnosis | When | Suggested |
 | --- | --- | --- |
 | memory bound | a worker within 10% of its soft memory limit | fewer threads per worker, or a higher memory limit |
+| throttled by the cgroup's CPU quota | the CPU quota of the cgroup the workers run in stopped it in 5% or more of the last minute's periods, and the group has work | a higher [CPU quota](containers.md#a-cpu-quota-that-stops-the-container); more workers under the same quota are throttled more |
 | paused by garbage collection of short-lived reference cycles | 10% or more of the workers' time spent collecting, with each young collection freeing 100 objects or more on average | break the cycles, or use `weakref` for the references back |
 | paused by garbage collection | 10% or more of the workers' time spent collecting, freeing fewer | fewer long-lived objects created after the fork, or `gc.freeze()` once the worker has warmed up (see [debugging](debugging.md)) |
 | event loop held by blocking code | loop lag p95 of 100 ms or more | await blocking calls, or run them in a thread |

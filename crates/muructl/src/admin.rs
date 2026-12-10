@@ -5056,7 +5056,16 @@ fn limits_lines(limits: &pb::CgroupLimits) -> String {
         let quota = format!("{:.2}", limits.cpu_quota);
         let quota = quota.trim_end_matches('0').trim_end_matches('.');
         let noun = if quota == "1" { "CPU" } else { "CPUs" };
-        format!("{quota} {noun} from cpu.max")
+
+        let throttled = match limits.cpu_throttled_share {
+            Some(share) => format!(
+                ", throttled in {:.0}% of the last minute's periods",
+                share * 100.0
+            ),
+            None => String::new(),
+        };
+
+        format!("{quota} {noun} from cpu.max{throttled}")
     } else if limits.cpus > 0 {
         let noun = if limits.cpus == 1 { "CPU" } else { "CPUs" };
         format!(
@@ -16590,6 +16599,7 @@ tls = { ca = "ca.pem" }
             last_replaced: "shop@r1 worker 0 (pid 52)".to_owned(),
             last_replaced_unix_ms: (7 * 3600 + 40 * 60 + 12) * 1000,
             instances_memory: 0,
+            ..pb::CgroupLimits::default()
         };
 
         assert_eq!(
@@ -16606,6 +16616,21 @@ tls = { ca = "ca.pem" }
         };
         assert!(
             limits_lines(&limits).contains("workers 296MB, instances 120MB, host 250MB"),
+            "{}",
+            limits_lines(&limits)
+        );
+
+        // Issue 1295: how often the quota stopped the cgroup, once
+        // there are two readings of cpu.stat to tell.
+
+        let limits = pb::CgroupLimits {
+            cpu_throttled_share: Some(0.32),
+            ..limits
+        };
+        assert!(
+            limits_lines(&limits).starts_with(
+                "cpu      2 CPUs from cpu.max, throttled in 32% of the last minute's periods\n"
+            ),
             "{}",
             limits_lines(&limits)
         );
