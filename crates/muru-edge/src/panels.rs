@@ -764,14 +764,16 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
     }
 }
 
-/// A time of a phase, which is often some microseconds: to the
-/// microsecond under a millisecond, and as the other times are from
-/// there.
+/// A time of the Timing panel's tables, written as the timeline above
+/// them writes its Starts and Takes, to a hundredth of a millisecond,
+/// so a phase reads the same in both.
 fn fine(ms: f64) -> String {
-    if ms < 1.0 {
-        format!("{:.3}ms", ms.max(0.0))
+    let rounded = (ms.max(0.0) * 100.0).round() / 100.0;
+
+    if (rounded * 10.0).fract() == 0.0 {
+        format!("{rounded:.1} ms")
     } else {
-        millis(ms)
+        format!("{rounded:.2} ms")
     }
 }
 
@@ -1630,23 +1632,23 @@ mod tests {
         assert_eq!(
             rows("Phases"),
             [
-                ["edge", "0.011ms"],
-                ["queue", "0.400ms"],
-                ["connect, within the queue", "0.350ms"],
-                ["transit", "0.024ms"],
-                ["pickup", "0.031ms"],
-                ["gil", "4.1ms"],
-                ["prepare", "0.014ms"],
-                ["handler", "17ms"],
-                ["return", "0.027ms"],
-                ["body", "0.600ms"],
+                ["edge", "0.01 ms"],
+                ["queue", "0.4 ms"],
+                ["connect, within the queue", "0.35 ms"],
+                ["transit", "0.02 ms"],
+                ["pickup", "0.03 ms"],
+                ["gil", "4.1 ms"],
+                ["prepare", "0.01 ms"],
+                ["handler", "16.8 ms"],
+                ["return", "0.03 ms"],
+                ["body", "0.6 ms"],
             ]
         );
         assert_eq!(
             rows("Waited for, where the worker measured"),
             [
-                ["the GIL", "4.3ms in 3 waits"],
-                ["garbage collection", "0.000ms"],
+                ["the GIL", "4.3 ms in 3 waits"],
+                ["garbage collection", "0.0 ms"],
             ]
         );
 
