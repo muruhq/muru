@@ -7163,6 +7163,7 @@ pub fn scale_message(
                 gil_wait_p95_ms: status.workers.gil_wait_p95_ms,
                 loop_lag_p95_ms: status.workers.loop_lag_p95_ms,
                 handoff_queue_wait_p95_ms: status.workers.handoff_queue_wait_p95_ms,
+                loop_wait_p95_ms: status.loop_wait_p95_ms,
                 gc_share: status.workers.gc_share,
                 bottleneck: status.diagnosis.bottleneck.to_owned(),
                 diagnosis: status.diagnosis.summary.to_owned(),

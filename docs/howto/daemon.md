@@ -1664,13 +1664,18 @@ For a worker the figures are its requests per second, its slots holding
 a request of all its slots, the 95th percentile total time and, under
 GIL/LAG, the 95th percentile of what holds its requests up: its event
 loop's lag when the release's default mount is ASGI, and its threads'
-wait for the GIL when it is WSGI. On a build of Python without the GIL
+wait for the GIL when it is WSGI. Beside a loop's lag, in brackets, is
+the most requests that waited on the loop for their turn between the
+worker's last two reports, when any did: `30 ms (14)` is 14
+[requests waiting on the event loop](scaling.md#requests-waiting-on-the-event-loop).
+On a build of Python without the GIL
 a WSGI worker has no GIL wait, and the column is empty. Requests wait
 for a slot in their worker group, so QUEUE is a group's: a release with
 several groups has a row for each, and the host's row has the figures
 of a release with one, its GIL/LAG the workers' together. `--json`
-gives both figures, `gil_wait_p95_ms` and `loop_lag_p95_ms`, and the
-`interface` that chooses between them.
+gives both figures, `gil_wait_p95_ms` and `loop_lag_p95_ms`, the
+`interface` that chooses between them, and the count as
+`loop_waiting`.
 
 A worker that exits within a second after it served, as one scaled in
 does, still counts in its host's or group's figures for that second,

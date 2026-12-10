@@ -233,13 +233,23 @@ fn figures(figures: Option<&serde_json::Value>, interface: &str, row: &mut Proce
     let gil = number(figures, "gil_wait_p95_ms");
     let lag = number(figures, "loop_lag_p95_ms");
 
-    row.wait = match interface {
-        "asgi" => lag,
-        "" => gil.or(lag),
-        _ => gil,
-    }
-    .map(|ms| format!("{ms:.1} ms"))
-    .unwrap_or_default();
+    // Issue 1291: beside a loop's lag, the most requests that waited for
+    // the loop between the worker's last two reports, when any did.
+
+    let of_the_loop = match interface {
+        "asgi" => true,
+        "" => gil.is_none(),
+        _ => false,
+    };
+
+    let waiting = number(figures, "loop_waiting")
+        .filter(|waiting| of_the_loop && *waiting >= 1.0)
+        .map(|waiting| format!(" ({})", waiting as u64))
+        .unwrap_or_default();
+
+    row.wait = if of_the_loop { lag } else { gil }
+        .map(|ms| format!("{ms:.1} ms{waiting}"))
+        .unwrap_or_default();
 }
 
 fn rate(value: f64) -> String {
@@ -294,7 +304,7 @@ mod tests {
                         {"pid": 21, "role": "worker", "app": "shop", "release": "r1", "group": "default", "index": 0,
                          "interface": "asgi",
                          "figures": {"requests_per_second": 12.0, "busy": 1, "slots": 4, "p95_ms": 3.25,
-                                     "gil_wait_p95_ms": 0.2, "loop_lag_p95_ms": 30.0}},
+                                     "gil_wait_p95_ms": 0.2, "loop_lag_p95_ms": 30.0, "loop_waiting": 14}},
                         {"pid": 22, "role": "worker", "app": "shop", "release": "r1", "group": "crawlers", "index": 0}
                     ]
                 }]
@@ -319,9 +329,9 @@ mod tests {
         );
 
         // An ASGI worker's wait is its loop's lag, though it has a GIL
-        // wait as well.
+        // wait as well, with the most requests that waited for the loop.
 
-        assert_eq!(rows[3].wait, "30.0 ms");
+        assert_eq!(rows[3].wait, "30.0 ms (14)");
         assert_eq!(
             rows[5].link.as_deref(),
             Some("worker?release=shop@r1&worker=crawlers/0")

@@ -7224,6 +7224,23 @@ impl Daemon {
                     worker.handoff_wait_us,
                 ));
 
+                // Issue 1291: the requests a worker with an event loop
+                // has scheduled on it whose tasks have not started, as
+                // of its last report and at most since the one before.
+
+                for (name, waiting) in [
+                    ("muru_worker_loop_waiting", worker.loop_waiting),
+                    ("muru_worker_loop_waiting_max", worker.loop_waiting_max),
+                ] {
+                    if let Some(waiting) = waiting {
+                        samples.push(muru_edge::metrics::Sample::new(
+                            name,
+                            &labels,
+                            waiting as f64,
+                        ));
+                    }
+                }
+
                 // Section 11.1: its garbage collections, by generation.
 
                 for generation in &worker.gc {

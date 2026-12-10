@@ -225,6 +225,7 @@ source = '{support.FIXTURES}'
 python = '{sys.executable}'
 entrypoint = 'plain_asgi:application'
 processes = 1
+memory = {{ check_interval = "1s" }}
 
 [host.shop]
 names = ["shop.test"]
@@ -238,6 +239,11 @@ app = "shop"
 [[route]]
 host = "shop"
 path = "/asgi"
+app = "asgi"
+
+[[route]]
+host = "shop"
+path = "/spin"
 app = "asgi"
 """
         )
@@ -317,6 +323,41 @@ app = "asgi"
                 in exported()
             )
         )
+
+        # Issue 1291: twenty requests at once that each run Python for
+        # 20 ms on the one event loop. The edge sends them all to the
+        # worker, where they wait for the loop behind one another, and
+        # the worker says how many did at most with its next report.
+
+        waiting = f'muru_worker_loop_waiting{{{asgi},worker="0"}} '
+        assert waiting in exported()
+        assert "# TYPE muru_worker_loop_waiting_max gauge\n" in exported()
+        assert f'muru_worker_loop_waiting{{{labels},worker="0"}}' not in exported(), "no loop"
+        spun: list[int] = []
+
+        def spin() -> None:
+            spun.append(daemon.request("/spin?seconds=0.02", host="shop.test").status)
+
+        most = 0
+
+        def most_waiting() -> bool:
+            nonlocal most
+            pattern = rf'muru_worker_loop_waiting_max\{{{re.escape(asgi)},worker="0"\}} (\d+)\n'
+            found = re.search(pattern, exported())
+            most = max(most, int(found.group(1)) if found is not None else 0)
+            return most >= 10
+
+        requests = [threading.Thread(target=spin) for _ in range(20)]
+
+        for request in requests:
+            request.start()
+
+        wait_for(most_waiting, timeout=15)
+
+        for request in requests:
+            request.join()
+
+        assert spun == [200] * 20, spun
     finally:
         daemon.stop()
 

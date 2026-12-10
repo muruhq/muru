@@ -332,6 +332,16 @@ pub const FAMILIES: &[Family] = &[
         help: "How much later than due a worker's event loop heartbeat ran, as it last reported.",
     },
     Family {
+        name: "muru_worker_loop_waiting",
+        kind: Kind::Gauge,
+        help: "Requests a worker has scheduled on its event loop whose tasks had not started, as it last reported.",
+    },
+    Family {
+        name: "muru_worker_loop_waiting_max",
+        kind: Kind::Gauge,
+        help: "The most requests a worker had waiting for its event loop between its last two reports.",
+    },
+    Family {
         name: "muru_gc_collections_total",
         kind: Kind::Counter,
         help: "Garbage collections a worker has run, by generation, as it last reported.",

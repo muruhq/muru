@@ -8313,8 +8313,24 @@ fn print_scale_status(status: &pb::ScaleStatus) {
             .handoff_queue_wait_p95_ms
             .map(|wait| format!(", handoff wait p95 {}", p95(Some(wait))))
             .unwrap_or_default();
+
+        // Issue 1291: the wait for the event loop of the requests of a
+        // group that has one.
+
+        let on_the_loop = group
+            .loop_wait_p95_ms
+            .map(|wait| {
+                format!(
+                    ", loop wait p95 {}",
+                    muru_controller::scaling::describe_p95(
+                        wait,
+                        muru_controller::scaling::QUEUE_LARGEST_MS
+                    )
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "  workers: cpu {}, gc {}, gil wait p95 {}, loop lag p95 {}{handoff}",
+            "  workers: cpu {}, gc {}, gil wait p95 {}, loop lag p95 {}{on_the_loop}{handoff}",
             group
                 .worker_cpu
                 .map_or("-".to_owned(), muru_controller::scaling::describe_cpu),

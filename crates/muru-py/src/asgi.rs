@@ -137,6 +137,16 @@ pub struct Channel {
     timing: Option<Arc<crate::timing::Timing>>,
     /// The timing as the resolver takes it with each wake of the task.
     tally: Option<Py<LoopTally>>,
+    /// The request is scheduled on the event loop and its task has not
+    /// started, so the worker counts it as waiting (section 7.3).
+    waiting: AtomicBool,
+}
+
+impl Drop for Channel {
+    /// A request whose task never ran no longer waits for the loop.
+    fn drop(&mut self) {
+        self.off_the_loop();
+    }
 }
 
 /// A request's timing, as a wake of its task carries it to the resolver
@@ -145,6 +155,14 @@ pub struct Channel {
 pub struct LoopTally(Arc<crate::timing::Timing>);
 
 impl Channel {
+    /// The request no longer waits for the event loop to start its task,
+    /// if it did.
+    fn off_the_loop(&self) {
+        if self.waiting.swap(false, Ordering::Relaxed) {
+            crate::signals::LOOP_WAITING.started();
+        }
+    }
+
     /// The channel of one request, whose output goes to `tx` and whose
     /// waits run on `runtime`, the link's.
     pub(crate) fn new(
@@ -190,6 +208,7 @@ impl Channel {
                 .as_ref()
                 .and_then(|timing| Py::new(py, LoopTally(Arc::clone(timing))).ok()),
             timing,
+            waiting: AtomicBool::new(false),
         }
     }
 
@@ -908,6 +927,8 @@ impl Channel {
     /// The request's task runs on the event loop for the first time
     /// (section 5.3): its wait for the loop is over.
     fn running(&self) {
+        self.off_the_loop();
+
         if let Some(timing) = &self.timing {
             timing.running();
         }
@@ -1780,6 +1801,12 @@ pub fn start(
         if let Some(timing) = &timing {
             timing.called();
         }
+
+        // Section 7.3: the worker counts it as waiting for the loop until
+        // its task starts.
+
+        channel.get().waiting.store(true, Ordering::Relaxed);
+        crate::signals::LOOP_WAITING.scheduled();
 
         asgi.event_loop
             .bind(py)

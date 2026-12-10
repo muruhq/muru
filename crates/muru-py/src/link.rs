@@ -403,6 +403,7 @@ const HELD_AT_LEAST: Duration = Duration::from_millis(1);
 /// Record that the event loop has run (section 7.6), and how much later
 /// than due it ran (section 7.3).
 pub fn loop_beat() {
+    crate::signals::LOOP_WAITING.has_a_loop();
     let now = clock_ms().max(1);
     let last = LOOP_BEAT_MS.swap(now, Ordering::Relaxed);
 

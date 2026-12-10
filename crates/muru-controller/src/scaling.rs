@@ -41,6 +41,10 @@ pub struct Signals {
     pub slots_per_worker: f64,
     /// The cumulative queue wait histogram.
     pub queue_buckets: Buckets,
+    /// The cumulative histogram of the requests' waits for their
+    /// workers' event loops, the loop phase (section 5.3); empty for a
+    /// group whose requests wait for none.
+    pub loop_buckets: Buckets,
     /// How long the youngest worker that serves has been ready.
     pub youngest: Option<Duration>,
 }
@@ -101,27 +105,41 @@ impl Signals {
                 continue;
             }
 
-            match sample.name.as_str() {
-                "muru_slots_busy" => slots.push((side(sample), true, sample.value)),
-                "muru_slots_total" => slots.push((side(sample), false, sample.value)),
-                "muru_queue_depth" => signals.queue_depth += sample.value,
-                "muru_request_duration_seconds_bucket"
-                    if label(sample, "phase").as_deref() == Some("queue") =>
-                {
-                    let bound = match label(sample, "le").as_deref() {
-                        Some("+Inf") => f64::INFINITY,
-                        Some(text) => text.parse().unwrap_or(f64::INFINITY),
-                        None => continue,
-                    };
-
-                    let entry = signals
-                        .queue_buckets
-                        .entry(bound.to_bits())
-                        .or_insert((bound, 0.0));
-                    entry.1 += sample.value;
+            let phase = match sample.name.as_str() {
+                "muru_request_duration_seconds_bucket" | "muru_request_phase_seconds_bucket" => {
+                    label(sample, "phase")
                 }
-                _ => {}
-            }
+                _ => None,
+            };
+
+            let buckets = match (sample.name.as_str(), phase.as_deref()) {
+                ("muru_slots_busy", _) => {
+                    slots.push((side(sample), true, sample.value));
+                    continue;
+                }
+                ("muru_slots_total", _) => {
+                    slots.push((side(sample), false, sample.value));
+                    continue;
+                }
+                ("muru_queue_depth", _) => {
+                    signals.queue_depth += sample.value;
+                    continue;
+                }
+                ("muru_request_duration_seconds_bucket", Some("queue")) => {
+                    &mut signals.queue_buckets
+                }
+                ("muru_request_phase_seconds_bucket", Some("loop")) => &mut signals.loop_buckets,
+                _ => continue,
+            };
+
+            let bound = match label(sample, "le").as_deref() {
+                Some("+Inf") => f64::INFINITY,
+                Some(text) => text.parse().unwrap_or(f64::INFINITY),
+                None => continue,
+            };
+
+            let entry = buckets.entry(bound.to_bits()).or_insert((bound, 0.0));
+            entry.1 += sample.value;
         }
 
         for (index, busy, value) in slots {
@@ -353,8 +371,9 @@ pub fn describe_cpu(share: f64) -> String {
 /// release, from its slots, its queue and its workers' own signals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnosis {
-    /// The bottleneck: cpu, gil, io, heavy, loop, handoff, memory, gc,
-    /// idle, none, or waiting before the workers' first report.
+    /// The bottleneck: cpu, gil, io, heavy, loop, backlog, handoff,
+    /// memory, gc, throttled, idle, none, or waiting before the workers'
+    /// first report.
     pub bottleneck: &'static str,
     /// The bottleneck in words.
     pub summary: &'static str,
@@ -368,12 +387,25 @@ pub struct Diagnosis {
 /// none for one that keeps a cache of long-lived objects.
 const GC_CYCLES_FREED: f64 = 100.0;
 
+/// The loop phase's p95, in milliseconds, from which a group's requests
+/// are taken to wait behind one another on their workers' event loops.
+/// Measured with 1 ms of Python per request on four loops (issue 1291):
+/// 1 to 2 ms up to three quarters of capacity, over 10 ms from nine
+/// tenths.
+pub const LOOP_BACKLOG_MS: f64 = 10.0;
+
+/// The queue wait's p95, in milliseconds, up to which the edge's queue
+/// is taken to be empty: the lowest bound of its histogram.
+pub const QUEUE_EMPTY_MS: f64 = 1.0;
+
 /// Classify a group's bottleneck. `utilization` is busy slots over all,
-/// and `memory_near_limit` whether its workers are within 10 percent of
-/// their soft memory limit.
+/// `loop_wait_p95_ms` the p95 of its requests' waits for their workers'
+/// event loops, and `memory_near_limit` whether its workers are within
+/// 10 percent of their soft memory limit.
 pub fn diagnose(
     utilization: f64,
     queue_wait_p95_ms: Option<f64>,
+    loop_wait_p95_ms: Option<f64>,
     signals: &WorkerSignals,
     memory_near_limit: bool,
 ) -> Diagnosis {
@@ -431,6 +463,25 @@ pub fn diagnose(
             "gc",
             "paused by garbage collection",
             "fewer long-lived objects created after the fork, or gc.freeze() once the worker has warmed up",
+        );
+    }
+
+    // Issue 1291: an ASGI worker is sent as many requests at once as its
+    // event loop's concurrency allows, so when they do CPU work they
+    // wait behind one another on the loop and never at the edge. The
+    // loop's heartbeat is late then too, as it is behind a blocking
+    // call, so this is named first: the loop's thread uses a core here,
+    // and next to none while a call blocks it. With a queue at the edge
+    // as well the slots are full, and the rules below say why.
+
+    if loop_wait_p95_ms.unwrap_or(0.0) >= LOOP_BACKLOG_MS
+        && queued <= QUEUE_EMPTY_MS
+        && signals.cores.unwrap_or(0.0) >= 0.8
+    {
+        return diagnosis(
+            "backlog",
+            "CPU bound on the event loop, with requests waiting on it",
+            "a lower concurrency, so requests wait at the edge for a worker that is free, or more processes",
         );
     }
 
@@ -493,6 +544,48 @@ pub fn diagnose(
     }
 
     diagnosis("none", "within capacity", "")
+}
+
+/// Keep a cumulative histogram as it is `now` among the readings of the
+/// last `window`, and give the p95 of what it counted over them, in
+/// milliseconds: the bound of the bucket it falls in, none when it
+/// counted nothing.
+fn p95_over(
+    kept: &mut VecDeque<(Instant, Buckets)>,
+    now: Instant,
+    window: Duration,
+    buckets: &Buckets,
+) -> Option<f64> {
+    kept.push_back((now, buckets.clone()));
+
+    while kept.len() > 1
+        && kept
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= window)
+    {
+        kept.pop_front();
+    }
+
+    let (_, start) = kept.front()?;
+    let mut delta: Vec<(f64, f64)> = buckets
+        .iter()
+        .map(|(key, (bound, count))| {
+            let before = start.get(key).map_or(0.0, |(_, count)| *count);
+            (*bound, (count - before).max(0.0))
+        })
+        .collect();
+    delta.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let counted = delta.last().map(|(_, count)| *count).unwrap_or(0.0);
+
+    if counted <= 0.0 {
+        return None;
+    }
+
+    let target = counted * 0.95;
+    delta
+        .iter()
+        .find(|(_, count)| *count >= target)
+        .map(|(bound, _)| bound * 1000.0)
 }
 
 /// What the autoscaler decided for a group.
@@ -571,6 +664,8 @@ pub struct Scaler {
     signals: Signals,
     sampled: bool,
     queue_wait_p95_ms: Option<f64>,
+    loop_wait: VecDeque<(Instant, Buckets)>,
+    loop_wait_p95_ms: Option<f64>,
     decisions: (u64, u64),
     workers: WorkerSignals,
     memory_near_limit: bool,
@@ -602,6 +697,10 @@ pub struct ScaleStatus {
     pub idle: Option<f64>,
     /// The p95 queue wait over the scale-out window, in milliseconds.
     pub queue_wait_p95_ms: Option<f64>,
+    /// The p95 of the requests' waits for their workers' event loops
+    /// over the same window, in milliseconds; none for a group whose
+    /// requests wait for no loop.
+    pub loop_wait_p95_ms: Option<f64>,
     /// The last decision and how long ago it was made.
     pub last: Option<(Duration, String)>,
     /// Reaps in the last hour.
@@ -643,6 +742,8 @@ impl Scaler {
             },
             sampled: false,
             queue_wait_p95_ms: None,
+            loop_wait: VecDeque::new(),
+            loop_wait_p95_ms: None,
             decisions: (0, 0),
             workers: WorkerSignals::default(),
             memory_near_limit: false,
@@ -778,6 +879,7 @@ impl Scaler {
             total: self.sampled.then_some(self.signals.total),
             idle: self.sampled.then(|| self.idle(&self.signals)),
             queue_wait_p95_ms: self.queue_wait_p95_ms,
+            loop_wait_p95_ms: self.loop_wait_p95_ms,
             last: self
                 .last
                 .as_ref()
@@ -849,6 +951,7 @@ impl Scaler {
         diagnose(
             utilization,
             self.queue_wait_p95_ms,
+            self.loop_wait_p95_ms,
             &self.workers,
             self.memory_near_limit,
         )
@@ -1069,44 +1172,13 @@ impl Scaler {
         Some(Decision::ScaleIn { to, reason })
     }
 
-    /// Keep the queue histogram for the scale-out window and read the p95
-    /// of what arrived over it.
+    /// Keep the queue histogram, and that of the waits for the event
+    /// loop, for the scale-out window and read the p95 of what arrived
+    /// over it.
     fn note_queue(&mut self, now: Instant, signals: &Signals) {
         let window = Duration::from_millis(self.spec.scale_out_window_ms);
-        self.queue.push_back((now, signals.queue_buckets.clone()));
-
-        while self.queue.len() > 1
-            && self
-                .queue
-                .get(1)
-                .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= window)
-        {
-            self.queue.pop_front();
-        }
-
-        let Some((_, start)) = self.queue.front() else {
-            return;
-        };
-        let mut delta: Vec<(f64, f64)> = signals
-            .queue_buckets
-            .iter()
-            .map(|(key, (bound, count))| {
-                let before = start.get(key).map_or(0.0, |(_, count)| *count);
-                (*bound, (count - before).max(0.0))
-            })
-            .collect();
-        delta.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let counted = delta.last().map(|(_, count)| *count).unwrap_or(0.0);
-
-        self.queue_wait_p95_ms = if counted > 0.0 {
-            let target = counted * 0.95;
-            delta
-                .iter()
-                .find(|(_, count)| *count >= target)
-                .map(|(bound, _)| bound * 1000.0)
-        } else {
-            None
-        };
+        self.queue_wait_p95_ms = p95_over(&mut self.queue, now, window, &signals.queue_buckets);
+        self.loop_wait_p95_ms = p95_over(&mut self.loop_wait, now, window, &signals.loop_buckets);
     }
 
     /// Idle worker equivalents: the slots not wanted, over the slots a
@@ -2261,6 +2333,156 @@ mod tests {
         assert_eq!(group.ins(), [(MINUTE, 2)]);
     }
 
+    /// Issue 1291: the requests of an ASGI group that do CPU work wait
+    /// on their workers' event loops, where the edge's queue never sees
+    /// them. The figures are those of four loops at capacity with 1 ms
+    /// of Python a request: a loop phase p95 in the 25 ms bucket, the
+    /// queue in its lowest, a core used by each worker.
+    #[test]
+    fn requests_waiting_on_the_event_loop_with_an_empty_queue_are_a_backlog() {
+        let sample = |name: &str, phase: &str, le: &str, value: f64| {
+            let labels = [
+                ("app", "shop"),
+                ("release", "r1"),
+                ("group", "default"),
+                ("phase", phase),
+                ("le", le),
+            ];
+            Sample::new(name, &labels, value)
+        };
+        let at = |requests: f64, queued: f64| {
+            vec![
+                sample(
+                    "muru_request_duration_seconds_bucket",
+                    "queue",
+                    "0.001",
+                    requests - queued,
+                ),
+                sample(
+                    "muru_request_duration_seconds_bucket",
+                    "queue",
+                    "0.25",
+                    requests,
+                ),
+                sample(
+                    "muru_request_duration_seconds_bucket",
+                    "queue",
+                    "+Inf",
+                    requests,
+                ),
+                sample(
+                    "muru_request_phase_seconds_bucket",
+                    "loop",
+                    "0.001",
+                    requests * 0.1,
+                ),
+                sample(
+                    "muru_request_phase_seconds_bucket",
+                    "loop",
+                    "0.01",
+                    requests * 0.6,
+                ),
+                sample(
+                    "muru_request_phase_seconds_bucket",
+                    "loop",
+                    "0.025",
+                    requests,
+                ),
+                sample(
+                    "muru_request_phase_seconds_bucket",
+                    "loop",
+                    "+Inf",
+                    requests,
+                ),
+                sample(
+                    "muru_request_phase_seconds_bucket",
+                    "handler",
+                    "+Inf",
+                    requests,
+                ),
+            ]
+        };
+        let signals = |requests: f64, queued: f64| {
+            Signals::from_samples(
+                &at(requests, queued),
+                "shop",
+                "r1",
+                "default",
+                4,
+                100.0,
+                None,
+            )
+        };
+        let on_a_core = WorkerSignals {
+            worker_cpu: Some(0.98),
+            cores: Some(0.98),
+            loop_lag_p95_ms: Some(500.0),
+            ..WorkerSignals::default()
+        };
+        assert_eq!(signals(1000.0, 0.0).loop_buckets.len(), 4);
+
+        let now = Instant::now();
+        let mut scaler = Scaler::new(spare(), 4);
+        scaler.set_workers(on_a_core.clone(), false);
+        scaler.observe(now, signals(1000.0, 0.0));
+        scaler.observe(now + Duration::from_secs(1), signals(5000.0, 0.0));
+        let status = scaler.status(now + Duration::from_secs(1));
+        assert_eq!(status.loop_wait_p95_ms, Some(25.0));
+        assert_eq!(status.queue_wait_p95_ms, Some(1.0));
+        assert_eq!(status.diagnosis.bottleneck, "backlog");
+        assert_eq!(
+            status.diagnosis.summary,
+            "CPU bound on the event loop, with requests waiting on it"
+        );
+        assert!(status.diagnosis.advice.starts_with("a lower concurrency"));
+
+        // With a queue at the edge too the slots are full, and it is not
+        // what is said.
+
+        let mut queued = Scaler::new(spare(), 4);
+        queued.set_workers(on_a_core.clone(), false);
+        queued.observe(now, signals(1000.0, 0.0));
+        queued.observe(now + Duration::from_secs(1), signals(5000.0, 2000.0));
+        let status = queued.status(now + Duration::from_secs(1));
+        assert_eq!(status.queue_wait_p95_ms, Some(250.0));
+        assert_eq!(status.diagnosis.bottleneck, "loop");
+
+        // A loop a blocking call holds makes requests wait on it as
+        // well, and its thread uses next to no CPU.
+
+        let blocked = WorkerSignals {
+            worker_cpu: Some(0.05),
+            cores: Some(0.05),
+            ..on_a_core
+        };
+        assert_eq!(
+            diagnose(0.3, Some(1.0), Some(25.0), &blocked, false).bottleneck,
+            "loop"
+        );
+
+        // A short wait for the loop is no backlog.
+
+        let level = WorkerSignals {
+            worker_cpu: Some(0.9),
+            cores: Some(0.9),
+            ..WorkerSignals::default()
+        };
+        assert_eq!(
+            diagnose(0.3, Some(1.0), Some(2.5), &level, false).bottleneck,
+            "cpu"
+        );
+        assert_eq!(
+            diagnose(0.3, Some(1.0), Some(10.0), &level, false).bottleneck,
+            "backlog"
+        );
+
+        // A group whose requests wait for no loop has no figure.
+
+        let mut threaded = Scaler::new(spare(), 4);
+        threaded.observe(now, Signals::default());
+        assert_eq!(threaded.status(now).loop_wait_p95_ms, None);
+    }
+
     #[test]
     fn signals_come_from_the_group_s_samples_and_the_queue_wait_is_a_target() {
         let sample = |name: &str, group: &str, extra: &[(&str, &str)], value: f64| {
@@ -2376,6 +2598,8 @@ mod tests {
             loop_lag_us: 0,
             handoff_wait: Vec::new(),
             handoff_wait_us: 0,
+            loop_waiting: None,
+            loop_waiting_max: None,
             gc: Vec::new(),
         }
     }
@@ -2505,7 +2729,10 @@ mod tests {
             ..WorkerSignals::default()
         };
 
-        assert_eq!(diagnose(0.9, None, &collecting, false).bottleneck, "gc");
+        assert_eq!(
+            diagnose(0.9, None, None, &collecting, false).bottleneck,
+            "gc"
+        );
 
         // Issue 1295: a CPU quota that stops the cgroup raises every
         // other signal with it, so it is named before them, unless the
@@ -2516,29 +2743,47 @@ mod tests {
             throttled_share: Some(0.4),
             ..collecting.clone()
         };
-        let diagnosis = diagnose(0.9, Some(200.0), &throttled, false);
+        let diagnosis = diagnose(0.9, Some(200.0), None, &throttled, false);
         assert_eq!(diagnosis.bottleneck, "throttled");
         assert_eq!(diagnosis.summary, "throttled by the cgroup's CPU quota");
         assert!(diagnosis.advice.starts_with("a higher CPU quota"));
-        assert_eq!(diagnose(0.9, None, &throttled, true).bottleneck, "memory");
-        assert_eq!(diagnose(0.05, None, &throttled, false).bottleneck, "gc");
+        assert_eq!(
+            diagnose(0.9, None, None, &throttled, true).bottleneck,
+            "memory"
+        );
+        assert_eq!(
+            diagnose(0.05, None, None, &throttled, false).bottleneck,
+            "gc"
+        );
 
         let seldom = WorkerSignals {
             throttled_share: Some(0.04),
             ..busy_cpu.clone()
         };
-        assert_eq!(diagnose(0.9, None, &seldom, false).bottleneck, "cpu");
+        assert_eq!(diagnose(0.9, None, None, &seldom, false).bottleneck, "cpu");
 
-        assert_eq!(diagnose(0.9, None, &busy_cpu, false).bottleneck, "cpu");
-        assert_eq!(diagnose(0.9, None, &contended, false).bottleneck, "gil");
-        assert_eq!(diagnose(0.9, Some(200.0), &quiet, false).bottleneck, "io");
         assert_eq!(
-            diagnose(0.3, Some(200.0), &quiet, false).bottleneck,
+            diagnose(0.9, None, None, &busy_cpu, false).bottleneck,
+            "cpu"
+        );
+        assert_eq!(
+            diagnose(0.9, None, None, &contended, false).bottleneck,
+            "gil"
+        );
+        assert_eq!(
+            diagnose(0.9, Some(200.0), None, &quiet, false).bottleneck,
+            "io"
+        );
+        assert_eq!(
+            diagnose(0.3, Some(200.0), None, &quiet, false).bottleneck,
             "heavy"
         );
-        assert_eq!(diagnose(0.05, None, &quiet, false).bottleneck, "idle");
-        assert_eq!(diagnose(0.5, None, &quiet, false).bottleneck, "none");
-        assert_eq!(diagnose(0.5, None, &lagging, false).bottleneck, "loop");
+        assert_eq!(diagnose(0.05, None, None, &quiet, false).bottleneck, "idle");
+        assert_eq!(diagnose(0.5, None, None, &quiet, false).bottleneck, "none");
+        assert_eq!(
+            diagnose(0.5, None, None, &lagging, false).bottleneck,
+            "loop"
+        );
 
         // Requests handed to WSGI waiting for a thread inside the
         // worker, which the slots at the edge do not show; a cause of
@@ -2548,10 +2793,14 @@ mod tests {
             handoff_queue_wait_p95_ms: Some(500.0),
             ..WorkerSignals::default()
         };
-        assert_eq!(diagnose(0.2, None, &handing, false).bottleneck, "handoff");
+        assert_eq!(
+            diagnose(0.2, None, None, &handing, false).bottleneck,
+            "handoff"
+        );
         assert_eq!(
             diagnose(
                 0.2,
+                None,
                 None,
                 &WorkerSignals {
                     worker_cpu: Some(0.95),
@@ -2562,9 +2811,12 @@ mod tests {
             .bottleneck,
             "cpu"
         );
-        assert_eq!(diagnose(0.9, None, &busy_cpu, true).bottleneck, "memory");
+        assert_eq!(
+            diagnose(0.9, None, None, &busy_cpu, true).bottleneck,
+            "memory"
+        );
         assert!(
-            diagnose(0.9, None, &quiet, false)
+            diagnose(0.9, None, None, &quiet, false)
                 .advice
                 .contains("more threads")
         );
@@ -2576,14 +2828,17 @@ mod tests {
         // figure, and busy slots alone could be I/O or CPU.
 
         let unmeasured = WorkerSignals::default();
-        let diagnosis = diagnose(0.9, None, &unmeasured, false);
+        let diagnosis = diagnose(0.9, None, None, &unmeasured, false);
         assert_eq!(diagnosis.bottleneck, "waiting");
         assert_eq!(diagnosis.summary, "waiting for the workers' first report");
         assert_eq!(diagnosis.advice, "");
 
         // With few slots busy the figure is not needed.
 
-        assert_eq!(diagnose(0.05, None, &unmeasured, false).bottleneck, "idle");
+        assert_eq!(
+            diagnose(0.05, None, None, &unmeasured, false).bottleneck,
+            "idle"
+        );
     }
 
     #[test]
@@ -2603,14 +2858,14 @@ mod tests {
             ..cycles.clone()
         };
 
-        let diagnosis = diagnose(0.9, None, &cycles, false);
+        let diagnosis = diagnose(0.9, None, None, &cycles, false);
         assert_eq!(diagnosis.bottleneck, "gc");
         assert!(
             diagnosis.summary.contains("reference cycles"),
             "{diagnosis:?}"
         );
         assert!(diagnosis.advice.contains("weakref"), "{diagnosis:?}");
-        let diagnosis = diagnose(0.9, None, &long_lived, false);
+        let diagnosis = diagnose(0.9, None, None, &long_lived, false);
         assert_eq!(diagnosis.summary, "paused by garbage collection");
         assert!(diagnosis.advice.contains("gc.freeze()"), "{diagnosis:?}");
     }

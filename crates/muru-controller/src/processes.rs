@@ -994,6 +994,8 @@ fn tree(
                     own.loop_lag_p95_ms = *lag;
                 }
 
+                own.loop_waiting = figures.waiting.get(&process.pid).copied();
+
                 Some(own)
             }
             "edge" => Some(pb::Figures {
@@ -1268,6 +1270,9 @@ pub struct Figures {
     pub groups: HashMap<(String, String, String), pb::Figures>,
     /// Each worker's GIL wait and loop lag p95, by pid.
     pub signals: HashMap<u32, (Option<f64>, Option<f64>)>,
+    /// The most requests each worker with an event loop had waiting for
+    /// it between its last two reports (issue 1291), by pid.
+    pub waiting: HashMap<u32, u32>,
     /// The workers whose requests of the last second each group's
     /// figures count, by socket, none for one whose socket is not known.
     pub counted: HashMap<(String, String, String), Vec<Option<String>>>,
@@ -1601,6 +1606,7 @@ fn signals(
 
     let mut alive = HashSet::new();
     let mut groups: HashMap<GroupKey, (Vec<u64>, Vec<u64>)> = HashMap::new();
+    let mut waiting: HashMap<GroupKey, u32> = HashMap::new();
     let mut reporting: HashSet<GroupKey> = HashSet::new();
 
     for (app, release, workers) in reports {
@@ -1633,6 +1639,19 @@ fn signals(
             }
 
             figures.signals.insert(worker.pid, *kept);
+
+            // Issue 1291: the requests waiting for its event loop, the
+            // most since its report before, and a group's workers'
+            // added up.
+
+            if let Some(most) = worker.loop_waiting_max {
+                let most = u32::try_from(most).unwrap_or(u32::MAX);
+                figures.waiting.insert(worker.pid, most);
+                let group = waiting
+                    .entry((app.clone(), release.clone(), worker.group.clone()))
+                    .or_default();
+                *group = group.saturating_add(most);
+            }
 
             // A group's figure is its workers' together, each from its
             // second report on, as a worker's own is.
@@ -1678,9 +1697,11 @@ fn signals(
             }
         }
 
+        let waiting = waiting.get(&key).copied();
         let group = figures.groups.entry(key).or_default();
         group.gil_wait_p95_ms = kept.0;
         group.loop_lag_p95_ms = kept.1;
+        group.loop_waiting = waiting;
     }
 }
 

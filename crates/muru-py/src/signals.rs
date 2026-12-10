@@ -5,7 +5,7 @@
 //! thread. The host relays them to the daemon, which turns the
 //! growth between two reports into rates and percentiles.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_proto::worker::v1::SIGNAL_BOUNDS_US;
@@ -172,12 +172,106 @@ pub fn report_fields() -> String {
         LOOP_LAG.sum_us(),
         HANDOFF_WAIT.cumulative(),
         HANDOFF_WAIT.sum_us()
-    ) + &crate::gc::report_field()
+    ) + &LOOP_WAITING.report_fields()
+        + &crate::gc::report_field()
+}
+
+/// The requests a worker has scheduled on its event loop whose tasks
+/// have not started (section 7.3): how many now, and the most there were
+/// since the last report.
+pub struct LoopWaiting {
+    now: AtomicU64,
+    highest: AtomicU64,
+    /// The worker has an event loop: its heartbeat has run, or a
+    /// request was scheduled on it.
+    used: AtomicBool,
+}
+
+/// This worker's.
+pub static LOOP_WAITING: LoopWaiting = LoopWaiting::new();
+
+impl LoopWaiting {
+    pub const fn new() -> Self {
+        Self {
+            now: AtomicU64::new(0),
+            highest: AtomicU64::new(0),
+            used: AtomicBool::new(false),
+        }
+    }
+
+    /// The worker's event loop runs.
+    pub fn has_a_loop(&self) {
+        self.used.store(true, Ordering::Relaxed);
+    }
+
+    /// A request was scheduled on the loop.
+    pub fn scheduled(&self) {
+        let now = self.now.fetch_add(1, Ordering::Relaxed) + 1;
+        self.highest.fetch_max(now, Ordering::Relaxed);
+        self.used.store(true, Ordering::Relaxed);
+    }
+
+    /// Its task started, or will not.
+    pub fn started(&self) {
+        self.now.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The count now and the highest since this was last asked, from
+    /// which the next highest starts over at the count now.
+    pub fn take(&self) -> Option<(u64, u64)> {
+        if !self.used.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let now = self.now.load(Ordering::Relaxed);
+        let highest = self.highest.swap(now, Ordering::Relaxed);
+        Some((now, highest.max(now)))
+    }
+
+    /// The members of the status line, for a worker with an event loop.
+    fn report_fields(&self) -> String {
+        match self.take() {
+            Some((now, highest)) => {
+                format!(",\"loop_waiting\":{now},\"loop_waiting_max\":{highest}")
+            }
+            None => String::new(),
+        }
+    }
+}
+
+impl Default for LoopWaiting {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_requests_waiting_for_the_loop_are_counted_with_their_highest() {
+        let waiting = LoopWaiting::new();
+        assert_eq!(waiting.take(), None);
+
+        waiting.scheduled();
+        waiting.scheduled();
+        waiting.scheduled();
+        waiting.started();
+        waiting.started();
+        assert_eq!(waiting.take(), Some((1, 3)));
+
+        // The highest starts over at what still waits.
+
+        assert_eq!(waiting.take(), Some((1, 1)));
+        waiting.started();
+        assert_eq!(waiting.take(), Some((0, 1)));
+        assert_eq!(waiting.take(), Some((0, 0)));
+        assert_eq!(
+            waiting.report_fields(),
+            ",\"loop_waiting\":0,\"loop_waiting_max\":0"
+        );
+    }
 
     #[test]
     fn a_histogram_counts_at_or_below_each_bound() {

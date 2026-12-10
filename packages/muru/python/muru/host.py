@@ -4324,6 +4324,8 @@ class Host:
                         "loop_lag_us",
                         "handoff_wait",
                         "handoff_wait_us",
+                        "loop_waiting",
+                        "loop_waiting_max",
                         "gc",
                     )
                     if key in report

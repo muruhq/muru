@@ -238,6 +238,11 @@ pub struct WorkerStatus {
     pub handoff_wait: Vec<u64>,
     /// The sum of those waits, in microseconds.
     pub handoff_wait_us: u64,
+    /// The requests it has scheduled on its event loop whose tasks have
+    /// not started (section 7.3), for a worker with a loop.
+    pub loop_waiting: Option<u64>,
+    /// The most there were since its report before.
+    pub loop_waiting_max: Option<u64>,
     /// Its garbage collections by generation (section 11.1), those with
     /// a collection so far.
     pub gc: Vec<GcGeneration>,
@@ -508,6 +513,8 @@ impl HostMessage {
                                 loop_lag_us: worker["loop_lag_us"].as_u64().unwrap_or(0),
                                 handoff_wait: counts(&worker["handoff_wait"]),
                                 handoff_wait_us: worker["handoff_wait_us"].as_u64().unwrap_or(0),
+                                loop_waiting: worker["loop_waiting"].as_u64(),
+                                loop_waiting_max: worker["loop_waiting_max"].as_u64(),
                                 gc: generations(&worker["gc"]),
                             })
                             .collect()

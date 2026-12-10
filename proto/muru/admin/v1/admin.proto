@@ -476,6 +476,7 @@ message Figures {
   optional double gil_wait_p95_ms = 6;
   optional double loop_lag_p95_ms = 7;
   uint32 departed = 8;              // a host's or group's: workers no longer listed whose last second these figures count (issue 613)
+  optional uint32 loop_waiting = 9; // a worker with an event loop: the most requests it had scheduled on the loop whose tasks had not started, between its last two reports; a group's: its workers' added up
 }
 
 message GroupFigures {
@@ -1504,13 +1505,14 @@ message GroupScale {
   optional double worker_cpu = 25;  // cPU seconds per wall second, as a share of what a worker can use
   optional double gil_wait_p95_ms = 26;
   optional double loop_lag_p95_ms = 27;
-  string bottleneck = 28;           // cpu, gil, io, heavy, loop, handoff, memory, gc, idle, none or waiting
+  string bottleneck = 28;           // cpu, gil, io, heavy, loop, backlog, handoff, memory, gc, throttled, idle, none or waiting
   string diagnosis = 29;            // the bottleneck in words
   string advice = 30;               // the tuning it suggests for the next release, when any
   optional double gc_share = 31;    // the share of the workers' time spent in garbage collection
   optional double handoff_queue_wait_p95_ms = 32; // the wait for a thread of requests handed from ASGI to WSGI
   uint32 cap = 33;                  // issue 712: the most workers an overlay or a schedule allows now, 0 for none
   repeated string cap_from = 34;    // the overlays and schedules whose cap that is
+  optional double loop_wait_p95_ms = 35; // the wait of the group's requests for their workers' event loops, over the scale-out window; unset when none waited for one
 }
 
 // Pending, starting, warming, ready, draining, stopping,
