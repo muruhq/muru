@@ -394,8 +394,18 @@ def test_wrap_application_wraps_every_entry_point_in_each_worker(tmp_path: Path)
     try:
         assert server.get("/").header("X-Wrapped") == "wsgi"
         assert server.get("/api/").header("X-Wrapped") == "asgi"
-        lines = wrap_lines(server)
         workers = {f"pid={pid}" for pid in server.worker_pids().values()}
+
+        # A worker's lines can reach the log after it is ready and has
+        # answered (issue 1285), so they are waited for: each worker's
+        # last is that of its lifespan.
+
+        waited = time.monotonic() + 5
+
+        while wrap_lines(server).count("WRAP lifespan") < WORKERS and time.monotonic() < waited:
+            time.sleep(0.02)
+
+        lines = wrap_lines(server)
         entrypoints = [line for line in lines if line.startswith("WRAP entrypoint - wsgi")]
         mounts = [line for line in lines if line.startswith("WRAP mount api asgi")]
         assert {line.split()[-1] for line in entrypoints} == workers, lines

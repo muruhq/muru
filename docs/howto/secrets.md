@@ -154,7 +154,6 @@ muru: note: secret api_key (API_KEY): local:shop.api_key (the daemon's [secrets.
 ```toml
 [secrets.store.local]
 kind = 'file'                       # a directory of files, one per key
-writable = true                     # the daemon sets and removes its values
 
 [secrets.store.ci]
 kind = 'env'                        # variables of the daemon's own environment
@@ -177,10 +176,23 @@ muructl secret list local
 muructl secret remove local shop-db-password
 ```
 
-`writable = true` lets the daemon set and remove the store's values for
-its clients. It is off unless the table sets it, so a store whose
-directory something else fills, such as a mounted Kubernetes Secret, is
-only read. An env or exec store takes no `writable`.
+The daemon sets and removes the values of any file store whose
+directory its user can write. A store whose directory something else
+fills, such as a mounted Kubernetes Secret, the files a Vault Agent
+renders or the output of a sync job, is kept from Muru's writes by the
+directory itself: mount it read-only, or have it owned by another user
+with no write permission for the daemon's. Muru reads such a store and
+refuses a change to it, naming the store and the directory:
+
+```console
+$ printf '%s' "$PASSWORD" | muructl secret set mounted shop-db-password
+muru: error: secret mounted/shop-db-password: the directory of the secret store mounted, /run/secrets/shop, cannot be written by the daemon's user (Read-only file system (os error 30)): Muru sets and removes values only in a directory that user can write
+```
+
+Muru creates a store's directory when it first sets a value there, for
+the daemon's user alone. A directory that exists keeps the permissions
+its owner has on it, and loses any its group and others have. The
+values of an env or exec store are not Muru's to set.
 
 An env store takes the value from the daemon's environment, for
 container and CI deployments where the platform injects it. An exec
@@ -203,9 +215,9 @@ applies.
 
 `muructl secret set`, `list` and `remove` ask the daemon when it is
 running, so they work with `--instance` and on a daemon on another
-machine, and the daemon writes only a store marked `writable`. With no
-daemon running they work on the store's files, on the machine that
-holds them.
+machine. With no daemon running they work on the store's files, on the
+machine that holds them, and give the same answers: a directory the
+user running the command cannot write is refused the same way.
 
 A secret is named by its store and key, or by the application and the
 name its project gives it. For the second the daemon finds the store

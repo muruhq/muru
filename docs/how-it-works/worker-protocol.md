@@ -144,6 +144,7 @@ kind and flags, then its content. A request uses these:
 | `ABORT` | edge | The client has gone, or the response ended first |
 | `MESSAGE`, `CLOSE` | either | A whole WebSocket or gRPC message; a WebSocket's close |
 | `STOPPING` | worker | The worker takes no more requests |
+| `HOLD` | worker | A debugger holds the request at a breakpoint, or has let it go |
 
 The two directions are independent: an application can start its
 response before it has read the body. A request that a stopping worker

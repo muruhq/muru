@@ -3987,19 +3987,29 @@ impl Admin for Service {
         let owners = self.handle.store.ownership().map_err(internal)?;
 
         // Section 4.3: a user daemon's automatic names, after the
-        // declared hosts.
+        // declared hosts. Issue 1278: an automatic host is in no
+        // deployment, and is in maintenance when the declared host it
+        // is like is.
 
-        let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+        let mut local = crate::local_names::of(&self.handle.store, &self.handle.info);
         let declared = hosts.len();
+        let automatic = std::mem::take(&mut local.hosts);
         Ok(Response::new(pb::ListHostsResponse {
             hosts: hosts
                 .into_iter()
-                .chain(local.hosts)
+                .chain(automatic)
                 .enumerate()
                 .map(|(index, (name, host))| pb::Host {
                     automatic: index >= declared,
-                    deployment: owner_of(&owners, Kind::Host, &name),
-                    maintenance: maintenance.iter().any(|(host, _)| *host == name),
+                    deployment: if index >= declared {
+                        String::new()
+                    } else {
+                        owner_of(&owners, Kind::Host, &name)
+                    },
+                    maintenance: maintenance
+                        .iter()
+                        .any(|(host, _)| *host == name || local.like.get(&name) == Some(host)),
+                    like: local.like.get(&name).cloned().unwrap_or_default(),
                     access_log_format: host.access_log_format.clone().unwrap_or_default(),
                     access_log_file: host.access_log_file.clone().unwrap_or_default(),
                     access_log_query: host.access_log_query.clone().unwrap_or_default(),
@@ -4156,6 +4166,9 @@ impl Admin for Service {
         let routes = self.handle.store.routes().map_err(internal)?;
         let owners = self.handle.store.ownership().map_err(internal)?;
         let local = crate::local_names::of(&self.handle.store, &self.handle.info);
+
+        // Issue 1278: an automatic route is in no deployment.
+
         let declared = routes.len();
         Ok(Response::new(pb::ListRoutesResponse {
             routes: routes
@@ -4164,11 +4177,15 @@ impl Admin for Service {
                 .enumerate()
                 .map(|(index, route)| pb::Route {
                     automatic: index >= declared,
-                    deployment: owner_of(
-                        &owners,
-                        Kind::Route,
-                        &crate::deployments::route_key(&route.host, &route.key()),
-                    ),
+                    deployment: if index >= declared {
+                        String::new()
+                    } else {
+                        owner_of(
+                            &owners,
+                            Kind::Route,
+                            &crate::deployments::route_key(&route.host, &route.key()),
+                        )
+                    },
                     client_classes: route.classes().to_vec(),
                     strip_prefix: route.strip_prefix.clone().unwrap_or_default(),
                     traffic_classes: route
@@ -4726,8 +4743,8 @@ struct Placing {
     phrase: String,
     /// What else happens: the application moving out of `default`.
     notes: Vec<String>,
-    /// What the deploy warns of: a serving release from another
-    /// directory.
+    /// What the deploy warns of: a class a group or a rule names that
+    /// nothing defines.
     warnings: Vec<String>,
 }
 
@@ -5014,52 +5031,12 @@ impl Service {
             ));
         }
 
-        // The directory the source was read or packed from, for this
-        // deploy and for the release that serves: a snapshot is compared
-        // by where it came from, not where it is stored.
-
-        let packed_from = |digest: &str| {
-            self.sources()
-                .ok()
-                .and_then(|sources| sources.held(app, digest))
-                .map(|held| held.record.packed_from)
-                .unwrap_or_default()
-        };
-
-        let here = if !request.packed_from.is_empty() {
-            request.packed_from.clone()
-        } else if !request.source.is_empty() {
-            request.source.clone()
-        } else {
-            packed_from(&request.stored_source)
-        };
-
-        let serving = record
-            .and_then(|record| record.current)
-            .and_then(|id| store.release(app, &id).ok());
-        let mut warnings = Vec::new();
-
-        if let Some(serving) = serving {
-            let there = match &serving.spec.stored {
-                Some(digest) => packed_from(digest),
-                None => serving.spec.source.display().to_string(),
-            };
-
-            if !here.is_empty() && !there.is_empty() && here != there {
-                warnings.push(format!(
-                    "{app}'s serving release {} came from {there}; this deploy is from {here}, \
-                     and makes a release of the same application",
-                    serving.id
-                ));
-            }
-        }
-
         Placing {
             name,
             origin,
             phrase,
             notes,
-            warnings,
+            warnings: Vec::new(),
         }
     }
 

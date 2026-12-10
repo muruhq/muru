@@ -34,9 +34,6 @@ pub struct Store {
     pub name: String,
     /// Where its values come from.
     pub kind: Kind,
-    /// Whether the daemon sets and removes its values for the clients
-    /// of the Admin API (issue 1228): a file store whose table says so.
-    pub writable: bool,
 }
 
 /// The longest value a secret may have, in bytes: more than a
@@ -98,17 +95,9 @@ impl Store {
                 ),
             };
 
-            anyhow::ensure!(
-                !table.writable || matches!(kind, Kind::File(_)),
-                "[secrets.store.{name}]: writable is a file store's, and this is an {} store, \
-                 whose values Muru does not keep",
-                table.kind
-            );
-
             stores.push(Self {
                 name: name.clone(),
                 kind,
-                writable: table.writable,
             });
         }
 
@@ -233,7 +222,18 @@ pub enum ValueError {
     /// The value is not text a variable or a file of text can hold.
     #[error("the value is not text: it has a NUL byte")]
     NotText,
-    /// The store's directory could not be written.
+    /// The store's directory is read-only or not the caller's to write
+    /// (issue 1253): a mount with no write access, or a directory
+    /// another user keeps. [`ValueError::unwritable`] says it for a
+    /// store by name.
+    #[error("the directory {} cannot be written: {source}", directory.display())]
+    Unwritable {
+        /// The store's directory.
+        directory: PathBuf,
+        /// What the system said.
+        source: std::io::Error,
+    },
+    /// A step on the store's directory failed for another reason.
     #[error("{}: {source}", path.display())]
     Io {
         /// The file or directory the step was on.
@@ -241,6 +241,42 @@ pub enum ValueError {
         /// What went wrong.
         source: std::io::Error,
     },
+}
+
+impl ValueError {
+    /// The error of a step on `path` of the store kept in `directory`:
+    /// a refusal for a read-only file system or a lack of permission
+    /// (`EROFS`, `EACCES`, `EPERM`) names the directory, which is what
+    /// there is to mend, and any other the path it was on.
+    fn on(directory: &Path, path: &Path, source: std::io::Error) -> Self {
+        use std::io::ErrorKind;
+
+        match source.kind() {
+            ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied => Self::Unwritable {
+                directory: directory.to_owned(),
+                source,
+            },
+            _ => Self::Io {
+                path: path.to_owned(),
+                source,
+            },
+        }
+    }
+
+    /// What to say when the directory of the store `store` cannot be
+    /// written by `who` (the daemon's user, or the user running the
+    /// command that writes the files itself); none for any other error.
+    pub fn unwritable(&self, store: &str, who: &str) -> Option<String> {
+        match self {
+            Self::Unwritable { directory, source } => Some(format!(
+                "the directory of the secret store {store}, {}, cannot be written by {who} \
+                 ({source}): Muru sets and removes values only in a directory that user can \
+                 write",
+                directory.display()
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// Check that `key` can name a value of a file store: it is not empty,
@@ -325,26 +361,35 @@ pub fn list_values(directory: &Path) -> Result<Vec<(String, u64)>, ValueError> {
 }
 
 /// Set the value of `key` in the file store kept in `directory`, which
-/// is made, readable by its owner alone, when it does not exist. The
-/// key and the value are checked here, for every caller. The value
-/// replaces the old one in one step, so a release that reads the key
-/// at the same moment gets the old value or the new one, never neither
-/// (issue 1243).
+/// is made, readable by its owner alone, when it does not exist. A
+/// directory that exists keeps its owner's permissions and loses any
+/// its group and others have, so one its owner made read-only stays
+/// read-only and the write is refused (issue 1253). The key and the
+/// value are checked here, for every caller. The value replaces the old
+/// one in one step, so a release that reads the key at the same moment
+/// gets the old value or the new one, never neither (issue 1243).
 pub fn set_value(directory: &Path, key: &str, value: &str) -> Result<(), ValueError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
     check_key(key)?;
     let value = check_value(value)?;
-
     let io = |path: &Path| {
         let path = path.to_owned();
-        move |source| ValueError::Io { path, source }
+        move |source| ValueError::on(directory, &path, source)
     };
 
-    std::fs::create_dir_all(directory).map_err(io(directory))?;
-    std::fs::set_permissions(
-        directory,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .map_err(io(directory))?;
+    let mode = match std::fs::metadata(directory) {
+        Ok(found) => found.permissions().mode() & 0o777,
+        Err(_) => {
+            std::fs::create_dir_all(directory).map_err(io(directory))?;
+            0o777
+        }
+    };
+
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode & 0o700))
+            .map_err(io(directory))?;
+    }
 
     let path = directory.join(key);
     replace_file(&path, value, 0o600).map_err(io(&path))
@@ -360,7 +405,7 @@ pub fn remove_value(directory: &Path, key: &str) -> Result<(), ValueError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Err(ValueError::NotFound(key.to_owned()))
         }
-        Err(source) => Err(ValueError::Io { path, source }),
+        Err(source) => Err(ValueError::on(directory, &path, source)),
     }
 }
 
@@ -481,7 +526,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("db"), "hunter2\n").unwrap();
         let file = Store {
-            writable: false,
             name: "local".to_owned(),
             kind: Kind::File(dir.clone()),
         };
@@ -494,7 +538,6 @@ mod tests {
         assert!(file.resolve("../etc").await.is_err());
 
         let exec = Store {
-            writable: false,
             name: "cmd".to_owned(),
             kind: Kind::Exec {
                 command: vec![
@@ -511,7 +554,6 @@ mod tests {
 
         assert_eq!(exec.resolve("api").await.unwrap(), "value-api sh {key}");
         let failing = Store {
-            writable: false,
             name: "cmd".to_owned(),
             kind: Kind::Exec {
                 command: vec!["sh".to_owned(), "-c".to_owned(), "exit 3".to_owned()],
@@ -625,6 +667,39 @@ mod tests {
             remove_value(&store, "shop.db"),
             Err(ValueError::NotFound(_))
         ));
+
+        // Issue 1253: a directory its owner made read-only stays so, and
+        // a write and a removal say the directory cannot be written, for
+        // the store by name. The superuser writes it whatever its mode.
+
+        let superuser = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()) == 0;
+
+        if !superuser {
+            set_value(&store, "shop.db", "five").unwrap();
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            for refused in [
+                set_value(&store, "shop.db", "six").unwrap_err(),
+                remove_value(&store, "shop.db").unwrap_err(),
+            ] {
+                assert_eq!(
+                    refused.unwritable("local", "the daemon's user").unwrap(),
+                    format!(
+                        "the directory of the secret store local, {}, cannot be written by \
+                         the daemon's user (Permission denied (os error 13)): Muru sets and \
+                         removes values only in a directory that user can write",
+                        store.display()
+                    )
+                );
+            }
+
+            assert_eq!(mode(&store), 0o500);
+            assert_eq!(
+                std::fs::read_to_string(store.join("shop.db")).unwrap(),
+                "five"
+            );
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         // A file delivered to a release is written the same way, for
         // its owner to read only.

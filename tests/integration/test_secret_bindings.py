@@ -238,9 +238,7 @@ def test_a_serve_binds_a_secret_to_a_variable_or_a_mounted_file(tmp_path: Path) 
 def test_a_daemon_binds_each_applications_secrets_to_its_stores(tmp_path: Path) -> None:
     # Two projects name one secret, and each reads its own key.
 
-    daemon = start_daemon(
-        tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n"
-    )
+    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
     python = ["--python", sys.executable]
     shop = write_project(tmp_path / "shop")
     blog = write_project(tmp_path / "blog", name="blog")

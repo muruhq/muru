@@ -187,3 +187,74 @@ def test_a_user_daemon_answers_each_application_at_its_own_name(tmp_path: Path) 
         assert daemon.request("/", host=here).status == 421
     finally:
         daemon.stop()
+
+
+def test_an_automatic_name_reaches_the_site_of_the_declared_host_that_serves_it(
+    tmp_path: Path,
+) -> None:
+    # Issue 1278: a default host serves the shop with a static route
+    # beside the application's. The application's own name reaches the
+    # same site, by the host's routes and under its settings, and the
+    # automatic host and routes are in no deployment.
+
+    daemon = start_daemon(tmp_path)
+    static = tmp_path / "static"
+    static.mkdir()
+    (static / "app.css").write_text("body { color: teal }\n")
+
+    try:
+        apply(
+            daemon,
+            tmp_path,
+            release("shop") + "\n[app.shop.release.r1.groups.hot]\nmatch = { host = ['shop'] }\n"
+            "\n[host.shop]\ndefault = true\n\n"
+            f"[[route]]\nhost = 'shop'\npath = '/static/'\nstatic = '{static}'\n\n"
+            "[[route]]\nhost = 'shop'\napp = 'shop'\n",
+        )
+
+        for name in ("127.0.0.1", "shop.localhost", "api.shop.localhost"):
+            answered = daemon.request("/static/app.css", host=name)
+            assert (answered.status, answered.body) == (200, b"body { color: teal }\n"), name
+            assert daemon.request("/", host=name).status == 200, name
+
+        hosts = [line.split() for line in daemon.muructl("host", "list").stdout.splitlines()]
+        assert ["shop", "shop", "all", "(default)"] in hosts, hosts
+        assert [
+            "shop.localhost",
+            "-",
+            f"127.0.0.1:{daemon.port}",
+            "shop.localhost,",
+            "*.shop.localhost",
+            "[automatic]",
+        ] in hosts, hosts
+
+        routes = [line.split() for line in daemon.muructl("route", "list").stdout.splitlines()]
+        assert ["shop.localhost", "/", "-", "shop", "[automatic]"] in routes, routes
+        assert ["shop.localhost", "/static/", "-", "static", str(static), "[automatic]"] in routes
+        listed = json.loads(daemon.muructl("route", "list", "--json").stdout)["routes"]
+        assert {route.get("deployment", "") for route in listed if route.get("automatic")} == {
+            ""
+        }, listed
+
+        # Issue 1281: what names the declared host covers the automatic
+        # host that is like it: a worker group for the host takes the
+        # requests by the automatic name, and the host's access log
+        # records are those of both.
+
+        records = [
+            json.loads(line)
+            for line in daemon.muructl(
+                "logs", "--access", "--json", "--host", "shop"
+            ).stdout.splitlines()
+        ]
+        served = {(record["virtual_host"], record["group"]) for record in records if record["app"]}
+        assert served == {("shop", "hot"), ("shop.localhost", "hot")}, served
+
+        # The host's maintenance mode is the automatic name's too.
+
+        daemon.muructl("maintenance", "on", "--host", "shop")
+        assert daemon.request("/", host="shop.localhost").status == 503
+        hosts = daemon.muructl("host", "list").stdout
+        assert all("maintenance" in line for line in hosts.splitlines()[1:]), hosts
+    finally:
+        daemon.stop()

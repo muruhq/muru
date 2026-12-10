@@ -1040,6 +1040,7 @@ async fn handshake(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
     let mut writer = write_half;
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
+        holds: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -2390,7 +2391,7 @@ async fn handle_inner(
     // request goes once more as well, when all of it is still here to
     // send.
 
-    let (back, mut reader, response, upgrading, dispatched) = 'send: loop {
+    let (back, mut reader, response, upgrading, dispatched, held) = 'send: loop {
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
 
@@ -2593,8 +2594,16 @@ async fn handle_inner(
 
         let request_mount = head.mount.clone();
 
+        // Section 5.5 (issue 1276): while a debugger holds the request
+        // at a breakpoint the deadline's clock is stopped, and the time
+        // it was held is given back when the debugger lets it go.
+
+        let mut held: Option<Instant> = None;
+
         let response = loop {
-            let next =
+            let next = if held.is_some() {
+                frame::read(&mut reader).await
+            } else {
                 match tokio::time::timeout_at(deadline.into(), frame::read(&mut reader)).await {
                     Ok(next) => next,
                     Err(_) => {
@@ -2605,10 +2614,15 @@ async fn handle_inner(
                         back.abort_request();
                         return failing.respond(failing.past_deadline("application"));
                     }
-                };
+                }
+            };
 
             match next {
                 Ok(Some(next)) if next.kind == kind::CONTINUE => back.continue_request(),
+                Ok(Some(next)) if next.kind == kind::HOLD => {
+                    let hold = pb::Hold::decode(next.payload).unwrap_or_default();
+                    deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
+                }
                 Ok(Some(next)) if next.kind == kind::DETACH => {
                     // Section 6.14: the request was handed across in the
                     // worker, so it counts on the other side now.
@@ -2739,7 +2753,14 @@ async fn handle_inner(
             }
         };
 
-        break 'send (back, reader, response, upgrading, dispatched);
+        break 'send (
+            back,
+            reader,
+            response,
+            upgrading,
+            dispatched,
+            held.is_some(),
+        );
     };
 
     let upgrade = upgrade.filter(|_| upgrading);
@@ -2966,6 +2987,7 @@ async fn handle_inner(
                 recording,
                 bytes: 0,
                 idle_timeout: limits.response_idle_timeout,
+                held,
                 file: None,
                 piece: None,
                 settles,
@@ -3242,6 +3264,10 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
     loop {
         match tokio::time::timeout(idle_timeout, read_drained(&mut reader)).await {
             Ok(Ok(Some(next))) if next.kind == kind::CONTINUE => back.continue_request(),
+
+            // A response set aside for another is not waited for longer
+            // because a debugger holds its request (section 5.5).
+            Ok(Ok(Some(next))) if next.kind == kind::HOLD => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -3621,6 +3647,28 @@ pub(crate) enum BodyError {
     Read,
 }
 
+/// The request deadline after a HOLD frame that arrived at `now`
+/// (section 5.5): a request held at a breakpoint notes when in `held`,
+/// and one let go has the time it was held added to its deadline, so the
+/// clock runs only while the application does. A second frame that says
+/// what the first said changes nothing.
+fn held_deadline(
+    deadline: Instant,
+    held: &mut Option<Instant>,
+    now_held: bool,
+    now: Instant,
+) -> Instant {
+    if now_held {
+        held.get_or_insert(now);
+        return deadline;
+    }
+
+    match held.take() {
+        Some(since) => deadline + now.saturating_duration_since(since),
+        None => deadline,
+    }
+}
+
 /// A deadline as Unix milliseconds, for the request head.
 pub(crate) fn unix_deadline(deadline: Instant) -> u64 {
     SystemTime::now()
@@ -3685,6 +3733,9 @@ struct BodyState {
     recording: Option<Recording>,
     bytes: u64,
     idle_timeout: Duration,
+    /// A debugger holds the request at a breakpoint (section 5.5): the
+    /// wait for its next frame is not timed until it is let go.
+    held: bool,
     /// A file range a FILE frame handed over, being read (section 5.7).
     file: Option<FileRange>,
     /// A large BODY frame being passed on in pieces.
@@ -3897,10 +3948,21 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             return Some((Ok(Frame::data(chunk)), state));
         }
 
+        // Section 5.5 (issue 1283): a response whose request a debugger
+        // holds at a breakpoint is not idle, so the wait for its next
+        // frame is timed only while nothing holds it.
+
         let idle_timeout = state.idle_timeout;
+        let held = state.held;
         let reader = state.reader.as_mut()?;
 
-        let next = match tokio::time::timeout(idle_timeout, next_frame(reader)).await {
+        let read = if held {
+            Ok(next_frame(reader).await)
+        } else {
+            tokio::time::timeout(idle_timeout, next_frame(reader)).await
+        };
+
+        let next = match read {
             Ok(Ok(Some(Next::Piece(piece)))) => {
                 state.piece = Some(piece);
                 continue;
@@ -3920,6 +3982,10 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         return match next {
             Ok(Some(next)) if next.kind == kind::CONTINUE => {
                 state.back.continue_request();
+                continue;
+            }
+            Ok(Some(next)) if next.kind == kind::HOLD => {
+                state.held = pb::Hold::decode(next.payload).unwrap_or_default().held;
                 continue;
             }
             Ok(Some(next)) if next.kind == kind::BODY => {
@@ -4635,6 +4701,46 @@ mod tests {
         assert_eq!(
             status.sides().collect::<Vec<_>>(),
             vec![(super::SIDE_LOOP, 3, 0)]
+        );
+    }
+
+    #[test]
+    fn a_held_request_gets_the_time_it_was_held_back() {
+        use std::time::{Duration, Instant};
+
+        use super::held_deadline;
+
+        // Issue 1276: the deadline's clock stops while a debugger holds
+        // the request, and what was left of it is left when it lets go.
+
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let deadline = start + 60 * second;
+        let mut held = None;
+
+        assert_eq!(
+            held_deadline(deadline, &mut held, true, start + 10 * second),
+            deadline
+        );
+        assert_eq!(held, Some(start + 10 * second));
+
+        // Said again, the hold is still the first one's.
+
+        assert_eq!(
+            held_deadline(deadline, &mut held, true, start + 20 * second),
+            deadline
+        );
+        assert_eq!(held, Some(start + 10 * second));
+
+        let after = held_deadline(deadline, &mut held, false, start + 100 * second);
+        assert_eq!(after, start + 150 * second);
+        assert_eq!(held, None);
+
+        // A request let go that was not held keeps its deadline.
+
+        assert_eq!(
+            held_deadline(after, &mut held, false, start + 101 * second),
+            after
         );
     }
 

@@ -137,7 +137,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | vars.NAME: a value, a template of `${place:NAME}`, `${var:NAME}` and `$$`, or { default }, or {} for none | `[tool.muru.vars]` | none | 8.7.3 |
 | vars.NAME: a value, read as a declared one is | `[tool.muru.run.vars]`, muru.local.toml `[vars]`, `--var`; `[tool.muru.serve.vars]`, the serve file's `[vars]`, `MURU_SERVE_VAR_NAME`, `--var`; `[app.NAME.vars]`; the daemon's `[vars]` | the declared value | 13.8 |
 | clean_env; pass_env: names and `PREFIX*` patterns | `[tool.muru.run]`, muru.local.toml `[run]`, `--clean-env`, `--no-clean-env`, `--pass-env`; `[tool.muru.serve]`, the serve file's `[serve]`, `MURU_SERVE_CLEAN_ENV`, `MURU_SERVE_PASS_ENV`, `--clean-env`, `--pass-env` | false; none | 8.7.4 |
-| `[secrets.store.NAME]` (kind, command, timeout, writable), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
+| `[secrets.store.NAME]` (kind, path, command, timeout), env values with secret = { store, key } and optional as = 'file' | daemon, release | file store in the secrets directory | 10.8 |
 | env values with secret = "NAME" and optional as = 'file' | project, its commands and services | none | 10.8 |
 | `[secrets]` NAME = { env } or { file }; `--secret NAME=env:VARIABLE\|file:PATH`; `MURU_SERVE_SECRET_NAME` | muru.local.toml, muru.serve.toml, serve file; run and serve flags; serve's environment | the variable of the same name, or NAME_FILE | 10.8 |
 | `[app.NAME.secrets]` NAME = { store, key }; `[secrets.default]` (store, key, a template of `${app:name}` and `${secret:name}`) | applied files and muru.deploy.toml; daemon file | no default | 10.8 |

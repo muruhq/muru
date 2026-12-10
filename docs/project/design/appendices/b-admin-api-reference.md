@@ -71,7 +71,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | PruneLogs | POST /v1/logs:prune | remove archives by count or age and, when asked, the logs and archives of releases and hosts that no longer exist, or list what would go |
 | TruncateLogs | POST /v1/logs:truncate | cut live logs to their newest bytes at a line boundary, or say what that would free; a running daemon holds the files against rotation while it does |
 | ListLogs | GET /v1/logs | each log with its size, archives and total, and whether its release or host still exists |
-| SetSecret | PUT /v1/secrets | set the value of a key of a writable file store, named by store and key or by application and secret; the value is text, not empty and at most 65536 bytes; answers with the key as ListSecrets gives it, never the value (section 10.8, issue 1228) |
+| SetSecret | PUT /v1/secrets | set the value of a key of a file store, named by store and key or by application and secret; the value is text, not empty and at most 65536 bytes; answers with the key as ListSecrets gives it, never the value; a store whose directory the daemon's user cannot write is refused (section 10.8, issues 1228 and 1253) |
 | RemoveSecret | DELETE /v1/secrets | remove the value of a key named the same way; the key is checked as for a write |
 | ListSecrets | GET /v1/secrets | the keys of a file store, or the secrets of an application, each with whether it has a value, when it was last set and the applications' secrets that reach it; never a value |
 | ListCertificates | GET /v1/certificates | the store's directory, its entries and the certificates hosts and listeners name by their files, each with its names, issuer, chain, validity, kind and what uses it |

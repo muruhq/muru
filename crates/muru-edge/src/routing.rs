@@ -31,6 +31,10 @@ pub struct Host {
     pub name: String,
     /// The same, shared with the requests the host takes.
     pub label: Arc<str>,
+    /// The declared host an automatic host takes its routes and
+    /// settings from (section 4.3), which what is for that host by its
+    /// name is for too; none for any other host.
+    pub like: Option<String>,
     /// The listener addresses it answers on; every listener when empty.
     pub listeners: Vec<String>,
     /// Plain HTTP requests are redirected to HTTPS.
@@ -437,6 +441,11 @@ pub struct Client<'a> {
     /// The configured name of the virtual host the request reached,
     /// which the routing fills in once it has chosen one; none before.
     pub virtual_host: Option<&'a str>,
+    /// The declared host that virtual host is like, when it is an
+    /// application's automatic host that takes its routes and settings
+    /// from one (section 4.3): a worker group or a rule for the
+    /// declared host is for its requests too.
+    pub like: Option<&'a str>,
     /// The request's method, which a worker group may be for.
     pub method: &'a str,
     /// The JA4 fingerprint of the client's own TLS connection, which an
@@ -2202,6 +2211,7 @@ impl Routing {
             routing.hosts.push(Host {
                 name: host.name.clone(),
                 label: Arc::from(host.name.as_str()),
+                like: (!host.like.is_empty()).then(|| host.like.clone()),
                 listeners: host.listeners.clone(),
                 https_redirect: host.https_redirect,
                 https_permanent: host.https_redirect_permanent,
@@ -2834,10 +2844,13 @@ impl Routing {
         let host = &self.hosts[index];
 
         // ADR 0033: a worker group may be for the host by its configured
-        // name as well as by the name the request carries.
+        // name as well as by the name the request carries. Issue 1281:
+        // and by the name of the declared host an automatic host is
+        // like.
 
         let client = &Client {
             virtual_host: Some(&host.name),
+            like: host.like.as_deref(),
             ..*client
         };
 
@@ -3549,6 +3562,7 @@ mod tests {
             client_class: "default",
             host: None,
             virtual_host: None,
+            like: None,
             method: "GET",
             ja4: None,
             verifier: None,

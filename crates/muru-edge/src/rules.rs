@@ -45,12 +45,15 @@ impl Asks {
 
     /// Whether a request of the client's class, carrying `carried` as
     /// its host to the client's virtual host, with its method, satisfies
-    /// every list given.
+    /// every list given. A host is named by the name carried, by the
+    /// virtual host's own, or by that of the declared host an automatic
+    /// host is like.
     pub fn takes(&self, client: &Client<'_>, carried: Option<&str>) -> bool {
         (self.classes.is_empty() || self.classes.iter().any(|name| name == client.client_class))
             && (self.hosts.is_empty()
                 || self.hosts.iter().any(|host| {
-                    Some(host.as_str()) == carried || Some(host.as_str()) == client.virtual_host
+                    let host = Some(host.as_str());
+                    host == carried || host == client.virtual_host || host == client.like
                 }))
             && (self.methods.is_empty()
                 || self
@@ -295,12 +298,55 @@ mod tests {
                 client_class: class,
                 host: Some("example.com"),
                 virtual_host: None,
+                like: None,
                 method,
                 ja4: None,
                 verifier: None,
             },
             Some("example.com"),
         )
+    }
+
+    #[test]
+    fn a_host_list_names_the_carried_name_the_host_or_the_host_it_is_like() {
+        // Issue 1281: a request by an application's automatic name is in
+        // the automatic host, which is like the declared host `shop`.
+
+        let headers = HeaderMap::new();
+        let ids = crate::errors::RequestIds::default();
+        let client = Client {
+            headers: &headers,
+            peer: "127.0.0.1".parse().expect("an address"),
+            secure: false,
+            ids: &ids,
+            client_class: "default",
+            host: Some("api.shop.localhost"),
+            virtual_host: Some("shop.localhost"),
+            like: Some("shop"),
+            method: "GET",
+            ja4: None,
+            verifier: None,
+        };
+        let takes = |host: &str, client: &Client<'_>| {
+            let asks = Asks {
+                hosts: vec![host.to_owned()],
+                ..Asks::default()
+            };
+
+            asks.takes(client, client.host)
+        };
+
+        assert!(takes("api.shop.localhost", &client));
+        assert!(takes("shop.localhost", &client));
+        assert!(takes("shop", &client));
+        assert!(!takes("blog", &client));
+
+        let alone = Client {
+            like: None,
+            ..client
+        };
+
+        assert!(!takes("shop", &alone));
     }
 
     #[test]

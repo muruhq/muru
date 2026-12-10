@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0134
 date: 2026-12-05
 ---
 
@@ -104,3 +104,9 @@ refused.
 Related: [ADR 0111](0111-the-daemons-default-listener-is-not-muructl-runs.md)
 for the port a user daemon serves on. The certificate a user daemon's
 TLS listener serves for these names is issues 1194 and 1195.
+
+That an automatic host has only a route at `/` to its application is
+superseded by
+[ADR 0134](0134-an-automatic-name-reaches-the-site-of-the-declared-host-that-serves-the-application.md):
+where a declared host serves the application, the automatic host takes
+that host's routes and settings. The rest of the decision stands.

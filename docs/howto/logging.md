@@ -567,7 +567,10 @@ are written is chosen as before, by `access_log`, `slow` and
 
 `muructl logs --access --host shop` shows a host's records: from its own
 file, printed as written when the file is in the combined format, or
-else the records in `access.log` whose `virtual_host` is the host.
+else the records in `access.log` whose `virtual_host` is the host. While
+the daemon runs, the records of an application's
+[automatic name](virtual-hosts.md#automatic-names) that reaches the
+host's site are shown with them, under their own `virtual_host`.
 `muructl logs --access` alone shows `access.log`.
 
 ### The query string

@@ -188,6 +188,16 @@ pub fn record_choices(record: &Record) -> Vec<Choice> {
     choices
 }
 
+/// The address a run's start line shows, the one `--open` opens: its
+/// first `--host` name, else the application's own name. A bare
+/// `localhost` or an address, which names no application, is not shown.
+pub fn start_choice(record: &Record) -> Option<Choice> {
+    record_choices(record)
+        .into_iter()
+        .next()
+        .filter(|choice| choice.given || choice.name.ends_with(".localhost"))
+}
+
 /// A daemon's answer as choices.
 fn daemon_choices(answer: pb::ApplicationUrlsResponse) -> Vec<Choice> {
     answer
@@ -754,6 +764,21 @@ mod tests {
         let mut elsewhere = run(&[], &[("192.0.2.1:8080", false)]);
         elsewhere.app = Some("shop".to_owned());
         assert_eq!(record_choices(&elsewhere).len(), 1);
+
+        // Issue 1277: the start line shows a --host name whatever it
+        // ends with, else the application's own name, and never a bare
+        // localhost or an address.
+
+        let shown = |record: &Record| start_choice(record).map(|choice| choice.url);
+        assert_eq!(shown(&named).as_deref(), Some("http://here.test:8080/"));
+        named.names.clear();
+        assert_eq!(
+            shown(&named).as_deref(),
+            Some("http://shop.localhost:8080/")
+        );
+        named.app = None;
+        assert_eq!(shown(&named), None);
+        assert_eq!(shown(&elsewhere), None);
     }
 
     #[test]

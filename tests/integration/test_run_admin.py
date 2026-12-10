@@ -960,6 +960,98 @@ def test_a_breakpoint_is_debugged_under_a_run(runtime: Path, tmp_path: Path) -> 
         server.stop()
 
 
+HELD = """
+import time
+
+
+def application(environ, start_response):
+    value = 20
+
+    if environ["PATH_INFO"] == "/pause":
+        breakpoint(timeout=float(environ["QUERY_STRING"]))
+    elif environ["PATH_INFO"] == "/slow":
+        time.sleep(float(environ["QUERY_STRING"]))
+    elif environ["PATH_INFO"] == "/stream":
+        return stream(environ, start_response)
+
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [f"value={value}".encode()]
+
+
+def stream(environ, start_response):
+    start_response("200 OK", [("Content-Type", "text/plain"), ("X-Accel-Buffering", "no")])
+    yield b"first,"
+    breakpoint(timeout=float(environ["QUERY_STRING"]))
+    yield b"second"
+"""
+
+
+def test_a_request_held_at_a_breakpoint_outlasts_its_deadline(
+    runtime: Path, tmp_path: Path
+) -> None:
+    # Issue 1276: the edge stops the request deadline's clock while a
+    # request waits at breakpoint() and while a session holds it, so a
+    # session longer than the deadline still answers its request. Issue
+    # 1283: once the response has started, the clock it stops is the
+    # response idle timeout's.
+
+    project = tmp_path / "held"
+    project.mkdir()
+    (project / "held.py").write_text(HELD)
+    (project / "muru.toml").write_text(
+        'timeouts = { request_deadline = "2s", response_idle_timeout = "2s" }\n'
+    )
+    server = support.start(
+        "held:application",
+        workers=1,
+        threads=2,
+        chdir=project,
+        env={"MURU_RUN_DIR": str(runtime)},
+    )
+
+    try:
+        assert server.wait_for_log("admin socket"), server.log()
+
+        # The deadline is in force for a request nothing holds.
+
+        slow = server.get("/slow?4")
+        assert slow.status == 504 and b"deadline" in slow.body, slow
+
+        # A session that attaches after the deadline has passed, and
+        # holds the request a while longer, still answers it.
+
+        server.mark_log()
+        thread, answers = in_background(lambda: server.get("/pause?30"))
+        assert server.wait_for_log("waits 30 s for muructl debug attach held --worker 0")
+        time.sleep(3)
+        session = muructl(
+            runtime,
+            "debug",
+            "attach",
+            "held",
+            "--worker",
+            "0",
+            cwd=project,
+            stdin="import time; time.sleep(1)\nvalue = 99\ncontinue\n",
+        )
+        assert "muru: attached to worker 0" in session.stderr, session
+        thread.join(30)
+        assert (answers[0].status, answers[0].body) == (200, b"value=99"), answers[0]
+
+        # A wait nobody answers is held as well, to its own end.
+
+        expired = server.get("/pause?3")
+        assert (expired.status, expired.body) == (200, b"value=20"), expired
+
+        # A breakpoint in the code that streams the body, after the head
+        # has gone, holds the response past the idle timeout.
+
+        streamed = server.get("/stream?4")
+        assert (streamed.status, streamed.body) == (200, b"first,second"), streamed
+    finally:
+        server.stop()
+
+
 def in_background(
     call: Callable[[], support.Response],
 ) -> tuple[threading.Thread, list[support.Response]]:

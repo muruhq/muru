@@ -419,10 +419,18 @@ traces and memory traces are `debug.profile`, `debug.trace` and
 `breakpoint()` in application code makes the worker wait there for a
 debugger, for 60 seconds or the `timeout` it is given, and raises the
 event `debug.breakpoint` with the worker, file and line. A WSGI request
-waiting there is exempt from the soft and hard timeouts meanwhile; in an
-ASGI application, `breakpoint()` holds the worker's event loop, as pdb
-does, and the timeouts still apply. When nobody attaches it carries on,
-with the event `debug.breakpoint_expired`.
+waiting there is exempt from the soft and hard timeouts, and the clock
+of its request deadline is stopped while it waits and while a session
+holds it, so the client is answered when the debugger lets the request
+go, however long the session took; what was left of the deadline when
+it stopped is what is left when it carries on. A breakpoint in code
+that streams the response, after the first of it has gone, stops the
+response idle timeout the same way. In an ASGI application,
+`breakpoint()` holds the worker's event loop, as pdb does, and the
+timeouts and the request deadline still apply, which the
+`debug.breakpoint` line says; a longer `request_deadline` in
+`[tool.muru]` gives such a session more time. When nobody attaches the
+request carries on, with the event `debug.breakpoint_expired`.
 
 ```python
 def checkout(request):
