@@ -47,6 +47,8 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
+| `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds, and `error` for a worker that closed the connection or answered anything else |
+| `muru_link_connect_seconds` | histogram | app, release, group | how long opening a connection took, from starting it to the worker's answer, for those that were opened; buckets from 10 microseconds |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
 | `muru_response_bytes_total` | counter | app, release, listener | body bytes sent to clients, counted the same way |
 | `muru_access_log_dropped_total` | counter | none | access log lines dropped because the destination, a file or the output stream, had fallen behind; the requests are still counted in the other families and kept for the dashboard |
@@ -151,7 +153,7 @@ target.
 `muru_request_duration_seconds` says how long requests took.
 `muru_request_phase_seconds` says where the time went: how much was
 Muru's own, how much was spent waiting, and how much was the
-application. Every request a worker serves is timed through nine
+application. Every request a worker serves is timed through these
 phases, by the edge and by the worker, which sends its figures to the
 edge with each response head.
 
@@ -196,6 +198,7 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | `edge` | the request arriving at the edge | the request starting to wait for a worker slot | Muru |
 | `queue` | starting to wait for a slot | a worker's connection being held for the request | waiting |
+| `connect` | the edge starting to open a connection to the worker | the worker having answered on it; only for a request that found no connection idle | Muru |
 | `transit` | the edge writing the request head to the worker | the worker having decoded it | Muru |
 | `pickup` | the worker having the request head | a thread of the worker starting the request | waiting |
 | `gil` | that thread starting | the thread holding the GIL | waiting |
@@ -206,8 +209,16 @@ sequenceDiagram
 | `body` | the edge having the response head | the edge having read the last of the response body from the worker | the application, and the client |
 
 `queue` is a phase of `muru_request_duration_seconds`, where it has
-always been; the other nine are the `phase` values of
+always been; the others are the `phase` values of
 `muru_request_phase_seconds`.
+
+The edge keeps connections to each worker and gives a request one
+that is idle. A request that finds none opens one, after it has its
+slot, and that time is its `connect` phase. `queue` includes it: a
+request's `queue` time is its wait for a slot and then, when it had to
+open a connection, its `connect` time. Most requests have no `connect`
+phase at all, so its count against the `handler` count says how many
+requests opened a connection.
 
 How the two families fit together:
 
@@ -290,6 +301,7 @@ spare. A high value in one phase usually means:
 | --- | --- | --- |
 | `edge` | the edge is short of CPU, or the request waited on something the edge does before it queues, such as an [authentication sub-request](auth-subrequests.md) or a [rate limit](client-classes.md) that delays | give the machine more CPU, or look at what the route asks of the edge |
 | `queue` | every slot of the group was busy | more processes or threads, or the [autoscaler](scaling.md) |
+| `connect` | the worker was slow to take a new connection, which is its link runtime being out of CPU | fewer processes than cores are being asked for, or a larger CPU quota |
 | `transit`, `return` | the worker's link runtime, or the edge, was slow to read what the other wrote, which is the machine being out of CPU | fewer processes than cores are being asked for, or a larger CPU quota |
 | `pickup` | the worker had the request but no thread started it at once: the thread was still waking, or the machine was out of CPU | the same |
 | `gil` | other threads of the worker held the GIL when the request started | fewer [threads](run-settings.md) in each process and more processes |
@@ -306,6 +318,15 @@ the worker's event loop and not at the edge. Lowering the group's
 [`concurrency`](asgi.md#one-event-loop-per-worker) moves that wait
 to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
+
+Connections are opened when a worker starts, and after that when more
+requests are in a worker at once than it has had before. The rate at
+which they are opened is `rate(muru_link_connects_total[5m])`, which
+is near zero under a steady load, and rises after a deployment, when
+workers are replaced, and when a burst arrives after a quiet time. An
+`outcome` of `timeout` is a worker that took the connection and did
+not answer for 5 seconds, which is a worker that is stopped or has no
+CPU.
 
 `edge`, `queue`, `return` and `body` are timed by the edge, so all
 four grow when the edge itself falls behind. `muru_edge_loop_lag_seconds`

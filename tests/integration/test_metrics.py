@@ -362,6 +362,128 @@ def test_the_edge_says_how_late_its_runtime_wakes_and_the_cpu_it_used() -> None:
         server.stop()
 
 
+def connects(text: str, app: str, outcome: str) -> int:
+    """How many connections to the default group's workers went as
+    `outcome`."""
+
+    labels = f'app="{app}",release="r1",group="default",outcome="{outcome}"'
+    found = re.search(rf"\nmuru_link_connects_total\{{{labels}\}} (\d+)\n", text)
+    return int(found.group(1)) if found is not None else 0
+
+
+def test_a_request_that_opens_a_connection_to_its_worker_has_a_connect_phase(
+    tmp_path: Path,
+) -> None:
+    """Issue 1294: the edge opens one connection to a worker as the
+    release starts and more as requests need them. Each is counted and
+    timed, and the request that opened one has a connect phase and a
+    connect_ms on its line."""
+
+    log = tmp_path / "access.jsonl"
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--access-log-file", str(log)]
+    )
+    labels = 'app="plain-wsgi",release="r1",group="default"'
+
+    def lines() -> list[dict[str, object]]:
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    try:
+        # The first request of a fresh release finds the connection the
+        # edge opened to the worker as it started.
+
+        assert server.get("/").status == 200
+        text = run_metrics(server)
+        assert connects(text, "plain-wsgi", "ok") == 1, text
+        assert f"muru_link_connect_seconds_count{{{labels}}} 1\n" in text, text
+        assert f'muru_link_connect_seconds_bucket{{{labels},le="0.00001"}}' in text, text
+        assert 'phase="connect"' not in text, text
+
+        # Two at once: the second finds none idle and opens another.
+
+        threads = [
+            threading.Thread(target=lambda: server.get("/sleep?seconds=0.3")) for _ in range(2)
+        ]
+
+        for thread in threads:
+            thread.start()
+
+        for thread in threads:
+            thread.join()
+
+        text = run_metrics(server)
+        assert connects(text, "plain-wsgi", "ok") == 2, text
+        _buckets, total, count = phase(text, "plain-wsgi", "connect")
+        assert count == 1, text
+        assert 0 < total < 1, text
+
+        # The connect time is part of the queue time, on the line of the
+        # request that opened the connection alone.
+
+        wait_for(lambda: len(lines()) == 3, timeout=10)
+        opened = [line for line in lines() if "connect_ms" in line]
+        assert len(opened) == 1, lines()
+        connect_ms = opened[0]["connect_ms"]
+        queue_ms = opened[0]["queue_ms"]
+        assert isinstance(connect_ms, float) and isinstance(queue_ms, float)
+        assert 0 < connect_ms <= queue_ms, opened
+
+        # Both are kept, so two more at once open none.
+
+        for _ in range(2):
+            assert server.get("/").status == 200
+
+        assert connects(run_metrics(server), "plain-wsgi", "ok") == 2
+    finally:
+        server.stop()
+
+
+def test_a_worker_that_takes_a_connection_and_does_not_answer_is_a_timeout() -> None:
+    """Issue 1294: a stopped worker's socket still takes connections,
+    and nothing answers the edge's HELLO on them. A request that has to
+    open one waits the 5 seconds a worker has to answer, and the
+    connection is counted as a timeout."""
+
+    server = support.start("plain_wsgi:application", workers=1, threads=2)
+    pid = None
+
+    try:
+        assert server.get("/").status == 200
+        pid = server.worker_pids()[0]
+        os.kill(pid, signal.SIGSTOP)
+
+        # The first request takes the connection kept idle and waits on
+        # the stopped worker; the second has to open one.
+
+        answers: list[int] = []
+        first = threading.Thread(target=lambda: answers.append(server.get("/").status))
+        first.start()
+        time.sleep(0.3)
+        started = time.monotonic()
+        second = server.get("/")
+        waited = time.monotonic() - started
+        assert second.status == 503, second
+        assert 4 < waited < 15, waited
+
+        text = run_metrics(server)
+        assert connects(text, "plain-wsgi", "timeout") == 1, text
+        assert connects(text, "plain-wsgi", "ok") == 1, text
+        assert (
+            'muru_link_connect_seconds_count{app="plain-wsgi",release="r1",group="default"} 1\n'
+            in text
+        ), text
+
+        os.kill(pid, signal.SIGCONT)
+        pid = None
+        first.join(timeout=30)
+        assert answers == [200], answers
+    finally:
+        if pid is not None:
+            os.kill(pid, signal.SIGCONT)
+
+        server.stop()
+
+
 def histogram(text: str, family: str, labels: str) -> tuple[dict[str, int], float, int]:
     """The buckets, by their `le`, the sum and the count of one series."""
 

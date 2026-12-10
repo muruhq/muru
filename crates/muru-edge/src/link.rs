@@ -624,6 +624,9 @@ pub struct LinkPool {
     /// edge has before any release, so a request refused for want of a
     /// worker is logged with the right reason.
     connected: bool,
+    /// Where the connections it opens to its workers are counted
+    /// (section 11.1), for a pool that is a named group's.
+    connects: Option<Arc<crate::metrics::ConnectTally>>,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -659,6 +662,10 @@ pub(crate) struct Lease {
     /// The pool the connection came from, when it is not the one asked:
     /// a woken group's (section 7.4).
     pub(crate) woken: Option<Arc<LinkPool>>,
+    /// How long the request spent opening connections to get this one,
+    /// those that failed before it included; none for a connection that
+    /// was idle in the pool.
+    pub(crate) connect: Option<Duration>,
 }
 
 impl LinkPool {
@@ -671,6 +678,17 @@ impl LinkPool {
     /// unreachable rather than failing the pool: one stopped worker must
     /// not keep a snapshot from being applied for everything else.
     pub async fn connect(sockets: &[PathBuf], kept: &Kept) -> anyhow::Result<Self> {
+        Self::connect_counted(sockets, kept, None).await
+    }
+
+    /// As `connect`, for the pool of a group: the connections it opens,
+    /// these first ones and those its requests open later, are counted
+    /// in `connects` (section 11.1).
+    pub async fn connect_counted(
+        sockets: &[PathBuf],
+        kept: &Kept,
+        connects: Option<Arc<crate::metrics::ConnectTally>>,
+    ) -> anyhow::Result<Self> {
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -680,7 +698,7 @@ impl LinkPool {
                 continue;
             }
 
-            let (conn, hello) = match connect(path).await {
+            let (conn, hello) = match connect(path, connects.as_deref()).await {
                 Ok(connected) => connected,
                 Err(error) => {
                     unreachable.push(Unreachable {
@@ -710,6 +728,7 @@ impl LinkPool {
             grpc,
             wake: None,
             connected: true,
+            connects,
         })
     }
 
@@ -778,6 +797,7 @@ impl LinkPool {
             grpc: Vec::new(),
             wake: None,
             connected: false,
+            connects: None,
         }
     }
 
@@ -854,6 +874,7 @@ impl LinkPool {
             .filter(|_| self.workers.len() > 1)
             .into_iter()
             .collect();
+        let mut connecting: Option<Duration> = None;
 
         loop {
             let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
@@ -922,16 +943,22 @@ impl LinkPool {
 
             let conn = match idle {
                 Some(conn) => conn,
-                None => match connect(&worker.path).await {
-                    Ok((conn, _)) => conn,
-                    Err(error) if tried.len() + 1 < self.workers.len() => {
-                        tracing::debug!(%error, worker = best, "connecting to the worker failed; trying another");
-                        drop(permit);
-                        tried.push(best);
-                        continue;
+                None => {
+                    let began = Instant::now();
+                    let connected = connect(&worker.path, self.connects.as_deref()).await;
+                    connecting = Some(connecting.unwrap_or_default() + began.elapsed());
+
+                    match connected {
+                        Ok((conn, _)) => conn,
+                        Err(error) if tried.len() + 1 < self.workers.len() => {
+                            tracing::debug!(%error, worker = best, "connecting to the worker failed; trying another");
+                            drop(permit);
+                            tried.push(best);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
             };
 
             return Ok(Lease {
@@ -944,6 +971,7 @@ impl LinkPool {
                 websockets: worker.accepts_websockets(mount),
                 records: worker.records,
                 woken: None,
+                connect: connecting,
             });
         }
     }
@@ -1014,22 +1042,58 @@ fn sides(hello: &pb::Hello) -> (Option<Side>, Option<Side>, bool) {
     }
 }
 
-async fn connect(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
-    tokio::time::timeout(HELLO_TIMEOUT, handshake(path))
-        .await
-        .unwrap_or_else(|_| {
+/// Open a connection to the worker at `path` and trade HELLOs with it,
+/// within `HELLO_TIMEOUT`, counting how it went and how long it took in
+/// `connects` (section 11.1).
+async fn connect(
+    path: &PathBuf,
+    connects: Option<&crate::metrics::ConnectTally>,
+) -> io::Result<(Conn, pb::Hello)> {
+    connect_within(path, connects, HELLO_TIMEOUT).await
+}
+
+async fn connect_within(
+    path: &PathBuf,
+    connects: Option<&crate::metrics::ConnectTally>,
+    within: Duration,
+) -> io::Result<(Conn, pb::Hello)> {
+    use crate::metrics::ConnectOutcome;
+
+    let began = Instant::now();
+    let mut reached = false;
+    let answered = tokio::time::timeout(within, handshake(path, &mut reached)).await;
+
+    // A socket that could not be connected to is refused; one that was
+    // and then failed, as by closing or by answering something that is
+    // not a HELLO, is an error.
+
+    let (connected, outcome) = match answered {
+        Ok(Ok(connected)) => (Ok(connected), ConnectOutcome::Ok),
+        Ok(Err(error)) if reached => (Err(error), ConnectOutcome::Error),
+        Ok(Err(error)) => (Err(error), ConnectOutcome::Refused),
+        Err(_) => (
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the worker did not answer HELLO within {} s",
-                    HELLO_TIMEOUT.as_secs()
+                    within.as_secs()
                 ),
-            ))
-        })
+            )),
+            ConnectOutcome::Timeout,
+        ),
+    };
+
+    if let Some(connects) = connects {
+        connects.count(outcome, began.elapsed());
+    }
+
+    connected
 }
 
-async fn handshake(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
+/// `reached` is set once the socket is connected to.
+async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::Hello)> {
     let stream = UnixStream::connect(path).await?;
+    *reached = true;
 
     if let Err(error) = buffers::set_send_buffer(&stream) {
         tracing::warn!(%error, "the worker link kept the system's send buffer");
@@ -1828,6 +1892,16 @@ impl Recording {
         }
     }
 
+    /// The request opened a connection to its worker, in `connect`,
+    /// rather than taking one kept idle: its `connect` phase, added up
+    /// when it is sent again. The time is within its queue time as well.
+    pub(crate) fn connected(&mut self, connect: Option<Duration>) {
+        if let Some(connect) = connect {
+            let phases = &mut self.record.phases;
+            phases.connect = Some(phases.connect.unwrap_or_default() + connect);
+        }
+    }
+
     /// Take the request body's bytes read since the last record of this
     /// request took them, so a chain of hops counts them once.
     fn take_received(&mut self) {
@@ -2483,8 +2557,10 @@ async fn handle_inner(
                 websockets,
                 records,
                 woken,
+                connect,
             } = lease;
             head.borrowed = borrowed;
+            recording.connected(connect);
 
             if let Some(woken) = woken {
                 pool = woken;
@@ -4564,7 +4640,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier};
+    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier, connect_within};
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -5075,5 +5151,118 @@ mod tests {
         long.wrote(&bytes::Bytes::from_static(b"over"));
         long.stop(None, true);
         assert!(long.take().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_opened_for_a_request_is_counted_and_timed_and_an_idle_one_is_not() {
+        use crate::metrics::{ConnectOutcome, ConnectTally};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-0.sock");
+        let accepted = fake_worker(&path);
+        let connects = Arc::new(ConnectTally::default());
+        let pool = LinkPool::connect_counted(
+            std::slice::from_ref(&path),
+            &Kept::default(),
+            Some(Arc::clone(&connects)),
+        )
+        .await
+        .unwrap();
+
+        // The pool's first connection, which no request opened.
+
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 1);
+
+        // It is idle in the pool: the first request takes it, and opens
+        // none.
+
+        let first = pool.acquire("").await.unwrap();
+        assert_eq!(first.connect, None);
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 1);
+
+        // The second finds none idle and opens one, which is its own
+        // connect time and one more counted.
+
+        let second = pool.acquire("").await.unwrap();
+        assert!(
+            second
+                .connect
+                .is_some_and(|connect| connect > std::time::Duration::ZERO),
+            "{:?}",
+            second.connect
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        for failed in [
+            ConnectOutcome::Refused,
+            ConnectOutcome::Timeout,
+            ConnectOutcome::Error,
+        ] {
+            assert_eq!(connects.counted(failed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_not_opened_is_counted_by_how_it_failed() {
+        use crate::metrics::{ConnectOutcome, ConnectTally};
+
+        let dir = tempfile::tempdir().unwrap();
+        let connects = ConnectTally::default();
+        let within = std::time::Duration::from_millis(200);
+
+        // Nothing listens on the socket: refused.
+
+        let gone = dir.path().join("gone.sock");
+        assert!(
+            connect_within(&gone, Some(&connects), within)
+                .await
+                .is_err()
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
+
+        // A worker that takes the connection and says nothing, as one
+        // whose link runtime is not running: no HELLO in time.
+
+        let silent = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&silent).unwrap();
+
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let error = connect_within(&silent, Some(&connects), within)
+            .await
+            .err()
+            .expect("no HELLO came");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(connects.counted(ConnectOutcome::Timeout), 1);
+
+        // A worker that takes the connection and closes it: an error.
+
+        let closing = dir.path().join("closing.sock");
+        let listener = UnixListener::bind(&closing).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        assert!(
+            connect_within(&closing, Some(&connects), within)
+                .await
+                .is_err()
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Error), 1);
+
+        // None of them connected, so none is timed.
+
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 0);
+        assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
     }
 }

@@ -632,6 +632,7 @@ message RequestRecord {
   string worker_part = 33;          // expected, arrived or missing; empty when the worker was not asked for it
   WorkerPart from_worker = 34;      // what the worker saw, once it arrived
   repeated RequestCapture captures = 35; // evidence Muru captured of the request's failure (issue 706)
+  optional double connect_ms = 36;  // opening a connection to the worker, within queue_ms; absent when one was idle in the pool
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event

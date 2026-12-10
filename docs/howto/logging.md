@@ -352,6 +352,9 @@ configuration, empty when none took the request,
 `group` and `mount` are `default` or the named [worker
 group](worker-groups.md) and [mount](mounts.md), and `snapshot` is the
 version of the routing the edge used (0 in development mode).
+`connect_ms`, present only on the line of a request that opened a
+connection to its worker rather than using one kept open, is how long
+that took, and is part of `queue_ms`.
 `redirects` lists the targets of [internal redirects](internal-redirects.md)
 the request went through, `rewrites`, present only when a [rewrite
 rule](rewrite-rules.md) was used, lists each as its level, its `from`

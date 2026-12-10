@@ -539,6 +539,10 @@ pub fn fill(record: &mut admin::RequestRecord, logged: &Record) {
     record.worker = logged.worker.map(|worker| worker as u32);
     record.retried = logged.retried;
     record.queue_ms = logged.queue.as_secs_f64() * 1000.0;
+    record.connect_ms = logged
+        .phases
+        .connect
+        .map(|connect| connect.as_secs_f64() * 1000.0);
     record.app_ms = logged.application.as_secs_f64() * 1000.0;
     record.total_ms = logged.total.as_secs_f64() * 1000.0;
     record.redirects = logged

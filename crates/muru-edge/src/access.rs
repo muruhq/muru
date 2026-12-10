@@ -591,6 +591,10 @@ pub struct Phases {
     /// Routing and selection at the edge, from the request's arrival to
     /// the start of its wait for a worker slot.
     pub edge: Option<Duration>,
+    /// Opening a connection to the worker, HELLO included, for a
+    /// request that found none idle in the pool. It is part of the
+    /// request's queue time as well.
+    pub connect: Option<Duration>,
     /// The request head crossing to the worker.
     pub transit: Option<Duration>,
     /// Waiting for a thread of the worker to start the request.
@@ -612,14 +616,16 @@ pub struct Phases {
 impl Phases {
     /// The names the phases are exported and logged under, in the order
     /// a request goes through them.
-    pub const NAMES: [&'static str; 9] = [
-        "edge", "transit", "pickup", "gil", "prepare", "loop", "handler", "return", "body",
+    pub const NAMES: [&'static str; 10] = [
+        "edge", "connect", "transit", "pickup", "gil", "prepare", "loop", "handler", "return",
+        "body",
     ];
 
     /// Each phase with its name, in the order of `NAMES`.
-    pub fn named(&self) -> [(&'static str, Option<Duration>); 9] {
+    pub fn named(&self) -> [(&'static str, Option<Duration>); 10] {
         [
             ("edge", self.edge),
+            ("connect", self.connect),
             ("transit", self.transit),
             ("pickup", self.pickup),
             ("gil", self.gil),
@@ -1974,6 +1980,14 @@ pub fn json_line(record: &Record) -> String {
         let _ = write!(line, ",\"rewrites\":[{rewrites}]}}");
     }
 
+    // Issue 1294: how long the request spent opening a connection to
+    // its worker, on a record of one that did.
+
+    if let Some(connect) = record.phases.connect.filter(|_| line.ends_with('}')) {
+        line.pop();
+        let _ = write!(line, ",\"connect_ms\":{:.3}}}", millis_f64(connect));
+    }
+
     line.push('\n');
     line
 }
@@ -2183,6 +2197,19 @@ mod tests {
         let read = worker::RequestHead::decode(request.encode_to_vec().as_slice())
             .expect("the head decodes");
         assert_eq!(read.dispatched_mono_ns, 4_900_000);
+    }
+
+    #[test]
+    fn a_request_that_opened_a_connection_says_so_on_its_json_line() {
+        let mut opened = record("shop", 200, "/", Duration::from_millis(3));
+
+        // A request that took a connection kept idle has no such field.
+
+        assert!(!json_line(&opened).contains("connect_ms"));
+
+        opened.phases.connect = Some(Duration::from_micros(412));
+        let line = json_line(&opened);
+        assert!(line.ends_with(",\"connect_ms\":0.412}\n"), "{line}");
     }
 
     #[test]

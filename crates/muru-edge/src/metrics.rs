@@ -147,6 +147,16 @@ pub const FAMILIES: &[Family] = &[
         help: "Body bytes sent to clients, by application, release and listener; a WebSocket's count when it closes.",
     },
     Family {
+        name: "muru_link_connects_total",
+        kind: Kind::Counter,
+        help: "Connections the edge opened to workers, by group and outcome: ok, refused, timeout or error.",
+    },
+    Family {
+        name: "muru_link_connect_seconds",
+        kind: Kind::Histogram,
+        help: "How long opening a connection to a worker took, to its HELLO, for those that connected.",
+    },
+    Family {
         name: "muru_request_retries_total",
         kind: Kind::Counter,
         help: "Requests sent again to another worker after the first closed its connection before reading them.",
@@ -1286,6 +1296,145 @@ fn release_key(app: &str, release: &str) -> ReleaseKey {
     }
 }
 
+/// How opening a connection to a worker went (section 11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    /// Connected, and the worker answered HELLO.
+    Ok,
+    /// The socket could not be connected to.
+    Refused,
+    /// No HELLO within the time allowed.
+    Timeout,
+    /// Connected, and then anything else: the worker closed, or
+    /// answered something that is not a HELLO.
+    Error,
+}
+
+impl ConnectOutcome {
+    /// Every outcome with the value of its `outcome` label, in the
+    /// order the series are written.
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::Ok, "ok"),
+        (Self::Refused, "refused"),
+        (Self::Timeout, "timeout"),
+        (Self::Error, "error"),
+    ];
+}
+
+/// The connections the edge has opened to one group's workers: how
+/// each went, and how long those that connected took.
+#[derive(Debug)]
+pub struct ConnectTally {
+    outcomes: [AtomicU64; ConnectOutcome::ALL.len()],
+    times: Mutex<Histogram>,
+}
+
+impl Default for ConnectTally {
+    fn default() -> Self {
+        Self {
+            outcomes: Default::default(),
+            times: Mutex::new(Histogram::with(&FINE_BUCKETS)),
+        }
+    }
+}
+
+impl ConnectTally {
+    /// Count a connection that went as `outcome` after `took`, which
+    /// is observed for one that connected.
+    pub fn count(&self, outcome: ConnectOutcome, took: Duration) {
+        let index = ConnectOutcome::ALL
+            .iter()
+            .position(|(known, _)| *known == outcome)
+            .expect("every outcome is listed");
+
+        self.outcomes[index].fetch_add(1, Ordering::Relaxed);
+
+        if outcome == ConnectOutcome::Ok {
+            self.times
+                .lock()
+                .expect("connect times poisoned")
+                .observe(took);
+        }
+    }
+
+    /// How many connections went as `outcome`.
+    pub fn counted(&self, outcome: ConnectOutcome) -> u64 {
+        ConnectOutcome::ALL
+            .iter()
+            .position(|(known, _)| *known == outcome)
+            .map_or(0, |index| self.outcomes[index].load(Ordering::Relaxed))
+    }
+
+    /// `muru_link_connects_total` for each outcome there has been, and
+    /// `muru_link_connect_seconds` once a connection has been opened.
+    fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
+        for (index, (_, outcome)) in ConnectOutcome::ALL.iter().enumerate() {
+            let count = self.outcomes[index].load(Ordering::Relaxed);
+
+            if count > 0 {
+                let mut with_outcome = labels.to_vec();
+                with_outcome.push(("outcome".to_owned(), (*outcome).to_owned()));
+                into.push(Sample {
+                    name: "muru_link_connects_total".to_owned(),
+                    labels: with_outcome,
+                    value: count as f64,
+                });
+            }
+        }
+
+        let times = self.times.lock().expect("connect times poisoned");
+
+        if times.count > 0 {
+            times.samples("muru_link_connect_seconds", labels, into);
+        }
+    }
+}
+
+/// Section 11.1: the connections the edge opens to its workers, by
+/// group. A pool is made again with every routing table, and its
+/// workers come and go, so the counts are kept here, where they only
+/// grow. One edge runs in a process, so one record serves.
+pub static CONNECTS: Connects = Connects {
+    groups: Mutex::new(BTreeMap::new()),
+};
+
+/// Each group's tally of the connections opened to its workers.
+pub struct Connects {
+    groups: Mutex<BTreeMap<GroupKey, Arc<ConnectTally>>>,
+}
+
+impl Connects {
+    /// The tally of a group, made the first time it is asked for.
+    pub fn tally(&self, app: &str, release: &str, group: &str) -> Arc<ConnectTally> {
+        let key = (app.to_owned(), release.to_owned(), group.to_owned());
+        Arc::clone(
+            self.groups
+                .lock()
+                .expect("connects poisoned")
+                .entry(key)
+                .or_default(),
+        )
+    }
+
+    /// `muru_link_connects_total` and `muru_link_connect_seconds` for
+    /// every group a connection has been opened for.
+    pub fn samples(&self) -> Vec<Sample> {
+        let groups = self.groups.lock().expect("connects poisoned");
+        let mut samples = Vec::new();
+
+        for ((app, release, group), tally) in groups.iter() {
+            let labels = [
+                ("app".to_owned(), app.clone()),
+                ("release".to_owned(), release.clone()),
+                ("group".to_owned(), group.clone()),
+            ];
+            tally.samples(&labels, &mut samples);
+        }
+
+        samples
+    }
+}
+
 /// How many seconds of samples `muru_capacity_utilisation` averages.
 const UTILISATION_WINDOW: usize = 30;
 
@@ -1392,6 +1541,7 @@ impl Utilisation {
 pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     let mut samples = UTILISATION.samples();
     samples.extend(crate::health::HEALTH.samples());
+    samples.extend(CONNECTS.samples());
 
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
@@ -1743,6 +1893,7 @@ mod tests {
         let mut served = record(200, "", Some(0), 60);
         served.phases = Phases {
             edge: Some(Duration::from_micros(8)),
+            connect: None,
             transit: Some(Duration::from_micros(20)),
             pickup: Some(Duration::from_micros(40)),
             gil: Some(Duration::ZERO),
@@ -1798,6 +1949,65 @@ mod tests {
             text.contains(&format!(
                 "muru_request_duration_seconds_count{{{labels},phase=\"total\"}} 2\n"
             )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_connections_opened_to_a_groups_workers_are_counted_by_outcome_and_timed() {
+        let connects = Connects {
+            groups: Mutex::new(BTreeMap::new()),
+        };
+        let api = connects.tally("shop", "r1", "api");
+
+        // A group that has opened none has no series.
+
+        assert_eq!(connects.samples(), []);
+
+        api.count(ConnectOutcome::Ok, Duration::from_micros(80));
+        api.count(ConnectOutcome::Ok, Duration::from_micros(300));
+        api.count(ConnectOutcome::Timeout, Duration::from_secs(5));
+
+        // The same tally is given for the group again, so a pool made
+        // again goes on counting where the last left off.
+
+        connects
+            .tally("shop", "r1", "api")
+            .count(ConnectOutcome::Refused, Duration::from_micros(40));
+
+        let text = render(&connects.samples());
+        let labels = r#"app="shop",release="r1",group="api""#;
+
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"ok\"}} 2\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"refused\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"timeout\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("outcome=\"error\""), "{text}");
+
+        // Only those that connected are timed, in the fine buckets.
+
+        assert!(
+            text.contains(&format!(
+                "muru_link_connect_seconds_bucket{{{labels},le=\"0.0001\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("muru_link_connect_seconds_count{{{labels}}} 2\n")),
             "{text}"
         );
     }
