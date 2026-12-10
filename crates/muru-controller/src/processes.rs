@@ -1772,7 +1772,7 @@ fn signals(
             }
 
             // Issue 1291: the requests waiting for its event loop, the
-            // most since its report before, and a group's workers'
+            // most over its last five reports, and a group's workers'
             // added up.
 
             if let Some(most) = worker.loop_waiting_max {

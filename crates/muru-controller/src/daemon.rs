@@ -17091,6 +17091,7 @@ impl Daemon {
                 workers,
                 memory_replacements,
                 swaps_waiting,
+                measured,
                 ..
             } => {
                 if let Some(running) = self.running.get_mut(&key) {
@@ -17147,9 +17148,11 @@ impl Daemon {
                     }
 
                     // Section 7.4: the host is measured when its workers
-                    // are, for the node's memory budget.
+                    // are, for the node's memory budget, and not with
+                    // each status that tells their last measurement
+                    // again (issue 1303).
 
-                    if workers.iter().any(|worker| worker.pss.is_some()) {
+                    if measured && workers.iter().any(|worker| worker.pss.is_some()) {
                         running.host_pss = running
                             .backend
                             .host()

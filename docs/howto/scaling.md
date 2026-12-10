@@ -586,9 +586,8 @@ goes to the releases by their shares.
 
 `WORKERS` shows the workers the edge routes to and, while they differ, the
 count the group is being brought to. The `workers` line is what the
-group's workers report about themselves every `check_interval` of the
-[memory policy](memory.md) (5 seconds by default), over the time since
-their last report: their CPU time per second as a share of what a
+group's workers report about themselves each second, taken over a few
+seconds of their reports: their CPU time per second as a share of what a
 worker can use (one core with the GIL, a core per thread on a
 free-threaded interpreter without it), the share of their time spent in
 garbage collection, the 95th percentile wait of a thread for the GIL when
@@ -663,8 +662,9 @@ and the `loop wait p95` of the `workers` line rises with it.
 
 Each worker counts the requests it has scheduled on its loop whose
 tasks have not started. `muru_worker_loop_waiting` is the count as of
-its last report and `muru_worker_loop_waiting_max` the most there were
-since the report before; [`muructl status --processes`](daemon.md#the-processes)
+its last report, which it makes each second, and
+`muru_worker_loop_waiting_max` the most there were over its last five
+reports; [`muructl status --processes`](daemon.md#the-processes)
 shows the latter in brackets beside the worker's loop lag.
 
 `concurrency` decides where such requests wait:

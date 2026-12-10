@@ -309,7 +309,7 @@ app = "asgi"
         assert f'muru_tls_handshakes_total{{{listener},result="completed"}} 1\n' in text, text
         assert f'muru_tls_handshakes_total{{{listener},result="failed"}} 1\n' in text, text
 
-        # The worker's own histograms arrive with its memory report, once
+        # The worker's own histograms arrive with its reports, once
         # the restarted worker has served something; a free-threaded
         # worker never waits for a GIL.
 
@@ -561,6 +561,43 @@ def run_metrics(server: support.Server) -> str:
     status, _headers, text = fetch(server.dashboard_port, "/metrics")
     assert status == 200
     return text
+
+
+def test_a_workers_signals_do_not_wait_for_its_memory_to_be_measured() -> None:
+    """Issue 1303: with a minute between a worker's memory measurements,
+    what it says of its CPU and of the requests waiting for its event
+    loop is in the metrics seconds after it starts serving, and goes on
+    being told as it changes."""
+
+    server = support.start(
+        "plain_asgi:application", workers=1, args=["--memory", "check_interval=60s"]
+    )
+
+    try:
+        assert server.get("/").status == 200
+        labels = 'app="plain-asgi",release="r1",group="default",worker="0"'
+        wanted = [
+            f"muru_worker_loop_waiting{{{labels}}} ",
+            f"muru_worker_loop_waiting_max{{{labels}}} ",
+            f"muru_worker_cpu_seconds_total{{{labels}}} ",
+        ]
+        wait_for(lambda: all(family in run_metrics(server) for family in wanted), timeout=20)
+
+        # The CPU time goes on being told as the worker uses it.
+
+        def cpu() -> float:
+            found = re.search(
+                rf"muru_worker_cpu_seconds_total\{{{re.escape(labels)}\}} (\S+)\n",
+                run_metrics(server),
+            )
+            assert found is not None
+            return float(found.group(1))
+
+        before = cpu()
+        assert server.get("/spin?seconds=0.2").status == 200
+        wait_for(lambda: cpu() >= before + 0.1, timeout=20)
+    finally:
+        server.stop()
 
 
 WORKER_PHASES = ["transit", "pickup", "gil", "prepare", "loop", "handler", "return"]

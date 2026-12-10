@@ -105,6 +105,11 @@ pub enum HostMessage {
         /// The voluntary swaps waiting their turn, by group (section
         /// 7.8).
         swaps_waiting: std::collections::BTreeMap<String, u32>,
+        /// A worker measured its memory since the status before (issue
+        /// 1303): a status comes each second, and a worker's memory in
+        /// it is its last measurement told again. True from a host that
+        /// does not say, which sent a status only with a measurement.
+        measured: bool,
     },
     /// How far a restart of every worker has got (section 10.14), sent
     /// when it changes and to a supervisor that connects during one.
@@ -339,7 +344,7 @@ pub struct WorkerStatus {
     /// The requests it has scheduled on its event loop whose tasks have
     /// not started (section 7.3), for a worker with a loop.
     pub loop_waiting: Option<u64>,
-    /// The most there were since its report before.
+    /// The most there were over its last five reports.
     pub loop_waiting_max: Option<u64>,
     /// Its garbage collections by generation (section 11.1), those with
     /// a collection so far.
@@ -645,6 +650,7 @@ impl HostMessage {
                             .collect()
                     })
                     .unwrap_or_default(),
+                measured: value["measured"].as_bool().unwrap_or(true),
             }),
             _ => None,
         }

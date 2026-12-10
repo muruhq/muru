@@ -1061,9 +1061,13 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
                     memory.rss, memory.pss, memory.uss
                 ));
             }
-
-            line.push_str(&crate::signals::report_fields());
         }
+
+        // Issue 1303: what the worker says of its own contention is
+        // counters it already holds, so it goes with every line and not
+        // at the memory interval, which is for the costly measurement.
+
+        line.push_str(&crate::signals::report_fields());
 
         line.push_str("}\n");
 

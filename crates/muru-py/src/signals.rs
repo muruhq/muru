@@ -176,12 +176,19 @@ pub fn report_fields() -> String {
         + &crate::gc::report_field()
 }
 
+/// How many reports the most requests waiting is kept over (issue
+/// 1303): with a report a second, the last five seconds, so a peak is
+/// not gone from the gauge a second after it.
+const PEAK_REPORTS: usize = 5;
+
 /// The requests a worker has scheduled on its event loop whose tasks
 /// have not started (section 7.3): how many now, and the most there were
-/// since the last report.
+/// over the last `PEAK_REPORTS` reports.
 pub struct LoopWaiting {
     now: AtomicU64,
     highest: AtomicU64,
+    /// The highest of each of the last reports, the oldest first.
+    peaks: std::sync::Mutex<[u64; PEAK_REPORTS]>,
     /// The worker has an event loop: its heartbeat has run, or a
     /// request was scheduled on it.
     used: AtomicBool,
@@ -195,6 +202,7 @@ impl LoopWaiting {
         Self {
             now: AtomicU64::new(0),
             highest: AtomicU64::new(0),
+            peaks: std::sync::Mutex::new([0; PEAK_REPORTS]),
             used: AtomicBool::new(false),
         }
     }
@@ -216,16 +224,28 @@ impl LoopWaiting {
         self.now.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// The count now and the highest since this was last asked, from
-    /// which the next highest starts over at the count now.
+    /// The count now and the highest over the last `PEAK_REPORTS`
+    /// times this was asked, this one included. The highest of the
+    /// next starts over at the count now.
     pub fn take(&self) -> Option<(u64, u64)> {
         if !self.used.load(Ordering::Relaxed) {
             return None;
         }
 
         let now = self.now.load(Ordering::Relaxed);
-        let highest = self.highest.swap(now, Ordering::Relaxed);
-        Some((now, highest.max(now)))
+        let highest = self.highest.swap(now, Ordering::Relaxed).max(now);
+
+        // Only the report thread asks, so the lock is never waited for;
+        // one poisoned by a panic still holds its figures.
+
+        let mut peaks = self
+            .peaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        peaks.rotate_left(1);
+        peaks[PEAK_REPORTS - 1] = highest;
+        Some((now, peaks.iter().copied().max().unwrap_or(highest)))
     }
 
     /// The members of the status line, for a worker with an event loop.
@@ -261,10 +281,15 @@ mod tests {
         waiting.started();
         assert_eq!(waiting.take(), Some((1, 3)));
 
-        // The highest starts over at what still waits.
+        // The highest is kept for five reports, the one it was first
+        // in included, and then is that of the reports since.
 
-        assert_eq!(waiting.take(), Some((1, 1)));
         waiting.started();
+
+        for _ in 0..4 {
+            assert_eq!(waiting.take(), Some((0, 3)));
+        }
+
         assert_eq!(waiting.take(), Some((0, 1)));
         assert_eq!(waiting.take(), Some((0, 0)));
         assert_eq!(

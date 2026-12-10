@@ -12,7 +12,7 @@ which holds it to two limits:
 | `soft_for` | `2m` | how long a worker may stay over the soft limit |
 | `reclaim_first` | `true` | run a garbage collection and trim the heap before recycling |
 | `hard_limit` | off | over this the worker leaves routing at once and is replaced |
-| `check_interval` | `5s` | how often memory is measured |
+| `check_interval` | `5s` | how often memory is measured, and the limits checked; nothing else a worker reports follows it |
 
 ```
 muructl run app:application --memory soft_limit=800MB --memory hard_limit=1200MB

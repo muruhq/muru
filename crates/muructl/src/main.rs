@@ -7295,7 +7295,7 @@ async fn run_with(
                             group,
                         }));
                     }
-                    muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting } => {
+                    muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting, .. } => {
                         run_admin::set_worker_modules(&label, &format!("r{}", current.release), &workers);
                         run_admin::set_swaps_waiting(&label, &format!("r{}", current.release), swaps_waiting);
 
