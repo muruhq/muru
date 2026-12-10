@@ -12115,6 +12115,7 @@ impl Daemon {
 
             hosts.push(pb::Host {
                 maintenance,
+                like: automatic.like.get(&name).cloned().unwrap_or_default(),
                 name,
                 limits,
                 access_log,

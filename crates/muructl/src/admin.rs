@@ -14383,15 +14383,19 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
 
     // Access log records are kept as JSON lines already; any other line
     // becomes a JSON line of the admin API's log line. `named` is a host
-    // whose records are picked out of access.log by its name.
+    // whose records are picked out of access.log by its name, and by
+    // those of the automatic hosts that are like it (issue 1281).
 
     while let Some(line) = lines.next().await {
         let line = line?;
 
-        if let Some(name) = &named {
+        if let Some(names) = &named {
             let of_host = serde_json::from_str::<serde_json::Value>(&line.line)
                 .ok()
-                .and_then(|record| Some(record.get("virtual_host")?.as_str()? == name))
+                .and_then(|record| {
+                    let host = record.get("virtual_host")?.as_str()?;
+                    Some(names.iter().any(|name| name == host))
+                })
                 .unwrap_or(false);
 
             if !of_host {
@@ -14429,10 +14433,11 @@ fn host_has_own_file(name: &str, access_log_file: &str, format: &str) -> anyhow:
     Ok(own_file)
 }
 
-/// A release's output or the access log, with the host whose records are
-/// to be picked out of it. With no daemon listening and no socket named,
-/// they come from the files.
-async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)> {
+/// A release's output or the access log, with the names of the hosts
+/// whose records are to be picked out of it: the host asked for and the
+/// automatic hosts that are like it. With no daemon listening and no
+/// socket named, they come from the files.
+async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<Vec<String>>)> {
     let endpoint = args.socket.endpoint()?;
     let locations = daemon_locations(&args.socket, &args.files);
 
@@ -14459,6 +14464,7 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
     // names its virtual host.
 
     let mut own_file = false;
+    let mut alike = Vec::new();
 
     if let Some(name) = &args.host {
         let hosts = client
@@ -14472,6 +14478,17 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
             .find(|host| host.name == *name)
             .ok_or_else(|| anyhow::anyhow!("no virtual host named {name}"))?;
         own_file = host_has_own_file(name, &host.access_log_file, &host.access_log_format)?;
+
+        // An automatic host that is like this one is the same site by
+        // another name (section 4.3), so its records are the host's too.
+        // In a file of the host's own they already are, since the
+        // automatic host writes where the host does.
+
+        alike = hosts
+            .iter()
+            .filter(|host| host.like == *name)
+            .map(|host| host.name.clone())
+            .collect();
     }
 
     let stream = client
@@ -14488,7 +14505,12 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
         .map_err(explain)?
         .into_inner();
 
-    let named = args.host.clone().filter(|_| !own_file);
+    let named = args
+        .host
+        .clone()
+        .filter(|_| !own_file)
+        .map(|name| std::iter::once(name).chain(alike).collect());
+
     Ok((Box::pin(stream.map(|line| line.map_err(explain))), named))
 }
 
@@ -14499,7 +14521,7 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
 fn file_log_lines(
     args: &LogsArgs,
     locations: &Locations,
-) -> anyhow::Result<(LogLines, Option<String>)> {
+) -> anyhow::Result<(LogLines, Option<Vec<String>>)> {
     let store = |needed_for: &str| -> anyhow::Result<muru_controller::store::Store> {
         let path = locations.state_store();
 
@@ -14541,7 +14563,7 @@ fn file_log_lines(
                         String::new(),
                         String::new(),
                         locations.access_log(),
-                        Some(name.clone()),
+                        Some(vec![name.clone()]),
                     )
                 }
             }

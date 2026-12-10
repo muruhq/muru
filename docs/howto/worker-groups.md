@@ -78,7 +78,9 @@ processes = 1
 
 `host` names a [virtual host](virtual-hosts.md) by its configured name or
 by one of the names it answers to, written exactly, and under `muructl
-run` the name the request carries; `method` is compared in upper case;
+run` the name the request carries; a host's configured name covers the
+application's [automatic name](virtual-hosts.md#automatic-names) where
+that reaches the host's site; `method` is compared in upper case;
 `client_class` names [client classes](client-classes.md#where-classes-are-defined),
 which the project defines beside the group or the operator defines for
 every application:

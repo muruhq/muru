@@ -173,7 +173,10 @@ When a declared host serves the application, its automatic name reaches
 the same site. The automatic host takes that host's routes, a static
 route or a route to an upstream among them, and its settings: its
 limits, error pages, rate limits, headers, compression, access log and
-maintenance mode. With this file `shop.localhost:9080/static/app.css`
+maintenance mode. A [worker group](worker-groups.md) or a request rule
+whose `host` list names the declared host takes the requests by the
+automatic name as well, and `muructl logs --access --host shop` shows
+the records of both. With this file `shop.localhost:9080/static/app.css`
 is the file `shop.example.com/static/app.css` is:
 
 ```toml

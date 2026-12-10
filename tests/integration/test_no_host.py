@@ -206,7 +206,8 @@ def test_an_automatic_name_reaches_the_site_of_the_declared_host_that_serves_it(
         apply(
             daemon,
             tmp_path,
-            release("shop") + "\n[host.shop]\ndefault = true\n\n"
+            release("shop") + "\n[app.shop.release.r1.groups.hot]\nmatch = { host = ['shop'] }\n"
+            "\n[host.shop]\ndefault = true\n\n"
             f"[[route]]\nhost = 'shop'\npath = '/static/'\nstatic = '{static}'\n\n"
             "[[route]]\nhost = 'shop'\napp = 'shop'\n",
         )
@@ -234,6 +235,20 @@ def test_an_automatic_name_reaches_the_site_of_the_declared_host_that_serves_it(
         assert {route.get("deployment", "") for route in listed if route.get("automatic")} == {
             ""
         }, listed
+
+        # Issue 1281: what names the declared host covers the automatic
+        # host that is like it: a worker group for the host takes the
+        # requests by the automatic name, and the host's access log
+        # records are those of both.
+
+        records = [
+            json.loads(line)
+            for line in daemon.muructl(
+                "logs", "--access", "--json", "--host", "shop"
+            ).stdout.splitlines()
+        ]
+        served = {(record["virtual_host"], record["group"]) for record in records if record["app"]}
+        assert served == {("shop", "hot"), ("shop.localhost", "hot")}, served
 
         # The host's maintenance mode is the automatic name's too.
 

@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0137
 date: 2026-12-10
 ---
 
@@ -110,3 +110,10 @@ Section 4.3. Issues 1278 (this record) and 1198. Amends
 [ADR 0114](0114-a-user-daemon-answers-each-application-at-app-localhost.md),
 whose "a route at `/` to the application" now holds only where no
 declared host serves the application.
+
+The consequence that a worker group claimed by `hosts`, and anything
+else that names the declared host, does not name the automatic one is
+superseded by
+[ADR 0137](0137-what-names-a-declared-host-covers-the-automatic-host-that-is-like-it.md):
+a `host` list and the host's access log records cover the automatic
+host. The rest of the decision stands.
