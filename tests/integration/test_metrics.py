@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -82,6 +83,13 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
         f'muru_request_duration_seconds_bucket{{{labels},phase="total",le="+Inf"}} 2\n' in text
     ), text
     assert f'muru_request_duration_seconds_count{{{labels},phase="queue"}} 2\n' in text
+
+    # Where the two requests' time went, phase by phase, in buckets from
+    # 10 microseconds.
+
+    assert "# TYPE muru_request_phase_seconds histogram\n" in text
+    assert f'muru_request_phase_seconds_count{{{labels},phase="handler"}} 2\n' in text, text
+    assert f'muru_request_phase_seconds_bucket{{{labels},phase="transit",le="0.00001"}}' in text
     assert 'muru_requests_in_flight{app="shop",release="r1"} 0\n' in text, text
     assert 'muru_queue_depth{app="shop",release="r1",group="default"} 0\n' in text, text
     assert f'muru_slots_busy{{{labels},side="threads"}} 0\n' in text, text
@@ -303,3 +311,149 @@ app = "asgi"
         )
     finally:
         daemon.stop()
+
+
+def histogram(text: str, family: str, labels: str) -> tuple[dict[str, int], float, int]:
+    """The buckets, by their `le`, the sum and the count of one series."""
+
+    start = re.escape(f"{family}_bucket{{{labels},le=")
+    buckets = {
+        le: int(float(count)) for le, count in re.findall(rf'{start}"([^"]+)"\}} (\S+)\n', text)
+    }
+    total = re.search(rf"{re.escape(f'{family}_sum{{{labels}}}')} (\S+)\n", text)
+    count = re.search(rf"{re.escape(f'{family}_count{{{labels}}}')} (\S+)\n", text)
+
+    if total is None or count is None:
+        return buckets, 0.0, 0
+
+    return buckets, float(total.group(1)), int(float(count.group(1)))
+
+
+def phase(text: str, app: str, name: str) -> tuple[dict[str, int], float, int]:
+    """One phase of an application's requests in a development run."""
+
+    labels = f'app="{app}",release="r1",group="default",phase="{name}"'
+    return histogram(text, "muru_request_phase_seconds", labels)
+
+
+def run_metrics(server: support.Server) -> str:
+    assert server.dashboard_port is not None
+    status, _headers, text = fetch(server.dashboard_port, "/metrics")
+    assert status == 200
+    return text
+
+
+WORKER_PHASES = ["transit", "pickup", "gil", "prepare", "loop", "handler", "return"]
+
+
+def test_a_requests_phases_are_timed_from_the_edge_to_the_application() -> None:
+    """A handler that sleeps is in the handler phase, the link's crossings
+    are far under a millisecond, and the worker's phases add up to the
+    application phase of the older family."""
+
+    server = support.start("plain_wsgi:application", workers=1, threads=2)
+    requests = 5
+
+    try:
+        for _ in range(requests):
+            assert server.get("/sleep?seconds=0.03").status == 200
+
+        text = run_metrics(server)
+        assert "# TYPE muru_request_phase_seconds histogram\n" in text
+
+        # 30 ms of sleep is over the 25 ms bound and, with room for a
+        # busy machine, under the 100 ms one.
+
+        buckets, total, count = phase(text, "plain-wsgi", "handler")
+        assert count == requests, text
+        assert buckets["0.025"] == 0, buckets
+        assert buckets["0.1"] == requests, buckets
+        assert total >= requests * 0.03
+
+        for crossing in ("transit", "return"):
+            buckets, _total, count = phase(text, "plain-wsgi", crossing)
+            assert count == requests, (crossing, text)
+            assert buckets["0.001"] >= requests - 1, (crossing, buckets)
+
+        # The buckets start at 10 microseconds.
+
+        assert "0.00001" in buckets, buckets
+
+        # A WSGI request waits for no event loop.
+
+        assert phase(text, "plain-wsgi", "loop")[2] == 0
+        assert phase(text, "plain-wsgi", "edge")[2] == requests
+        assert phase(text, "plain-wsgi", "body")[2] == requests
+
+        # The worker's phases are what the application phase is made of:
+        # within a millisecond a request.
+
+        in_worker = sum(phase(text, "plain-wsgi", name)[1] for name in WORKER_PHASES)
+        labels = 'app="plain-wsgi",release="r1",group="default",phase="application"'
+        _buckets, application, served = histogram(text, "muru_request_duration_seconds", labels)
+        assert served == requests
+        assert abs(in_worker - application) < requests * 0.001, (in_worker, application)
+    finally:
+        server.stop()
+
+
+def test_a_request_behind_a_busy_event_loop_is_in_the_loop_phase() -> None:
+    """Two ASGI requests at once on one worker, the first running Python
+    without a pause: the second's wait for the event loop is its loop
+    phase, which no phase of the older family shows."""
+
+    server = support.start("plain_asgi:application", workers=1)
+
+    try:
+        assert server.get("/").status == 200
+        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.3"))
+        spinning.start()
+        time.sleep(0.1)
+        assert server.get("/").status == 200
+        spinning.join()
+
+        text = run_metrics(server)
+        buckets, total, count = phase(text, "plain-asgi", "loop")
+        assert count == 3, text
+
+        # The second request reached the worker with about 200 ms of the
+        # first still to run.
+
+        assert total >= 0.09, total
+        assert count - buckets["0.05"] == 1, buckets
+
+        # It did not wait at the edge: its queue time is as small as the
+        # others'.
+
+        labels = 'app="plain-asgi",release="r1",group="default",phase="queue"'
+        queue, _total, _count = histogram(text, "muru_request_duration_seconds", labels)
+        assert queue["0.025"] == 3, queue
+    finally:
+        server.stop()
+
+
+def test_a_thread_that_waits_for_the_gil_is_in_the_gil_phase() -> None:
+    """A WSGI worker with one thread running Python without a pause:
+    a request another thread takes waits for the GIL before it starts."""
+
+    if not support.workers_have_a_gil():
+        pytest.skip("the workers have no GIL to wait for")
+
+    server = support.start("plain_wsgi:application", workers=1, threads=2)
+
+    try:
+        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.5"))
+        spinning.start()
+        time.sleep(0.1)
+
+        for _ in range(5):
+            assert server.get("/").status == 200
+
+        spinning.join()
+
+        text = run_metrics(server)
+        _buckets, total, count = phase(text, "plain-wsgi", "gil")
+        assert count == 6, text
+        assert total > 0.0, text
+    finally:
+        server.stop()

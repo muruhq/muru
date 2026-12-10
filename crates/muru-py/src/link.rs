@@ -1434,7 +1434,7 @@ async fn handle_request(
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(8);
     let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
     let done = tokio::sync::Notify::new();
-    let (request_id, interrupt) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head);
     let body_interrupt = Arc::clone(&interrupt);
     shared.request_outgoing(request_id, out_tx.clone());
     let websocket = head.scope == pb::Scope::Websocket as i32;
@@ -1620,8 +1620,15 @@ async fn handle_request(
         }
     };
     let write_side = async {
-        let result =
-            write_response_after(first, out_rx, writer, trace.as_deref(), Some(&hint)).await;
+        let result = write_response_after(
+            first,
+            out_rx,
+            writer,
+            trace.as_deref(),
+            Some(&hint),
+            Some(&timing),
+        )
+        .await;
 
         if let Some(channel) = slot.channel() {
             channel.complete();
@@ -1688,9 +1695,12 @@ impl Output {
         writer: &mut Writer,
         trace: Option<&record::Trace>,
         hint: Option<&crate::pool::HintContext>,
+        timing: Option<&crate::timing::Timing>,
     ) -> io::Result<()> {
         match self {
-            Self::Open(first, rx) => write_response_after(first, rx, writer, trace, hint).await,
+            Self::Open(first, rx) => {
+                write_response_after(first, rx, writer, trace, hint, timing).await
+            }
             Self::Ended(written) => written,
         }
     }
@@ -1728,7 +1738,7 @@ async fn handle_asgi_request(
     // handed to WSGI is after its WSGI response.
 
     let head = Arc::new(head);
-    let (request_id, interrupt) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head);
     shared.request_outgoing(request_id, out_tx.clone());
 
     // Section 11.7: when the edge asked for a record, the request's log
@@ -1798,7 +1808,8 @@ async fn handle_asgi_request(
         Begun::Started(started) => (started, Output::Open(None, out_rx)),
         Begun::Sent(Some(abort @ Outgoing::Abort { .. })) => {
             let written =
-                write_response_after(Some(abort), out_rx, writer, trace.as_deref(), None).await;
+                write_response_after(Some(abort), out_rx, writer, trace.as_deref(), None, None)
+                    .await;
             ((&mut start).await, Output::Ended(written))
         }
         Begun::Sent(item) => ((&mut start).await, Output::Open(item, out_rx)),
@@ -1899,7 +1910,7 @@ async fn handle_asgi_request(
     let write_side = async {
         let hint = shared.hint_context(&head);
         let result = output
-            .write_response(writer, trace.as_deref(), Some(&hint))
+            .write_response(writer, trace.as_deref(), Some(&hint), Some(&timing))
             .await;
         channel.complete();
         done.notify_one();
@@ -2024,7 +2035,10 @@ async fn handle_websocket(
         }
     };
     let write_side = async {
-        let result = output.write_response(writer, None, None).await;
+        let timing = shared.request_timing(request_id);
+        let result = output
+            .write_response(writer, None, None, timing.as_deref())
+            .await;
         channel.complete();
         done.notify_one();
         result
@@ -2275,6 +2289,7 @@ async fn write_response_after(
     writer: &mut Writer,
     trace: Option<&record::Trace>,
     hint: Option<&crate::pool::HintContext>,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let mut pending_head: Option<Bytes> = None;
     let mut head_written = false;
@@ -2401,7 +2416,7 @@ async fn write_response_after(
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
                     .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok());
-                let head = pb::ResponseHead {
+                let mut head = pb::ResponseHead {
                     status,
                     reason,
                     headers: headers
@@ -2414,8 +2429,15 @@ async fn write_response_after(
                     flush: flush as i32,
                     imports_ms: trace.map_or(0.0, record::Trace::imports_ms),
                     import_wait_ms: trace.map_or(0.0, record::Trace::import_wait_ms),
-                    path_hint: None,
+                    ..Default::default()
                 };
+
+                // Section 5.3: every head says where the worker's part
+                // of the request went.
+
+                if let Some(timing) = timing {
+                    timing.fill(&mut head);
+                }
 
                 // The file replaces whatever body the application sends
                 // with the hint, which is read and dropped.

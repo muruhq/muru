@@ -42,6 +42,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | --- | --- | --- | --- |
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served |
+| `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 10 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
 | `muru_response_bytes_total` | counter | app, release, listener | body bytes sent to clients, counted the same way |
@@ -131,6 +132,139 @@ replaced under [recycling](recycling.md) starts its counters and
 histograms again, as `rate()` and `increase()` expect of a restarted
 target.
 
+## Where a request's time goes
+
+`muru_request_duration_seconds` says how long requests took.
+`muru_request_phase_seconds` says where the time went: how much was
+Muru's own, how much was spent waiting, and how much was the
+application. Every request a worker serves is timed through nine
+phases, by the edge and by the worker, which sends its figures to the
+edge with each response head.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant E as Edge
+  participant W as Worker link runtime
+  participant T as Worker thread
+  participant L as Event loop (ASGI)
+  participant A as Application
+  C->>E: request head
+  Note over E: edge: route, choose release, group and worker
+  Note over E: queue: wait for a worker slot
+  rect rgba(127, 127, 127, 0.15)
+    Note over E,A: application phase of muru_request_duration_seconds
+    E->>W: request head over the Unix socket
+    Note over E,W: transit
+    W->>T: hand the request to a thread
+    Note over W,T: pickup: wait for a thread to start it
+    Note over T: gil: wait for the GIL
+    Note over T: prepare: build the environ or scope
+    alt WSGI
+      T->>A: call the application
+    else ASGI
+      T->>L: schedule the request's task
+      Note over L: loop: wait for the event loop to run the task
+      L->>A: call the application
+    end
+    Note over A: handler: until the response head
+    A->>W: response head
+    W->>E: response head over the Unix socket
+    Note over W,E: return
+  end
+  E->>C: response head
+  A->>E: body frames, then the end
+  Note over E,A: body: until the edge has read the last of the body
+  E->>C: rest of the body
+```
+
+| Phase | From | To | Whose time |
+| --- | --- | --- | --- |
+| `edge` | the request arriving at the edge | the request starting to wait for a worker slot | Muru |
+| `queue` | starting to wait for a slot | a worker's connection being held for the request | waiting |
+| `transit` | the edge writing the request head to the worker | the worker having decoded it | Muru |
+| `pickup` | the worker having the request head | a thread of the worker starting the request | waiting |
+| `gil` | that thread starting | the thread holding the GIL | waiting |
+| `prepare` | holding the GIL | the application being called (WSGI) or its task being scheduled on the event loop (ASGI) | Muru |
+| `loop` | the task being scheduled | the task running on the event loop; ASGI only | waiting |
+| `handler` | the application being called | the application producing the response head | the application |
+| `return` | the response head being produced | the edge having decoded it | Muru |
+| `body` | the edge having the response head | the edge having read the last of the response body from the worker | the application, and the client |
+
+`queue` is a phase of `muru_request_duration_seconds`, where it has
+always been; the other nine are the `phase` values of
+`muru_request_phase_seconds`.
+
+How the two families fit together:
+
+- `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler` and `return`
+  add up to the `application` phase of `muru_request_duration_seconds`.
+  That phase runs from the edge sending the request to the response
+  head coming back, so it holds the two crossings of the link and the
+  waits inside the worker as well as the application's own time.
+
+- `edge`, `queue`, `application` and `body` cover a request from its
+  arrival to its end, which is what `total` measures.
+
+- `handler` ends at the response head. For WSGI that is when the head
+  goes out: at the first piece of the body the application writes or
+  yields, or when its iterable ends without one. For ASGI it is the
+  `http.response.start` message. What the application does to produce
+  the body after that is in `body`.
+
+- `total`, and so `body`, ends when the edge has read the last of the
+  response from the worker, which for a client slower than the worker
+  is before the client has the last byte.
+
+A phase is observed only for the requests that went through it. A
+response Muru makes itself, such as a static file or a 404 from the
+routing tables, has none. A request that fails before any response
+head, as one whose application raises an exception, has `edge` only. A
+WebSocket's handshake is timed until the application accepts it, and
+has no `body`. A request [handed](handoff.md) between WSGI and ASGI is
+one request: `pickup`, `gil`, `prepare` and `loop` are those of the
+interface it started on, and `handler` runs until the response head,
+whichever side produced it.
+
+The edge and the worker time `transit` and `return` between them, each
+reading the machine's monotonic clock. Where the two cannot be
+compared, as for a worker in a time namespace of its own, those two
+phases are not observed and the others are.
+
+### Reading the phases
+
+The mean of a phase over the last five minutes:
+
+```
+sum by (phase) (rate(muru_request_phase_seconds_sum[5m]))
+  / sum by (phase) (rate(muru_request_phase_seconds_count[5m]))
+```
+
+What Muru itself adds to a request is `edge` + `transit` + `prepare` +
+`return`, tens of microseconds in all when the machine has CPU to
+spare. A high value in one phase usually means:
+
+| Phase | A high value means | What to change |
+| --- | --- | --- |
+| `edge` | the edge is short of CPU, or the request waited on something the edge does before it queues, such as an [authentication sub-request](auth-subrequests.md) or a [rate limit](client-classes.md) that delays | give the machine more CPU, or look at what the route asks of the edge |
+| `queue` | every slot of the group was busy | more processes or threads, or the [autoscaler](scaling.md) |
+| `transit`, `return` | the worker's link runtime, or the edge, was slow to read what the other wrote, which is the machine being out of CPU | fewer processes than cores are being asked for, or a larger CPU quota |
+| `pickup` | the worker had the request but no thread started it at once: the thread was still waking, or the machine was out of CPU | the same |
+| `gil` | other threads of the worker held the GIL when the request started | fewer [threads](run-settings.md) in each process and more processes |
+| `prepare` | rarely high; a very large set of request headers | nothing |
+| `loop` | the worker's event loop was busy running other requests' Python | see below |
+| `handler` | the application | the application |
+| `body` | a large or slowly produced body, or a client slower than the worker | the application, or nothing |
+
+`loop` high while `queue` is near zero is the mark of ASGI workers
+whose event loops are busy with Python. The edge gives an ASGI worker
+as many requests at once as its event loop's concurrency allows, far
+more than it has threads, so the requests it cannot run yet wait on
+the worker's event loop and not at the edge. Lowering the group's
+[`concurrency`](asgi.md#one-event-loop-per-worker) moves that wait
+to the edge, where it is the `queue` phase, shared across the workers
+and what the [autoscaler](scaling.md) reads; more processes shorten it.
+
 ## Saturation for an autoscaler
 
 CPU is a poor signal to scale a Python web application on: one whose
@@ -167,7 +301,8 @@ open WebSocket, counted in its own gauge, and its lifetime goes into
 never stretch the request percentiles or the [rollout](rollouts.md)
 gates.
 
-The request histogram's buckets run from 1ms to 10s. Counters start from zero when
+The buckets of `muru_request_duration_seconds` run from 1ms to 10s, and
+those of `muru_request_phase_seconds` from 10µs to 10s. Counters start from zero when
 an edge process starts, so a daemon restart keeps them and an edge
 replacement resets them, which `rate()` takes in its stride. A release
 that has drained and stopped keeps its counters for as long as the edge

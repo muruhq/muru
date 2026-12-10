@@ -100,6 +100,7 @@ message RequestHead {
   string request_encoding = 33;     // section 4.6: the content coding the edge decodes the body from, gzip, zstd or br, whose Content-Encoding it removed; none when empty
   optional uint64 received_length = 34; // the Content-Length the client declared for a body the edge decodes, which the headers no longer carry
   Rewritten rewritten = 35;         // section 4.23: a client's request a rewrite rule sent to this path; none otherwise and on a request the edge made
+  uint64 dispatched_mono_ns = 36;   // section 5.3: the edge's reading of CLOCK_MONOTONIC, in nanoseconds, as it writes the head; 0 when it gives none
 }
 
 // A client's own request that a rewrite rule sent to another path
@@ -214,6 +215,16 @@ message ResponseHead {
   double imports_ms = 5;            // a recorded request's first-time module loads before the head, the outermost summed, for Server-Timing (issue 738)
   double import_wait_ms = 6;        // its waits before the head on modules other threads were loading, summed, for Server-Timing (issue 787)
   PathHint path_hint = 7;           // section 4.9: the response named a file by path, opened by the worker; none otherwise
+  // Section 5.3: where the worker's part of the request went before the
+  // head, each stretch in microseconds, in order. A field is absent when
+  // the stretch did not happen, or its clocks could not be compared.
+  optional uint64 transit_us = 8;   // from the edge writing the request head to the worker decoding it
+  optional uint64 pickup_us = 9;    // from there to a thread starting the request
+  optional uint64 gil_us = 10;      // that thread's wait for the GIL
+  optional uint64 prepare_us = 11;  // building the environ or scope, until the application is called or scheduled
+  optional uint64 loop_us = 12;     // ASGI: from the task being scheduled to it running on the event loop
+  optional uint64 handler_us = 13;  // the application, until it produced the response head
+  uint64 head_sent_mono_ns = 14;    // the worker's reading of CLOCK_MONOTONIC, in nanoseconds, when the head was produced; 0 when it gives none
 }
 
 // Payload of an END frame: the end of a body in one direction.

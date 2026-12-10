@@ -133,6 +133,8 @@ pub struct Channel {
     /// What the worker sees of the request for its record, when the edge
     /// asked for one (section 11.7).
     trace: Option<Arc<crate::record::Trace>>,
+    /// Where the request's time goes before its head (section 5.3).
+    timing: Option<Arc<crate::timing::Timing>>,
 }
 
 impl Channel {
@@ -147,7 +149,7 @@ impl Channel {
         request: u64,
         runtime: tokio::runtime::Handle,
     ) -> Self {
-        let trace = head.record.then(|| shared.request_trace(request)).flatten();
+        let (trace, timing) = shared.request_marks(request);
 
         Self {
             inbox: Mutex::new(Inbox {
@@ -177,6 +179,7 @@ impl Channel {
             timed_out: AtomicBool::new(false),
             cancelled: Arc::new(AtomicBool::new(false)),
             trace,
+            timing,
         }
     }
 
@@ -488,6 +491,17 @@ impl Channel {
     /// the items went straight through, or when the request is already over
     /// and the output is dropped.
     fn enqueue(&self, py: Python<'_>, items: Vec<Outgoing>) -> PyResult<Option<Py<PyAny>>> {
+        // Section 5.3: the application's time before its head ends as it
+        // sends the head, and not when the link's task takes it.
+
+        if let Some(timing) = &self.timing
+            && items
+                .iter()
+                .any(|item| matches!(item, Outgoing::Head { .. }))
+        {
+            timing.head();
+        }
+
         let mut items = items.into_iter();
 
         while let Some(item) = items.next() {
@@ -863,6 +877,14 @@ impl Channel {
         }
 
         Ok(future.unbind())
+    }
+
+    /// The request's task runs on the event loop for the first time
+    /// (section 5.3): its wait for the loop is over.
+    fn running(&self) {
+        if let Some(timing) = &self.timing {
+            timing.running();
+        }
     }
 
     /// Take one response message. Returns None when it was queued, or a
@@ -1669,6 +1691,7 @@ pub fn start(
     trace: Option<&crate::record::Trace>,
 ) -> Result<Py<Channel>, String> {
     let ready = std::time::Instant::now();
+    let ready_mono_ns = muru_proto::clock::monotonic_ns();
 
     Python::attach(|py| {
         let waited = ready.elapsed();
@@ -1688,6 +1711,16 @@ pub fn start(
             tokio::runtime::Handle::current(),
         );
         channel.gil_waited(waited);
+
+        // Section 5.3: this thread started the request, then waited for
+        // the GIL.
+
+        let timing = channel.timing.clone();
+
+        if let Some(timing) = &timing {
+            timing.picked_up(ready_mono_ns, waited);
+        }
+
         let channel = Bound::new(py, channel).map_err(|error| error.to_string())?;
         shared.request_channel(request, channel.clone().unbind());
         let scope = build_scope(py, head, uploads).map_err(|error| error.to_string())?;
@@ -1698,6 +1731,13 @@ pub fn start(
         if head.scope == pb::Scope::Http as i32 {
             add_handoff(py, &scope, shared, head, uploads, &channel, request, offer)
                 .map_err(|error| error.to_string())?;
+        }
+
+        // The scope is built; from here the request waits for the event
+        // loop to run its task.
+
+        if let Some(timing) = &timing {
+            timing.called();
         }
 
         asgi.event_loop

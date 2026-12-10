@@ -580,6 +580,99 @@ impl Default for Config {
     }
 }
 
+/// Where a request's time went, phase by phase (section 11.1): the
+/// stretches the edge timed itself, and those the worker reported on its
+/// response head (section 5.3). A phase is none where it does not apply,
+/// as the event loop's for WSGI, where the request did not reach it, as
+/// the worker's for a response the edge made itself, or where the two
+/// processes' clocks could not be compared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phases {
+    /// Routing and selection at the edge, from the request's arrival to
+    /// the start of its wait for a worker slot.
+    pub edge: Option<Duration>,
+    /// The request head crossing to the worker.
+    pub transit: Option<Duration>,
+    /// Waiting for a thread of the worker to start the request.
+    pub pickup: Option<Duration>,
+    /// That thread waiting for the GIL.
+    pub gil: Option<Duration>,
+    /// Building the environ or scope.
+    pub prepare: Option<Duration>,
+    /// ASGI: waiting for the event loop to run the request's task.
+    pub event_loop: Option<Duration>,
+    /// The application, until it produced the response head.
+    pub handler: Option<Duration>,
+    /// The response head crossing back to the edge.
+    pub returning: Option<Duration>,
+    /// From the response head reaching the edge to the request's end.
+    pub body: Option<Duration>,
+}
+
+impl Phases {
+    /// The names the phases are exported and logged under, in the order
+    /// a request goes through them.
+    pub const NAMES: [&'static str; 9] = [
+        "edge", "transit", "pickup", "gil", "prepare", "loop", "handler", "return", "body",
+    ];
+
+    /// Each phase with its name, in the order of `NAMES`.
+    pub fn named(&self) -> [(&'static str, Option<Duration>); 9] {
+        [
+            ("edge", self.edge),
+            ("transit", self.transit),
+            ("pickup", self.pickup),
+            ("gil", self.gil),
+            ("prepare", self.prepare),
+            ("loop", self.event_loop),
+            ("handler", self.handler),
+            ("return", self.returning),
+            ("body", self.body),
+        ]
+    }
+
+    /// Take the worker's stretches from its response head, and the
+    /// head's crossing from the worker's reading of the monotonic clock
+    /// as it produced the head and the edge's, `received_mono_ns`, as it
+    /// decoded it.
+    pub fn take_worker(
+        &mut self,
+        head: &muru_proto::worker::v1::ResponseHead,
+        received_mono_ns: u64,
+    ) {
+        let micros = |stretch: Option<u64>| stretch.map(Duration::from_micros);
+
+        self.transit = micros(head.transit_us);
+        self.pickup = micros(head.pickup_us);
+        self.gil = micros(head.gil_us);
+        self.prepare = micros(head.prepare_us);
+        self.event_loop = micros(head.loop_us);
+        self.handler = micros(head.handler_us);
+        self.returning = muru_proto::clock::crossing(head.head_sent_mono_ns, received_mono_ns);
+    }
+
+    /// The worker's stretches, from the request head leaving the edge to
+    /// the response head reaching it, summed: what the `application`
+    /// time of the request is made of. None when the worker reported
+    /// none.
+    pub fn in_worker(&self) -> Option<Duration> {
+        let stretches = [
+            self.transit,
+            self.pickup,
+            self.gil,
+            self.prepare,
+            self.event_loop,
+            self.handler,
+            self.returning,
+        ];
+
+        stretches
+            .iter()
+            .any(Option::is_some)
+            .then(|| stretches.iter().flatten().sum())
+    }
+}
+
 /// One request, as logged.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -636,6 +729,8 @@ pub struct Record {
     pub application: Duration,
     /// Time from arrival until the response was complete.
     pub total: Duration,
+    /// Where the time went, phase by phase.
+    pub phases: Phases,
     /// The targets the request was redirected to internally (section
     /// 4.10), in order; empty when it was served where it arrived.
     pub redirects: Vec<String>,
@@ -2009,6 +2104,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_workers_stretches_cross_the_link_on_its_response_head() {
+        use muru_proto::worker::v1 as worker;
+        use prost::Message as _;
+
+        // What the worker writes, and what the edge reads of it.
+
+        let written = worker::ResponseHead {
+            status: 200,
+            transit_us: Some(21),
+            pickup_us: Some(34),
+            gil_us: Some(0),
+            prepare_us: Some(12),
+            loop_us: None,
+            handler_us: Some(50_000),
+            head_sent_mono_ns: 5_000_000,
+            ..Default::default()
+        };
+        let head = worker::ResponseHead::decode(written.encode_to_vec().as_slice())
+            .expect("the head decodes");
+        assert_eq!(head, written);
+
+        let mut phases = Phases::default();
+        phases.take_worker(&head, 5_040_000);
+
+        assert_eq!(phases.transit, Some(Duration::from_micros(21)));
+        assert_eq!(phases.pickup, Some(Duration::from_micros(34)));
+        assert_eq!(phases.gil, Some(Duration::ZERO));
+        assert_eq!(phases.prepare, Some(Duration::from_micros(12)));
+        assert_eq!(phases.event_loop, None);
+        assert_eq!(phases.handler, Some(Duration::from_millis(50)));
+        assert_eq!(phases.returning, Some(Duration::from_micros(40)));
+        assert_eq!(
+            phases.in_worker(),
+            Some(Duration::from_micros(21 + 34 + 12 + 50_000 + 40))
+        );
+
+        // The request head's own reading round-trips too.
+
+        let request = worker::RequestHead {
+            dispatched_mono_ns: 4_900_000,
+            ..Default::default()
+        };
+        let read = worker::RequestHead::decode(request.encode_to_vec().as_slice())
+            .expect("the head decodes");
+        assert_eq!(read.dispatched_mono_ns, 4_900_000);
+    }
+
+    #[test]
+    fn a_head_from_a_clock_that_reads_later_than_the_edges_has_no_return() {
+        use muru_proto::worker::v1 as worker;
+
+        // The worker's reading is after the edge's: not the same clock,
+        // as for a worker in a time namespace of its own.
+
+        let head = worker::ResponseHead {
+            handler_us: Some(100),
+            head_sent_mono_ns: 9_000_000,
+            ..Default::default()
+        };
+        let mut phases = Phases::default();
+        phases.take_worker(&head, 5_000_000);
+
+        assert_eq!(phases.returning, None);
+        assert_eq!(phases.handler, Some(Duration::from_micros(100)));
+
+        // A worker from before the stretches says nothing of them.
+
+        let mut phases = Phases::default();
+        phases.take_worker(&worker::ResponseHead::default(), 5_000_000);
+        assert_eq!(phases, Phases::default());
+        assert_eq!(phases.in_worker(), None);
+    }
+
+    #[test]
     fn per_second_counters_sum_over_the_last_minute() {
         let log = AccessLog::new(Config {
             destination: Destination::Off,
@@ -2091,6 +2260,7 @@ mod tests {
             queue: Duration::ZERO,
             application: Duration::ZERO,
             total,
+            phases: Phases::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),

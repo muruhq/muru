@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::Record;
+use crate::access::{Phases, Record};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -115,6 +115,11 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_request_duration_seconds",
         kind: Kind::Histogram,
         help: "Time a request spent waiting for a worker (queue), in the application, and in total.",
+    },
+    Family {
+        name: "muru_request_phase_seconds",
+        kind: Kind::Histogram,
+        help: "Where a request's time went, phase by phase from the edge to the application and back, with buckets from 10 microseconds.",
     },
     Family {
         name: "muru_request_bytes_total",
@@ -476,6 +481,32 @@ const BUCKETS: [(f64, &str); 13] = [
     (10.0, "10"),
 ];
 
+/// The buckets of the histograms of a request's phases, in seconds, with
+/// their `le` labels: those of `BUCKETS` with six below a millisecond
+/// before them, since the time the edge and the link take of a request
+/// is tens of microseconds.
+const FINE_BUCKETS: [(f64, &str); 19] = [
+    (0.00001, "0.00001"),
+    (0.000025, "0.000025"),
+    (0.00005, "0.00005"),
+    (0.0001, "0.0001"),
+    (0.00025, "0.00025"),
+    (0.0005, "0.0005"),
+    (0.001, "0.001"),
+    (0.0025, "0.0025"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+];
+
 /// The largest bound of the request duration histograms, in seconds:
 /// a percentile past it reads as over it.
 pub const LARGEST_BUCKET_SECONDS: f64 = BUCKETS[BUCKETS.len() - 1].0;
@@ -643,10 +674,33 @@ struct Durations {
     total: Histogram,
 }
 
+/// A group's histograms of its requests' phases (section 11.1), one for
+/// each name of `Phases::NAMES`, in that order.
+#[derive(Debug, Clone)]
+struct PhaseTimes([Histogram; Phases::NAMES.len()]);
+
+impl Default for PhaseTimes {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Histogram::with(&FINE_BUCKETS)))
+    }
+}
+
+impl PhaseTimes {
+    fn observe(&mut self, phases: &Phases) {
+        for (histogram, (_, time)) in self.0.iter_mut().zip(phases.named()) {
+            if let Some(time) = time {
+                histogram.observe(time);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     requests: BTreeMap<RequestKey, u64>,
     durations: BTreeMap<DurationKey, Durations>,
+    /// Where the requests' time went, by group.
+    phases: BTreeMap<DurationKey, PhaseTimes>,
     /// Requests sent to a second worker (section 4.8), by group.
     retries: BTreeMap<DurationKey, u64>,
     in_flight: BTreeMap<ReleaseKey, i64>,
@@ -774,6 +828,14 @@ impl Metrics {
             worker.1.observe(record.total);
         }
 
+        if record.phases != Phases::default() {
+            inner
+                .phases
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.phases);
+        }
+
         let durations = inner.durations.entry(by_group).or_default();
         durations.total.observe(record.total);
 
@@ -887,6 +949,21 @@ impl Metrics {
                 let mut labels = key.labels();
                 labels.push(("phase".to_owned(), phase.to_owned()));
                 histogram.samples("muru_request_duration_seconds", &labels, &mut samples);
+            }
+        }
+
+        for (key, phases) in &inner.phases {
+            for (phase, histogram) in Phases::NAMES.iter().zip(&phases.0) {
+                // A phase no request of the group has had, as the event
+                // loop's for a WSGI group, has no series.
+
+                if histogram.count == 0 {
+                    continue;
+                }
+
+                let mut labels = key.labels();
+                labels.push(("phase".to_owned(), (*phase).to_owned()));
+                histogram.samples("muru_request_phase_seconds", &labels, &mut samples);
             }
         }
 
@@ -1544,6 +1621,7 @@ mod tests {
             queue: Duration::from_millis(1),
             application: Duration::from_millis(total_ms / 2),
             total: Duration::from_millis(total_ms),
+            phases: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),
@@ -1552,6 +1630,71 @@ mod tests {
             connection: String::new(),
             connection_requests: 1,
         }
+    }
+
+    #[test]
+    fn a_requests_phases_are_observed_in_buckets_from_ten_microseconds() {
+        let metrics = Metrics::default();
+        let mut served = record(200, "", Some(0), 60);
+        served.phases = Phases {
+            edge: Some(Duration::from_micros(8)),
+            transit: Some(Duration::from_micros(20)),
+            pickup: Some(Duration::from_micros(40)),
+            gil: Some(Duration::ZERO),
+            prepare: Some(Duration::from_micros(15)),
+            event_loop: None,
+            handler: Some(Duration::from_millis(50)),
+            returning: Some(Duration::from_micros(30)),
+            body: Some(Duration::from_micros(200)),
+        };
+        metrics.observe(&served);
+
+        // A response the edge made has no phases, and adds no series.
+
+        metrics.observe(&record(404, "not_found", None, 1));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        assert!(
+            text.contains("# TYPE muru_request_phase_seconds histogram\n"),
+            "{text}"
+        );
+
+        for (phase, le, count) in [
+            ("edge", "0.00001", 1),
+            ("transit", "0.00001", 0),
+            ("transit", "0.000025", 1),
+            ("pickup", "0.00005", 1),
+            ("handler", "0.025", 0),
+            ("handler", "0.05", 1),
+            ("return", "0.00005", 1),
+            ("body", "0.00025", 1),
+        ] {
+            let line = format!(
+                "muru_request_phase_seconds_bucket{{{labels},phase=\"{phase}\",le=\"{le}\"}} {count}\n"
+            );
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // A WSGI request has no wait for an event loop: no series.
+
+        assert!(!text.contains("phase=\"loop\""), "{text}");
+        assert!(
+            text.contains(&format!(
+                "muru_request_phase_seconds_count{{{labels},phase=\"handler\"}} 1\n"
+            )),
+            "{text}"
+        );
+
+        // The three phases of the older family are as they were.
+
+        assert!(
+            text.contains(&format!(
+                "muru_request_duration_seconds_count{{{labels},phase=\"total\"}} 2\n"
+            )),
+            "{text}"
+        );
     }
 
     #[test]

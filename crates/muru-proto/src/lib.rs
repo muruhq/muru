@@ -10,6 +10,7 @@
 //! daemon (section 10.6 and appendix B).
 
 pub mod buffers;
+pub mod clock;
 pub mod descriptors;
 pub mod frame;
 

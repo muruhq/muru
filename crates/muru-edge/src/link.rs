@@ -1671,6 +1671,13 @@ pub(crate) struct Recording {
     silent: bool,
     pub(crate) record: Record,
     started: Instant,
+    /// Where the request's time at the edge before its wait for a worker
+    /// is counted from (section 11.1): the client's request's arrival,
+    /// or for a request the edge made or sent on, when this hop began.
+    entered: Instant,
+    /// How far into the request its response head arrived, once it has,
+    /// from when the rest is the `body` phase.
+    head_at: Option<Duration>,
     /// Counted as in flight, and listed, until the recording is dropped
     /// (section 11.7).
     pub(crate) in_flight: crate::access::InFlight,
@@ -1753,6 +1760,7 @@ impl Recording {
             queue: Duration::ZERO,
             application: Duration::ZERO,
             total: Duration::ZERO,
+            phases: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
                 .rewritten
@@ -1766,12 +1774,17 @@ impl Recording {
             connection_requests: context.connection_request,
         };
 
+        let started = Instant::now();
+        let first_hop = context.handler.is_none() && context.hops.is_empty();
+
         Self {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
             record,
-            started: Instant::now(),
+            started,
+            entered: if first_hop { context.arrived } else { started },
+            head_at: None,
             received: Arc::clone(&context.received),
             noted: context.noted.clone(),
         }
@@ -1790,6 +1803,7 @@ impl Recording {
         import_wait: Duration,
     ) {
         self.record.application = application;
+        self.head_at = Some(self.started.elapsed());
 
         if let Some(noted) = &self.noted
             && !self.silent
@@ -1800,6 +1814,15 @@ impl Recording {
                 imports,
                 import_wait,
             });
+        }
+    }
+
+    /// The request starts its wait for a worker slot at `queued`: its
+    /// time at the edge until then is the `edge` phase, taken the first
+    /// time, since a request sent again waits again.
+    fn queued(&mut self, queued: Instant) {
+        if self.record.phases.edge.is_none() {
+            self.record.phases.edge = Some(queued.saturating_duration_since(self.entered));
         }
     }
 
@@ -1841,6 +1864,9 @@ impl Recording {
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;
         self.record.total = self.started.elapsed();
+        self.record.phases.body = self
+            .head_at
+            .map(|head_at| self.record.total.saturating_sub(head_at));
         self.take_received();
 
         // Section 4.12: an error page sub-request counts in the metrics
@@ -2394,6 +2420,7 @@ async fn handle_inner(
     let (back, mut reader, response, upgrading, dispatched, held) = 'send: loop {
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
+            recording.queued(queued);
 
             let acquired = tokio::time::timeout(
                 queue_timeout,
@@ -2494,6 +2521,12 @@ async fn handle_inner(
                     Bytes::is_empty,
                 );
             let frame_flags = if end { flag::END } else { 0 };
+
+            // Section 5.3: the head says when it was written, by the
+            // clock the worker reads too, which is how the worker tells
+            // how long the head took to reach it.
+
+            head.dispatched_mono_ns = muru_proto::clock::monotonic_ns();
 
             // Section 5.7: stored uploads go with the request head, attached
             // to its first bytes.
@@ -2766,6 +2799,7 @@ async fn handle_inner(
     let upgrade = upgrade.filter(|_| upgrading);
 
     let response_end = response.is_end();
+    let received_mono_ns = muru_proto::clock::monotonic_ns();
     let Ok(head) = pb::ResponseHead::decode(response.payload) else {
         back.give_reader(None);
         return failing.worker_crashed("The worker sent an invalid response head.");
@@ -2773,6 +2807,10 @@ async fn handle_inner(
     let mut recording = failing.recording.lock().expect("recording poisoned").take();
 
     if let Some(recording) = recording.as_mut() {
+        // Section 5.3: the head says where the worker's part of the
+        // request went, and when it was produced.
+
+        recording.record.phases.take_worker(&head, received_mono_ns);
         recording.head_arrived(
             dispatched.elapsed(),
             Duration::from_secs_f64(head.imports_ms.max(0.0) / 1000.0),

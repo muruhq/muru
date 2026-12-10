@@ -176,6 +176,8 @@ pub struct StartResponse {
     /// What the worker sees of the request, when the edge asked for a
     /// record of it (section 11.7).
     trace: Option<Arc<crate::record::Trace>>,
+    /// Where the request's time goes before its head (section 5.3).
+    timing: Option<Arc<crate::timing::Timing>>,
 }
 
 impl StartResponse {
@@ -185,6 +187,8 @@ impl StartResponse {
         request: u64,
         interrupt: Arc<Interrupt>,
     ) -> Self {
+        let (trace, timing) = shared.request_marks(request);
+
         Self {
             state: Mutex::new(HeadState {
                 status: None,
@@ -193,7 +197,8 @@ impl StartResponse {
                 handed_off: false,
             }),
             sink: Sink { tx, interrupt },
-            trace: shared.request_trace(request),
+            trace,
+            timing,
             shared,
             request,
         }
@@ -234,6 +239,14 @@ impl StartResponse {
 
         if flush == pb::FlushPolicy::Immediate {
             self.shared.request_exempt(self.request);
+        }
+
+        // Section 5.3: the application's time before its head ends here,
+        // where PEP 3333 has the head go, and not when the link's task
+        // takes it.
+
+        if let Some(timing) = &self.timing {
+            timing.head();
         }
 
         if self.sink.send(
@@ -1136,6 +1149,13 @@ pub fn run(
     let finished = tx.clone();
     let bridge_tx = tx.clone();
     let started = StartResponse::new(tx, Arc::clone(shared), request, Arc::clone(&interrupt));
+    let pickup = crate::pool::take_pickup();
+
+    // Section 5.3: the thread took the job, then waited for the GIL.
+
+    if let (Some(timing), Some(pickup)) = (&started.timing, pickup) {
+        timing.picked_up(pickup.ready_mono_ns, pickup.waited);
+    }
 
     if let Some(trace) = &started.trace {
         trace.thread(
@@ -1144,8 +1164,8 @@ pub fn run(
                 .unwrap_or("application thread"),
         );
 
-        if let Some((ready, waited)) = crate::pool::take_pickup() {
-            trace.picked_up(ready, waited);
+        if let Some(pickup) = pickup {
+            trace.picked_up(pickup.ready, pickup.waited);
         }
     }
 
@@ -1311,6 +1331,14 @@ fn run_app<'py>(
         })?
         .bind(py)
         .call_method1(intern!(py, "set"), (&head.request_id,))?;
+
+    // Section 5.3: the environ is built, and the application's time
+    // starts.
+
+    if let Some(timing) = &start_response.get().timing {
+        timing.called();
+    }
+
     let result = app.bind(py).call1((environ, start_response))?;
 
     // After a handoff the iterable is closed without being read; a list

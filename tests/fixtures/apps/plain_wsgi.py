@@ -187,6 +187,18 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "5")])
         return [b"slept"]
 
+    if path == "/spin":
+        # Runs Python without a pause for the time, holding the GIL where
+        # there is one, as a handler that computes does.
+
+        until = time.monotonic() + float(query.get("seconds", "0.1"))
+
+        while time.monotonic() < until:
+            pass
+
+        start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "4")])
+        return [b"spun"]
+
     if path == "/spawn":
         # A child that outlives the request, for the subreaper scenarios:
         # its pid goes to the file the query names, then the request runs

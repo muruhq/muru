@@ -184,6 +184,9 @@ pub struct RequestInfo {
     /// What the worker sees of the request, when the edge asked for a
     /// record of it (section 11.7).
     pub trace: Option<Arc<crate::record::Trace>>,
+    /// Where the request's time goes before its response head (section
+    /// 5.3), which every response head reports.
+    pub timing: Arc<crate::timing::Timing>,
 }
 
 /// Which of a condemned worker's requests to give up.
@@ -734,13 +737,15 @@ impl Shared {
         }
     }
 
-    /// Count a request as started, returning its id for when it finishes
-    /// and the interrupt its bridge waits race against. Called on the
-    /// link runtime.
+    /// Count a request as started, returning its id for when it finishes,
+    /// the interrupt its bridge waits race against, and its timing, whose
+    /// first mark is this moment. Called on the link runtime, as soon as
+    /// the request head is decoded.
     pub fn request_started(
         &self,
         head: &muru_proto::worker::v1::RequestHead,
-    ) -> (u64, Arc<Interrupt>) {
+    ) -> (u64, Arc<Interrupt>, Arc<crate::timing::Timing>) {
+        let timing = Arc::new(crate::timing::Timing::decoded(head.dispatched_mono_ns));
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         self.total.fetch_add(1, Ordering::Relaxed);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -778,9 +783,36 @@ impl Shared {
                     trace: head
                         .record
                         .then(|| Arc::new(crate::record::Trace::new(Instant::now(), "iterable"))),
+                    timing: Arc::clone(&timing),
                 },
             );
-        (id, interrupt)
+        (id, interrupt, timing)
+    }
+
+    /// A request's timing (section 5.3); none once it has finished.
+    pub fn request_timing(&self, id: u64) -> Option<Arc<crate::timing::Timing>> {
+        self.active
+            .lock()
+            .expect("active requests poisoned")
+            .get(&id)
+            .map(|info| Arc::clone(&info.timing))
+    }
+
+    /// A request's record, when the edge asked for one, and its timing,
+    /// read together.
+    pub fn request_marks(
+        &self,
+        id: u64,
+    ) -> (
+        Option<Arc<crate::record::Trace>>,
+        Option<Arc<crate::timing::Timing>>,
+    ) {
+        let active = self.active.lock().expect("active requests poisoned");
+
+        match active.get(&id) {
+            Some(info) => (info.trace.clone(), Some(Arc::clone(&info.timing))),
+            None => (None, None),
+        }
     }
 
     /// What the worker sees of a request the edge asked for a record of
@@ -1654,15 +1686,29 @@ fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>) {
     });
 }
 
+/// When an application thread took its job, and its wait for the GIL
+/// then.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pickup {
+    /// When the job arrived.
+    pub ready: Instant,
+    /// The same moment by the monotonic clock the edge reads too
+    /// (section 5.3).
+    pub ready_mono_ns: u64,
+    /// How long the thread then waited for the GIL.
+    pub waited: Duration,
+}
+
 thread_local! {
     /// When this application thread took its job and how long it then
-    /// waited for the GIL, for the job's record (section 11.7).
-    static PICKUP: Cell<Option<(Instant, Duration)>> = const { Cell::new(None) };
+    /// waited for the GIL, for the job's timing (section 5.3) and its
+    /// record (section 11.7).
+    static PICKUP: Cell<Option<Pickup>> = const { Cell::new(None) };
 }
 
 /// When the calling application thread took its job, and its wait for
 /// the GIL then, once.
-pub(crate) fn take_pickup() -> Option<(Instant, Duration)> {
+pub(crate) fn take_pickup() -> Option<Pickup> {
     PICKUP.with(Cell::take)
 }
 
@@ -1674,16 +1720,23 @@ fn serve_jobs(py: Python<'_>, receiver: &Mutex<mpsc::Receiver<Job>>) {
         // From the job arriving to holding the GIL again is the thread's
         // GIL wait (section 7.3).
 
-        let (next, ready) = py.detach(|| {
+        let (next, ready, ready_mono_ns) = py.detach(|| {
             let next = receiver.lock().expect("pool receiver poisoned").recv();
-            (next, std::time::Instant::now())
+            (
+                next,
+                std::time::Instant::now(),
+                muru_proto::clock::monotonic_ns(),
+            )
         });
         let waited = ready.elapsed();
         crate::signals::GIL_WAIT.record(waited);
-
-        if crate::record::asked() {
-            PICKUP.with(|pickup| pickup.set(Some((ready, waited))));
-        }
+        PICKUP.with(|pickup| {
+            pickup.set(Some(Pickup {
+                ready,
+                ready_mono_ns,
+                waited,
+            }));
+        });
 
         match next {
             Ok(job) => run_in_context(py, job),
