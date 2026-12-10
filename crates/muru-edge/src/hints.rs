@@ -35,8 +35,10 @@ pub const WAIT_MS: f64 = 100.0;
 pub const LOOP_WAIT_SHARE: f64 = 0.25;
 
 /// The request's crossings between the edge and the worker, there and
-/// back, taking more than this in all, in milliseconds, are a hint.
-pub const LINK_MS: f64 = 1.0;
+/// back, taking more than this in all, in milliseconds, are a hint. A
+/// worker's first request, on a busy machine, crosses in a millisecond
+/// or two.
+pub const LINK_MS: f64 = 5.0;
 
 /// Garbage collections during the request taking this long in all, in
 /// milliseconds, are a hint...
@@ -877,13 +879,13 @@ mod tests {
                 found.return_ms = Some(back);
             })
         };
-        assert!(crossing(0.5, 0.5).is_empty());
-        let found = crossing(0.75, 0.5);
+        assert!(crossing(2.5, 2.5).is_empty());
+        let found = crossing(3.75, 2.5);
         assert_eq!(found.len(), 1);
         assert!(found[0][0].contains("slow to cross between the edge and its worker"));
         assert_eq!(
             found[0][2],
-            "0.8ms crossing to the worker, 0.5ms crossing back"
+            "3.8ms crossing to the worker, 2.5ms crossing back"
         );
 
         // The edge itself.
