@@ -882,6 +882,7 @@ mod tests {
                     loop_lag_p95_ms: wait.1,
                     departed: 0,
                     loop_waiting: None,
+                    contention: None,
                 },
             );
         }

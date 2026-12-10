@@ -45,6 +45,10 @@ pub struct Signals {
     /// workers' event loops, the loop phase (section 5.3); empty for a
     /// group whose requests wait for none.
     pub loop_buckets: Buckets,
+    /// The cumulative histogram of how late the edge's heartbeat woke
+    /// (section 11.1), which is the edge's and so the same for every
+    /// group.
+    pub edge_lag_buckets: Buckets,
     /// How long the youngest worker that serves has been ready.
     pub youngest: Option<Duration>,
 }
@@ -97,6 +101,23 @@ impl Signals {
         // Section 9.13: a detour's requests never scale a release.
 
         for sample in samples {
+            // The edge's own lag carries no labels: there is one edge.
+
+            if sample.name == "muru_edge_loop_lag_seconds_bucket" {
+                let bound = match label(sample, "le").as_deref() {
+                    Some("+Inf") => f64::INFINITY,
+                    Some(text) => text.parse().unwrap_or(f64::INFINITY),
+                    None => continue,
+                };
+
+                let entry = signals
+                    .edge_lag_buckets
+                    .entry(bound.to_bits())
+                    .or_insert((bound, 0.0));
+                entry.1 += sample.value;
+                continue;
+            }
+
             if label(sample, "app").as_deref() != Some(app)
                 || label(sample, "release").as_deref() != Some(release)
                 || label(sample, "group").as_deref() != Some(group)
@@ -199,6 +220,11 @@ pub struct WorkerSignals {
     /// 11.1); none without a quota. It is the cgroup's and so the same
     /// for every group, set by what reads the cgroup.
     pub throttled_share: Option<f64>,
+    /// The 95th percentile of how late the edge's heartbeat woke over
+    /// the scale-out window, in milliseconds (section 11.1); none
+    /// before it has woken twice. It is the edge's and so the same for
+    /// every group, set by the scaler from the edge's samples.
+    pub edge_lag_p95_ms: Option<f64>,
 }
 
 impl WorkerSignals {
@@ -289,6 +315,7 @@ impl WorkerSignals {
             gc_share: mean(&gc),
             gc_freed_per_young: (young.0 > 0).then(|| young.1 as f64 / young.0 as f64),
             throttled_share: None,
+            edge_lag_p95_ms: None,
         }
     }
 }
@@ -372,8 +399,8 @@ pub fn describe_cpu(share: f64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnosis {
     /// The bottleneck: cpu, gil, io, heavy, loop, backlog, handoff,
-    /// memory, gc, throttled, idle, none, or waiting before the workers'
-    /// first report.
+    /// memory, gc, throttled, edge, idle, none, or waiting before the
+    /// workers' first report.
     pub bottleneck: &'static str,
     /// The bottleneck in words.
     pub summary: &'static str,
@@ -393,6 +420,13 @@ const GC_CYCLES_FREED: f64 = 100.0;
 /// 1 to 2 ms up to three quarters of capacity, over 10 ms from nine
 /// tenths.
 pub const LOOP_BACKLOG_MS: f64 = 10.0;
+
+/// The edge's loop lag p95, in milliseconds, from which the edge is
+/// taken to be behind: the bucket above the 50 ms one, so a heartbeat
+/// in twenty woke more than 50 ms late, as an event loop is taken to
+/// be held from. A healthy edge reads a millisecond or two, tokio's
+/// timer granularity, and one on a busy machine some tens.
+pub const EDGE_BEHIND_MS: f64 = 100.0;
 
 /// The queue wait's p95, in milliseconds, up to which the edge's queue
 /// is taken to be empty: the lowest bound of its histogram.
@@ -531,6 +565,21 @@ pub fn diagnose(
         );
     }
 
+    // Issue 1297: an edge whose runtime wakes late times every request's
+    // phases late and passes requests and responses on late. It is
+    // named for a group that has work when nothing above accounts for
+    // the group by its own workers: a machine busy enough to make the
+    // edge a little late is one whose workers are busy, and what holds
+    // them is the more useful thing to say.
+
+    if working && signals.edge_lag_p95_ms.unwrap_or(0.0) >= EDGE_BEHIND_MS {
+        return diagnosis(
+            "edge",
+            "the edge is behind",
+            "more CPU for the edge; its own lateness is in every request's times meanwhile",
+        );
+    }
+
     if queued >= 100.0 && utilization < 0.5 {
         return diagnosis(
             "heavy",
@@ -666,6 +715,8 @@ pub struct Scaler {
     queue_wait_p95_ms: Option<f64>,
     loop_wait: VecDeque<(Instant, Buckets)>,
     loop_wait_p95_ms: Option<f64>,
+    edge_lag: VecDeque<(Instant, Buckets)>,
+    edge_lag_p95_ms: Option<f64>,
     decisions: (u64, u64),
     workers: WorkerSignals,
     memory_near_limit: bool,
@@ -744,6 +795,8 @@ impl Scaler {
             queue_wait_p95_ms: None,
             loop_wait: VecDeque::new(),
             loop_wait_p95_ms: None,
+            edge_lag: VecDeque::new(),
+            edge_lag_p95_ms: None,
             decisions: (0, 0),
             workers: WorkerSignals::default(),
             memory_near_limit: false,
@@ -887,7 +940,7 @@ impl Scaler {
             reaps: self.reaps(),
             suspended: self.suspended,
             decisions: self.decisions,
-            workers: self.workers.clone(),
+            workers: self.signals_with_the_edge(),
             diagnosis: self.diagnosis(),
         }
     }
@@ -952,9 +1005,18 @@ impl Scaler {
             utilization,
             self.queue_wait_p95_ms,
             self.loop_wait_p95_ms,
-            &self.workers,
+            &self.signals_with_the_edge(),
             self.memory_near_limit,
         )
+    }
+
+    /// What the workers last said of themselves, with what the scaler
+    /// reads of the edge itself beside it.
+    fn signals_with_the_edge(&self) -> WorkerSignals {
+        WorkerSignals {
+            edge_lag_p95_ms: self.edge_lag_p95_ms,
+            ..self.workers.clone()
+        }
     }
 
     /// Take one observation and decide; none means hold.
@@ -1179,6 +1241,7 @@ impl Scaler {
         let window = Duration::from_millis(self.spec.scale_out_window_ms);
         self.queue_wait_p95_ms = p95_over(&mut self.queue, now, window, &signals.queue_buckets);
         self.loop_wait_p95_ms = p95_over(&mut self.loop_wait, now, window, &signals.loop_buckets);
+        self.edge_lag_p95_ms = p95_over(&mut self.edge_lag, now, window, &signals.edge_lag_buckets);
     }
 
     /// Idle worker equivalents: the slots not wanted, over the slots a
@@ -2475,6 +2538,73 @@ mod tests {
             diagnose(0.3, Some(1.0), Some(10.0), &level, false).bottleneck,
             "backlog"
         );
+
+        // Issue 1297: an edge that wakes late is named for a group with
+        // work that its own workers do not account for, and not before
+        // a rule that does.
+
+        let quiet = WorkerSignals {
+            worker_cpu: Some(0.2),
+            cores: Some(0.2),
+            ..level.clone()
+        };
+        let behind = WorkerSignals {
+            edge_lag_p95_ms: Some(EDGE_BEHIND_MS),
+            ..quiet.clone()
+        };
+        let diagnosis = diagnose(0.3, Some(1.0), None, &behind, false);
+        assert_eq!(diagnosis.bottleneck, "edge");
+        assert_eq!(diagnosis.summary, "the edge is behind");
+        assert_eq!(
+            diagnose(0.3, Some(1.0), None, &quiet, false).bottleneck,
+            "none"
+        );
+        assert_eq!(diagnose(0.0, None, None, &behind, false).bottleneck, "idle");
+        assert_eq!(
+            diagnose(0.9, Some(1.0), None, &behind, false).bottleneck,
+            "io"
+        );
+
+        let under = WorkerSignals {
+            edge_lag_p95_ms: Some(50.0),
+            ..quiet.clone()
+        };
+        assert_eq!(
+            diagnose(0.3, Some(1.0), None, &under, false).bottleneck,
+            "none"
+        );
+
+        let on_time = WorkerSignals {
+            edge_lag_p95_ms: Some(5.0),
+            ..level.clone()
+        };
+        assert_eq!(
+            diagnose(0.3, Some(1.0), None, &on_time, false).bottleneck,
+            "cpu"
+        );
+
+        // The scaler reads the edge's lag from the edge's samples.
+
+        let lagging = |count: f64| {
+            let mut samples = at(count, 0.0);
+
+            for (le, share) in [("0.005", 0.5), ("0.1", 1.0), ("+Inf", 1.0)] {
+                samples.push(Sample::new(
+                    "muru_edge_loop_lag_seconds_bucket",
+                    &[("le", le)],
+                    count * share,
+                ));
+            }
+
+            Signals::from_samples(&samples, "shop", "r1", "default", 4, 100.0, None)
+        };
+        let mut late = Scaler::new(spare(), 4);
+        late.observe(now, lagging(10.0));
+        late.observe(now + Duration::from_secs(1), lagging(20.0));
+        late.set_workers(quiet.clone(), false);
+        let status = late.status(now + Duration::from_secs(1));
+        assert_eq!(status.workers.edge_lag_p95_ms, Some(100.0));
+        assert_eq!(status.diagnosis.bottleneck, "edge");
 
         // A group whose requests wait for no loop has no figure.
 

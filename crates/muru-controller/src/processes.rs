@@ -14,7 +14,7 @@
 //! from the per-second sampling of the edge's counters and the workers'
 //! reports.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -754,6 +754,28 @@ pub struct Header {
     /// A daemon's state directory, with the home directory as `~`;
     /// empty for a run or serve.
     pub state_dir: String,
+    /// What holds each worker group back, for those something does
+    /// (section 7.3).
+    pub diagnoses: Vec<pb::GroupDiagnosis>,
+}
+
+/// The diagnosis of a group as the process view carries it; none for a
+/// group nothing holds back: one that is idle, within capacity or
+/// waiting for its workers' first report.
+pub fn group_diagnosis(
+    app: &str,
+    release: &str,
+    group: &str,
+    diagnosis: &crate::scaling::Diagnosis,
+) -> Option<pb::GroupDiagnosis> {
+    (!matches!(diagnosis.bottleneck, "idle" | "none" | "waiting")).then(|| pb::GroupDiagnosis {
+        app: app.to_owned(),
+        release: release.to_owned(),
+        group: group.to_owned(),
+        bottleneck: diagnosis.bottleneck.to_owned(),
+        diagnosis: diagnosis.summary.to_owned(),
+        advice: diagnosis.advice.to_owned(),
+    })
 }
 
 /// The answer to ListProcesses: the known processes as a tree, narrowed
@@ -842,6 +864,7 @@ pub async fn snapshot(
         figures: Some(figures.instance),
         limits: header.limits,
         state_dir: header.state_dir,
+        diagnoses: header.diagnoses,
     }
 }
 
@@ -995,6 +1018,7 @@ fn tree(
                 }
 
                 own.loop_waiting = figures.waiting.get(&process.pid).copied();
+                own.contention = figures.contention.get(&process.pid).copied();
 
                 Some(own)
             }
@@ -1273,6 +1297,9 @@ pub struct Figures {
     /// The most requests each worker with an event loop had waiting for
     /// it between its last two reports (issue 1291), by pid.
     pub waiting: HashMap<u32, u32>,
+    /// What each worker's reports say of the last minute (issue 1297),
+    /// by pid.
+    pub contention: HashMap<u32, pb::Contention>,
     /// The workers whose requests of the last second each group's
     /// figures count, by socket, none for one whose socket is not known.
     pub counted: HashMap<(String, String, String), Vec<Option<String>>>,
@@ -1314,7 +1341,92 @@ struct LiveState {
     /// Each worker's socket by its key, as the last reading's gauges gave
     /// them.
     sockets: HashMap<WorkerKey, String>,
+    /// What each worker reported at each reading of the last minute, by
+    /// pid.
+    minute: HashMap<u32, VecDeque<(Instant, Reported)>>,
     figures: Figures,
+}
+
+/// How long a worker's reports are kept for its contention figures.
+const CONTENTION_WINDOW: Duration = Duration::from_secs(60);
+
+/// The shortest stretch of reports the figures are worked out over: a
+/// worker reports its signals every few seconds, so a shorter one may
+/// hold one report twice.
+const CONTENTION_AT_LEAST: Duration = Duration::from_secs(5);
+
+/// What a worker's report says of itself that grows, and its event
+/// loop's backlog.
+#[derive(Debug, Clone, Default)]
+struct Reported {
+    cpu_ms: Option<u64>,
+    gil_enabled: bool,
+    gil_wait_us: u64,
+    loop_lag: Vec<u64>,
+    gc_ns: u64,
+    loop_waiting: Option<u64>,
+    loop_waiting_max: Option<u64>,
+}
+
+impl Reported {
+    fn of(worker: &WorkerStatus) -> Self {
+        Self {
+            cpu_ms: worker.cpu_ms,
+            gil_enabled: worker.gil_enabled,
+            gil_wait_us: worker.gil_wait_us,
+            loop_lag: worker.loop_lag.clone(),
+            gc_ns: worker.gc.iter().map(|generation| generation.nanos).sum(),
+            loop_waiting: worker.loop_waiting,
+            loop_waiting_max: worker.loop_waiting_max,
+        }
+    }
+}
+
+/// A worker's contention over the readings kept of it: what grew from
+/// the oldest to the newest, over the time between them. None until
+/// they span long enough to hold two of its reports.
+fn contention(
+    kept: &VecDeque<(Instant, Reported)>,
+    p95_ms: impl Fn(&[u64]) -> Option<f64>,
+) -> Option<pb::Contention> {
+    let (from, oldest) = kept.front()?;
+    let (to, newest) = kept.back()?;
+    let elapsed = to.saturating_duration_since(*from);
+
+    if elapsed < CONTENTION_AT_LEAST {
+        return None;
+    }
+
+    let seconds = elapsed.as_secs_f64();
+    let has_loop = newest.loop_waiting.is_some() || newest.loop_lag.iter().any(|count| *count > 0);
+    let lag: Vec<u64> = newest
+        .loop_lag
+        .iter()
+        .enumerate()
+        .map(|(index, count)| {
+            count.saturating_sub(oldest.loop_lag.get(index).copied().unwrap_or(0))
+        })
+        .collect();
+
+    Some(pb::Contention {
+        gil_wait_share: newest
+            .gil_enabled
+            .then(|| newest.gil_wait_us.saturating_sub(oldest.gil_wait_us) as f64 / 1e6 / seconds),
+        loop_lag_p95_ms: has_loop.then(|| p95_ms(&lag)).flatten(),
+        loop_waiting: newest
+            .loop_waiting
+            .map(|waiting| u32::try_from(waiting).unwrap_or(u32::MAX)),
+        loop_waiting_max: kept
+            .iter()
+            .filter_map(|(_, reported)| reported.loop_waiting_max)
+            .max()
+            .map(|most| u32::try_from(most).unwrap_or(u32::MAX)),
+        gc_share: Some(newest.gc_ns.saturating_sub(oldest.gc_ns) as f64 / 1e9 / seconds),
+        cpu_share: newest
+            .cpu_ms
+            .zip(oldest.cpu_ms)
+            .map(|(now, then)| now.saturating_sub(then) as f64 / 1e3 / seconds),
+    })
 }
 
 impl Live {
@@ -1358,7 +1470,7 @@ impl Live {
             rates(&totals, &before, elapsed, &sockets, &mut figures);
         }
 
-        signals(&mut state, reports, &mut figures);
+        signals(&mut state, reports, &mut figures, now);
         state.figures = figures;
     }
 }
@@ -1581,6 +1693,7 @@ fn signals(
     state: &mut LiveState,
     reports: &[(String, String, Vec<WorkerStatus>)],
     figures: &mut Figures,
+    now: Instant,
 ) {
     let bounds = muru_proto::worker::v1::SIGNAL_BOUNDS_US;
     let as_buckets = |counts: &[u64]| -> BTreeMap<u64, (f64, f64)> {
@@ -1640,6 +1753,24 @@ fn signals(
 
             figures.signals.insert(worker.pid, *kept);
 
+            // Issue 1297: what the worker's reports say of the last
+            // minute.
+
+            let minute = state.minute.entry(worker.pid).or_default();
+            minute.push_back((now, Reported::of(worker)));
+
+            while minute
+                .front()
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > CONTENTION_WINDOW)
+            {
+                minute.pop_front();
+            }
+
+            if let Some(contention) = contention(minute, |lag| milliseconds(&as_buckets(lag), 0.95))
+            {
+                figures.contention.insert(worker.pid, contention);
+            }
+
             // Issue 1291: the requests waiting for its event loop, the
             // most since its report before, and a group's workers'
             // added up.
@@ -1677,6 +1808,7 @@ fn signals(
     }
 
     state.signals.retain(|pid, _| alive.contains(pid));
+    state.minute.retain(|pid, _| alive.contains(pid));
     state.signal_p95.retain(|pid, _| alive.contains(pid));
     state.group_p95.retain(|key, _| reporting.contains(key));
 
@@ -2287,5 +2419,65 @@ mod tests {
 
         let again = meter.percent(&found, now + Duration::from_millis(1010));
         assert_eq!(again.map(|percent| percent.round()), Some(50.0));
+    }
+}
+
+#[cfg(test)]
+mod contention_tests {
+    use super::*;
+
+    // Issue 1297: a worker's contention is what its reports say grew
+    // over the readings kept of it.
+
+    #[test]
+    fn a_workers_contention_is_what_grew_over_its_readings() {
+        let start = Instant::now();
+        let p95 = |lag: &[u64]| Some(lag.iter().sum::<u64>() as f64);
+        let threaded = |cpu_ms, gil_wait_us, gc_ns| Reported {
+            cpu_ms: Some(cpu_ms),
+            gil_enabled: true,
+            gil_wait_us,
+            gc_ns,
+            ..Reported::default()
+        };
+        let mut kept = VecDeque::from([(start, threaded(1_000, 500_000, 0))]);
+
+        // Too short a stretch may hold one report twice.
+
+        kept.push_back((start + Duration::from_secs(2), threaded(1_000, 500_000, 0)));
+        assert_eq!(contention(&kept, p95), None);
+
+        kept.push_back((
+            start + Duration::from_secs(10),
+            threaded(6_000, 3_000_000, 200_000_000),
+        ));
+        let figures = contention(&kept, p95).unwrap();
+        assert_eq!(figures.cpu_share, Some(0.5));
+        assert_eq!(figures.gil_wait_share, Some(0.25));
+        assert_eq!(figures.gc_share, Some(0.02));
+        assert_eq!(figures.loop_lag_p95_ms, None);
+        assert_eq!(figures.loop_waiting, None);
+        assert_eq!(figures.loop_waiting_max, None);
+
+        // A worker with an event loop and no GIL: its lag over the
+        // stretch, the requests waiting now and the most there were.
+
+        let looped = |lag: u64, waiting, most| Reported {
+            loop_lag: vec![0, lag],
+            loop_waiting: Some(waiting),
+            loop_waiting_max: Some(most),
+            ..Reported::default()
+        };
+        let kept = VecDeque::from([
+            (start, looped(4, 0, 3)),
+            (start + Duration::from_secs(5), looped(6, 9, 14)),
+            (start + Duration::from_secs(10), looped(11, 2, 5)),
+        ]);
+        let figures = contention(&kept, p95).unwrap();
+        assert_eq!(figures.gil_wait_share, None);
+        assert_eq!(figures.loop_lag_p95_ms, Some(7.0));
+        assert_eq!(figures.loop_waiting, Some(2));
+        assert_eq!(figures.loop_waiting_max, Some(14));
+        assert_eq!(figures.cpu_share, None);
     }
 }

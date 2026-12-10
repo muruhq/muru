@@ -117,6 +117,29 @@ def test_pages_show_the_node_its_releases_requests_events_and_logs(
         assert headers["content-type"].startswith("text/html")
         assert body
 
+    # Issue 1297: a recent request's row draws its phases as a bar, with
+    # a filter for the requests that mostly waited, and the overview has
+    # the last minute's requests by worker group.
+
+    assert 'id="waited-only"' in page
+    requests = fetch(port, "/fragment/node/requests")[2].decode()
+    assert '<tr class="request' in requests and '<i class="ph-handler"' in requests
+    assert re.search(r'<div class="phasebar" title="edge \d+\.\d\d ms, ', requests)
+
+    def latency() -> str:
+        overview = fetch(port, "/fragment/node/overview")[2].decode()
+        return overview.partition("<h3>Latency by group</h3>")[2].partition("</table>")[0]
+
+    # The table has what completed between its readings, one a second.
+
+    def a_request_is_counted() -> bool:
+        assert daemon.request("/catalogue").status == 200
+        return "<td>shop@r1 default</td>" in latency()
+
+    wait_for(a_request_is_counted)
+    assert latency().count("<tr>") == 2
+    assert re.search(r'<td class="num">\d+\.\d%</td></tr>', latency()), "the Muru share"
+
     assert fetch(port, "/static/htmx.min.js")[0] == 200
     assert fetch(port, "/missing")[0] == 404
     assert f"dashboard http://127.0.0.1:{port}/" in daemon.muructl("status").stdout
@@ -197,6 +220,25 @@ def test_worker_pages_show_status_stacks_tasks_and_memory(served: tuple[Daemon, 
     fragment = fetch(port, "/fragment/workers/status?release=shop@r1")[2].decode()
     assert fragment.count("<tr>") == 3
 
+    # Issue 1297: each worker's contention over the last minute, once
+    # its reports span a few seconds. A WSGI worker has no event loop,
+    # so its loop cells are empty.
+
+    def status_of(release: str) -> str:
+        return fetch(port, f"/fragment/workers/status?release={release}")[2].decode()
+
+    for column in (">GIL wait<", ">Loop lag<", ">Loop waiting<", ">GC<", ">CPU<"):
+        assert column in fragment, column
+
+    share = r"\d+(\.\d)?%"
+    gil = share if support.workers_have_a_gil() else ""
+    cells = (
+        rf'<td class="num[^"]*">{gil}</td><td class="num"></td><td class="num"></td>'
+        rf'<td class="num[^"]*">{share}</td><td class="num[^"]*">{share}</td>'
+    )
+    wait_for(lambda: len(re.findall(cells, status_of("shop@r1"))) == 2, timeout=30)
+    assert 'class="diagnosis' not in fragment, "nothing holds an idle group back"
+
     # One worker's page: its status, stacks, tasks, and memory when asked
     # for, which is recorded as muructl debug memory is.
 
@@ -225,6 +267,15 @@ def test_worker_pages_show_status_stacks_tasks_and_memory(served: tuple[Daemon, 
     ) == ("muru: release asgi@r1 is ready and held: not serving")
     tasks = fetch(port, "/fragment/workers/tasks?release=asgi@r1")[2].decode()
     assert "loop lag" in tasks
+
+    # An ASGI worker's event loop: its lag, and the requests waiting for
+    # it now and the most there were.
+
+    looped = (
+        r'<td class="num[^"]*">\d+\.\d ms</td><td class="num[^"]*">0 / 0</td>'
+        rf'<td class="num[^"]*">{share}</td><td class="num[^"]*">{share}</td>'
+    )
+    wait_for(lambda: re.search(looped, status_of("asgi@r1")) is not None, timeout=30)
 
     # The same answers as JSON, shaped as muructl debug --json prints them.
 

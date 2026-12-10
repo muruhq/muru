@@ -1675,7 +1675,14 @@ several groups has a row for each, and the host's row has the figures
 of a release with one, its GIL/LAG the workers' together. `--json`
 gives both figures, `gil_wait_p95_ms` and `loop_lag_p95_ms`, the
 `interface` that chooses between them, and the count as
-`loop_waiting`.
+`loop_waiting`. A worker's figures in `--json` also carry
+`contention`, what its own reports say of the last minute once they
+span five seconds: `gil_wait_share`, `loop_lag_p95_ms`, `loop_waiting`
+and `loop_waiting_max`, `gc_share` and `cpu_share`, each absent where
+it does not apply. And the answer has `diagnoses`, an entry for each
+worker group something holds back, with its `app`, `release`, `group`,
+`bottleneck`, `diagnosis` and `advice` as
+[`muructl scale status`](scaling.md#watching-and-overriding) gives them.
 
 A worker that exits within a second after it served, as one scaled in
 does, still counts in its host's or group's figures for that second,

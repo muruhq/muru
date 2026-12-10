@@ -665,6 +665,18 @@ message AccessRecord {
   uint64 application_us = 16;
   uint64 total_us = 17;
   string websocket_close = 18;          // on a WebSocket's closing record: by, code and outcome
+  optional uint64 edge_us = 19;         // its phases, each unset where it did not go through it
+  optional uint64 transit_us = 20;
+  optional uint64 pickup_us = 21;
+  optional uint64 gil_us = 22;
+  optional uint64 prepare_us = 23;
+  optional uint64 loop_us = 24;
+  optional uint64 handler_us = 25;
+  optional uint64 return_us = 26;
+  optional uint64 body_us = 27;
+  optional uint64 gil_wait_us = 28;     // what it waited for over its whole length
+  optional uint64 gc_pause_us = 29;
+  optional uint64 loop_held_us = 30;
 }
 
 // One worker pool's state.

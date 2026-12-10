@@ -59,6 +59,15 @@
   {% endfor %}
 </table>
 {% endif %}
+{% if !data.latency.is_empty() %}
+<h3>Latency by group</h3>
+<table>
+  <tr><th>Group</th><th class="num">Requests/s</th><th class="num">p95</th><th class="num" title="Mean time per request at the edge before it waits for a worker">Edge</th><th class="num" title="Mean wait for a worker's slot">Queue</th><th class="num" title="Mean wait for a thread of the worker">Pickup</th><th class="num" title="Mean wait of that thread for the GIL">GIL</th><th class="num" title="Mean wait for the event loop to run the request's task">Loop</th><th class="num" title="Mean time in the application until the response's head">Handler</th><th class="num" title="What Muru itself adds, as a share of the mean total: its time at the edge and crossing to the worker and back">Muru</th></tr>
+  {% for row in data.latency %}
+  <tr><td>{{ row.release }} {{ row.group }}</td><td class="num">{{ row.rate }}</td><td class="num">{{ row.p95 }}</td><td class="num">{{ row.edge }}</td><td class="num">{{ row.queue }}</td><td class="num">{{ row.pickup }}</td><td class="num">{{ row.gil }}</td><td class="num">{{ row.event_loop }}</td><td class="num">{{ row.handler }}</td><td class="num">{{ row.muru_share }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
 {% if !data.scaling.is_empty() %}
 <h3>Scaling</h3>
 <table>

@@ -537,8 +537,12 @@ pub enum Command {
     },
     /// The processes the daemon supervises (section 13.10).
     Processes {
-        /// Answered with them, the daemon first.
-        done: oneshot::Sender<Vec<crate::processes::Known>>,
+        /// Answered with them, the daemon first, and with what holds
+        /// each running group back.
+        done: oneshot::Sender<(
+            Vec<crate::processes::Known>,
+            Vec<muru_proto::admin::v1::GroupDiagnosis>,
+        )>,
     },
     /// The node's metrics as the Prometheus text exposition.
     Metrics {
@@ -1200,7 +1204,7 @@ pub async fn processes(
 ) -> Option<muru_proto::admin::v1::Processes> {
     let (done, answer) = oneshot::channel();
     commands.send(Command::Processes { done }).await.ok()?;
-    let known = answer.await.ok()?;
+    let (known, diagnoses) = answer.await.ok()?;
 
     let header = crate::processes::Header {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1208,6 +1212,7 @@ pub async fn processes(
         started_unix_ms: info.started_unix_ms,
         limits: info.cgroup_limits.lock().expect("limits poisoned").clone(),
         state_dir: crate::registry::home_shortened(&info.locations.state.path),
+        diagnoses,
     };
 
     Some(
@@ -2627,6 +2632,9 @@ struct Daemon {
     history: Arc<muru_dashboard::History>,
     /// Turns the edge's counters into those points.
     sampler: muru_dashboard::Sampler,
+    /// The last minute's requests by worker group, for the dashboard's
+    /// latency table.
+    latency: crate::dashboard::GroupLatency,
     running: HashMap<(String, String), Running>,
     /// Section 9.3: the counters each running rollout's current step
     /// started from, by application.
@@ -3280,6 +3288,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         budget_checked: BTreeSet::new(),
         history,
         sampler: muru_dashboard::Sampler::default(),
+        latency: crate::dashboard::GroupLatency::default(),
         running: HashMap::new(),
         rollout_runs: HashMap::new(),
         worker_faults: HashMap::new(),
@@ -5159,6 +5168,26 @@ impl Daemon {
                 total: format_duration(Duration::from_micros(record.total_us)),
                 queue: format_duration(Duration::from_micros(record.queue_us)),
                 application: format_duration(Duration::from_micros(record.application_us)),
+                bar: muru_dashboard::phasebar::bar(&muru_dashboard::phasebar::Times {
+                    total: Duration::from_micros(record.total_us),
+                    queue: Duration::from_micros(record.queue_us),
+                    application: Duration::from_micros(record.application_us),
+                    phases: [
+                        record.edge_us,
+                        record.transit_us,
+                        record.pickup_us,
+                        record.gil_us,
+                        record.prepare_us,
+                        record.loop_us,
+                        record.handler_us,
+                        record.return_us,
+                        record.body_us,
+                    ]
+                    .map(|micros| micros.map(Duration::from_micros)),
+                    gil_wait: record.gil_wait_us.map(Duration::from_micros),
+                    gc_pause: record.gc_pause_us.map(Duration::from_micros),
+                    loop_held: record.loop_held_us.map(Duration::from_micros),
+                }),
                 worker: if record.worker < 0 {
                     "-".to_owned()
                 } else {
@@ -5228,6 +5257,7 @@ impl Daemon {
                 .metrics
                 .map(|address| format!("http://{address}/metrics")),
             summary,
+            latency: self.latency.rows(),
             apps,
             hosts,
             routes,
@@ -9429,7 +9459,7 @@ impl Daemon {
                 let _ = done.send(self.dashboard_data().await);
             }
             Command::Processes { done } => {
-                let _ = done.send(self.processes());
+                let _ = done.send((self.processes(), self.diagnoses()));
             }
             Command::HostAttached { app, id, control } => {
                 if let Some(running) = self.running.get_mut(&(app, id)) {
@@ -17513,6 +17543,8 @@ impl Daemon {
             self.history.record(point);
         }
 
+        self.latency.observe(Instant::now(), samples);
+
         // Section 13.10: the live figures, from the same samples and what
         // each release's workers last reported.
 
@@ -17522,6 +17554,29 @@ impl Daemon {
             .map(|((app, id), running)| (app.clone(), id.clone(), running.status.clone()))
             .collect();
         self.info.process_figures.observe(samples, &reports);
+    }
+
+    /// What holds each running group back, for the process view (issue
+    /// 1297): the groups something does, by app, release and group.
+    fn diagnoses(&self) -> Vec<muru_proto::admin::v1::GroupDiagnosis> {
+        let mut diagnoses: Vec<_> = self
+            .running
+            .iter()
+            .flat_map(|((app, id), running)| {
+                running.scalers.iter().filter_map(move |group| {
+                    crate::processes::group_diagnosis(
+                        app,
+                        id,
+                        &group.name,
+                        &group.scaler.diagnosis(),
+                    )
+                })
+            })
+            .collect();
+
+        diagnoses
+            .sort_by(|a, b| (&a.app, &a.release, &a.group).cmp(&(&b.app, &b.release, &b.group)));
+        diagnoses
     }
 
     /// Section 13.10: the processes the daemon supervises, the daemon

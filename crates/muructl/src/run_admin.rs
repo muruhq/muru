@@ -414,6 +414,10 @@ pub struct RunProcesses {
     /// The groups' scaling under `muructl serve` (section 13.9), once it
     /// has started.
     pub scaling: std::sync::OnceLock<crate::serve_scaling::Shared>,
+    /// What reads the groups' signals for their diagnoses (issue 1297):
+    /// the scaling under serve, and in a development run the same with
+    /// every count fixed, which nothing acts on.
+    pub diagnosing: std::sync::OnceLock<crate::serve_scaling::Shared>,
     seen: Mutex<Seen>,
 }
 
@@ -452,6 +456,7 @@ impl RunProcesses {
             cpu: Arc::default(),
             limits,
             scaling: std::sync::OnceLock::new(),
+            diagnosing: std::sync::OnceLock::new(),
             seen: Mutex::default(),
         })
     }
@@ -496,6 +501,11 @@ impl RunProcesses {
             .expect("run processes poisoned")
             .status
             .clone()
+    }
+
+    /// The release the run serves now, as its metrics label it.
+    pub fn release(&self) -> String {
+        format!("r{}", self.release.load(Ordering::Relaxed))
     }
 
     /// What the workers last reported.
@@ -609,6 +619,11 @@ impl RunProcesses {
             started_unix_ms: self.started_unix_ms,
             limits: self.limits.lock().expect("limits report poisoned").clone(),
             state_dir: String::new(),
+            diagnoses: self
+                .diagnosing
+                .get()
+                .map(|scaling| scaling.lock().expect("scaling poisoned").diagnoses())
+                .unwrap_or_default(),
         };
 
         muru_controller::processes::snapshot(

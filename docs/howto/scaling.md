@@ -627,6 +627,7 @@ in the next release:
 | requests handed to WSGI wait for a thread | handoff wait p95 of 100 ms or more | more threads for the requests [handed over](handoff.md#from-asgi-to-wsgi), or a mount for the paths that are |
 | waiting for the workers' first report | 80% or more of the slots busy, before the workers have a CPU figure | |
 | I/O bound with exhausted slots | 80% or more of the slots busy, CPU lower | more threads per worker, or more concurrency |
+| the edge is behind | the edge's own loop lag p95 is 100 ms or more over the scale-out window, the group has work, and no row above accounts for it | more CPU for the edge; until then its lateness is in every request's times |
 | a few heavy requests | queue wait p95 of 100 ms or more with under half the slots busy | a worker group of their own for the slow paths |
 | idle | under 10% of the slots busy and no queue | |
 | within capacity | anything else | |

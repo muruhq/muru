@@ -16,7 +16,8 @@ over time, recent requests and the host's and workers' output, refreshed every t
 sign-in. The In flight tile counts requests not yet answered, as the
 `muru_requests_in_flight` metric does, with the WebSockets open in the
 tile beside it. The Muru and Waiting tiles and the charts of where the
-time went and of what requests waited for are
+time went and of what requests waited for, and the bar each recent
+request draws of its phases, are
 [described below](#where-the-time-went). The workers table shows each worker's busy slots of its
 slots as Threads and as Loop, whichever it has, since WSGI requests are
 held against its threads and ASGI requests against its event loop; an
@@ -131,6 +132,8 @@ for five minutes. `--print` prints it instead of opening it.
   and a host's or relay's to the logs below;
 - the [rollouts](rollouts.md) under way and the latest that ended, with
   the candidate's share and what each is doing or why it ended;
+- the last minute's requests of each worker group, as
+  [latency by group](#latency-by-group);
 - each running release's worker groups as the [autoscaler](scaling.md)
   sees them: workers, policy, the workers' CPU, GIL wait and event loop
   lag, the diagnosis with the tuning it suggests, and the last decision;
@@ -141,7 +144,8 @@ for five minutes. `--print` prints it instead of opening it.
   [where the time went](#where-the-time-went), of what requests waited
   for, and of the edge's own loop lag and CPU, over the last hour at
   one second or, with `?range=24h`, the last day at one minute;
-- recent requests across every release, the last fifty events (new ones
+- recent requests across every release, each with
+  [a bar of its phases](#recent-requests), the last fifty events (new ones
   arriving as they happen), and the tail of each serving release's log.
   Times are shown on your browser's local clock, with the full UTC time
   when you hover over one.
@@ -187,6 +191,33 @@ Three charts:
   as a share of one core on the right axis. When these rise, every
   other figure is inflated by the edge itself.
 
+### Recent requests
+
+Each recent request has its total time and, under Phases, a bar of
+where that time went: the request's phases side by side, each as wide
+as its share of the total, in the colours of the chart above. Hovering
+over the bar lists each phase in milliseconds, and after them what the
+request waited for over its whole length where it waited: for the GIL,
+for the event loop, and through garbage collections. A request no
+worker timed, as one the edge answered itself, has its queue and
+application times alone.
+
+"Only the requests that mostly waited", above the table, leaves the
+requests that spent over half of their total time waiting: in the
+queue, for a thread, for the GIL, for the event loop and through
+garbage collections. It stays set as the table refreshes.
+
+### Latency by group
+
+The node's page has a table of the last minute's requests, a row for
+each application, release and worker group that completed any:
+
+- requests per second and the 95th percentile total time;
+- the mean time per request in the `edge`, `queue`, `pickup`, `gil`,
+  `loop` and `handler` phases;
+- **Muru**, the share of the mean total that Muru itself added, as the
+  tile gives it for every request together.
+
 ### Looking into the workers
 
 Each running release on the page links to its workers, where the
@@ -197,6 +228,8 @@ dashboard shows what [`muructl debug`](debugging.md) shows:
   for how long, memory, whether the edge routes to it, and whether each
   is starting, ready, being debugged, being replaced or retiring,
   refreshed every two seconds;
+- each worker's contention over the last minute, in the same table,
+  [as below](#contention);
 - their stacks as `debug stacks` shows them: the Python stack of every
   thread with the request each is serving, threads showing the same
   stack across workers shown once, taken when the page opens and again
@@ -209,6 +242,33 @@ size, the garbage collector's counts, and the object types it holds most
 of. Counting the objects holds the interpreter while it runs, so the
 page takes it only on request, and it is recorded as a `debug.memory`
 event as the command is.
+
+#### Contention
+
+Five columns of the workers table say what held each worker up over
+the last minute, from what the worker reports of itself. They fill in
+once its reports span five seconds.
+
+| Column | What it is | Marked from |
+| --- | --- | --- |
+| GIL wait | seconds its threads waited for the GIL per second, as a percentage; over 100% with several threads waiting at once | 10% |
+| Loop lag | how late its event loop's heartbeat ran, the 95th percentile | 100 ms |
+| Loop waiting | [requests waiting on its event loop](scaling.md#requests-waiting-on-the-event-loop), now and the most there were, as `2 / 14` | a most of 10 |
+| GC | the share of its time spent in garbage collection | 10% |
+| CPU | its CPU time per second, as a share of one core | 80% |
+
+A cell is empty where the figure does not apply: the loop's columns
+for a worker with no event loop, and GIL wait on a build of Python
+without the GIL. A marked cell is at or over its column's threshold,
+which the column's heading gives when you hover over it.
+
+Above the table is a line for each of the release's worker groups that
+something holds back, with the
+[scaling diagnosis](scaling.md#watching-and-overriding) of it and the tuning
+it suggests: the workers busy, the GIL contended, requests waiting on
+the event loop, the edge behind, the CPU quota throttling, and the
+rest of that table. A group in a named group has its name in front.
+There is no line when nothing holds a group back.
 
 A page is at `workers?release=APP@RELEASE` and `worker?release=APP@RELEASE&worker=N`
 under the dashboard's address, `worker=GROUP/N` for a worker of a named

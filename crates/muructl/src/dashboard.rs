@@ -307,8 +307,25 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
             target: record.target.clone(),
             bytes: format_bytes(record.bytes),
             total: format_duration(record.total),
-            queue: format_duration(record.queue),
-            application: format_duration(record.application),
+            bar: muru_dashboard::phasebar::bar(&muru_dashboard::phasebar::Times {
+                total: record.total,
+                queue: record.queue,
+                application: record.application,
+                phases: [
+                    record.phases.edge,
+                    record.phases.transit,
+                    record.phases.pickup,
+                    record.phases.gil,
+                    record.phases.prepare,
+                    record.phases.event_loop,
+                    record.phases.handler,
+                    record.phases.returning,
+                    record.phases.body,
+                ],
+                gil_wait: record.waits.gil_wait,
+                gc_pause: record.waits.gc_pause,
+                loop_held: record.waits.loop_held,
+            }),
             worker: record
                 .worker
                 .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),

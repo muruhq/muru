@@ -295,6 +295,30 @@ impl Scaling {
         ))
     }
 
+    /// The release the samples to read are labelled with from now on: a
+    /// development run's changes with each reload.
+    pub fn released(&mut self, release: &str) {
+        if self.release != release {
+            release.clone_into(&mut self.release);
+        }
+    }
+
+    /// What holds each group back, for the process view (issue 1297):
+    /// the groups something does.
+    pub fn diagnoses(&self) -> Vec<muru_proto::admin::v1::GroupDiagnosis> {
+        self.groups
+            .iter()
+            .filter_map(|group| {
+                muru_controller::processes::group_diagnosis(
+                    &self.app,
+                    &self.release,
+                    &group.name,
+                    &group.scaler.diagnosis(),
+                )
+            })
+            .collect()
+    }
+
     /// Each group's state, for `muructl scale status`.
     pub fn status(&self) -> muru_proto::admin::v1::ScaleStatus {
         let now = Instant::now();

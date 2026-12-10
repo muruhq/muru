@@ -99,6 +99,14 @@ def test_fragments_and_assets(dashboard: tuple[support.Server, int]) -> None:
         assert headers["content-type"].startswith("text/html")
         assert body
 
+    # Issue 1297: a recent request's row draws its phases as a bar, and
+    # the page has the filter for the requests that mostly waited.
+
+    assert _server.get("/response/list").status == 200
+    requests = fetch(port, "/fragment/requests")[2].decode()
+    assert '<tr class="request' in requests and '<i class="ph-handler"' in requests
+    assert 'id="waited-only"' in fetch(port, "/")[2].decode()
+
     status, headers, body = fetch(port, "/static/htmx.min.js")
     assert status == 200
     assert headers["content-type"] == "text/javascript"

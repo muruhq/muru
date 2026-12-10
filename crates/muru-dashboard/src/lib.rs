@@ -13,6 +13,7 @@
 
 pub mod history;
 pub mod inspect;
+pub mod phasebar;
 pub mod processes;
 pub mod signin;
 
@@ -293,7 +294,7 @@ pub fn side_cell(side: &Option<SlotSide>) -> String {
 }
 
 /// One recent request, already formatted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RequestRow {
     /// When the request arrived, in full UTC; the page shows the viewer's
     /// local clock.
@@ -312,10 +313,8 @@ pub struct RequestRow {
     pub bytes: String,
     /// Total time, formatted.
     pub total: String,
-    /// Queue wait, formatted.
-    pub queue: String,
-    /// Application time, formatted.
-    pub application: String,
+    /// Where the time went, as a bar of its phases.
+    pub bar: phasebar::PhaseBar,
     /// The worker index, or a dash.
     pub worker: String,
     /// The request identifier.
@@ -394,6 +393,9 @@ pub struct NodeData {
     pub hosts: Vec<HostRow>,
     /// Routes.
     pub routes: Vec<RouteRow>,
+    /// Where the last minute's requests of each worker group spent their
+    /// time; the groups that completed any.
+    pub latency: Vec<LatencyRow>,
     /// Each running release's worker groups as the autoscaler sees them
     /// (sections 7.3 and 7.4).
     pub scaling: Vec<ScalingRow>,
@@ -467,6 +469,35 @@ pub struct AppRow {
     /// Where it can be reached, best first, as `muructl open --list`
     /// gives it.
     pub urls: Vec<String>,
+}
+
+/// One worker group's requests of the last minute: how many, how long
+/// they took and where the time went, each figure formatted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LatencyRow {
+    /// app@release.
+    pub release: String,
+    /// The group.
+    pub group: String,
+    /// Requests completed per second.
+    pub rate: String,
+    /// 95th percentile total time.
+    pub p95: String,
+    /// Mean time per request at the edge before the wait for a worker.
+    pub edge: String,
+    /// Mean wait for a worker's slot.
+    pub queue: String,
+    /// Mean wait for a thread of the worker.
+    pub pickup: String,
+    /// Mean wait of that thread for the GIL.
+    pub gil: String,
+    /// Mean wait for the event loop to run the request's task.
+    pub event_loop: String,
+    /// Mean time in the application until the response's head.
+    pub handler: String,
+    /// What Muru itself adds, as a share of the mean total: the edge
+    /// and the crossings to the worker and back.
+    pub muru_share: String,
 }
 
 /// One worker group of a running release, as the autoscaler sees it.
@@ -661,6 +692,10 @@ pub struct NodeRequestRow {
     pub queue: String,
     /// Application time, formatted.
     pub application: String,
+    /// Where the time went, as a bar of its phases, which the page
+    /// draws; the JSON has the times above.
+    #[serde(skip)]
+    pub bar: phasebar::PhaseBar,
     /// The worker index, or a dash.
     pub worker: String,
     /// The request identifier.
@@ -797,6 +832,8 @@ struct WorkersPage<'a> {
     /// What the page the dashboard opens on is called: daemon, or run.
     home: &'a str,
     status: &'a [inspect::StatusRow],
+    /// What holds the release's groups back, a line each.
+    diagnoses: &'a [String],
     /// Why the workers could not be asked, or empty.
     error: &'a str,
 }
@@ -810,6 +847,7 @@ struct WorkerPage<'a> {
     /// The worker's name, as worker= gives it.
     worker: &'a str,
     status: &'a [inspect::StatusRow],
+    diagnoses: &'a [String],
     error: &'a str,
 }
 
@@ -818,6 +856,7 @@ struct WorkerPage<'a> {
 struct WorkersStatusFragment<'a> {
     release: &'a str,
     status: &'a [inspect::StatusRow],
+    diagnoses: &'a [String],
     error: &'a str,
 }
 
@@ -931,7 +970,7 @@ async fn respond(request: &Request<Incoming>, sources: RunSources<'_>) -> Respon
 
     // Section 13.1: the worker pages, as the daemon's dashboard has them.
 
-    if let Some(response) = inspect_paths(request, debug, "run").await {
+    if let Some(response) = inspect_paths(request, debug, processes, "run").await {
         return response;
     }
 
@@ -1251,7 +1290,7 @@ async fn respond_node(
         }));
     }
 
-    if let Some(response) = inspect_paths(request, debug, "daemon").await {
+    if let Some(response) = inspect_paths(request, debug, processes, "daemon").await {
         return response;
     }
 
@@ -1308,6 +1347,7 @@ async fn respond_node(
 async fn inspect_paths(
     request: &Request<Incoming>,
     debug: &DebugSource,
+    processes: &ProcessesSource,
     home: &str,
 ) -> Option<Response<Body>> {
     use inspect::{failures, memory_views, merge_stacks, status_rows, tasks_views};
@@ -1384,12 +1424,29 @@ async fn inspect_paths(
         Err(error) => (DebugAnswer::default(), error),
     };
 
+    // Issue 1297: the status has each worker's contention over the last
+    // minute and what holds the release's groups back, both from the
+    // process view; without it the cells are empty.
+
+    let mut status = Vec::new();
+    let mut diagnoses = Vec::new();
+
+    if op == "status" {
+        status = status_rows(&answer);
+
+        if let Ok(processes) = processes().await {
+            inspect::with_contention(&mut status, &processes);
+            diagnoses = inspect::diagnoses(&processes, app, id);
+        }
+    }
+
     Some(match (kind, op) {
         ("/workers", _) => page(
             WorkersPage {
                 release: &release,
                 home,
-                status: &status_rows(&answer),
+                status: &status,
+                diagnoses: &diagnoses,
                 error: &error,
             }
             .render(),
@@ -1399,7 +1456,8 @@ async fn inspect_paths(
                 release: &release,
                 home,
                 worker: &worker.map(|worker| worker.to_string()).unwrap_or_default(),
-                status: &status_rows(&answer),
+                status: &status,
+                diagnoses: &diagnoses,
                 error: &error,
             }
             .render(),
@@ -1407,7 +1465,8 @@ async fn inspect_paths(
         (_, "status") => page(
             WorkersStatusFragment {
                 release: &release,
-                status: &status_rows(&answer),
+                status: &status,
+                diagnoses: &diagnoses,
                 error: &error,
             }
             .render(),
@@ -1672,6 +1731,142 @@ fn metrics_response(text: String) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
+    use askama::Template;
+
+    // Issue 1297: a recent request's row draws its phases as a bar, and
+    // is marked when it mostly waited, which the filter shows alone.
+
+    #[test]
+    fn a_recent_request_is_drawn_as_a_bar_of_its_phases() {
+        let micros = |micros: u64| Some(std::time::Duration::from_micros(micros));
+        let row = |id: &str, queue: u64, handler: u64| super::RequestRow {
+            request_id: id.to_owned(),
+            bar: super::phasebar::bar(&super::phasebar::Times {
+                total: std::time::Duration::from_micros(queue + handler + 500),
+                queue: std::time::Duration::from_micros(queue),
+                phases: [
+                    micros(500),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    micros(handler),
+                    None,
+                    None,
+                ],
+                ..super::phasebar::Times::default()
+            }),
+            ..super::RequestRow::default()
+        };
+        let data = super::Data {
+            requests: vec![row("quick", 500, 9000), row("queued", 9000, 500)],
+            ..super::Data::default()
+        };
+        let page = super::RequestsFragment { data: &data }.render().unwrap();
+
+        assert!(page.contains("<th title=\"Where the request's time went"));
+        assert!(!page.contains(">Queue<"));
+        assert!(page.contains(r#"<i class="ph-edge" style="width:5.0%"></i><i class="ph-queue" style="width:5.0%"></i><i class="ph-handler" style="width:90.0%"></i>"#));
+        assert!(page.contains(r#"title="edge 0.50 ms, queue 0.50 ms, handler 9.00 ms""#));
+
+        // The filter hides the rows that are not marked.
+
+        let rows: Vec<&str> = page.matches("<tr class=\"request").collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(page.matches(r#"<tr class="request waited">"#).count(), 1);
+        let waited = page.find(r#"<tr class="request waited">"#).unwrap();
+        assert!(page[waited..].contains("queued"));
+        assert!(!page[waited..].contains("quick"));
+
+        let node = super::NodeData {
+            requests: vec![super::NodeRequestRow {
+                bar: data.requests[1].bar.clone(),
+                ..super::NodeRequestRow::default()
+            }],
+            ..super::NodeData::default()
+        };
+        let page = super::NodeRequestsFragment { data: &node }
+            .render()
+            .unwrap();
+        assert!(page.contains(r#"<tr class="request waited">"#));
+        assert!(page.contains(r#"<i class="ph-queue" style="width:90.0%"></i>"#));
+    }
+
+    #[test]
+    fn the_workers_table_has_each_workers_contention_and_the_diagnosis() {
+        let mut status = vec![
+            super::inspect::StatusRow {
+                worker: "0".to_owned(),
+                pid: 100,
+                ..super::inspect::StatusRow::default()
+            },
+            super::inspect::StatusRow {
+                worker: "1".to_owned(),
+                pid: 101,
+                ..super::inspect::StatusRow::default()
+            },
+        ];
+        let processes = serde_json::json!({
+            "root": {"pid": 1, "children": [{"pid": 50, "children": [
+                {"pid": 100, "figures": {"contention": {
+                    "gil_wait_share": 0.25, "gc_share": 0.004, "cpu_share": 0.5,
+                }}},
+                {"pid": 101, "figures": {"contention": {
+                    "loop_lag_p95_ms": 120.0, "loop_waiting": 2, "loop_waiting_max": 14,
+                    "gc_share": 0.0, "cpu_share": 0.97,
+                }}},
+            ]}]},
+            "diagnoses": [
+                {"app": "shop", "release": "r1", "group": "default", "bottleneck": "gil",
+                 "diagnosis": "contended on the GIL", "advice": "more processes"},
+                {"app": "shop", "release": "r1", "group": "api", "bottleneck": "throttled",
+                 "diagnosis": "throttled by the CPU quota", "advice": ""},
+                {"app": "other", "release": "r1", "group": "default", "bottleneck": "cpu",
+                 "diagnosis": "not this release's", "advice": ""},
+            ],
+        });
+
+        super::inspect::with_contention(&mut status, &processes);
+        let diagnoses = super::inspect::diagnoses(&processes, "shop", "r1");
+        assert_eq!(
+            diagnoses,
+            [
+                "contended on the GIL; try more processes",
+                "api: throttled by the CPU quota"
+            ]
+        );
+
+        let page = super::WorkersStatusFragment {
+            release: "shop@r1",
+            status: &status,
+            diagnoses: &diagnoses,
+            error: "",
+        }
+        .render()
+        .unwrap();
+
+        assert!(page.contains(
+            r#"<p class="diagnosis level-warning">contended on the GIL; try more processes</p>"#
+        ));
+
+        for column in [
+            ">GIL wait<",
+            ">Loop lag<",
+            ">Loop waiting<",
+            ">GC<",
+            ">CPU<",
+        ] {
+            assert!(page.contains(column), "{column}");
+        }
+
+        // The first has a GIL and no loop, the second a loop and no
+        // GIL: the cells of what a worker has not are empty, and those
+        // at their threshold are marked.
+
+        assert!(page.contains(r#"<td class="num over">25%</td><td class="num"></td><td class="num"></td><td class="num">0.4%</td><td class="num">50%</td>"#));
+        assert!(page.contains(r#"<td class="num"></td><td class="num over">120.0 ms</td><td class="num over">2 / 14</td><td class="num">0%</td><td class="num over">97%</td>"#));
+    }
 
     #[test]
     fn a_login_link_goes_on_to_a_relative_page_alone() {

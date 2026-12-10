@@ -405,6 +405,27 @@ message Processes {
   Process root = 7;                 // the daemon, run or serve, with the rest beneath it
   CgroupLimits limits = 8;          // the cgroup's limits and the memory guard, when there is a cgroup v2
   string state_dir = 9;             // a daemon's state directory, the home directory as ~; empty for a run or serve
+  repeated GroupDiagnosis diagnoses = 10; // what holds each worker group back, for the groups something does
+}
+
+// What holds a worker group back, as the scaling diagnosis names it.
+message GroupDiagnosis {
+  string app = 1;
+  string release = 2;
+  string group = 3;
+  string bottleneck = 4;            // as a group's scaling status names it
+  string diagnosis = 5;             // the bottleneck in words
+  string advice = 6;                // the tuning it suggests, when any
+}
+
+// What a worker's reports of itself say of the last minute.
+message Contention {
+  optional double gil_wait_share = 1;   // seconds its threads waited for the GIL per second; unset without a GIL
+  optional double loop_lag_p95_ms = 2;  // how late its event loop's heartbeat ran; unset without a loop
+  optional uint32 loop_waiting = 3;     // requests waiting for its event loop as of its last report; unset without a loop
+  optional uint32 loop_waiting_max = 4; // the most there were over the minute
+  optional double gc_share = 5;         // the share of its time spent in garbage collection
+  optional double cpu_share = 6;        // its CPU time per second, as a share of one core
 }
 
 // A cgroup v2's limits as last read, and the memory guard watching its
@@ -477,6 +498,7 @@ message Figures {
   optional double loop_lag_p95_ms = 7;
   uint32 departed = 8;              // a host's or group's: workers no longer listed whose last second these figures count (issue 613)
   optional uint32 loop_waiting = 9; // a worker with an event loop: the most requests it had scheduled on the loop whose tasks had not started, between its last two reports; a group's: its workers' added up
+  Contention contention = 10;       // a worker's: what its reports say of the last minute, once they span five seconds
 }
 
 message GroupFigures {
@@ -1505,7 +1527,7 @@ message GroupScale {
   optional double worker_cpu = 25;  // cPU seconds per wall second, as a share of what a worker can use
   optional double gil_wait_p95_ms = 26;
   optional double loop_lag_p95_ms = 27;
-  string bottleneck = 28;           // cpu, gil, io, heavy, loop, backlog, handoff, memory, gc, throttled, idle, none or waiting
+  string bottleneck = 28;           // cpu, gil, io, heavy, loop, backlog, handoff, memory, gc, throttled, edge, idle, none or waiting
   string diagnosis = 29;            // the bottleneck in words
   string advice = 30;               // the tuning it suggests for the next release, when any
   optional double gc_share = 31;    // the share of the workers' time spent in garbage collection
