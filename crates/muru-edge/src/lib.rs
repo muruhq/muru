@@ -42,6 +42,7 @@ pub mod endpoints;
 pub mod errors;
 pub mod grpc;
 pub mod headers;
+pub mod health;
 pub mod hints;
 pub mod ja4;
 pub mod link;
@@ -1332,6 +1333,11 @@ impl Edge {
             }
         });
 
+        // Issue 1292: the edge's own heartbeat, on the runtime that runs
+        // the requests.
+
+        let heartbeat = tokio::spawn(health::HEALTH.beat());
+
         let unix_index = self.listeners.len();
         let mut accepting: Vec<futures::future::BoxFuture<'static, anyhow::Result<()>>> = self
             .listeners
@@ -1358,6 +1364,7 @@ impl Edge {
 
         let served = futures::future::try_join_all(accepting).await.map(|_| ());
         sampler.abort();
+        heartbeat.abort();
         served
     }
 }

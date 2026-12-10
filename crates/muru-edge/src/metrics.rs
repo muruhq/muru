@@ -217,6 +217,16 @@ pub const FAMILIES: &[Family] = &[
         help: "Worker slots across the workers, by side: threads, or the event loop's concurrency.",
     },
     Family {
+        name: "muru_edge_loop_lag_seconds",
+        kind: Kind::Histogram,
+        help: "How much later than due the edge's heartbeat, a task on its runtime that wakes every 100 ms, woke.",
+    },
+    Family {
+        name: "muru_edge_cpu_seconds_total",
+        kind: Kind::Counter,
+        help: "The CPU time, user and system, of the process the edge runs in.",
+    },
+    Family {
         name: "muru_capacity_utilisation",
         kind: Kind::Gauge,
         help: "Busy worker slots over the slots, of the busier side, averaged over the last 30 seconds.",
@@ -1381,6 +1391,7 @@ impl Utilisation {
 /// and queue depth per group, and the snapshot version.
 pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     let mut samples = UTILISATION.samples();
+    samples.extend(crate::health::HEALTH.samples());
 
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();

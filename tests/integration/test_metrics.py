@@ -120,6 +120,13 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
     text = daemon.muructl("metrics").stdout
     assert f"muru_request_bytes_total{{{bytes_labels}}} 12\n" in text, text
 
+    # Issue 1292: the edge's own heartbeat and its process's CPU time.
+
+    assert "# TYPE muru_edge_loop_lag_seconds histogram\n" in text
+    assert re.search(r"muru_edge_loop_lag_seconds_count [1-9]\d*\n", text), text
+    assert "# TYPE muru_edge_cpu_seconds_total counter\n" in text
+    assert edge_cpu(text) > 0, text
+
     # The listener serves the same text at /metrics and nothing else.
 
     status, headers, body = fetch(port, "/metrics")
@@ -312,6 +319,47 @@ app = "asgi"
         )
     finally:
         daemon.stop()
+
+
+def edge_cpu(text: str) -> float:
+    found = re.search(r"\nmuru_edge_cpu_seconds_total (\S+)\n", text)
+    assert found is not None, text
+    return float(found.group(1))
+
+
+def test_the_edge_says_how_late_its_runtime_wakes_and_the_cpu_it_used() -> None:
+    """Issue 1292: in a development run the edge is in the muructl
+    process, whose heartbeat wakes ten times a second and whose CPU time
+    grows over a burst of requests."""
+
+    server = support.start("plain_wsgi:application", workers=1, threads=2)
+
+    try:
+        assert server.get("/").status == 200
+
+        # The histogram is there from the heartbeat's first wake.
+
+        wait_for(lambda: "# TYPE muru_edge_loop_lag_seconds histogram\n" in run_metrics(server))
+        before = run_metrics(server)
+        assert "# TYPE muru_edge_cpu_seconds_total counter\n" in before
+
+        for _ in range(300):
+            assert server.get("/").status == 200
+
+        wait_for(lambda: edge_cpu(run_metrics(server)) > edge_cpu(before), timeout=10)
+        after = run_metrics(server)
+
+        # The buckets are the workers' event loop lag's, from 100
+        # microseconds, without labels: there is one edge.
+
+        woken = re.search(r"\nmuru_edge_loop_lag_seconds_count (\d+)\n", after)
+        assert woken is not None and int(woken.group(1)) >= 1, after
+        within = re.search(r'\nmuru_edge_loop_lag_seconds_bucket\{le="5"\} (\d+)\n', after)
+        assert within is not None and within.group(1) == woken.group(1), after
+        assert '\nmuru_edge_loop_lag_seconds_bucket{le="0.0001"} ' in after, after
+        assert "\nmuru_edge_loop_lag_seconds_sum " in after, after
+    finally:
+        server.stop()
 
 
 def histogram(text: str, family: str, labels: str) -> tuple[dict[str, int], float, int]:

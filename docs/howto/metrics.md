@@ -63,6 +63,8 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_slots_busy` | gauge | app, release, group, side | slots handling a request or holding an open WebSocket, on the workers' `threads` or their event `loop` |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
 | `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, sampled every second and averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
+| `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
+| `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
 | `muru_workers_ready` | gauge | app, release, group | workers listening for requests (under the daemon) |
 | `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to |
@@ -127,6 +129,11 @@ The file system families come from the daemon, `muructl serve` and a
 development run, each for the directories its `muructl status` lists.
 The cgroup families come from the daemon and from `muructl serve`, in a
 cgroup v2. The budget family is the daemon's.
+
+Under the daemon the edge is a process of its own, and
+`muru_edge_cpu_seconds_total` is that process's CPU time. In a
+development run and under `muructl serve` the edge runs inside muructl,
+so the counter is the whole muructl process's.
 
 Some figures are read from these families rather than exported on their
 own: the time requests wait for a worker is the `queue` phase of
@@ -299,6 +306,15 @@ the worker's event loop and not at the edge. Lowering the group's
 [`concurrency`](asgi.md#one-event-loop-per-worker) moves that wait
 to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
+
+`edge`, `queue`, `return` and `body` are timed by the edge, so all
+four grow when the edge itself falls behind. `muru_edge_loop_lag_seconds`
+says whether it has: a task on the edge's runtime wakes every 100 ms
+and records how late it woke. While the edge keeps up that is a
+millisecond or two, which is as finely as its timers are kept. The edge's share of the machine's CPU is
+`rate(muru_edge_cpu_seconds_total[5m])`, in cores. An edge that is
+late with little CPU to its name is not being given the CPU, by the
+machine or by a CPU quota.
 
 Every phase high at once, `queue`, `gil`, `loop` and `handler`
 together, is the mark of a CPU quota. A cgroup that has used its quota
