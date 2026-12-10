@@ -30,6 +30,14 @@ pub const LOOP_HELD_MS: f64 = 100.0;
 /// milliseconds, is a hint.
 pub const WAIT_MS: f64 = 100.0;
 
+/// A wait for the event loop of `WAIT_MS` or more is a hint when it is
+/// also this share of the request's total time.
+pub const LOOP_WAIT_SHARE: f64 = 0.25;
+
+/// The request's crossings between the edge and the worker, there and
+/// back, taking more than this in all, in milliseconds, are a hint.
+pub const LINK_MS: f64 = 1.0;
+
 /// Garbage collections during the request taking this long in all, in
 /// milliseconds, are a hint...
 pub const GC_MS: f64 = 50.0;
@@ -190,6 +198,7 @@ pub fn panel(record: &admin::RequestRecord, panels: &[admin::Panel]) -> admin::P
         imported(&mut hints, record, worker);
     }
 
+    contended(&mut hints, record);
     answered(&mut hints, record);
 
     admin::Panel {
@@ -365,7 +374,7 @@ fn held(
         return;
     }
 
-    let middle = record.queue_ms + worker.loop_lag_at + worker.loop_lag / 2.0;
+    let middle = crate::panels::worker_clock(record) + worker.loop_lag_at + worker.loop_lag / 2.0;
     let running = trace.and_then(|trace| deepest(&trace.spans, middle));
     let during = running
         .map(|span| format!(", while {} was running", span.name))
@@ -380,7 +389,7 @@ fn held(
         figure: format!(
             "{} held, from {}",
             millis(worker.loop_lag),
-            millis(record.queue_ms + worker.loop_lag_at)
+            millis(crate::panels::worker_clock(record) + worker.loop_lag_at)
         ),
     });
 }
@@ -408,6 +417,58 @@ fn waited(hints: &mut Vec<Hint>, record: &admin::RequestRecord, worker: &admin::
             text: "the request waited for a thread of its worker: the worker had too few threads for the page's requests; raise threads (--threads)".to_owned(),
             panel: "Timing",
             figure: format!("{} waiting for a thread", millis(worker.thread_wait)),
+        });
+    }
+}
+
+/// What the request's phases say held it up beside the waits for a
+/// worker and a thread (issue 1298): the worker's event loop, its GIL
+/// before the application started, the crossings between the edge and
+/// the worker, and the edge itself.
+fn contended(hints: &mut Vec<Hint>, record: &admin::RequestRecord) {
+    // The wait for the loop over the whole request takes in the one as
+    // the request started.
+
+    let looped = record
+        .loop_held_ms
+        .unwrap_or(0.0)
+        .max(record.loop_ms.unwrap_or(0.0));
+
+    if looped >= WAIT_MS && looped >= record.total_ms * LOOP_WAIT_SHARE {
+        hints.push(Hint {
+            text: "the request waited for its worker's event loop, which was busy running other requests' Python; lower concurrency (--concurrency), so requests wait at the edge for a worker that is free, or raise processes (--processes)".to_owned(),
+            panel: "Timing",
+            figure: format!("{} waiting for the event loop", millis(looped)),
+        });
+    }
+
+    if let Some(gil) = crate::panels::gil_waited(record).filter(|gil| *gil >= WAIT_MS) {
+        hints.push(Hint {
+            text: "the request waited for the GIL before the application started: other threads of its worker held it; lower threads (--threads) or raise processes (--processes)".to_owned(),
+            panel: "Timing",
+            figure: format!("{} waiting for the GIL", millis(gil)),
+        });
+    }
+
+    let crossing = record.transit_ms.unwrap_or(0.0) + record.return_ms.unwrap_or(0.0);
+
+    if crossing > LINK_MS {
+        hints.push(Hint {
+            text: "the request was slow to cross between the edge and its worker: the worker was slow to read from or write to its link, usually because the machine was out of CPU".to_owned(),
+            panel: "Timing",
+            figure: format!(
+                "{} crossing to the worker, {} crossing back",
+                millis(record.transit_ms.unwrap_or(0.0)),
+                millis(record.return_ms.unwrap_or(0.0))
+            ),
+        });
+    }
+
+    if let Some(lag) = record.edge_lag_ms.filter(|lag| *lag >= WAIT_MS) {
+        hints.push(Hint {
+            text: "the edge itself was behind while it served the request, so every figure of the request is inflated: the machine was out of CPU for the edge".to_owned(),
+            panel: "Timing",
+            figure: format!("the edge woke {} late", millis(lag)),
         });
     }
 }
@@ -763,6 +824,75 @@ mod tests {
             ("Timing, Trace", "100ms held, from 12ms")
         );
         assert_eq!(held(LOOP_HELD_MS + 1.0).len(), 1);
+    }
+
+    #[test]
+    fn what_the_phases_say_held_a_request_up_are_hints() {
+        let hints = |change: &dyn Fn(&mut admin::RequestRecord)| {
+            let mut found = record();
+            found.total_ms = 400.0;
+            change(&mut found);
+            hinted(&found, &[])
+        };
+
+        // The event loop: a long wait that is a quarter of the total,
+        // the wait over the whole request counting as the one at its
+        // start does.
+
+        assert!(hints(&|found| found.loop_ms = Some(WAIT_MS - 1.0)).is_empty());
+        let found = hints(&|found| found.loop_ms = Some(WAIT_MS));
+        assert_eq!(found.len(), 1);
+        assert!(found[0][0].contains("waited for its worker's event loop"));
+        assert!(found[0][0].contains("lower concurrency (--concurrency)"));
+        assert_eq!(found[0][2], "100ms waiting for the event loop");
+        assert_eq!(hints(&|found| found.loop_held_ms = Some(150.0)).len(), 1);
+        assert!(
+            hints(&|found| {
+                found.total_ms = 401.0;
+                found.loop_ms = Some(WAIT_MS);
+            })
+            .is_empty(),
+            "under a quarter of the total"
+        );
+
+        // The GIL before the application started.
+
+        let waited = |gil: f64, total: Option<f64>| {
+            hints(&|found| {
+                found.gil_ms = Some(gil);
+                found.gil_wait_ms = total;
+            })
+        };
+        assert!(waited(WAIT_MS - 1.0, Some(WAIT_MS)).is_empty());
+        assert!(waited(WAIT_MS, None).is_empty(), "a worker without a GIL");
+        let found = waited(WAIT_MS, Some(WAIT_MS));
+        assert_eq!(found.len(), 1);
+        assert!(found[0][0].contains("lower threads (--threads) or raise processes"));
+
+        // The crossings, there and back together.
+
+        let crossing = |transit: f64, back: f64| {
+            hints(&|found| {
+                found.transit_ms = Some(transit);
+                found.return_ms = Some(back);
+            })
+        };
+        assert!(crossing(0.5, 0.5).is_empty());
+        let found = crossing(0.75, 0.5);
+        assert_eq!(found.len(), 1);
+        assert!(found[0][0].contains("slow to cross between the edge and its worker"));
+        assert_eq!(
+            found[0][2],
+            "0.8ms crossing to the worker, 0.5ms crossing back"
+        );
+
+        // The edge itself.
+
+        assert!(hints(&|found| found.edge_lag_ms = Some(WAIT_MS - 1.0)).is_empty());
+        let found = hints(&|found| found.edge_lag_ms = Some(WAIT_MS));
+        assert_eq!(found.len(), 1);
+        assert!(found[0][0].contains("the edge itself was behind"));
+        assert_eq!(found[0][2], "the edge woke 100ms late");
     }
 
     #[test]

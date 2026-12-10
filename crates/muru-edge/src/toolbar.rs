@@ -180,6 +180,20 @@ fn record_path(within: &str, recorder: &Recorder, renderer: &Renderer) -> Respon
     }
 }
 
+/// What a request waited for inside its worker, in milliseconds: for a
+/// thread, for the GIL and for the event loop, the waits over its whole
+/// length taking in the one as it started, and through the garbage
+/// collections that ran while it was in flight.
+fn waited_in_the_worker(record: &admin::RequestRecord) -> f64 {
+    let whole =
+        |over: Option<f64>, first: Option<f64>| over.unwrap_or(0.0).max(first.unwrap_or(0.0));
+
+    record.pickup_ms.unwrap_or(0.0)
+        + whole(record.gil_wait_ms, crate::panels::gil_waited(record))
+        + whole(record.loop_held_ms, record.loop_ms)
+        + record.gc_pause_ms.unwrap_or(0.0)
+}
+
 /// What the page view shows of one request (section 4.20): enough to
 /// fill its row without the whole record.
 #[derive(Debug, Serialize)]
@@ -191,6 +205,10 @@ struct Summary {
     status: u32,
     total_ms: f64,
     queue_ms: f64,
+    /// What the request waited for inside its worker (issue 1298): for
+    /// a thread, for the GIL, for the event loop and through garbage
+    /// collections, over its whole length.
+    wait_ms: f64,
     app_ms: f64,
     /// No worker or upstream answered: a static file, a redirect or an
     /// error of the edge's own.
@@ -227,6 +245,7 @@ impl Summary {
             status: record.status,
             total_ms: record.total_ms,
             queue_ms: record.queue_ms,
+            wait_ms: waited_in_the_worker(record),
             app_ms: record.app_ms,
             served_by_edge: record.status != 0
                 && record.worker.is_none()

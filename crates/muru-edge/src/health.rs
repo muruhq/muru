@@ -4,8 +4,10 @@
 //! `return` and `body`, grows when its runtime falls behind, and these
 //! two say whether it has.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muru_proto::worker::v1::SIGNAL_BOUNDS_US;
 
@@ -26,7 +28,13 @@ pub struct Health {
     /// then those over the last.
     late: [AtomicU64; SIGNAL_BOUNDS_US.len() + 1],
     sum_us: AtomicU64,
+    /// When each wake of the last minute came and how late, for what a
+    /// request's record says of the edge while it was served.
+    recent: Mutex<VecDeque<(Instant, Duration)>>,
 }
+
+/// How long the wakes are kept for the requests' records.
+const RECENT: Duration = Duration::from_secs(60);
 
 impl Default for Health {
     fn default() -> Self {
@@ -40,7 +48,38 @@ impl Health {
         Self {
             late: [const { AtomicU64::new(0) }; SIGNAL_BOUNDS_US.len() + 1],
             sum_us: AtomicU64::new(0),
+            recent: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Count a wake that came at `at`, `late` after it was due, and
+    /// keep it for the records of the requests in flight then.
+    pub fn observe_at(&self, at: Instant, late: Duration) {
+        self.observe(late);
+
+        let mut recent = self.recent.lock().expect("edge health poisoned");
+        recent.push_back((at, late));
+
+        while recent
+            .front()
+            .is_some_and(|(woke, _)| at.saturating_duration_since(*woke) > RECENT)
+        {
+            recent.pop_front();
+        }
+    }
+
+    /// The latest any wake since `from` came, for a request that
+    /// arrived then: none when the heartbeat has not woken since, as
+    /// over a request shorter than its interval.
+    pub fn worst_since(&self, from: Instant) -> Option<Duration> {
+        self.recent
+            .lock()
+            .expect("edge health poisoned")
+            .iter()
+            .rev()
+            .take_while(|(woke, _)| *woke >= from)
+            .map(|(_, late)| *late)
+            .max()
     }
 
     /// Count a wake that came `late` after it was due.
@@ -70,7 +109,8 @@ impl Health {
 
         loop {
             let due = every.tick().await;
-            self.observe(tokio::time::Instant::now().saturating_duration_since(due));
+            let now = tokio::time::Instant::now();
+            self.observe_at(now.into_std(), now.saturating_duration_since(due));
         }
     }
 

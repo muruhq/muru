@@ -34,7 +34,11 @@ file's setting off for one run.
 
 Each HTML page then has a badge in its bottom right corner with the
 request's status, its total and queue times, the worker that served it,
-and how many log records, errors and [hints](#hints) it had. Clicking the badge opens the
+and how many log records, errors and [hints](#hints) it had. When the
+request waited inside its worker for more than a millisecond, for a
+thread, for the GIL, for the event loop and through garbage
+collections, the badge has `wait` with that time beside `queue`, in
+amber when it was over half of the total. Clicking the badge opens the
 record's panels, the same ones the [dashboard's request
 page](#a-requests-record) shows, as tabs, and "open in dashboard" opens
 that page. A page whose response is still streaming updates as the
@@ -92,9 +96,14 @@ Each row has:
 - a bar placed where the request falls on the page's clock, with the
   time it waited for a worker drawn in blue where the request reached
   Muru, so a request queued behind another of the page's requests shows
-  as one;
+  as one, and after it, in amber, the time it waited inside the worker:
+  for a thread, for the GIL, for the event loop and through garbage
+  collections. Hovering over the amber part gives the time, with the
+  waits its `Server-Timing` names;
 
-- from its record, how long it waited for a worker, the worker that
+- from its record, how long it waited for a worker, how long it waited
+  inside the worker (Wait, in amber when over half of its total), the
+  worker that
   served it (`edge` for a request Muru answered itself, such as a static
   file), and its log records and errors;
 
@@ -144,7 +153,8 @@ The browser decides what the list holds, and the tab states its limits:
 The toolbar's History tab lists the run's recent document requests,
 newest first: the pages a browser loaded and the forms it submitted,
 each with when it arrived, its method and target, status, total time,
-time waiting for a worker, the worker, and its log records and errors.
+time waiting for a worker, time waiting inside the worker (Wait), the
+worker, and its log records and errors.
 The entry of the page the toolbar is on is marked "this page".
 
 A redirect is shown with the request it led to, so a form's POST that
@@ -290,14 +300,25 @@ stands out in the rest, which [has a section of its own](#hints):
   dashed line through every row, darker while the pointer is over the
   moment's row:
 
+  - **routing at the edge**, from the request's arrival until the edge
+    had chosen where it goes and started to wait for a worker. The
+    panel's clock starts at the arrival;
+
   - **waiting for a worker**, until one was free to take the request;
 
+  - **crossing to the worker**, the request's head on its way from the
+    edge until the worker had read it;
+
   - **in the worker**, the worker's own account, from receiving the
-    request: **running the application**, from the end of the waits it
-    started with until the application called `start_response` or sent
+    request: **preparing the request**, building the WSGI environ or
+    the ASGI scope, **running the application**, from the end of the
+    waits it started with until the application called `start_response` or sent
     `http.response.start`, the moment *response started*, **producing
     the body** from its first byte to its last, and **finishing**, until
     the body's `close()` returned or the ASGI application returned;
+
+  - **crossing back**, the response's status and headers on their way
+    from the worker to the edge;
 
   - *response head at the edge*, the moment the response's status and
     headers came back from the worker;
@@ -313,7 +334,13 @@ stands out in the rest, which [has a section of its own](#hints):
 
   - **waiting for the GIL**, each time that thread, or the event loop
     for an ASGI request, waited to run Python for the request, counting
-    the waits as an ASGI request's `receive()` calls were woken;
+    the waits as an ASGI request's `receive()` calls were woken. The
+    first is the wait before the application started;
+
+  - **waiting for the event loop**, for an ASGI request, from the
+    request being handed to the worker's event loop until the loop ran
+    its task, which is as long as the loop was busy running other
+    requests' Python;
 
   - **event loop held**, each stretch during the request in which the
     worker's event loop did not get to run. It says the loop was
@@ -454,6 +481,10 @@ and change nothing. Each has a threshold, at or past which it is shown:
 | the event loop held | Timing, Trace | the worker's event loop was held for 100 ms or more during the request; the hint names the operation the Trace panel shows running in the middle of that stretch, when tracing recorded one |
 | a long wait for a worker | Timing | the request waited 100 ms or more for a worker, which says the run had too few for the page's requests; the hint names `processes` (`--processes`) |
 | a long wait for a thread | Timing | a WSGI request waited 100 ms or more for a thread of its worker; the hint names `threads` (`--threads`) |
+| a long wait for the event loop | Timing | an ASGI request waited 100 ms or more for its worker's event loop, at its start and each time it was woken, and that was a quarter of its total time or more: the loop was busy running other requests' Python; the hint names `concurrency` (`--concurrency`), to lower, and `processes` (`--processes`), to raise |
+| a long wait for the GIL before the start | Timing | the request waited 100 ms or more for the GIL before the application was called: other threads of its worker held it; the hint names `threads` (`--threads`), to lower, and `processes` (`--processes`), to raise |
+| slow crossings | Timing | crossing to the worker and crossing back took more than 1 ms together: the worker was slow to read from or write to its link, which is most often a machine out of CPU |
+| the edge behind | Timing | the edge's own heartbeat, due every 100 ms, woke 100 ms or more late while the request was served, so every figure of the request is inflated |
 | garbage collection | Timing | collections during the request took 50 ms or more in all, or there were 20 or more of them |
 | modules loaded on first use | Timing | the modules the worker loaded for the first time during the request, with the request's waits on modules other requests were loading, took 25% or more of its total time, and at least 50 ms; the hint names the longest and `preload_modules`, which loads them before the worker serves |
 | an answer of Muru's own | Errors | Muru answered the request itself for a timeout or a size limit, such as 504 `deadline` or 413 `body_too_large`; the hint names the setting. For a limit the application asks for, such as `request_deadline` or `max_body_size`, it names where the application sets it, in `[tool.muru]` or a `[[tool.muru.requests]]` rule, and then the cap on it (`--timeout deadline=` or `--max-body-size` for a run), which lowers the limit and never raises it. For a worker's timeout, such as `soft_timeout`, it names the setting and the option that sets it (`--timeout soft=` for a run) |

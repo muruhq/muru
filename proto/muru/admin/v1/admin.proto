@@ -669,6 +669,7 @@ message RequestRecord {
   optional uint32 gil_waits = 47;   // how many times it waited for the GIL
   optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
   optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
+  optional double edge_lag_ms = 50;   // the latest the edge's own heartbeat woke while the request was served; absent when it did not wake in that time
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event

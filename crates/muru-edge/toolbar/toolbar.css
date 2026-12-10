@@ -6,7 +6,7 @@
 .badge .name { font-weight: 700; color: #fff; }
 .badge .status { font-weight: 600; color: #8ee4af; }
 .badge .status.error, .badge .count.error { color: #ff9b8f; }
-.badge .count.warning { color: #ffd479; }
+.badge .count.warning, .badge .figure.warning { color: #ffd479; }
 .badge .count.hint { color: #9cc4ff; }
 .badge .muted { color: #9fb3c8; }
 .badge .detour { color: #ffd479; font-weight: 600; }
@@ -27,7 +27,8 @@
 .tabs .back { padding: 0; border: none; background: none; font: inherit; color: #2f6fde; text-decoration: underline; cursor: pointer; }
 
 /* The page view: a row for each request the page made, with its bar on
-   the page's clock and its queue drawn over it. */
+   the page's clock and its queue and its waits inside the worker drawn
+   over it. */
 .page th, .page td { white-space: nowrap; }
 .page .what { max-width: 20rem; overflow: hidden; text-overflow: ellipsis; }
 .page tr.pick { cursor: pointer; }
@@ -43,6 +44,7 @@
 }
 .panel .page .track { min-width: 10rem; }
 .panel .page .bar.queue { background: #5b8def; }
+.panel .page .bar.wait { background: #d97706; }
 .panel .page tr.plain .bar { background: #9fb3c8; }
 @media (prefers-color-scheme: dark) {
   .toolbar { color: #d9e2ec; }

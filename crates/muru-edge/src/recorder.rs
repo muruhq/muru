@@ -557,6 +557,16 @@ pub fn fill(record: &mut admin::RequestRecord, logged: &Record) {
     record.loop_held_ms = millis(logged.waits.loop_held);
     record.app_ms = logged.application.as_secs_f64() * 1000.0;
     record.total_ms = logged.total.as_secs_f64() * 1000.0;
+
+    // Issue 1298: how far behind the edge itself was while it served
+    // the request, from the wakes of its heartbeat since the request
+    // arrived.
+
+    let length = logged.total + phases.edge.unwrap_or_default();
+    record.edge_lag_ms = std::time::Instant::now()
+        .checked_sub(length)
+        .and_then(|arrived| crate::health::HEALTH.worst_since(arrived))
+        .map(|late| late.as_secs_f64() * 1000.0);
     record.redirects = logged
         .redirects
         .iter()
