@@ -278,7 +278,15 @@ pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading 
                 continue;
             }
             "muru_request_phase_seconds_sum" => {
-                phase_sum(&mut reading, label(sample, "phase"), sample.value);
+                // The queue is a phase of this family too, and is taken
+                // from the older one above.
+
+                let phase = label(sample, "phase");
+
+                if phase.as_deref() != Some("queue") {
+                    phase_sum(&mut reading, phase, sample.value);
+                }
+
                 continue;
             }
             "muru_request_duration_seconds_bucket"
@@ -403,7 +411,11 @@ impl GroupLatency {
                     groups.entry(key).or_default().phase_sums[1] += sample.value;
                 }
                 ("muru_request_phase_seconds_sum", phase) => {
-                    if let Some(index) = place(phase) {
+                    // The queue is taken from the older family above.
+
+                    if phase != Some("queue")
+                        && let Some(index) = place(phase)
+                    {
                         groups.entry(key).or_default().phase_sums[index] += sample.value;
                     }
                 }
@@ -577,6 +589,7 @@ mod latency_tests {
                 &[("phase", "total"), ("le", "+Inf")],
                 requests,
             ),
+            sample(phase, group, &[("phase", "queue")], requests * 0.002),
             sample(phase, group, &[("phase", "edge")], requests * 0.0005),
             sample(phase, group, &[("phase", "transit")], requests * 0.0003),
             sample(phase, group, &[("phase", "return")], requests * 0.0002),

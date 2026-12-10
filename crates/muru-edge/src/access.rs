@@ -1014,6 +1014,22 @@ impl Record {
     fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or("")
     }
+
+    /// What the request waited in all (section 11.1): for a worker, for
+    /// a thread of it, for the GIL and for the event loop. The last two
+    /// are the worker's totals over the whole request where it sent
+    /// them, which take in the phases of the same names, and the phases
+    /// otherwise.
+    pub fn waited(&self) -> Duration {
+        let gil = self.waits.gil_wait.or(self.phases.gil);
+        let event_loop = self.waits.loop_held.or(self.phases.event_loop);
+
+        self.queue
+            + [self.phases.pickup, gil, event_loop]
+                .iter()
+                .flatten()
+                .sum::<Duration>()
+    }
 }
 
 /// Requests and 5xx responses completed within one second.

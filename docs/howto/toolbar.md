@@ -340,7 +340,11 @@ stands out in the rest, which [has a section of its own](#hints):
   - **waiting for the event loop**, for an ASGI request, from the
     request being handed to the worker's event loop until the loop ran
     its task, which is as long as the loop was busy running other
-    requests' Python;
+    requests' Python. A loop with nothing to do sleeps, and waking it
+    takes up to a few hundred microseconds, so a span that short on a
+    quiet worker is the loop waking and not a busy loop. The hint for
+    a long wait for the event loop needs 100 ms of waiting that is also
+    a quarter of the request's time, which waking never is;
 
   - **event loop held**, each stretch during the request in which the
     worker's event loop did not get to run. It says the loop was

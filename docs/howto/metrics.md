@@ -42,13 +42,14 @@ Names start with `muru_`. Where they apply, labels name the application
 | --- | --- | --- | --- |
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served |
-| `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 10 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) over its whole length, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
+| `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker measures a wait, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
+| `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
-| `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in the same buckets; see [the client's part](#the-clients-part) |
-| `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the same buckets |
+| `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in buckets from 10 µs to 10 s; see [the client's part](#the-clients-part) |
+| `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the buckets of `muru_request_read_seconds` |
 | `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds, and `error` for a worker that closed the connection or answered anything else |
 | `muru_link_connect_seconds` | histogram | app, release, group | how long opening a connection took, from starting it to the worker's answer, for those that were opened; buckets from 10 microseconds |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
@@ -212,9 +213,11 @@ sequenceDiagram
 | `return` | the response head being produced | the edge having decoded it | Muru |
 | `body` | the edge having the response head | the edge having read the last of the response body from the worker | the application, and the client |
 
-`queue` is a phase of `muru_request_duration_seconds`, where it has
-always been; the others are the `phase` values of
-`muru_request_phase_seconds`.
+`queue` is a phase of both families, with the same count and sum in
+each: of `muru_request_duration_seconds` in its buckets from 1 ms, and
+of `muru_request_phase_seconds` in buckets from 1 µs, which show the
+waits under a millisecond. The others are phases of
+`muru_request_phase_seconds` alone.
 
 The edge keeps connections to each worker and gives a request one
 that is idle. A request that finds none opens one, after it has its
@@ -234,6 +237,15 @@ How the two families fit together:
 
 - `edge`, `queue`, `application` and `body` cover a request from its
   arrival to its end, which is what `total` measures.
+
+- The edge and the worker each time their own phases, on readings of
+  the clock that are not the ones `application` and `total` are taken
+  from. The phases' sums are therefore a little over the times they
+  make up: `transit` to `return`
+  come to between 0.3% and 2.3% more than `application`, and all the
+  phases to at most 2% more than `total`, most for requests of a
+  fraction of a millisecond and least for long ones. `connect` is
+  inside `queue`, so a sum over every phase counts it twice.
 
 - `handler` ends at the response head. For WSGI that is when the head
   goes out: at the first piece of the body the application writes or
@@ -269,9 +281,10 @@ told the edge with the end of the response:
 
 | Metric | Holds |
 | --- | --- |
-| `muru_request_gil_wait_seconds` | the request's waits for the GIL, summed: as a thread took it, which is also its `gil` phase, and each time the worker woke its task on an event loop |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker measures a wait, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | the time of the garbage collections that ran in the worker while the request was in flight, each of which stops every thread of the worker |
 | `muru_request_loop_held_seconds` | the time an ASGI request waited for the event loop to run its task: as it started, which is also its `loop` phase, and each time the worker woke it, with more of the request body or with room to send more of the response |
+| `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
 
 These are not further phases. The waits after the application started
 are inside `handler` or `body`, and are not taken out of them.
@@ -281,12 +294,47 @@ application code. A thread that loses the GIL to another in the middle
 of the application's own Python waits too, and that wait is the
 interpreter's own doing, which the worker does not see: it is in
 `handler` and in the worker's CPU, and `muru_gil_wait_seconds` rising
-across a worker's threads is the sign of it. A request whose response
-was cut short, or that Muru answered itself, has no totals.
+across a worker's threads is the sign of it. A WSGI request is handed
+the interpreter once, as its thread starts it, so its
+`muru_request_gil_wait_seconds` is its `gil` phase and no more, however
+long its threads contend for the GIL while the application runs. In
+the same way an ASGI request the worker never wakes after its start has
+a `muru_request_loop_held_seconds` equal to its `loop` phase. A request
+whose response was cut short, or that Muru answered itself, has no
+totals.
+
+A request that did not wait is observed as zero, so the count of each
+histogram is the count of the requests it applies to. The share of them
+that waited a microsecond or less:
+
+```
+sum(rate(muru_request_gil_wait_seconds_bucket{le="0.000001"}[5m]))
+  / sum(rate(muru_request_gil_wait_seconds_count[5m]))
+```
 
 `muru_gil_wait_seconds`, `muru_gc_pause_seconds` and
 `muru_loop_lag_seconds` say the same of a whole worker, since it
 started. These say which requests paid, and how much each.
+
+### All of a request's waiting
+
+`muru_request_wait_seconds` is one figure for each request a worker
+served: everything it waited that Muru measures, added up. Its mean
+against the mean of `total` is the share of the requests' time spent
+waiting, and its percentiles say how the waiting is spread over them.
+
+| Part | Is |
+| --- | --- |
+| for a worker | the request's `queue` phase, its `connect` time included |
+| for a thread | its `pickup` phase |
+| for the GIL | its `muru_request_gil_wait_seconds`, which takes in its `gil` phase; the `gil` phase where the worker sent no totals |
+| for the event loop | its `muru_request_loop_held_seconds`, which takes in its `loop` phase; the `loop` phase where the worker sent no totals |
+
+Garbage collections are not in it: `muru_request_gc_pause_seconds` is
+the collector's time while the request was in flight, some of which is
+the request's own work. The `wait=` of the access log's compact line is
+a smaller figure, the `pickup`, `gil` and `loop` phases alone: what the
+request waited inside its worker before its application was called.
 
 ### The client's part
 
@@ -350,6 +398,14 @@ spare. A high value in one phase usually means:
 | `handler` | the application | the application |
 | `body` | a large or slowly produced body, or a client slower than the worker, which `muru_response_send_blocked_seconds` [tells apart](#the-clients-part) | the application, or nothing |
 
+`loop` is never zero. An event loop with nothing to do sleeps, and a
+request that arrives then waits for it to wake before its task runs:
+some tens of microseconds when requests follow one another closely, and
+a few hundred when the loop has slept between them, so the `loop` phase
+of a lightly loaded group is longer than that of the same group kept
+busy. A `loop` of under a millisecond is that waking and not requests
+held up behind one another.
+
 `loop` high while `queue` is near zero is the mark of ASGI workers
 whose event loops are busy with Python. The edge gives an ASGI worker
 as many requests at once as its event loop's concurrency allows, far
@@ -372,7 +428,11 @@ CPU.
 four grow when the edge itself falls behind. `muru_edge_loop_lag_seconds`
 says whether it has: a task on the edge's runtime wakes every 100 ms
 and records how late it woke. While the edge keeps up that is a
-millisecond or two, which is as finely as its timers are kept. The edge's share of the machine's CPU is
+millisecond or two, which is as finely as its timers are kept. On
+macOS the system delays the timers of a process that is mostly idle to
+save power, so an idle edge there reads about a millisecond on average
+and up to 5 ms at the 95th percentile, and less once it is busy: read
+the figure against what the same edge shows when idle. The edge's share of the machine's CPU is
 `rate(muru_edge_cpu_seconds_total[5m])`, in cores. An edge that is
 late with little CPU to its name is not being given the CPU, by the
 machine or by a CPU quota.
@@ -429,7 +489,7 @@ never stretch the request percentiles or the [rollout](rollouts.md)
 gates.
 
 The buckets of `muru_request_duration_seconds` run from 1ms to 10s, and
-those of `muru_request_phase_seconds` from 10µs to 10s. Counters start from zero when
+those of `muru_request_phase_seconds` from 1µs to 10s. Counters start from zero when
 an edge process starts, so a daemon restart keeps them and an edge
 replacement resets them, which `rate()` takes in its stride. A release
 that has drained and stopped keeps its counters for as long as the edge

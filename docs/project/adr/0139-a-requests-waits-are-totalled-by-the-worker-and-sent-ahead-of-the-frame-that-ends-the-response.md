@@ -82,7 +82,29 @@ For the accounting: always on, a release setting, or one request in N.
   counted.** The interpreter takes the GIL from a running thread
   without telling anything outside it. Issue 1289 says a request waits
   "every time another thread takes it"; the worker can count only the
-  waits it sees. The guide says so.
+  waits it sees. The guide says so. A WSGI request is handed the
+  interpreter once, so its total is its `gil` phase, whatever its
+  threads contend for while the application runs, and the two
+  histograms of a WSGI group have the same count and sum. The time a
+  request's thread was off the CPU inside the application, its wall
+  time less the thread's CPU time, would bound that wait from above
+  and would also hold every sleep and every read of a socket, so it
+  would be another figure under another name, and is not added here.
+
+- **One figure for all a request waited.**
+  `muru_request_wait_seconds`, labelled app, release and group, is
+  the request's queue time, its `pickup` phase, its GIL total and its
+  loop total, the `gil` and `loop` phases standing in where the worker
+  sent no totals. It is observed for every request a worker served,
+  zero included. The collector's time is left out, since part of it is
+  the request's own work. The compact access line's `wait=` stays the
+  `pickup`, `gil` and `loop` phases, what the request waited inside
+  its worker before its application was called.
+
+- **Zeros are observed, in buckets from 1 µs.** A request that did not
+  wait counts in every bucket, so a histogram's count is the count of
+  the requests it applies to and the bucket at 1 µs is those that did
+  not wait.
 
 - **A TOTALS frame before the ending frame**, kind 16, whose payload
   is an `End` with fields 5 to 8 alone; a response that ends with an
@@ -141,8 +163,9 @@ request's cost at which the issue asked for a setting.
   application's `close()` waits for after a response of declared
   length is not in them, and a response cut short has none.
 
-- Bad: a third to a half more histogram series a group again (three
-  histograms of 19 buckets).
+- Bad: a third to a half more histogram series a group again: four
+  histograms of 21 buckets, up to 96 series, of which the buckets at 1
+  and 5 µs are 8 and `muru_request_wait_seconds` 24.
 
 ## More information
 

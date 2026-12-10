@@ -86,11 +86,19 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
     assert f'muru_request_duration_seconds_count{{{labels},phase="queue"}} 2\n' in text
 
     # Where the two requests' time went, phase by phase, in buckets from
-    # 10 microseconds.
+    # a microsecond, with their wait for a worker as a phase too.
 
     assert "# TYPE muru_request_phase_seconds histogram\n" in text
     assert f'muru_request_phase_seconds_count{{{labels},phase="handler"}} 2\n' in text, text
-    assert f'muru_request_phase_seconds_bucket{{{labels},phase="transit",le="0.00001"}}' in text
+    assert f'muru_request_phase_seconds_bucket{{{labels},phase="transit",le="0.000001"}}' in text
+    assert f'muru_request_phase_seconds_count{{{labels},phase="queue"}} 2\n' in text, text
+    assert f'muru_request_phase_seconds_bucket{{{labels},phase="queue",le="0.000005"}}' in text
+
+    # What each waited in all, zero included.
+
+    assert "# TYPE muru_request_wait_seconds histogram\n" in text
+    assert f"muru_request_wait_seconds_count{{{labels}}} 2\n" in text, text
+    assert f'muru_request_wait_seconds_bucket{{{labels},le="0.000001"}}' in text
     assert 'muru_requests_in_flight{app="shop",release="r1"} 0\n' in text, text
     assert 'muru_queue_depth{app="shop",release="r1",group="default"} 0\n' in text, text
     assert f'muru_slots_busy{{{labels},side="threads"}} 0\n' in text, text
@@ -587,9 +595,25 @@ def test_a_requests_phases_are_timed_from_the_edge_to_the_application() -> None:
             assert count == requests, (crossing, text)
             assert buckets["0.001"] >= requests - 1, (crossing, buckets)
 
-        # The buckets start at 10 microseconds.
+        # The buckets start at a microsecond.
 
-        assert "0.00001" in buckets, buckets
+        assert "0.000001" in buckets, buckets
+
+        # The wait for a worker is the same figure in both families.
+
+        _buckets, queued, count = phase(text, "plain-wsgi", "queue")
+        labels = 'app="plain-wsgi",release="r1",group="default",phase="queue"'
+        _buckets, older, served = histogram(text, "muru_request_duration_seconds", labels)
+        assert count == served == requests, text
+        assert abs(queued - older) < 1e-9, (queued, older)
+
+        # What the requests waited in all holds their wait for a worker
+        # and no more than their whole time.
+
+        labels = 'app="plain-wsgi",release="r1",group="default"'
+        _buckets, waited, count = histogram(text, "muru_request_wait_seconds", labels)
+        assert count == requests, text
+        assert queued <= waited + 1e-9, (queued, waited)
 
         # A WSGI request waits for no event loop.
 
@@ -719,6 +743,14 @@ def test_a_request_woken_behind_a_busy_event_loop_counts_the_wait() -> None:
         # when the rest of the body arrived.
 
         assert held - at_start >= 0.1, (held, at_start)
+
+        # What the requests waited in all takes the waits at each wake
+        # in, not the loop phase alone.
+
+        labels = 'app="plain-asgi",release="r1",group="default"'
+        _buckets, waited, count = histogram(text, "muru_request_wait_seconds", labels)
+        assert count == 3, text
+        assert waited >= held - 1e-9, (waited, held)
         assert count - buckets["0.1"] == 1, buckets
 
         # The buckets are the phases', from 10 microseconds, and every

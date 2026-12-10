@@ -56,8 +56,14 @@ without the figures.
 - **The family.** `muru_request_phase_seconds`, labelled app, release,
   group and phase, with the phases `edge`, `transit`, `pickup`, `gil`,
   `prepare`, `loop`, `handler`, `return` and `body` of section 5.3, in
-  buckets of 10, 25, 50, 100, 250 and 500 µs and then the older
-  family's, 1 ms to 10 s. `muru_request_duration_seconds` is exactly as
+  buckets of 1, 5, 10, 25, 50, 100, 250 and 500 µs and then the older
+  family's, 1 ms to 10 s. The two below 10 µs were added once the
+  family was measured under load: most requests of a worker that is
+  not held up wait under 10 µs for a thread and for the GIL, and the
+  first bucket held nearly all of them. The request's `queue` is a
+  phase of this family as well, observed with the value the older
+  family observes, so a wait for a worker of under a millisecond can
+  be read. `muru_request_duration_seconds` is exactly as
   it was. A phase none of a group's requests went through has no
   series.
 
@@ -132,8 +138,9 @@ What is added is counted instead. A request takes up to eight more
 readings of the monotonic clock, two at the edge and up to six in the
 worker, at 20 ns each on this machine (`Instant::now` is 16 ns): 0.16
 µs. The response head grows by about 25 bytes, the request head by 9.
-The edge observes nine histograms of 19 buckets under the lock the
-request's record already takes. That is some tenths of a microsecond
+The edge observes up to eleven histograms of 21 buckets under the
+lock the request's record already takes, `connect` (issue 1294) and
+`queue` among them. That is some tenths of a microsecond
 against the 79 µs of CPU the smallest WSGI request costs: a handful
 of clock reads, as the issue asked, and nothing to switch off.
 
@@ -145,8 +152,9 @@ of clock reads, as the issue asked, and nothing to switch off.
 
 - Good: the older family, and everything that reads it, is untouched.
 
-- Bad: nine more histograms a group, of 19 buckets each: about 190
-  series a group where the older family has 45.
+- Bad: up to eleven more histograms a group, of 21 buckets each: up
+  to 264 series a group where the older family has 45. The buckets at
+  1 and 5 µs are 20 of those and the `queue` phase 24.
 
 - Bad: a worker from before this change sends no stretches, and an edge
   from before it sends no reading, so the worker's phases are absent
