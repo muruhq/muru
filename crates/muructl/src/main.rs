@@ -6779,8 +6779,7 @@ async fn run_with(
         && let Some(choice) = registration
             .as_ref()
             .and_then(run_admin::Registration::record)
-            .and_then(|record| open::record_choices(&record).into_iter().next())
-            .filter(|choice| choice.name.ends_with(".localhost"))
+            .and_then(|record| open::start_choice(&record))
     {
         muru_common::muru_println!("{label} is at {}", choice.url);
     }

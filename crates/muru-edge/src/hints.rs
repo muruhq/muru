@@ -58,27 +58,74 @@ const UNCOMPRESSED_REASONS: &[&str] = &[
     "failed",
 ];
 
-/// The edge's own reasons a hint names, with the setting behind each and
-/// how a run sets it.
-const OWN_REASONS: &[(&str, &str, &str)] = &[
-    ("deadline", "request_deadline", "--timeout deadline="),
-    ("soft_timeout", "soft_timeout", "--timeout soft="),
-    ("hard_timeout", "hard_timeout", "--timeout hard="),
-    ("queue_full", "queue_timeout", "--timeout queue="),
-    ("cold_start_timeout", "queue_timeout", "--timeout queue="),
+/// Where the application sets a limit a cap bounds (issue 1280): the
+/// `timeouts` table of `[tool.muru]`, or `[tool.muru]` itself, and in
+/// either case a rule of `[[tool.muru.requests]]`.
+#[derive(Clone, Copy)]
+enum Capped {
+    /// A limit nothing caps: the hint names the setting alone.
+    No,
+    /// A timeout, set in `timeouts`.
+    Timeout,
+    /// A size, set beside `timeouts`.
+    Size,
+}
+
+/// The edge's own reasons a hint names, with the setting behind each,
+/// the option of a run for it, and whether that option is a cap on what
+/// the application asks for (the edge's timeouts and the body size) or
+/// sets the value itself (the worker's timeouts).
+const OWN_REASONS: &[(&str, &str, &str, Capped)] = &[
+    (
+        "deadline",
+        "request_deadline",
+        "--timeout deadline=",
+        Capped::Timeout,
+    ),
+    (
+        "soft_timeout",
+        "soft_timeout",
+        "--timeout soft=",
+        Capped::No,
+    ),
+    (
+        "hard_timeout",
+        "hard_timeout",
+        "--timeout hard=",
+        Capped::No,
+    ),
+    (
+        "queue_full",
+        "queue_timeout",
+        "--timeout queue=",
+        Capped::Timeout,
+    ),
+    (
+        "cold_start_timeout",
+        "queue_timeout",
+        "--timeout queue=",
+        Capped::Timeout,
+    ),
     (
         "client_timeout",
         "body_idle_timeout",
         "--timeout body_idle=",
+        Capped::Timeout,
     ),
     (
         "worker_stalled",
         "loop_stall_timeout or gil_stall_timeout",
         "--timeout loop_stall= or gil_stall=",
+        Capped::No,
     ),
-    ("body_too_large", "max_body_size", "--max-body-size"),
-    ("upload_too_large", "max_file_size", ""),
-    ("too_many_files", "max_files", ""),
+    (
+        "body_too_large",
+        "max_body_size",
+        "--max-body-size",
+        Capped::Size,
+    ),
+    ("upload_too_large", "max_file_size", "", Capped::No),
+    ("too_many_files", "max_files", "", Capped::No),
 ];
 
 /// One hint: what stands out, the panel it comes from and the figure.
@@ -476,24 +523,33 @@ fn imported(hints: &mut Vec<Hint>, record: &admin::RequestRecord, worker: &admin
     });
 }
 
-/// A request Muru answered itself, for a reason a setting governs.
+/// A request Muru answered itself, for a reason a setting governs. A
+/// limit a cap bounds names the application's setting first, which is
+/// what raises it, and then the cap, which only lowers it.
 fn answered(hints: &mut Vec<Hint>, record: &admin::RequestRecord) {
-    let Some((reason, setting, flag)) = OWN_REASONS
+    let Some((reason, setting, flag, capped)) = OWN_REASONS
         .iter()
-        .find(|(reason, _, _)| *reason == record.reason)
+        .find(|(reason, _, _, _)| *reason == record.reason)
     else {
         return;
     };
 
-    let flag = if flag.is_empty() {
-        String::new()
-    } else {
-        format!(" ({flag} for a run)")
+    let rule = "a [[tool.muru.requests]] rule";
+
+    let advice = match capped {
+        Capped::Timeout => format!(
+            "the application sets {setting} in [tool.muru] timeouts or {rule}, up to the cap ({flag} for a run)"
+        ),
+        Capped::Size => format!(
+            "the application sets {setting} in [tool.muru] or {rule}, up to the cap ({flag} for a run)"
+        ),
+        Capped::No if flag.is_empty() => format!("the setting is {setting}"),
+        Capped::No => format!("the setting is {setting} ({flag} for a run)"),
     };
 
     hints.push(Hint {
         text: format!(
-            "Muru answered the request itself, {} {reason}; the setting is {setting}{flag}",
+            "Muru answered the request itself, {} {reason}; {advice}",
             record.status
         ),
         panel: "Errors",
@@ -817,7 +873,17 @@ mod tests {
         let found = answered(504, "deadline");
         assert_eq!(
             found[0][0],
-            "Muru answered the request itself, 504 deadline; the setting is request_deadline (--timeout deadline= for a run)"
+            "Muru answered the request itself, 504 deadline; the application sets request_deadline in [tool.muru] timeouts or a [[tool.muru.requests]] rule, up to the cap (--timeout deadline= for a run)"
+        );
+        assert!(answered(413, "body_too_large")[0][0].ends_with(
+            "the application sets max_body_size in [tool.muru] or a [[tool.muru.requests]] rule, up to the cap (--max-body-size for a run)"
+        ));
+
+        // A worker's timeout is set by the option, and is no cap.
+
+        assert!(
+            answered(504, "soft_timeout")[0][0]
+                .ends_with("the setting is soft_timeout (--timeout soft= for a run)")
         );
         assert_eq!(
             (found[0][1].as_str(), found[0][2].as_str()),

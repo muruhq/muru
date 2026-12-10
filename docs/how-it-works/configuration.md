@@ -254,14 +254,8 @@ app shop belongs to the deployment shop, and an apply of the deployment blog doe
 ```
 
 A second checkout that deploys `shop` makes releases of the same
-application, and says so:
-
-```console
-$ cd ~/other/shop && muructl deploy
-muru: warning: shop's serving release r4 came from /srv/shop; this deploy is from /home/me/other/shop, and makes a release of the same application
-```
-
-Two copies side by side need two names. A staging copy is deployed as
+application, whichever directory it is in. Two copies side by side
+need two names. A staging copy is deployed as
 `muructl deploy shop-staging`, and is an application of its own with
 its own settings, releases and data.
 

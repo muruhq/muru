@@ -6,6 +6,7 @@ or as files, and never records, exports or prints their values."""
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -76,7 +77,7 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
     daemon = start_daemon(
         tmp_path,
         config_extra=(
-            "[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+            "[secrets.store.local]\nkind = 'file'\n\n"
             "[secrets.store.mounted]\nkind = 'file'\n\n"
             "[secrets.store.ci]\nkind = 'env'\n\n"
             "[secrets.store.vault]\nkind = 'exec'\n"
@@ -97,24 +98,38 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
         assert listed[:2] == ["db-password:", "set"] and listed[2].endswith("Z"), listed
         answer = json.loads(daemon.muructl("secret", "list", "local", "--json").stdout)
         (entry,) = answer["secrets"]
-        assert entry["key"] == "db-password" and entry["has_value"] and entry["writable"], entry
+        assert entry["key"] == "db-password" and entry["has_value"], entry
+        assert "writable" not in entry, entry
         assert entry["set_unix_ms"] > 0 and "hunter2" not in json.dumps(answer), answer
 
-        # The daemon writes only a file store its file marks writable,
-        # and takes a value that is text, not empty and not too long.
-        # What is refused leaves the old value.
+        # Issue 1253: the daemon writes any file store, with no key to
+        # mark it, but not one whose directory its user cannot write,
+        # which it names with the store; and it takes a value that is
+        # text, not empty and not too long. What is refused leaves the
+        # old value. The superuser writes a directory whatever its mode.
+
+        mounted = secrets_dir / "mounted"
+        daemon.muructl("secret", "set", "mounted", "token", stdin="mounted-value\n")
+        mounted.chmod(0o500)
+        unwritable = (
+            f"the directory of the secret store mounted, {mounted}, cannot be written by "
+            "{who} (Permission denied (os error 13))"
+        )
 
         for store, why in (
-            ("mounted", "secret store mounted is not writable: set writable = true"),
+            ("mounted", unwritable.format(who="the daemon's user")),
             ("ci", "secret store ci is not a file store"),
             ("nowhere", "no secret store named nowhere"),
         ):
+            if store == "mounted" and os.geteuid() == 0:
+                continue
+
             refused = daemon.muructl("secret", "set", store, "token", check=False, stdin="x\n")
             assert refused.returncode != 0 and why in refused.stderr, refused
             refused = daemon.muructl("secret", "remove", store, "token", check=False)
             assert refused.returncode != 0 and why in refused.stderr, refused
 
-        assert not (secrets_dir / "mounted").exists()
+        assert (mounted / "token").read_text() == "mounted-value"
 
         for value, why in (("\n", "the value is empty"), ("x" * 65537, "at most 65536")):
             refused = daemon.muructl(
@@ -251,21 +266,31 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
         daemon.muructl("drain", "plain@r1")
         assert not file_path.exists()
 
-        # Marking a store that Muru does not keep writable refuses the
-        # daemon's file.
+        # A store's table has no writable key, and a file that still
+        # has it is refused as any unknown key is.
 
         config = daemon.base / "muru.toml"
         before = config.read_text()
         config.write_text(before.replace("kind = 'env'\n", "kind = 'env'\nwritable = true\n"))
         refused = daemon.muructl("daemon", "reload", check=False)
         assert refused.returncode != 0
-        assert "writable is a file store's" in refused.stdout + refused.stderr, refused
+        assert "unknown field `writable`" in refused.stdout + refused.stderr, refused
         config.write_text(before)
 
         # With no daemon running the store's files are written as they
-        # are with one, by the same checks.
+        # are with one, by the same checks, and the directory that
+        # cannot be written is refused the same way, for this user.
 
         daemon.stop()
+
+        if os.geteuid() != 0:
+            why = unwritable.format(who="the user running this command")
+            refused = daemon.muructl("secret", "set", "mounted", "token", check=False, stdin="x\n")
+            assert refused.returncode != 0 and why in refused.stderr, refused
+            refused = daemon.muructl("secret", "remove", "mounted", "token", check=False)
+            assert refused.returncode != 0 and why in refused.stderr, refused
+
+        mounted.chmod(0o700)
         daemon.muructl("secret", "set", "local", "offline", stdin="kept-offline\n")
         assert (secrets_dir / "local" / "offline").read_text() == "kept-offline"
         listed = daemon.muructl("secret", "list", "local").stdout
@@ -283,9 +308,7 @@ def test_secrets_are_resolved_from_every_kind_of_store_and_never_shown(tmp_path:
 def test_declared_releases_carry_env_tables_and_unknown_stores_are_refused(
     tmp_path: Path,
 ) -> None:
-    daemon = start_daemon(
-        tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n"
-    )
+    daemon = start_daemon(tmp_path, config_extra="[secrets.store.local]\nkind = 'file'\n")
 
     try:
         daemon.muructl("secret", "set", "local", "greeting", stdin="hello\n")
@@ -383,7 +406,7 @@ def test_a_start_that_is_given_up_leaves_no_secret_files(tmp_path: Path) -> None
 
     daemon = start_daemon(
         tmp_path,
-        config_extra="[secrets.store.local]\nkind = 'file'\nwritable = true\n\n"
+        config_extra="[secrets.store.local]\nkind = 'file'\n\n"
         "[secrets.default]\nstore = 'local'\nkey = '${secret:name}'\n",
     )
     files = daemon.files_dir

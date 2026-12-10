@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0133
 date: 2026-12-08
 ---
 
@@ -100,3 +100,9 @@ and appendix B. [ADR 0123](0123-the-configuration-model.md) (names and
 bindings), [ADR 0128](0128-the-key-of-the-secret-default-is-a-template.md)
 (the default's key). Roles for the calls wait for issue 146, and seeing
 what changed since a release started is issue 1057.
+
+The `writable` key, and with it the rule that only a store so marked is
+written, is superseded by
+[ADR 0133](0133-a-file-secret-store-has-no-writable-key.md): any file
+store is written, and a directory that cannot be is refused when the
+write is tried. The rest of the decision stands.

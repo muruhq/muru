@@ -115,7 +115,8 @@ def test_a_deploy_with_no_key_uses_a_deployment_of_the_applications_name(
     # that reads no file, puts the application in a deployment of its own
     # name, as an apply of the same file does; an application a named
     # deployment owns stays there; and a deploy from another directory
-    # than the serving release's says so.
+    # than the serving release's makes the next release with no warning
+    # (issue 1279).
 
     daemon = start_daemon(tmp_path)
     python = ["--python", sys.executable]
@@ -160,21 +161,18 @@ def test_a_deploy_with_no_key_uses_a_deployment_of_the_applications_name(
         ) in applied.stdout, applied.stdout
         assert "blog" not in applied.stdout, applied.stdout
 
-        # A second deploy keeps the deployment, and one from another
-        # checkout warns, in the plan as well.
+        # A second deploy keeps the deployment, and so does one from
+        # another directory, which warns of nothing, in the plan as well.
 
         again = daemon.muructl("deploy", *python, cwd=shop)
         assert "muru: shop: deployment shop (kept)" in again.stderr, again.stderr
         assert "warning" not in again.stderr, again.stderr
 
-        warning = (
-            f"muru: warning: shop's serving release r2 came from {shop.resolve()}; this deploy "
-            f"is from {feature.resolve()}, and makes a release of the same application"
-        )
         plan = daemon.muructl("deploy", *python, "--dry-run", cwd=feature)
-        assert warning in plan.stderr, plan.stderr
+        assert "warning" not in plan.stderr, plan.stderr
         elsewhere = daemon.muructl("deploy", *python, cwd=feature)
-        assert warning in elsewhere.stderr, elsewhere.stderr
+        assert "muru: shop: deployment shop (kept)" in elsewhere.stderr, elsewhere.stderr
+        assert "warning" not in elsewhere.stderr, elsewhere.stderr
 
         # An application that app set made is default's until its first
         # deploy, which moves it and says so; app set still works on it.

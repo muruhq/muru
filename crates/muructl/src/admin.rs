@@ -6337,8 +6337,7 @@ async fn secret_way(socket: &SocketArgs, files: &DaemonFileArgs) -> anyhow::Resu
 }
 
 /// The file store `store` of the daemon's file, for writing it with no
-/// daemon running: its directory and whether its table marks it
-/// writable.
+/// daemon running.
 fn secret_store_files(
     locations: &Locations,
     store: &str,
@@ -6381,6 +6380,22 @@ fn secret_value() -> anyhow::Result<String> {
     muru_controller::secrets::check_value(&value)
         .map_err(|error| anyhow::anyhow!("{error}: give the value on standard input"))?;
     Ok(value)
+}
+
+/// Why a write or a removal of the store's files failed, with no
+/// daemon running: a directory this user cannot write is named with its
+/// store, as the daemon names it for its own user (issue 1253).
+fn secret_files_error(
+    stored: &pb::SecretRef,
+    doing: &str,
+    error: muru_controller::secrets::ValueError,
+) -> anyhow::Error {
+    let label = format!("{}/{}", stored.store, stored.key);
+
+    match error.unwritable(&stored.store, "the user running this command") {
+        Some(unwritable) => anyhow::anyhow!("secret {label}: {unwritable}"),
+        None => anyhow::Error::new(error).context(format!("{doing} secret {label}")),
+    }
 }
 
 /// One line of a listing: the key, whether and when it was set, and
@@ -6459,14 +6474,8 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                     let store = secret_store_files(&locations, &stored.store)?;
                     let directory = store.directory().expect("a file store");
 
-                    muru_controller::secrets::set_value(
-                        directory,
-                        &stored.key,
-                        &secret_value()?,
-                    )
-                    .with_context(|| {
-                        format!("setting secret {}/{}", stored.store, stored.key)
-                    })?;
+                    muru_controller::secrets::set_value(directory, &stored.key, &secret_value()?)
+                        .map_err(|error| secret_files_error(&stored, "setting", error))?;
 
                     pb::Secret {
                         store: stored.store,
@@ -6524,7 +6533,6 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                                 has_value: Some(true),
                                 set_unix_ms: Some(set),
                                 uses: Vec::new(),
-                                writable: found.writable,
                             })
                             .collect(),
                     }
@@ -6576,9 +6584,8 @@ pub async fn secret(command: SecretCommand) -> anyhow::Result<()> {
                     let store = secret_store_files(&locations, &stored.store)?;
                     let directory = store.directory().expect("a file store");
 
-                    muru_controller::secrets::remove_value(directory, &stored.key).with_context(
-                        || format!("removing secret {}/{}", stored.store, stored.key),
-                    )?;
+                    muru_controller::secrets::remove_value(directory, &stored.key)
+                        .map_err(|error| secret_files_error(&stored, "removing", error))?;
 
                     pb::Secret {
                         store: stored.store,
@@ -6730,7 +6737,6 @@ impl ReleaseArgs {
     /// gives them.
     pub(crate) fn request(self, app: &str, source: &str, python: String) -> pb::DeployRequest {
         pb::DeployRequest {
-            packed_from: String::new(),
             deploy_file: String::new(),
             deploy_file_path: String::new(),
             metadata: std::collections::BTreeMap::new(),
@@ -6984,7 +6990,6 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         if let Some(snapshot) = &snapshot {
             request.planned_source = snapshot.packed.digest.clone();
-            request.packed_from = source.display().to_string();
         }
 
         let mut plan = client
@@ -7045,7 +7050,6 @@ pub async fn deploy(args: DeployArgs) -> anyhow::Result<i32> {
 
         request.source = String::new();
         request.stored_source = stored.digest;
-        request.packed_from = source.display().to_string();
     }
 
     let release = client.deploy(request).await.map_err(explain)?.into_inner();
@@ -14379,15 +14383,19 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
 
     // Access log records are kept as JSON lines already; any other line
     // becomes a JSON line of the admin API's log line. `named` is a host
-    // whose records are picked out of access.log by its name.
+    // whose records are picked out of access.log by its name, and by
+    // those of the automatic hosts that are like it (issue 1281).
 
     while let Some(line) = lines.next().await {
         let line = line?;
 
-        if let Some(name) = &named {
+        if let Some(names) = &named {
             let of_host = serde_json::from_str::<serde_json::Value>(&line.line)
                 .ok()
-                .and_then(|record| Some(record.get("virtual_host")?.as_str()? == name))
+                .and_then(|record| {
+                    let host = record.get("virtual_host")?.as_str()?;
+                    Some(names.iter().any(|name| name == host))
+                })
                 .unwrap_or(false);
 
             if !of_host {
@@ -14425,10 +14433,11 @@ fn host_has_own_file(name: &str, access_log_file: &str, format: &str) -> anyhow:
     Ok(own_file)
 }
 
-/// A release's output or the access log, with the host whose records are
-/// to be picked out of it. With no daemon listening and no socket named,
-/// they come from the files.
-async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)> {
+/// A release's output or the access log, with the names of the hosts
+/// whose records are to be picked out of it: the host asked for and the
+/// automatic hosts that are like it. With no daemon listening and no
+/// socket named, they come from the files.
+async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<Vec<String>>)> {
     let endpoint = args.socket.endpoint()?;
     let locations = daemon_locations(&args.socket, &args.files);
 
@@ -14455,6 +14464,7 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
     // names its virtual host.
 
     let mut own_file = false;
+    let mut alike = Vec::new();
 
     if let Some(name) = &args.host {
         let hosts = client
@@ -14468,6 +14478,17 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
             .find(|host| host.name == *name)
             .ok_or_else(|| anyhow::anyhow!("no virtual host named {name}"))?;
         own_file = host_has_own_file(name, &host.access_log_file, &host.access_log_format)?;
+
+        // An automatic host that is like this one is the same site by
+        // another name (section 4.3), so its records are the host's too.
+        // In a file of the host's own they already are, since the
+        // automatic host writes where the host does.
+
+        alike = hosts
+            .iter()
+            .filter(|host| host.like == *name)
+            .map(|host| host.name.clone())
+            .collect();
     }
 
     let stream = client
@@ -14484,7 +14505,12 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
         .map_err(explain)?
         .into_inner();
 
-    let named = args.host.clone().filter(|_| !own_file);
+    let named = args
+        .host
+        .clone()
+        .filter(|_| !own_file)
+        .map(|name| std::iter::once(name).chain(alike).collect());
+
     Ok((Box::pin(stream.map(|line| line.map_err(explain))), named))
 }
 
@@ -14495,7 +14521,7 @@ async fn log_lines(args: &LogsArgs) -> anyhow::Result<(LogLines, Option<String>)
 fn file_log_lines(
     args: &LogsArgs,
     locations: &Locations,
-) -> anyhow::Result<(LogLines, Option<String>)> {
+) -> anyhow::Result<(LogLines, Option<Vec<String>>)> {
     let store = |needed_for: &str| -> anyhow::Result<muru_controller::store::Store> {
         let path = locations.state_store();
 
@@ -14537,7 +14563,7 @@ fn file_log_lines(
                         String::new(),
                         String::new(),
                         locations.access_log(),
-                        Some(name.clone()),
+                        Some(vec![name.clone()]),
                     )
                 }
             }

@@ -9,8 +9,9 @@ the debugger at its first line.
 
 In a worker, ``breakpoint()`` waits for an attach: it records where it
 stopped, raises the ``debug.breakpoint`` event, takes its request out of
-the timeouts, and gives up after ``timeout`` seconds (60 by default) and
-carries on.
+the timeouts, has the edge stop the request deadline's clock until the
+wait or the session that takes it ends, and gives up after ``timeout``
+seconds (60 by default) and carries on.
 
 With ``dap`` the session is a relay instead: the bytes of the Debug
 Adapter Protocol, base64 in each exchange, between the operator's IDE and
@@ -100,6 +101,7 @@ class Session:
         self.started = time.monotonic()
         self.last_line = self.started
         self.where = ""
+        self.held: str | None = None
         self.debugger: Debugger | None = None
 
     # pdb reads and writes through these.
@@ -167,6 +169,7 @@ class Session:
             self.ended = True
             self.changed.notify_all()
 
+        _release(self.held)
         event("debug.detached", "info", f"the debugger session at {self.where} ended")
 
 
@@ -206,6 +209,7 @@ class Relay:
         self.started = time.monotonic()
         self.last_line = self.started
         self.where = ""
+        self.held: str | None = None
         reader = threading.Thread(target=self.read, name="muru-dap", daemon=True)
         _keep_running(reader)
         reader.start()
@@ -267,6 +271,7 @@ class Relay:
             self.changed.notify_all()
 
         self.connection.close()
+        _release(self.held)
         event("debug.detached", "info", f"the debugger session at {self.where} ended")
 
 
@@ -306,6 +311,16 @@ class Waiting:
         self.thread = threading.get_ident()
         self.ready = threading.Event()
         self.session: Session | Relay | None = None
+        self.held: str | None = None
+
+
+def _release(held: str | None) -> None:
+    """Tell the edge the debugger has let go of the request it held, if it held one."""
+
+    if held is not None:
+        from muru import _native
+
+        _native.release_request(held)
 
 
 def breakpoint_hook(*args: Any, timeout: float = BREAKPOINT_TIMEOUT, **kwargs: Any) -> None:
@@ -319,19 +334,30 @@ def breakpoint_hook(*args: Any, timeout: float = BREAKPOINT_TIMEOUT, **kwargs: A
     with _lock:
         _waiting.append(waiting)
 
-    _native.suspend_timeouts()
+    # A request on a thread of its own is taken out of the soft and hard
+    # timeouts, and the edge stops its deadline's clock until the wait
+    # or the session that takes it ends. A request on the event loop has
+    # no thread of its own, so its timeouts and its deadline run on.
+
+    exempt = _native.suspend_timeouts()
+    waiting.held = _native.hold_request()
     name = _worker["name"]
 
     # The line names the command that works as it is: the application
     # as the daemon or the run names it, and this worker.
 
-    from muru import context
+    from muru import context, request_id
+
+    still = ""
+
+    if not exempt and request_id() is not None:
+        still = "; this request is on the event loop, so its timeouts and deadline still run"
 
     event(
         "debug.breakpoint",
         "warning",
         f"breakpoint() at {waiting.where} waits {timeout:g} s for muructl debug attach "
-        f"{context().app} --worker {name}",
+        f"{context().app} --worker {name}{still}",
     )
 
     # Waiting in a coroutine holds the event loop, so the wait beats for
@@ -355,6 +381,7 @@ def breakpoint_hook(*args: Any, timeout: float = BREAKPOINT_TIMEOUT, **kwargs: A
         session = waiting.session
 
     if session is None:
+        _release(waiting.held)
         event(
             "debug.breakpoint_expired",
             "info",
@@ -432,6 +459,7 @@ def attach(dap: bool = False) -> dict[str, Any]:
 
         if waiting is not None:
             session.where = waiting.where
+            session.held = waiting.held
             waiting.session = session
 
     if waiting is not None:

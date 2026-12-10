@@ -1,6 +1,6 @@
 //! The Admin API's secret calls (design specification section 10.8,
-//! issue 1228): setting, removing and listing the values of a file
-//! store the daemon's file marks writable. A call names a store and a
+//! issues 1228 and 1253): setting, removing and listing the values of a
+//! file store. A call names a store and a
 //! key, or an application and a secret by the name its project gives
 //! it, for which the store and key are found as a deploy finds them.
 //! Nothing here reads a value, and no message, answer or event holds
@@ -183,35 +183,30 @@ pub fn find(
 }
 
 /// The directory of the store a call would write, which is a file
-/// store the daemon's file marks writable.
-fn writable(found: &Found) -> Result<&Path, Status> {
-    let name = &found.store.name;
-
-    let Some(directory) = found.store.directory() else {
-        return Err(Status::failed_precondition(format!(
-            "secret store {name} is not a file store: Muru does not keep its values, so it \
-             neither sets nor removes them"
-        )));
-    };
-
-    if !found.store.writable {
-        return Err(Status::failed_precondition(format!(
-            "secret store {name} is not writable: set writable = true in \
-             [secrets.store.{name}] of the daemon's file and reload it"
-        )));
-    }
-
-    Ok(directory)
+/// store: the values of an env or exec store are not Muru's to keep.
+fn directory(found: &Found) -> Result<&Path, Status> {
+    found.store.directory().ok_or_else(|| {
+        Status::failed_precondition(format!(
+            "secret store {} is not a file store: Muru does not keep its values, so it \
+             neither sets nor removes them",
+            found.store.name
+        ))
+    })
 }
 
 /// Why a write or a removal failed, as a status: what the caller gave
-/// wrong, what is not there, or what the daemon could not do.
+/// wrong, what is not there, a directory the daemon's user cannot
+/// write, or what the daemon could not do.
 fn refused(found: &Found, error: ValueError) -> Status {
+    if let Some(unwritable) = error.unwritable(&found.store.name, "the daemon's user") {
+        return Status::failed_precondition(format!("secret {}: {unwritable}", found.label()));
+    }
+
     let message = format!("secret {}: {error}", found.label());
 
     match error {
         ValueError::NotFound(_) => Status::not_found(message),
-        ValueError::Io { .. } => Status::internal(message),
+        ValueError::Io { .. } | ValueError::Unwritable { .. } => Status::internal(message),
         ValueError::InvalidKey(_)
         | ValueError::EmptyValue
         | ValueError::TooLong(_)
@@ -228,7 +223,7 @@ pub fn set(
     value: &str,
 ) -> Result<(Found, pb::Secret), Status> {
     let found = find(state, provisioning, target)?;
-    let directory = writable(&found)?;
+    let directory = directory(&found)?;
 
     crate::secrets::set_value(directory, &found.key, value)
         .map_err(|error| refused(&found, error))?;
@@ -244,7 +239,7 @@ pub fn remove(
     target: &Target,
 ) -> Result<(Found, pb::Secret), Status> {
     let found = find(state, provisioning, target)?;
-    let directory = writable(&found)?;
+    let directory = directory(&found)?;
 
     crate::secrets::remove_value(directory, &found.key).map_err(|error| refused(&found, error))?;
 
@@ -288,7 +283,6 @@ fn entry(store: &Store, key: &str, uses: &[Use]) -> pb::Secret {
             .then(|| set_at(store, key))
             .flatten(),
         uses: uses.iter().map(Use::message).collect(),
-        writable: store.writable,
     }
 }
 
@@ -461,7 +455,6 @@ pub fn list(
                     has_value: Some(false),
                     set_unix_ms: None,
                     uses: reaching.iter().map(Use::message).collect(),
-                    writable: false,
                 },
             }
         })
@@ -473,25 +466,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_call_reaches_only_a_checked_key_of_a_writable_file_store() {
+    fn a_call_reaches_only_a_checked_key_of_a_file_store() {
         let dir = std::env::temp_dir().join(format!("muru-secret-admin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("outside"), "kept").unwrap();
 
-        let store = |name: &str, kind: crate::secrets::Kind, writable: bool| Store {
+        let store = |name: &str, kind: crate::secrets::Kind| Store {
             name: name.to_owned(),
             kind,
-            writable,
         };
         let file = |name: &str| crate::secrets::Kind::File(dir.join(name));
 
         let state = crate::store::Store::in_memory().unwrap();
         let provisioning = Provisioning::for_daemon(&muru_config::Tools::default(), &dir);
         provisioning.set_secret_stores(vec![
-            store("site", file("site"), true),
-            store("mounted", file("mounted"), false),
-            store("ci", crate::secrets::Kind::Env, false),
+            store("site", file("site")),
+            store("mounted", file("mounted")),
+            store("ci", crate::secrets::Kind::Env),
         ]);
         provisioning.set_secret_default(Some(muru_config::SecretDefault {
             store: "site".to_owned(),
@@ -553,11 +545,10 @@ mod tests {
             "kept"
         );
 
-        // What is not a writable file store is not written, and a
-        // target that names nothing a secret could have is refused.
+        // What is not a file store is not written, and a target that
+        // names nothing a secret could have is refused.
 
         for (target, code) in [
-            (stored("mounted", "token"), tonic::Code::FailedPrecondition),
             (stored("ci", "TOKEN"), tonic::Code::FailedPrecondition),
             (stored("nowhere", "token"), tonic::Code::NotFound),
             (named("shop", "API_KEY"), tonic::Code::InvalidArgument),
@@ -570,7 +561,38 @@ mod tests {
             );
         }
 
-        assert!(!dir.join("mounted").exists());
+        // Issue 1253: any file store is written, with no key to mark
+        // it, and one whose directory the daemon's user cannot write is
+        // refused by a write and by a removal with the store and the
+        // directory named. The superuser writes it whatever its mode.
+
+        set(&state, &provisioning, &stored("mounted", "token"), "t").unwrap();
+
+        let superuser = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()) == 0;
+
+        if !superuser {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mounted = dir.join("mounted");
+            std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let expected = format!(
+                "secret mounted/token: the directory of the secret store mounted, {}, cannot \
+                 be written by the daemon's user (Permission denied (os error 13)): Muru sets \
+                 and removes values only in a directory that user can write",
+                mounted.display()
+            );
+
+            for refused in [
+                set(&state, &provisioning, &stored("mounted", "token"), "x").unwrap_err(),
+                remove(&state, &provisioning, &stored("mounted", "token")).unwrap_err(),
+            ] {
+                assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+                assert_eq!(refused.message(), expected);
+            }
+
+            std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         // A listing of the store has the key with what reaches it, and
         // of the application the key its binding now names, unset.

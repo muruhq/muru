@@ -169,6 +169,48 @@ A name a declared host claims, exactly or by a wildcard such as
 names stay beside declared hosts, so `shop.localhost` goes on answering
 after a file gives the application its public name.
 
+When a declared host serves the application, its automatic name reaches
+the same site. The automatic host takes that host's routes, a static
+route or a route to an upstream among them, and its settings: its
+limits, error pages, rate limits, headers, compression, access log and
+maintenance mode. A [worker group](worker-groups.md) or a request rule
+whose `host` list names the declared host takes the requests by the
+automatic name as well, and `muructl logs --access --host shop` shows
+the records of both. With this file `shop.localhost:9080/static/app.css`
+is the file `shop.example.com/static/app.css` is:
+
+```toml
+[host.shop]
+names = ["shop.example.com"]
+
+[[route]]
+host = "shop"
+path = "/static/"
+static = "site/static"
+
+[[route]]
+host = "shop"
+app = "shop"
+```
+
+```console
+$ muructl route list
+HOST             PATH                     DEPLOYMENT       TARGET
+shop             /                        shop             shop
+shop             /static/                 shop             static /srv/shop/site/static
+shop.localhost   /                        -                shop [automatic]
+shop.localhost   /static/                 -                static /srv/shop/site/static [automatic]
+```
+
+The declared host's names, listeners and certificate, its canonical
+name and its redirects to that name and to HTTPS stay its own, and the
+automatic host is never the default host. When several declared hosts
+route to the application, the one the automatic name is like is the
+default host, else the first with a route at `/` to the application;
+when none routes to it, or several do only under other paths, the
+automatic name goes to the application at `/`. An automatic host and
+its routes belong to no deployment, which the listings show as `-`.
+
 The names are answered only by a user daemon and only on loopback
 listeners. A listener on any other address answers the declared hosts
 alone, and the system daemon answers no automatic names. To turn them

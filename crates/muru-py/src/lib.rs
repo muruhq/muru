@@ -344,6 +344,33 @@ fn suspend_timeouts() -> bool {
         .is_some_and(|shared| shared.exempt_thread(thread))
 }
 
+/// Tell the edge that a debugger holds the request the calling thread
+/// serves at a breakpoint, so the edge stops the request deadline's
+/// clock until `release_request` (section 5.5). Returns the request's
+/// id, or none when the thread serves no request of its own.
+#[pyfunction]
+fn hold_request() -> Option<String> {
+    // SAFETY: PyThread_get_thread_ident reads the calling thread's
+    // identifier and needs no interpreter state.
+
+    let thread = unsafe { pyo3::ffi::PyThread_get_thread_ident() } as u64;
+
+    SERVING
+        .lock()
+        .expect("serving poisoned")
+        .upgrade()
+        .and_then(|shared| shared.hold_thread(thread))
+}
+
+/// Tell the edge that the debugger has let go of the request
+/// `hold_request` named, whose deadline's clock runs again.
+#[pyfunction]
+fn release_request(request_id: &str) {
+    if let Some(shared) = SERVING.lock().expect("serving poisoned").upgrade() {
+        shared.release_request(request_id);
+    }
+}
+
 /// Note that the calling thread, one of a pool for synchronous code
 /// (section 6.6), has started a call, for the request with the edge's id
 /// `request_id` when the call was made in one. `pool` is the pool's
@@ -435,6 +462,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memory_usage, m)?)?;
     m.add_function(wrap_pyfunction!(set_title, m)?)?;
     m.add_function(wrap_pyfunction!(suspend_timeouts, m)?)?;
+    m.add_function(wrap_pyfunction!(hold_request, m)?)?;
+    m.add_function(wrap_pyfunction!(release_request, m)?)?;
     m.add_function(wrap_pyfunction!(requests, m)?)?;
     m.add_function(wrap_pyfunction!(loop_beat, m)?)?;
     m.add_function(wrap_pyfunction!(sync_entered, m)?)?;

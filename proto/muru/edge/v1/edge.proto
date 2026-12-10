@@ -379,6 +379,7 @@ message Host {
   Maintenance maintenance = 19;         // section 4.12: the host's maintenance mode and its exemptions; off when absent
   bool https_redirect_permanent = 20;   // section 4.3: the redirect to HTTPS is a 308
   bool canonical_redirect_permanent = 21; // the redirect to the canonical name is a 308
+  string like = 22;                     // section 4.3: the declared host an automatic host takes its routes and settings from, which a worker group or a rule for that host covers too (issue 1281); empty otherwise
 }
 
 // A route (section 4.5): a path prefix of a host to an application, or
