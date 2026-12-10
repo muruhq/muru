@@ -1856,6 +1856,43 @@ mod tests {
     }
 
     #[test]
+    fn the_timing_panels_legend_says_what_every_span_is() {
+        // Every name the timeline can draw, which the legend under it
+        // describes.
+
+        let legend = include_str!("../panels/timing.html");
+
+        for name in [
+            "request",
+            "routing at the edge",
+            "waiting for a worker",
+            "crossing to the worker",
+            "in the worker",
+            "waiting for a thread",
+            "waiting for the GIL",
+            "preparing the request",
+            "waiting for the event loop",
+            "running the application",
+            "producing the body",
+            "finishing",
+            "importing modules",
+            "waiting for an import",
+            "event loop held",
+            "crossing back",
+            "sending the response",
+        ] {
+            assert!(legend.contains(&format!("<dt>{name}</dt>")), "{name}");
+        }
+
+        for name in ["response started", "response head at the edge"] {
+            assert!(
+                legend.contains(&format!("<dt><em>{name}</em></dt>")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_timing_panel_marks_what_held_the_request_up() {
         let mut record = fixture();
         let worker = record.from_worker.as_mut().unwrap();
