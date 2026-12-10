@@ -43,7 +43,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_requests_total` | counter | app, release, group, mount, status, reason, client_class | requests completed; `status` is the class (`2xx`), `reason` is present when Muru generated the response, with the values the [error responses](../reference/errors.md) page lists, and `client_class` is the request's [class](client-classes.md) |
 | `muru_request_duration_seconds` | histogram | app, release, group, phase | time in the `queue` (waiting for a worker slot), in the `application` (until the response head arrived) and in `total`; the first two only for requests a worker served |
 | `muru_request_phase_seconds` | histogram | app, release, group, phase | [where a request's time went](#where-a-requests-time-goes), phase by phase: `edge`, `queue`, `connect`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return` and `body`, in buckets from 1 µs to 10 s; a phase a group's requests never have, as `loop` for WSGI, has no series |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker measures a wait, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
+| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker hands it to Python: a sign of contention, not the time lost to it; in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
 | `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
@@ -275,16 +275,15 @@ phases are not observed and the others are.
 ### What a request waited for
 
 The phases end at the response head, and a request goes on waiting
-after its application has started. Three more histograms hold what each
-request waited for over its whole length, as its worker measured it and
-told the edge with the end of the response:
+after its application has started. Three more histograms hold what the
+worker measured each request waiting for up to its end, which it tells
+the edge with the end of the response:
 
 | Metric | Holds |
 | --- | --- |
-| `muru_request_gil_wait_seconds` | histogram | app, release, group | how long each request [waited for the GIL](#what-a-request-waited-for) at the points its worker measures a wait, in the buckets of `muru_request_phase_seconds`; absent for workers without a GIL |
+| `muru_request_gil_wait_seconds` | the request's waits for the GIL at the points the worker hands it to Python, summed: once for WSGI, as its thread picks the request up, which is also its `gil` phase; for ASGI at the start and at each wake of its task |
 | `muru_request_gc_pause_seconds` | the time of the garbage collections that ran in the worker while the request was in flight, each of which stops every thread of the worker |
 | `muru_request_loop_held_seconds` | the time an ASGI request waited for the event loop to run its task: as it started, which is also its `loop` phase, and each time the worker woke it, with more of the request body or with room to send more of the response |
-| `muru_request_wait_seconds` | histogram | app, release, group | how long each request a worker served [waited in all](#all-of-a-requests-waiting): for a worker, for a thread, for the GIL and for the event loop, in the same buckets |
 
 These are not further phases. The waits after the application started
 are inside `handler` or `body`, and are not taken out of them.
@@ -292,9 +291,14 @@ are inside `handler` or `body`, and are not taken out of them.
 A worker measures a GIL wait where it hands the interpreter back to
 application code. A thread that loses the GIL to another in the middle
 of the application's own Python waits too, and that wait is the
-interpreter's own doing, which the worker does not see: it is in
-`handler` and in the worker's CPU, and `muru_gil_wait_seconds` rising
-across a worker's threads is the sign of it. A WSGI request is handed
+interpreter's own doing, which the worker does not see. So
+`muru_request_gil_wait_seconds` and the `gil` phase are a sign of
+contention for the GIL, not the amount of time lost to it. When they
+rise, the cost is inside `handler`, which grows as the threads of a
+worker take turns, and two figures of the worker back it up:
+`muru_gil_wait_seconds` rising across its threads, and
+`muru_worker_cpu_seconds_total` at one core for the worker while its
+requests take longer than the CPU they use. A WSGI request is handed
 the interpreter once, as its thread starts it, so its
 `muru_request_gil_wait_seconds` is its `gil` phase and no more, however
 long its threads contend for the GIL while the application runs. In
@@ -332,9 +336,14 @@ waiting, and its percentiles say how the waiting is spread over them.
 
 Garbage collections are not in it: `muru_request_gc_pause_seconds` is
 the collector's time while the request was in flight, some of which is
-the request's own work. The `wait=` of the access log's compact line is
-a smaller figure, the `pickup`, `gil` and `loop` phases alone: what the
-request waited inside its worker before its application was called.
+the request's own work.
+
+The `delay=` of the access log's compact line, which the toolbar shows
+as Delay, is a part of this figure: the `pickup`, `gil` and `loop`
+phases alone, which is how long the request waited inside its worker
+before the application was called. A request's wait is its queue time,
+its delay, and for an ASGI request what its task waited at each later
+wake.
 
 ### The client's part
 

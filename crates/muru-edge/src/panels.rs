@@ -813,8 +813,8 @@ fn phases(record: &admin::RequestRecord) -> admin::PanelTable {
     }
 }
 
-/// What the request waited for over its whole length, as the worker
-/// totalled it (section 5.3): a row for each wait the worker counts.
+/// What the request waited for at the points its worker measures a
+/// wait, totalled (section 5.3): a row for each wait the worker counts.
 fn waited(record: &admin::RequestRecord) -> admin::PanelTable {
     let mut rows = Vec::new();
     let mut row = |what: &str, took: String| {
@@ -842,7 +842,7 @@ fn waited(record: &admin::RequestRecord) -> admin::PanelTable {
     }
 
     admin::PanelTable {
-        caption: "Waited for, over the whole request".to_owned(),
+        caption: "Waited for, where the worker measured".to_owned(),
         columns: vec!["what".to_owned(), "time".to_owned()],
         rows,
     }
@@ -1643,7 +1643,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            rows("Waited for, over the whole request"),
+            rows("Waited for, where the worker measured"),
             [
                 ["the GIL", "4.3ms in 3 waits"],
                 ["garbage collection", "0.000ms"],

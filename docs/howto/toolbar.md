@@ -35,10 +35,12 @@ file's setting off for one run.
 Each HTML page then has a badge in its bottom right corner with the
 request's status, its total and queue times, the worker that served it,
 and how many log records, errors and [hints](#hints) it had. When the
-request waited inside its worker for more than a millisecond, for a
-thread, for the GIL, for the event loop and through garbage
-collections, the badge has `wait` with that time beside `queue`, in
-amber when it was over half of the total. Clicking the badge opens the
+request was delayed for more than a millisecond, the badge has `delay`
+with that time beside `queue`, in amber when it was over half of the
+total. The delay is how long the request waited inside its worker
+before the application was called: for a thread to pick it up, for the
+GIL, and under ASGI for the event loop to run it. It is inside the
+application time, not in addition to it, and the queue is not in it. Clicking the badge opens the
 record's panels, the same ones the [dashboard's request
 page](#a-requests-record) shows, as tabs, and "open in dashboard" opens
 that page. A page whose response is still streaming updates as the
@@ -96,13 +98,12 @@ Each row has:
 - a bar placed where the request falls on the page's clock, with the
   time it waited for a worker drawn in blue where the request reached
   Muru, so a request queued behind another of the page's requests shows
-  as one, and after it, in amber, the time it waited inside the worker:
-  for a thread, for the GIL, for the event loop and through garbage
-  collections. Hovering over the amber part gives the time, with the
-  waits its `Server-Timing` names;
+  as one, and after it, in amber, its delay inside the worker before
+  the application was called. Hovering over the amber part gives the
+  time, with the parts its `Server-Timing` names;
 
-- from its record, how long it waited for a worker, how long it waited
-  inside the worker (Wait, in amber when over half of its total), the
+- from its record, how long it waited for a worker (Queue), its delay
+  inside the worker (Delay, in amber when over half of its total), the
   worker that
   served it (`edge` for a request Muru answered itself, such as a static
   file), and its log records and errors;
@@ -381,8 +382,8 @@ stands out in the rest, which [has a section of its own](#hints):
   how long it took, and for a segment which of the row's it is.
 
   A table under the waterfall, "During the request", gives the same
-  with what cannot be placed on it: the GIL waits in all with how many
-  there were, the stretches with the loop held in all with how many
+  with what cannot be placed on it: the GIL waits the worker measured
+  in all with how many there were, the stretches with the loop held in all with how many
   there were and the longest, and the garbage collections that ran
   while the request was in the worker, how many and how long they took,
   by generation. A collection pauses every thread of the worker, so it
@@ -486,7 +487,7 @@ and change nothing. Each has a threshold, at or past which it is shown:
 | a long wait for a worker | Timing | the request waited 100 ms or more for a worker, which says the run had too few for the page's requests; the hint names `processes` (`--processes`) |
 | a long wait for a thread | Timing | a WSGI request waited 100 ms or more for a thread of its worker; the hint names `threads` (`--threads`) |
 | a long wait for the event loop | Timing | an ASGI request waited 100 ms or more for its worker's event loop, at its start and each time it was woken, and that was a quarter of its total time or more: the loop was busy running other requests' Python; the hint names `concurrency` (`--concurrency`), to lower, and `processes` (`--processes`), to raise |
-| a long wait for the GIL before the start | Timing | the request waited 100 ms or more for the GIL before the application was called: other threads of its worker held it; the hint names `threads` (`--threads`), to lower, and `processes` (`--processes`), to raise |
+| a long wait for the GIL before the start | Timing | the request waited 100 ms or more for the GIL before the application was called: other threads of its worker held it, and what its threads lose to one another while the application runs is in the application's time and not in this figure; the hint names `threads` (`--threads`), to lower, and `processes` (`--processes`), to raise |
 | slow crossings | Timing | crossing to the worker and crossing back took more than 1 ms together: the worker was slow to read from or write to its link, which is most often a machine out of CPU |
 | the edge behind | Timing | the edge's own heartbeat, due every 100 ms, woke 100 ms or more late while the request was served, so every figure of the request is inflated |
 | garbage collection | Timing | collections during the request took 50 ms or more in all, or there were 20 or more of them |

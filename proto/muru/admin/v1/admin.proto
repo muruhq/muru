@@ -420,7 +420,7 @@ message GroupDiagnosis {
 
 // What a worker's reports of itself say of the last minute.
 message Contention {
-  optional double gil_wait_share = 1;   // seconds its threads waited for the GIL per second; unset without a GIL
+  optional double gil_wait_share = 1;   // seconds its threads waited for the GIL per second, where the worker hands a request to Python; unset without a GIL
   optional double loop_lag_p95_ms = 2;  // how late its event loop's heartbeat ran; unset without a loop
   optional uint32 loop_waiting = 3;     // requests waiting for its event loop as of its last report; unset without a loop
   optional uint32 loop_waiting_max = 4; // the most there were over the minute
@@ -665,7 +665,7 @@ message RequestRecord {
   optional double handler_ms = 43;  // the application, until the response head
   optional double return_ms = 44;   // the response head crossing back
   optional double body_ms = 45;     // from the response head at the edge to the request's end
-  optional double gil_wait_ms = 46; // over the whole request: its waits for the GIL, summed
+  optional double gil_wait_ms = 46; // its waits for the GIL where the worker hands it to Python, summed: as a thread picks it up, and for ASGI at each wake of its task
   optional uint32 gil_waits = 47;   // how many times it waited for the GIL
   optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
   optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake

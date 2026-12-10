@@ -27,7 +27,7 @@
 .tabs .back { padding: 0; border: none; background: none; font: inherit; color: #2f6fde; text-decoration: underline; cursor: pointer; }
 
 /* The page view: a row for each request the page made, with its bar on
-   the page's clock and its queue and its waits inside the worker drawn
+   the page's clock and its queue and its delay inside the worker drawn
    over it. */
 .page th, .page td { white-space: nowrap; }
 .page .what { max-width: 20rem; overflow: hidden; text-overflow: ellipsis; }
@@ -44,7 +44,7 @@
 }
 .panel .page .track { min-width: 10rem; }
 .panel .page .bar.queue { background: #5b8def; }
-.panel .page .bar.wait { background: #d97706; }
+.panel .page .bar.delay { background: #d97706; }
 .panel .page tr.plain .bar { background: #9fb3c8; }
 @media (prefers-color-scheme: dark) {
   .toolbar { color: #d9e2ec; }

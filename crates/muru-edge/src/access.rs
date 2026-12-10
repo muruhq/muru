@@ -678,9 +678,12 @@ impl Phases {
             .then(|| stretches.iter().flatten().sum())
     }
 
-    /// What the request waited inside the worker before the application
-    /// was called: for a thread, for the GIL and for the event loop.
-    pub fn waited(&self) -> Duration {
+    /// The request's delay: how long it waited inside its worker before
+    /// the application was called, for a thread to pick it up, for the
+    /// GIL, and under ASGI for the event loop to run it. It is inside
+    /// the request's application time, and its wait for a worker is not
+    /// in it.
+    pub fn delayed(&self) -> Duration {
         [self.pickup, self.gil, self.event_loop]
             .iter()
             .flatten()
@@ -688,19 +691,21 @@ impl Phases {
     }
 }
 
-/// The least a request waited inside the worker for the compact line to
-/// say so.
-pub const WAIT_SHOWN: Duration = Duration::from_micros(100);
+/// The least a request's delay inside its worker for the compact line
+/// to say so.
+pub const DELAY_SHOWN: Duration = Duration::from_micros(100);
 
-/// What a request waited for over its whole length (section 5.3), as
-/// the worker measured it and said with the response's end. Each is
+/// What a request waited for at the points its worker measures a wait
+/// (section 5.3), said with the response's end. Each is
 /// none where it does not apply, as a GIL wait on a build without one,
 /// and all are none when the worker said nothing: a response the edge
 /// made, one cut short, or a worker from before the totals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Waits {
-    /// The request's waits for the GIL, summed, the one as it started
-    /// (its `gil` phase) included.
+    /// The request's waits for the GIL where the worker hands it to
+    /// Python, summed: as a thread picks it up (its `gil` phase), and
+    /// for ASGI at each wake of its task. A wait in the middle of the
+    /// application's own Python is not in it.
     pub gil_wait: Option<Duration>,
     /// How many times it waited.
     pub gil_waits: Option<u32>,
@@ -801,7 +806,7 @@ pub struct Record {
     pub total: Duration,
     /// Where the time went, phase by phase.
     pub phases: Phases,
-    /// What the request waited for over its whole length.
+    /// What the request waited for where its worker measures a wait.
     pub waits: Waits,
     /// The stretches that were its client's.
     pub client_times: ClientTimes,
@@ -1017,7 +1022,7 @@ impl Record {
 
     /// What the request waited in all (section 11.1): for a worker, for
     /// a thread of it, for the GIL and for the event loop. The last two
-    /// are the worker's totals over the whole request where it sent
+    /// are the worker's totals for the request where it sent
     /// them, which take in the phases of the same names, and the phases
     /// otherwise.
     pub fn waited(&self) -> Duration {
@@ -1918,14 +1923,14 @@ fn text_line(record: &Record) -> String {
             format_duration(record.application)
         );
 
-        // Issue 1290: a request that waited inside the worker, for a
+        // Issue 1290: a request delayed inside the worker, for a
         // thread, the GIL or the event loop, stands out; the JSON line
         // has each phase.
 
-        let waited = record.phases.waited();
+        let delayed = record.phases.delayed();
 
-        if waited >= WAIT_SHOWN {
-            let _ = write!(line, " wait={}", format_duration(waited));
+        if delayed >= DELAY_SHOWN {
+            let _ = write!(line, " delay={}", format_duration(delayed));
         }
     } else if !record.queue.is_zero() {
         let _ = write!(line, " queue={}", format_duration(record.queue));
@@ -2041,7 +2046,7 @@ pub fn json_line(record: &Record) -> String {
     }
 
     // Issue 1290: where the request's time went, each phase null where
-    // it does not apply, and what it waited for over its whole length.
+    // it does not apply, and what it waited for where its worker measures a wait.
 
     if line.ends_with('}') {
         line.pop();
@@ -2381,7 +2386,7 @@ mod tests {
     #[test]
     fn the_compact_line_says_what_a_request_waited_inside_the_worker() {
         let mut served = record("shop", 200, "/", Duration::from_millis(25));
-        assert!(!text_line(&served).contains("wait="));
+        assert!(!text_line(&served).contains("delay="));
 
         // A thread, the GIL and the event loop, added up.
 
@@ -2389,16 +2394,16 @@ mod tests {
         served.phases.gil = Some(Duration::from_micros(4_100));
         served.phases.event_loop = Some(Duration::from_micros(2_000));
         let line = text_line(&served);
-        assert!(line.contains(" app=0.0ms wait=6.1ms "), "{line}");
+        assert!(line.contains(" app=0.0ms delay=6.1ms "), "{line}");
 
         // Under a tenth of a millisecond it is left out, and at one it
         // is shown.
 
         served.phases.gil = Some(Duration::from_micros(59));
         served.phases.event_loop = None;
-        assert!(!text_line(&served).contains("wait="));
+        assert!(!text_line(&served).contains("delay="));
         served.phases.gil = Some(Duration::from_micros(60));
-        assert!(text_line(&served).contains(" wait=0.1ms "));
+        assert!(text_line(&served).contains(" delay=0.1ms "));
     }
 
     #[test]

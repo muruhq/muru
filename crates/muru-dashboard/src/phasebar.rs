@@ -18,8 +18,8 @@ pub struct Times {
     /// transit, pickup, gil, prepare, loop, handler, return and body.
     /// Each is none where the request did not go through it.
     pub phases: [Option<Duration>; 9],
-    /// Its waits for the GIL over its whole length, the one as it
-    /// started included.
+    /// Its waits for the GIL where its worker measures one, the one
+    /// as it started included.
     pub gil_wait: Option<Duration>,
     /// The collections that ran while it was in flight.
     pub gc_pause: Option<Duration>,
@@ -145,7 +145,6 @@ pub fn bar(times: &Times) -> PhaseBar {
     };
     let gil_wait = whole_wait(times.gil_wait, gil);
     let loop_held = whole_wait(times.loop_held, event_loop);
-    let gc_pause = times.gc_pause.unwrap_or_default();
 
     for (name, took) in [
         ("GIL waits", times.gil_wait),
@@ -157,7 +156,7 @@ pub fn bar(times: &Times) -> PhaseBar {
         }
     }
 
-    let waiting = times.queue + pickup.unwrap_or_default() + gil_wait + loop_held + gc_pause;
+    let waiting = times.queue + pickup.unwrap_or_default() + gil_wait + loop_held;
 
     PhaseBar {
         spans,
@@ -265,6 +264,16 @@ mod tests {
             ..Times::default()
         }));
         assert!(waited(Times {
+            total,
+            phases: [None, None, None, None, None, micros(1000), None, None, None],
+            loop_held: micros(5500),
+            ..Times::default()
+        }));
+
+        // The collector's time is in part the request's own work, and
+        // is not a wait.
+
+        assert!(!waited(Times {
             total,
             phases: [None, None, None, None, None, micros(1000), None, None, None],
             loop_held: micros(3000),

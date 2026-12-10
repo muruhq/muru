@@ -221,8 +221,8 @@ PHASES = ["edge", "transit", "pickup", "gil", "prepare", "loop", "handler", "ret
 
 
 def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
-    """Issue 1290: each phase of the request and what it waited for over
-    its whole length, on its JSON line, null where there is none."""
+    """Issue 1290: each phase of the request and what its worker measured
+    it waiting for, on its JSON line, null where there is none."""
 
     log = tmp_path / "access.log"
     server = support.start(
@@ -273,7 +273,7 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
 
 def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> None:
     """Issue 1290: a request behind another that runs Python without a
-    pause on an ASGI worker's event loop. Its compact line has wait=, its
+    pause on an ASGI worker's event loop. Its compact line has delay=, its
     Server-Timing has loop, and its JSON line has loop_ms."""
 
     def behind_a_busy_loop(server: support.Server) -> support.Response:
@@ -298,10 +298,10 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
         request_id = waited.header("x-request-id")
         assert server.wait_for_log(f"id={request_id}")
         line = next(line for line in server.log_since_mark().splitlines() if request_id in line)
-        found = re.search(r" wait=(\d+)ms ", line)
+        found = re.search(r" delay=(\d+)ms ", line)
         assert found is not None and int(found.group(1)) >= 50, line
 
-        # A request that hardly waited has a wait= on its line and a
+        # A request that hardly waited has a delay= on its line and a
         # loop entry of a few milliseconds at the most, or none: a
         # thread or a task can take a tenth of a millisecond to start
         # on a busy machine.
@@ -315,7 +315,7 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
             for line in server.log_since_mark().splitlines()
             if str(quick.header("x-request-id")) in line
         )
-        found = re.search(r" wait=([0-9.]+)ms ", line)
+        found = re.search(r" delay=([0-9.]+)ms ", line)
         assert found is None or float(found.group(1)) < 20, line
     finally:
         server.stop()

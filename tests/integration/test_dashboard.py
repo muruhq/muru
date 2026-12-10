@@ -250,17 +250,21 @@ def test_the_development_dashboard_serves_the_history(
     assert "Throttled" not in overview, overview
 
     # A run exports what its workers say of themselves, as the daemon
-    # does, with their first report.
+    # does, with their reports. A worker's first report may come before
+    # it has served a request, and a histogram nothing was observed in
+    # has no series, so the GIL waits are there with the report after
+    # the requests above.
 
-    cpu = 'muru_worker_cpu_seconds_total{app="wsgi-conformance",release="r1",group="default"'
-    deadline = time.monotonic() + 20
-
-    while cpu not in fetch(port, "/metrics")[2].decode():
-        assert time.monotonic() < deadline, "no worker signals in the run's metrics"
-        time.sleep(0.5)
+    wanted = ['muru_worker_cpu_seconds_total{app="wsgi-conformance",release="r1",group="default"']
 
     if support.workers_have_a_gil():
-        assert "# TYPE muru_gil_wait_seconds histogram\n" in fetch(port, "/metrics")[2].decode()
+        wanted.append("# TYPE muru_gil_wait_seconds histogram\n")
+
+    deadline = time.monotonic() + 20
+
+    while not all(family in fetch(port, "/metrics")[2].decode() for family in wanted):
+        assert time.monotonic() < deadline, "no worker signals in the run's metrics"
+        time.sleep(0.5)
 
     # Addresses are relative, so the page works under a proxy's path prefix.
 

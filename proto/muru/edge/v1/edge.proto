@@ -674,7 +674,7 @@ message AccessRecord {
   optional uint64 handler_us = 25;
   optional uint64 return_us = 26;
   optional uint64 body_us = 27;
-  optional uint64 gil_wait_us = 28;     // what it waited for over its whole length
+  optional uint64 gil_wait_us = 28;     // what it waited for where its worker measures a wait
   optional uint64 gc_pause_us = 29;
   optional uint64 loop_held_us = 30;
 }

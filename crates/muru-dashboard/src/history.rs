@@ -57,8 +57,8 @@ pub struct Point {
     /// averaged over all of them, so the phases add up to about the
     /// mean total.
     pub phases_ms: [f64; PHASES.len()],
-    /// 95th percentile of the requests' waits for the GIL over their
-    /// whole length, milliseconds.
+    /// 95th percentile of the requests' waits for the GIL where their
+    /// worker measures one, milliseconds.
     pub gil_wait_p95_ms: f64,
     /// 95th percentile of the requests' waits for an event loop over
     /// their whole length, milliseconds.
@@ -155,8 +155,8 @@ pub struct Reading {
     /// The sum of the requests' times in each of `PHASES`, in seconds,
     /// in all.
     pub phase_sums: [f64; PHASES.len()],
-    /// The cumulative buckets of the requests' waits for the GIL over
-    /// their whole length, as `buckets` is.
+    /// The cumulative buckets of the requests' waits for the GIL where
+    /// their worker measures one, as `buckets` is.
     pub gil_wait_buckets: Vec<(f64, f64)>,
     /// Likewise their waits for an event loop.
     pub loop_held_buckets: Vec<(f64, f64)>,

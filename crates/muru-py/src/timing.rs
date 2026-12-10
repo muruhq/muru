@@ -155,7 +155,7 @@ impl Timing {
         self.loop_wait.fetch_add(waited, Ordering::Relaxed);
     }
 
-    /// Fill in what the request waited for over its whole length, on the
+    /// Fill in what the request waited for where its worker measures a wait, on the
     /// message that goes with the response's end.
     pub fn fill_totals(&self, end: &mut pb::End) {
         self.fill_totals_with(end, crate::signals::gil_enabled(), gc_nanos());

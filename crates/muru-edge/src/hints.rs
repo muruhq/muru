@@ -444,7 +444,7 @@ fn contended(hints: &mut Vec<Hint>, record: &admin::RequestRecord) {
 
     if let Some(gil) = crate::panels::gil_waited(record).filter(|gil| *gil >= WAIT_MS) {
         hints.push(Hint {
-            text: "the request waited for the GIL before the application started: other threads of its worker held it; lower threads (--threads) or raise processes (--processes)".to_owned(),
+            text: "the request waited for the GIL before the application started: other threads of its worker held it, and what its threads lose to one another while the application runs is in the application's own time, not in this figure; lower threads (--threads) or raise processes (--processes)".to_owned(),
             panel: "Timing",
             figure: format!("{} waiting for the GIL", millis(gil)),
         });

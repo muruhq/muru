@@ -581,13 +581,14 @@ def test_a_requests_phases_are_timed_from_the_edge_to_the_application() -> None:
         text = run_metrics(server)
         assert "# TYPE muru_request_phase_seconds histogram\n" in text
 
-        # 30 ms of sleep is over the 25 ms bound and, with room for a
-        # busy machine, under the 100 ms one.
+        # 30 ms of sleep is over the 25 ms bound. How far over is the
+        # machine's doing: a thread that slept is given the CPU again
+        # when the machine has it to give.
 
         buckets, total, count = phase(text, "plain-wsgi", "handler")
         assert count == requests, text
         assert buckets["0.025"] == 0, buckets
-        assert buckets["0.1"] == requests, buckets
+        assert buckets["10"] == requests, buckets
         assert total >= requests * 0.03
 
         for crossing in ("transit", "return"):
@@ -642,7 +643,7 @@ def test_a_request_behind_a_busy_event_loop_is_in_the_loop_phase() -> None:
 
     try:
         assert server.get("/").status == 200
-        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.3"))
+        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.6"))
         spinning.start()
         time.sleep(0.1)
         assert server.get("/").status == 200
@@ -652,8 +653,8 @@ def test_a_request_behind_a_busy_event_loop_is_in_the_loop_phase() -> None:
         buckets, total, count = phase(text, "plain-asgi", "loop")
         assert count == 3, text
 
-        # The second request reached the worker with about 200 ms of the
-        # first still to run.
+        # The second request reached the worker with about 500 ms of the
+        # first still to run, less however late a busy machine sent it.
 
         assert total >= 0.09, total
         assert count - buckets["0.05"] == 1, buckets

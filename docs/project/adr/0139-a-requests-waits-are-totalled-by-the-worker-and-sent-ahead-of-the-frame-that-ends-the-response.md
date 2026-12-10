@@ -97,9 +97,26 @@ For the accounting: always on, a release setting, or one request in N.
   loop total, the `gil` and `loop` phases standing in where the worker
   sent no totals. It is observed for every request a worker served,
   zero included. The collector's time is left out, since part of it is
-  the request's own work. The compact access line's `wait=` stays the
-  `pickup`, `gil` and `loop` phases, what the request waited inside
-  its worker before its application was called.
+  the request's own work.
+
+- **The GIL figures are a sign, and are described as one.** The
+  issue's "over its whole length" promised more than the worker sees,
+  and the family's help text, the guide, the specification and the
+  dashboard's and toolbar's labels say instead where the wait is
+  measured: once for WSGI, as its thread picks the request up, and for
+  ASGI at the start and at each wake of its task. A rising value says
+  the GIL is contended; the time lost is inside `handler`, and the
+  worker's `muru_gil_wait_seconds` and CPU back it up. The names stay.
+  A figure for the time a request's thread was off the CPU in the
+  application was offered and declined.
+
+- **"Delay" names the waits before the application is called.** The
+  compact access line's field, the toolbar's badge and its columns say
+  `delay` for the `pickup`, `gil` and `loop` phases added up: how long
+  the request waited inside its worker before the application was
+  called. It is inside the application time and has no queue in it.
+  "Wait" is left to `muru_request_wait_seconds` alone, which is the
+  queue, the delay and an ASGI task's later waits.
 
 - **Zeros are observed, in buckets from 1 µs.** A request that did not
   wait counts in every bucket, so a histogram's count is the count of

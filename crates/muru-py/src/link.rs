@@ -2742,7 +2742,7 @@ async fn write_close(
 /// Whether the edge takes TOTALS frames, as its HELLO said (section 5.3).
 static EDGE_TOTALS: AtomicBool = AtomicBool::new(false);
 
-/// Put what the request waited for over its whole length on the END
+/// Put what the request waited for where its worker measures a wait on the END
 /// frame that ends its response (section 5.3), for an edge that reads it.
 fn fill_totals(end: &mut pb::End, timing: Option<&crate::timing::Timing>) {
     if let Some(timing) = timing
@@ -2753,7 +2753,7 @@ fn fill_totals(end: &mut pb::End, timing: Option<&crate::timing::Timing>) {
 }
 
 /// The TOTALS frame that goes before a frame whose END flag ends the
-/// response, encoded: what the request waited for over its whole length,
+/// response, encoded: what the request waited for where its worker measures a wait,
 /// which a response with no END frame has nowhere else to say. None for
 /// an edge that does not take the frame, and without a timing.
 fn totals_frame(timing: Option<&crate::timing::Timing>) -> Option<BytesMut> {

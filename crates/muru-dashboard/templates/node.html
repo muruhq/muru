@@ -27,7 +27,7 @@
   <section id="processes" hx-get="fragment/processes" hx-trigger="load, every 2s" hx-swap="innerHTML">
     <h2>Processes</h2>
   </section>
-  <p class="filter"><label title="Requests that spent over half their time waiting: for a worker, for a thread, for the GIL, for the event loop and for the collector"><input type="checkbox" id="waited-only"> Only the requests that mostly waited</label></p>
+  <p class="filter"><label title="Requests that spent over half their time waiting: for a worker, for a thread, for the GIL and for the event loop"><input type="checkbox" id="waited-only"> Only the requests that mostly waited</label></p>
   <section id="requests" hx-get="fragment/node/requests" hx-trigger="every 2s" hx-swap="innerHTML">
     {% include "node_requests.html" %}
   </section>

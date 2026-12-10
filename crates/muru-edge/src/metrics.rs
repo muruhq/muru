@@ -124,7 +124,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_request_gil_wait_seconds",
         kind: Kind::Histogram,
-        help: "How long each request waited for the GIL where its worker measured a wait, with buckets from 1 microsecond.",
+        help: "How long each request waited for the GIL at the points its worker hands it to Python: as a thread picks it up, and for ASGI at each wake of its task. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
     },
     Family {
         name: "muru_request_gc_pause_seconds",
@@ -822,8 +822,8 @@ impl PhaseTimes {
     }
 }
 
-/// A group's histograms of what its requests waited for over their
-/// whole length (section 5.3).
+/// A group's histograms of what its requests waited for where their
+/// worker measures a wait (section 5.3).
 #[derive(Debug, Clone)]
 struct WaitTimes {
     gil_wait: Histogram,
@@ -2223,8 +2223,8 @@ mod tests {
     }
 
     /// What a request waited in all: for a worker, for a thread, and
-    /// for the GIL and the event loop over its whole length where the
-    /// worker said, the phases of those names otherwise. A request that
+    /// for the GIL and the event loop as its worker totalled them where
+    /// it said, the phases of those names otherwise. A request that
     /// waited for nothing is observed as zero, and one the edge
     /// answered is not observed.
     #[test]

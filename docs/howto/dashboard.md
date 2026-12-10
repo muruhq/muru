@@ -181,9 +181,11 @@ Three charts:
   and its share of the total at the point under the pointer. A phase
   only some requests go through, as `loop` is for ASGI, is averaged
   over all of them, so the stack's height is the mean total time.
-- **What requests waited for** draws the 95th percentile of what a
-  request waited for over its whole length: for the GIL, for the event
-  loop, and through garbage collections. The dashed line, on the right
+- **What requests waited for** draws the 95th percentile of what the
+  workers measured a request waiting for: for the GIL where the worker
+  hands the request to Python, for the event loop, and through garbage
+  collections. The GIL line is a sign of contention and not the time
+  lost to it, which is inside the handler phase. The dashed line, on the right
   axis, is the share of slots busy in the busiest worker group, so the
   waits are seen to rise with load.
 - **The edge**, on the node's page, draws the 95th percentile of how
@@ -197,15 +199,14 @@ Each recent request has its total time and, under Phases, a bar of
 where that time went: the request's phases side by side, each as wide
 as its share of the total, in the colours of the chart above. Hovering
 over the bar lists each phase in milliseconds, and after them what the
-request waited for over its whole length where it waited: for the GIL,
+worker measured the request waiting for where it waited: for the GIL,
 for the event loop, and through garbage collections. A request no
 worker timed, as one the edge answered itself, has its queue and
 application times alone.
 
 "Only the requests that mostly waited", above the table, leaves the
 requests that spent over half of their total time waiting: in the
-queue, for a thread, for the GIL, for the event loop and through
-garbage collections. It stays set as the table refreshes.
+queue, for a thread, for the GIL and for the event loop. It stays set as the table refreshes.
 
 ### Latency by group
 
@@ -251,7 +252,7 @@ once its reports span five seconds.
 
 | Column | What it is | Marked from |
 | --- | --- | --- |
-| GIL wait | seconds its threads waited for the GIL per second, as a percentage; over 100% with several threads waiting at once | 10% |
+| GIL wait | seconds its threads waited for the GIL per second, as a percentage, measured where the worker hands a request to Python: a sign of contention, not the time lost to it; over 100% with several threads waiting at once | 10% |
 | Loop lag | how late its event loop's heartbeat ran, the 95th percentile | 100 ms |
 | Loop waiting | [requests waiting on its event loop](scaling.md#requests-waiting-on-the-event-loop), now and the most there were, as `2 / 14` | a most of 10 |
 | GC | the share of its time spent in garbage collection | 10% |
@@ -327,7 +328,7 @@ A point of `/v1/history` is an array of 25 values, read by position:
 | 7 | WebSockets open |
 | 8 | mean total time, in milliseconds |
 | 9 to 18 | mean time per request in each phase, in milliseconds: `edge`, `queue`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return`, `body` |
-| 19, 20, 21 | 95th percentile of what a request waited for over its whole length, in milliseconds: for the GIL, for the event loop, and through garbage collections |
+| 19, 20, 21 | 95th percentile of what the workers measured a request waiting for, in milliseconds: for the GIL, for the event loop, and through garbage collections |
 | 22 | the share of slots busy in the busiest worker group, 0 to 1 |
 | 23 | 95th percentile of how late the edge's runtime woke, in milliseconds |
 | 24 | CPU the edge process used per second, as a share of one core |

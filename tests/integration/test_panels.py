@@ -138,6 +138,6 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
         summaries = json.loads(
             server.get(f"/_muru/toolbar/requests?ids={found['request_id']}").body
         )
-        assert summaries["requests"][0]["wait_ms"] >= found["loop_ms"]
+        assert summaries["requests"][0]["delay_ms"] >= found["loop_ms"]
     finally:
         server.stop()

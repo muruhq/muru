@@ -393,7 +393,7 @@ pub fn server_timing(request_id: &str, timing: Option<Timing>) -> String {
         // Issue 1290: where it waited inside the worker. A thread
         // takes some tens of microseconds to start any request, and a
         // task as long to run, so each is named from the tenth of a
-        // millisecond at which the compact access line says `wait=`,
+        // millisecond at which the compact access line says `delay=`,
         // and a request that did not wait has the entries it always had.
 
         for (name, wait) in [
@@ -401,7 +401,7 @@ pub fn server_timing(request_id: &str, timing: Option<Timing>) -> String {
             ("gil", timing.gil),
             ("loop", timing.event_loop),
         ] {
-            if let Some(wait) = wait.filter(|wait| *wait >= crate::access::WAIT_SHOWN) {
+            if let Some(wait) = wait.filter(|wait| *wait >= crate::access::DELAY_SHOWN) {
                 value.push_str(&format!("{name};dur={}, ", millis(wait)));
             }
         }

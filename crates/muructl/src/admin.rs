@@ -16018,18 +16018,18 @@ fn format_access_line(line: &str, timed: bool) -> String {
             millis("app_ms")
         ));
 
-        // Issue 1290: what the request waited inside the worker, for a
+        // Issue 1290: the request's delay inside the worker, for a
         // thread, the GIL and the event loop, as the edge's own line
         // shows it.
 
-        let waited = Duration::from_secs_f64(
+        let delayed = Duration::from_secs_f64(
             (number("pickup_ms") + number("gil_ms") + number("loop_ms")).max(0.0) / 1000.0,
         );
 
-        if waited >= muru_edge::access::WAIT_SHOWN {
+        if delayed >= muru_edge::access::DELAY_SHOWN {
             out.push_str(&format!(
-                " wait={}",
-                muru_edge::access::format_duration(waited)
+                " delay={}",
+                muru_edge::access::format_duration(delayed)
             ));
         }
     } else if number("queue_ms") > 0.0 {
@@ -16418,7 +16418,7 @@ mod tests {
         );
         assert_eq!(
             format_access_line(&waited, false),
-            "200 GET / 58B 20ms release=shop@r1 host=127.0.0.1 queue=0.0ms app=20ms wait=6.2ms \
+            "200 GET / 58B 20ms release=shop@r1 host=127.0.0.1 queue=0.0ms app=20ms delay=6.2ms \
              group=api worker=0 id=01ABC"
         );
 
@@ -16426,7 +16426,7 @@ mod tests {
             r#""total_ms":20.0"#,
             r#""total_ms":20.0,"pickup_ms":0.040,"gil_ms":0.002,"loop_ms":null"#,
         );
-        assert!(!format_access_line(&hardly, false).contains("wait="));
+        assert!(!format_access_line(&hardly, false).contains("delay="));
     }
 
     #[test]
