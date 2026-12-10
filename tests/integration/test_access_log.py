@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -211,6 +212,132 @@ def test_file_destination_writes_json_lines(tmp_path: Path) -> None:
         assert record["version"] == "HTTP/1.1"
         assert record["total_ms"] >= record["app_ms"] >= 0
         assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", record["time"])
+    finally:
+        server.stop()
+
+
+PHASES = ["edge", "transit", "pickup", "gil", "prepare", "loop", "handler", "return", "body"]
+
+
+def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
+    """Issue 1290: each phase of the request and what it waited for over
+    its whole length, on its JSON line, null where there is none."""
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--access-log-file", str(log)]
+    )
+
+    try:
+        assert server.get("/sleep?seconds=0.02").status == 200
+        assert server.get("/no-such-file.css").status == 404
+        deadline = time.monotonic() + 10
+
+        while len(log.read_text().splitlines()) < 2:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        slept, _missing = (json.loads(line) for line in log.read_text().splitlines())
+
+        # 20 ms of sleep is the handler's, and nothing else took long.
+
+        assert 20 <= slept["handler_ms"] < 100, slept
+        assert slept["loop_ms"] is None, slept
+        assert slept["loop_held_ms"] is None, slept
+
+        for name in PHASES:
+            if name not in ("loop", "handler"):
+                assert 0 <= slept[f"{name}_ms"] < 15, (name, slept)
+
+        # The worker's phases are the application time of the line.
+
+        worker = sum(
+            slept[f"{name}_ms"] or 0
+            for name in ("transit", "pickup", "gil", "prepare", "handler", "return")
+        )
+        assert abs(worker - slept["app_ms"]) < 1, slept
+        assert slept["gc_pause_ms"] is not None, slept
+
+        # The start's wait for the GIL is the first of the request's
+        # waits for it, on an interpreter that has one.
+
+        if support.workers_have_a_gil():
+            assert slept["gil_waits"] >= 1, slept
+            assert slept["gil_wait_ms"] >= slept["gil_ms"], slept
+        else:
+            assert slept["gil_wait_ms"] is None and slept["gil_waits"] is None, slept
+    finally:
+        server.stop()
+
+
+def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> None:
+    """Issue 1290: a request behind another that runs Python without a
+    pause on an ASGI worker's event loop. Its compact line has wait=, its
+    Server-Timing has loop, and its JSON line has loop_ms."""
+
+    def behind_a_busy_loop(server: support.Server) -> support.Response:
+        assert server.get("/").status == 200
+        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.6"))
+        spinning.start()
+        time.sleep(0.2)
+        waited = server.get("/")
+        spinning.join()
+        assert waited.status == 200
+        return waited
+
+    server = support.start("plain_asgi:application", workers=1)
+
+    try:
+        server.mark_log()
+        waited = behind_a_busy_loop(server)
+        timing = waited.header("server-timing")
+        assert timing is not None
+        found = re.search(r"\bloop;dur=([0-9.]+)", timing)
+        assert found is not None and float(found.group(1)) >= 50, timing
+        request_id = waited.header("x-request-id")
+        assert server.wait_for_log(f"id={request_id}")
+        line = next(line for line in server.log_since_mark().splitlines() if request_id in line)
+        found = re.search(r" wait=(\d+)ms ", line)
+        assert found is not None and int(found.group(1)) >= 50, line
+
+        # A request that hardly waited has a wait= on its line and a
+        # loop entry of a few milliseconds at the most, or none: a
+        # thread or a task can take a tenth of a millisecond to start
+        # on a busy machine.
+
+        quick = server.get("/")
+        found = re.search(r"\bloop;dur=([0-9.]+)", quick.header("server-timing") or "")
+        assert found is None or float(found.group(1)) < 20, quick.header("server-timing")
+        assert server.wait_for_log(f"id={quick.header('x-request-id')}")
+        line = next(
+            line
+            for line in server.log_since_mark().splitlines()
+            if str(quick.header("x-request-id")) in line
+        )
+        found = re.search(r" wait=([0-9.]+)ms ", line)
+        assert found is None or float(found.group(1)) < 20, line
+    finally:
+        server.stop()
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_asgi:application", workers=1, args=["--access-log-file", str(log)]
+    )
+
+    try:
+        waited = behind_a_busy_loop(server)
+        deadline = time.monotonic() + 10
+
+        while len(log.read_text().splitlines()) < 3:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        records = {
+            record["request_id"]: record for record in map(json.loads, log.read_text().splitlines())
+        }
+        record = records[waited.header("x-request-id")]
+        assert record["loop_ms"] >= 50, record
+        assert record["loop_held_ms"] >= record["loop_ms"], record
     finally:
         server.stop()
 

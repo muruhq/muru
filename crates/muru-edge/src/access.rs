@@ -677,7 +677,20 @@ impl Phases {
             .any(Option::is_some)
             .then(|| stretches.iter().flatten().sum())
     }
+
+    /// What the request waited inside the worker before the application
+    /// was called: for a thread, for the GIL and for the event loop.
+    pub fn waited(&self) -> Duration {
+        [self.pickup, self.gil, self.event_loop]
+            .iter()
+            .flatten()
+            .sum()
+    }
 }
+
+/// The least a request waited inside the worker for the compact line to
+/// say so.
+pub const WAIT_SHOWN: Duration = Duration::from_micros(100);
 
 /// What a request waited for over its whole length (section 5.3), as
 /// the worker measured it and said with the response's end. Each is
@@ -1867,6 +1880,16 @@ fn text_line(record: &Record) -> String {
             format_duration(record.queue),
             format_duration(record.application)
         );
+
+        // Issue 1290: a request that waited inside the worker, for a
+        // thread, the GIL or the event loop, stands out; the JSON line
+        // has each phase.
+
+        let waited = record.phases.waited();
+
+        if waited >= WAIT_SHOWN {
+            let _ = write!(line, " wait={}", format_duration(waited));
+        }
     } else if !record.queue.is_zero() {
         let _ = write!(line, " queue={}", format_duration(record.queue));
     }
@@ -1978,6 +2001,40 @@ pub fn json_line(record: &Record) -> String {
             .collect::<Vec<_>>()
             .join(",");
         let _ = write!(line, ",\"rewrites\":[{rewrites}]}}");
+    }
+
+    // Issue 1290: where the request's time went, each phase null where
+    // it does not apply, and what it waited for over its whole length.
+
+    if line.ends_with('}') {
+        line.pop();
+        let millis = |time: Option<Duration>| {
+            time.map_or_else(
+                || "null".to_owned(),
+                |time| format!("{:.3}", millis_f64(time)),
+            )
+        };
+
+        for (name, time) in record.phases.named() {
+            // A connection opened for the request is on its line only
+            // then, below.
+
+            if name != "connect" {
+                let _ = write!(line, ",\"{name}_ms\":{}", millis(time));
+            }
+        }
+
+        let _ = write!(
+            line,
+            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{}}}",
+            millis(record.waits.gil_wait),
+            record
+                .waits
+                .gil_waits
+                .map_or_else(|| "null".to_owned(), |waits| waits.to_string()),
+            millis(record.waits.gc_pause),
+            millis(record.waits.loop_held),
+        );
     }
 
     // Issue 1294: how long the request spent opening a connection to
@@ -2197,6 +2254,87 @@ mod tests {
         let read = worker::RequestHead::decode(request.encode_to_vec().as_slice())
             .expect("the head decodes");
         assert_eq!(read.dispatched_mono_ns, 4_900_000);
+    }
+
+    #[test]
+    fn the_json_line_has_each_phase_and_wait_and_null_where_there_is_none() {
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+
+        // A response with no phases, as one the edge made itself: every
+        // field is there, and null.
+
+        let line = json_line(&served);
+        assert!(
+            line.ends_with(
+                ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
+                 \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
+                 \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
+                 \"loop_held_ms\":null}\n"
+            ),
+            "{line}"
+        );
+
+        // A WSGI request: no loop phase, and no wait for a loop.
+
+        served.phases = Phases {
+            edge: Some(Duration::from_micros(9)),
+            connect: None,
+            transit: Some(Duration::from_micros(21)),
+            pickup: Some(Duration::from_micros(35)),
+            gil: Some(Duration::from_micros(4_100)),
+            prepare: Some(Duration::from_micros(12)),
+            event_loop: None,
+            handler: Some(Duration::from_millis(20)),
+            returning: Some(Duration::from_micros(30)),
+            body: Some(Duration::from_micros(250)),
+        };
+        served.waits = Waits {
+            gil_wait: Some(Duration::from_micros(4_300)),
+            gil_waits: Some(3),
+            gc_pause: Some(Duration::ZERO),
+            loop_held: None,
+        };
+        let line = json_line(&served);
+        assert!(
+            line.ends_with(
+                ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
+                 \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
+                 \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
+                 \"loop_held_ms\":null}\n"
+            ),
+            "{line}"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&line).is_ok(),
+            "{line}"
+        );
+
+        // The older fields are as they were.
+
+        assert!(line.contains("\"queue_ms\":0.000,\"app_ms\":"), "{line}");
+    }
+
+    #[test]
+    fn the_compact_line_says_what_a_request_waited_inside_the_worker() {
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+        assert!(!text_line(&served).contains("wait="));
+
+        // A thread, the GIL and the event loop, added up.
+
+        served.phases.pickup = Some(Duration::from_micros(40));
+        served.phases.gil = Some(Duration::from_micros(4_100));
+        served.phases.event_loop = Some(Duration::from_micros(2_000));
+        let line = text_line(&served);
+        assert!(line.contains(" app=0.0ms wait=6.1ms "), "{line}");
+
+        // Under a tenth of a millisecond it is left out, and at one it
+        // is shown.
+
+        served.phases.gil = Some(Duration::from_micros(59));
+        served.phases.event_loop = None;
+        assert!(!text_line(&served).contains("wait="));
+        served.phases.gil = Some(Duration::from_micros(60));
+        assert!(text_line(&served).contains(" wait=0.1ms "));
     }
 
     #[test]

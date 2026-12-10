@@ -47,6 +47,14 @@ pub struct Timing {
     /// What it spent before the head waiting on modules other threads
     /// were loading for the first time (issue 787).
     pub import_wait: Duration,
+    /// Where the request waited inside the worker before the
+    /// application was called (section 11.1): for a thread to start
+    /// it, for the GIL, and under ASGI for the event loop.
+    pub pickup: Option<Duration>,
+    /// The thread's wait for the GIL.
+    pub gil: Option<Duration>,
+    /// ASGI: the wait for the event loop to run the request's task.
+    pub event_loop: Option<Duration>,
 }
 
 /// One connection a listener accepted: its ID, given at accept from
@@ -381,6 +389,22 @@ pub fn server_timing(request_id: &str, timing: Option<Timing>) -> String {
         if !timing.import_wait.is_zero() {
             value.push_str(&format!("import_wait;dur={}, ", millis(timing.import_wait)));
         }
+
+        // Issue 1290: where it waited inside the worker. A thread
+        // takes some tens of microseconds to start any request, and a
+        // task as long to run, so each is named from the tenth of a
+        // millisecond at which the compact access line says `wait=`,
+        // and a request that did not wait has the entries it always had.
+
+        for (name, wait) in [
+            ("pickup", timing.pickup),
+            ("gil", timing.gil),
+            ("loop", timing.event_loop),
+        ] {
+            if let Some(wait) = wait.filter(|wait| *wait >= crate::access::WAIT_SHOWN) {
+                value.push_str(&format!("{name};dur={}, ", millis(wait)));
+            }
+        }
     }
 
     value.push_str("muru;desc=\"");
@@ -513,6 +537,9 @@ mod tests {
             application: Duration::from_micros(17_930),
             imports: Duration::ZERO,
             import_wait: Duration::ZERO,
+            pickup: None,
+            gil: None,
+            event_loop: None,
         };
 
         assert_eq!(
@@ -540,6 +567,20 @@ mod tests {
         assert_eq!(
             server_timing("A1", Some(waiting)),
             "queue;dur=0.21, app;dur=17.93, import_wait;dur=98.00, muru;desc=\"A1\""
+        );
+
+        // Issue 1290: where the request waited inside the worker, each
+        // from a tenth of a millisecond.
+
+        let waited = Timing {
+            pickup: Some(Duration::from_micros(120)),
+            gil: Some(Duration::from_micros(99)),
+            event_loop: Some(Duration::from_micros(8_400)),
+            ..timing
+        };
+        assert_eq!(
+            server_timing("A1", Some(waited)),
+            "queue;dur=0.21, app;dur=17.93, pickup;dur=0.12, loop;dur=8.40, muru;desc=\"A1\""
         );
 
         // A response the edge produced itself names only the request,
@@ -574,12 +615,18 @@ mod tests {
             application: Duration::from_millis(2),
             imports: Duration::ZERO,
             import_wait: Duration::ZERO,
+            pickup: None,
+            gil: None,
+            event_loop: None,
         };
         let last = Timing {
             queue: Duration::from_millis(3),
             application: Duration::from_millis(4),
             imports: Duration::ZERO,
             import_wait: Duration::ZERO,
+            pickup: None,
+            gil: None,
+            event_loop: None,
         };
         request.note(first);
         request.note(last);

@@ -539,10 +539,22 @@ pub fn fill(record: &mut admin::RequestRecord, logged: &Record) {
     record.worker = logged.worker.map(|worker| worker as u32);
     record.retried = logged.retried;
     record.queue_ms = logged.queue.as_secs_f64() * 1000.0;
-    record.connect_ms = logged
-        .phases
-        .connect
-        .map(|connect| connect.as_secs_f64() * 1000.0);
+    let millis = |time: Option<Duration>| time.map(|time| time.as_secs_f64() * 1000.0);
+    let phases = &logged.phases;
+    record.connect_ms = millis(phases.connect);
+    record.edge_ms = millis(phases.edge);
+    record.transit_ms = millis(phases.transit);
+    record.pickup_ms = millis(phases.pickup);
+    record.gil_ms = millis(phases.gil);
+    record.prepare_ms = millis(phases.prepare);
+    record.loop_ms = millis(phases.event_loop);
+    record.handler_ms = millis(phases.handler);
+    record.return_ms = millis(phases.returning);
+    record.body_ms = millis(phases.body);
+    record.gil_wait_ms = millis(logged.waits.gil_wait);
+    record.gil_waits = logged.waits.gil_waits;
+    record.gc_pause_ms = millis(logged.waits.gc_pause);
+    record.loop_held_ms = millis(logged.waits.loop_held);
     record.app_ms = logged.application.as_secs_f64() * 1000.0;
     record.total_ms = logged.total.as_secs_f64() * 1000.0;
     record.redirects = logged

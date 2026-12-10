@@ -49,8 +49,15 @@ def test_page_shows_workers_requests_and_logs(dashboard: tuple[support.Server, i
     request_id = listed.header("x-request-id")
     timing = listed.header("server-timing")
     assert timing is not None and request_id is not None
+
+    # A wait inside the worker of a tenth of a millisecond or more, as
+    # for a thread on a busy machine, is named between them.
+
     assert re.fullmatch(
-        rf'queue;dur=\d+\.\d\d, app;dur=\d+\.\d\d, muru;desc="{request_id}"', timing
+        r"queue;dur=\d+\.\d\d, app;dur=\d+\.\d\d, "
+        r"((import|import_wait|pickup|gil|loop);dur=\d+\.\d\d, )*"
+        rf'muru;desc="{request_id}"',
+        timing,
     ), timing
     link = f"http://127.0.0.1:{port}/request/{request_id}"
     assert listed.header("muru-request-link") == link

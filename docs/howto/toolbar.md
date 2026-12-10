@@ -240,6 +240,16 @@ Server-Timing: queue;dur=0.21, app;dur=17.93, muru;desc="01JCZ8X4R3T5V6W7Y8Z9A0B
   the other request's load, so it is not in `import`, and adding up
   `import` across requests counts each load once.
 
+- `pickup`, `gil` and `loop` say where the request waited inside the
+  worker before the application was called: for a thread to start it,
+  for the GIL, and under ASGI for the event loop to run it. Each is
+  there when it was a tenth of a millisecond or more, and each is part
+  of `app`:
+
+  ```
+  Server-Timing: queue;dur=0.02, app;dur=211.40, loop;dur=186.12, muru;desc="01M5P6X1QK740HFT2N80MAV4YV"
+  ```
+
 - `muru` carries the request's ID, the same as `X-Request-ID`.
 
 The browser's developer tools show the figures with no setup: in the

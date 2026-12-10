@@ -633,6 +633,19 @@ message RequestRecord {
   WorkerPart from_worker = 34;      // what the worker saw, once it arrived
   repeated RequestCapture captures = 35; // evidence Muru captured of the request's failure (issue 706)
   optional double connect_ms = 36;  // opening a connection to the worker, within queue_ms; absent when one was idle in the pool
+  optional double edge_ms = 37;     // the request's phases, each absent where it does not apply: at the edge before the queue
+  optional double transit_ms = 38;  // the request head crossing to the worker
+  optional double pickup_ms = 39;   // waiting for a thread of the worker to start the request
+  optional double gil_ms = 40;      // that thread waiting for the GIL
+  optional double prepare_ms = 41;  // building the environ or scope
+  optional double loop_ms = 42;     // ASGI: waiting for the event loop to run the request's task
+  optional double handler_ms = 43;  // the application, until the response head
+  optional double return_ms = 44;   // the response head crossing back
+  optional double body_ms = 45;     // from the response head at the edge to the request's end
+  optional double gil_wait_ms = 46; // over the whole request: its waits for the GIL, summed
+  optional uint32 gil_waits = 47;   // how many times it waited for the GIL
+  optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
+  optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event

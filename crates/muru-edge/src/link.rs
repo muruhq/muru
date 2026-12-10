@@ -1879,6 +1879,9 @@ impl Recording {
                 application,
                 imports,
                 import_wait,
+                pickup: self.record.phases.pickup,
+                gil: self.record.phases.gil,
+                event_loop: self.record.phases.event_loop,
             });
         }
     }

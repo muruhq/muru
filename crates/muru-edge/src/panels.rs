@@ -610,15 +610,103 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
         title: "Timing".to_owned(),
         spans,
         values,
-        tables: record
-            .from_worker
-            .as_ref()
-            .map(|worker| [during(worker), modules(worker, record.queue_ms)])
+        tables: [phases(record), waited(record)]
             .into_iter()
-            .flatten()
+            .chain(
+                record
+                    .from_worker
+                    .as_ref()
+                    .map(|worker| [during(worker), modules(worker, record.queue_ms)])
+                    .into_iter()
+                    .flatten(),
+            )
             .filter(|table| !table.rows.is_empty())
             .collect(),
         ..Default::default()
+    }
+}
+
+/// A time of a phase, which is often some microseconds: to the
+/// microsecond under a millisecond, and as the other times are from
+/// there.
+fn fine(ms: f64) -> String {
+    if ms < 1.0 {
+        format!("{:.3}ms", ms.max(0.0))
+    } else {
+        millis(ms)
+    }
+}
+
+/// Where the request's time went, phase by phase (section 11.1), as the
+/// edge and the worker timed it: a row for each phase the request went
+/// through, in the order it did. Empty for a response no worker made.
+fn phases(record: &admin::RequestRecord) -> admin::PanelTable {
+    // The queue is not among the record's phases: it is the request's
+    // queue time, and holds the connect time.
+
+    let queue = (record.edge_ms.is_some() && (record.app_ms > 0.0 || record.queue_ms > 0.0))
+        .then_some(record.queue_ms);
+
+    let rows = [
+        ("edge", record.edge_ms),
+        ("queue", queue),
+        ("connect, within the queue", record.connect_ms),
+        ("transit", record.transit_ms),
+        ("pickup", record.pickup_ms),
+        ("gil", record.gil_ms),
+        ("prepare", record.prepare_ms),
+        ("loop", record.loop_ms),
+        ("handler", record.handler_ms),
+        ("return", record.return_ms),
+        ("body", record.body_ms),
+    ]
+    .into_iter()
+    .filter_map(|(phase, ms)| {
+        Some(admin::PanelRow {
+            cells: vec![phase.to_owned(), fine(ms?)],
+        })
+    })
+    .collect();
+
+    admin::PanelTable {
+        caption: "Phases".to_owned(),
+        columns: vec!["phase".to_owned(), "time".to_owned()],
+        rows,
+    }
+}
+
+/// What the request waited for over its whole length, as the worker
+/// totalled it (section 5.3): a row for each wait the worker counts.
+fn waited(record: &admin::RequestRecord) -> admin::PanelTable {
+    let mut rows = Vec::new();
+    let mut row = |what: &str, took: String| {
+        rows.push(admin::PanelRow {
+            cells: vec![what.to_owned(), took],
+        });
+    };
+
+    if let Some(ms) = record.gil_wait_ms {
+        row(
+            "the GIL",
+            match record.gil_waits {
+                Some(waits) => format!("{} in {}", fine(ms), counted(waits, "wait")),
+                None => fine(ms),
+            },
+        );
+    }
+
+    if let Some(ms) = record.gc_pause_ms {
+        row("garbage collection", fine(ms));
+    }
+
+    if let Some(ms) = record.loop_held_ms {
+        row("the event loop", fine(ms));
+    }
+
+    admin::PanelTable {
+        caption: "Waited for, over the whole request".to_owned(),
+        columns: vec!["what".to_owned(), "time".to_owned()],
+        rows,
     }
 }
 
@@ -1365,6 +1453,73 @@ mod tests {
         assert!(!html.contains("could not be drawn"), "{html}");
         assert!(!html.contains("<script"), "{html}");
         html
+    }
+
+    #[test]
+    fn the_timing_panel_lists_the_phases_a_request_went_through_and_its_waits() {
+        let record = admin::RequestRecord {
+            status: 200,
+            queue_ms: 0.4,
+            app_ms: 21.0,
+            total_ms: 22.0,
+            edge_ms: Some(0.011),
+            connect_ms: Some(0.35),
+            transit_ms: Some(0.024),
+            pickup_ms: Some(0.031),
+            gil_ms: Some(4.1),
+            prepare_ms: Some(0.014),
+            handler_ms: Some(16.8),
+            return_ms: Some(0.027),
+            body_ms: Some(0.6),
+            gil_wait_ms: Some(4.3),
+            gil_waits: Some(3),
+            gc_pause_ms: Some(0.0),
+            ..Default::default()
+        };
+        let panel = timing(&record);
+        let rows = |caption: &str| -> Vec<Vec<String>> {
+            panel
+                .tables
+                .iter()
+                .find(|table| table.caption == caption)
+                .map(|table| table.rows.iter().map(|row| row.cells.clone()).collect())
+                .unwrap_or_default()
+        };
+
+        // In the order the request went through them, the queue among
+        // them, and no loop for a request that had none.
+
+        assert_eq!(
+            rows("Phases"),
+            [
+                ["edge", "0.011ms"],
+                ["queue", "0.400ms"],
+                ["connect, within the queue", "0.350ms"],
+                ["transit", "0.024ms"],
+                ["pickup", "0.031ms"],
+                ["gil", "4.1ms"],
+                ["prepare", "0.014ms"],
+                ["handler", "17ms"],
+                ["return", "0.027ms"],
+                ["body", "0.600ms"],
+            ]
+        );
+        assert_eq!(
+            rows("Waited for, over the whole request"),
+            [
+                ["the GIL", "4.3ms in 3 waits"],
+                ["garbage collection", "0.000ms"],
+            ]
+        );
+
+        // A response the edge made itself has neither table.
+
+        let own = admin::RequestRecord {
+            status: 404,
+            total_ms: 0.2,
+            ..Default::default()
+        };
+        assert!(timing(&own).tables.is_empty());
     }
 
     #[test]
