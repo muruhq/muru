@@ -724,6 +724,25 @@ impl Waits {
     }
 }
 
+/// The stretches of a request that are its client's (section 11.1):
+/// how long the request took to arrive, and how long the client kept
+/// the edge from sending the response. Each is none where it was not
+/// measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientTimes {
+    /// From the request's first byte on its connection to its head
+    /// being parsed, with the time receiving a body the edge reads
+    /// before it sends the request on, an upload's. The first part is
+    /// known on HTTP/1.x, for a request read after the response before
+    /// it.
+    pub read: Option<Duration>,
+    /// The time, over the response, from the edge handing a piece of
+    /// its body on to the next piece being asked for. None for a
+    /// response sent in one piece, and for one that did not come from
+    /// a worker.
+    pub send_blocked: Option<Duration>,
+}
+
 /// One request, as logged.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -784,6 +803,8 @@ pub struct Record {
     pub phases: Phases,
     /// What the request waited for over its whole length.
     pub waits: Waits,
+    /// The stretches that were its client's.
+    pub client_times: ClientTimes,
     /// The targets the request was redirected to internally (section
     /// 4.10), in order; empty when it was served where it arrived.
     pub redirects: Vec<String>,
@@ -2037,6 +2058,25 @@ pub fn json_line(record: &Record) -> String {
         );
     }
 
+    // Issue 1293: the stretches that were the client's, null where they
+    // were not measured.
+
+    if line.ends_with('}') {
+        line.pop();
+        let millis = |time: Option<Duration>| {
+            time.map_or_else(
+                || "null".to_owned(),
+                |time| format!("{:.3}", millis_f64(time)),
+            )
+        };
+        let _ = write!(
+            line,
+            ",\"read_ms\":{},\"send_blocked_ms\":{}}}",
+            millis(record.client_times.read),
+            millis(record.client_times.send_blocked),
+        );
+    }
+
     // Issue 1294: how long the request spent opening a connection to
     // its worker, on a record of one that did.
 
@@ -2269,7 +2309,7 @@ mod tests {
                 ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
                  \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
                  \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
-                 \"loop_held_ms\":null}\n"
+                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null}\n"
             ),
             "{line}"
         );
@@ -2294,13 +2334,21 @@ mod tests {
             gc_pause: Some(Duration::ZERO),
             loop_held: None,
         };
+
+        // Issue 1293: the head took 210 ms to arrive, and the response
+        // went out in one piece.
+
+        served.client_times = ClientTimes {
+            read: Some(Duration::from_millis(210)),
+            send_blocked: None,
+        };
         let line = json_line(&served);
         assert!(
             line.ends_with(
                 ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
                  \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
                  \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
-                 \"loop_held_ms\":null}\n"
+                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null}\n"
             ),
             "{line}"
         );
@@ -2495,6 +2543,7 @@ mod tests {
             total,
             phases: Phases::default(),
             waits: Default::default(),
+            client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),

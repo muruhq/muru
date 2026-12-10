@@ -1481,6 +1481,11 @@ pub struct Context<'a> {
     /// When the client's request arrived: the request deadline bounds
     /// the whole redirect chain from here.
     pub arrived: Instant,
+    /// How long the client's request took to arrive, from its first
+    /// byte on the connection to its head being parsed (section 11.1),
+    /// where that is known: on HTTP/1.x, for a request read after the
+    /// response before it.
+    pub read: Option<Duration>,
     /// The target the client asked for, on a redirect hop, so the one
     /// access log entry for the chain names it.
     pub client_target: Option<String>,
@@ -1562,6 +1567,7 @@ impl<'a> Context<'a> {
             internal: Some(internal),
             rewritten: None,
             arrived: self.arrived,
+            read: self.read,
             client_target: Some(target),
             hops: self.hops.clone(),
             errors: errors::Chain::default(),
@@ -1827,6 +1833,7 @@ impl Recording {
             total: Duration::ZERO,
             phases: Default::default(),
             waits: Default::default(),
+            client_times: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
                 .rewritten
@@ -1842,6 +1849,12 @@ impl Recording {
 
         let started = Instant::now();
         let first_hop = context.handler.is_none() && context.hops.is_empty();
+        let mut record = record;
+
+        // Section 11.1: the client's own request took this long to
+        // arrive; a request the edge made or sent on was not read.
+
+        record.client_times.read = context.read.filter(|_| first_hop);
 
         Self {
             log: Arc::clone(&context.access_log),
@@ -2390,6 +2403,8 @@ async fn handle_inner(
         && let Some(incoming) = body.as_mut()
         && !incoming.is_end_stream()
     {
+        let receiving = Instant::now();
+
         let outcome = match context.spool.as_ref() {
             Some(spool) => {
                 crate::uploads::receive(
@@ -2410,6 +2425,13 @@ async fn handle_inner(
 
         match outcome {
             Ok(Some(upload)) => {
+                // Section 11.1: the body was read from the client before
+                // the request was sent anywhere, which is part of how
+                // long the request took to arrive.
+
+                let reading = receiving.elapsed();
+                recording.record.client_times.read =
+                    Some(recording.record.client_times.read.unwrap_or_default() + reading);
                 let length = upload.body.len() as u64;
                 set_content_length(&mut head, length);
                 head.content_length = Some(length);
@@ -3134,6 +3156,8 @@ async fn handle_inner(
                 file: None,
                 piece: None,
                 settles,
+                handed: None,
+                blocked: None,
             },
             next_chunk,
         );
@@ -3888,6 +3912,13 @@ struct BodyState {
     piece: Option<Piece>,
     /// The last chunk waits for the request body to settle, as on HTTP/1.
     settles: bool,
+    /// When the piece of the body last handed to hyper was handed over,
+    /// until hyper asks for the next (section 11.1).
+    handed: Option<Instant>,
+    /// How long hyper took, in all, to ask for the next piece after it
+    /// was handed one: the time the client held the response back. None
+    /// until it has asked after a piece.
+    blocked: Option<Duration>,
 }
 
 /// What is left of a large BODY frame being passed on in pieces.
@@ -3957,8 +3988,9 @@ impl BodyState {
     }
 
     fn record(&mut self) {
-        if let Some(recording) = self.recording.take() {
+        if let Some(mut recording) = self.recording.take() {
             let status = recording.record.status;
+            recording.record.client_times.send_blocked = self.blocked;
             recording.complete(status, "", self.bytes);
         }
     }
@@ -4017,7 +4049,22 @@ impl Drop for BodyState {
     }
 }
 
+/// The next piece of a response body for hyper, which asks for one once
+/// it has room for it: the time from handing it a piece to its asking
+/// for the next is time the client kept the edge from sending (section
+/// 11.1). hyper may drop a body after its last piece without asking
+/// again, so the wait to send the last piece is not always seen.
 async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
+    if let Some(handed) = state.handed.take() {
+        state.blocked = Some(state.blocked.unwrap_or_default() + handed.elapsed());
+    }
+
+    let (next, mut state) = read_chunk(state).await?;
+    state.handed = Some(Instant::now());
+    Some((next, state))
+}
+
+async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
     loop {
         if let Some(range) = state.file.as_mut() {
             // The range's end is noticed with its last chunk, not on the

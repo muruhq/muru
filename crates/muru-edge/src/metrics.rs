@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::{Phases, Record, Waits};
+use crate::access::{ClientTimes, Phases, Record, Waits};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -135,6 +135,16 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_request_loop_held_seconds",
         kind: Kind::Histogram,
         help: "How long each ASGI request waited for its worker's event loop to run its task, at its start and at each wake, with buckets from 10 microseconds.",
+    },
+    Family {
+        name: "muru_request_read_seconds",
+        kind: Kind::Histogram,
+        help: "How long requests took to arrive: from the first byte on the connection to the head being parsed, and an upload being received.",
+    },
+    Family {
+        name: "muru_response_send_blocked_seconds",
+        kind: Kind::Histogram,
+        help: "How long, over a response, the edge held the next piece of its body before the client took it.",
     },
     Family {
         name: "muru_request_bytes_total",
@@ -793,6 +803,36 @@ impl WaitTimes {
     }
 }
 
+/// A group's histograms of the stretches of its requests that were
+/// their clients' (section 11.1).
+#[derive(Debug, Clone)]
+struct ClientSeconds {
+    read: Histogram,
+    send_blocked: Histogram,
+}
+
+impl Default for ClientSeconds {
+    fn default() -> Self {
+        Self {
+            read: Histogram::with(&FINE_BUCKETS),
+            send_blocked: Histogram::with(&FINE_BUCKETS),
+        }
+    }
+}
+
+impl ClientSeconds {
+    fn observe(&mut self, times: &ClientTimes) {
+        for (histogram, time) in [
+            (&mut self.read, times.read),
+            (&mut self.send_blocked, times.send_blocked),
+        ] {
+            if let Some(time) = time {
+                histogram.observe(time);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     requests: BTreeMap<RequestKey, u64>,
@@ -801,6 +841,8 @@ struct Inner {
     phases: BTreeMap<DurationKey, PhaseTimes>,
     /// What the requests waited for, by group.
     waits: BTreeMap<DurationKey, WaitTimes>,
+    /// The stretches that were the clients', by group.
+    clients: BTreeMap<DurationKey, ClientSeconds>,
     /// Requests sent to a second worker (section 4.8), by group.
     retries: BTreeMap<DurationKey, u64>,
     in_flight: BTreeMap<ReleaseKey, i64>,
@@ -944,6 +986,14 @@ impl Metrics {
                 .observe(&record.waits);
         }
 
+        if record.client_times != ClientTimes::default() {
+            inner
+                .clients
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.client_times);
+        }
+
         let durations = inner.durations.entry(by_group).or_default();
         durations.total.observe(record.total);
 
@@ -1083,6 +1133,21 @@ impl Metrics {
             ] {
                 // A wait none of the group's requests could have, as the
                 // GIL's on a build without one, has no series.
+
+                if histogram.count > 0 {
+                    histogram.samples(name, &key.labels(), &mut samples);
+                }
+            }
+        }
+
+        for (key, clients) in &inner.clients {
+            for (name, histogram) in [
+                ("muru_request_read_seconds", &clients.read),
+                ("muru_response_send_blocked_seconds", &clients.send_blocked),
+            ] {
+                // A group none of whose requests had the time measured
+                // has no series: one served only over HTTP/2, or whose
+                // responses each went in one piece.
 
                 if histogram.count > 0 {
                     histogram.samples(name, &key.labels(), &mut samples);
@@ -1887,6 +1952,7 @@ mod tests {
             total: Duration::from_millis(total_ms),
             phases: Default::default(),
             waits: Default::default(),
+            client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),
@@ -2050,6 +2116,45 @@ mod tests {
         // No request of the group waited for an event loop.
 
         assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// Issue 1293: the time a request took to arrive and the time its
+    /// client held the response back, each observed where it was
+    /// measured.
+    #[test]
+    fn the_stretches_that_were_the_clients_are_observed_where_measured() {
+        let metrics = Metrics::default();
+        let mut slow = record(200, "", Some(0), 20);
+        slow.client_times = ClientTimes {
+            read: Some(Duration::from_millis(210)),
+            send_blocked: None,
+        };
+        metrics.observe(&slow);
+        metrics.observe(&record(200, "", Some(0), 20));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_read_seconds_bucket{{{labels},le=\"0.1\"}} 0\n"),
+            format!("muru_request_read_seconds_bucket{{{labels},le=\"0.25\"}} 1\n"),
+            format!("muru_request_read_seconds_count{{{labels}}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // No response of the group went out in more than one piece.
+
+        assert!(
+            !text.contains("muru_response_send_blocked_seconds_"),
+            "{text}"
+        );
+
+        slow.client_times.send_blocked = Some(Duration::from_secs(3));
+        metrics.observe(&slow);
+        let text = render(&metrics.samples());
+        let line = format!("muru_response_send_blocked_seconds_bucket{{{labels},le=\"5\"}} 1\n");
+        assert!(text.contains(&line), "{line} not in {text}");
     }
 
     #[test]

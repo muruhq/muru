@@ -47,6 +47,8 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_request_gc_pause_seconds` | histogram | app, release, group | the time of the garbage collections that ran in the worker while each request was in flight, in the same buckets |
 | `muru_request_loop_held_seconds` | histogram | app, release, group | how long each ASGI request waited for its worker's event loop to run it, in the same buckets; absent for WSGI |
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
+| `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in the same buckets; see [the client's part](#the-clients-part) |
+| `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the same buckets |
 | `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds, and `error` for a worker that closed the connection or answered anything else |
 | `muru_link_connect_seconds` | histogram | app, release, group | how long opening a connection took, from starting it to the worker's answer, for those that were opened; buckets from 10 microseconds |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
@@ -286,6 +288,42 @@ was cut short, or that Muru answered itself, has no totals.
 `muru_loop_lag_seconds` say the same of a whole worker, since it
 started. These say which requests paid, and how much each.
 
+### The client's part
+
+Two stretches of a request are its client's, and are measured at the
+edge.
+
+`muru_request_read_seconds` is how long the request took to arrive:
+from its first byte on the connection to its head having been read.
+A request sent in one piece takes some tens of microseconds; one from
+a slow or distant client, or a head sent in several pieces, takes
+longer. On a route that [receives uploads](uploads.md), the time
+receiving the body is added. This time is before the request's total
+time starts, and is in no phase, except an upload's, which is in
+`edge` as well. It is measured over HTTP/1.x, for a request the client
+sent after it had the response to the one before. A request over
+HTTP/2, and one pipelined behind another, has no figure.
+
+`muru_response_send_blocked_seconds` is how long the client kept the
+edge from sending the response. The edge sends a response body on in
+pieces of at most 64 KiB and has the next piece ready as the one
+before goes out. The time each next piece waited is added up over the
+response. It is part of `body`, and what it leaves of `body` is the
+worker producing the response. A response that went out in one piece
+has no figure, and the wait to send a response's last piece is not
+counted, so the figure is a little under the whole time a client held
+a response. It is measured for responses from workers.
+
+```
+histogram_quantile(0.95, sum by (le, app) (rate(muru_response_send_blocked_seconds_bucket[5m])))
+```
+
+A worker thread stays with a WSGI response until its last piece is
+handed to the edge, and the edge reads from the worker only as fast as
+the client takes the response once what it holds is full. A high
+figure here with `body` close to it means slots held by slow clients,
+not by the application.
+
 ### Reading the phases
 
 The mean of a phase over the last five minutes:
@@ -310,7 +348,7 @@ spare. A high value in one phase usually means:
 | `prepare` | rarely high; a very large set of request headers | nothing |
 | `loop` | the worker's event loop was busy running other requests' Python | see below |
 | `handler` | the application | the application |
-| `body` | a large or slowly produced body, or a client slower than the worker | the application, or nothing |
+| `body` | a large or slowly produced body, or a client slower than the worker, which `muru_response_send_blocked_seconds` [tells apart](#the-clients-part) | the application, or nothing |
 
 `loop` high while `queue` is near zero is the mark of ASGI workers
 whose event loops are busy with Python. The edge gives an ASGI worker

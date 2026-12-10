@@ -168,11 +168,14 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         return [body]
 
     if path == "/large":
+        # A megabyte, or as many as asked for.
+
+        large = LARGE * int(query.get("mb", "1"))
         start_response(
             "200 OK",
-            [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(LARGE)))],
+            [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(large)))],
         )
-        return [LARGE]
+        return [large]
 
     if path == "/grow":
         GROWN.append(b"x" * (int(query.get("mb", "1")) * 1024 * 1024))

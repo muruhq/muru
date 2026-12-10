@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -338,6 +339,109 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
         record = records[waited.header("x-request-id")]
         assert record["loop_ms"] >= 50, record
         assert record["loop_held_ms"] >= record["loop_ms"], record
+    finally:
+        server.stop()
+
+
+def test_a_slow_client_is_timed_reading_its_request_and_taking_its_response(
+    tmp_path: Path,
+) -> None:
+    """Issue 1293: two stretches of a request are its client's. A head
+    sent in two writes 200 ms apart took that long to arrive, read_ms,
+    and a client that takes a large response slowly kept the edge from
+    sending it for most of that time, send_blocked_ms. Both are
+    histograms by group as well."""
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--access-log-file", str(log)]
+    )
+
+    def lines() -> list[dict[str, object]]:
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def line_of(target: str) -> dict[str, object]:
+        deadline = time.monotonic() + 10
+
+        while not any(line["target"] == target for line in lines()):
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        return next(line for line in lines() if line["target"] == target)
+
+    try:
+        # The head in two writes, 200 ms apart.
+
+        with socket.create_connection(("127.0.0.1", server.port), timeout=30) as client:
+            client.sendall(b"GET /info HTTP/1.1\r\nHost: localhost\r\n")
+            time.sleep(0.2)
+            client.sendall(b"Connection: close\r\n\r\n")
+            answer = b""
+
+            while chunk := client.recv(65536):
+                answer += chunk
+
+        assert answer.startswith(b"HTTP/1.1 200 "), answer[:100]
+        halved = line_of("/info")
+        assert isinstance(halved["read_ms"], float) and 200 <= halved["read_ms"] < 2000, halved
+
+        # A response of one piece is never held: there is nothing to say.
+
+        assert halved["send_blocked_ms"] is None, halved
+
+        # A response of several megabytes, taken a little at a time by a
+        # client with a small receive buffer.
+
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 * 1024)
+        client.settimeout(30)
+        client.connect(("127.0.0.1", server.port))
+
+        try:
+            client.sendall(
+                b"GET /large?mb=6 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            taken = 0
+            started = time.monotonic()
+
+            while chunk := client.recv(64 * 1024):
+                taken += len(chunk)
+                time.sleep(0.02)
+
+            took = time.monotonic() - started
+        finally:
+            client.close()
+
+        slow = line_of("/large?mb=6")
+        assert taken > slow["bytes"] >= 6 * 1024 * 1024, (taken, slow)
+        assert isinstance(slow["send_blocked_ms"], float), slow
+
+        # The edge is held only once the kernel's buffers for the
+        # connection are full, and Linux grows a loopback connection's
+        # to a few megabytes, so what is counted is the part of the
+        # response past them: a tenth of the client's time at least.
+
+        assert took * 1000 / 10 <= slow["send_blocked_ms"] <= took * 1000, (took, slow)
+        assert slow["send_blocked_ms"] <= slow["body_ms"], slow
+
+        # The request itself arrived at once.
+
+        assert isinstance(slow["read_ms"], float) and slow["read_ms"] < 100, slow
+
+        assert server.dashboard_port is not None
+        scrape = http.client.HTTPConnection("127.0.0.1", server.dashboard_port, timeout=30)
+
+        try:
+            scrape.request("GET", "/metrics")
+            text = scrape.getresponse().read().decode()
+        finally:
+            scrape.close()
+
+        labels = 'app="plain-wsgi",release="r1",group="default"'
+        read = re.search(rf"muru_request_read_seconds_count\{{{labels}\}} (\d+)\n", text)
+        assert read is not None and int(read.group(1)) >= 2, text
+        held = re.search(rf"muru_response_send_blocked_seconds_count\{{{labels}\}} (\d+)\n", text)
+        assert held is not None and held.group(1) == "1", text
     finally:
         server.stop()
 

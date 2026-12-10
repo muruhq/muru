@@ -357,7 +357,7 @@ A JSON line has these fields:
  "edge_ms": 0.011, "transit_ms": 0.024, "pickup_ms": 0.031, "gil_ms": 0.002,
  "prepare_ms": 0.014, "loop_ms": null, "handler_ms": 0.212, "return_ms": 0.027,
  "body_ms": 0.180, "gil_wait_ms": 0.002, "gil_waits": 1, "gc_pause_ms": 0.000,
- "loop_held_ms": null}
+ "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null}
 ```
 
 `reason` is empty for responses the application produced and names the
@@ -399,6 +399,15 @@ worker, and `loop_held_ms` is its waits for an ASGI worker's event
 loop. `gil_wait_ms` and `gil_waits` are null on an interpreter without
 a GIL, and `loop_held_ms` for a request that did not run on an event
 loop.
+
+Two are [the client's part](metrics.md#the-clients-part). `read_ms` is
+how long the request took to arrive, from its first byte on the
+connection to its head having been read, with the time receiving an
+upload; it is before `total_ms` starts. It is null for a request over
+HTTP/2 and for one pipelined behind another. `send_blocked_ms` is how
+long the client kept the edge from sending the response, added up
+between the pieces of its body, and is part of `body_ms`; it is null
+for a response sent in one piece and for one no worker served.
 
 `connect_ms`, present only on the line of a request that opened a
 connection to its worker rather than using one kept open, is how long

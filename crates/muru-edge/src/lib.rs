@@ -53,6 +53,7 @@ pub mod paths;
 pub mod preview;
 pub mod proxy;
 pub mod ratelimit;
+pub mod reading;
 pub mod recorder;
 pub mod requests;
 pub mod rewrite;
@@ -1738,7 +1739,20 @@ async fn serve<I>(
     // for (below) before it closes the connection.
 
     let (first_request, mut first_request_seen) = tokio::sync::watch::channel(false);
+
+    // Section 11.1: when each request's first byte arrived, which hyper
+    // does not say, noted as the connection is read.
+
+    let mark = Arc::new(reading::Mark::new());
+    let io = reading::Marked::new(io, Arc::clone(&mark));
     let service = service_fn(move |request: http::Request<Incoming>| {
+        // The head has just been parsed. A connection of HTTP/1.x reads
+        // one request at a time, so the bytes it began with are this
+        // request's; HTTP/2's reads are shared by its requests.
+
+        let read = mark
+            .take()
+            .filter(|_| request.version() < http::Version::HTTP_2);
         let shared = Arc::clone(&shared);
         let tls = tls.clone();
         let listener = listener.clone();
@@ -2109,6 +2123,7 @@ async fn serve<I>(
                     internal: internal.clone(),
                     rewritten: rewrites.clone(),
                     arrived,
+                    read,
                     client_target: (!hops.is_empty() || rewrites.is_some())
                         .then(|| client_target.clone()),
                     hops: hops.clone(),
