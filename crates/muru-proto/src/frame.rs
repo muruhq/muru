@@ -62,9 +62,10 @@ pub mod kind {
     /// another connection (section 5.3, issue 986).
     pub const STOPPING: u8 = 14;
     /// A debugger holds the request at a breakpoint, or has let it go
-    /// (protobuf `Hold`), worker to edge, before the response head: the
-    /// edge stops the request deadline's clock while it is held (section
-    /// 5.5). Sent only to an edge whose HELLO says it takes them.
+    /// (protobuf `Hold`), worker to edge: the edge stops the request
+    /// deadline's clock, and after the response head the response idle
+    /// timeout's, while it is held (section 5.5). Sent only to an edge
+    /// whose HELLO says it takes them.
     pub const HOLD: u8 = 15;
     // Kind 10 is reserved for INFORMATIONAL (design specification
     // section 5.2).

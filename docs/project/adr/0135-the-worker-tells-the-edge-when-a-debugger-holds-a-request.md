@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0136
 date: 2026-12-10
 ---
 
@@ -103,3 +103,10 @@ session, not only the wait.
 Sections 5.2, 5.5, 7.6 and 11.7. Issue 1276, with issue 1280 for the
 hint on the 504. [ADR 0075](0075-a-detour-is-a-release-a-development-process-holds-open.md)
 for the detour's own deadline.
+
+That the worker sends HOLD only before the response head, and that a
+breakpoint after the head is still under the response idle timeout, are
+superseded by
+[ADR 0136](0136-a-held-request-stops-the-response-idle-timeout-too.md):
+the frame is sent until the response ends, and the edge stops the idle
+timeout as well. The rest of the decision stands.

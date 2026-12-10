@@ -2555,11 +2555,12 @@ async fn write_response_after(
             Some(Some(Outgoing::Finished)) => unreachable!("mapped to the end of output above"),
             Some(Some(Outgoing::Handoff { .. })) => unreachable!("written above"),
             Some(Some(Outgoing::Hold { held })) => {
-                // Section 5.5: the deadline the edge stops bounds its
-                // wait for the head, so once the head has gone, or the
-                // edge does not take the frame, nothing is said.
+                // Section 5.5: the edge stops the deadline's clock
+                // before the head and the response idle timeout's after
+                // it (issue 1283). Once the response has ended, or on a
+                // WebSocket, nothing is said.
 
-                if !head_written && !ended && !upgraded {
+                if !ended && !upgraded {
                     write_hold(writer, held).await?;
                 }
             }

@@ -971,9 +971,18 @@ def application(environ, start_response):
         breakpoint(timeout=float(environ["QUERY_STRING"]))
     elif environ["PATH_INFO"] == "/slow":
         time.sleep(float(environ["QUERY_STRING"]))
+    elif environ["PATH_INFO"] == "/stream":
+        return stream(environ, start_response)
 
     start_response("200 OK", [("Content-Type", "text/plain")])
     return [f"value={value}".encode()]
+
+
+def stream(environ, start_response):
+    start_response("200 OK", [("Content-Type", "text/plain"), ("X-Accel-Buffering", "no")])
+    yield b"first,"
+    breakpoint(timeout=float(environ["QUERY_STRING"]))
+    yield b"second"
 """
 
 
@@ -982,12 +991,16 @@ def test_a_request_held_at_a_breakpoint_outlasts_its_deadline(
 ) -> None:
     # Issue 1276: the edge stops the request deadline's clock while a
     # request waits at breakpoint() and while a session holds it, so a
-    # session longer than the deadline still answers its request.
+    # session longer than the deadline still answers its request. Issue
+    # 1283: once the response has started, the clock it stops is the
+    # response idle timeout's.
 
     project = tmp_path / "held"
     project.mkdir()
     (project / "held.py").write_text(HELD)
-    (project / "muru.toml").write_text('timeouts = { request_deadline = "2s" }\n')
+    (project / "muru.toml").write_text(
+        'timeouts = { request_deadline = "2s", response_idle_timeout = "2s" }\n'
+    )
     server = support.start(
         "held:application",
         workers=1,
@@ -1029,6 +1042,12 @@ def test_a_request_held_at_a_breakpoint_outlasts_its_deadline(
 
         expired = server.get("/pause?3")
         assert (expired.status, expired.body) == (200, b"value=20"), expired
+
+        # A breakpoint in the code that streams the body, after the head
+        # has gone, holds the response past the idle timeout.
+
+        streamed = server.get("/stream?4")
+        assert (streamed.status, streamed.body) == (200, b"first,second"), streamed
     finally:
         server.stop()
 

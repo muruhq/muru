@@ -2391,7 +2391,7 @@ async fn handle_inner(
     // request goes once more as well, when all of it is still here to
     // send.
 
-    let (back, mut reader, response, upgrading, dispatched) = 'send: loop {
+    let (back, mut reader, response, upgrading, dispatched, held) = 'send: loop {
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
 
@@ -2753,7 +2753,14 @@ async fn handle_inner(
             }
         };
 
-        break 'send (back, reader, response, upgrading, dispatched);
+        break 'send (
+            back,
+            reader,
+            response,
+            upgrading,
+            dispatched,
+            held.is_some(),
+        );
     };
 
     let upgrade = upgrade.filter(|_| upgrading);
@@ -2980,6 +2987,7 @@ async fn handle_inner(
                 recording,
                 bytes: 0,
                 idle_timeout: limits.response_idle_timeout,
+                held,
                 file: None,
                 piece: None,
                 settles,
@@ -3256,6 +3264,10 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
     loop {
         match tokio::time::timeout(idle_timeout, read_drained(&mut reader)).await {
             Ok(Ok(Some(next))) if next.kind == kind::CONTINUE => back.continue_request(),
+
+            // A response set aside for another is not waited for longer
+            // because a debugger holds its request (section 5.5).
+            Ok(Ok(Some(next))) if next.kind == kind::HOLD => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -3721,6 +3733,9 @@ struct BodyState {
     recording: Option<Recording>,
     bytes: u64,
     idle_timeout: Duration,
+    /// A debugger holds the request at a breakpoint (section 5.5): the
+    /// wait for its next frame is not timed until it is let go.
+    held: bool,
     /// A file range a FILE frame handed over, being read (section 5.7).
     file: Option<FileRange>,
     /// A large BODY frame being passed on in pieces.
@@ -3933,10 +3948,21 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             return Some((Ok(Frame::data(chunk)), state));
         }
 
+        // Section 5.5 (issue 1283): a response whose request a debugger
+        // holds at a breakpoint is not idle, so the wait for its next
+        // frame is timed only while nothing holds it.
+
         let idle_timeout = state.idle_timeout;
+        let held = state.held;
         let reader = state.reader.as_mut()?;
 
-        let next = match tokio::time::timeout(idle_timeout, next_frame(reader)).await {
+        let read = if held {
+            Ok(next_frame(reader).await)
+        } else {
+            tokio::time::timeout(idle_timeout, next_frame(reader)).await
+        };
+
+        let next = match read {
             Ok(Ok(Some(Next::Piece(piece)))) => {
                 state.piece = Some(piece);
                 continue;
@@ -3956,6 +3982,10 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
         return match next {
             Ok(Some(next)) if next.kind == kind::CONTINUE => {
                 state.back.continue_request();
+                continue;
+            }
+            Ok(Some(next)) if next.kind == kind::HOLD => {
+                state.held = pb::Hold::decode(next.payload).unwrap_or_default().held;
                 continue;
             }
             Ok(Some(next)) if next.kind == kind::BODY => {

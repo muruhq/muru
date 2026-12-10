@@ -423,7 +423,9 @@ waiting there is exempt from the soft and hard timeouts, and the clock
 of its request deadline is stopped while it waits and while a session
 holds it, so the client is answered when the debugger lets the request
 go, however long the session took; what was left of the deadline when
-it stopped is what is left when it carries on. In an ASGI application,
+it stopped is what is left when it carries on. A breakpoint in code
+that streams the response, after the first of it has gone, stops the
+response idle timeout the same way. In an ASGI application,
 `breakpoint()` holds the worker's event loop, as pdb does, and the
 timeouts and the request deadline still apply, which the
 `debug.breakpoint` line says; a longer `request_deadline` in

@@ -112,8 +112,9 @@ pub enum Outgoing {
         to_loop: bool,
     },
     /// A debugger holds the request at a breakpoint, or has let it go
-    /// (section 5.5): the edge is told with a HOLD frame, while nothing
-    /// of the response has gone out, and stops the deadline's clock.
+    /// (section 5.5): the edge is told with a HOLD frame, until the
+    /// response has ended, and stops the clock of the deadline, or of
+    /// the response idle timeout once the head has gone.
     Hold {
         /// Held now, rather than let go.
         held: bool,

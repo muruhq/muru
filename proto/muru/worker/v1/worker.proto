@@ -381,10 +381,11 @@ message Detach {
   Target target = 1;
 }
 
-// Payload of a HOLD frame, worker to edge, sent before the response head:
-// a debugger holds the request at a breakpoint, or has let it go, so the
-// edge stops the request deadline's clock for as long as it is held
-// (section 5.5, issue 1276).
+// Payload of a HOLD frame, worker to edge: a debugger holds the request
+// at a breakpoint, or has let it go, so the edge stops the request
+// deadline's clock, and after the response head the response idle
+// timeout's, for as long as it is held (section 5.5, issues 1276 and
+// 1283).
 message Hold {
   bool held = 1;                    // held now; false once the debugger has let it go
 }
