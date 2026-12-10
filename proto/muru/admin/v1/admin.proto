@@ -405,6 +405,27 @@ message Processes {
   Process root = 7;                 // the daemon, run or serve, with the rest beneath it
   CgroupLimits limits = 8;          // the cgroup's limits and the memory guard, when there is a cgroup v2
   string state_dir = 9;             // a daemon's state directory, the home directory as ~; empty for a run or serve
+  repeated GroupDiagnosis diagnoses = 10; // what holds each worker group back, for the groups something does
+}
+
+// What holds a worker group back, as the scaling diagnosis names it.
+message GroupDiagnosis {
+  string app = 1;
+  string release = 2;
+  string group = 3;
+  string bottleneck = 4;            // as a group's scaling status names it
+  string diagnosis = 5;             // the bottleneck in words
+  string advice = 6;                // the tuning it suggests, when any
+}
+
+// What a worker's reports of itself say of the last minute.
+message Contention {
+  optional double gil_wait_share = 1;   // seconds its threads waited for the GIL per second, where the worker hands a request to Python; unset without a GIL
+  optional double loop_lag_p95_ms = 2;  // how late its event loop's heartbeat ran; unset without a loop
+  optional uint32 loop_waiting = 3;     // requests waiting for its event loop as of its last report; unset without a loop
+  optional uint32 loop_waiting_max = 4; // the most there were over the minute
+  optional double gc_share = 5;         // the share of its time spent in garbage collection
+  optional double cpu_share = 6;        // its CPU time per second, as a share of one core
 }
 
 // A cgroup v2's limits as last read, and the memory guard watching its
@@ -425,6 +446,11 @@ message CgroupLimits {
   string last_replaced = 12;        // what it last acted on: app@release worker NAME (pid N), or the managed server or service instance it stopped; empty for none
   uint64 last_replaced_unix_ms = 13;  // when the guard last replaced a worker or stopped an instance
   uint64 instances_memory = 14;     // what the managed server and service instances' process groups hold, added up
+  uint64 cpu_periods = 15;          // cpu.stat's nr_periods: the enforcement periods passed; 0 without a quota or when not read
+  uint64 cpu_throttled_periods = 16;  // cpu.stat's nr_throttled: the periods in which the quota stopped the cgroup
+  uint64 cpu_throttled_us = 17;     // cpu.stat's throttled_usec: how long the quota has stopped it for
+  uint64 cpu_usage_us = 18;         // cpu.stat's usage_usec: the CPU time the cgroup has used
+  optional double cpu_throttled_share = 19;  // the share of the last minute's periods that were throttled, 0 to 1; absent without a quota or before two readings
 }
 
 message InstanceFigures {
@@ -471,6 +497,8 @@ message Figures {
   optional double gil_wait_p95_ms = 6;
   optional double loop_lag_p95_ms = 7;
   uint32 departed = 8;              // a host's or group's: workers no longer listed whose last second these figures count (issue 613)
+  optional uint32 loop_waiting = 9; // a worker with an event loop: the most requests it had scheduled on the loop whose tasks had not started, between its last two reports; a group's: its workers' added up
+  Contention contention = 10;       // a worker's: what its reports say of the last minute, once they span five seconds
 }
 
 message GroupFigures {
@@ -627,6 +655,21 @@ message RequestRecord {
   string worker_part = 33;          // expected, arrived or missing; empty when the worker was not asked for it
   WorkerPart from_worker = 34;      // what the worker saw, once it arrived
   repeated RequestCapture captures = 35; // evidence Muru captured of the request's failure (issue 706)
+  optional double connect_ms = 36;  // opening a connection to the worker, within queue_ms; absent when one was idle in the pool
+  optional double edge_ms = 37;     // the request's phases, each absent where it does not apply: at the edge before the queue
+  optional double transit_ms = 38;  // the request head crossing to the worker
+  optional double pickup_ms = 39;   // waiting for a thread of the worker to start the request
+  optional double gil_ms = 40;      // that thread waiting for the GIL
+  optional double prepare_ms = 41;  // building the environ or scope
+  optional double loop_ms = 42;     // ASGI: waiting for the event loop to run the request's task
+  optional double handler_ms = 43;  // the application, until the response head
+  optional double return_ms = 44;   // the response head crossing back
+  optional double body_ms = 45;     // from the response head at the edge to the request's end
+  optional double gil_wait_ms = 46; // its waits for the GIL where the worker hands it to Python, summed: as a thread picks it up, and for ASGI at each wake of its task
+  optional uint32 gil_waits = 47;   // how many times it waited for the GIL
+  optional double gc_pause_ms = 48; // the garbage collections that ran while it was in flight
+  optional double loop_held_ms = 49;  // ASGI: its waits for the event loop, at its start and at each wake
+  optional double edge_lag_ms = 50;   // the latest the edge's own heartbeat woke while the request was served; absent when it did not wake in that time
 }
 
 // Evidence of a timeout or a killed worker (issue 706), as the event
@@ -1485,13 +1528,14 @@ message GroupScale {
   optional double worker_cpu = 25;  // cPU seconds per wall second, as a share of what a worker can use
   optional double gil_wait_p95_ms = 26;
   optional double loop_lag_p95_ms = 27;
-  string bottleneck = 28;           // cpu, gil, io, heavy, loop, handoff, memory, gc, idle, none or waiting
+  string bottleneck = 28;           // cpu, gil, io, heavy, loop, backlog, handoff, memory, gc, throttled, edge, idle, none or waiting
   string diagnosis = 29;            // the bottleneck in words
   string advice = 30;               // the tuning it suggests for the next release, when any
   optional double gc_share = 31;    // the share of the workers' time spent in garbage collection
   optional double handoff_queue_wait_p95_ms = 32; // the wait for a thread of requests handed from ASGI to WSGI
   uint32 cap = 33;                  // issue 712: the most workers an overlay or a schedule allows now, 0 for none
   repeated string cap_from = 34;    // the overlays and schedules whose cap that is
+  optional double loop_wait_p95_ms = 35; // the wait of the group's requests for their workers' event loops, over the scale-out window; unset when none waited for one
 }
 
 // Pending, starting, warming, ready, draining, stopping,

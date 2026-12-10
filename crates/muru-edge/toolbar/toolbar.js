@@ -111,7 +111,19 @@
     }
   };
 
-  // The badge: status, total time, queue, worker, and the counts of log
+  // A request's delay: how long it waited inside its worker before the
+  // application was called, for a thread to pick it up, for the GIL and
+  // for the event loop to run it. A worker without a GIL waits for none.
+
+  const DELAY = "Delay: how long the request waited inside its worker before the application was called, for a thread to pick it up, for the GIL, and under ASGI for the event loop to run it. It is part of the application time, and the queue is not in it";
+
+  const delayOf = (found) =>
+    (found.pickup_ms || 0) +
+    (found.gil_wait_ms === null || found.gil_wait_ms === undefined ? 0 : found.gil_ms || 0) +
+    (found.loop_ms || 0);
+
+  // The badge: status, total time, queue, the delay inside the worker
+  // when it was over a millisecond, worker, and the counts of log
   // records and errors of the page's own request.
 
   const summary = (found) => {
@@ -134,6 +146,13 @@
     if (found.status) {
       badge.append(element("span", "figure", millis(found.total_ms)));
       badge.append(element("span", "figure muted", `queue ${millis(found.queue_ms)}`));
+      const delay = delayOf(found);
+
+      if (delay > 1) {
+        const figure = element("span", delay > found.total_ms / 2 ? "figure warning" : "figure muted", `delay ${millis(delay)}`);
+        figure.title = DELAY;
+        badge.append(figure);
+      }
     }
 
     if (found.worker !== null && found.worker !== undefined) {
@@ -526,7 +545,7 @@
 
   const cell = (text, className) => element("td", className, text);
 
-  const COLUMNS = [["Request"], ["Status", "num"], ["Takes", "num"], ["On the page's clock"], ["Queue", "num"], ["Worker"], ["Logs", "num"], ["Errors", "num"], ["Connection"], ["Protocol"]];
+  const COLUMNS = [["Request"], ["Status", "num"], ["Takes", "num"], ["On the page's clock"], ["Queue", "num"], ["Delay", "num"], ["Worker"], ["Logs", "num"], ["Errors", "num"], ["Connection"], ["Protocol"]];
 
   const LIMITS = [
     "Every request the browser reports for this page, except the toolbar's own.",
@@ -568,6 +587,15 @@
       track.append(placed("queue", entry.requestStart || entry.startTime, known.queue_ms, total, `waited ${millis(known.queue_ms)} for a worker`));
     }
 
+    // The delay inside the worker, drawn after the queue. The response's
+    // Server-Timing says which they were, where the browser shows it.
+
+    if (known && known.delay_ms > 0) {
+      const named = (entry.serverTiming || []).filter((timing) => ["pickup", "gil", "loop"].includes(timing.name)).map((timing) => `${timing.name} ${millis(timing.duration)}`);
+      const said = named.length ? ` (${named.join(", ")})` : "";
+      track.append(placed("delay", (entry.requestStart || entry.startTime) + known.queue_ms, known.delay_ms, total, `delayed ${millis(known.delay_ms)} inside the worker before the application was called${said}`));
+    }
+
     const clock = element("td");
     clock.append(track);
     line.append(clock);
@@ -577,13 +605,14 @@
     if (known) {
       const worker = known.served_by_edge ? "edge" : known.worker !== null && known.worker !== undefined ? workerName(known.group, known.worker) : "-";
       line.append(cell(millis(known.queue_ms), "num"));
+      line.append(cell(millis(known.delay_ms), known.delay_ms > known.total_ms / 2 && known.delay_ms > 1 ? "num warning" : "num"));
       line.append(cell(worker, "mono"));
       line.append(cell(String(known.logs), known.logs ? "num warning" : "num muted"));
       line.append(cell(String(known.errors), known.errors ? "num error" : "num muted"));
     } else {
       const why = row.cached ? "cache" : !row.sameOrigin ? "another origin" : row.servedBy ? `served by the serving release ${row.servedBy}` : !row.requestId ? "no record" : known === null ? "no longer kept" : "…";
       const reason = cell(why, "muted");
-      reason.colSpan = 4;
+      reason.colSpan = 5;
       line.append(reason);
     }
 
@@ -686,7 +715,7 @@
   // entry with its steps. The entry the page is on is marked, and a step
   // opens its record.
 
-  const HISTORY_COLUMNS = [["When"], ["Request"], ["Status", "num"], ["Takes", "num"], ["Queue", "num"], ["Worker"], ["Logs", "num"], ["Errors", "num"]];
+  const HISTORY_COLUMNS = [["When"], ["Request"], ["Status", "num"], ["Takes", "num"], ["Queue", "num"], ["Delay", "num"], ["Worker"], ["Logs", "num"], ["Errors", "num"]];
 
   const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false });
 
@@ -749,7 +778,9 @@
         line.append(cell(step.status ? String(step.status) : "…", step.status >= 400 ? "num error" : "num"));
         line.append(cell(step.status ? millis(step.total_ms) : "…", "num"));
         const worker = step.served_by_edge ? "edge" : step.worker !== null && step.worker !== undefined ? workerName(step.group, step.worker) : "-";
-        line.append(cell(millis(step.queue_ms), "num"), cell(worker, "mono"));
+        line.append(cell(millis(step.queue_ms), "num"));
+        line.append(cell(millis(step.delay_ms), step.delay_ms > step.total_ms / 2 && step.delay_ms > 1 ? "num warning" : "num"));
+        line.append(cell(worker, "mono"));
         line.append(cell(String(step.logs), step.logs ? "num warning" : "num muted"));
         line.append(cell(String(step.errors), step.errors ? "num error" : "num muted"));
 

@@ -33,6 +33,8 @@ pub struct Scaling {
     hard_limits: HashMap<String, u64>,
     limits: Option<Limits>,
     signals_from: Option<(Instant, Vec<WorkerStatus>)>,
+    /// The container's `cpu.stat` over the last minute (issue 1295).
+    throttling: muru_controller::cgroup::Throttling,
 }
 
 impl Scaling {
@@ -126,6 +128,7 @@ impl Scaling {
             hard_limits,
             limits,
             signals_from: None,
+            throttling: muru_controller::cgroup::Throttling::default(),
         }
     }
 
@@ -173,6 +176,14 @@ impl Scaling {
     pub fn statuses(&mut self, workers: &[WorkerStatus]) {
         let now = Instant::now();
 
+        // Issue 1295: how much the CPU quota stopped the container,
+        // read with every report so the share is over the last minute.
+
+        let throttled = self
+            .limits
+            .as_ref()
+            .and_then(|limits| self.throttling.record(now, limits.again().cpu_stat));
+
         let Some((at, before)) = &self.signals_from else {
             self.signals_from = Some((now, workers.to_vec()));
             return;
@@ -185,8 +196,9 @@ impl Scaling {
         }
 
         for group in &mut self.groups {
-            let signals =
+            let mut signals =
                 WorkerSignals::between(before, workers, &group.name, elapsed, group.threads);
+            signals.throttled_share = throttled;
             group.scaler.set_workers(signals, false);
         }
 
@@ -281,6 +293,30 @@ impl Scaling {
             "info",
             muru_controller::scaling::decision_message(group, current, to, &why, false),
         ))
+    }
+
+    /// The release the samples to read are labelled with from now on: a
+    /// development run's changes with each reload.
+    pub fn released(&mut self, release: &str) {
+        if self.release != release {
+            release.clone_into(&mut self.release);
+        }
+    }
+
+    /// What holds each group back, for the process view (issue 1297):
+    /// the groups something does.
+    pub fn diagnoses(&self) -> Vec<muru_proto::admin::v1::GroupDiagnosis> {
+        self.groups
+            .iter()
+            .filter_map(|group| {
+                muru_controller::processes::group_diagnosis(
+                    &self.app,
+                    &self.release,
+                    &group.name,
+                    &group.scaler.diagnosis(),
+                )
+            })
+            .collect()
     }
 
     /// Each group's state, for `muructl scale status`.
@@ -411,6 +447,7 @@ mod tests {
                 .collect(),
             limits: None,
             signals_from: None,
+            throttling: muru_controller::cgroup::Throttling::default(),
         }
     }
 

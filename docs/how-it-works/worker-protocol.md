@@ -145,6 +145,12 @@ kind and flags, then its content. A request uses these:
 | `MESSAGE`, `CLOSE` | either | A whole WebSocket or gRPC message; a WebSocket's close |
 | `STOPPING` | worker | The worker takes no more requests |
 | `HOLD` | worker | A debugger holds the request at a breakpoint, or has let it go |
+| `TOTALS` | worker | What the request waited for: the GIL, garbage collections and the event loop |
+
+The request's head says when the edge wrote it, and the response's
+head says how long each step in the worker took before the application
+produced it, which is how the [metrics](../howto/metrics.md#where-a-requests-time-goes)
+can say where a request's time went.
 
 The two directions are independent: an application can start its
 response before it has read the body. A request that a stopping worker

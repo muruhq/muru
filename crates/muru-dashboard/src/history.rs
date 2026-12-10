@@ -15,6 +15,25 @@ pub const SECONDS: usize = 3600;
 /// How many minute points are kept: a day.
 pub const MINUTES: usize = 1440;
 
+/// The phases a point gives the mean time of (section 11.1), in the
+/// order a request goes through them: the `queue` phase of
+/// `muru_request_duration_seconds`, which includes any `connect`, among
+/// those of `muru_request_phase_seconds`.
+pub const PHASES: [&str; 10] = [
+    "edge", "queue", "transit", "pickup", "gil", "prepare", "loop", "handler", "return", "body",
+];
+
+/// The phases that are Muru's own: what the hop through the edge and
+/// the worker's link adds to a request.
+pub const MURU_PHASES: [&str; 3] = ["edge", "transit", "return"];
+
+/// The phase a request spends waiting for a worker.
+pub const QUEUE_PHASES: [&str; 1] = ["queue"];
+
+/// The phases in which a request is delayed inside its worker before
+/// the application is called.
+pub const DELAY_PHASES: [&str; 3] = ["pickup", "gil", "loop"];
+
 /// One moment in the history.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
@@ -34,28 +53,89 @@ pub struct Point {
     pub workers: u64,
     /// WebSockets open at the end of the period.
     pub websockets: u64,
+    /// Mean total time of the requests completed in the period,
+    /// milliseconds.
+    pub total_ms: f64,
+    /// Mean time in each of `PHASES` per request completed in the
+    /// period, milliseconds: a phase only some requests go through is
+    /// averaged over all of them, so the phases add up to about the
+    /// mean total.
+    pub phases_ms: [f64; PHASES.len()],
+    /// 95th percentile of the requests' waits for the GIL where their
+    /// worker measures one, milliseconds.
+    pub gil_wait_p95_ms: f64,
+    /// 95th percentile of the requests' waits for an event loop over
+    /// their whole length, milliseconds.
+    pub loop_held_p95_ms: f64,
+    /// 95th percentile of the garbage collection time while a request
+    /// was in flight, milliseconds.
+    pub gc_pause_p95_ms: f64,
+    /// The busiest group's share of slots in use, 0 to 1, at the end of
+    /// the period.
+    pub utilisation: f64,
+    /// 95th percentile of how late the edge's heartbeat woke,
+    /// milliseconds.
+    pub edge_lag_p95_ms: f64,
+    /// CPU time of the process the edge runs in per second, as a share
+    /// of one core.
+    pub edge_cpu: f64,
 }
 
 impl Point {
+    /// The mean time, per request, in the phases named.
+    pub fn in_phases(&self, names: &[&str]) -> f64 {
+        PHASES
+            .iter()
+            .zip(self.phases_ms)
+            .filter(|(phase, _)| names.contains(phase))
+            .map(|(_, ms)| ms)
+            .sum()
+    }
+
     /// The point as the gateway writes it: a compact array of the
     /// second, requests per second, errors per second, p50, p95, in
-    /// flight, workers and WebSockets open.
+    /// flight, workers and WebSockets open, in the places they have
+    /// always had, and after them (issue 1296) the mean total time, the
+    /// mean time in each of `PHASES`, the p95 of the GIL wait, of the
+    /// event loop wait and of the collector's pauses per request, the
+    /// utilisation, the edge's loop lag p95 and its CPU share. Times are
+    /// milliseconds, the new ones to the microsecond.
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!([
-            self.unix_s,
-            round(self.requests),
-            round(self.errors),
-            round(self.p50_ms),
-            round(self.p95_ms),
-            self.in_flight,
-            self.workers,
-            self.websockets,
-        ])
+        let mut values = vec![
+            serde_json::json!(self.unix_s),
+            serde_json::json!(round(self.requests)),
+            serde_json::json!(round(self.errors)),
+            serde_json::json!(round(self.p50_ms)),
+            serde_json::json!(round(self.p95_ms)),
+            serde_json::json!(self.in_flight),
+            serde_json::json!(self.workers),
+            serde_json::json!(self.websockets),
+            serde_json::json!(fine(self.total_ms)),
+        ];
+        values.extend(self.phases_ms.iter().map(|ms| serde_json::json!(fine(*ms))));
+        values.extend(
+            [
+                self.gil_wait_p95_ms,
+                self.loop_held_p95_ms,
+                self.gc_pause_p95_ms,
+                self.utilisation,
+                self.edge_lag_p95_ms,
+                self.edge_cpu,
+            ]
+            .iter()
+            .map(|value| serde_json::json!(fine(*value))),
+        );
+        serde_json::Value::Array(values)
     }
 }
 
 fn round(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
+}
+
+/// To three decimal places: a microsecond of a time in milliseconds.
+fn fine(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 /// A reading of the counters, from which the next point is computed.
@@ -74,6 +154,37 @@ pub struct Reading {
     pub workers: u64,
     /// WebSockets open now.
     pub websockets: u64,
+    /// The sum of the requests' total times, in seconds, in all.
+    pub total_sum: f64,
+    /// The sum of the requests' times in each of `PHASES`, in seconds,
+    /// in all.
+    pub phase_sums: [f64; PHASES.len()],
+    /// The cumulative buckets of the requests' waits for the GIL where
+    /// their worker measures one, as `buckets` is.
+    pub gil_wait_buckets: Vec<(f64, f64)>,
+    /// Likewise their waits for an event loop.
+    pub loop_held_buckets: Vec<(f64, f64)>,
+    /// Likewise the collector's pauses while they were in flight.
+    pub gc_pause_buckets: Vec<(f64, f64)>,
+    /// The busiest group's share of slots in use now, 0 to 1.
+    pub utilisation: f64,
+    /// The cumulative buckets of how late the edge's heartbeat woke.
+    pub edge_lag_buckets: Vec<(f64, f64)>,
+    /// CPU seconds the process the edge runs in has used, in all.
+    pub edge_cpu_seconds: f64,
+}
+
+/// The growth of a cumulative histogram between two readings of it.
+fn growth(now: &[(f64, f64)], before: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    now.iter()
+        .map(|(le, count)| {
+            let before = before
+                .iter()
+                .find(|(other, _)| other == le)
+                .map_or(0.0, |(_, count)| *count);
+            (*le, (count - before).max(0.0))
+        })
+        .collect()
 }
 
 /// Turns successive readings into points.
@@ -90,18 +201,28 @@ impl Sampler {
         let elapsed = unix_s.saturating_sub(then).max(1) as f64;
         let requests = (reading.requests_total - previous.requests_total).max(0.0);
         let errors = (reading.errors_total - previous.errors_total).max(0.0);
-        let deltas: Vec<(f64, f64)> = reading
-            .buckets
-            .iter()
-            .map(|(le, count)| {
-                let before = previous
-                    .buckets
-                    .iter()
-                    .find(|(other, _)| other == le)
-                    .map_or(0.0, |(_, count)| *count);
-                (*le, (count - before).max(0.0))
-            })
-            .collect();
+        let deltas = growth(&reading.buckets, &previous.buckets);
+
+        // The requests the histograms counted in the period, which the
+        // sums of the times are divided by: each mean is per request
+        // completed, whether or not it went through the phase.
+
+        let counted = deltas.last().map_or(0.0, |(_, count)| *count);
+        let mean_ms = |now: f64, before: f64| {
+            if counted > 0.0 {
+                (now - before).max(0.0) * 1000.0 / counted
+            } else {
+                0.0
+            }
+        };
+        let p95_ms = |now: &[(f64, f64)], before: &[(f64, f64)]| {
+            quantile(&growth(now, before), 0.95) * 1000.0
+        };
+        let mut phases_ms = [0.0; PHASES.len()];
+
+        for (index, ms) in phases_ms.iter_mut().enumerate() {
+            *ms = mean_ms(reading.phase_sums[index], previous.phase_sums[index]);
+        }
 
         Some(Point {
             unix_s,
@@ -112,7 +233,83 @@ impl Sampler {
             in_flight: reading.in_flight,
             workers: reading.workers,
             websockets: reading.websockets,
+            total_ms: mean_ms(reading.total_sum, previous.total_sum),
+            phases_ms,
+            gil_wait_p95_ms: p95_ms(&reading.gil_wait_buckets, &previous.gil_wait_buckets),
+            loop_held_p95_ms: p95_ms(&reading.loop_held_buckets, &previous.loop_held_buckets),
+            gc_pause_p95_ms: p95_ms(&reading.gc_pause_buckets, &previous.gc_pause_buckets),
+            utilisation: reading.utilisation,
+            edge_lag_p95_ms: p95_ms(&reading.edge_lag_buckets, &previous.edge_lag_buckets),
+            edge_cpu: (reading.edge_cpu_seconds - previous.edge_cpu_seconds).max(0.0) / elapsed,
         })
+    }
+}
+
+/// Where the last minute's requests spent their time (issue 1296): the
+/// means per request of what Muru added and of what was spent waiting,
+/// each beside the mean total.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Breakdown {
+    /// Mean total time, milliseconds.
+    pub total_ms: f64,
+    /// Mean time in `MURU_PHASES`, milliseconds.
+    pub muru_ms: f64,
+    /// Mean time in `QUEUE_PHASES`, milliseconds.
+    pub queued_ms: f64,
+    /// Mean time in `DELAY_PHASES`, milliseconds.
+    pub delayed_ms: f64,
+}
+
+impl Breakdown {
+    /// The breakdown of `points`, each weighed by its requests; none
+    /// when no request completed in them.
+    pub fn of(points: &[Point]) -> Option<Self> {
+        let requests: f64 = points.iter().map(|point| point.requests).sum();
+
+        if requests <= 0.0 {
+            return None;
+        }
+
+        let mean = |of: &dyn Fn(&Point) -> f64| {
+            points
+                .iter()
+                .map(|point| of(point) * point.requests)
+                .sum::<f64>()
+                / requests
+        };
+
+        Some(Self {
+            total_ms: mean(&|point| point.total_ms),
+            muru_ms: mean(&|point| point.in_phases(&MURU_PHASES)),
+            queued_ms: mean(&|point| point.in_phases(&QUEUE_PHASES)),
+            delayed_ms: mean(&|point| point.in_phases(&DELAY_PHASES)),
+        })
+    }
+
+    /// A part of the total as a percentage of it, in words.
+    pub fn share(&self, part_ms: f64) -> String {
+        if self.total_ms <= 0.0 {
+            return "-".to_owned();
+        }
+
+        let share = part_ms / self.total_ms * 100.0;
+
+        if share > 0.0 && share < 1.0 {
+            "under 1% of the total".to_owned()
+        } else {
+            format!("{share:.0}% of the total")
+        }
+    }
+}
+
+/// A mean time in words: microseconds under a millisecond.
+pub fn describe_ms(ms: f64) -> String {
+    if ms < 1.0 {
+        format!("{:.0} µs", ms * 1000.0)
+    } else if ms < 100.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
     }
 }
 
@@ -233,6 +430,15 @@ impl History {
         }
     }
 
+    /// Where the requests of the last minute spent their time; none
+    /// when there were none.
+    pub fn breakdown(&self) -> Option<Breakdown> {
+        let rings = self.rings.lock().expect("history poisoned");
+        let from = rings.seconds.len().saturating_sub(60);
+        let minute: Vec<Point> = rings.seconds.iter().skip(from).copied().collect();
+        Breakdown::of(&minute)
+    }
+
     /// Each new point as it is recorded.
     pub fn subscribe(&self) -> broadcast::Receiver<Point> {
         self.live.subscribe()
@@ -240,10 +446,25 @@ impl History {
 }
 
 /// A minute's points as one: mean rates, the worst percentiles, the last
-/// gauges.
+/// gauges, and the means per request weighed by each second's requests.
 fn fold(points: &[Point]) -> Option<Point> {
     let last = points.last()?;
     let count = points.len() as f64;
+    let requests: f64 = points.iter().map(|p| p.requests).sum();
+    let weighed = |of: &dyn Fn(&Point) -> f64| {
+        if requests > 0.0 {
+            points.iter().map(|p| of(p) * p.requests).sum::<f64>() / requests
+        } else {
+            0.0
+        }
+    };
+    let worst = |of: &dyn Fn(&Point) -> f64| points.iter().map(of).fold(0.0, f64::max);
+    let mut phases_ms = [0.0; PHASES.len()];
+
+    for (index, ms) in phases_ms.iter_mut().enumerate() {
+        *ms = weighed(&|p| p.phases_ms[index]);
+    }
+
     Some(Point {
         unix_s: points[0].unix_s - points[0].unix_s % 60,
         requests: points.iter().map(|p| p.requests).sum::<f64>() / count,
@@ -253,6 +474,14 @@ fn fold(points: &[Point]) -> Option<Point> {
         in_flight: last.in_flight,
         workers: last.workers,
         websockets: last.websockets,
+        total_ms: weighed(&|p| p.total_ms),
+        phases_ms,
+        gil_wait_p95_ms: worst(&|p| p.gil_wait_p95_ms),
+        loop_held_p95_ms: worst(&|p| p.loop_held_p95_ms),
+        gc_pause_p95_ms: worst(&|p| p.gc_pause_p95_ms),
+        utilisation: points.iter().map(|p| p.utilisation).sum::<f64>() / count,
+        edge_lag_p95_ms: worst(&|p| p.edge_lag_p95_ms),
+        edge_cpu: points.iter().map(|p| p.edge_cpu).sum::<f64>() / count,
     })
 }
 
@@ -269,7 +498,105 @@ mod tests {
             in_flight: 1,
             workers: 2,
             websockets: 3,
+            ..Reading::default()
         }
+    }
+
+    /// Issue 1296: the mean time in each phase is the growth of its sum
+    /// over the requests completed between two readings, and the waits'
+    /// p95 comes from the growth of their histograms.
+    #[test]
+    fn phase_means_and_wait_percentiles_come_from_two_readings() {
+        let phase = |name: &str| PHASES.iter().position(|phase| *phase == name).unwrap();
+        let mut before = reading(10.0, 0.0, &[5.0, 8.0, 10.0, 10.0, 10.0, 10.0, 10.0]);
+        before.total_sum = 1.0;
+        before.phase_sums[phase("handler")] = 0.5;
+        before.gil_wait_buckets = vec![(0.001, 4.0), (0.01, 4.0), (f64::INFINITY, 4.0)];
+        before.edge_cpu_seconds = 3.0;
+
+        // Twenty more requests: 80 ms of handler, 10 ms of queue and
+        // 0.4 ms at the edge between them, 100 ms in all.
+
+        let mut after = reading(30.0, 0.0, &[5.0, 18.0, 28.0, 30.0, 30.0, 30.0, 30.0]);
+        after.total_sum = 1.1;
+        after.phase_sums[phase("handler")] = 0.58;
+        after.phase_sums[phase("queue")] = 0.01;
+        after.phase_sums[phase("edge")] = 0.0004;
+        after.gil_wait_buckets = vec![(0.001, 4.0), (0.01, 24.0), (f64::INFINITY, 24.0)];
+        after.utilisation = 0.75;
+        after.edge_cpu_seconds = 3.5;
+
+        let mut sampler = Sampler::default();
+        assert!(sampler.observe(100, before).is_none());
+        let point = sampler.observe(102, after).unwrap();
+        let near = |value: f64, wanted: f64| (value - wanted).abs() < 1e-6;
+        assert!(near(point.total_ms, 5.0), "{}", point.total_ms);
+        assert!(near(point.phases_ms[phase("handler")], 4.0), "{point:?}");
+        assert!(near(point.phases_ms[phase("queue")], 0.5), "{point:?}");
+        assert!(near(point.phases_ms[phase("edge")], 0.02), "{point:?}");
+        assert_eq!(point.phases_ms[phase("loop")], 0.0);
+        assert!(near(point.in_phases(&MURU_PHASES), 0.02), "{point:?}");
+        assert!(near(point.in_phases(&QUEUE_PHASES), 0.5), "{point:?}");
+        assert_eq!(point.in_phases(&DELAY_PHASES), 0.0);
+
+        // Every new wait fell in (1 ms, 10 ms].
+
+        assert!(
+            near(point.gil_wait_p95_ms, 9.55),
+            "{}",
+            point.gil_wait_p95_ms
+        );
+        assert_eq!(point.loop_held_p95_ms, 0.0);
+        assert_eq!(point.utilisation, 0.75);
+        assert!(near(point.edge_cpu, 0.25), "{}", point.edge_cpu);
+
+        // The last minute's breakdown weighs each second by its
+        // requests.
+
+        let history = History::new();
+        history.record(point);
+        history.record(Point {
+            unix_s: 103,
+            ..Point::default()
+        });
+        let breakdown = history.breakdown().unwrap();
+        assert!(near(breakdown.muru_ms, 0.02), "{breakdown:?}");
+        assert!(near(breakdown.queued_ms, 0.5), "{breakdown:?}");
+        assert_eq!(breakdown.delayed_ms, 0.0);
+        assert_eq!(breakdown.share(breakdown.queued_ms), "10% of the total");
+        assert_eq!(breakdown.share(breakdown.muru_ms), "under 1% of the total");
+        assert_eq!(describe_ms(breakdown.muru_ms), "20 µs");
+        assert_eq!(History::new().breakdown(), None);
+    }
+
+    /// The readers of `/v1/history` that take a point's values by
+    /// position find the first eight where they were.
+    #[test]
+    fn a_point_s_first_eight_values_keep_their_places() {
+        let mut point = Point {
+            unix_s: 1_000,
+            requests: 12.5,
+            errors: 0.5,
+            p50_ms: 3.0,
+            p95_ms: 9.0,
+            in_flight: 2,
+            workers: 4,
+            websockets: 1,
+            total_ms: 4.25,
+            utilisation: 0.5,
+            ..Point::default()
+        };
+        point.phases_ms[0] = 0.0114;
+        let json = point.to_json();
+        let values = json.as_array().unwrap();
+        assert_eq!(
+            serde_json::Value::Array(values[..8].to_vec()),
+            serde_json::json!([1_000, 12.5, 0.5, 3.0, 9.0, 2, 4, 1])
+        );
+        assert_eq!(values.len(), 8 + 1 + PHASES.len() + 6);
+        assert_eq!(values[8], serde_json::json!(4.25));
+        assert_eq!(values[9], serde_json::json!(0.011), "the edge phase");
+        assert_eq!(values[8 + 1 + PHASES.len() + 3], serde_json::json!(0.5));
     }
 
     #[test]

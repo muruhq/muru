@@ -547,6 +547,9 @@ fn flatten(
 /// requests waiting, p95 total time, and under GIL/LAG the p95 of the
 /// event loop's lag for a release whose default mount is ASGI and of the
 /// GIL wait for any other, either when the host has not said which.
+/// Beside a loop's lag, in brackets, the most requests that waited for
+/// the loop between the worker's last two reports, when any did (issue
+/// 1291).
 fn figure_cells(figures: Option<&pb::Figures>, interface: &str) -> Vec<String> {
     let Some(figures) = figures else {
         return vec![String::new(); 5];
@@ -557,12 +560,24 @@ fn figure_cells(figures: Option<&pb::Figures>, interface: &str) -> Vec<String> {
         _ => String::new(),
     };
 
-    let wait = match interface {
-        "asgi" => figures.loop_lag_p95_ms,
-        "" => figures.gil_wait_p95_ms.or(figures.loop_lag_p95_ms),
-        _ => figures.gil_wait_p95_ms,
+    let of_the_loop = match interface {
+        "asgi" => true,
+        "" => figures.gil_wait_p95_ms.is_none(),
+        _ => false,
+    };
+
+    let waiting = figures
+        .loop_waiting
+        .filter(|waiting| of_the_loop && *waiting > 0)
+        .map(|waiting| format!(" ({waiting})"))
+        .unwrap_or_default();
+
+    let wait = if of_the_loop {
+        figures.loop_lag_p95_ms
+    } else {
+        figures.gil_wait_p95_ms
     }
-    .map(|ms| format!("{} ms", milliseconds(ms)))
+    .map(|ms| format!("{} ms{waiting}", milliseconds(ms)))
     .unwrap_or_default();
 
     // Issue 613: a mark where the figures count, for a second, a worker
@@ -655,6 +670,26 @@ mod tests {
             children,
             ..pb::Process::default()
         }
+    }
+
+    /// Issue 1291: beside an event loop's lag, the most requests that
+    /// waited for the loop between the worker's last two reports.
+    #[test]
+    fn the_requests_waiting_for_a_loop_are_beside_its_lag() {
+        let figures = pb::Figures {
+            gil_wait_p95_ms: Some(0.2),
+            loop_lag_p95_ms: Some(30.0),
+            loop_waiting: Some(14),
+            ..pb::Figures::default()
+        };
+        assert_eq!(figure_cells(Some(&figures), "asgi")[4], "30 ms (14)");
+        assert_eq!(figure_cells(Some(&figures), "wsgi")[4], "0.2 ms");
+
+        let none = pb::Figures {
+            loop_waiting: Some(0),
+            ..figures
+        };
+        assert_eq!(figure_cells(Some(&none), "asgi")[4], "30 ms");
     }
 
     #[test]
@@ -846,6 +881,8 @@ mod tests {
                     gil_wait_p95_ms: wait.0,
                     loop_lag_p95_ms: wait.1,
                     departed: 0,
+                    loop_waiting: None,
+                    contention: None,
                 },
             );
         }

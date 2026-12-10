@@ -586,9 +586,8 @@ goes to the releases by their shares.
 
 `WORKERS` shows the workers the edge routes to and, while they differ, the
 count the group is being brought to. The `workers` line is what the
-group's workers report about themselves every `check_interval` of the
-[memory policy](memory.md) (5 seconds by default), over the time since
-their last report: their CPU time per second as a share of what a
+group's workers report about themselves each second, taken over a few
+seconds of their reports: their CPU time per second as a share of what a
 worker can use (one core with the GIL, a core per thread on a
 free-threaded interpreter without it), the share of their time spent in
 garbage collection, the 95th percentile wait of a thread for the GIL when
@@ -597,6 +596,13 @@ event loop, which beats twice a second. The CPU time counts every thread
 of the process, including C code that releases the GIL and Muru's own
 threads, so it can pass what a worker can use; it is shown as at most
 100%. Until a worker has reported twice, its figures read `-`.
+
+For a group whose requests run on an event loop the line also has
+`loop wait p95`, after the loop lag: the 95th percentile of the time
+the group's requests waited on their worker's event loop before the
+application started, over the last `scale_out_window`. It is the `loop`
+phase of [`muru_request_phase_seconds`](metrics.md#where-a-requests-time-goes),
+which the edge measures for every request.
 
 The 95th percentiles here and in `QUEUE-P95` come from histograms, so
 each is the upper bound of the bucket the percentile fell in: `under
@@ -610,14 +616,17 @@ in the next release:
 | Diagnosis | When | Suggested |
 | --- | --- | --- |
 | memory bound | a worker within 10% of its soft memory limit | fewer threads per worker, or a higher memory limit |
+| throttled by the cgroup's CPU quota | the CPU quota of the cgroup the workers run in stopped it in 5% or more of the last minute's periods, and the group has work | a higher [CPU quota](containers.md#a-cpu-quota-that-stops-the-container); more workers under the same quota are throttled more |
 | paused by garbage collection of short-lived reference cycles | 10% or more of the workers' time spent collecting, with each young collection freeing 100 objects or more on average | break the cycles, or use `weakref` for the references back |
 | paused by garbage collection | 10% or more of the workers' time spent collecting, freeing fewer | fewer long-lived objects created after the fork, or `gc.freeze()` once the worker has warmed up (see [debugging](debugging.md)) |
+| CPU bound on the event loop, with requests waiting on it | loop wait p95 of 10 ms or more, queue wait p95 of 1 ms or less, and each worker using 80% of a core or more | a lower `concurrency`, so requests wait at the edge for a worker that is free, or more processes (see [requests waiting on the event loop](#requests-waiting-on-the-event-loop)) |
 | event loop held by blocking code | loop lag p95 of 100 ms or more | await blocking calls, or run them in a thread |
 | GIL bound | GIL wait p95 of 10 ms or more | more processes with fewer threads each |
 | CPU bound | CPU at 80% or more of what a worker can use | more processes, up to the node's cores |
 | requests handed to WSGI wait for a thread | handoff wait p95 of 100 ms or more | more threads for the requests [handed over](handoff.md#from-asgi-to-wsgi), or a mount for the paths that are |
 | waiting for the workers' first report | 80% or more of the slots busy, before the workers have a CPU figure | |
 | I/O bound with exhausted slots | 80% or more of the slots busy, CPU lower | more threads per worker, or more concurrency |
+| the edge is behind | the edge's own loop lag p95 is 100 ms or more over the scale-out window, the group has work, and no row above accounts for it | more CPU for the edge; until then its lateness is in every request's times |
 | a few heavy requests | queue wait p95 of 100 ms or more with under half the slots busy | a worker group of their own for the slow paths |
 | idle | under 10% of the slots busy and no queue | |
 | within capacity | anything else | |
@@ -635,6 +644,43 @@ and `muru_churn_reaps_total` are in the [metrics](metrics.md) beside
 `muru_worker_cpu_seconds_total`, its GIL waits and event loop lag as
 the `muru_gil_wait_seconds` and `muru_loop_lag_seconds` histograms, and
 its garbage collections as the `muru_gc_` families.
+
+### Requests waiting on the event loop
+
+The edge sends an ASGI worker as many requests at once as its
+`concurrency` allows, 1000 by default. A request that awaits a
+database or another service leaves the loop free while it waits, so a
+worker holds hundreds of them at once and `concurrency` is rarely
+reached.
+
+A request that runs Python without awaiting keeps the loop for as long
+as it runs. The requests the worker already holds wait behind it on the
+loop, each for the ones ahead of it. The edge has handed them over, so
+its queue is empty, `QUEUE-P95` stays in its lowest bucket and no rule
+about the queue scales the group out. The wait is in the `loop` phase,
+and the `loop wait p95` of the `workers` line rises with it.
+
+Each worker counts the requests it has scheduled on its loop whose
+tasks have not started. `muru_worker_loop_waiting` is the count as of
+its last report, which it makes each second, and
+`muru_worker_loop_waiting_max` the most there were over its last five
+reports; [`muructl status --processes`](daemon.md#the-processes)
+shows the latter in brackets beside the worker's loop lag.
+
+`concurrency` decides where such requests wait:
+
+| `concurrency` | Where requests wait | What follows |
+| --- | --- | --- |
+| high, as the default is | on the event loop of the worker they were sent to | a request stays behind its worker's backlog while another worker is free; the queue signals see nothing |
+| near what a worker runs at once | at the edge, in the group's queue | a request goes to the first worker with a free slot; `QUEUE-P95` and the queue depth show the wait, and the autoscaler acts on it |
+
+An application whose requests mostly await I/O needs the high value: a
+low one leaves the loop idle while requests queue at the edge. An
+application whose requests mostly compute is served best by a
+`concurrency` of a few requests per worker and more `processes`. One
+that does both can give the computing paths a
+[mount](mounts.md) or a [worker group](#groups-and-the-declared-release)
+of their own, with its own `concurrency`.
 
 A pin overrides the autoscaler:
 

@@ -108,6 +108,142 @@ pub struct StatusRow {
     pub state: String,
     /// Why it could not be asked, when it could not.
     pub error: String,
+    /// What its reports say of the last minute (issue 1297); each cell
+    /// empty where the figure does not apply to it, or until its
+    /// reports span long enough.
+    pub contention: Contention,
+}
+
+/// A worker's contention over the last minute, as the status shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Contention {
+    /// Seconds its threads waited for the GIL per second, as a share.
+    pub gil: Marked,
+    /// How late its event loop's heartbeat ran, the 95th percentile.
+    pub loop_lag: Marked,
+    /// The requests waiting for its event loop, now and the most there
+    /// were, as `2 / 14`.
+    pub loop_waiting: Marked,
+    /// The share of its time in garbage collection.
+    pub gc: Marked,
+    /// Its CPU time per second, as a share of one core.
+    pub cpu: Marked,
+}
+
+/// A figure's cell, marked when it is at or over its column's
+/// threshold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marked {
+    /// The figure, or empty.
+    pub text: String,
+    /// It is at or over the threshold.
+    pub over: bool,
+}
+
+/// The share of a second waiting for the GIL from which a worker's
+/// cell is marked.
+pub const GIL_SHARE_MARKED: f64 = 0.10;
+
+/// The loop lag from which a worker's cell is marked, in milliseconds.
+pub const LOOP_LAG_MARKED_MS: f64 = 100.0;
+
+/// The most requests waiting for the loop from which a worker's cell
+/// is marked.
+pub const LOOP_WAITING_MARKED: f64 = 10.0;
+
+/// The share of time in garbage collection from which a worker's cell
+/// is marked.
+pub const GC_SHARE_MARKED: f64 = 0.10;
+
+/// The share of a core from which a worker's cell is marked.
+pub const CPU_SHARE_MARKED: f64 = 0.80;
+
+fn share(value: f64) -> String {
+    let percent = value * 100.0;
+
+    if percent > 0.0 && percent < 10.0 {
+        format!("{percent:.1}%")
+    } else {
+        format!("{percent:.0}%")
+    }
+}
+
+/// Give each row its worker's contention from the process view's answer,
+/// where the worker is in it with the figures.
+pub fn with_contention(rows: &mut [StatusRow], processes: &serde_json::Value) {
+    let mut found = std::collections::HashMap::new();
+    let mut pending = vec![&processes["root"]];
+
+    while let Some(process) = pending.pop() {
+        if let (Some(pid), Some(contention)) = (
+            process["pid"].as_u64(),
+            process["figures"]["contention"].as_object(),
+        ) {
+            found.insert(pid, contention);
+        }
+
+        pending.extend(process["children"].as_array().into_iter().flatten());
+    }
+
+    for row in rows {
+        let Some(contention) = found.get(&u64::from(row.pid)) else {
+            continue;
+        };
+
+        let figure = |key: &str| contention.get(key).and_then(serde_json::Value::as_f64);
+        let marked = |value: Option<f64>, from: f64, text: fn(f64) -> String| {
+            value.map_or_else(Marked::default, |value| Marked {
+                text: text(value),
+                over: value >= from,
+            })
+        };
+
+        row.contention = Contention {
+            gil: marked(figure("gil_wait_share"), GIL_SHARE_MARKED, share),
+            loop_lag: marked(figure("loop_lag_p95_ms"), LOOP_LAG_MARKED_MS, |ms| {
+                format!("{ms:.1} ms")
+            }),
+            loop_waiting: match (figure("loop_waiting"), figure("loop_waiting_max")) {
+                (Some(now), Some(most)) => Marked {
+                    text: format!("{} / {}", now as u64, most as u64),
+                    over: most >= LOOP_WAITING_MARKED,
+                },
+                _ => Marked::default(),
+            },
+            gc: marked(figure("gc_share"), GC_SHARE_MARKED, share),
+            cpu: marked(figure("cpu_share"), CPU_SHARE_MARKED, share),
+        };
+    }
+}
+
+/// What holds the release's groups back, a line each, from the process
+/// view's answer: the diagnosis and the tuning it suggests, with the
+/// group's name in front outside the default group. Empty when nothing
+/// holds any back.
+pub fn diagnoses(processes: &serde_json::Value, app: &str, release: &str) -> Vec<String> {
+    processes["diagnoses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|diagnosis| {
+            diagnosis["app"].as_str() == Some(app) && diagnosis["release"].as_str() == Some(release)
+        })
+        .map(|diagnosis| {
+            let text = |key: &str| diagnosis[key].as_str().unwrap_or_default();
+
+            let group = match text("group") {
+                "" | "default" => String::new(),
+                group => format!("{group}: "),
+            };
+
+            let advice = match text("advice") {
+                "" => String::new(),
+                advice => format!("; try {advice}"),
+            };
+
+            format!("{group}{}{advice}", text("diagnosis"))
+        })
+        .collect()
 }
 
 /// One side of a worker, as the status shows it.
@@ -137,7 +273,7 @@ pub struct StatusShape {
 impl StatusShape {
     /// The columns of a row after the pid: the group and the figures.
     pub fn width(&self) -> usize {
-        8 + 2 * usize::from(self.threads)
+        13 + 2 * usize::from(self.threads)
             + 2 * usize::from(self.event_loop)
             + 2 * usize::from(self.sync)
     }
@@ -354,6 +490,7 @@ pub fn status_rows(answer: &DebugAnswer) -> Vec<StatusRow> {
                 routed: result["routed"].as_bool() == Some(true),
                 state: result["state"].as_str().unwrap_or("starting").to_owned(),
                 error: String::new(),
+                contention: Contention::default(),
             }
         })
         .collect()
@@ -703,7 +840,7 @@ mod tests {
                 stale: true
             }
         );
-        assert_eq!(shape.width(), 12);
+        assert_eq!(shape.width(), 17);
         assert_eq!(age(400), "0.4s");
         assert_eq!(age(62_000), "1m02s");
     }

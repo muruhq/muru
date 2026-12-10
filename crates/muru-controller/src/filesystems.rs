@@ -457,6 +457,32 @@ pub fn cgroup_samples(limits: &pb::CgroupLimits) -> Vec<muru_edge::metrics::Samp
         samples.push(sample("muru_cgroup_cpu_quota", limits.cpu_quota));
     }
 
+    // Issue 1295: cpu.stat's counters. The usage is there with or
+    // without a quota; the periods and the throttling count only under
+    // one, so without one they are left out rather than given as 0.
+
+    if limits.cpu_usage_us > 0 {
+        samples.push(sample(
+            "muru_cgroup_cpu_usage_seconds_total",
+            limits.cpu_usage_us as f64 / 1e6,
+        ));
+    }
+
+    if limits.cpu_quota > 0.0 {
+        samples.push(sample(
+            "muru_cgroup_cpu_periods_total",
+            limits.cpu_periods as f64,
+        ));
+        samples.push(sample(
+            "muru_cgroup_cpu_throttled_periods_total",
+            limits.cpu_throttled_periods as f64,
+        ));
+        samples.push(sample(
+            "muru_cgroup_cpu_throttled_seconds_total",
+            limits.cpu_throttled_us as f64 / 1e6,
+        ));
+    }
+
     samples
 }
 
@@ -622,5 +648,50 @@ mod tests {
         assert_eq!(systems.len(), 1, "{systems:?}");
         assert_eq!(systems[0].dirs, ["state", "envs"]);
         assert!(!systems[0].low);
+    }
+
+    #[test]
+    fn a_cgroups_cpu_counters_are_samples_and_the_throttling_only_under_a_quota() {
+        let named = |limits: &pb::CgroupLimits| -> Vec<(String, f64)> {
+            cgroup_samples(limits)
+                .into_iter()
+                .filter(|sample| sample.name.starts_with("muru_cgroup_cpu_"))
+                .map(|sample| (sample.name.clone(), sample.value))
+                .collect()
+        };
+
+        // Under a quota: what cpu.stat counted, the times in seconds.
+
+        let limits = pb::CgroupLimits {
+            cpu_quota: 0.5,
+            cpu_periods: 880,
+            cpu_throttled_periods: 412,
+            cpu_throttled_us: 36_500_000,
+            cpu_usage_us: 4_250_000,
+            ..pb::CgroupLimits::default()
+        };
+        assert_eq!(
+            named(&limits),
+            [
+                ("muru_cgroup_cpu_quota".to_owned(), 0.5),
+                ("muru_cgroup_cpu_usage_seconds_total".to_owned(), 4.25),
+                ("muru_cgroup_cpu_periods_total".to_owned(), 880.0),
+                ("muru_cgroup_cpu_throttled_periods_total".to_owned(), 412.0),
+                ("muru_cgroup_cpu_throttled_seconds_total".to_owned(), 36.5),
+            ]
+        );
+
+        // Without one the kernel counts the usage alone, and a cgroup
+        // whose cpu.stat was not read has none of them.
+
+        let limits = pb::CgroupLimits {
+            cpu_usage_us: 1_500_000,
+            ..pb::CgroupLimits::default()
+        };
+        assert_eq!(
+            named(&limits),
+            [("muru_cgroup_cpu_usage_seconds_total".to_owned(), 1.5)]
+        );
+        assert_eq!(named(&pb::CgroupLimits::default()), []);
     }
 }

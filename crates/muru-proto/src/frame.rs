@@ -67,6 +67,12 @@ pub mod kind {
     /// timeout's, while it is held (section 5.5). Sent only to an edge
     /// whose HELLO says it takes them.
     pub const HOLD: u8 = 15;
+    /// What the request waited for where its worker measures a wait (protobuf
+    /// `End`, its totals alone), worker to edge, before the frame whose
+    /// END flag ends the response; a response that ends with an END
+    /// frame carries them there (section 5.3). Sent only to an edge
+    /// whose HELLO says it takes them.
+    pub const TOTALS: u8 = 16;
     // Kind 10 is reserved for INFORMATIONAL (design specification
     // section 5.2).
 }

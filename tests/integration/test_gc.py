@@ -90,7 +90,7 @@ def test_collections_are_counted_with_the_requests_they_paused(daemon: Daemon) -
     collections, _, _, _, busy, waited = match.groups()
     assert int(collections) >= 2 and int(busy) >= 1 and int(waited) >= 1, line
 
-    # Exported with the worker's next memory report, by generation and
+    # Exported with the worker's next report, by generation and
     # by whether requests were in flight.
 
     labels = f'app="plain",release="r1",group="default",worker="0",generation="{generation()}"'

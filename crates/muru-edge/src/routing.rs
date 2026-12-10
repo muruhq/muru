@@ -1024,11 +1024,18 @@ impl AppPools {
         redirects: RedirectFlags,
         kept: &crate::link::Kept,
     ) -> anyhow::Result<Self> {
-        let default = Arc::new(LinkPool::connect(default, kept).await?);
+        // Section 11.1: the connections each group's pool opens are
+        // counted under the group.
+
+        let counted = |group: &str| Some(crate::metrics::CONNECTS.tally(app, release, group));
+        let default =
+            Arc::new(LinkPool::connect_counted(default, kept, counted(DEFAULT_GROUP)).await?);
         let mut connected = Vec::new();
 
         for group in groups {
-            let pool = Arc::new(LinkPool::connect(&group.sockets, kept).await?);
+            let pool = Arc::new(
+                LinkPool::connect_counted(&group.sockets, kept, counted(&group.name)).await?,
+            );
 
             // Section 4.14 and ADR 0033: a group with match lists and no
             // paths of its own takes the requests they name for every path.

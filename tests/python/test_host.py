@@ -1876,10 +1876,73 @@ def test_a_worker_started_again_after_a_crash_is_routed_to_once_it_reports(
     report_lines(instance, pid, {"requests": 0, "in_flight": 0})
     assert instance.states[pid].ready and instance.routed[0] == "w0-g1.sock"
     assert 0 not in instance.starting
-    assert sent[-1]["type"] == "workers" and sorted(sent[-1]["sockets"]) == [
-        "w0-g1.sock",
-        "w1.sock",
-    ]
+    routing = [message for message in sent if message["type"] == "workers"][-1]
+    assert sorted(routing["sockets"]) == ["w0-g1.sock", "w1.sock"]
+
+    # Issue 1303: the supervisor is told of the worker with that line,
+    # not at its first memory measurement, which the status says there
+    # has not been.
+
+    assert sent[-1]["type"] == "status" and not sent[-1]["measured"]
+    assert pid in [worker["pid"] for worker in sent[-1]["workers"]]
+
+
+def test_the_status_follows_the_workers_reports_and_not_their_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 1303: a status goes to the supervisor at most once a second,
+    when what the workers report changed, and every few seconds
+    regardless; the memory limits are held to a measurement alone."""
+
+    instance, states, sent, _forks = swapping_host(tmp_path, monkeypatch)
+    clock = [1000.0]
+    monkeypatch.setattr(host.time, "monotonic", lambda: clock[0])
+    checked: list[int] = []
+    monkeypatch.setattr(instance, "check_memory", lambda state: checked.append(state.pid))
+    statuses = lambda: [message for message in sent if message["type"] == "status"]  # noqa: E731
+    pid = states[0].pid
+
+    # A line with the worker's signals and no memory: a status, and no
+    # check of the limits.
+
+    report_lines(instance, pid, {"requests": 1, "in_flight": 0, "cpu_ms": 5, "loop_waiting_max": 3})
+    assert len(statuses()) == 1 and not statuses()[-1]["measured"] and checked == []
+    assert statuses()[-1]["workers"][0]["loop_waiting_max"] == 3
+
+    # Another within the second waits, and goes once the second is up.
+
+    clock[0] += 0.4
+    report_lines(instance, pid, {"requests": 2, "in_flight": 0, "cpu_ms": 6, "loop_waiting_max": 4})
+    assert len(statuses()) == 1
+
+    clock[0] += 0.7
+    report_lines(instance, pid, {"requests": 2, "in_flight": 0, "cpu_ms": 6, "loop_waiting_max": 4})
+    assert len(statuses()) == 2 and statuses()[-1]["workers"][0]["requests"] == 2
+
+    # The same again is not sent, until five seconds have passed.
+
+    clock[0] += 1.5
+    report_lines(instance, pid, {"requests": 2, "in_flight": 0, "cpu_ms": 6, "loop_waiting_max": 4})
+    assert len(statuses()) == 2
+
+    clock[0] += 4.0
+    report_lines(instance, pid, {"requests": 2, "in_flight": 0, "cpu_ms": 6, "loop_waiting_max": 4})
+    assert len(statuses()) == 3
+
+    # A measurement is said, the limits are checked with it, and the
+    # status after tells it again without saying it was measured.
+
+    clock[0] += 1.5
+    report_lines(
+        instance, pid, {"requests": 2, "in_flight": 0, "cpu_ms": 6, "rss": 900, "uss": 700}
+    )
+    assert checked == [pid] and statuses()[-1]["measured"]
+    assert statuses()[-1]["workers"][0]["uss"] == 700
+
+    clock[0] += 1.5
+    report_lines(instance, pid, {"requests": 3, "in_flight": 0, "cpu_ms": 7})
+    assert checked == [pid] and not statuses()[-1]["measured"]
+    assert statuses()[-1]["workers"][0]["uss"] == 700
 
 
 def test_a_worker_that_does_not_report_within_the_start_timeout_fails_to_start(

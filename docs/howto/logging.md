@@ -275,6 +275,20 @@ page carry too. On a terminal the time is your local clock; when the
 output goes to a pipe or a file, or with `--timestamps`, it is the full
 UTC time, as in `2026-11-02T05:42:22.836Z 200 GET /hello ...`.
 
+A request that was held up inside its worker has `delay=` after
+`app=`. The delay is how long the request waited inside its worker
+before the application was called: for a thread to pick it up, for the
+GIL, and under ASGI for the event loop to run it.
+
+```
+05:42:24.117 200 GET /report 2.1KB 212ms queue=0.0ms app=211ms delay=186ms worker=0 id=01M5P6X1QK740HFT2N80MAV4YV
+```
+
+It is shown from a tenth of a millisecond. The delay is inside the
+`app=` time, not in addition to it, and it does not include the wait
+for a worker, which is `queue=`. The [JSON line](#the-json-line) has
+each part on its own, as `pickup_ms`, `gil_ms` and `loop_ms`.
+
 A request that never reached a worker, as one answered with a 503
 `queue_full` is, shows the time it waited and no application time:
 
@@ -330,6 +344,8 @@ lines beyond that are dropped rather than waited for: the
 `muru_access_log_dropped_total` [metric](metrics.md) counts them, and
 once writing catches up the edge says how many were dropped.
 
+### The JSON line
+
 A JSON line has these fields:
 
 ```json
@@ -340,7 +356,11 @@ A JSON line has these fields:
  "retried": false, "queue_ms": 0.2, "app_ms": 0.3, "total_ms": 0.7, "snapshot": 3,
  "redirects": [],
  "client_class": "default", "websocket": null, "handoff": null,
- "connection": "01M5P6WZBK740HFT2N80MAV4YT", "connection_requests": 1}
+ "connection": "01M5P6WZBK740HFT2N80MAV4YT", "connection_requests": 1,
+ "edge_ms": 0.011, "transit_ms": 0.024, "pickup_ms": 0.031, "gil_ms": 0.002,
+ "prepare_ms": 0.014, "loop_ms": null, "handler_ms": 0.212, "return_ms": 0.027,
+ "body_ms": 0.180, "gil_wait_ms": 0.002, "gil_waits": 1, "gc_pause_ms": 0.000,
+ "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null}
 ```
 
 `reason` is empty for responses the application produced and names the
@@ -352,6 +372,54 @@ configuration, empty when none took the request,
 `group` and `mount` are `default` or the named [worker
 group](worker-groups.md) and [mount](mounts.md), and `snapshot` is the
 version of the routing the edge used (0 in development mode).
+The fields from `edge_ms` to `body_ms` say where the request's time
+went, in milliseconds to the microsecond. They are the
+[phases the metrics count](metrics.md#where-a-requests-time-goes):
+
+| Field | The time spent |
+| --- | --- |
+| `edge_ms` | at the edge, before the request waited for a worker |
+| `transit_ms` | sending the request to the worker |
+| `pickup_ms` | waiting for a thread of the worker to start the request |
+| `gil_ms` | that thread waiting for the GIL |
+| `prepare_ms` | building the environ or scope |
+| `loop_ms` | waiting for the event loop to run the request; ASGI only |
+| `handler_ms` | in the application, until it produced the response head |
+| `return_ms` | sending the response head back to the edge |
+| `body_ms` | from the response head reaching the edge to the end of the response |
+
+Each is null where it does not apply: `loop_ms` for WSGI, and every
+field from `transit_ms` to `return_ms` for a response Muru made itself
+or a request whose application failed before any response.
+`transit_ms` to `return_ms` add up to `app_ms`, and `queue_ms`,
+`app_ms` and `total_ms` are as they have always been.
+
+Four more say what the worker measured the request waiting for up to
+its end, not only before the application was called: `gil_wait_ms` is
+its waits for the GIL at the points the worker hands the request to
+Python, added up, and `gil_waits` how many there were: one for a WSGI
+request, as its thread picks it up, and for an ASGI request one at its
+start and one at each wake of its task. A thread that loses the GIL
+while the application runs waits too, and that is not in the figure:
+it is a sign of contention, not the time lost to it. `gc_pause_ms` is
+the time of the garbage collections that ran while it was in the
+worker, and `loop_held_ms` is its waits for an ASGI worker's event
+loop. `gil_wait_ms` and `gil_waits` are null on an interpreter without
+a GIL, and `loop_held_ms` for a request that did not run on an event
+loop.
+
+Two are [the client's part](metrics.md#the-clients-part). `read_ms` is
+how long the request took to arrive, from its first byte on the
+connection to its head having been read, with the time receiving an
+upload; it is before `total_ms` starts. It is null for a request over
+HTTP/2 and for one pipelined behind another. `send_blocked_ms` is how
+long the client kept the edge from sending the response, added up
+between the pieces of its body, and is part of `body_ms`; it is null
+for a response sent in one piece and for one no worker served.
+
+`connect_ms`, present only on the line of a request that opened a
+connection to its worker rather than using one kept open, is how long
+that took, and is part of `queue_ms`.
 `redirects` lists the targets of [internal redirects](internal-redirects.md)
 the request went through, `rewrites`, present only when a [rewrite
 rule](rewrite-rules.md) was used, lists each as its level, its `from`

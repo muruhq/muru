@@ -6629,12 +6629,52 @@ async fn run_with(
         let _ = run_processes.scaling.set(Arc::clone(scaling));
     }
 
+    // Issue 1297: a development run reads its groups' signals as serve
+    // does, for what holds each back, with every count fixed: nothing
+    // it decides is acted on, and muructl scale is still the daemon's.
+
+    let diagnosing = scaling.clone().or_else(|| {
+        let (default, named) = muru_controller::config::resolve_scalings(
+            resolved.scaling.as_ref(),
+            &resolved.groups,
+            resolved.processes as u32,
+        )
+        .ok()?;
+        let fixed =
+            |spec: muru_controller::model::ScalingSpec| muru_controller::model::ScalingSpec {
+                mode: muru_config::ScalingMode::Static,
+                ..spec
+            };
+
+        Some(Arc::new(std::sync::Mutex::new(
+            serve_scaling::Scaling::new(
+                &label,
+                "r1",
+                &spec,
+                (
+                    fixed(default),
+                    named
+                        .into_iter()
+                        .map(|(group, spec)| (group, fixed(spec)))
+                        .collect(),
+                ),
+                resolved.interface,
+                None,
+            ),
+        )))
+    });
+
+    if let Some(diagnosing) = &diagnosing {
+        let _ = run_processes.diagnosing.set(Arc::clone(diagnosing));
+    }
+
     {
         let processes = Arc::clone(&run_processes);
         let pools = edge.pools();
         let access_log = edge.access_log();
         let connections = edge.connections();
         let scaling = scaling.clone();
+        let diagnosing = diagnosing.clone();
         let host_link = Arc::clone(&host_link);
         let run_events = Arc::clone(&run_events);
         let subject = format!("{label}@r1");
@@ -6657,15 +6697,24 @@ async fn run_with(
                 // Section 13.9: the groups' policies, from the same
                 // samples, with no scale-out while the guard acts.
 
-                let Some(scaling) = &scaling else {
-                    continue;
-                };
-
                 let ready = routing
                     .default_pools()
                     .into_iter()
                     .map(|(group, pool)| (group, pool.workers().len() as u32))
                     .collect();
+
+                let Some(scaling) = &scaling else {
+                    // A development run: the signals are read for the
+                    // diagnoses alone.
+
+                    if let Some(diagnosing) = &diagnosing {
+                        let mut diagnosing = diagnosing.lock().expect("scaling poisoned");
+                        diagnosing.released(&processes.release());
+                        let _ = diagnosing.step(&samples, &ready, &processes.statuses(), false);
+                    }
+
+                    continue;
+                };
                 let acting = processes
                     .limits
                     .lock()
@@ -7124,7 +7173,7 @@ async fn run_with(
                 match message {
                     muru_controller::host::HostMessage::Workers { version, sockets, groups, workers, interfaces, .. } => {
                         if let (Some(scaling), Some(interface)) = (
-                            &scaling,
+                            &diagnosing,
                             interfaces.first().and_then(|(_, interface)| interface.parse().ok()),
                         ) {
                             scaling.lock().expect("scaling poisoned").sized_for(interface);
@@ -7246,7 +7295,7 @@ async fn run_with(
                             group,
                         }));
                     }
-                    muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting } => {
+                    muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting, .. } => {
                         run_admin::set_worker_modules(&label, &format!("r{}", current.release), &workers);
                         run_admin::set_swaps_waiting(&label, &format!("r{}", current.release), swaps_waiting);
 
@@ -7260,7 +7309,7 @@ async fn run_with(
                             last_replacing = memory_replacements;
                         }
 
-                        if let Some(scaling) = &scaling {
+                        if let Some(scaling) = &diagnosing {
                             scaling.lock().expect("scaling poisoned").statuses(&workers);
                         }
 

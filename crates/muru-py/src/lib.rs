@@ -16,6 +16,7 @@ mod record;
 mod sendfile;
 mod signals;
 mod startup_signals;
+mod timing;
 mod uploads;
 mod wsgi;
 

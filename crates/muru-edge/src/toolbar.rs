@@ -180,6 +180,16 @@ fn record_path(within: &str, recorder: &Recorder, renderer: &Renderer) -> Respon
     }
 }
 
+/// A request's delay, in milliseconds: how long it waited inside its
+/// worker before the application was called, for a thread to pick it
+/// up, for the GIL, and under ASGI for the event loop to run it. The
+/// figure of the compact access line's `delay=`.
+fn delayed(record: &admin::RequestRecord) -> f64 {
+    record.pickup_ms.unwrap_or(0.0)
+        + crate::panels::gil_waited(record).unwrap_or(0.0)
+        + record.loop_ms.unwrap_or(0.0)
+}
+
 /// What the page view shows of one request (section 4.20): enough to
 /// fill its row without the whole record.
 #[derive(Debug, Serialize)]
@@ -191,6 +201,10 @@ struct Summary {
     status: u32,
     total_ms: f64,
     queue_ms: f64,
+    /// The request's delay inside its worker before the application
+    /// was called (issue 1298): for a thread, for the GIL and for the
+    /// event loop.
+    delay_ms: f64,
     app_ms: f64,
     /// No worker or upstream answered: a static file, a redirect or an
     /// error of the edge's own.
@@ -227,6 +241,7 @@ impl Summary {
             status: record.status,
             total_ms: record.total_ms,
             queue_ms: record.queue_ms,
+            delay_ms: delayed(record),
             app_ms: record.app_ms,
             served_by_edge: record.status != 0
                 && record.worker.is_none()
