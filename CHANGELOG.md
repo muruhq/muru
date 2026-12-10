@@ -9,6 +9,23 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a45 (2026-12-10)
+
+### Removed
+
+- Removed the `writable` key of a `[secrets.store.NAME]` table: the daemon sets and removes the values of any file store, so `muructl secret set` gives the same answer whether or not the daemon runs. A daemon's file that still has `writable` is refused and must drop the key. A store whose directory is read-only or not permitted to the daemon's user is refused with a message that names the store and the directory, and a directory that exists keeps the permissions its owner set. ([#1253](https://github.com/muruhq/muru/issues/1253))
+- Removed the warning `muructl deploy` gave when its source directory differed from the serving release's: a deploy from a new directory, such as one of a directory per release, makes the next release and says nothing of the directory. ([#1279](https://github.com/muruhq/muru/issues/1279))
+
+### Fixed
+
+- Fixed a request waiting at `breakpoint()`, or held by a `muructl debug attach` session, being answered 504 at its request deadline, 60 seconds by default: the worker tells the edge when a debugger holds a request and when it lets go, and the deadline's clock is stopped meanwhile, under `muructl run`, `muructl serve` and the daemon. For an ASGI request, whose timeouts and deadline still run, the `debug.breakpoint` line says so. ([#1276](https://github.com/muruhq/muru/issues/1276))
+- Fixed `muructl run --host NAME` printing no `is at` line when the name was not under `.localhost`: the line shows the first `--host` name, the address `--open` and `muructl open` use. ([#1277](https://github.com/muruhq/muru/issues/1277))
+- Fixed a user daemon's automatic `APP.localhost` name missing the routes of the declared host that serves the application: the automatic host takes that host's routes and settings, so a static route or an upstream beside the application answers at `APP.localhost` as it does at the declared name, and the host's maintenance mode covers it. `muructl host list` and `muructl route list` show `-` as the deployment of an automatic host and route, which belong to none. ([#1278](https://github.com/muruhq/muru/issues/1278))
+- Fixed the hint on an answer of Muru's own for a deadline, a queue or body idle timeout, or a body over its size limit, which named `--timeout` or `--max-body-size` as how a run sets the limit, though those options are caps: the hint names where the application sets the limit, in `[tool.muru]` or a `[[tool.muru.requests]]` rule, and then the cap. ([#1280](https://github.com/muruhq/muru/issues/1280))
+- Fixed a request by an application's automatic `APP.localhost` name being left out of what names the declared host whose site it reaches: a worker group or a request rule with that host in its `host` list now takes the request, where it was served by the default group and without the rule, and `muructl logs --access --host` shows the automatic name's records with the host's. `muructl host list --json` names the declared host in `like`. ([#1281](https://github.com/muruhq/muru/issues/1281))
+- Fixed a streamed response being cut at its response idle timeout, 60 seconds by default, while the code that produces it waited at `breakpoint()` or was held by a `muructl debug attach` session after the first of the response had gone: the idle timeout is stopped while a debugger holds the request, as the request deadline is. ([#1283](https://github.com/muruhq/muru/issues/1283))
+
+
 ## 0.1.0a44 (2026-12-09)
 
 ### Added
