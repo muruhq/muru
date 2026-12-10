@@ -318,7 +318,15 @@ def test_the_history_grows_and_streams_for_the_charts(served: tuple[Daemon, int]
     assert history["range"] == "1h" and history["step_s"] == 1
     points = history["points"]
     assert len(points) >= 2
-    assert all(len(point) == 8 for point in points)
+
+    # Issue 1296: the first eight values are where they have always
+    # been, and the phases and waits follow them.
+
+    assert all(len(point) == 25 for point in points)
+    served = next(point for point in points if point[1] > 0)
+    assert served[8] > 0, "the mean total time"
+    assert served[16] > 0, "the mean time in the handler"
+    assert abs(sum(served[9:19]) - served[8]) < served[8], served
     assert points[-1][0] > points[0][0], "seconds in order"
     assert any(point[6] == 2 for point in points), "two workers listening"
     assert fetch_json(port, "/v1/history?range=24h")["step_s"] == 60

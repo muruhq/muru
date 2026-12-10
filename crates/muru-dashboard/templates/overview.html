@@ -6,6 +6,9 @@
   <div class="tile"><div class="label">Errors (5xx)</div><div class="value">{{ data.summary.errors }}</div></div>
   <div class="tile"><div class="label">In flight</div><div class="value">{{ data.summary.in_flight }}</div></div>
   <div class="tile"><div class="label">WebSockets open</div><div class="value">{{ data.summary.websockets }}</div></div>
+  <div class="tile" title="What Muru itself adds to a request, on average: its time at the edge before it waits for a worker, and crossing to the worker and back"><div class="label">Muru</div><div class="value">{{ data.summary.muru }}</div><div class="share">{{ data.summary.muru_share }}</div></div>
+  <div class="tile" title="What a request spends waiting, on average: for a worker, for a thread, for the GIL and for the event loop"><div class="label">Waiting</div><div class="value">{{ data.summary.waiting }}</div><div class="share">{{ data.summary.waiting_share }}</div></div>
+  {% if !data.summary.throttled.is_empty() %}<div class="tile warn" title="The share of the last minute's periods in which the cgroup's CPU quota stopped it"><div class="label">Throttled</div><div class="value">{{ data.summary.throttled }}</div><div class="share">of periods</div></div>{% endif %}
 </div>
 <h2 style="margin-top:1rem">Workers <a href="workers?release={{ data.target }}" class="note">stacks, tasks and memory</a></h2>
 <table>

@@ -201,14 +201,22 @@ pub fn websockets_view(report: pb::WebSockets) -> WebSocketsView {
 
 /// A reading of the request counters for the history, from the samples
 /// the edge reports: requests and 5xx responses completed, the total
-/// time histogram, requests in flight and WebSockets open.
+/// time histogram, requests in flight and WebSockets open, and (issue
+/// 1296) the sums of the total time and of each phase, the histograms
+/// of what requests waited for, the busiest group's utilisation and the
+/// edge's own loop lag and CPU time.
 pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading {
+    type Buckets = std::collections::BTreeMap<u64, (f64, f64)>;
+
     let mut reading = Reading {
         workers,
         ..Reading::default()
     };
-    let mut buckets: std::collections::BTreeMap<u64, (f64, f64)> =
-        std::collections::BTreeMap::new();
+    let mut buckets = Buckets::new();
+    let mut gil_wait = Buckets::new();
+    let mut loop_held = Buckets::new();
+    let mut gc_pause = Buckets::new();
+    let mut edge_lag = Buckets::new();
     let label = |sample: &muru_edge::metrics::Sample, name: &str| -> Option<String> {
         sample
             .labels
@@ -216,37 +224,92 @@ pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading 
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
+    let phase_sum = |reading: &mut Reading, phase: Option<String>, value: f64| {
+        if let Some(index) = phase.and_then(|phase| {
+            muru_dashboard::history::PHASES
+                .iter()
+                .position(|name| *name == phase)
+        }) {
+            reading.phase_sums[index] += value;
+        }
+    };
 
     for sample in samples {
-        match sample.name.as_str() {
+        let histogram = match sample.name.as_str() {
             "muru_requests_total" => {
                 reading.requests_total += sample.value;
 
                 if label(sample, "status").as_deref() == Some("5xx") {
                     reading.errors_total += sample.value;
                 }
+
+                continue;
             }
-            "muru_requests_in_flight" => reading.in_flight += sample.value.max(0.0) as u64,
-            "muru_websocket_connections" => reading.websockets += sample.value.max(0.0) as u64,
+            "muru_requests_in_flight" => {
+                reading.in_flight += sample.value.max(0.0) as u64;
+                continue;
+            }
+            "muru_websocket_connections" => {
+                reading.websockets += sample.value.max(0.0) as u64;
+                continue;
+            }
+            "muru_capacity_utilisation" => {
+                reading.utilisation = reading.utilisation.max(sample.value);
+                continue;
+            }
+            "muru_edge_cpu_seconds_total" => {
+                reading.edge_cpu_seconds += sample.value;
+                continue;
+            }
+
+            // The queue is a phase of the older family alone, and the
+            // total is the sum the phases are set beside.
+            "muru_request_duration_seconds_sum" => {
+                match label(sample, "phase").as_deref() {
+                    Some("total") => reading.total_sum += sample.value,
+                    Some("queue") => {
+                        phase_sum(&mut reading, Some("queue".to_owned()), sample.value)
+                    }
+                    _ => {}
+                }
+
+                continue;
+            }
+            "muru_request_phase_seconds_sum" => {
+                phase_sum(&mut reading, label(sample, "phase"), sample.value);
+                continue;
+            }
             "muru_request_duration_seconds_bucket"
                 if label(sample, "phase").as_deref() == Some("total") =>
             {
-                let bound = match label(sample, "le").as_deref() {
-                    Some("+Inf") => f64::INFINITY,
-                    Some(text) => text.parse().unwrap_or(f64::INFINITY),
-                    None => continue,
-                };
-
-                let key = bound.to_bits();
-                let entry = buckets.entry(key).or_insert((bound, 0.0));
-                entry.1 += sample.value;
+                &mut buckets
             }
-            _ => {}
-        }
+            "muru_request_gil_wait_seconds_bucket" => &mut gil_wait,
+            "muru_request_loop_held_seconds_bucket" => &mut loop_held,
+            "muru_request_gc_pause_seconds_bucket" => &mut gc_pause,
+            "muru_edge_loop_lag_seconds_bucket" => &mut edge_lag,
+            _ => continue,
+        };
+
+        let bound = match label(sample, "le").as_deref() {
+            Some("+Inf") => f64::INFINITY,
+            Some(text) => text.parse().unwrap_or(f64::INFINITY),
+            None => continue,
+        };
+
+        let entry = histogram.entry(bound.to_bits()).or_insert((bound, 0.0));
+        entry.1 += sample.value;
     }
 
-    let mut ordered: Vec<(f64, f64)> = buckets.into_values().collect();
-    ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    reading.buckets = ordered;
+    let ordered = |buckets: Buckets| {
+        let mut ordered: Vec<(f64, f64)> = buckets.into_values().collect();
+        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        ordered
+    };
+    reading.buckets = ordered(buckets);
+    reading.gil_wait_buckets = ordered(gil_wait);
+    reading.loop_held_buckets = ordered(loop_held);
+    reading.gc_pause_buckets = ordered(gc_pause);
+    reading.edge_lag_buckets = ordered(edge_lag);
     reading
 }

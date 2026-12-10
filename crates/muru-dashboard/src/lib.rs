@@ -16,7 +16,7 @@ pub mod inspect;
 pub mod processes;
 pub mod signin;
 
-pub use history::{History, Point, Reading, Sampler};
+pub use history::{Breakdown, History, Point, Reading, Sampler};
 pub use inspect::{DebugAnswer, DebugAsk, DebugSource, WorkerAnswer};
 pub use processes::ProcessesSource;
 pub use signin::Sessions;
@@ -137,6 +137,47 @@ pub struct Summary {
     pub in_flight: usize,
     /// WebSockets open right now.
     pub websockets: usize,
+    /// What Muru itself added to a request, on average: the `edge`,
+    /// `transit` and `return` phases (issue 1296). `-` with no request.
+    pub muru: String,
+    /// That as a share of the mean total time.
+    pub muru_share: String,
+    /// What a request spent waiting, on average: the `queue`, `pickup`,
+    /// `gil` and `loop` phases.
+    pub waiting: String,
+    /// That as a share of the mean total time.
+    pub waiting_share: String,
+    /// The share of the last minute's periods in which the cgroup's CPU
+    /// quota stopped it, as a percentage; empty when it did not.
+    pub throttled: String,
+}
+
+impl Summary {
+    /// Fill in where the last minute's requests spent their time, from
+    /// the history, and how much the cgroup's CPU quota stopped it,
+    /// from the share of the last minute's periods (0 to 1).
+    pub fn with_breakdown(mut self, breakdown: Option<Breakdown>, throttled: Option<f64>) -> Self {
+        match breakdown {
+            Some(breakdown) => {
+                self.muru = history::describe_ms(breakdown.muru_ms);
+                self.muru_share = breakdown.share(breakdown.muru_ms);
+                self.waiting = history::describe_ms(breakdown.waiting_ms);
+                self.waiting_share = breakdown.share(breakdown.waiting_ms);
+            }
+            None => {
+                self.muru = "-".to_owned();
+                self.waiting = "-".to_owned();
+            }
+        }
+
+        // A share that rounds to nothing is not shown.
+
+        self.throttled = throttled
+            .filter(|share| *share >= 0.005)
+            .map(|share| format!("{:.0}%", share * 100.0))
+            .unwrap_or_default();
+        self
+    }
 }
 
 /// The WebSockets open now: counted by endpoint, and the longest open.

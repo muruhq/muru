@@ -970,13 +970,28 @@ pub fn set_swaps_waiting(app: &str, release: &str, waiting: BTreeMap<String, u32
         .collect();
 }
 
+/// What each release's workers last reported, for the signals they
+/// report of themselves (section 7.3).
+static WORKER_SIGNALS: Mutex<BTreeMap<(String, String), Vec<muru_controller::host::WorkerStatus>>> =
+    Mutex::new(BTreeMap::new());
+
 /// Note what a release's workers last reported of the modules they have
-/// loaded, in place of what the release's workers reported before.
+/// loaded and of themselves, in place of what the release's workers
+/// reported before.
 pub fn set_worker_modules(
     app: &str,
     release: &str,
     workers: &[muru_controller::host::WorkerStatus],
 ) {
+    // Issue 1296: what the workers say of themselves, which a run
+    // exports as the daemon does, for the release that runs now.
+
+    {
+        let mut signals = WORKER_SIGNALS.lock().expect("worker signals poisoned");
+        signals.retain(|(of_app, _), _| of_app != app);
+        signals.insert((app.to_owned(), release.to_owned()), workers.to_vec());
+    }
+
     let mut kept = WORKER_MODULES.lock().expect("worker modules poisoned");
     kept.retain(|(of_app, of_release, _, _), _| of_app != app || of_release != release);
 
@@ -1021,6 +1036,19 @@ fn load_samples() -> Vec<muru_edge::metrics::Sample> {
             *us,
             *load_us,
         ));
+    }
+
+    // Section 7.3: each worker's CPU time, waits for the GIL, event
+    // loop lateness and garbage collections.
+
+    for ((app, release), workers) in WORKER_SIGNALS
+        .lock()
+        .expect("worker signals poisoned")
+        .iter()
+    {
+        for worker in workers {
+            samples.extend(muru_controller::host::signal_samples(app, release, worker));
+        }
     }
 
     // Section 7.8: the swaps waiting their turn in each group.

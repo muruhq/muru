@@ -4826,7 +4826,17 @@ impl Daemon {
                 .map(|pool| pool.busy.saturating_sub(pool.websockets) as usize)
                 .sum(),
             websockets: websockets.open as usize,
-        };
+            ..Summary::default()
+        }
+        .with_breakdown(
+            self.history.breakdown(),
+            self.info
+                .cgroup_limits
+                .lock()
+                .expect("limits poisoned")
+                .as_ref()
+                .and_then(|limits| limits.cpu_throttled_share),
+        );
 
         let mut apps = Vec::new();
         let mut maintenance: HashMap<String, (u64, String)> = self
@@ -7158,14 +7168,6 @@ impl Daemon {
                     ("worker", index.as_str()),
                 ];
 
-                if let Some(cpu_ms) = worker.cpu_ms {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_cpu_seconds_total",
-                        &labels,
-                        cpu_ms as f64 / 1000.0,
-                    ));
-                }
-
                 samples.push(muru_edge::metrics::Sample::new(
                     "muru_worker_requests_total",
                     &labels,
@@ -7202,81 +7204,11 @@ impl Daemon {
                     ));
                 }
 
-                // Section 7.3: the worker's own signals, as histograms
-                // once it has observed anything.
+                // Section 7.3: the worker's own signals, its CPU time, its
+                // histograms once it has observed anything and its
+                // garbage collections.
 
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_gil_wait_seconds",
-                    &labels,
-                    &worker.gil_wait,
-                    worker.gil_wait_us,
-                ));
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_loop_lag_seconds",
-                    &labels,
-                    &worker.loop_lag,
-                    worker.loop_lag_us,
-                ));
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_handoff_queue_wait_seconds",
-                    &labels,
-                    &worker.handoff_wait,
-                    worker.handoff_wait_us,
-                ));
-
-                // Issue 1291: the requests a worker with an event loop
-                // has scheduled on it whose tasks have not started, as
-                // of its last report and at most since the one before.
-
-                for (name, waiting) in [
-                    ("muru_worker_loop_waiting", worker.loop_waiting),
-                    ("muru_worker_loop_waiting_max", worker.loop_waiting_max),
-                ] {
-                    if let Some(waiting) = waiting {
-                        samples.push(muru_edge::metrics::Sample::new(
-                            name,
-                            &labels,
-                            waiting as f64,
-                        ));
-                    }
-                }
-
-                // Section 11.1: its garbage collections, by generation.
-
-                for generation in &worker.gc {
-                    let labels = [
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", worker.group.as_str()),
-                        ("worker", index.as_str()),
-                        ("generation", generation.generation.as_str()),
-                    ];
-
-                    for (name, value) in [
-                        ("muru_gc_collections_total", generation.collections as f64),
-                        ("muru_gc_seconds_total", generation.nanos as f64 / 1e9),
-                        (
-                            "muru_gc_collected_objects_total",
-                            generation.collected as f64,
-                        ),
-                    ] {
-                        samples.push(muru_edge::metrics::Sample::new(name, &labels, value));
-                    }
-
-                    for (requests, counts, sum_us) in [
-                        ("none", &generation.idle, generation.idle_us),
-                        ("in_flight", &generation.busy_pauses, generation.busy_us),
-                    ] {
-                        let mut with_requests = labels.to_vec();
-                        with_requests.push(("requests", requests));
-                        samples.extend(muru_edge::metrics::signal_histogram(
-                            "muru_gc_pause_seconds",
-                            &with_requests,
-                            counts,
-                            sum_us,
-                        ));
-                    }
-                }
+                samples.extend(crate::host::signal_samples(app, id, worker));
 
                 for (measure, bytes) in [
                     ("rss", worker.rss),

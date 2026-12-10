@@ -208,9 +208,51 @@ def test_the_development_dashboard_serves_the_history(
         assert time.monotonic() < deadline, "no history point with requests"
         time.sleep(0.2)
 
+    # Issue 1296: after the eight values a point has always had come the
+    # mean total time, the mean time in each phase, the waits' p95, the
+    # utilisation and the edge's own figures.
+
+    points = json.loads(fetch(port, "/v1/history?range=1h")[2])["points"]
+    assert all(len(point) == 25 for point in points), points[-1]
+    served = next(point for point in points if point[1] > 0)
+    assert served[8] > 0, served
+    phases = dict(
+        zip(
+            "edge queue transit pickup gil prepare loop handler return body".split(),
+            served[9:19],
+            strict=True,
+        )
+    )
+    assert phases["handler"] > 0 and phases["edge"] > 0, phases
+    assert phases["loop"] == 0, "a WSGI release has no event loop"
+    assert sum(phases.values()) <= served[8] * 1.5 + 0.1, (phases, served[8])
+
     status, _headers, body = fetch(port, "/")
     assert status == 200
-    assert 'id="charts"' in body.decode() and '"static/charts.js"' in body.decode()
+    page = body.decode()
+    assert 'id="charts"' in page and '"static/charts.js"' in page
+    assert 'id="chart-phases"' in page and 'id="chart-waits"' in page
+    assert 'id="chart-edge"' not in page, "the edge's chart is the node's"
+
+    # The tiles say what Muru added and what was spent waiting.
+
+    overview = fetch(port, "/fragment/overview")[2].decode()
+    assert re.search(r'<div class="label">Muru</div><div class="value">\d+ µs</div>', overview)
+    assert '<div class="label">Waiting</div>' in overview, overview
+    assert "Throttled" not in overview, overview
+
+    # A run exports what its workers say of themselves, as the daemon
+    # does, with their first report.
+
+    cpu = 'muru_worker_cpu_seconds_total{app="wsgi-conformance",release="r1",group="default"'
+    deadline = time.monotonic() + 20
+
+    while cpu not in fetch(port, "/metrics")[2].decode():
+        assert time.monotonic() < deadline, "no worker signals in the run's metrics"
+        time.sleep(0.5)
+
+    if support.workers_have_a_gil():
+        assert "# TYPE muru_gil_wait_seconds histogram\n" in fetch(port, "/metrics")[2].decode()
 
     # Addresses are relative, so the page works under a proxy's path prefix.
 

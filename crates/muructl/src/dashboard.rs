@@ -140,7 +140,8 @@ pub async fn start(
         })
     });
     let requests = request_source(inputs.recorder.clone(), &inputs.app, bound);
-    let source: Source = Arc::new(move || collect(&inputs));
+    let summarised = Arc::clone(&history);
+    let source: Source = Arc::new(move || collect(&inputs, &summarised));
     tokio::spawn(async move {
         if let Err(error) = muru_dashboard::serve(
             listener, source, metrics, history, debug, processes, requests,
@@ -218,7 +219,7 @@ pub fn request_view(
     }
 }
 
-fn collect(inputs: &Inputs) -> Data {
+fn collect(inputs: &Inputs, history: &History) -> Data {
     let now = SystemTime::now();
 
     // Rate and errors come from the per-second counters, which are exact
@@ -278,7 +279,18 @@ fn collect(inputs: &Inputs) -> Data {
         errors: minute.errors,
         in_flight: inputs.access_log.metrics().in_flight(),
         websockets: websockets.open,
-    };
+        ..Summary::default()
+    }
+    .with_breakdown(
+        history.breakdown(),
+        inputs
+            .system
+            .limits()
+            .lock()
+            .expect("limits report poisoned")
+            .as_ref()
+            .and_then(|limits| limits.cpu_throttled_share),
+    );
     let requests = records
         .iter()
         .rev()

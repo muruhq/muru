@@ -15,7 +15,9 @@ WebSockets open, charts of requests, errors, latency and what is open
 over time, recent requests and the host's and workers' output, refreshed every two seconds, with no
 sign-in. The In flight tile counts requests not yet answered, as the
 `muru_requests_in_flight` metric does, with the WebSockets open in the
-tile beside it. The workers table shows each worker's busy slots of its
+tile beside it. The Muru and Waiting tiles and the charts of where the
+time went and of what requests waited for are
+[described below](#where-the-time-went). The workers table shows each worker's busy slots of its
 slots as Threads and as Loop, whichever it has, since WSGI requests are
 held against its threads and ASGI requests against its event loop; an
 open WebSocket holding a slot is counted. The Workers link opens the pages the daemon's
@@ -111,7 +113,8 @@ for five minutes. `--print` prints it instead of opening it.
 - the node: the daemon's pid and version, its uptime, the listeners, the
   edge process and the routing snapshot in force;
 - the last minute: requests per second, median and 95th percentile
-  total time, 5xx responses, requests in flight and WebSockets open;
+  total time, 5xx responses, requests in flight and WebSockets open,
+  and [what Muru added and what was spent waiting](#where-the-time-went);
 - every application's releases with their state, whether traffic goes to
   them, the workers listening, the busy slots of the slots on their
   threads and on their event loops (WebSockets hold one each), the
@@ -134,12 +137,55 @@ for five minutes. `--print` prints it instead of opening it.
 - the [WebSockets](asgi.md#watching-websockets) open, counted by endpoint
   and the longest open listed;
 - charts of requests and errors per second, of the median and 95th
-  percentile total time, and of requests in flight and WebSockets open, over the last hour at one second or, with
-  `?range=24h`, the last day at one minute;
+  percentile total time, of requests in flight and WebSockets open, of
+  [where the time went](#where-the-time-went), of what requests waited
+  for, and of the edge's own loop lag and CPU, over the last hour at
+  one second or, with `?range=24h`, the last day at one minute;
 - recent requests across every release, the last fifty events (new ones
   arriving as they happen), and the tail of each serving release's log.
   Times are shown on your browser's local clock, with the full UTC time
   when you hover over one.
+
+### Where the time went
+
+The tiles and charts here are drawn from the
+[phases of a request](metrics.md#where-a-requests-time-goes) and are
+on the run's dashboard and the node's alike.
+
+Two tiles of the last minute:
+
+- **Muru** is what Muru itself added to a request, on average: its
+  time at the edge before it waited for a worker, and crossing to the
+  worker and back (the `edge`, `transit` and `return` phases). It is
+  given in microseconds, with its share of the mean total time.
+- **Waiting** is what a request spent waiting, on average: for a
+  worker, for a thread, for the GIL and for the event loop (the
+  `queue`, `pickup`, `gil` and `loop` phases), with its share.
+
+A third tile, **Throttled**, is there when the
+[CPU quota stopped the container](containers.md#a-cpu-quota-that-stops-the-container)
+in the last minute, with the share of the quota's periods in which it
+did.
+
+Three charts:
+
+- **Where the time went** stacks the mean time per request in each
+  phase, in the order a request goes through them. Blues are Muru's own
+  phases (`edge`, `transit`, `prepare`, `return`), ambers and reds are
+  waiting (`queue`, `pickup`, `gil`, `loop`) and greens are the
+  application (`handler`, `body`). The legend gives each phase's time
+  and its share of the total at the point under the pointer. A phase
+  only some requests go through, as `loop` is for ASGI, is averaged
+  over all of them, so the stack's height is the mean total time.
+- **What requests waited for** draws the 95th percentile of what a
+  request waited for over its whole length: for the GIL, for the event
+  loop, and through garbage collections. The dashed line, on the right
+  axis, is the share of slots busy in the busiest worker group, so the
+  waits are seen to rise with load.
+- **The edge**, on the node's page, draws the 95th percentile of how
+  late the edge's own runtime woke and the CPU the edge process used,
+  as a share of one core on the right axis. When these rise, every
+  other figure is inflated by the edge itself.
 
 ### Looking into the workers
 
@@ -195,7 +241,7 @@ A token lasts twelve hours, or until the daemon restarts.
 | `/v1/events` | recent events, newest first |
 | `/v1/processes` | the processes as `muructl status --processes --json` prints them |
 | `/v1/debug/OP?release=APP@RELEASE` | a release's workers' answers to `status`, `stacks`, `tasks` or `memory`, as `muructl debug OP --json` prints them, one worker with `&worker=N` or `&worker=GROUP/N`; 409 when the release is not running |
-| `/v1/history?range=1h` | the charts' points: `[second, requests/s, errors/s, p50 ms, p95 ms, in flight, workers, WebSockets open]`, one a second for the last hour, or one a minute for the last day with `range=24h` |
+| `/v1/history?range=1h` | the charts' points, one a second for the last hour, or one a minute for the last day with `range=24h`; each is an array, [described below](#the-points-of-the-history) |
 | `/v1/history/stream` | each new point as a Server-Sent Event of type `point` |
 | `/v1/events/stream` | each new event as it happens, as a rendered table row (type `event`) and as JSON (type `json`) |
 | `/metrics` | the Prometheus exposition, which needs no session |
@@ -206,6 +252,31 @@ The history is computed from the edge's own counters once a second (the
 daemon asks its edge for them), so rates are exact and the percentiles
 come from the request histogram; a day's points fold each minute's
 seconds into mean rates and the worst percentiles.
+
+### The points of the history
+
+A point of `/v1/history` is an array of 25 values, read by position:
+
+| Position | Value |
+| --- | --- |
+| 0 | the second, Unix time |
+| 1, 2 | requests and 5xx responses per second |
+| 3, 4 | median and 95th percentile total time, in milliseconds |
+| 5 | requests in flight |
+| 6 | workers listening |
+| 7 | WebSockets open |
+| 8 | mean total time, in milliseconds |
+| 9 to 18 | mean time per request in each phase, in milliseconds: `edge`, `queue`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return`, `body` |
+| 19, 20, 21 | 95th percentile of what a request waited for over its whole length, in milliseconds: for the GIL, for the event loop, and through garbage collections |
+| 22 | the share of slots busy in the busiest worker group, 0 to 1 |
+| 23 | 95th percentile of how late the edge's runtime woke, in milliseconds |
+| 24 | CPU the edge process used per second, as a share of one core |
+
+The times from position 8 on are given to the microsecond. A phase's
+mean is over every request completed in the period, whether or not it
+went through the phase, and `queue` includes any time opening a
+connection to the worker. A minute's point weighs each second's means
+by its requests.
 
 The pages are served with a strict content security policy, and the
 address is loopback, so reaching the dashboard from elsewhere means an
