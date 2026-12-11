@@ -327,6 +327,14 @@ machine. They compare servers with each other on that machine, and the
 load generator took CPU from all of them. Figures from Linux, where
 servers are deployed, would differ.
 
+One difference is known. When worker processes accept connections
+themselves, macOS shares new connections among them less evenly than
+Linux does: with 256 connections and 4 processes, one process of
+gunicorn or uvicorn held about 100 of them on macOS and about 80 on
+Linux. The more uneven the share, the longer requests wait at the
+busiest process, so the figures for requests of uneven cost are wider
+apart here than they would be on Linux.
+
 The servers ran on CPython 3.15 with the GIL: Muru 0.1.0a46, Granian
 2.8.7, gunicorn 26.2.0 and uvicorn 0.54.0, each with 4 worker
 processes. The runs, by the name of the benchmark suite:
