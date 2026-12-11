@@ -122,7 +122,7 @@ Added to a handler that takes a millisecond it is about a tenth, to one
 that takes 5 ms about 2%, and to one that takes 20 ms about half of one
 percent.
 
-```{image} images/performance/muru-share.svg
+```{image} images/performance/muru-share.*
 :alt: Muru's own time as a percentage of the response time, by the handler's CPU time, for WSGI and ASGI at 50 percent of capacity
 :width: 80%
 ```
@@ -193,7 +193,7 @@ process accepts connections itself, a connection is with one process
 from the moment it is accepted, and its requests wait there even while
 another process is free.
 
-```{image} images/performance/uneven-p90.svg
+```{image} images/performance/uneven-p90.*
 :alt: 90th percentile response time with 2 requests in 100 slow, for Muru, gunicorn and Granian serving WSGI and Muru, uvicorn and Granian serving ASGI, at 50 and 75 percent load
 :width: 100%
 ```
