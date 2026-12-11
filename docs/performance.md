@@ -133,6 +133,14 @@ The cost dominates in two kinds of workload:
 For those, a server whose worker processes accept connections
 themselves does less work for each request, and may suit better.
 
+At that scale the server is one cost among several. A Python handler
+that does real work, such as parsing a request, querying a cache and
+building a response, takes tens of microseconds itself before it has
+waited on anything. Where a request's whole budget is that small, the
+language the handler is written in matters as much as the server in
+front of it, and the choice of server is best made together with that
+one.
+
 ## What a throughput figure does not show
 
 Most of what decides how a server behaves in production is outside a
