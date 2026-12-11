@@ -250,7 +250,7 @@ On both servers an ASGI request took about half as long again as a
 WSGI request. The peak was measured for Muru alone.
 
 That difference rarely decides anything, for the reason
-[Performance and benchmarks](performance.md#when-that-cost-matters)
+[Performance](performance.md#when-that-cost-matters)
 gives: it is tens of microseconds, beside a handler's milliseconds.
 
 What ASGI gives is not speed for each request. It is the number of
@@ -342,7 +342,7 @@ diagnoses Muru gives a worker group.
 
 The figures on this page are from the same machine, versions and
 method as those of
-[Performance and benchmarks](performance.md#where-the-figures-come-from),
+[Performance](performance.md#where-the-figures-come-from),
 with the same limits: one Mac mini M4, with the load generator on it.
 The waits by interface are from the `share` suite (run
 `20261210T211824Z`), the hello-world figures from the `idle` suite (run

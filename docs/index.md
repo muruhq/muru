@@ -62,7 +62,7 @@ Muru and developing with it, and 1.0.0 the first for production. The
   through a shell.
 
 Comparing Muru with other servers?
-[Performance and benchmarks](performance.md) says what server
+[Performance](performance.md) says what server
 benchmarks measure, what Muru costs a request and how to measure a
 server with your own application.
 
@@ -94,7 +94,7 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
-- [Performance and benchmarks](performance.md) and
+- [Performance](performance.md) and
   [WSGI vs ASGI](wsgi-vs-asgi.md) help with two early choices: which
   server, and which interface.
 

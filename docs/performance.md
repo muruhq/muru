@@ -1,4 +1,4 @@
-# Performance and benchmarks
+# Performance
 
 Python web servers are often chosen from a chart of requests per second.
 This page says what such a chart measures and what it leaves out, what
