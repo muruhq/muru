@@ -76,7 +76,8 @@ not started.
 
 The edge has already given those requests to the worker, so its queue
 is empty and nothing at the edge shows a wait. A request stays behind
-its own worker's backlog while another worker sits idle.
+the backlog of the worker it was given to, and is not moved when
+another worker frees up first.
 
 It shows as the `loop` phase and the loop's lag rising while `queue`
 stays near zero. `muructl scale status` names it as "CPU bound on the
@@ -112,64 +113,122 @@ An ASGI application often runs synchronous code: a `def` view in
 Starlette or FastAPI, a Django view under ASGI, a call through
 `asyncio.to_thread`, or a whole WSGI application wrapped to run under
 an ASGI server. That code runs on a pool of threads beside the loop,
-sized by `sync_threads`, 8 unless set.
+sized by `sync_threads` in Muru, 8 unless set.
 
 The pool is then the worker's real capacity for those requests, and it
-is inside the worker. The edge counts an ASGI worker's requests against
-`concurrency`, not against the pool. A worker whose pool is full is
-still given requests, and they wait in that worker for a thread, even
-while another worker has threads free. The same holds for any server
-whose workers take on ASGI requests without regard to their thread
-pool.
+is inside the worker. A server that takes on ASGI requests without
+regard to the pool gives a worker more than its threads can run, and
+the rest wait in that worker for a thread, even while another worker
+has threads free.
 
-It shows as `muru_worker_sync_threads_busy` equal to
-`muru_worker_sync_threads` on some workers, while `queue` stays near
-zero. [ASGI applications](howto/asgi.md#one-event-loop-per-worker)
-lists which code runs on which threads.
+How much that costs depends on how requests reach a worker. Muru's
+edge counts an ASGI worker's requests against `concurrency`, not
+against the pool, so it cannot see a full pool. It does give each
+request to the worker with the fewest requests in flight, which keeps
+the pools evenly filled. When each worker process accepts connections
+itself, a connection stays with the process that accepted it, and the
+requests on it go to that process however busy its pool is.
 
-```{admonition} Placeholder: chart
-:class: note
-
-**Shows:** response time (median, 95th and 99th percentile) for a
-synchronous handler of uneven cost (most requests fast, a few slow),
-at 50%, 75% and 90% of capacity, with the same processes and the same
-number of threads serving synchronous code, for:
-
-1. Muru WSGI, the handler on `threads`;
-2. Muru ASGI, the handler on `sync_threads`, with the default
-   `concurrency`;
-3. Muru ASGI, with `concurrency` set near `sync_threads`;
-4. an ASGI server whose workers accept connections themselves, the
-   handler on its thread pool.
-
-Beside it, for each worker, the busy threads and the requests in
-flight.
-
-**Reader takes away:** whether requests wait in one worker while
-another has threads free, and what it does to the tail.
-
-**Needs:** a suite in the benchmark harness. This section, and the
-case for leading with handoff below, stand or fall with what it shows.
+```{image} images/performance/sync-pool-p90.svg
+:alt: 90th percentile response time for a blocking handler on a pool of threads, for Muru WSGI, Muru ASGI, Muru ASGI with concurrency 8, gunicorn and uvicorn at 50, 75 and 90 percent load
+:width: 100%
 ```
+
+The handler blocks, as a view waiting on a database does: for 20 ms in
+every request, or for 10 ms in 98 requests of 100 and 500 ms in the
+other 2. Each server has 4 processes with 8 threads for the handler:
+`threads` for Muru's WSGI workers and gunicorn, `sync_threads` for
+Muru's ASGI workers, and a pool of 8 for uvicorn, with the handler
+called through `asyncio.to_thread`. All are sent the same request
+rates, over 256 connections kept open: 675, 1,010 and 1,215 a second,
+which are a half, three quarters and nine tenths of the 1,350 a second
+that 32 threads serve of this handler.
+
+| Median / 90th / 95th percentile, ms | Muru WSGI | Muru ASGI | Muru ASGI, `concurrency = 8` | gunicorn | uvicorn |
+| --- | --- | --- | --- | --- | --- |
+| Even, 50% load | 23 / 25 / 26 | 23 / 26 / 26 | 24 / 26 / 26 | 26 / 35 / 38 | 24 / 26 / 28 |
+| Even, 75% load | 23 / 25 / 26 | 23 / 26 / 26 | 23 / 25 / 26 | 26 / 188 / 190 | 252 / 416 / 420 |
+| Even, 90% load | 23 / 25 / 26 | 23 / 26 / 26 | 23 / 25 / 26 | 47 / 182 / 186 | 210 / 281 / 285 |
+| Uneven, 50% load | 12 / 13 / 14 | 13 / 14 / 15 | 12 / 13 / 14 | 13 / 34 / 97 | 13 / 137 / 210 |
+| Uneven, 75% load | 12 / 13 / 14 | 12 / 14 / 15 | 12 / 13 / 14 | 17 / 170 / 227 | 80 / 259 / 331 |
+| Uneven, 90% load | 12 / 17 / 33 | 12 / 15 / 19 | 12 / 14 / 25 | 37 / 204 / 266 | 97 / 236 / 305 |
+
+What the measurement shows:
+
+- **Under Muru the three arrangements are alike.** A synchronous
+  handler on the `sync_threads` pool of an ASGI worker was served as
+  well as the same handler on WSGI threads, at every load. Sampled each
+  second at 90% load, the workers' requests in flight differed by one
+  or two between the busiest and the idlest.
+
+- **Lowering `concurrency` to the size of the pool made no difference
+  that this measurement can show.** It does bound what a worker holds:
+  with the default, one worker held 15 requests for its 8 threads at
+  one sample, and with `concurrency = 8` never more than 8.
+
+- **On the two servers whose workers accept connections themselves,
+  one request in ten waited ten times its own length or more from
+  three quarters of capacity,** with the same number of threads. That
+  is so for the WSGI server as well as the ASGI one, so it comes from
+  how requests reach a worker and not from the interface.
+
+Each cell is one run of 30 seconds. The 256 connections stayed open
+for a run, so each was served by one process of gunicorn or uvicorn
+throughout, as connections kept open by a proxy in front of them would
+be.
+
+In Muru's metrics, a full pool shows as
+`muru_worker_sync_threads_busy` equal to `muru_worker_sync_threads`
+while `queue` stays near zero.
+[ASGI applications](howto/asgi.md#one-event-loop-per-worker) lists
+which code runs on which threads.
 
 ### Where the waiting is, compared
 
-```{admonition} Placeholder: chart
-:class: note
-
-**Shows:** how long requests waited before the application was called
-(median and 95th percentile), for WSGI and ASGI on the same processes,
-as the handler's CPU time grows (0, 1, 5 and 20 ms), at 50%, 75% and
-90% of capacity. Split by where the wait was: the edge's `queue`, and
-the `gil` and `loop` phases inside the worker.
-
-**Reader takes away:** the two models wait similar amounts near
-capacity. What differs is where: WSGI at the edge, shared across the
-workers, and ASGI on each worker's own loop.
-
-**Needs:** a sweep of load levels added to the handler-time suite of
-the benchmark harness, with the request phases recorded.
+```{image} images/performance/wait-by-interface.svg
+:alt: Time a request waited, 95th percentile, for WSGI and ASGI by the handler's CPU time, at 50, 75 and 90 percent of capacity
+:width: 100%
 ```
+
+The same handler, burning 1, 5 or 20 ms of Python, runs from a WSGI
+application (4 processes of 4 threads) and an ASGI application (4
+processes), each at a half, three quarters and nine tenths of its own
+measured capacity. The wait is everything Muru measured the request
+waiting for: the edge's queue, a thread, the GIL and the event loop.
+
+| 95th percentile, at 90% of capacity | WSGI | ASGI |
+| --- | --- | --- |
+| Total wait, 1 ms handler | 2.3 ms | 59 ms |
+| Total wait, 5 ms handler | 6.0 ms | 4.9 ms |
+| Total wait, 20 ms handler | 8.5 ms | 21 ms |
+| `queue` phase, any handler | under 0.01 ms | under 0.01 ms |
+| `gil` phase, 1, 5 and 20 ms handler | 2.3, 6.0 and 8.5 ms | 8.9, 4.8 and 8.8 ms |
+| `loop` phase, 1, 5 and 20 ms handler | | 47, 0.1 and 15 ms |
+
+What the measurement shows:
+
+- **At a half and three quarters of capacity neither waits.** The 95th
+  percentile is a tenth of a millisecond or less for handlers of 5 ms
+  and more, and under 2 ms for the 1 ms handler at three quarters.
+
+- **At nine tenths, WSGI waits for the GIL.** With 4 threads in each of
+  4 processes, a thread is free for nearly every request, so the edge's
+  queue stays empty. Only one thread of a process runs Python at a
+  time, and a request waits for its turn.
+
+- **At nine tenths, ASGI waits on the loop as well,** and for the
+  shortest handler much longer: up to 62 requests were waiting on one
+  worker's loop at once.
+
+- **Driven past capacity the two wait about as long, in different
+  places.** With the 1 ms handler and 32 connections sending without
+  pause, the median WSGI request waited 6.1 ms in the edge's queue, and
+  the median ASGI request 4.5 ms on its worker's loop with the edge's
+  queue empty.
+
+The edge's queue is what the [autoscaler](howto/scaling.md) reads and
+what is shared across workers, so the WSGI wait past capacity is the
+one that can be seen and acted on from outside the workers.
 
 ## Is ASGI faster?
 
@@ -179,18 +238,16 @@ response head and each piece of the body pass as messages through
 `receive` and `send`. With a handler that does nothing, a server
 completes fewer ASGI requests a second than WSGI requests.
 
-```{admonition} Placeholder: table
-:class: note
+Measured with a handler that returns 14 bytes, from 4 processes:
 
-**Shows:** for a hello-world handler, the time from the client sending
-to the application being called, and the peak requests a second, for
-WSGI and for ASGI, on Muru and on one other server that serves both.
+| | Muru WSGI | Muru ASGI | Granian WSGI | Granian ASGI |
+| --- | --- | --- | --- | --- |
+| Mean response time, one connection back to back | 0.070 ms | 0.105 ms | 0.045 ms | 0.066 ms |
+| CPU time for a request, back to back | 0.059 ms | 0.085 ms | 0.026 ms | 0.035 ms |
+| Most requests a second, 32 connections | 65,000 | 50,000 | | |
 
-**Each figure names:** the versions, the machine, and a link to the
-result it came from.
-
-**Needs:** a rerun of the hello-world suite on the current release.
-```
+On both servers an ASGI request took about half as long again as a
+WSGI request. The peak was measured for Muru alone.
 
 That difference rarely decides anything, for the reason
 [Performance and benchmarks](performance.md#when-that-cost-matters)
@@ -206,8 +263,8 @@ for being async, and is slower if any of that work blocks the loop.
 
 An application seldom fits one model in every part. A site of ordinary
 views gains a chat page, or a few endpoints that call slow services.
-Moving all of it to ASGI puts its synchronous views on a thread pool
-the edge cannot see, as [above](#asgi-with-synchronous-code).
+Moving all of it to ASGI means rewriting its views as async, or
+running them on a thread pool beside the loop.
 
 Muru runs both interfaces in the same workers, so the application can
 stay on the model most of it fits and send the rest to the other.
@@ -252,10 +309,11 @@ guide.
 
 ### `sync_threads`: synchronous code under ASGI
 
-An application that is async with a few synchronous views keeps them
-on the `sync_threads` pool. Size the pool for those views, and where
-most requests run on it, set `concurrency` near it, so that the edge
-gives a worker no more than it can run.
+An application that is async with some synchronous views keeps them
+on the `sync_threads` pool. Size the pool as `threads` would be sized
+for the same views. Where nearly every request runs on the pool, a
+`concurrency` near its size keeps a worker from holding more than it
+can run, and the rest wait in the edge's queue, where the wait is seen.
 
 Use it for an ASGI application with a small synchronous part.
 [ASGI applications](howto/asgi.md#one-event-loop-per-worker) is the
@@ -272,10 +330,23 @@ guide.
 | Async throughout, many connections that wait | ASGI | the default `concurrency` |
 | Async, with handlers that compute | ASGI with a low `concurrency`, or the computing paths in a worker group | `concurrency` of a few requests for each worker, more `processes` |
 | Async, with a few synchronous views | ASGI | `sync_threads` sized for those views |
-| Async framework, mostly synchronous views | ASGI with `concurrency` near `sync_threads`, or WSGI with handoff | `concurrency` and `sync_threads` set together |
+| Async framework, mostly synchronous views | ASGI | `sync_threads` sized as `threads` would be, and `concurrency` near it |
 
 Whichever is chosen, the request phases say whether it fits.
 [Reading the phases](howto/metrics.md#reading-the-phases) lists what a
 high value in each means, and the
 [scaling guide](howto/scaling.md#watching-and-overriding) lists the
 diagnoses Muru gives a worker group.
+
+## Where the figures come from
+
+The figures on this page are from the same machine, versions and
+method as those of
+[Performance and benchmarks](performance.md#where-the-figures-come-from),
+with the same limits: one Mac mini M4, with the load generator on it.
+The waits by interface are from the `share` suite (run
+`20261210T211824Z`), the hello-world figures from the `idle` suite (run
+`20261210T214846Z`) and the `interfaces` suite (run
+`20261210T221218Z`). The blocking handler on a pool of threads was
+measured for this page, on Muru 0.1.0a46, gunicorn 26.2.0 and uvicorn
+0.54.0.

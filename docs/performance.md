@@ -52,36 +52,41 @@ files and TLS served without Python.
 
 The cost shows in three places:
 
-- **The time before the application is called.** Routing at the edge,
-  the crossing to the worker and building the environ or scope add up
-  to tens of microseconds for each request.
+- **The time around the application.** Routing at the edge, the
+  crossing to the worker, building the environ or scope and the
+  crossing back add up to some tens of microseconds for each request.
 
 - **Waking two processes.** At a low request rate both the edge and the
   worker have gone to sleep between requests, and each takes time to
   wake. A request to an idle server therefore takes longer than one to
-  a busy server, by a few hundred microseconds.
+  a busy server, by a few tenths of a millisecond.
 
 - **CPU for each request.** Two processes handle each request, so Muru
   uses more CPU for a request with no application than one process
   does. At saturation on a hello-world handler that is lower peak
   throughput.
 
-```{admonition} Placeholder: table
-:class: note
+Measured with a handler that returns 14 bytes, 4 worker processes,
+and one client connection sending each request as the last is answered,
+and then with 300 requests a second, where every request finds the
+processes asleep:
 
-**Shows:** time from the client sending a request to the application
-being called, with the server back to back and at an idle rate (300
-requests a second), for WSGI and ASGI, and the CPU time per request at
-saturation. Muru beside a server whose workers accept connections
-themselves, same number of processes.
+| | Muru WSGI | Muru ASGI | Granian WSGI | Granian ASGI |
+| --- | --- | --- | --- | --- |
+| Mean response time, back to back | 0.070 ms | 0.105 ms | 0.045 ms | 0.066 ms |
+| Mean response time, at 300 requests a second | 0.44 ms | 0.60 ms | 0.24 ms | 0.40 ms |
+| CPU time for a request, back to back | 0.059 ms | 0.085 ms | 0.026 ms | 0.035 ms |
+| Muru's own phases, back to back | 0.023 ms | 0.025 ms | | |
+| Muru's own phases, at 300 requests a second | 0.15 ms | 0.14 ms | | |
 
-**Each figure names:** Muru's version, the other server's version, the
-machine, and a link to the result it came from.
+Granian is a server whose worker processes accept connections
+themselves, so the difference between the columns is the second
+process: about 0.03 ms for a request when the processes are awake, 0.2
+ms when both have to be woken, and about twice the CPU time for a
+request that does nothing.
 
-**Needs:** a rerun of the hello-world and idle-rate suites on the
-current release, with the request phases as the source of Muru's
-figures.
-```
+[Where the figures come from](#where-the-figures-come-from) gives the
+versions, the machine and the limits of the method.
 
 Muru reports this cost for every request it serves. The `edge`,
 `transit`, `prepare` and `return` phases of
@@ -91,34 +96,38 @@ are Muru's own time, apart from the waits and from the application.
 ## When that cost matters
 
 A fixed cost matters in proportion to what it is added to. Added to a
-handler that returns at once it is most of the request. Added to a
+handler that returns at once it is a sixth to a third of the request. Added to a
 handler that takes a millisecond it is a few percent, and to one that
 takes 20 ms it is too small to find among the run to run differences of
 the same server.
 
-```{admonition} Placeholder: chart
-:class: note
-
-**Shows:** the server's share of the response time (y) against the
-handler's own time, from 0 to 100 ms (x), one line for WSGI and one for
-ASGI, at a load below capacity.
-
-**Reader takes away:** the handler time past which the server's cost is
-a small share of a request.
-
-**Needs:** the handler-time sweep of the benchmark harness on the
-current release.
+```{image} images/performance/muru-share.svg
+:alt: Muru's own time as a percentage of the response time, by the handler's CPU time, for WSGI and ASGI at 50, 75 and 90 percent of capacity
+:width: 100%
 ```
 
-```{admonition} Placeholder: figure
-:class: note
+The handler burns 0, 1, 5 or 20 ms of Python, from 4 processes, at a
+half, three quarters and nine tenths of what that handler's capacity
+was measured to be. Muru's own time is its `edge`, `connect`,
+`transit`, `prepare` and `return` phases, as a share of the mean
+response time the client saw.
 
-**Shows:** the request rate for each core and the handler time below
-which the difference between servers is within the variation between
-runs.
+| Handler CPU | Muru's own time, WSGI | Share of the response, WSGI | Muru's own time, ASGI | Share of the response, ASGI |
+| --- | --- | --- | --- | --- |
+| 0 ms | 0.16 ms | 16% | 0.18 ms | 19% |
+| 1 ms | 0.04 ms | 2.8% | 0.04 ms | 2.9% |
+| 5 ms | 0.03 ms | 0.5% | 0.03 ms | 0.6% |
+| 20 ms | 0.04 ms | 0.2% | 0.04 ms | 0.2% |
 
-**Needs:** the same sweep, with repeated runs to give the variation.
-```
+The table is the 50% panel. Muru's own time is larger for the handler
+that does nothing because half of that handler's capacity is over
+20,000 requests a second, which keeps every core busy.
+
+Two runs of the same server on the same machine do not give the same
+figure. In these measurements, repeats of a cell differed in requests a
+second by 1.2% at the median and by 4% or more in one cell in ten. A
+server cost of 3% of the response time, as at 1 ms of handler time, is
+about the size of that variation, and below it from there on.
 
 The cost dominates in two kinds of workload:
 
@@ -167,20 +176,39 @@ process accepts connections itself, a request is with a worker from the
 moment it is accepted, and waits there even while another worker is
 free.
 
-```{admonition} Placeholder: chart
-:class: note
+In the measurement below, a fast request on Muru was seldom held up by
+a slow one, and on the two servers whose workers accept connections
+themselves one fast request in ten took tens of milliseconds.
 
-**Shows:** the 99th percentile response time of the fast requests in a
-mix of fast and slow requests (most fast, a few slow), at 50%, 75% and
-90% of capacity, for Muru and for a server whose workers accept
-connections themselves, same processes and threads.
-
-**Reader takes away:** whether a shared queue shortens the tail when
-request costs are uneven, and by how much.
-
-**Needs:** a suite with uneven request costs in the benchmark harness.
-The two paragraphs above stand or fall with what it shows.
+```{image} images/performance/uneven-p90.svg
+:alt: 90th percentile response time with 2 requests in 100 slow, for Muru and gunicorn serving WSGI and Muru and uvicorn serving ASGI, at 50 and 75 percent load
+:width: 100%
 ```
+
+Every request burns 1 ms of Python, and 2 in 100, drawn at random, burn
+50 ms more. Each server runs 4 processes, with 4 threads each for WSGI,
+and the servers of an interface are given the same request rate: a half
+and three quarters of the lowest capacity among them. The 90th
+percentile is a fast request, since only 2 in 100 are slow.
+
+| Response time | Muru WSGI | gunicorn | Muru ASGI | uvicorn |
+| --- | --- | --- | --- | --- |
+| Median, 50% load | 1.3 ms | 1.5 ms | 1.3 ms | 1.1 ms |
+| 90th percentile, 50% load | 1.7 ms | 45 ms | 1.7 ms | 57 ms |
+| 99th percentile, 50% load | 66 ms | 126 ms | 61 ms | 114 ms |
+| Median, 75% load | 1.5 ms | 15 ms | 1.6 ms | 4.1 ms |
+| 90th percentile, 75% load | 9.3 ms | 85 ms | 31 ms | 89 ms |
+| 99th percentile, 75% load | 75 ms | 179 ms | 95 ms | 162 ms |
+
+With every request costing the same 1 ms, the servers are close: at
+75% load the 99th percentile was 2.9 ms for Muru's WSGI workers and 5.2
+ms for gunicorn, and 26.7 ms for Muru's ASGI workers and 2.6 ms for
+uvicorn. Each of these cells is one run of 10 seconds, so a single
+figure can move from run to run; the pattern across the uneven cells is
+what to read. Granian was measured too and is left out: at a fixed
+request rate its median was over 100 ms with even costs, far from what
+it gave when driven back to back, which points at the measurement and
+not at the server.
 
 For an ASGI application the picture differs, because a worker is given
 many requests at once:
@@ -279,11 +307,29 @@ time. [Reading the phases](howto/metrics.md#reading-the-phases) lists
 what each means and what to change, and the
 [scaling guide](howto/scaling.md) covers the settings.
 
+## Where the figures come from
+
+Every figure on this page is from one machine, a Mac mini M4 with 10
+cores running macOS, with the load generator (oha 1.16.0) on the same
+machine. They compare servers with each other on that machine, and the
+load generator took CPU from all of them. Figures from Linux, where
+servers are deployed, would differ.
+
+The servers ran on CPython 3.15 with the GIL: Muru 0.1.0a46, Granian
+2.8.7, gunicorn 26.2.0 and uvicorn 0.54.0, each with 4 worker
+processes. The runs, by the name of the benchmark suite:
+
+| Figures | Suite | Run |
+| --- | --- | --- |
+| What Muru costs a request | `idle` | `20261210T214846Z` |
+| Muru's share of the response time | `share` | `20261210T211824Z` |
+| Requests of uneven cost | `uneven` | `20261210T213750Z` |
+
 ```{admonition} Placeholder: link
 :class: note
 
 **Shows:** where the published benchmark results are, with their charts
-and result files, for figures that change with each release.
+and result files, so that each run above links to its files.
 
 **Needs:** a public home for the benchmark results.
 ```
