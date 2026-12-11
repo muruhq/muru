@@ -51,6 +51,7 @@ Muru and developing with it, and 1.0.0 the first for production. The
 - **WSGI and ASGI together.** One application can mount both, side by
   side in the same workers, and hand a request from one to the other in
   code, which is how a WSGI application takes WebSockets.
+  [WSGI vs ASGI](wsgi-vs-asgi.md) says which suits which application.
 
 - **Made to work with AI coding agents.** `muructl mcp serve` gives an
   agent Muru's operations as tools over the Model Context Protocol, so in
@@ -59,6 +60,11 @@ Muru and developing with it, and 1.0.0 the first for production. The
   and roll back. A skill the project carries teaches it how, and every
   command that reports something prints JSON for agents that work
   through a shell.
+
+Comparing Muru with other servers?
+[Performance](performance.md) says what server
+benchmarks measure, what Muru costs a request and how to measure a
+server with your own application.
 
 ## How it works
 
@@ -88,6 +94,10 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
+- [Performance](performance.md) and
+  [WSGI vs ASGI](wsgi-vs-asgi.md) help with two early choices: which
+  server, and which interface.
+
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
 
@@ -116,6 +126,8 @@ Muru is developed with extensive use of AI coding agents;
 
 learning-path
 how-it-works/index
+performance
+wsgi-vs-asgi
 tutorials/index
 howto/index
 reference/index

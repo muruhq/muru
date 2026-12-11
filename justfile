@@ -156,6 +156,10 @@ vm-test *args:
 vm-bench *args:
     limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' bench {{args}}"
 
+# Copy the source into the VM, build there, and run the measurements behind the docs' performance pages.
+vm-bench-pages *args:
+    limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' pages {{args}}"
+
 vm-shell:
     limactl shell muru
 

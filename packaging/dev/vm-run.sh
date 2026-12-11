@@ -6,6 +6,7 @@
 #
 #   vm-run.sh SOURCE test [pytest args]
 #   vm-run.sh SOURCE bench [--baseline REV] [bench args]
+#   vm-run.sh SOURCE pages [bench/pages/run.py args]
 #
 # Invoked by `just vm-test` and `just vm-bench`; SOURCE is the repository
 # path on the host, which Lima mounts at the same path.
@@ -123,6 +124,17 @@ case "$action" in
         fi
 
         uv run --group bench python bench/run.py "$@"
+        ;;
+    pages)
+        # The measurements behind the documentation's Performance and WSGI
+        # vs ASGI pages: Muru and the extension built optimised, uvicorn
+        # with the event loop and parser it is deployed with.
+        cargo build --release -p muructl
+        command -v oha >/dev/null || cargo install oha --locked
+        uv sync --group bench --python 3.15
+        (cd packages/muru && uv run --project ../.. maturin develop --release)
+        uv pip install uvloop httptools
+        uv run --group bench --no-sync python bench/pages/run.py "$@"
         ;;
     *)
         echo "unknown action: $action" >&2

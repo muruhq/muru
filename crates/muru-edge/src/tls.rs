@@ -27,7 +27,14 @@ const ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
 /// The cryptographic provider every TLS use in Muru is built with.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    // rustls deprecates this provider from 0.23.48, for having no
+    // post-quantum key exchange. Muru stays on it until the choice of
+    // provider is made again (#1316).
+
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+
+    Arc::new(provider)
 }
 
 /// Read a certificate chain and a private key from PEM files.

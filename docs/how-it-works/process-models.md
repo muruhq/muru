@@ -82,6 +82,9 @@ loop's lag, and a loop stalled for 10 seconds gets its worker
 
 ## Choosing processes and threads
 
+The table is a summary. [WSGI vs ASGI](../wsgi-vs-asgi.md) goes through
+which model suits which application, and how the wrong fit shows.
+
 | Model | Settings | Suits |
 | --- | --- | --- |
 | Threaded WSGI | several processes, several threads each | Most WSGI applications, which spend their time waiting on databases and services |

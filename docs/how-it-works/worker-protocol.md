@@ -108,6 +108,8 @@ request. Files sent by the edge and stored uploads skip the copy. The
 edge, a process of its own, keeps serving clients while workers are
 started, recycled and replaced, and a slow request in Python never
 stalls another client's connection.
+[Performance](../performance.md#what-muru-costs-a-request)
+says what the hop adds to a request and when that matters.
 
 ## How the link works
 
