@@ -137,9 +137,9 @@ At that scale the server is one cost among several. A Python handler
 that does real work, such as parsing a request, querying a cache and
 building a response, takes tens of microseconds itself before it has
 waited on anything. Where a request's whole budget is that small, the
-language the handler is written in matters as much as the server in
-front of it, and the choice of server is best made together with that
-one.
+programming language the handler is written in matters as much as the
+server in front of it, and the choice of server is best made together
+with that one.
 
 ## What a throughput figure does not show
 
