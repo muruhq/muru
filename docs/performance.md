@@ -185,13 +185,30 @@ themselves one fast request in ten took tens of milliseconds.
 :width: 100%
 ```
 
-Every request burns 1 ms of Python, and 2 in 100, drawn at random, burn
-50 ms more. Each server runs 4 processes, with 4 threads each for WSGI,
-and the servers of an interface are given the same request rate: a half
-and three quarters of the lowest capacity among them. The 90th
-percentile is a fast request, since only 2 in 100 are slow.
+The measurement was made twice, at the same request rates. In the
+first every request burns 1 ms of Python. In the second, 2 requests in
+100, drawn at random, burn 50 ms more. Each server runs 4 processes,
+with 4 threads each for WSGI, and the servers of an interface are given
+the same request rate: a half and three quarters of the lowest capacity
+among them.
 
-| Response time | Muru WSGI | gunicorn | Muru ASGI | uvicorn |
+With every request costing the same, the servers are close:
+
+| Response time, even costs | Muru WSGI | gunicorn | Muru ASGI | uvicorn |
+| --- | --- | --- | --- | --- |
+| Median, 50% load | 1.3 ms | 1.3 ms | 1.3 ms | 1.0 ms |
+| 90th percentile, 50% load | 1.7 ms | 1.7 ms | 1.7 ms | 1.8 ms |
+| 99th percentile, 50% load | 2.0 ms | 2.9 ms | 2.0 ms | 2.6 ms |
+| Median, 75% load | 1.4 ms | 1.4 ms | 1.5 ms | 1.0 ms |
+| 90th percentile, 75% load | 1.7 ms | 2.3 ms | 2.2 ms | 1.8 ms |
+| 99th percentile, 75% load | 2.9 ms | 5.2 ms | 27 ms | 2.6 ms |
+
+With 2 requests in 100 slow, which is what the chart shows, they are
+not. The 99th percentile is then the slow requests themselves, so the
+median and the 90th percentile are the ones that say what happened to
+the fast requests:
+
+| Response time, 2 in 100 slow | Muru WSGI | gunicorn | Muru ASGI | uvicorn |
 | --- | --- | --- | --- | --- |
 | Median, 50% load | 1.3 ms | 1.5 ms | 1.3 ms | 1.1 ms |
 | 90th percentile, 50% load | 1.7 ms | 45 ms | 1.7 ms | 57 ms |
@@ -200,15 +217,10 @@ percentile is a fast request, since only 2 in 100 are slow.
 | 90th percentile, 75% load | 9.3 ms | 85 ms | 31 ms | 89 ms |
 | 99th percentile, 75% load | 75 ms | 179 ms | 95 ms | 162 ms |
 
-With every request costing the same 1 ms, the servers are close: at
-75% load the 99th percentile was 2.9 ms for Muru's WSGI workers and 5.2
-ms for gunicorn, and 26.7 ms for Muru's ASGI workers and 2.6 ms for
-uvicorn. Each of these cells is one run of 10 seconds, so a single
-figure can move from run to run; the pattern across the uneven cells is
-what to read. Granian was measured too and is left out: at a fixed
-request rate its median was over 100 ms with even costs, far from what
-it gave when driven back to back, which points at the measurement and
-not at the server.
+Each figure is from one run of 10 seconds, so any one of them can move
+from run to run, as the 27 ms for Muru's ASGI workers with even costs
+may have. The difference to read is the one that holds across the
+second table.
 
 For an ASGI application the picture differs, because a worker is given
 many requests at once:
