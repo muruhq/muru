@@ -569,7 +569,8 @@ limits are used to:
 - decide whether a worker replaced for memory stops before its
   replacement starts;
 - report a worker the kernel killed for memory;
-- show what is used and what is left, in `muructl status` and `/status`.
+- show what is used and what is left, in `muructl status` and `/status`;
+- show how often the CPU quota stopped the container.
 
 On macOS, and in a container with no limits, there is nothing to read,
 and none of this applies.
@@ -749,6 +750,35 @@ as configured.
 - **Request bodies in memory.** When the run directory is on a
   memory-backed filesystem, as below.
 
+### A CPU quota that stops the container
+
+A container with a CPU limit may use that much CPU time in each
+enforcement period, 100 ms unless the runtime sets another. Once it
+has, the kernel stops every process in it until the next period: the
+workers mid-request, and muructl with them. A request that was running
+takes that much longer, and so does one that was queued, waiting for
+the GIL or waiting for an event loop.
+
+The kernel counts this in the cgroup's `cpu.stat`, and muructl reads
+it with the limits. `muructl status` shows the share of the last
+minute's periods in which the container was stopped, beside the quota:
+
+```
+cpu      2 CPUs from cpu.max, throttled in 32% of the last minute's periods
+```
+
+The metrics carry the counters themselves, as
+`muru_cgroup_cpu_periods_total`,
+`muru_cgroup_cpu_throttled_periods_total`,
+`muru_cgroup_cpu_throttled_seconds_total` and
+`muru_cgroup_cpu_usage_seconds_total`. [`muructl doctor`](doctor.md#a-cpu-quota-that-stops-the-daemon)
+warns when more than 5% of the last minute's periods were throttled,
+and [`muructl scale status`](#scaling-inside-the-container) gives
+`throttled by the cgroup's CPU quota` as a group's diagnosis.
+
+The answer is a higher CPU limit, or less work. More workers do not
+help: they share the quota, and use it up sooner in each period.
+
 ### Request bodies and /tmp in memory
 
 Request bodies too large to hold in memory are spooled to files under
@@ -801,7 +831,10 @@ guard    watching; it last replaced shop@r1 worker 0 (pid 52) at 07:40:12 UTC
 
 The guard is `watching`, `replacing` a worker, or `holding` when
 replacing workers would not help, with what it is doing after the
-state. `/status`, with `--admin-status`,
+state. Under a CPU quota the `cpu` line also gives the share of the
+last minute's periods in which
+[the quota stopped the container](#a-cpu-quota-that-stops-the-container).
+`/status`, with `--admin-status`,
 gives the same as its `limits` field, and so do `muructl status --json`
 and `muructl debug bundle`.
 
@@ -927,7 +960,9 @@ spool and the data directory are on. With a cgroup v2,
 `muru_cgroup_memory_max_bytes`, `muru_cgroup_memory_used_bytes`,
 `muru_cgroup_memory_headroom_bytes` and `muru_cgroup_cpu_quota` give the
 [container's limits](#container-limits) as the last memory check read
-them, each absent where the container has no such limit. These families
+them, each absent where the container has no such limit. The
+`muru_cgroup_cpu_` counters give the CPU time the container has used
+and [how often its quota stopped it](#a-cpu-quota-that-stops-the-container). These families
 are served from the moment the admin port answers, before the
 application is served, and the request figures join them once it is.
 

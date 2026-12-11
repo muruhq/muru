@@ -374,6 +374,7 @@ pub(crate) async fn handle(
 
         recording.record.worker = Some(lease.number);
         recording.record.retried = retried;
+        recording.connected(lease.connect);
         recording.in_flight.grpc(lease.number, lease.on_loop);
         let dispatched = Instant::now();
         let worker = lease.worker;

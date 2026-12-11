@@ -403,6 +403,7 @@ const HELD_AT_LEAST: Duration = Duration::from_millis(1);
 /// Record that the event loop has run (section 7.6), and how much later
 /// than due it ran (section 7.3).
 pub fn loop_beat() {
+    crate::signals::LOOP_WAITING.has_a_loop();
     let now = clock_ms().max(1);
     let last = LOOP_BEAT_MS.swap(now, Ordering::Relaxed);
 
@@ -1060,9 +1061,13 @@ fn report_thread(fd: i32, shared: &Shared, memory_interval: Duration, stop: &Ato
                     memory.rss, memory.pss, memory.uss
                 ));
             }
-
-            line.push_str(&crate::signals::report_fields());
         }
+
+        // Issue 1303: what the worker says of its own contention is
+        // counters it already holds, so it goes with every line and not
+        // at the memory interval, which is for the costly measurement.
+
+        line.push_str(&crate::signals::report_fields());
 
         line.push_str("}\n");
 
@@ -1162,6 +1167,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
             // every connection is the one edge's.
 
             EDGE_HOLDS.store(hello.holds, Ordering::Relaxed);
+            EDGE_TOTALS.store(hello.totals, Ordering::Relaxed);
         }
         _ => return,
     }
@@ -1179,6 +1185,7 @@ async fn serve_connection(stream: tokio::net::UnixStream, shared: Arc<Shared>) {
         .is_some_and(|asgi| asgi.runner.is_some());
     let hello = pb::Hello {
         holds: false,
+        totals: false,
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         worker_type: if default_is_asgi { "asgi" } else { "wsgi" }.to_owned(),
         slots: if shared.uses_threads() {
@@ -1434,7 +1441,7 @@ async fn handle_request(
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(8);
     let (out_tx, mut out_rx) = mpsc::channel::<Outgoing>(32);
     let done = tokio::sync::Notify::new();
-    let (request_id, interrupt) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head);
     let body_interrupt = Arc::clone(&interrupt);
     shared.request_outgoing(request_id, out_tx.clone());
     let websocket = head.scope == pb::Scope::Websocket as i32;
@@ -1620,8 +1627,15 @@ async fn handle_request(
         }
     };
     let write_side = async {
-        let result =
-            write_response_after(first, out_rx, writer, trace.as_deref(), Some(&hint)).await;
+        let result = write_response_after(
+            first,
+            out_rx,
+            writer,
+            trace.as_deref(),
+            Some(&hint),
+            Some(&timing),
+        )
+        .await;
 
         if let Some(channel) = slot.channel() {
             channel.complete();
@@ -1688,9 +1702,12 @@ impl Output {
         writer: &mut Writer,
         trace: Option<&record::Trace>,
         hint: Option<&crate::pool::HintContext>,
+        timing: Option<&crate::timing::Timing>,
     ) -> io::Result<()> {
         match self {
-            Self::Open(first, rx) => write_response_after(first, rx, writer, trace, hint).await,
+            Self::Open(first, rx) => {
+                write_response_after(first, rx, writer, trace, hint, timing).await
+            }
             Self::Ended(written) => written,
         }
     }
@@ -1728,7 +1745,7 @@ async fn handle_asgi_request(
     // handed to WSGI is after its WSGI response.
 
     let head = Arc::new(head);
-    let (request_id, interrupt) = shared.request_started(&head);
+    let (request_id, interrupt, timing) = shared.request_started(&head);
     shared.request_outgoing(request_id, out_tx.clone());
 
     // Section 11.7: when the edge asked for a record, the request's log
@@ -1798,7 +1815,8 @@ async fn handle_asgi_request(
         Begun::Started(started) => (started, Output::Open(None, out_rx)),
         Begun::Sent(Some(abort @ Outgoing::Abort { .. })) => {
             let written =
-                write_response_after(Some(abort), out_rx, writer, trace.as_deref(), None).await;
+                write_response_after(Some(abort), out_rx, writer, trace.as_deref(), None, None)
+                    .await;
             ((&mut start).await, Output::Ended(written))
         }
         Begun::Sent(item) => ((&mut start).await, Output::Open(item, out_rx)),
@@ -1899,7 +1917,7 @@ async fn handle_asgi_request(
     let write_side = async {
         let hint = shared.hint_context(&head);
         let result = output
-            .write_response(writer, trace.as_deref(), Some(&hint))
+            .write_response(writer, trace.as_deref(), Some(&hint), Some(&timing))
             .await;
         channel.complete();
         done.notify_one();
@@ -2024,7 +2042,10 @@ async fn handle_websocket(
         }
     };
     let write_side = async {
-        let result = output.write_response(writer, None, None).await;
+        let timing = shared.request_timing(request_id);
+        let result = output
+            .write_response(writer, None, None, timing.as_deref())
+            .await;
         channel.complete();
         done.notify_one();
         result
@@ -2275,6 +2296,7 @@ async fn write_response_after(
     writer: &mut Writer,
     trace: Option<&record::Trace>,
     hint: Option<&crate::pool::HintContext>,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let mut pending_head: Option<Bytes> = None;
     let mut head_written = false;
@@ -2330,7 +2352,15 @@ async fn write_response_after(
                 let data = buffer.split().freeze();
                 sent += data.len() as u64;
                 let end = content_length == Some(sent);
-                write_body(writer, &mut pending_head, &mut head_written, data, end).await?;
+                write_body(
+                    writer,
+                    &mut pending_head,
+                    &mut head_written,
+                    data,
+                    end,
+                    timing,
+                )
+                .await?;
                 ended |= end;
                 deadline = None;
             }
@@ -2349,7 +2379,15 @@ async fn write_response_after(
                     let data = buffer.split().freeze();
                     sent += data.len() as u64;
                     let short = content_length.is_some_and(|length| sent < length);
-                    write_body(writer, &mut pending_head, &mut head_written, data, !short).await?;
+                    write_body(
+                        writer,
+                        &mut pending_head,
+                        &mut head_written,
+                        data,
+                        !short,
+                        timing,
+                    )
+                    .await?;
 
                     if !short {
                         return Ok(());
@@ -2361,7 +2399,7 @@ async fn write_response_after(
                         frame::write(writer, kind::RESPONSE, 0, head).await?;
                         head_written = true;
                     } else {
-                        return frame::write(writer, kind::RESPONSE, flag::END, head).await;
+                        return write_ending(writer, kind::RESPONSE, head, timing).await;
                     }
                 }
 
@@ -2373,6 +2411,7 @@ async fn write_response_after(
                 }
 
                 let mut end = pb::End::default();
+                fill_totals(&mut end, timing);
 
                 if let Some(length) = content_length.filter(|&length| sent < length) {
                     end.error = format!(
@@ -2401,7 +2440,7 @@ async fn write_response_after(
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
                     .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok());
-                let head = pb::ResponseHead {
+                let mut head = pb::ResponseHead {
                     status,
                     reason,
                     headers: headers
@@ -2414,8 +2453,15 @@ async fn write_response_after(
                     flush: flush as i32,
                     imports_ms: trace.map_or(0.0, record::Trace::imports_ms),
                     import_wait_ms: trace.map_or(0.0, record::Trace::import_wait_ms),
-                    path_hint: None,
+                    ..Default::default()
                 };
+
+                // Section 5.3: every head says where the worker's part
+                // of the request went.
+
+                if let Some(timing) = timing {
+                    timing.fill(&mut head);
+                }
 
                 // The file replaces whatever body the application sends
                 // with the hint, which is read and dropped.
@@ -2443,7 +2489,7 @@ async fn write_response_after(
                     // No body will follow; send the head now and finish.
 
                     let head = pending_head.take().unwrap_or_default();
-                    frame::write(writer, kind::RESPONSE, flag::END, head).await?;
+                    write_ending(writer, kind::RESPONSE, head, timing).await?;
                     head_written = true;
                     ended = true;
                 }
@@ -2475,13 +2521,22 @@ async fn write_response_after(
                             &mut head_written,
                             buffered,
                             false,
+                            timing,
                         )
                         .await?;
                     }
 
                     sent += data.len() as u64;
                     let end = content_length == Some(sent);
-                    write_body(writer, &mut pending_head, &mut head_written, data, end).await?;
+                    write_body(
+                        writer,
+                        &mut pending_head,
+                        &mut head_written,
+                        data,
+                        end,
+                        timing,
+                    )
+                    .await?;
                     ended |= end;
                 } else {
                     buffer.extend_from_slice(&data);
@@ -2490,8 +2545,15 @@ async fn write_response_after(
                         let buffered = buffer.split().freeze();
                         sent += buffered.len() as u64;
                         let end = content_length == Some(sent);
-                        write_body(writer, &mut pending_head, &mut head_written, buffered, end)
-                            .await?;
+                        write_body(
+                            writer,
+                            &mut pending_head,
+                            &mut head_written,
+                            buffered,
+                            end,
+                            timing,
+                        )
+                        .await?;
                         ended |= end;
                         deadline = None;
                     } else if deadline.is_none() {
@@ -2522,6 +2584,7 @@ async fn write_response_after(
                         &mut head_written,
                         buffered,
                         false,
+                        timing,
                     )
                     .await?;
                 }
@@ -2545,6 +2608,11 @@ async fn write_response_after(
                 }
                 .encode_to_vec();
                 let flags = if end { flag::END } else { 0 };
+
+                if end && let Some(totals) = totals_frame(timing) {
+                    writer.write_all(&totals).await?;
+                }
+
                 let encoded = frame::encode(kind::FILE, flags, &hint);
                 muru_proto::descriptors::write_with_fd(writer, &encoded, fd.as_fd()).await?;
                 drop(fd);
@@ -2613,6 +2681,7 @@ async fn write_response_after(
                         &mut head_written,
                         buffered,
                         false,
+                        timing,
                     )
                     .await?;
                 }
@@ -2622,14 +2691,14 @@ async fn write_response_after(
                 // edge answers with its error page.
 
                 pending_head.take();
-                let end = pb::End {
+                let mut end = pb::End {
                     error,
                     reason,
                     detail,
                     ..Default::default()
-                }
-                .encode_to_vec();
-                return frame::write(writer, kind::END, 0, end.into()).await;
+                };
+                fill_totals(&mut end, timing);
+                return frame::write(writer, kind::END, 0, end.encode_to_vec().into()).await;
             }
         }
     }
@@ -2674,36 +2743,99 @@ async fn write_close(
     frame::write(writer, kind::CLOSE, 0, close.encode_to_vec().into()).await
 }
 
+/// Whether the edge takes TOTALS frames, as its HELLO said (section 5.3).
+static EDGE_TOTALS: AtomicBool = AtomicBool::new(false);
+
+/// Put what the request waited for where its worker measures a wait on the END
+/// frame that ends its response (section 5.3), for an edge that reads it.
+fn fill_totals(end: &mut pb::End, timing: Option<&crate::timing::Timing>) {
+    if let Some(timing) = timing
+        && EDGE_TOTALS.load(Ordering::Relaxed)
+    {
+        timing.fill_totals(end);
+    }
+}
+
+/// The TOTALS frame that goes before a frame whose END flag ends the
+/// response, encoded: what the request waited for where its worker measures a wait,
+/// which a response with no END frame has nowhere else to say. None for
+/// an edge that does not take the frame, and without a timing.
+fn totals_frame(timing: Option<&crate::timing::Timing>) -> Option<BytesMut> {
+    let timing = timing.filter(|_| EDGE_TOTALS.load(Ordering::Relaxed))?;
+    let mut totals = pb::End::default();
+    timing.fill_totals(&mut totals);
+    Some(frame::encode(kind::TOTALS, 0, &totals.encode_to_vec()))
+}
+
+/// Write a frame that ends the response with its END flag, after the
+/// request's totals, in one write.
+async fn write_ending(
+    writer: &mut Writer,
+    kind: u8,
+    payload: Bytes,
+    timing: Option<&crate::timing::Timing>,
+) -> io::Result<()> {
+    let Some(mut buffer) = totals_frame(timing) else {
+        return frame::write(writer, kind, flag::END, payload).await;
+    };
+
+    buffer.reserve(frame::HEADER_LEN + payload.len());
+    frame::put_header(&mut buffer, kind, flag::END, payload.len());
+    buffer.put_slice(&payload);
+    writer.write_all(&buffer).await
+}
+
 /// Write a body chunk, with the response head in the same write when it is
-/// still pending, and the END flag when this is the last chunk.
+/// still pending, and the END flag when this is the last chunk, which the
+/// request's totals then go before.
 async fn write_body(
     writer: &mut Writer,
     pending_head: &mut Option<Bytes>,
     head_written: &mut bool,
     data: Bytes,
     end: bool,
+    timing: Option<&crate::timing::Timing>,
 ) -> io::Result<()> {
     let flags = if end { flag::END } else { 0 };
+    let totals = if end { totals_frame(timing) } else { None };
+    let small = data.len() <= SMALL_PAYLOAD;
 
-    match pending_head.take() {
-        Some(head) => {
-            *head_written = true;
+    // The head, the totals and a small chunk go in one write.
 
-            if data.len() <= SMALL_PAYLOAD {
-                let mut buffer =
-                    BytesMut::with_capacity(2 * frame::HEADER_LEN + head.len() + data.len());
-                frame::put_header(&mut buffer, kind::RESPONSE, 0, head.len());
-                buffer.put_slice(&head);
-                frame::put_header(&mut buffer, kind::BODY, flags, data.len());
-                buffer.put_slice(&data);
-                writer.write_all(&buffer).await
-            } else {
-                frame::write(writer, kind::RESPONSE, 0, head).await?;
-                frame::write(writer, kind::BODY, flags, data).await
-            }
+    if pending_head.is_some() || (totals.is_some() && small) {
+        let head = pending_head.take();
+        *head_written |= head.is_some();
+        let mut buffer = BytesMut::with_capacity(
+            3 * frame::HEADER_LEN
+                + head.as_ref().map_or(0, Bytes::len)
+                + totals.as_ref().map_or(0, BytesMut::len)
+                + if small { data.len() } else { 0 },
+        );
+
+        if let Some(head) = &head {
+            frame::put_header(&mut buffer, kind::RESPONSE, 0, head.len());
+            buffer.put_slice(head);
         }
-        None => frame::write(writer, kind::BODY, flags, data).await,
+
+        if let Some(totals) = &totals {
+            buffer.put_slice(totals);
+        }
+
+        if small {
+            frame::put_header(&mut buffer, kind::BODY, flags, data.len());
+            buffer.put_slice(&data);
+            return writer.write_all(&buffer).await;
+        }
+
+        writer.write_all(&buffer).await?;
+        return frame::write(writer, kind::BODY, flags, data).await;
     }
+
+    if let Some(totals) = &totals {
+        writer.write_all(totals).await?;
+    }
+
+    frame::write(writer, kind::BODY, flags, data).await
 }
 
 #[cfg(test)]

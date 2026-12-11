@@ -5,7 +5,7 @@
 //! thread. The host relays them to the daemon, which turns the
 //! growth between two reports into rates and percentiles.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muru_proto::worker::v1::SIGNAL_BOUNDS_US;
@@ -172,12 +172,131 @@ pub fn report_fields() -> String {
         LOOP_LAG.sum_us(),
         HANDOFF_WAIT.cumulative(),
         HANDOFF_WAIT.sum_us()
-    ) + &crate::gc::report_field()
+    ) + &LOOP_WAITING.report_fields()
+        + &crate::gc::report_field()
+}
+
+/// How many reports the most requests waiting is kept over (issue
+/// 1303): with a report a second, the last five seconds, so a peak is
+/// not gone from the gauge a second after it.
+const PEAK_REPORTS: usize = 5;
+
+/// The requests a worker has scheduled on its event loop whose tasks
+/// have not started (section 7.3): how many now, and the most there were
+/// over the last `PEAK_REPORTS` reports.
+pub struct LoopWaiting {
+    now: AtomicU64,
+    highest: AtomicU64,
+    /// The highest of each of the last reports, the oldest first.
+    peaks: std::sync::Mutex<[u64; PEAK_REPORTS]>,
+    /// The worker has an event loop: its heartbeat has run, or a
+    /// request was scheduled on it.
+    used: AtomicBool,
+}
+
+/// This worker's.
+pub static LOOP_WAITING: LoopWaiting = LoopWaiting::new();
+
+impl LoopWaiting {
+    pub const fn new() -> Self {
+        Self {
+            now: AtomicU64::new(0),
+            highest: AtomicU64::new(0),
+            peaks: std::sync::Mutex::new([0; PEAK_REPORTS]),
+            used: AtomicBool::new(false),
+        }
+    }
+
+    /// The worker's event loop runs.
+    pub fn has_a_loop(&self) {
+        self.used.store(true, Ordering::Relaxed);
+    }
+
+    /// A request was scheduled on the loop.
+    pub fn scheduled(&self) {
+        let now = self.now.fetch_add(1, Ordering::Relaxed) + 1;
+        self.highest.fetch_max(now, Ordering::Relaxed);
+        self.used.store(true, Ordering::Relaxed);
+    }
+
+    /// Its task started, or will not.
+    pub fn started(&self) {
+        self.now.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The count now and the highest over the last `PEAK_REPORTS`
+    /// times this was asked, this one included. The highest of the
+    /// next starts over at the count now.
+    pub fn take(&self) -> Option<(u64, u64)> {
+        if !self.used.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let now = self.now.load(Ordering::Relaxed);
+        let highest = self.highest.swap(now, Ordering::Relaxed).max(now);
+
+        // Only the report thread asks, so the lock is never waited for;
+        // one poisoned by a panic still holds its figures.
+
+        let mut peaks = self
+            .peaks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        peaks.rotate_left(1);
+        peaks[PEAK_REPORTS - 1] = highest;
+        Some((now, peaks.iter().copied().max().unwrap_or(highest)))
+    }
+
+    /// The members of the status line, for a worker with an event loop.
+    fn report_fields(&self) -> String {
+        match self.take() {
+            Some((now, highest)) => {
+                format!(",\"loop_waiting\":{now},\"loop_waiting_max\":{highest}")
+            }
+            None => String::new(),
+        }
+    }
+}
+
+impl Default for LoopWaiting {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_requests_waiting_for_the_loop_are_counted_with_their_highest() {
+        let waiting = LoopWaiting::new();
+        assert_eq!(waiting.take(), None);
+
+        waiting.scheduled();
+        waiting.scheduled();
+        waiting.scheduled();
+        waiting.started();
+        waiting.started();
+        assert_eq!(waiting.take(), Some((1, 3)));
+
+        // The highest is kept for five reports, the one it was first
+        // in included, and then is that of the reports since.
+
+        waiting.started();
+
+        for _ in 0..4 {
+            assert_eq!(waiting.take(), Some((0, 3)));
+        }
+
+        assert_eq!(waiting.take(), Some((0, 1)));
+        assert_eq!(waiting.take(), Some((0, 0)));
+        assert_eq!(
+            waiting.report_fields(),
+            ",\"loop_waiting\":0,\"loop_waiting_max\":0"
+        );
+    }
 
     #[test]
     fn a_histogram_counts_at_or_below_each_bound() {

@@ -1,0 +1,28 @@
+{
+  "started": "2026-12-11T06:31:07Z",
+  "platform": "Linux-6.8.0-155-generic-aarch64-with-glibc2.39",
+  "machine": "aarch64",
+  "cpus": 8,
+  "python": "3.15.2",
+  "muructl": "muructl 0.1.0-alpha.46",
+  "packages": {
+    "muru": "0.1.0a46",
+    "gunicorn": "27.0.1",
+    "uvicorn": "0.55.0",
+    "granian": "2.8.9",
+    "uvloop": "0.24.0",
+    "httptools": "0.9.0"
+  },
+  "oha": "oha 1.16.0",
+  "server_cpus": "0-5",
+  "load_cpus": "6-7",
+  "commands": {
+    "muru-wsgi": "target/release/muructl run pages_app:wsgi --python .venv/bin/python --chdir bench/pages --bind 127.0.0.1:18080 --dashboard 127.0.0.1:18081 --label pages --processes 4 --access-log off --no-reload --no-toolbar --no-tracing --no-import-report --no-https --threads 4",
+    "gunicorn": ".venv/bin/python -m gunicorn --chdir bench/pages --workers 4 --worker-class gthread --threads 4 --bind 127.0.0.1:18080 --log-level warning pages_app:wsgi",
+    "granian-wsgi": ".venv/bin/python -m granian --interface wsgi --workers 4 --host 127.0.0.1 --port 18080 --log-level warning --blocking-threads 4 pages_app:wsgi",
+    "muru-asgi": "target/release/muructl run pages_app:asgi --python .venv/bin/python --chdir bench/pages --bind 127.0.0.1:18080 --dashboard 127.0.0.1:18081 --label pages --processes 4 --access-log off --no-reload --no-toolbar --no-tracing --no-import-report --no-https --sync-threads 4",
+    "uvicorn": ".venv/bin/python -m uvicorn --app-dir bench/pages --workers 4 --host 127.0.0.1 --port 18080 --no-access-log --log-level warning pages_app:asgi",
+    "granian-asgi": ".venv/bin/python -m granian --interface asgi --workers 4 --host 127.0.0.1 --port 18080 --log-level warning pages_app:asgi",
+    "muru-asgi-c8": "target/release/muructl run pages_app:asgi --python .venv/bin/python --chdir bench/pages --bind 127.0.0.1:18080 --dashboard 127.0.0.1:18081 --label pages --processes 4 --access-log off --no-reload --no-toolbar --no-tracing --no-import-report --no-https --sync-threads 8 --concurrency 8"
+  }
+}

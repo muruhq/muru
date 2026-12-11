@@ -1,13 +1,13 @@
 <h2>Recent requests</h2>
 <table>
-  <tr><th>Time</th><th>Status</th><th>Method</th><th>Target</th><th class="num">Bytes</th><th class="num">Total</th><th class="num">Queue</th><th class="num">App</th><th>Worker</th><th>Request id</th></tr>
+  <tr><th>Time</th><th>Status</th><th>Method</th><th>Target</th><th class="num">Bytes</th><th class="num">Total</th><th title="Where the request's time went, phase by phase, in the colours of the phase chart">Phases</th><th>Worker</th><th>Request id</th></tr>
   {% for request in data.requests %}
-  <tr>
+  <tr class="request{% if request.bar.queued %} queued{% endif %}{% if request.bar.delayed %} delayed{% endif %}">
     <td><time datetime="{{ request.time }}">{{ request.time }}</time></td>
     <td class="status-{{ request.status_class }}">{{ request.status }}{% if !request.reason.is_empty() %} {{ request.reason }}{% endif %}</td>
     <td>{{ request.method }}</td><td>{{ request.target }}</td>
     <td class="num">{{ request.bytes }}</td><td class="num">{{ request.total }}</td>
-    <td class="num">{{ request.queue }}</td><td class="num">{{ request.application }}</td>
+    <td><div class="phasebar" title="{{ request.bar.title }}">{% for span in request.bar.spans %}<i class="ph-{{ span.phase }}" style="width:{{ span.width }}%"></i>{% endfor %}</div></td>
     <td>{{ request.worker }}</td><td>{% if data.records %}<a href="request/{{ request.request_id }}">{{ request.request_id }}</a>{% else %}{{ request.request_id }}{% endif %}</td>
   </tr>
   {% endfor %}

@@ -357,6 +357,17 @@ async def application(scope: Scope, receive: Receive, send: Send) -> None:
     elif path == "/sleep":
         await asyncio.sleep(float(query.get("seconds", "0.5")))
         await respond(send, 200, b"slept\n")
+    elif path == "/spin":
+        # Runs Python on the event loop without a pause for the time, as
+        # a handler that computes does: every other request of the
+        # worker waits for the loop meanwhile.
+
+        until = time.monotonic() + float(query.get("seconds", "0.1"))
+
+        while time.monotonic() < until:
+            pass
+
+        await respond(send, 200, b"spun\n")
     elif path == "/block":
         # Section 7.6: hold the event loop, as code that never awaits does,
         # after loading a module on first use (issue 738).

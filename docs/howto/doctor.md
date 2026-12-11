@@ -156,6 +156,27 @@ limit of its container. With no daemon running, doctor reads the
 configuration file alone, and says that a limit of the unit or
 container is known once the daemon runs.
 
+## A CPU quota that stops the daemon
+
+When the daemon runs in a cgroup with a CPU quota, as in a container
+with a CPU limit or under a systemd unit with `CPUQuota=`, the kernel
+stops everything in the cgroup once it has used the quota for a
+period. Doctor reads from the daemon how often that happened over the
+last minute:
+
+```
+ok      cpu quota     the cgroup's quota of 2 CPUs stopped it in 0% of the last minute's periods
+```
+
+Over 5% it is a warning, since requests then wait in every phase:
+
+```
+warning cpu quota     the cgroup's quota of 2 CPUs stopped it in 32% of the last minute's periods, and while it is stopped no worker runs and the edge answers nothing, so requests wait in every phase: raise the CPU limit of the unit or container, or lower the work it is given; more workers under the same quota are stopped more
+```
+
+The check is absent without a quota, and until the daemon has read the
+cgroup's counters twice.
+
 ## The state store
 
 `muructl doctor store` opens the state store read-only, whether or not

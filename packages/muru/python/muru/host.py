@@ -118,6 +118,12 @@ FORCE_KILL_SECONDS = 1.0
 
 TICK_SECONDS = 0.5
 
+# Issue 1303: the supervisor is told what the workers report at most
+# this often, and a status that says what the last said only this often.
+
+STATUS_SECONDS = 1.0
+STATUS_REPEAT_SECONDS = 5.0
+
 # How often a worker's native side writes a report, as the link has it:
 # a worker is silent once a report is this much later than due.
 
@@ -1582,6 +1588,9 @@ class Host:
         self.cgroup = cgroup
         self.oom_kills = oom_kills(cgroup)
         self.own_memory_at = -1.0
+        self.status_sent_at = -STATUS_REPEAT_SECONDS
+        self.status_said: list[dict[str, Any]] = []
+        self.memory_measured = False
         self.own_memory_measured: dict[str, int] = {}
 
         # Section 6.10: whether orphaned descendants come to this process,
@@ -4307,12 +4316,12 @@ class Host:
 
             if "rss" in report:
                 measured = True
+                self.memory_measured = True
                 state.memory = {
                     key: int(report[key]) for key in ("rss", "pss", "uss") if key in report
                 }
 
             if "cpu_ms" in report:
-                measured = True
                 state.signals = {
                     key: report[key]
                     for key in (
@@ -4324,6 +4333,8 @@ class Host:
                         "loop_lag_us",
                         "handoff_wait",
                         "handoff_wait_us",
+                        "loop_waiting",
+                        "loop_waiting_max",
                         "gc",
                     )
                     if key in report
@@ -4339,9 +4350,19 @@ class Host:
 
         self.check_requests(state)
 
+        # Section 7.7: the limits are held to a measurement, not to the
+        # last one told again.
+
         if measured:
             self.check_memory(state)
-            self.send_status()
+
+        # Issue 1303: the supervisor is told what the workers report at
+        # the workers' own pace, a line a second each, and not at the
+        # memory interval: once a second for all of them together, when
+        # something of it changed, and every few seconds regardless.
+
+        if status:
+            self.status_due()
 
     def check_memory(self, state: WorkerState) -> None:
         """Section 7.7: hold a worker to the memory limits."""
@@ -4421,35 +4442,75 @@ class Host:
                 f"was recycled for memory {len(recent)} times in the last hour",
             )
 
+    def status_due(self) -> None:
+        """Send the status if a second has passed since the last and it has news.
+
+        What changed is each worker's own figures, the memory it last
+        measured among them; a status that would say what the last said
+        is sent only once `STATUS_REPEAT_SECONDS` have passed, so the
+        host's own memory stays current and an idle host costs the
+        supervisor little.
+        """
+
+        now = time.monotonic()
+
+        if now - self.status_sent_at < STATUS_SECONDS:
+            return
+
+        said = self.status_workers()
+
+        if (
+            said == self.status_said
+            and not self.memory_measured
+            and now - self.status_sent_at < STATUS_REPEAT_SECONDS
+        ):
+            return
+
+        self.send_status()
+
+    def status_workers(self) -> list[dict[str, Any]]:
+        """Return what every worker last reported, as the status carries it."""
+
+        return [
+            {
+                **self.worker_fields(state.index),
+                "pid": state.pid,
+                "requests": state.requests,
+                "in_flight": state.in_flight,
+                "oldest_ms": state.oldest_ms,
+                "modules": state.modules,
+                "modules_us": state.modules_us,
+                "load_us": state.load_us,
+                **sync_pools(state.sides),
+                **state.memory,
+                **state.signals,
+            }
+            for state in sorted(self.states.values(), key=lambda state: state.index)
+            if not state.replaced
+        ]
+
     def send_status(self) -> None:
         """Tell the supervisor what every worker last reported, and what the host holds.
 
         It also lists the replacements for memory under way, which the
         memory guard counts as its one at a time (section 13.9, issue
-        662).
+        662). `measured` says a worker measured its memory since the
+        status before: each worker's memory is its last measurement,
+        told again until the next.
         """
+
+        said = self.status_workers()
+        measured = self.memory_measured
+        self.status_said = said
+        self.status_sent_at = time.monotonic()
+        self.memory_measured = False
 
         self.send_to_supervisor(
             {
                 "type": "status",
                 "host": self.own_memory(),
-                "workers": [
-                    {
-                        **self.worker_fields(state.index),
-                        "pid": state.pid,
-                        "requests": state.requests,
-                        "in_flight": state.in_flight,
-                        "oldest_ms": state.oldest_ms,
-                        "modules": state.modules,
-                        "modules_us": state.modules_us,
-                        "load_us": state.load_us,
-                        **sync_pools(state.sides),
-                        **state.memory,
-                        **state.signals,
-                    }
-                    for state in sorted(self.states.values(), key=lambda state: state.index)
-                    if not state.replaced
-                ],
+                "measured": measured,
+                "workers": said,
                 "memory_replacements": [
                     {**self.worker_fields(replacement.index), "pid": replacement.old_pid}
                     for replacement in self.replacing.values()

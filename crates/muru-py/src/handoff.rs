@@ -129,6 +129,13 @@ impl WsgiToAsgi {
     /// Put the marker on the request's output stream, ahead of anything
     /// the ASGI application sends.
     fn send_marker(&self, py: Python<'_>) -> bool {
+        // Section 5.3: the stretches before the application are those of
+        // the WSGI side, where the request started.
+
+        if let Some(timing) = self.shared.request_timing(self.request) {
+            timing.hand_off();
+        }
+
         match self.tx.try_send(Outgoing::Handoff { to_loop: true }) {
             Ok(()) => true,
             Err(TrySendError::Full(item)) => {
@@ -402,6 +409,13 @@ impl AsgiToWsgi {
         // to a thread of the pool taking the job.
 
         let handed = std::time::Instant::now();
+
+        // Section 5.3: the stretches before the application are those of
+        // the ASGI side, where the request started.
+
+        if let Some(timing) = self.shared.request_timing(request) {
+            timing.hand_off();
+        }
 
         let job: crate::pool::Job = Box::new(move |py| {
             crate::signals::HANDOFF_WAIT.record(handed.elapsed());

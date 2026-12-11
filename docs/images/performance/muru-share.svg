@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 360" width="520" height="360" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Muru's own time as a percentage of the response time">
+<rect width="520" height="360" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">Muru's own time as a percentage of the response time</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">At 50% of capacity. Log scale. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">WSGI</text>
+<rect x="85" y="61" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="100.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">ASGI</text>
+<line x1="62" x2="482" y1="300.0" y2="300.0" stroke="#e6e6e6"/>
+<text x="56.0" y="304.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0.1</text>
+<line x1="62" x2="482" y1="233.3" y2="233.3" stroke="#e6e6e6"/>
+<text x="56.0" y="237.3" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">1</text>
+<line x1="62" x2="482" y1="166.7" y2="166.7" stroke="#e6e6e6"/>
+<text x="56.0" y="170.7" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">10</text>
+<line x1="62" x2="482" y1="100.0" y2="100.0" stroke="#e6e6e6"/>
+<text x="56.0" y="104.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<text x="114.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">0</text>
+<text x="219.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1</text>
+<text x="324.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">5</text>
+<text x="429.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">20</text>
+<text x="272.0" y="334.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">handler CPU, ms</text>
+<polyline points="114.5,128.7 219.5,163.1 324.5,215.7 429.5,251.1" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.5" cy="128.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="114.5" y="118.7" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">37</text>
+<circle cx="219.5" cy="163.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="219.5" y="153.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">11</text>
+<circle cx="324.5" cy="215.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="324.5" y="233.7" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
+<circle cx="429.5" cy="251.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="429.5" y="269.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.54</text>
+<polyline points="114.5,130.1 219.5,171.9 324.5,212.8 429.5,247.9" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.5" cy="130.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="114.5" y="148.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">35</text>
+<circle cx="219.5" cy="171.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="219.5" y="189.9" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">8.4</text>
+<circle cx="324.5" cy="212.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="324.5" y="202.8" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
+<circle cx="429.5" cy="247.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="429.5" y="237.9" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.60</text>
+</svg>

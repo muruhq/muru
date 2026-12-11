@@ -2743,6 +2743,7 @@ mod tests {
             cpu_max: Some((150_000, 100_000)),
             cpus: Some(64),
             memory_max: Some(4 << 30),
+            cpu_stat: Default::default(),
         };
         let args = parse(&["app:application"]);
         let (run, mode, _) = prepare(&args, Some(&limits), |_| None).expect("prepares");
@@ -2779,6 +2780,7 @@ mod tests {
             cpu_max: None,
             cpus: None,
             memory_max: Some(1 << 30),
+            cpu_stat: Default::default(),
         };
         let args = parse(&["app:application"]);
         let (_, mode, _) = prepare(&args, Some(&limits), |_| None).expect("prepares");

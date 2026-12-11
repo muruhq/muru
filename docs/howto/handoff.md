@@ -5,7 +5,8 @@ path. When the choice belongs in code, a request that has reached one
 can be handed to the other in the same worker. A WSGI view takes a
 WebSocket this way: it hands the upgrade to an ASGI application, which
 accepts the socket on the worker's event loop, and the view's thread
-goes back to the pool.
+goes back to the pool. [WSGI vs ASGI](../wsgi-vs-asgi.md) says when
+this serves an application better than moving all of it to ASGI.
 
 The diagram follows such a request through one worker, and through the
 counts the edge keeps of what the worker is running:

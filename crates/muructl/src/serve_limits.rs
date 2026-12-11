@@ -43,6 +43,8 @@ pub struct Watch {
     host_rss: Option<u64>,
     spool: Option<Spool>,
     report: SharedReport,
+    /// The cgroup's `cpu.stat` over the last minute (issue 1295).
+    throttling: muru_controller::cgroup::Throttling,
 }
 
 impl Watch {
@@ -82,6 +84,7 @@ impl Watch {
             host_rss: None,
             spool,
             report,
+            throttling: muru_controller::cgroup::Throttling::default(),
         };
         watch.refresh(&[], &[], &[]);
         watch
@@ -150,6 +153,11 @@ impl Watch {
         let now = self.limits.again();
         let changes = now.changes(&self.limits);
 
+        // Issue 1295: the cgroup's CPU counters grow whether a limit
+        // changed or not, so what was just read of them is kept.
+
+        self.limits.cpu_stat = now.cpu_stat;
+
         if !changes.is_empty() {
             muru_common::muru_println!("container limits changed: {}", changes.join(", "));
             self.limits = now;
@@ -205,6 +213,10 @@ impl Watch {
             None => Action::Nothing,
         };
 
+        let throttled = self
+            .throttling
+            .record(std::time::Instant::now(), self.limits.cpu_stat);
+
         *self.report.lock().expect("limits report poisoned") = Some(guard::report(
             &self.limits,
             memory,
@@ -212,6 +224,7 @@ impl Watch {
             holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
+            throttled,
         ));
 
         action

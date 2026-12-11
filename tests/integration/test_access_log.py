@@ -6,8 +6,10 @@ import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -211,6 +213,237 @@ def test_file_destination_writes_json_lines(tmp_path: Path) -> None:
         assert record["version"] == "HTTP/1.1"
         assert record["total_ms"] >= record["app_ms"] >= 0
         assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", record["time"])
+    finally:
+        server.stop()
+
+
+PHASES = ["edge", "transit", "pickup", "gil", "prepare", "loop", "handler", "return", "body"]
+
+
+def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
+    """Issue 1290: each phase of the request and what its worker measured
+    it waiting for, on its JSON line, null where there is none."""
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--access-log-file", str(log)]
+    )
+
+    try:
+        assert server.get("/sleep?seconds=0.02").status == 200
+        assert server.get("/no-such-file.css").status == 404
+        deadline = time.monotonic() + 10
+
+        while len(log.read_text().splitlines()) < 2:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        slept, _missing = (json.loads(line) for line in log.read_text().splitlines())
+
+        # 20 ms of sleep is the handler's. A sleep may overrun on a busy
+        # machine, and any phase may take long there, so only the floor
+        # is held to.
+
+        assert slept["handler_ms"] >= 20, slept
+        assert slept["loop_ms"] is None, slept
+        assert slept["loop_held_ms"] is None, slept
+
+        for name in PHASES:
+            if name not in ("loop", "handler"):
+                assert slept[f"{name}_ms"] >= 0, (name, slept)
+
+        # The worker's phases are the application time of the line.
+
+        worker = sum(
+            slept[f"{name}_ms"] or 0
+            for name in ("transit", "pickup", "gil", "prepare", "handler", "return")
+        )
+        assert abs(worker - slept["app_ms"]) < 1, slept
+        assert slept["gc_pause_ms"] is not None, slept
+
+        # The start's wait for the GIL is the first of the request's
+        # waits for it, on an interpreter that has one.
+
+        if support.workers_have_a_gil():
+            assert slept["gil_waits"] >= 1, slept
+            assert slept["gil_wait_ms"] >= slept["gil_ms"], slept
+        else:
+            assert slept["gil_wait_ms"] is None and slept["gil_waits"] is None, slept
+    finally:
+        server.stop()
+
+
+def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> None:
+    """Issue 1290: a request behind another that runs Python without a
+    pause on an ASGI worker's event loop. Its compact line has delay=, its
+    Server-Timing has loop, and its JSON line has loop_ms."""
+
+    def behind_a_busy_loop(server: support.Server) -> support.Response:
+        assert server.get("/").status == 200
+        spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.6"))
+        spinning.start()
+        time.sleep(0.2)
+        waited = server.get("/")
+        spinning.join()
+        assert waited.status == 200
+        return waited
+
+    server = support.start("plain_asgi:application", workers=1)
+
+    try:
+        server.mark_log()
+        waited = behind_a_busy_loop(server)
+        timing = waited.header("server-timing")
+        assert timing is not None
+        found = re.search(r"\bloop;dur=([0-9.]+)", timing)
+        assert found is not None and float(found.group(1)) >= 50, timing
+        request_id = waited.header("x-request-id")
+        assert server.wait_for_log(f"id={request_id}")
+        line = next(line for line in server.log_since_mark().splitlines() if request_id in line)
+        found = re.search(r" delay=(\d+)ms ", line)
+        assert found is not None and int(found.group(1)) >= 50, line
+
+        # A request that hardly waited has a delay= on its line and a
+        # loop entry of a few milliseconds at the most, or none: a
+        # thread or a task can take a tenth of a millisecond to start
+        # on a busy machine.
+
+        quick = server.get("/")
+        found = re.search(r"\bloop;dur=([0-9.]+)", quick.header("server-timing") or "")
+        assert found is None or float(found.group(1)) < 20, quick.header("server-timing")
+        assert server.wait_for_log(f"id={quick.header('x-request-id')}")
+        line = next(
+            line
+            for line in server.log_since_mark().splitlines()
+            if str(quick.header("x-request-id")) in line
+        )
+        found = re.search(r" delay=([0-9.]+)ms ", line)
+        assert found is None or float(found.group(1)) < 20, line
+    finally:
+        server.stop()
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_asgi:application", workers=1, args=["--access-log-file", str(log)]
+    )
+
+    try:
+        waited = behind_a_busy_loop(server)
+        deadline = time.monotonic() + 10
+
+        while len(log.read_text().splitlines()) < 3:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        records = {
+            record["request_id"]: record for record in map(json.loads, log.read_text().splitlines())
+        }
+        record = records[waited.header("x-request-id")]
+        assert record["loop_ms"] >= 50, record
+        assert record["loop_held_ms"] >= record["loop_ms"], record
+    finally:
+        server.stop()
+
+
+def test_a_slow_client_is_timed_reading_its_request_and_taking_its_response(
+    tmp_path: Path,
+) -> None:
+    """Issue 1293: two stretches of a request are its client's. A head
+    sent in two writes 200 ms apart took that long to arrive, read_ms,
+    and a client that takes a large response slowly kept the edge from
+    sending it for most of that time, send_blocked_ms. Both are
+    histograms by group as well."""
+
+    log = tmp_path / "access.log"
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--access-log-file", str(log)]
+    )
+
+    def lines() -> list[dict[str, object]]:
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+    def line_of(target: str) -> dict[str, object]:
+        deadline = time.monotonic() + 10
+
+        while not any(line["target"] == target for line in lines()):
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        return next(line for line in lines() if line["target"] == target)
+
+    try:
+        # The head in two writes, 200 ms apart.
+
+        with socket.create_connection(("127.0.0.1", server.port), timeout=30) as client:
+            client.sendall(b"GET /info HTTP/1.1\r\nHost: localhost\r\n")
+            time.sleep(0.2)
+            client.sendall(b"Connection: close\r\n\r\n")
+            answer = b""
+
+            while chunk := client.recv(65536):
+                answer += chunk
+
+        assert answer.startswith(b"HTTP/1.1 200 "), answer[:100]
+        halved = line_of("/info")
+        assert isinstance(halved["read_ms"], float) and 200 <= halved["read_ms"] < 2000, halved
+
+        # A response of one piece is never held: there is nothing to say.
+
+        assert halved["send_blocked_ms"] is None, halved
+
+        # A response of several megabytes, taken a little at a time by a
+        # client with a small receive buffer.
+
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 * 1024)
+        client.settimeout(30)
+        client.connect(("127.0.0.1", server.port))
+
+        try:
+            client.sendall(
+                b"GET /large?mb=6 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            taken = 0
+            started = time.monotonic()
+
+            while chunk := client.recv(64 * 1024):
+                taken += len(chunk)
+                time.sleep(0.02)
+
+            took = time.monotonic() - started
+        finally:
+            client.close()
+
+        slow = line_of("/large?mb=6")
+        assert taken > slow["bytes"] >= 6 * 1024 * 1024, (taken, slow)
+        assert isinstance(slow["send_blocked_ms"], float), slow
+
+        # The edge is held only once the kernel's buffers for the
+        # connection are full, and Linux grows a loopback connection's
+        # to a few megabytes, so what is counted is the part of the
+        # response past them: a tenth of the client's time at least.
+
+        assert took * 1000 / 10 <= slow["send_blocked_ms"] <= took * 1000, (took, slow)
+        assert slow["send_blocked_ms"] <= slow["body_ms"], slow
+
+        # The request itself arrived at once.
+
+        assert isinstance(slow["read_ms"], float) and slow["read_ms"] < 100, slow
+
+        assert server.dashboard_port is not None
+        scrape = http.client.HTTPConnection("127.0.0.1", server.dashboard_port, timeout=30)
+
+        try:
+            scrape.request("GET", "/metrics")
+            text = scrape.getresponse().read().decode()
+        finally:
+            scrape.close()
+
+        labels = 'app="plain-wsgi",release="r1",group="default"'
+        read = re.search(rf"muru_request_read_seconds_count\{{{labels}\}} (\d+)\n", text)
+        assert read is not None and int(read.group(1)) >= 2, text
+        held = re.search(rf"muru_response_send_blocked_seconds_count\{{{labels}\}} (\d+)\n", text)
+        assert held is not None and held.group(1) == "1", text
     finally:
         server.stop()
 

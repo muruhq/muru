@@ -56,3 +56,23 @@ within seconds on macOS and corrupts the run that follows with connection
 errors. On macOS keep `--connections` at 32 or below and pass `--pause 15`
 so the TIME_WAIT sockets drain between servers; a run reports its success
 rate and error counts, and anything below 1.0 is not a valid measurement.
+
+## The documentation's figures
+
+`pages/` holds the measurements behind the Performance and WSGI vs ASGI
+pages of the documentation: the application (`pages_app.py`), the script
+that runs Muru, gunicorn, uvicorn and Granian through each scenario
+(`run.py`), and the script that draws the pages' charts and prints their
+tables from the results (`charts.py`). It runs on Linux only:
+
+    just vm-bench-pages --server-cpus 0-5 --load-cpus 6-7
+    uv run python bench/pages/charts.py bench/results/pages-<time>
+
+The first leaves its results in the VM, under `~/muru/bench/results/`; copy
+the directory to the host before drawing the charts.
+
+The results the pages were written from are kept in `pages/results/`, with
+the versions and the machine in its `manifest.json`, so the charts and
+tables can be redrawn without a run:
+
+    uv run python bench/pages/charts.py bench/pages/results

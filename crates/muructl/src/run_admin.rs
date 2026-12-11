@@ -414,6 +414,10 @@ pub struct RunProcesses {
     /// The groups' scaling under `muructl serve` (section 13.9), once it
     /// has started.
     pub scaling: std::sync::OnceLock<crate::serve_scaling::Shared>,
+    /// What reads the groups' signals for their diagnoses (issue 1297):
+    /// the scaling under serve, and in a development run the same with
+    /// every count fixed, which nothing acts on.
+    pub diagnosing: std::sync::OnceLock<crate::serve_scaling::Shared>,
     seen: Mutex<Seen>,
 }
 
@@ -452,6 +456,7 @@ impl RunProcesses {
             cpu: Arc::default(),
             limits,
             scaling: std::sync::OnceLock::new(),
+            diagnosing: std::sync::OnceLock::new(),
             seen: Mutex::default(),
         })
     }
@@ -496,6 +501,11 @@ impl RunProcesses {
             .expect("run processes poisoned")
             .status
             .clone()
+    }
+
+    /// The release the run serves now, as its metrics label it.
+    pub fn release(&self) -> String {
+        format!("r{}", self.release.load(Ordering::Relaxed))
     }
 
     /// What the workers last reported.
@@ -609,6 +619,11 @@ impl RunProcesses {
             started_unix_ms: self.started_unix_ms,
             limits: self.limits.lock().expect("limits report poisoned").clone(),
             state_dir: String::new(),
+            diagnoses: self
+                .diagnosing
+                .get()
+                .map(|scaling| scaling.lock().expect("scaling poisoned").diagnoses())
+                .unwrap_or_default(),
         };
 
         muru_controller::processes::snapshot(
@@ -970,13 +985,28 @@ pub fn set_swaps_waiting(app: &str, release: &str, waiting: BTreeMap<String, u32
         .collect();
 }
 
+/// What each release's workers last reported, for the signals they
+/// report of themselves (section 7.3).
+static WORKER_SIGNALS: Mutex<BTreeMap<(String, String), Vec<muru_controller::host::WorkerStatus>>> =
+    Mutex::new(BTreeMap::new());
+
 /// Note what a release's workers last reported of the modules they have
-/// loaded, in place of what the release's workers reported before.
+/// loaded and of themselves, in place of what the release's workers
+/// reported before.
 pub fn set_worker_modules(
     app: &str,
     release: &str,
     workers: &[muru_controller::host::WorkerStatus],
 ) {
+    // Issue 1296: what the workers say of themselves, which a run
+    // exports as the daemon does, for the release that runs now.
+
+    {
+        let mut signals = WORKER_SIGNALS.lock().expect("worker signals poisoned");
+        signals.retain(|(of_app, _), _| of_app != app);
+        signals.insert((app.to_owned(), release.to_owned()), workers.to_vec());
+    }
+
     let mut kept = WORKER_MODULES.lock().expect("worker modules poisoned");
     kept.retain(|(of_app, of_release, _, _), _| of_app != app || of_release != release);
 
@@ -1021,6 +1051,19 @@ fn load_samples() -> Vec<muru_edge::metrics::Sample> {
             *us,
             *load_us,
         ));
+    }
+
+    // Section 7.3: each worker's CPU time, waits for the GIL, event
+    // loop lateness and garbage collections.
+
+    for ((app, release), workers) in WORKER_SIGNALS
+        .lock()
+        .expect("worker signals poisoned")
+        .iter()
+    {
+        for worker in workers {
+            samples.extend(muru_controller::host::signal_samples(app, release, worker));
+        }
     }
 
     // Section 7.8: the swaps waiting their turn in each group.

@@ -5056,7 +5056,16 @@ fn limits_lines(limits: &pb::CgroupLimits) -> String {
         let quota = format!("{:.2}", limits.cpu_quota);
         let quota = quota.trim_end_matches('0').trim_end_matches('.');
         let noun = if quota == "1" { "CPU" } else { "CPUs" };
-        format!("{quota} {noun} from cpu.max")
+
+        let throttled = match limits.cpu_throttled_share {
+            Some(share) => format!(
+                ", throttled in {:.0}% of the last minute's periods",
+                share * 100.0
+            ),
+            None => String::new(),
+        };
+
+        format!("{quota} {noun} from cpu.max{throttled}")
     } else if limits.cpus > 0 {
         let noun = if limits.cpus == 1 { "CPU" } else { "CPUs" };
         format!(
@@ -8304,8 +8313,24 @@ fn print_scale_status(status: &pb::ScaleStatus) {
             .handoff_queue_wait_p95_ms
             .map(|wait| format!(", handoff wait p95 {}", p95(Some(wait))))
             .unwrap_or_default();
+
+        // Issue 1291: the wait for the event loop of the requests of a
+        // group that has one.
+
+        let on_the_loop = group
+            .loop_wait_p95_ms
+            .map(|wait| {
+                format!(
+                    ", loop wait p95 {}",
+                    muru_controller::scaling::describe_p95(
+                        wait,
+                        muru_controller::scaling::QUEUE_LARGEST_MS
+                    )
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "  workers: cpu {}, gc {}, gil wait p95 {}, loop lag p95 {}{handoff}",
+            "  workers: cpu {}, gc {}, gil wait p95 {}, loop lag p95 {}{on_the_loop}{handoff}",
             group
                 .worker_cpu
                 .map_or("-".to_owned(), muru_controller::scaling::describe_cpu),
@@ -15992,6 +16017,21 @@ fn format_access_line(line: &str, timed: bool) -> String {
             millis("queue_ms"),
             millis("app_ms")
         ));
+
+        // Issue 1290: the request's delay inside the worker, for a
+        // thread, the GIL and the event loop, as the edge's own line
+        // shows it.
+
+        let delayed = Duration::from_secs_f64(
+            (number("pickup_ms") + number("gil_ms") + number("loop_ms")).max(0.0) / 1000.0,
+        );
+
+        if delayed >= muru_edge::access::DELAY_SHOWN {
+            out.push_str(&format!(
+                " delay={}",
+                muru_edge::access::format_duration(delayed)
+            ));
+        }
     } else if number("queue_ms") > 0.0 {
         out.push_str(&format!(" queue={}", millis("queue_ms")));
     }
@@ -16368,6 +16408,25 @@ mod tests {
             "200 GET / 58B 20ms release=shop@r1 host=127.0.0.1 queue=0.0ms app=20ms \
              group=api worker=0 id=01ABC"
         );
+
+        // Issue 1290: a request that waited inside the worker says so,
+        // from a tenth of a millisecond.
+
+        let waited = plain.replace(
+            r#""total_ms":20.0"#,
+            r#""total_ms":20.0,"pickup_ms":0.040,"gil_ms":null,"loop_ms":6.2"#,
+        );
+        assert_eq!(
+            format_access_line(&waited, false),
+            "200 GET / 58B 20ms release=shop@r1 host=127.0.0.1 queue=0.0ms app=20ms delay=6.2ms \
+             group=api worker=0 id=01ABC"
+        );
+
+        let hardly = plain.replace(
+            r#""total_ms":20.0"#,
+            r#""total_ms":20.0,"pickup_ms":0.040,"gil_ms":0.002,"loop_ms":null"#,
+        );
+        assert!(!format_access_line(&hardly, false).contains("delay="));
     }
 
     #[test]
@@ -16590,6 +16649,7 @@ tls = { ca = "ca.pem" }
             last_replaced: "shop@r1 worker 0 (pid 52)".to_owned(),
             last_replaced_unix_ms: (7 * 3600 + 40 * 60 + 12) * 1000,
             instances_memory: 0,
+            ..pb::CgroupLimits::default()
         };
 
         assert_eq!(
@@ -16606,6 +16666,21 @@ tls = { ca = "ca.pem" }
         };
         assert!(
             limits_lines(&limits).contains("workers 296MB, instances 120MB, host 250MB"),
+            "{}",
+            limits_lines(&limits)
+        );
+
+        // Issue 1295: how often the quota stopped the cgroup, once
+        // there are two readings of cpu.stat to tell.
+
+        let limits = pb::CgroupLimits {
+            cpu_throttled_share: Some(0.32),
+            ..limits
+        };
+        assert!(
+            limits_lines(&limits).starts_with(
+                "cpu      2 CPUs from cpu.max, throttled in 32% of the last minute's periods\n"
+            ),
             "{}",
             limits_lines(&limits)
         );

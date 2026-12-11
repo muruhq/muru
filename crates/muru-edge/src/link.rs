@@ -624,6 +624,9 @@ pub struct LinkPool {
     /// edge has before any release, so a request refused for want of a
     /// worker is logged with the right reason.
     connected: bool,
+    /// Where the connections it opens to its workers are counted
+    /// (section 11.1), for a pool that is a named group's.
+    connects: Option<Arc<crate::metrics::ConnectTally>>,
 }
 
 /// One request's place in the queue for a slot, given back when it gets
@@ -659,6 +662,10 @@ pub(crate) struct Lease {
     /// The pool the connection came from, when it is not the one asked:
     /// a woken group's (section 7.4).
     pub(crate) woken: Option<Arc<LinkPool>>,
+    /// How long the request spent opening connections to get this one,
+    /// those that failed before it included; none for a connection that
+    /// was idle in the pool.
+    pub(crate) connect: Option<Duration>,
 }
 
 impl LinkPool {
@@ -671,6 +678,17 @@ impl LinkPool {
     /// unreachable rather than failing the pool: one stopped worker must
     /// not keep a snapshot from being applied for everything else.
     pub async fn connect(sockets: &[PathBuf], kept: &Kept) -> anyhow::Result<Self> {
+        Self::connect_counted(sockets, kept, None).await
+    }
+
+    /// As `connect`, for the pool of a group: the connections it opens,
+    /// these first ones and those its requests open later, are counted
+    /// in `connects` (section 11.1).
+    pub async fn connect_counted(
+        sockets: &[PathBuf],
+        kept: &Kept,
+        connects: Option<Arc<crate::metrics::ConnectTally>>,
+    ) -> anyhow::Result<Self> {
         let mut workers: Vec<Arc<WorkerSlots>> = Vec::with_capacity(sockets.len());
         let mut unreachable = Vec::new();
 
@@ -680,7 +698,7 @@ impl LinkPool {
                 continue;
             }
 
-            let (conn, hello) = match connect(path).await {
+            let (conn, hello) = match connect(path, connects.as_deref()).await {
                 Ok(connected) => connected,
                 Err(error) => {
                     unreachable.push(Unreachable {
@@ -710,6 +728,7 @@ impl LinkPool {
             grpc,
             wake: None,
             connected: true,
+            connects,
         })
     }
 
@@ -778,6 +797,7 @@ impl LinkPool {
             grpc: Vec::new(),
             wake: None,
             connected: false,
+            connects: None,
         }
     }
 
@@ -854,6 +874,7 @@ impl LinkPool {
             .filter(|_| self.workers.len() > 1)
             .into_iter()
             .collect();
+        let mut connecting: Option<Duration> = None;
 
         loop {
             let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
@@ -922,16 +943,22 @@ impl LinkPool {
 
             let conn = match idle {
                 Some(conn) => conn,
-                None => match connect(&worker.path).await {
-                    Ok((conn, _)) => conn,
-                    Err(error) if tried.len() + 1 < self.workers.len() => {
-                        tracing::debug!(%error, worker = best, "connecting to the worker failed; trying another");
-                        drop(permit);
-                        tried.push(best);
-                        continue;
+                None => {
+                    let began = Instant::now();
+                    let connected = connect(&worker.path, self.connects.as_deref()).await;
+                    connecting = Some(connecting.unwrap_or_default() + began.elapsed());
+
+                    match connected {
+                        Ok((conn, _)) => conn,
+                        Err(error) if tried.len() + 1 < self.workers.len() => {
+                            tracing::debug!(%error, worker = best, "connecting to the worker failed; trying another");
+                            drop(permit);
+                            tried.push(best);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
-                },
+                }
             };
 
             return Ok(Lease {
@@ -944,6 +971,7 @@ impl LinkPool {
                 websockets: worker.accepts_websockets(mount),
                 records: worker.records,
                 woken: None,
+                connect: connecting,
             });
         }
     }
@@ -1014,22 +1042,58 @@ fn sides(hello: &pb::Hello) -> (Option<Side>, Option<Side>, bool) {
     }
 }
 
-async fn connect(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
-    tokio::time::timeout(HELLO_TIMEOUT, handshake(path))
-        .await
-        .unwrap_or_else(|_| {
+/// Open a connection to the worker at `path` and trade HELLOs with it,
+/// within `HELLO_TIMEOUT`, counting how it went and how long it took in
+/// `connects` (section 11.1).
+async fn connect(
+    path: &PathBuf,
+    connects: Option<&crate::metrics::ConnectTally>,
+) -> io::Result<(Conn, pb::Hello)> {
+    connect_within(path, connects, HELLO_TIMEOUT).await
+}
+
+async fn connect_within(
+    path: &PathBuf,
+    connects: Option<&crate::metrics::ConnectTally>,
+    within: Duration,
+) -> io::Result<(Conn, pb::Hello)> {
+    use crate::metrics::ConnectOutcome;
+
+    let began = Instant::now();
+    let mut reached = false;
+    let answered = tokio::time::timeout(within, handshake(path, &mut reached)).await;
+
+    // A socket that could not be connected to is refused; one that was
+    // and then failed, as by closing or by answering something that is
+    // not a HELLO, is an error.
+
+    let (connected, outcome) = match answered {
+        Ok(Ok(connected)) => (Ok(connected), ConnectOutcome::Ok),
+        Ok(Err(error)) if reached => (Err(error), ConnectOutcome::Error),
+        Ok(Err(error)) => (Err(error), ConnectOutcome::Refused),
+        Err(_) => (
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the worker did not answer HELLO within {} s",
-                    HELLO_TIMEOUT.as_secs()
+                    within.as_secs()
                 ),
-            ))
-        })
+            )),
+            ConnectOutcome::Timeout,
+        ),
+    };
+
+    if let Some(connects) = connects {
+        connects.count(outcome, began.elapsed());
+    }
+
+    connected
 }
 
-async fn handshake(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
+/// `reached` is set once the socket is connected to.
+async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::Hello)> {
     let stream = UnixStream::connect(path).await?;
+    *reached = true;
 
     if let Err(error) = buffers::set_send_buffer(&stream) {
         tracing::warn!(%error, "the worker link kept the system's send buffer");
@@ -1041,6 +1105,7 @@ async fn handshake(path: &PathBuf) -> io::Result<(Conn, pb::Hello)> {
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
         holds: true,
+        totals: true,
         ..Default::default()
     };
     frame::write(&mut writer, kind::HELLO, 0, hello.encode_to_vec().into()).await?;
@@ -1416,6 +1481,11 @@ pub struct Context<'a> {
     /// When the client's request arrived: the request deadline bounds
     /// the whole redirect chain from here.
     pub arrived: Instant,
+    /// How long the client's request took to arrive, from its first
+    /// byte on the connection to its head being parsed (section 11.1),
+    /// where that is known: on HTTP/1.x, for a request read after the
+    /// response before it.
+    pub read: Option<Duration>,
     /// The target the client asked for, on a redirect hop, so the one
     /// access log entry for the chain names it.
     pub client_target: Option<String>,
@@ -1497,6 +1567,7 @@ impl<'a> Context<'a> {
             internal: Some(internal),
             rewritten: None,
             arrived: self.arrived,
+            read: self.read,
             client_target: Some(target),
             hops: self.hops.clone(),
             errors: errors::Chain::default(),
@@ -1671,6 +1742,13 @@ pub(crate) struct Recording {
     silent: bool,
     pub(crate) record: Record,
     started: Instant,
+    /// Where the request's time at the edge before its wait for a worker
+    /// is counted from (section 11.1): the client's request's arrival,
+    /// or for a request the edge made or sent on, when this hop began.
+    entered: Instant,
+    /// How far into the request its response head arrived, once it has,
+    /// from when the rest is the `body` phase.
+    head_at: Option<Duration>,
     /// Counted as in flight, and listed, until the recording is dropped
     /// (section 11.7).
     pub(crate) in_flight: crate::access::InFlight,
@@ -1753,6 +1831,9 @@ impl Recording {
             queue: Duration::ZERO,
             application: Duration::ZERO,
             total: Duration::ZERO,
+            phases: Default::default(),
+            waits: Default::default(),
+            client_times: Default::default(),
             redirects: context.hops.clone(),
             rewrites: context
                 .rewritten
@@ -1766,12 +1847,23 @@ impl Recording {
             connection_requests: context.connection_request,
         };
 
+        let started = Instant::now();
+        let first_hop = context.handler.is_none() && context.hops.is_empty();
+        let mut record = record;
+
+        // Section 11.1: the client's own request took this long to
+        // arrive; a request the edge made or sent on was not read.
+
+        record.client_times.read = context.read.filter(|_| first_hop);
+
         Self {
             log: Arc::clone(&context.access_log),
             silent: context.handler.is_some(),
             in_flight: context.access_log.begin(&record),
             record,
-            started: Instant::now(),
+            started,
+            entered: if first_hop { context.arrived } else { started },
+            head_at: None,
             received: Arc::clone(&context.received),
             noted: context.noted.clone(),
         }
@@ -1790,6 +1882,7 @@ impl Recording {
         import_wait: Duration,
     ) {
         self.record.application = application;
+        self.head_at = Some(self.started.elapsed());
 
         if let Some(noted) = &self.noted
             && !self.silent
@@ -1799,7 +1892,29 @@ impl Recording {
                 application,
                 imports,
                 import_wait,
+                pickup: self.record.phases.pickup,
+                gil: self.record.phases.gil,
+                event_loop: self.record.phases.event_loop,
             });
+        }
+    }
+
+    /// The request starts its wait for a worker slot at `queued`: its
+    /// time at the edge until then is the `edge` phase, taken the first
+    /// time, since a request sent again waits again.
+    fn queued(&mut self, queued: Instant) {
+        if self.record.phases.edge.is_none() {
+            self.record.phases.edge = Some(queued.saturating_duration_since(self.entered));
+        }
+    }
+
+    /// The request opened a connection to its worker, in `connect`,
+    /// rather than taking one kept idle: its `connect` phase, added up
+    /// when it is sent again. The time is within its queue time as well.
+    pub(crate) fn connected(&mut self, connect: Option<Duration>) {
+        if let Some(connect) = connect {
+            let phases = &mut self.record.phases;
+            phases.connect = Some(phases.connect.unwrap_or_default() + connect);
         }
     }
 
@@ -1841,6 +1956,9 @@ impl Recording {
         self.record.reason = reason.to_owned();
         self.record.bytes = bytes;
         self.record.total = self.started.elapsed();
+        self.record.phases.body = self
+            .head_at
+            .map(|head_at| self.record.total.saturating_sub(head_at));
         self.take_received();
 
         // Section 4.12: an error page sub-request counts in the metrics
@@ -2285,6 +2403,8 @@ async fn handle_inner(
         && let Some(incoming) = body.as_mut()
         && !incoming.is_end_stream()
     {
+        let receiving = Instant::now();
+
         let outcome = match context.spool.as_ref() {
             Some(spool) => {
                 crate::uploads::receive(
@@ -2305,6 +2425,13 @@ async fn handle_inner(
 
         match outcome {
             Ok(Some(upload)) => {
+                // Section 11.1: the body was read from the client before
+                // the request was sent anywhere, which is part of how
+                // long the request took to arrive.
+
+                let reading = receiving.elapsed();
+                recording.record.client_times.read =
+                    Some(recording.record.client_times.read.unwrap_or_default() + reading);
                 let length = upload.body.len() as u64;
                 set_content_length(&mut head, length);
                 head.content_length = Some(length);
@@ -2394,6 +2521,7 @@ async fn handle_inner(
     let (back, mut reader, response, upgrading, dispatched, held) = 'send: loop {
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
+            recording.queued(queued);
 
             let acquired = tokio::time::timeout(
                 queue_timeout,
@@ -2454,8 +2582,10 @@ async fn handle_inner(
                 websockets,
                 records,
                 woken,
+                connect,
             } = lease;
             head.borrowed = borrowed;
+            recording.connected(connect);
 
             if let Some(woken) = woken {
                 pool = woken;
@@ -2494,6 +2624,12 @@ async fn handle_inner(
                     Bytes::is_empty,
                 );
             let frame_flags = if end { flag::END } else { 0 };
+
+            // Section 5.3: the head says when it was written, by the
+            // clock the worker reads too, which is how the worker tells
+            // how long the head took to reach it.
+
+            head.dispatched_mono_ns = muru_proto::clock::monotonic_ns();
 
             // Section 5.7: stored uploads go with the request head, attached
             // to its first bytes.
@@ -2619,6 +2755,20 @@ async fn handle_inner(
 
             match next {
                 Ok(Some(next)) if next.kind == kind::CONTINUE => back.continue_request(),
+
+                // Section 5.3: what the request waited for, sent ahead
+                // of a head that ends the response with it.
+                Ok(Some(next)) if next.kind == kind::TOTALS => {
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        let totals = pb::End::decode(next.payload).unwrap_or_default();
+                        recording.record.waits.take(&totals);
+                    }
+                }
                 Ok(Some(next)) if next.kind == kind::HOLD => {
                     let hold = pb::Hold::decode(next.payload).unwrap_or_default();
                     deadline = held_deadline(deadline, &mut held, hold.held, Instant::now());
@@ -2673,6 +2823,16 @@ async fn handle_inner(
                     }
 
                     let end = pb::End::decode(next.payload).unwrap_or_default();
+
+                    if let Some(recording) = failing
+                        .recording
+                        .lock()
+                        .expect("recording poisoned")
+                        .as_mut()
+                    {
+                        recording.record.waits.take(&end);
+                    }
+
                     return failing.worker_failed(end);
                 }
                 Ok(Some(next)) if next.kind == kind::STOPPING => {
@@ -2766,6 +2926,7 @@ async fn handle_inner(
     let upgrade = upgrade.filter(|_| upgrading);
 
     let response_end = response.is_end();
+    let received_mono_ns = muru_proto::clock::monotonic_ns();
     let Ok(head) = pb::ResponseHead::decode(response.payload) else {
         back.give_reader(None);
         return failing.worker_crashed("The worker sent an invalid response head.");
@@ -2773,6 +2934,10 @@ async fn handle_inner(
     let mut recording = failing.recording.lock().expect("recording poisoned").take();
 
     if let Some(recording) = recording.as_mut() {
+        // Section 5.3: the head says where the worker's part of the
+        // request went, and when it was produced.
+
+        recording.record.phases.take_worker(&head, received_mono_ns);
         recording.head_arrived(
             dispatched.elapsed(),
             Duration::from_secs_f64(head.imports_ms.max(0.0) / 1000.0),
@@ -2991,6 +3156,8 @@ async fn handle_inner(
                 file: None,
                 piece: None,
                 settles,
+                handed: None,
+                blocked: None,
             },
             next_chunk,
         );
@@ -3268,6 +3435,9 @@ async fn drain_response(mut reader: Reader, back: &Arc<Return>, idle_timeout: Du
             // A response set aside for another is not waited for longer
             // because a debugger holds its request (section 5.5).
             Ok(Ok(Some(next))) if next.kind == kind::HOLD => {}
+
+            // Nor is anything made of what its request waited for.
+            Ok(Ok(Some(next))) if next.kind == kind::TOTALS => {}
             Ok(Ok(Some(next))) if carries_body(&next, &mut reader) && !next.is_end() => {}
             Ok(Ok(Some(next))) if next.kind == kind::BODY || next.kind == kind::END => {
                 back.give_reader(Some(reader));
@@ -3742,6 +3912,13 @@ struct BodyState {
     piece: Option<Piece>,
     /// The last chunk waits for the request body to settle, as on HTTP/1.
     settles: bool,
+    /// When the piece of the body last handed to hyper was handed over,
+    /// until hyper asks for the next (section 11.1).
+    handed: Option<Instant>,
+    /// How long hyper took, in all, to ask for the next piece after it
+    /// was handed one: the time the client held the response back. None
+    /// until it has asked after a piece.
+    blocked: Option<Duration>,
 }
 
 /// What is left of a large BODY frame being passed on in pieces.
@@ -3811,8 +3988,9 @@ impl BodyState {
     }
 
     fn record(&mut self) {
-        if let Some(recording) = self.recording.take() {
+        if let Some(mut recording) = self.recording.take() {
             let status = recording.record.status;
+            recording.record.client_times.send_blocked = self.blocked;
             recording.complete(status, "", self.bytes);
         }
     }
@@ -3871,7 +4049,22 @@ impl Drop for BodyState {
     }
 }
 
+/// The next piece of a response body for hyper, which asks for one once
+/// it has room for it: the time from handing it a piece to its asking
+/// for the next is time the client kept the edge from sending (section
+/// 11.1). hyper may drop a body after its last piece without asking
+/// again, so the wait to send the last piece is not always seen.
 async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
+    if let Some(handed) = state.handed.take() {
+        state.blocked = Some(state.blocked.unwrap_or_default() + handed.elapsed());
+    }
+
+    let (next, mut state) = read_chunk(state).await?;
+    state.handed = Some(Instant::now());
+    Some((next, state))
+}
+
+async fn read_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxError>, BodyState)> {
     loop {
         if let Some(range) = state.file.as_mut() {
             // The range's end is noticed with its last chunk, not on the
@@ -3988,6 +4181,17 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
                 state.held = pb::Hold::decode(next.payload).unwrap_or_default().held;
                 continue;
             }
+
+            // Section 5.3: what the request waited for, sent ahead of
+            // the frame whose END flag ends the response.
+            Ok(Some(next)) if next.kind == kind::TOTALS => {
+                if let Some(recording) = state.recording.as_mut() {
+                    let totals = pb::End::decode(next.payload).unwrap_or_default();
+                    recording.record.waits.take(&totals);
+                }
+
+                continue;
+            }
             Ok(Some(next)) if next.kind == kind::BODY => {
                 state.bytes += next.payload.len() as u64;
 
@@ -4022,6 +4226,11 @@ async fn next_chunk(mut state: BodyState) -> Option<(Result<Frame<Bytes>, BoxErr
             }
             Ok(Some(next)) if next.kind == kind::END => {
                 let end = pb::End::decode(next.payload).unwrap_or_default();
+
+                if let Some(recording) = state.recording.as_mut() {
+                    recording.record.waits.take(&end);
+                }
+
                 state.end().await;
 
                 if end.error.is_empty() {
@@ -4481,7 +4690,7 @@ mod tests {
 
     use tokio::sync::Semaphore;
 
-    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier};
+    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier, connect_within};
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -4992,5 +5201,118 @@ mod tests {
         long.wrote(&bytes::Bytes::from_static(b"over"));
         long.stop(None, true);
         assert!(long.take().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_opened_for_a_request_is_counted_and_timed_and_an_idle_one_is_not() {
+        use crate::metrics::{ConnectOutcome, ConnectTally};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-0.sock");
+        let accepted = fake_worker(&path);
+        let connects = Arc::new(ConnectTally::default());
+        let pool = LinkPool::connect_counted(
+            std::slice::from_ref(&path),
+            &Kept::default(),
+            Some(Arc::clone(&connects)),
+        )
+        .await
+        .unwrap();
+
+        // The pool's first connection, which no request opened.
+
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 1);
+
+        // It is idle in the pool: the first request takes it, and opens
+        // none.
+
+        let first = pool.acquire("").await.unwrap();
+        assert_eq!(first.connect, None);
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 1);
+
+        // The second finds none idle and opens one, which is its own
+        // connect time and one more counted.
+
+        let second = pool.acquire("").await.unwrap();
+        assert!(
+            second
+                .connect
+                .is_some_and(|connect| connect > std::time::Duration::ZERO),
+            "{:?}",
+            second.connect
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        for failed in [
+            ConnectOutcome::Refused,
+            ConnectOutcome::Timeout,
+            ConnectOutcome::Error,
+        ] {
+            assert_eq!(connects.counted(failed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_not_opened_is_counted_by_how_it_failed() {
+        use crate::metrics::{ConnectOutcome, ConnectTally};
+
+        let dir = tempfile::tempdir().unwrap();
+        let connects = ConnectTally::default();
+        let within = std::time::Duration::from_millis(200);
+
+        // Nothing listens on the socket: refused.
+
+        let gone = dir.path().join("gone.sock");
+        assert!(
+            connect_within(&gone, Some(&connects), within)
+                .await
+                .is_err()
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
+
+        // A worker that takes the connection and says nothing, as one
+        // whose link runtime is not running: no HELLO in time.
+
+        let silent = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&silent).unwrap();
+
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let error = connect_within(&silent, Some(&connects), within)
+            .await
+            .err()
+            .expect("no HELLO came");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(connects.counted(ConnectOutcome::Timeout), 1);
+
+        // A worker that takes the connection and closes it: an error.
+
+        let closing = dir.path().join("closing.sock");
+        let listener = UnixListener::bind(&closing).unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+
+        assert!(
+            connect_within(&closing, Some(&connects), within)
+                .await
+                .is_err()
+        );
+        assert_eq!(connects.counted(ConnectOutcome::Error), 1);
+
+        // None of them connected, so none is timed.
+
+        assert_eq!(connects.counted(ConnectOutcome::Ok), 0);
+        assert_eq!(connects.counted(ConnectOutcome::Refused), 1);
     }
 }

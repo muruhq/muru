@@ -42,6 +42,7 @@ pub mod endpoints;
 pub mod errors;
 pub mod grpc;
 pub mod headers;
+pub mod health;
 pub mod hints;
 pub mod ja4;
 pub mod link;
@@ -52,6 +53,7 @@ pub mod paths;
 pub mod preview;
 pub mod proxy;
 pub mod ratelimit;
+pub mod reading;
 pub mod recorder;
 pub mod requests;
 pub mod rewrite;
@@ -1332,6 +1334,11 @@ impl Edge {
             }
         });
 
+        // Issue 1292: the edge's own heartbeat, on the runtime that runs
+        // the requests.
+
+        let heartbeat = tokio::spawn(health::HEALTH.beat());
+
         let unix_index = self.listeners.len();
         let mut accepting: Vec<futures::future::BoxFuture<'static, anyhow::Result<()>>> = self
             .listeners
@@ -1358,6 +1365,7 @@ impl Edge {
 
         let served = futures::future::try_join_all(accepting).await.map(|_| ());
         sampler.abort();
+        heartbeat.abort();
         served
     }
 }
@@ -1731,7 +1739,20 @@ async fn serve<I>(
     // for (below) before it closes the connection.
 
     let (first_request, mut first_request_seen) = tokio::sync::watch::channel(false);
+
+    // Section 11.1: when each request's first byte arrived, which hyper
+    // does not say, noted as the connection is read.
+
+    let mark = Arc::new(reading::Mark::new());
+    let io = reading::Marked::new(io, Arc::clone(&mark));
     let service = service_fn(move |request: http::Request<Incoming>| {
+        // The head has just been parsed. A connection of HTTP/1.x reads
+        // one request at a time, so the bytes it began with are this
+        // request's; HTTP/2's reads are shared by its requests.
+
+        let read = mark
+            .take()
+            .filter(|_| request.version() < http::Version::HTTP_2);
         let shared = Arc::clone(&shared);
         let tls = tls.clone();
         let listener = listener.clone();
@@ -2102,6 +2123,7 @@ async fn serve<I>(
                     internal: internal.clone(),
                     rewritten: rewrites.clone(),
                     arrived,
+                    read,
                     client_target: (!hops.is_empty() || rewrites.is_some())
                         .then(|| client_target.clone()),
                     hops: hops.clone(),

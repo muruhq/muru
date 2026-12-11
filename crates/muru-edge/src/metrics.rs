@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use muru_proto::edge::v1 as pb;
 
-use crate::access::Record;
+use crate::access::{ClientTimes, Phases, Record, Waits};
 use crate::routing::Routing;
 
 /// One sample: a metric name, its labels in order, and its value.
@@ -117,6 +117,41 @@ pub const FAMILIES: &[Family] = &[
         help: "Time a request spent waiting for a worker (queue), in the application, and in total.",
     },
     Family {
+        name: "muru_request_phase_seconds",
+        kind: Kind::Histogram,
+        help: "Where a request's time went, phase by phase from the edge to the application and back, its wait for a worker (queue) included, with buckets from 1 microsecond.",
+    },
+    Family {
+        name: "muru_request_gil_wait_seconds",
+        kind: Kind::Histogram,
+        help: "How long each request waited for the GIL at the points its worker hands it to Python: as a thread picks it up, and for ASGI at each wake of its task. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
+    },
+    Family {
+        name: "muru_request_gc_pause_seconds",
+        kind: Kind::Histogram,
+        help: "The time of the garbage collections that ran in the worker while each request was in flight, with buckets from 1 microsecond.",
+    },
+    Family {
+        name: "muru_request_loop_held_seconds",
+        kind: Kind::Histogram,
+        help: "How long each ASGI request waited for its worker's event loop to run its task, at its start and at each wake, with buckets from 1 microsecond.",
+    },
+    Family {
+        name: "muru_request_wait_seconds",
+        kind: Kind::Histogram,
+        help: "How long each request a worker served waited in all: for a worker (queue), for a thread, for the GIL and for the event loop, with buckets from 1 microsecond.",
+    },
+    Family {
+        name: "muru_request_read_seconds",
+        kind: Kind::Histogram,
+        help: "How long requests took to arrive: from the first byte on the connection to the head being parsed, and an upload being received.",
+    },
+    Family {
+        name: "muru_response_send_blocked_seconds",
+        kind: Kind::Histogram,
+        help: "How long, over a response, the edge held the next piece of its body before the client took it.",
+    },
+    Family {
         name: "muru_request_bytes_total",
         kind: Kind::Counter,
         help: "Body bytes received from clients, by application, release and listener; a WebSocket's count when it closes.",
@@ -125,6 +160,16 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_response_bytes_total",
         kind: Kind::Counter,
         help: "Body bytes sent to clients, by application, release and listener; a WebSocket's count when it closes.",
+    },
+    Family {
+        name: "muru_link_connects_total",
+        kind: Kind::Counter,
+        help: "Connections the edge opened to workers, by group and outcome: ok, refused, timeout or error.",
+    },
+    Family {
+        name: "muru_link_connect_seconds",
+        kind: Kind::Histogram,
+        help: "How long opening a connection to a worker took, to its HELLO, for those that connected.",
     },
     Family {
         name: "muru_request_retries_total",
@@ -195,6 +240,16 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_slots_total",
         kind: Kind::Gauge,
         help: "Worker slots across the workers, by side: threads, or the event loop's concurrency.",
+    },
+    Family {
+        name: "muru_edge_loop_lag_seconds",
+        kind: Kind::Histogram,
+        help: "How much later than due the edge's heartbeat, a task on its runtime that wakes every 100 ms, woke.",
+    },
+    Family {
+        name: "muru_edge_cpu_seconds_total",
+        kind: Kind::Counter,
+        help: "The CPU time, user and system, of the process the edge runs in.",
     },
     Family {
         name: "muru_capacity_utilisation",
@@ -290,6 +345,16 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_loop_lag_seconds",
         kind: Kind::Histogram,
         help: "How much later than due a worker's event loop heartbeat ran, as it last reported.",
+    },
+    Family {
+        name: "muru_worker_loop_waiting",
+        kind: Kind::Gauge,
+        help: "Requests a worker has scheduled on its event loop whose tasks had not started, as it last reported.",
+    },
+    Family {
+        name: "muru_worker_loop_waiting_max",
+        kind: Kind::Gauge,
+        help: "The most requests a worker had waiting for its event loop between its last two reports.",
     },
     Family {
         name: "muru_gc_collections_total",
@@ -437,6 +502,26 @@ pub const FAMILIES: &[Family] = &[
         help: "The CPU quota of the cgroup the instance runs in, in CPUs, where it has one.",
     },
     Family {
+        name: "muru_cgroup_cpu_usage_seconds_total",
+        kind: Kind::Counter,
+        help: "The CPU time the cgroup the instance runs in has used.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_periods_total",
+        kind: Kind::Counter,
+        help: "The enforcement periods of the cgroup's CPU quota that have passed, where it has one.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_throttled_periods_total",
+        kind: Kind::Counter,
+        help: "The periods in which the cgroup used its whole CPU quota and was stopped.",
+    },
+    Family {
+        name: "muru_cgroup_cpu_throttled_seconds_total",
+        kind: Kind::Counter,
+        help: "How long the cgroup's CPU quota has stopped it for.",
+    },
+    Family {
         name: "muru_budget_memory_bytes",
         kind: Kind::Gauge,
         help: "The memory limit of the node's budget, where it has one.",
@@ -461,6 +546,61 @@ pub const LIVE_WORKER_SLOTS: &str = "live_worker_slots";
 /// The histogram buckets in seconds, each with the `le` label it is
 /// written with; the +Inf bucket is implied.
 const BUCKETS: [(f64, &str); 13] = [
+    (0.001, "0.001"),
+    (0.0025, "0.0025"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+];
+
+/// The buckets of the histograms of a request's phases, in seconds, with
+/// their `le` labels: those of `BUCKETS` with six below a millisecond
+/// before them, since the time the edge and the link take of a request
+/// is tens of microseconds.
+const FINE_BUCKETS: [(f64, &str); 19] = [
+    (0.00001, "0.00001"),
+    (0.000025, "0.000025"),
+    (0.00005, "0.00005"),
+    (0.0001, "0.0001"),
+    (0.00025, "0.00025"),
+    (0.0005, "0.0005"),
+    (0.001, "0.001"),
+    (0.0025, "0.0025"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+];
+
+/// The buckets of the histograms of a request's phases and of what it
+/// waited for, in seconds, with their `le` labels: those of
+/// `FINE_BUCKETS` with two below them, since most requests of a worker
+/// that is not held up wait a few microseconds or none, and a bucket
+/// from 10 microseconds would say nothing of them.
+const FINEST_BUCKETS: [(f64, &str); 21] = [
+    (0.000001, "0.000001"),
+    (0.000005, "0.000005"),
+    (0.00001, "0.00001"),
+    (0.000025, "0.000025"),
+    (0.00005, "0.00005"),
+    (0.0001, "0.0001"),
+    (0.00025, "0.00025"),
+    (0.0005, "0.0005"),
     (0.001, "0.001"),
     (0.0025, "0.0025"),
     (0.005, "0.005"),
@@ -643,10 +783,121 @@ struct Durations {
     total: Histogram,
 }
 
+/// A group's histograms of its requests' phases (section 11.1), one for
+/// each name of `Phases::NAMES`, in that order.
+#[derive(Debug, Clone)]
+struct PhaseTimes([Histogram; Phases::NAMES.len()]);
+
+impl Default for PhaseTimes {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Histogram::with(&FINEST_BUCKETS)))
+    }
+}
+
+/// A group's histograms of what the requests its workers served waited
+/// before them (section 11.1): for a worker, which is the `queue` phase
+/// of the phase family in its buckets, and in all.
+#[derive(Debug, Clone)]
+struct Waited {
+    queue: Histogram,
+    all: Histogram,
+}
+
+impl Default for Waited {
+    fn default() -> Self {
+        Self {
+            queue: Histogram::with(&FINEST_BUCKETS),
+            all: Histogram::with(&FINEST_BUCKETS),
+        }
+    }
+}
+
+impl PhaseTimes {
+    fn observe(&mut self, phases: &Phases) {
+        for (histogram, (_, time)) in self.0.iter_mut().zip(phases.named()) {
+            if let Some(time) = time {
+                histogram.observe(time);
+            }
+        }
+    }
+}
+
+/// A group's histograms of what its requests waited for where their
+/// worker measures a wait (section 5.3).
+#[derive(Debug, Clone)]
+struct WaitTimes {
+    gil_wait: Histogram,
+    gc_pause: Histogram,
+    loop_held: Histogram,
+}
+
+impl Default for WaitTimes {
+    fn default() -> Self {
+        Self {
+            gil_wait: Histogram::with(&FINEST_BUCKETS),
+            gc_pause: Histogram::with(&FINEST_BUCKETS),
+            loop_held: Histogram::with(&FINEST_BUCKETS),
+        }
+    }
+}
+
+impl WaitTimes {
+    fn observe(&mut self, waits: &Waits) {
+        for (histogram, wait) in [
+            (&mut self.gil_wait, waits.gil_wait),
+            (&mut self.gc_pause, waits.gc_pause),
+            (&mut self.loop_held, waits.loop_held),
+        ] {
+            if let Some(wait) = wait {
+                histogram.observe(wait);
+            }
+        }
+    }
+}
+
+/// A group's histograms of the stretches of its requests that were
+/// their clients' (section 11.1).
+#[derive(Debug, Clone)]
+struct ClientSeconds {
+    read: Histogram,
+    send_blocked: Histogram,
+}
+
+impl Default for ClientSeconds {
+    fn default() -> Self {
+        Self {
+            read: Histogram::with(&FINE_BUCKETS),
+            send_blocked: Histogram::with(&FINE_BUCKETS),
+        }
+    }
+}
+
+impl ClientSeconds {
+    fn observe(&mut self, times: &ClientTimes) {
+        for (histogram, time) in [
+            (&mut self.read, times.read),
+            (&mut self.send_blocked, times.send_blocked),
+        ] {
+            if let Some(time) = time {
+                histogram.observe(time);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     requests: BTreeMap<RequestKey, u64>,
     durations: BTreeMap<DurationKey, Durations>,
+    /// Where the requests' time went, by group.
+    phases: BTreeMap<DurationKey, PhaseTimes>,
+    /// What the requests waited for, by group.
+    waits: BTreeMap<DurationKey, WaitTimes>,
+    /// What the requests a worker served waited before it and in all,
+    /// by group.
+    waited: BTreeMap<DurationKey, Waited>,
+    /// The stretches that were the clients', by group.
+    clients: BTreeMap<DurationKey, ClientSeconds>,
     /// Requests sent to a second worker (section 4.8), by group.
     retries: BTreeMap<DurationKey, u64>,
     in_flight: BTreeMap<ReleaseKey, i64>,
@@ -774,6 +1025,36 @@ impl Metrics {
             worker.1.observe(record.total);
         }
 
+        if record.phases != Phases::default() {
+            inner
+                .phases
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.phases);
+        }
+
+        if record.waits != Waits::default() {
+            inner
+                .waits
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.waits);
+        }
+
+        if record.client_times != ClientTimes::default() {
+            inner
+                .clients
+                .entry(by_group.clone())
+                .or_default()
+                .observe(&record.client_times);
+        }
+
+        if record.worker.is_some() {
+            let waited = inner.waited.entry(by_group.clone()).or_default();
+            waited.queue.observe(record.queue);
+            waited.all.observe(record.waited());
+        }
+
         let durations = inner.durations.entry(by_group).or_default();
         durations.total.observe(record.total);
 
@@ -887,6 +1168,68 @@ impl Metrics {
                 let mut labels = key.labels();
                 labels.push(("phase".to_owned(), phase.to_owned()));
                 histogram.samples("muru_request_duration_seconds", &labels, &mut samples);
+            }
+        }
+
+        for (key, phases) in &inner.phases {
+            for (phase, histogram) in Phases::NAMES.iter().zip(&phases.0) {
+                // A phase no request of the group has had, as the event
+                // loop's for a WSGI group, has no series.
+
+                if histogram.count == 0 {
+                    continue;
+                }
+
+                let mut labels = key.labels();
+                labels.push(("phase".to_owned(), (*phase).to_owned()));
+                histogram.samples("muru_request_phase_seconds", &labels, &mut samples);
+            }
+        }
+
+        // The wait for a worker is a phase of this family too, in its
+        // buckets, as well as of the older one in its own.
+
+        for (key, waited) in &inner.waited {
+            let mut labels = key.labels();
+            labels.push(("phase".to_owned(), "queue".to_owned()));
+            waited
+                .queue
+                .samples("muru_request_phase_seconds", &labels, &mut samples);
+        }
+
+        for (key, waits) in &inner.waits {
+            for (name, histogram) in [
+                ("muru_request_gil_wait_seconds", &waits.gil_wait),
+                ("muru_request_gc_pause_seconds", &waits.gc_pause),
+                ("muru_request_loop_held_seconds", &waits.loop_held),
+            ] {
+                // A wait none of the group's requests could have, as the
+                // GIL's on a build without one, has no series.
+
+                if histogram.count > 0 {
+                    histogram.samples(name, &key.labels(), &mut samples);
+                }
+            }
+        }
+
+        for (key, waited) in &inner.waited {
+            waited
+                .all
+                .samples("muru_request_wait_seconds", &key.labels(), &mut samples);
+        }
+
+        for (key, clients) in &inner.clients {
+            for (name, histogram) in [
+                ("muru_request_read_seconds", &clients.read),
+                ("muru_response_send_blocked_seconds", &clients.send_blocked),
+            ] {
+                // A group none of whose requests had the time measured
+                // has no series: one served only over HTTP/2, or whose
+                // responses each went in one piece.
+
+                if histogram.count > 0 {
+                    histogram.samples(name, &key.labels(), &mut samples);
+                }
             }
         }
 
@@ -1106,6 +1449,145 @@ fn release_key(app: &str, release: &str) -> ReleaseKey {
     }
 }
 
+/// How opening a connection to a worker went (section 11.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectOutcome {
+    /// Connected, and the worker answered HELLO.
+    Ok,
+    /// The socket could not be connected to.
+    Refused,
+    /// No HELLO within the time allowed.
+    Timeout,
+    /// Connected, and then anything else: the worker closed, or
+    /// answered something that is not a HELLO.
+    Error,
+}
+
+impl ConnectOutcome {
+    /// Every outcome with the value of its `outcome` label, in the
+    /// order the series are written.
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::Ok, "ok"),
+        (Self::Refused, "refused"),
+        (Self::Timeout, "timeout"),
+        (Self::Error, "error"),
+    ];
+}
+
+/// The connections the edge has opened to one group's workers: how
+/// each went, and how long those that connected took.
+#[derive(Debug)]
+pub struct ConnectTally {
+    outcomes: [AtomicU64; ConnectOutcome::ALL.len()],
+    times: Mutex<Histogram>,
+}
+
+impl Default for ConnectTally {
+    fn default() -> Self {
+        Self {
+            outcomes: Default::default(),
+            times: Mutex::new(Histogram::with(&FINE_BUCKETS)),
+        }
+    }
+}
+
+impl ConnectTally {
+    /// Count a connection that went as `outcome` after `took`, which
+    /// is observed for one that connected.
+    pub fn count(&self, outcome: ConnectOutcome, took: Duration) {
+        let index = ConnectOutcome::ALL
+            .iter()
+            .position(|(known, _)| *known == outcome)
+            .expect("every outcome is listed");
+
+        self.outcomes[index].fetch_add(1, Ordering::Relaxed);
+
+        if outcome == ConnectOutcome::Ok {
+            self.times
+                .lock()
+                .expect("connect times poisoned")
+                .observe(took);
+        }
+    }
+
+    /// How many connections went as `outcome`.
+    pub fn counted(&self, outcome: ConnectOutcome) -> u64 {
+        ConnectOutcome::ALL
+            .iter()
+            .position(|(known, _)| *known == outcome)
+            .map_or(0, |index| self.outcomes[index].load(Ordering::Relaxed))
+    }
+
+    /// `muru_link_connects_total` for each outcome there has been, and
+    /// `muru_link_connect_seconds` once a connection has been opened.
+    fn samples(&self, labels: &[(String, String)], into: &mut Vec<Sample>) {
+        for (index, (_, outcome)) in ConnectOutcome::ALL.iter().enumerate() {
+            let count = self.outcomes[index].load(Ordering::Relaxed);
+
+            if count > 0 {
+                let mut with_outcome = labels.to_vec();
+                with_outcome.push(("outcome".to_owned(), (*outcome).to_owned()));
+                into.push(Sample {
+                    name: "muru_link_connects_total".to_owned(),
+                    labels: with_outcome,
+                    value: count as f64,
+                });
+            }
+        }
+
+        let times = self.times.lock().expect("connect times poisoned");
+
+        if times.count > 0 {
+            times.samples("muru_link_connect_seconds", labels, into);
+        }
+    }
+}
+
+/// Section 11.1: the connections the edge opens to its workers, by
+/// group. A pool is made again with every routing table, and its
+/// workers come and go, so the counts are kept here, where they only
+/// grow. One edge runs in a process, so one record serves.
+pub static CONNECTS: Connects = Connects {
+    groups: Mutex::new(BTreeMap::new()),
+};
+
+/// Each group's tally of the connections opened to its workers.
+pub struct Connects {
+    groups: Mutex<BTreeMap<GroupKey, Arc<ConnectTally>>>,
+}
+
+impl Connects {
+    /// The tally of a group, made the first time it is asked for.
+    pub fn tally(&self, app: &str, release: &str, group: &str) -> Arc<ConnectTally> {
+        let key = (app.to_owned(), release.to_owned(), group.to_owned());
+        Arc::clone(
+            self.groups
+                .lock()
+                .expect("connects poisoned")
+                .entry(key)
+                .or_default(),
+        )
+    }
+
+    /// `muru_link_connects_total` and `muru_link_connect_seconds` for
+    /// every group a connection has been opened for.
+    pub fn samples(&self) -> Vec<Sample> {
+        let groups = self.groups.lock().expect("connects poisoned");
+        let mut samples = Vec::new();
+
+        for ((app, release, group), tally) in groups.iter() {
+            let labels = [
+                ("app".to_owned(), app.clone()),
+                ("release".to_owned(), release.clone()),
+                ("group".to_owned(), group.clone()),
+            ];
+            tally.samples(&labels, &mut samples);
+        }
+
+        samples
+    }
+}
+
 /// How many seconds of samples `muru_capacity_utilisation` averages.
 const UTILISATION_WINDOW: usize = 30;
 
@@ -1211,6 +1693,8 @@ impl Utilisation {
 /// and queue depth per group, and the snapshot version.
 pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     let mut samples = UTILISATION.samples();
+    samples.extend(crate::health::HEALTH.samples());
+    samples.extend(CONNECTS.samples());
 
     for pools in routing.app_pools() {
         let (app, release) = pools.labels();
@@ -1544,6 +2028,9 @@ mod tests {
             queue: Duration::from_millis(1),
             application: Duration::from_millis(total_ms / 2),
             total: Duration::from_millis(total_ms),
+            phases: Default::default(),
+            waits: Default::default(),
+            client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),
@@ -1552,6 +2039,264 @@ mod tests {
             connection: String::new(),
             connection_requests: 1,
         }
+    }
+
+    #[test]
+    fn a_requests_phases_are_observed_in_buckets_from_a_microsecond() {
+        let metrics = Metrics::default();
+        let mut served = record(200, "", Some(0), 60);
+        served.phases = Phases {
+            edge: Some(Duration::from_micros(8)),
+            connect: None,
+            transit: Some(Duration::from_micros(20)),
+            pickup: Some(Duration::from_micros(40)),
+            gil: Some(Duration::ZERO),
+            prepare: Some(Duration::from_micros(15)),
+            event_loop: None,
+            handler: Some(Duration::from_millis(50)),
+            returning: Some(Duration::from_micros(30)),
+            body: Some(Duration::from_micros(200)),
+        };
+        served.queue = Duration::from_millis(2);
+        metrics.observe(&served);
+
+        // A response the edge made has no phases, and adds no series.
+
+        metrics.observe(&record(404, "not_found", None, 1));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        assert!(
+            text.contains("# TYPE muru_request_phase_seconds histogram\n"),
+            "{text}"
+        );
+
+        for (phase, le, count) in [
+            ("edge", "0.000005", 0),
+            ("edge", "0.00001", 1),
+            ("gil", "0.000001", 1),
+            ("queue", "0.000001", 0),
+            ("queue", "0.0025", 1),
+            ("transit", "0.00001", 0),
+            ("transit", "0.000025", 1),
+            ("pickup", "0.00005", 1),
+            ("handler", "0.025", 0),
+            ("handler", "0.05", 1),
+            ("return", "0.00005", 1),
+            ("body", "0.00025", 1),
+        ] {
+            let line = format!(
+                "muru_request_phase_seconds_bucket{{{labels},phase=\"{phase}\",le=\"{le}\"}} {count}\n"
+            );
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // A WSGI request has no wait for an event loop: no series.
+
+        assert!(!text.contains("phase=\"loop\""), "{text}");
+        assert!(
+            text.contains(&format!(
+                "muru_request_phase_seconds_count{{{labels},phase=\"handler\"}} 1\n"
+            )),
+            "{text}"
+        );
+
+        // The wait for a worker is a phase of this family as well, for
+        // the request a worker served alone.
+
+        assert!(
+            text.contains(&format!(
+                "muru_request_phase_seconds_count{{{labels},phase=\"queue\"}} 1\n"
+            )),
+            "{text}"
+        );
+
+        // The three phases of the older family are as they were.
+
+        assert!(
+            text.contains(&format!(
+                "muru_request_duration_seconds_bucket{{{labels},phase=\"queue\",le=\"0.0025\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("muru_request_duration_seconds_bucket{app=\"shop\",release=\"r1\",group=\"default\",phase=\"queue\",le=\"0.000001\"}"),
+            "{text}"
+        );
+
+        assert!(
+            text.contains(&format!(
+                "muru_request_duration_seconds_count{{{labels},phase=\"total\"}} 2\n"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_connections_opened_to_a_groups_workers_are_counted_by_outcome_and_timed() {
+        let connects = Connects {
+            groups: Mutex::new(BTreeMap::new()),
+        };
+        let api = connects.tally("shop", "r1", "api");
+
+        // A group that has opened none has no series.
+
+        assert_eq!(connects.samples(), []);
+
+        api.count(ConnectOutcome::Ok, Duration::from_micros(80));
+        api.count(ConnectOutcome::Ok, Duration::from_micros(300));
+        api.count(ConnectOutcome::Timeout, Duration::from_secs(5));
+
+        // The same tally is given for the group again, so a pool made
+        // again goes on counting where the last left off.
+
+        connects
+            .tally("shop", "r1", "api")
+            .count(ConnectOutcome::Refused, Duration::from_micros(40));
+
+        let text = render(&connects.samples());
+        let labels = r#"app="shop",release="r1",group="api""#;
+
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"ok\"}} 2\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"refused\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "muru_link_connects_total{{{labels},outcome=\"timeout\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("outcome=\"error\""), "{text}");
+
+        // Only those that connected are timed, in the fine buckets.
+
+        assert!(
+            text.contains(&format!(
+                "muru_link_connect_seconds_bucket{{{labels},le=\"0.0001\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("muru_link_connect_seconds_count{{{labels}}} 2\n")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_a_request_waited_for_is_observed_where_its_worker_said() {
+        let metrics = Metrics::default();
+        let mut waited = record(200, "", Some(0), 20);
+        waited.waits = Waits {
+            gil_wait: Some(Duration::from_millis(3)),
+            gil_waits: Some(2),
+            gc_pause: Some(Duration::ZERO),
+            loop_held: None,
+        };
+        metrics.observe(&waited);
+        metrics.observe(&record(200, "", Some(0), 20));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_gil_wait_seconds_bucket{{{labels},le=\"0.0025\"}} 0\n"),
+            format!("muru_request_gil_wait_seconds_bucket{{{labels},le=\"0.005\"}} 1\n"),
+            format!("muru_request_gil_wait_seconds_count{{{labels}}} 1\n"),
+            format!("muru_request_gc_pause_seconds_bucket{{{labels},le=\"0.00001\"}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // No request of the group waited for an event loop.
+
+        assert!(!text.contains("muru_request_loop_held_seconds_"), "{text}");
+    }
+
+    /// What a request waited in all: for a worker, for a thread, and
+    /// for the GIL and the event loop as its worker totalled them where
+    /// it said, the phases of those names otherwise. A request that
+    /// waited for nothing is observed as zero, and one the edge
+    /// answered is not observed.
+    #[test]
+    fn what_a_request_waited_in_all_is_observed_for_each_a_worker_served() {
+        let metrics = Metrics::default();
+        let mut waited = record(200, "", Some(0), 60);
+        waited.queue = Duration::from_millis(2);
+        waited.phases.pickup = Some(Duration::from_micros(500));
+        waited.phases.gil = Some(Duration::from_millis(1));
+        waited.phases.event_loop = Some(Duration::from_millis(4));
+        waited.waits.gil_wait = Some(Duration::from_millis(3));
+        assert_eq!(waited.waited(), Duration::from_micros(9_500));
+        metrics.observe(&waited);
+
+        let mut quick = record(200, "", Some(0), 1);
+        quick.queue = Duration::ZERO;
+        assert_eq!(quick.waited(), Duration::ZERO);
+        metrics.observe(&quick);
+        metrics.observe(&record(404, "not_found", None, 1));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            "# TYPE muru_request_wait_seconds histogram\n".to_owned(),
+            format!("muru_request_wait_seconds_bucket{{{labels},le=\"0.000001\"}} 1\n"),
+            format!("muru_request_wait_seconds_bucket{{{labels},le=\"0.005\"}} 1\n"),
+            format!("muru_request_wait_seconds_bucket{{{labels},le=\"0.01\"}} 2\n"),
+            format!("muru_request_wait_seconds_count{{{labels}}} 2\n"),
+            format!("muru_request_wait_seconds_sum{{{labels}}} 0.0095\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+    }
+
+    /// Issue 1293: the time a request took to arrive and the time its
+    /// client held the response back, each observed where it was
+    /// measured.
+    #[test]
+    fn the_stretches_that_were_the_clients_are_observed_where_measured() {
+        let metrics = Metrics::default();
+        let mut slow = record(200, "", Some(0), 20);
+        slow.client_times = ClientTimes {
+            read: Some(Duration::from_millis(210)),
+            send_blocked: None,
+        };
+        metrics.observe(&slow);
+        metrics.observe(&record(200, "", Some(0), 20));
+
+        let text = render(&metrics.samples());
+        let labels = "app=\"shop\",release=\"r1\",group=\"default\"";
+
+        for line in [
+            format!("muru_request_read_seconds_bucket{{{labels},le=\"0.1\"}} 0\n"),
+            format!("muru_request_read_seconds_bucket{{{labels},le=\"0.25\"}} 1\n"),
+            format!("muru_request_read_seconds_count{{{labels}}} 1\n"),
+        ] {
+            assert!(text.contains(&line), "{line} not in {text}");
+        }
+
+        // No response of the group went out in more than one piece.
+
+        assert!(
+            !text.contains("muru_response_send_blocked_seconds_"),
+            "{text}"
+        );
+
+        slow.client_times.send_blocked = Some(Duration::from_secs(3));
+        metrics.observe(&slow);
+        let text = render(&metrics.samples());
+        let line = format!("muru_response_send_blocked_seconds_bucket{{{labels},le=\"5\"}} 1\n");
+        assert!(text.contains(&line), "{line} not in {text}");
     }
 
     #[test]

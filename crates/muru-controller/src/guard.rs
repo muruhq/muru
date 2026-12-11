@@ -539,6 +539,7 @@ pub fn report(
     holders: u64,
     hosts: u64,
     guard: Option<&Guard>,
+    throttled: Option<f64>,
 ) -> muru_proto::admin::v1::CgroupLimits {
     let (state, note) = guard.map_or(("", String::new()), Guard::state);
     let last = guard.and_then(Guard::last);
@@ -564,6 +565,11 @@ pub fn report(
         guard_note: note,
         last_replaced: last.map(|last| last.worker.clone()).unwrap_or_default(),
         last_replaced_unix_ms: last.map_or(0, |last| last.at_unix_ms),
+        cpu_periods: limits.cpu_stat.periods,
+        cpu_throttled_periods: limits.cpu_stat.throttled_periods,
+        cpu_throttled_us: limits.cpu_stat.throttled_us,
+        cpu_usage_us: limits.cpu_stat.usage_us,
+        cpu_throttled_share: throttled,
     }
 }
 
@@ -1201,6 +1207,7 @@ mod tests {
             cpu_max,
             cpus: None,
             memory_max,
+            cpu_stat: Default::default(),
         }
     }
 

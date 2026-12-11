@@ -17,7 +17,7 @@ The edge talks to each worker over a private link: a Unix socket the worker list
 
 - **One request per connection.** A connection carries one request at a time, from its REQUEST frame to the end of its response, and is then idle and ready for the next. There is no multiplexing, so there is no head-of-line blocking between requests and no flow control to build: a slow consumer in one direction stalls only that connection, and the socket's own buffering is the credit.
 
-- **Persistent, pooled.** The edge keeps a pool of connections per worker. A connection is opened when a request needs one and none is idle, kept open afterwards, and may be closed after an idle timeout. The two directions are independent tasks on both sides, so a response can start before the request body has been sent, and the request body keeps flowing while the response streams back.
+- **Persistent, pooled.** The edge keeps a pool of connections per worker. A connection is opened when a request needs one and none is idle, kept open afterwards, and may be closed after an idle timeout. The two directions are independent tasks on both sides, so a response can start before the request body has been sent, and the request body keeps flowing while the response streams back. Each connection opened is counted by how it went and timed, and the time is the `connect` phase of the request that opened it (section 11.1, issue 1294).
 
 - **Bounded by what the worker declares.** The worker's HELLO states how many requests it runs at once on threads (its slots) and how many it holds on its event loop (its async slots). The edge keeps a count for each side and never has more requests in flight at a worker than those bounds, and queues beyond them per worker group with queue_timeout (section 4.5). The worker enforces the same bounds by refusing extra connections. The slots are the threads of its shared pool, declared when anything the worker serves runs on them, and the async slots its event loop's concurrency, declared when it has a loop. The side that runs a request counts it ([ADR 0048](../adr/0048-a-request-counts-against-the-side-that-runs-it.md)): a request counts against its mount's own slots when the mount has them, else against the side its mount runs on, the threads for a WSGI application and the event loop for an ASGI or gRPC one, whichever the default mount is. worker_type names the default mount's side and HELLO names each named mount's. The edge chooses the worker with the most places free on the count the request will take. A DETACH frame moves a request between the two counts when it is handed from one side to the other, taking its place on the other side even when that count is full, after which that side's next free place goes to it (section 6.14).
 
@@ -49,6 +49,7 @@ Every frame is a six byte header followed by its payload: a 32 bit little-endian
 | DETACH | 12 | worker to edge | Detach | The request moved from an application thread to the event loop, or back, so the edge counts it against async slots or slots accordingly (section 6.14) |
 | RECORD | 13 | worker to edge | WorkerRecord | The worker's part of a development run's request record, after the response's end, sent only when the request head asked for it (section 11.7) |
 | STOPPING | 14 | worker to edge | empty | The worker is stopping and takes no more requests on the connection, which it closes. A request the edge wrote on it that has had no frame of a response was not started (section 5.3) |
+| TOTALS | 16 | worker to edge | End | What the worker measured the request waiting for, before the frame whose END flag ends the response; a response that ends with an END frame carries the same fields there (section 5.3). Sent only to an edge whose HELLO says `totals` |
 | HOLD | 15 | worker to edge | Hold | A debugger holds the request at a breakpoint, or has let it go: the edge stops the request deadline's clock, and after the response head the response idle timeout's, while it is held (section 5.5). Sent only to an edge whose HELLO says `holds` |
 
 Flags: END (0x01) on the last frame of a direction; TEXT (0x02) on a text MESSAGE; MORE (0x04) on a MESSAGE frame of a WebSocket that is a piece of a message and not its last (issue 1171): a message larger than 4 MiB crosses the link as frames of that size with MORE and a last one without it, the TEXT flag on each, since a frame's payload is bounded at 16 MiB and a message may be larger. The receiver puts the pieces together before anything sees the message. A gRPC message is always one frame.
@@ -57,17 +58,17 @@ The messages, with the exact definitions in proto/muru/worker/v1/worker.proto:
 
 - **Hello:** protocol_version, worker_type (wsgi or asgi: the side the default mount runs on), slots (0 when nothing the worker serves runs on its shared threads), async_slots (0 without an event loop), websockets (the mounts that accept websocket scopes: ASGI mounts and WSGI mounts with handoff = 'asgi'), files, max_message_size, and the gRPC methods the worker's mounts registered, each with its mount and whether its requests and responses stream (section 6.13), and every named mount, each with the side it runs on and, when it has slots of its own, its reserved slots and the most requests it runs at once (section 6.7), and for an ASGI mount the threads its handoffs to WSGI run on (section 6.14). A mount the worker does not name is counted against the default mount's side. The edge sends only its version.
 
-- **RequestHead:** protocol version, request id, method, scheme, raw path and query as bytes, ordered raw header pairs, resolved client, server and original proxy peers, TLS details, mount, script name, route, release, deadline, content length when declared, whether the body was buffered, the body size limit in effect, the internal redirect context, host captures, upload references, the precheck flag, the client's HTTP version, the scope (http, websocket or grpc), and whether the request borrowed a thread of the shared pool for a mount with threads of its own (section 6.7).
+- **RequestHead:** protocol version, request id, method, scheme, raw path and query as bytes, ordered raw header pairs, resolved client, server and original proxy peers, TLS details, mount, script name, route, release, deadline, content length when declared, whether the body was buffered, the body size limit in effect, the internal redirect context, host captures, upload references, the precheck flag, the client's HTTP version, the scope (http, websocket or grpc), and whether the request borrowed a thread of the shared pool for a mount with threads of its own (section 6.7), and dispatched_mono_ns, the edge's reading of the monotonic clock as it writes the head (section 5.3).
 
-- **ResponseHead:** status, ordered headers, flush policy override.
+- **ResponseHead:** status, ordered headers, flush policy override, and where the worker's part of the request went before the head (section 5.3): transit_us, pickup_us, gil_us, prepare_us, loop_us and handler_us, each a stretch in microseconds and absent when it did not happen, and head_sent_mono_ns, the worker's reading of the monotonic clock when the application produced the head.
 
-- **End:** trailers, and an error string when the body is incomplete. In place of a response head: the Appendix C.3 reason (app_error) and a detail string, the traceback, which the edge shows only in development mode.
+- **End:** trailers, an error string when the body is incomplete, and what the worker measured the request waiting for (section 5.3): gil_wait_us and gil_waits, gc_pause_us and loop_held_us, each absent where it does not apply. In place of a response head: the Appendix C.3 reason (app_error) and a detail string, the traceback, which the edge shows only in development mode.
 
 - **Abort:** a reason, for logs.
 
 - **WorkerRecord:** the worker's part of a development run's request record (section 11.7): the thread, the times from taking the request to start_response, the first and last body bytes and the application's end, the body's bytes and source, whether the edge sent a file, the outcome, the exception and its traceback, and the request's log records. Hello's `records` says the worker sends it, and RequestHead's `record` asks for it.
 
-- **Close:** a WebSocket close code (1000 when the application gave none) and reason. **FileHint:** offset and length within the attached descriptor; the END flag on the frame ends the body with the range, otherwise body frames follow it. **Detach:** the side the request moved to, threads or the event loop. **Hold:** whether a debugger holds the request now or has let it go; Hello's `holds`, which the edge sets, says it takes the frame.
+- **Close:** a WebSocket close code (1000 when the application gave none) and reason. **FileHint:** offset and length within the attached descriptor; the END flag on the frame ends the body with the range, otherwise body frames follow it. **Detach:** the side the request moved to, threads or the event loop. **Hold:** whether a debugger holds the request now or has let it go; Hello's `holds`, which the edge sets, says it takes the frame, as its `totals` says it takes TOTALS.
 
 Phase 0 implements HELLO, REQUEST, BODY, RESPONSE, END and ABORT. The others are reserved so that kind numbers are fixed now.
 
@@ -95,6 +96,61 @@ sequenceDiagram
 ```
 
 A connection is idle again when both directions have ended: the request direction with END, the END flag or ABORT, and the response direction with END or the END flag, followed by a RECORD frame when the request head asked for one (section 11.7). The edge reads that frame before it returns the connection to the pool, waiting up to 10 s for it, since with a declared Content-Length the body can end before the application's close() returns; a connection whose RECORD does not come is closed. Either side closing the connection abandons the request on it; the edge answers the client with 502 if no response head has been sent, and the worker stops the application's iteration.
+
+- **Every response head says where the worker's part of the request went (issue 1288, ADR 0138).** The edge's `application` time runs from the request head being written to the response head being read, so it holds the two crossings of the link and the waits inside the worker as well as the application. The worker takes one reading of the monotonic clock at each step it already handles, keeps them in atomics on the request (`Timing`, crates/muru-py/src/timing.rs), and reports the stretches between them on the response head, for every request and not only a recorded one. The edge adds the stretches it times itself and exports each as a phase of muru_request_phase_seconds (section 11.1).
+
+  | Phase | From | To | Measured by |
+  | --- | --- | --- | --- |
+  | edge | the request arriving, or for a sub-request or a later hop of an internal redirect, the hop beginning | the edge starting to wait for a slot, the first time | edge |
+  | transit | the edge writing the request head (dispatched_mono_ns) | the worker having decoded it (`Shared::request_started`) | worker, from the edge's reading |
+  | pickup | the worker having decoded the head | a thread starting the request: the WSGI pool's thread taking the job, or the blocking thread starting `asgi::start` | worker |
+  | gil | that thread starting | the thread holding the GIL | worker |
+  | prepare | holding the GIL | the application being called (WSGI), or `call_soon_threadsafe` being called (ASGI) | worker |
+  | loop | `call_soon_threadsafe` | `_serve` first running on the loop, which calls the channel's `running()`; ASGI only | worker |
+  | handler | the application being called | the application producing the head: for WSGI where PEP 3333 has the head go, at the first output or the iterable's end (`StartResponse::ensure_head_sent`), for ASGI the `http.response.start` message (`Channel::enqueue`) | worker |
+  | return | the head being produced (head_sent_mono_ns) | the edge having read the RESPONSE frame | edge, from the worker's reading |
+  | body | the edge having the response head | the request's total ending | edge |
+
+  The stretches are contiguous, so transit through return add up to `application`, short of the microsecond each is truncated to and the edge's encoding of the head. The handler ends on the application's thread, not when the link's task takes the head off its channel, and return starts at the same reading, so the task's wake is in return, which is Muru's own. Both processes read `clock_gettime(CLOCK_MONOTONIC)` (`muru_proto::clock`), since `std::time::Instant` cannot be sent between processes; a difference that is negative or longer than a minute says the readings were not of one clock, as for a worker in a time namespace of its own, and transit or return is then left out. A request handed across (section 6.14) keeps the marks of the interface it started on, and its handler runs until whichever side produces the head. A head the worker did not produce from an application's, as a gRPC call's, carries no stretches; an END in place of a head (the application failed first) carries none either.
+
+  ```mermaid
+  sequenceDiagram
+    participant C as Client
+    participant E as Edge
+    participant W as Worker link runtime
+    participant T as Worker thread
+    participant L as Event loop (ASGI)
+    participant A as Application
+    C->>E: request head
+    Note over E: edge: route, choose release, group and worker
+    Note over E: queue: wait for a worker slot
+    rect rgba(127, 127, 127, 0.15)
+      Note over E,A: application phase of muru_request_duration_seconds
+      E->>W: REQUEST, with dispatched_mono_ns
+      Note over E,W: transit
+      W->>T: hand the request to a thread
+      Note over W,T: pickup
+      Note over T: gil
+      Note over T: prepare
+      alt WSGI
+        T->>A: call the application
+      else ASGI
+        T->>L: call_soon_threadsafe
+        Note over L: loop
+        L->>A: call the application
+      end
+      Note over A: handler
+      A->>W: response head
+      W->>E: RESPONSE, with the stretches and head_sent_mono_ns
+      Note over W,E: return
+    end
+    E->>C: response head
+    A->>E: BODY frames, then END
+    Note over E,A: body
+    E->>C: rest of the body
+  ```
+
+- **Every response's end says what the request waited for (issue 1289, ADR 0139).** The stretches on the head end at the head, and a request goes on waiting after it. The request's `Timing` also sums, in atomics, what the worker measures on its behalf up to its end, and the worker reports the totals with the last frame of the response: gil_wait_us and gil_waits, the request's waits for the GIL where the worker hands the interpreter back to application code, which is as a thread takes it (the gil stretch) and each time the event loop is woken for it, absent on a build without a GIL; gc_pause_us, the time of the collections that ran in the worker between the request head being decoded and the response's end (section 11.1); and loop_held_us, for a request that ran on the event loop, its waits for the loop to run its task: the loop stretch, and from each wake the worker schedules with `call_soon_threadsafe`, for a `receive()` that was waiting or a `send()` that waited for room, to the loop running it, which the resolver is told with the wake's reading of the clock. A wait for the GIL that the interpreter imposes in the middle of the application's own bytecode is not the worker's to see. The GIL figures are therefore a sign of contention and not the time lost to it: a WSGI request is handed the interpreter once, so its gil_wait_us is its gil stretch. A response that ends with an END frame carries the totals in it. Most end with the END flag on a RESPONSE, BODY or FILE frame, which has no room for them, so the worker writes a TOTALS frame, an End message with the totals alone, immediately before that frame and in the same write where the frame is small; before, not after, because the edge completes the request's record as it reads the frame that ends the response. An END in place of a head carries them too. The edge reads TOTALS wherever it reads a response, takes the totals into the request's record and exports each as a histogram (section 11.1), and ignores the frame on a response it drains. The worker sends none of this to an edge whose HELLO does not say `totals`, to which the frame would be one out of place. The totals stop at the response's last frame: what a WSGI application's close() waits for after a response of declared length is not in them.
 
 - **A worker that stops says so (issue 986, ADR 0089).** A worker told to stop takes no more requests. On each link connection it writes STOPPING and closes: at once on one with no request, and after the response, and the RECORD frame where one was asked for, on one that has a request. The edge keeps connections to a worker idle between requests and does not read them while they are idle, so it may write a request to one in the moment the worker stops; it then reads STOPPING where the response head would be, which says the request was not started, where a connection that only closed says nothing of how far the request got. The worker decides by one flag (`Shared::stop_link`): a connection waits for a request's first bytes or the flag, the flag first, and looks at the flag again once it has counted itself busy with the request, so the worker either waits for that request as one in flight or the connection answers STOPPING. A request no thread would take, the pools having closed, is answered STOPPING too. The worker keeps its runtime up to half a second at the end, within its stop budget, while a connection has still to write the frame. What the edge does with it is in section 4.8. An edge from before the frame takes it as a worker that failed, as it took the closed connection.
 

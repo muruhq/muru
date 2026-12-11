@@ -537,8 +537,12 @@ pub enum Command {
     },
     /// The processes the daemon supervises (section 13.10).
     Processes {
-        /// Answered with them, the daemon first.
-        done: oneshot::Sender<Vec<crate::processes::Known>>,
+        /// Answered with them, the daemon first, and with what holds
+        /// each running group back.
+        done: oneshot::Sender<(
+            Vec<crate::processes::Known>,
+            Vec<muru_proto::admin::v1::GroupDiagnosis>,
+        )>,
     },
     /// The node's metrics as the Prometheus text exposition.
     Metrics {
@@ -1200,7 +1204,7 @@ pub async fn processes(
 ) -> Option<muru_proto::admin::v1::Processes> {
     let (done, answer) = oneshot::channel();
     commands.send(Command::Processes { done }).await.ok()?;
-    let known = answer.await.ok()?;
+    let (known, diagnoses) = answer.await.ok()?;
 
     let header = crate::processes::Header {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1208,6 +1212,7 @@ pub async fn processes(
         started_unix_ms: info.started_unix_ms,
         limits: info.cgroup_limits.lock().expect("limits poisoned").clone(),
         state_dir: crate::registry::home_shortened(&info.locations.state.path),
+        diagnoses,
     };
 
     Some(
@@ -2483,6 +2488,8 @@ struct Daemon {
     cgroup: Option<crate::cgroup::Limits>,
     guard: crate::guard::Guard,
     guard_checked: Option<(Instant, Duration)>,
+    /// The cgroup's `cpu.stat` over the last minute (issue 1295).
+    throttling: crate::cgroup::Throttling,
     /// When the managed server instances and the services were last
     /// measured (issues 996 and 1008).
     supervised_measured: Option<Instant>,
@@ -2625,6 +2632,9 @@ struct Daemon {
     history: Arc<muru_dashboard::History>,
     /// Turns the edge's counters into those points.
     sampler: muru_dashboard::Sampler,
+    /// The last minute's requests by worker group, for the dashboard's
+    /// latency table.
+    latency: crate::dashboard::GroupLatency,
     running: HashMap<(String, String), Running>,
     /// Section 9.3: the counters each running rollout's current step
     /// started from, by application.
@@ -3278,6 +3288,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         budget_checked: BTreeSet::new(),
         history,
         sampler: muru_dashboard::Sampler::default(),
+        latency: crate::dashboard::GroupLatency::default(),
         running: HashMap::new(),
         rollout_runs: HashMap::new(),
         worker_faults: HashMap::new(),
@@ -3305,6 +3316,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         cgroup: crate::cgroup::Limits::read(),
         guard: crate::guard::Guard::default(),
         guard_checked: None,
+        throttling: crate::cgroup::Throttling::default(),
         supervised_measured: None,
     };
 
@@ -4823,7 +4835,17 @@ impl Daemon {
                 .map(|pool| pool.busy.saturating_sub(pool.websockets) as usize)
                 .sum(),
             websockets: websockets.open as usize,
-        };
+            ..Summary::default()
+        }
+        .with_breakdown(
+            self.history.breakdown(),
+            self.info
+                .cgroup_limits
+                .lock()
+                .expect("limits poisoned")
+                .as_ref()
+                .and_then(|limits| limits.cpu_throttled_share),
+        );
 
         let mut apps = Vec::new();
         let mut maintenance: HashMap<String, (u64, String)> = self
@@ -5146,6 +5168,26 @@ impl Daemon {
                 total: format_duration(Duration::from_micros(record.total_us)),
                 queue: format_duration(Duration::from_micros(record.queue_us)),
                 application: format_duration(Duration::from_micros(record.application_us)),
+                bar: muru_dashboard::phasebar::bar(&muru_dashboard::phasebar::Times {
+                    total: Duration::from_micros(record.total_us),
+                    queue: Duration::from_micros(record.queue_us),
+                    application: Duration::from_micros(record.application_us),
+                    phases: [
+                        record.edge_us,
+                        record.transit_us,
+                        record.pickup_us,
+                        record.gil_us,
+                        record.prepare_us,
+                        record.loop_us,
+                        record.handler_us,
+                        record.return_us,
+                        record.body_us,
+                    ]
+                    .map(|micros| micros.map(Duration::from_micros)),
+                    gil_wait: record.gil_wait_us.map(Duration::from_micros),
+                    gc_pause: record.gc_pause_us.map(Duration::from_micros),
+                    loop_held: record.loop_held_us.map(Duration::from_micros),
+                }),
                 worker: if record.worker < 0 {
                     "-".to_owned()
                 } else {
@@ -5215,6 +5257,7 @@ impl Daemon {
                 .metrics
                 .map(|address| format!("http://{address}/metrics")),
             summary,
+            latency: self.latency.rows(),
             apps,
             hosts,
             routes,
@@ -7155,14 +7198,6 @@ impl Daemon {
                     ("worker", index.as_str()),
                 ];
 
-                if let Some(cpu_ms) = worker.cpu_ms {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_cpu_seconds_total",
-                        &labels,
-                        cpu_ms as f64 / 1000.0,
-                    ));
-                }
-
                 samples.push(muru_edge::metrics::Sample::new(
                     "muru_worker_requests_total",
                     &labels,
@@ -7199,64 +7234,11 @@ impl Daemon {
                     ));
                 }
 
-                // Section 7.3: the worker's own signals, as histograms
-                // once it has observed anything.
+                // Section 7.3: the worker's own signals, its CPU time, its
+                // histograms once it has observed anything and its
+                // garbage collections.
 
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_gil_wait_seconds",
-                    &labels,
-                    &worker.gil_wait,
-                    worker.gil_wait_us,
-                ));
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_loop_lag_seconds",
-                    &labels,
-                    &worker.loop_lag,
-                    worker.loop_lag_us,
-                ));
-                samples.extend(muru_edge::metrics::signal_histogram(
-                    "muru_handoff_queue_wait_seconds",
-                    &labels,
-                    &worker.handoff_wait,
-                    worker.handoff_wait_us,
-                ));
-
-                // Section 11.1: its garbage collections, by generation.
-
-                for generation in &worker.gc {
-                    let labels = [
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", worker.group.as_str()),
-                        ("worker", index.as_str()),
-                        ("generation", generation.generation.as_str()),
-                    ];
-
-                    for (name, value) in [
-                        ("muru_gc_collections_total", generation.collections as f64),
-                        ("muru_gc_seconds_total", generation.nanos as f64 / 1e9),
-                        (
-                            "muru_gc_collected_objects_total",
-                            generation.collected as f64,
-                        ),
-                    ] {
-                        samples.push(muru_edge::metrics::Sample::new(name, &labels, value));
-                    }
-
-                    for (requests, counts, sum_us) in [
-                        ("none", &generation.idle, generation.idle_us),
-                        ("in_flight", &generation.busy_pauses, generation.busy_us),
-                    ] {
-                        let mut with_requests = labels.to_vec();
-                        with_requests.push(("requests", requests));
-                        samples.extend(muru_edge::metrics::signal_histogram(
-                            "muru_gc_pause_seconds",
-                            &with_requests,
-                            counts,
-                            sum_us,
-                        ));
-                    }
-                }
+                samples.extend(crate::host::signal_samples(app, id, worker));
 
                 for (measure, bytes) in [
                     ("rss", worker.rss),
@@ -9477,7 +9459,7 @@ impl Daemon {
                 let _ = done.send(self.dashboard_data().await);
             }
             Command::Processes { done } => {
-                let _ = done.send(self.processes());
+                let _ = done.send((self.processes(), self.diagnoses()));
             }
             Command::HostAttached { app, id, control } => {
                 if let Some(running) = self.running.get_mut(&(app, id)) {
@@ -15689,6 +15671,8 @@ impl Daemon {
             None => crate::guard::Action::Nothing,
         };
 
+        let throttled = self.throttling.record(now, read.cpu_stat);
+
         *self.info.cgroup_limits.lock().expect("limits poisoned") = Some(crate::guard::report(
             &read,
             memory,
@@ -15696,6 +15680,7 @@ impl Daemon {
             holders.iter().map(|holder| holder.size).sum(),
             hosts,
             Some(&self.guard),
+            throttled,
         ));
 
         match action {
@@ -17106,6 +17091,7 @@ impl Daemon {
                 workers,
                 memory_replacements,
                 swaps_waiting,
+                measured,
                 ..
             } => {
                 if let Some(running) = self.running.get_mut(&key) {
@@ -17115,6 +17101,17 @@ impl Daemon {
 
                     let now = Instant::now();
 
+                    // Issue 1295: how much the CPU quota stopped the
+                    // daemon's cgroup, which the workers are in.
+
+                    let throttled = self
+                        .info
+                        .cgroup_limits
+                        .lock()
+                        .expect("limits poisoned")
+                        .as_ref()
+                        .and_then(|limits| limits.cpu_throttled_share);
+
                     match &running.signals_from {
                         None => running.signals_from = Some((now, workers.clone())),
                         Some((at, _)) if now.saturating_duration_since(*at) < SIGNAL_WINDOW => {}
@@ -17122,13 +17119,14 @@ impl Daemon {
                             let elapsed = now.saturating_duration_since(*at);
 
                             for group in &mut running.scalers {
-                                let signals = crate::scaling::WorkerSignals::between(
+                                let mut signals = crate::scaling::WorkerSignals::between(
                                     before,
                                     &workers,
                                     &group.name,
                                     elapsed,
                                     group.threads,
                                 );
+                                signals.throttled_share = throttled;
                                 let near = group.memory_limit.is_some_and(|(measure, limit)| {
                                     workers
                                         .iter()
@@ -17150,9 +17148,11 @@ impl Daemon {
                     }
 
                     // Section 7.4: the host is measured when its workers
-                    // are, for the node's memory budget.
+                    // are, for the node's memory budget, and not with
+                    // each status that tells their last measurement
+                    // again (issue 1303).
 
-                    if workers.iter().any(|worker| worker.pss.is_some()) {
+                    if measured && workers.iter().any(|worker| worker.pss.is_some()) {
                         running.host_pss = running
                             .backend
                             .host()
@@ -17546,6 +17546,8 @@ impl Daemon {
             self.history.record(point);
         }
 
+        self.latency.observe(Instant::now(), samples);
+
         // Section 13.10: the live figures, from the same samples and what
         // each release's workers last reported.
 
@@ -17555,6 +17557,29 @@ impl Daemon {
             .map(|((app, id), running)| (app.clone(), id.clone(), running.status.clone()))
             .collect();
         self.info.process_figures.observe(samples, &reports);
+    }
+
+    /// What holds each running group back, for the process view (issue
+    /// 1297): the groups something does, by app, release and group.
+    fn diagnoses(&self) -> Vec<muru_proto::admin::v1::GroupDiagnosis> {
+        let mut diagnoses: Vec<_> = self
+            .running
+            .iter()
+            .flat_map(|((app, id), running)| {
+                running.scalers.iter().filter_map(move |group| {
+                    crate::processes::group_diagnosis(
+                        app,
+                        id,
+                        &group.name,
+                        &group.scaler.diagnosis(),
+                    )
+                })
+            })
+            .collect();
+
+        diagnoses
+            .sort_by(|a, b| (&a.app, &a.release, &a.group).cmp(&(&b.app, &b.release, &b.group)));
+        diagnoses
     }
 
     /// Section 13.10: the processes the daemon supervises, the daemon

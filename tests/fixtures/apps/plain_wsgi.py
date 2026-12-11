@@ -168,11 +168,14 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         return [body]
 
     if path == "/large":
+        # A megabyte, or as many as asked for.
+
+        large = LARGE * int(query.get("mb", "1"))
         start_response(
             "200 OK",
-            [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(LARGE)))],
+            [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(large)))],
         )
-        return [LARGE]
+        return [large]
 
     if path == "/grow":
         GROWN.append(b"x" * (int(query.get("mb", "1")) * 1024 * 1024))
@@ -186,6 +189,18 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         time.sleep(float(query.get("seconds", "0.1")))
         start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "5")])
         return [b"slept"]
+
+    if path == "/spin":
+        # Runs Python without a pause for the time, holding the GIL where
+        # there is one, as a handler that computes does.
+
+        until = time.monotonic() + float(query.get("seconds", "0.1"))
+
+        while time.monotonic() < until:
+            pass
+
+        start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "4")])
+        return [b"spun"]
 
     if path == "/spawn":
         # A child that outlives the request, for the subreaper scenarios:

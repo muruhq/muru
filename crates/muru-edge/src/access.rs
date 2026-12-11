@@ -580,6 +580,174 @@ impl Default for Config {
     }
 }
 
+/// Where a request's time went, phase by phase (section 11.1): the
+/// stretches the edge timed itself, and those the worker reported on its
+/// response head (section 5.3). A phase is none where it does not apply,
+/// as the event loop's for WSGI, where the request did not reach it, as
+/// the worker's for a response the edge made itself, or where the two
+/// processes' clocks could not be compared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phases {
+    /// Routing and selection at the edge, from the request's arrival to
+    /// the start of its wait for a worker slot.
+    pub edge: Option<Duration>,
+    /// Opening a connection to the worker, HELLO included, for a
+    /// request that found none idle in the pool. It is part of the
+    /// request's queue time as well.
+    pub connect: Option<Duration>,
+    /// The request head crossing to the worker.
+    pub transit: Option<Duration>,
+    /// Waiting for a thread of the worker to start the request.
+    pub pickup: Option<Duration>,
+    /// That thread waiting for the GIL.
+    pub gil: Option<Duration>,
+    /// Building the environ or scope.
+    pub prepare: Option<Duration>,
+    /// ASGI: waiting for the event loop to run the request's task.
+    pub event_loop: Option<Duration>,
+    /// The application, until it produced the response head.
+    pub handler: Option<Duration>,
+    /// The response head crossing back to the edge.
+    pub returning: Option<Duration>,
+    /// From the response head reaching the edge to the request's end.
+    pub body: Option<Duration>,
+}
+
+impl Phases {
+    /// The names the phases are exported and logged under, in the order
+    /// a request goes through them.
+    pub const NAMES: [&'static str; 10] = [
+        "edge", "connect", "transit", "pickup", "gil", "prepare", "loop", "handler", "return",
+        "body",
+    ];
+
+    /// Each phase with its name, in the order of `NAMES`.
+    pub fn named(&self) -> [(&'static str, Option<Duration>); 10] {
+        [
+            ("edge", self.edge),
+            ("connect", self.connect),
+            ("transit", self.transit),
+            ("pickup", self.pickup),
+            ("gil", self.gil),
+            ("prepare", self.prepare),
+            ("loop", self.event_loop),
+            ("handler", self.handler),
+            ("return", self.returning),
+            ("body", self.body),
+        ]
+    }
+
+    /// Take the worker's stretches from its response head, and the
+    /// head's crossing from the worker's reading of the monotonic clock
+    /// as it produced the head and the edge's, `received_mono_ns`, as it
+    /// decoded it.
+    pub fn take_worker(
+        &mut self,
+        head: &muru_proto::worker::v1::ResponseHead,
+        received_mono_ns: u64,
+    ) {
+        let micros = |stretch: Option<u64>| stretch.map(Duration::from_micros);
+
+        self.transit = micros(head.transit_us);
+        self.pickup = micros(head.pickup_us);
+        self.gil = micros(head.gil_us);
+        self.prepare = micros(head.prepare_us);
+        self.event_loop = micros(head.loop_us);
+        self.handler = micros(head.handler_us);
+        self.returning = muru_proto::clock::crossing(head.head_sent_mono_ns, received_mono_ns);
+    }
+
+    /// The worker's stretches, from the request head leaving the edge to
+    /// the response head reaching it, summed: what the `application`
+    /// time of the request is made of. None when the worker reported
+    /// none.
+    pub fn in_worker(&self) -> Option<Duration> {
+        let stretches = [
+            self.transit,
+            self.pickup,
+            self.gil,
+            self.prepare,
+            self.event_loop,
+            self.handler,
+            self.returning,
+        ];
+
+        stretches
+            .iter()
+            .any(Option::is_some)
+            .then(|| stretches.iter().flatten().sum())
+    }
+
+    /// The request's delay: how long it waited inside its worker before
+    /// the application was called, for a thread to pick it up, for the
+    /// GIL, and under ASGI for the event loop to run it. It is inside
+    /// the request's application time, and its wait for a worker is not
+    /// in it.
+    pub fn delayed(&self) -> Duration {
+        [self.pickup, self.gil, self.event_loop]
+            .iter()
+            .flatten()
+            .sum()
+    }
+}
+
+/// The least a request's delay inside its worker for the compact line
+/// to say so.
+pub const DELAY_SHOWN: Duration = Duration::from_micros(100);
+
+/// What a request waited for at the points its worker measures a wait
+/// (section 5.3), said with the response's end. Each is
+/// none where it does not apply, as a GIL wait on a build without one,
+/// and all are none when the worker said nothing: a response the edge
+/// made, one cut short, or a worker from before the totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waits {
+    /// The request's waits for the GIL where the worker hands it to
+    /// Python, summed: as a thread picks it up (its `gil` phase), and
+    /// for ASGI at each wake of its task. A wait in the middle of the
+    /// application's own Python is not in it.
+    pub gil_wait: Option<Duration>,
+    /// How many times it waited.
+    pub gil_waits: Option<u32>,
+    /// The time of the garbage collections that ran while it was in
+    /// flight.
+    pub gc_pause: Option<Duration>,
+    /// ASGI: the time it waited for the event loop to run its task, at
+    /// its start (its `loop` phase) and at each wake since.
+    pub loop_held: Option<Duration>,
+}
+
+impl Waits {
+    /// Take the totals a worker sent, on an END frame or a TOTALS frame.
+    pub fn take(&mut self, end: &muru_proto::worker::v1::End) {
+        let micros = |total: Option<u64>| total.map(Duration::from_micros);
+
+        self.gil_wait = micros(end.gil_wait_us).or(self.gil_wait);
+        self.gil_waits = end.gil_waits.or(self.gil_waits);
+        self.gc_pause = micros(end.gc_pause_us).or(self.gc_pause);
+        self.loop_held = micros(end.loop_held_us).or(self.loop_held);
+    }
+}
+
+/// The stretches of a request that are its client's (section 11.1):
+/// how long the request took to arrive, and how long the client kept
+/// the edge from sending the response. Each is none where it was not
+/// measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientTimes {
+    /// From the request's first byte on its connection to its head
+    /// being parsed, with the time receiving a body the edge reads
+    /// before it sends the request on, an upload's. The first part is
+    /// known on HTTP/1.x, for a request read after the response before
+    /// it.
+    pub read: Option<Duration>,
+    /// The time, over the response, from the edge handing a piece of
+    /// its body on to the next piece being asked for. None for a
+    /// response sent in one piece, and for one that did not come from
+    /// a worker.
+    pub send_blocked: Option<Duration>,
+}
+
 /// One request, as logged.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -636,6 +804,12 @@ pub struct Record {
     pub application: Duration,
     /// Time from arrival until the response was complete.
     pub total: Duration,
+    /// Where the time went, phase by phase.
+    pub phases: Phases,
+    /// What the request waited for where its worker measures a wait.
+    pub waits: Waits,
+    /// The stretches that were its client's.
+    pub client_times: ClientTimes,
     /// The targets the request was redirected to internally (section
     /// 4.10), in order; empty when it was served where it arrived.
     pub redirects: Vec<String>,
@@ -844,6 +1018,22 @@ impl Drop for WebSocket {
 impl Record {
     fn path(&self) -> &str {
         self.target.split('?').next().unwrap_or("")
+    }
+
+    /// What the request waited in all (section 11.1): for a worker, for
+    /// a thread of it, for the GIL and for the event loop. The last two
+    /// are the worker's totals for the request where it sent
+    /// them, which take in the phases of the same names, and the phases
+    /// otherwise.
+    pub fn waited(&self) -> Duration {
+        let gil = self.waits.gil_wait.or(self.phases.gil);
+        let event_loop = self.waits.loop_held.or(self.phases.event_loop);
+
+        self.queue
+            + [self.phases.pickup, gil, event_loop]
+                .iter()
+                .flatten()
+                .sum::<Duration>()
     }
 }
 
@@ -1732,6 +1922,16 @@ fn text_line(record: &Record) -> String {
             format_duration(record.queue),
             format_duration(record.application)
         );
+
+        // Issue 1290: a request delayed inside the worker, for a
+        // thread, the GIL or the event loop, stands out; the JSON line
+        // has each phase.
+
+        let delayed = record.phases.delayed();
+
+        if delayed >= DELAY_SHOWN {
+            let _ = write!(line, " delay={}", format_duration(delayed));
+        }
     } else if !record.queue.is_zero() {
         let _ = write!(line, " queue={}", format_duration(record.queue));
     }
@@ -1843,6 +2043,67 @@ pub fn json_line(record: &Record) -> String {
             .collect::<Vec<_>>()
             .join(",");
         let _ = write!(line, ",\"rewrites\":[{rewrites}]}}");
+    }
+
+    // Issue 1290: where the request's time went, each phase null where
+    // it does not apply, and what it waited for where its worker measures a wait.
+
+    if line.ends_with('}') {
+        line.pop();
+        let millis = |time: Option<Duration>| {
+            time.map_or_else(
+                || "null".to_owned(),
+                |time| format!("{:.3}", millis_f64(time)),
+            )
+        };
+
+        for (name, time) in record.phases.named() {
+            // A connection opened for the request is on its line only
+            // then, below.
+
+            if name != "connect" {
+                let _ = write!(line, ",\"{name}_ms\":{}", millis(time));
+            }
+        }
+
+        let _ = write!(
+            line,
+            ",\"gil_wait_ms\":{},\"gil_waits\":{},\"gc_pause_ms\":{},\"loop_held_ms\":{}}}",
+            millis(record.waits.gil_wait),
+            record
+                .waits
+                .gil_waits
+                .map_or_else(|| "null".to_owned(), |waits| waits.to_string()),
+            millis(record.waits.gc_pause),
+            millis(record.waits.loop_held),
+        );
+    }
+
+    // Issue 1293: the stretches that were the client's, null where they
+    // were not measured.
+
+    if line.ends_with('}') {
+        line.pop();
+        let millis = |time: Option<Duration>| {
+            time.map_or_else(
+                || "null".to_owned(),
+                |time| format!("{:.3}", millis_f64(time)),
+            )
+        };
+        let _ = write!(
+            line,
+            ",\"read_ms\":{},\"send_blocked_ms\":{}}}",
+            millis(record.client_times.read),
+            millis(record.client_times.send_blocked),
+        );
+    }
+
+    // Issue 1294: how long the request spent opening a connection to
+    // its worker, on a record of one that did.
+
+    if let Some(connect) = record.phases.connect.filter(|_| line.ends_with('}')) {
+        line.pop();
+        let _ = write!(line, ",\"connect_ms\":{:.3}}}", millis_f64(connect));
     }
 
     line.push('\n');
@@ -2009,6 +2270,216 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_workers_stretches_cross_the_link_on_its_response_head() {
+        use muru_proto::worker::v1 as worker;
+        use prost::Message as _;
+
+        // What the worker writes, and what the edge reads of it.
+
+        let written = worker::ResponseHead {
+            status: 200,
+            transit_us: Some(21),
+            pickup_us: Some(34),
+            gil_us: Some(0),
+            prepare_us: Some(12),
+            loop_us: None,
+            handler_us: Some(50_000),
+            head_sent_mono_ns: 5_000_000,
+            ..Default::default()
+        };
+        let head = worker::ResponseHead::decode(written.encode_to_vec().as_slice())
+            .expect("the head decodes");
+        assert_eq!(head, written);
+
+        let mut phases = Phases::default();
+        phases.take_worker(&head, 5_040_000);
+
+        assert_eq!(phases.transit, Some(Duration::from_micros(21)));
+        assert_eq!(phases.pickup, Some(Duration::from_micros(34)));
+        assert_eq!(phases.gil, Some(Duration::ZERO));
+        assert_eq!(phases.prepare, Some(Duration::from_micros(12)));
+        assert_eq!(phases.event_loop, None);
+        assert_eq!(phases.handler, Some(Duration::from_millis(50)));
+        assert_eq!(phases.returning, Some(Duration::from_micros(40)));
+        assert_eq!(
+            phases.in_worker(),
+            Some(Duration::from_micros(21 + 34 + 12 + 50_000 + 40))
+        );
+
+        // The request head's own reading round-trips too.
+
+        let request = worker::RequestHead {
+            dispatched_mono_ns: 4_900_000,
+            ..Default::default()
+        };
+        let read = worker::RequestHead::decode(request.encode_to_vec().as_slice())
+            .expect("the head decodes");
+        assert_eq!(read.dispatched_mono_ns, 4_900_000);
+    }
+
+    #[test]
+    fn the_json_line_has_each_phase_and_wait_and_null_where_there_is_none() {
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+
+        // A response with no phases, as one the edge made itself: every
+        // field is there, and null.
+
+        let line = json_line(&served);
+        assert!(
+            line.ends_with(
+                ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
+                 \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
+                 \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
+                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null}\n"
+            ),
+            "{line}"
+        );
+
+        // A WSGI request: no loop phase, and no wait for a loop.
+
+        served.phases = Phases {
+            edge: Some(Duration::from_micros(9)),
+            connect: None,
+            transit: Some(Duration::from_micros(21)),
+            pickup: Some(Duration::from_micros(35)),
+            gil: Some(Duration::from_micros(4_100)),
+            prepare: Some(Duration::from_micros(12)),
+            event_loop: None,
+            handler: Some(Duration::from_millis(20)),
+            returning: Some(Duration::from_micros(30)),
+            body: Some(Duration::from_micros(250)),
+        };
+        served.waits = Waits {
+            gil_wait: Some(Duration::from_micros(4_300)),
+            gil_waits: Some(3),
+            gc_pause: Some(Duration::ZERO),
+            loop_held: None,
+        };
+
+        // Issue 1293: the head took 210 ms to arrive, and the response
+        // went out in one piece.
+
+        served.client_times = ClientTimes {
+            read: Some(Duration::from_millis(210)),
+            send_blocked: None,
+        };
+        let line = json_line(&served);
+        assert!(
+            line.ends_with(
+                ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
+                 \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
+                 \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
+                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null}\n"
+            ),
+            "{line}"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&line).is_ok(),
+            "{line}"
+        );
+
+        // The older fields are as they were.
+
+        assert!(line.contains("\"queue_ms\":0.000,\"app_ms\":"), "{line}");
+    }
+
+    #[test]
+    fn the_compact_line_says_what_a_request_waited_inside_the_worker() {
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+        assert!(!text_line(&served).contains("delay="));
+
+        // A thread, the GIL and the event loop, added up.
+
+        served.phases.pickup = Some(Duration::from_micros(40));
+        served.phases.gil = Some(Duration::from_micros(4_100));
+        served.phases.event_loop = Some(Duration::from_micros(2_000));
+        let line = text_line(&served);
+        assert!(line.contains(" app=0.0ms delay=6.1ms "), "{line}");
+
+        // Under a tenth of a millisecond it is left out, and at one it
+        // is shown.
+
+        served.phases.gil = Some(Duration::from_micros(59));
+        served.phases.event_loop = None;
+        assert!(!text_line(&served).contains("delay="));
+        served.phases.gil = Some(Duration::from_micros(60));
+        assert!(text_line(&served).contains(" delay=0.1ms "));
+    }
+
+    #[test]
+    fn a_request_that_opened_a_connection_says_so_on_its_json_line() {
+        let mut opened = record("shop", 200, "/", Duration::from_millis(3));
+
+        // A request that took a connection kept idle has no such field.
+
+        assert!(!json_line(&opened).contains("connect_ms"));
+
+        opened.phases.connect = Some(Duration::from_micros(412));
+        let line = json_line(&opened);
+        assert!(line.ends_with(",\"connect_ms\":0.412}\n"), "{line}");
+    }
+
+    #[test]
+    fn what_a_request_waited_for_crosses_the_link_with_its_end() {
+        use muru_proto::worker::v1 as worker;
+        use prost::Message as _;
+
+        let written = worker::End {
+            gil_wait_us: Some(3_500),
+            gil_waits: Some(4),
+            gc_pause_us: Some(0),
+            loop_held_us: None,
+            ..Default::default()
+        };
+        let end = worker::End::decode(written.encode_to_vec().as_slice()).expect("the end decodes");
+        assert_eq!(end, written);
+
+        let mut waits = Waits::default();
+        waits.take(&end);
+
+        assert_eq!(waits.gil_wait, Some(Duration::from_micros(3_500)));
+        assert_eq!(waits.gil_waits, Some(4));
+        assert_eq!(waits.gc_pause, Some(Duration::ZERO));
+        assert_eq!(waits.loop_held, None);
+
+        // An END frame from a worker that says nothing of them, after a
+        // TOTALS frame that did, leaves them as they were.
+
+        waits.take(&worker::End::default());
+        assert_eq!(waits.gil_waits, Some(4));
+
+        let mut none = Waits::default();
+        none.take(&worker::End::default());
+        assert_eq!(none, Waits::default());
+    }
+
+    #[test]
+    fn a_head_from_a_clock_that_reads_later_than_the_edges_has_no_return() {
+        use muru_proto::worker::v1 as worker;
+
+        // The worker's reading is after the edge's: not the same clock,
+        // as for a worker in a time namespace of its own.
+
+        let head = worker::ResponseHead {
+            handler_us: Some(100),
+            head_sent_mono_ns: 9_000_000,
+            ..Default::default()
+        };
+        let mut phases = Phases::default();
+        phases.take_worker(&head, 5_000_000);
+
+        assert_eq!(phases.returning, None);
+        assert_eq!(phases.handler, Some(Duration::from_micros(100)));
+
+        // A worker from before the stretches says nothing of them.
+
+        let mut phases = Phases::default();
+        phases.take_worker(&worker::ResponseHead::default(), 5_000_000);
+        assert_eq!(phases, Phases::default());
+        assert_eq!(phases.in_worker(), None);
+    }
+
+    #[test]
     fn per_second_counters_sum_over_the_last_minute() {
         let log = AccessLog::new(Config {
             destination: Destination::Off,
@@ -2091,6 +2562,9 @@ mod tests {
             queue: Duration::ZERO,
             application: Duration::ZERO,
             total,
+            phases: Phases::default(),
+            waits: Default::default(),
+            client_times: Default::default(),
             redirects: Vec::new(),
             rewrites: Vec::new(),
             client_class: "default".to_owned(),

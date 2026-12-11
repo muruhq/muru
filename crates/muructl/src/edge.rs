@@ -571,6 +571,7 @@ impl EdgeControl for Control {
             }
         }
 
+        let micros = |took: Option<Duration>| took.map(|took| took.as_micros() as u64);
         let records = self
             .access_log
             .recent(limit)
@@ -596,6 +597,18 @@ impl EdgeControl for Control {
                 queue_us: record.queue.as_micros() as u64,
                 application_us: record.application.as_micros() as u64,
                 total_us: record.total.as_micros() as u64,
+                edge_us: micros(record.phases.edge),
+                transit_us: micros(record.phases.transit),
+                pickup_us: micros(record.phases.pickup),
+                gil_us: micros(record.phases.gil),
+                prepare_us: micros(record.phases.prepare),
+                loop_us: micros(record.phases.event_loop),
+                handler_us: micros(record.phases.handler),
+                return_us: micros(record.phases.returning),
+                body_us: micros(record.phases.body),
+                gil_wait_us: micros(record.waits.gil_wait),
+                gc_pause_us: micros(record.waits.gc_pause),
+                loop_held_us: micros(record.waits.loop_held),
                 websocket_close: record
                     .websocket
                     .map(|end| format!("closed by {}, code {}", end.by, end.code))

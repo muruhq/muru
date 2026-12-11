@@ -2221,6 +2221,7 @@ pub(crate) async fn examine(locations: Locations) -> Report {
     check_versions(&installation, edge, &mut report);
     check_disk(&installation, &mut report);
     check_budget(&installation, &mut report);
+    check_cpu_quota(&installation, &mut report);
 
     report.ok = report.checks.iter().all(|check| check.ok)
         && report
@@ -2229,6 +2230,57 @@ pub(crate) async fn examine(locations: Locations) -> Report {
             .chain(&report.files)
             .all(|item| item.ok);
     report
+}
+
+/// Check how often the CPU quota of the cgroup the daemon is in stopped
+/// it (issue 1295), from the last minute of its own
+/// readings of `cpu.stat`. Without a quota there is nothing to check
+/// and nothing is said.
+fn check_cpu_quota(installation: &Installation, report: &mut Report) {
+    let limits = installation
+        .status
+        .as_ref()
+        .and_then(|status| status.limits.as_ref())
+        .filter(|limits| limits.cpu_quota > 0.0);
+
+    if let Some((ok, detail)) = limits.and_then(cpu_quota_finding) {
+        match ok {
+            true => report.pass("cpu quota", detail),
+            false => report.warn("cpu quota", detail, None),
+        }
+    }
+}
+
+/// What doctor says of a cgroup's CPU quota and whether that passes
+/// without a warning; none before the share of throttled periods is
+/// known.
+fn cpu_quota_finding(limits: &muru_proto::admin::v1::CgroupLimits) -> Option<(bool, String)> {
+    let share = limits.cpu_throttled_share?;
+    let quota = format!("{:.2}", limits.cpu_quota);
+    let quota = quota.trim_end_matches('0').trim_end_matches('.');
+    let noun = if quota == "1" { "CPU" } else { "CPUs" };
+    let percent = share * 100.0;
+
+    if share <= muru_controller::cgroup::THROTTLED_SHARE {
+        return Some((
+            true,
+            format!(
+                "the cgroup's quota of {quota} {noun} stopped it in {percent:.0}% of the last \
+                 minute's periods"
+            ),
+        ));
+    }
+
+    Some((
+        false,
+        format!(
+            "the cgroup's quota of {quota} {noun} stopped it in {percent:.0}% of the last \
+             minute's periods, and while it is stopped no worker runs and the edge answers \
+             nothing, so requests wait in every phase: raise the CPU limit of the unit or \
+             container, or lower the work it is given; more workers under the same quota are \
+             stopped more"
+        ),
+    ))
 }
 
 /// Print a report as text.
@@ -2746,6 +2798,36 @@ async fn doctor_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cpu_quota_that_stops_the_cgroup_in_over_a_twentieth_of_its_periods_is_a_warning() {
+        let limits = |share| muru_proto::admin::v1::CgroupLimits {
+            cpu_quota: 0.5,
+            cpu_throttled_share: share,
+            ..Default::default()
+        };
+
+        // Nothing is said before there are two readings of cpu.stat.
+
+        assert_eq!(cpu_quota_finding(&limits(None)), None);
+
+        let (ok, detail) = cpu_quota_finding(&limits(Some(0.05))).expect("a finding");
+        assert!(ok, "{detail}");
+        assert_eq!(
+            detail,
+            "the cgroup's quota of 0.5 CPUs stopped it in 5% of the last minute's periods"
+        );
+
+        let (ok, detail) = cpu_quota_finding(&limits(Some(0.47))).expect("a finding");
+        assert!(!ok, "{detail}");
+        assert!(
+            detail.starts_with(
+                "the cgroup's quota of 0.5 CPUs stopped it in 47% of the last minute's periods, "
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("raise the CPU limit"), "{detail}");
+    }
 
     #[test]
     fn versions_are_the_same_however_a_build_writes_them() {

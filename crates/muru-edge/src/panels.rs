@@ -381,7 +381,7 @@ pub fn all(record: &admin::RequestRecord) -> Vec<admin::Panel> {
         }
 
         let mut panel = panel.clone();
-        shift(&mut panel.spans, record.queue_ms);
+        shift(&mut panel.spans, worker_clock(record));
         panels.push(panel);
     }
 
@@ -390,8 +390,7 @@ pub fn all(record: &admin::RequestRecord) -> Vec<admin::Panel> {
     panels
 }
 
-/// Spans moved from the worker's clock, which starts as the queue ends,
-/// to the request's.
+/// Spans moved from the worker's clock to the request's.
 fn shift(spans: &mut [admin::PanelSpan], by: f64) {
     for span in spans {
         span.start_ms += by;
@@ -435,9 +434,38 @@ fn millis(ms: f64) -> String {
     format_duration(std::time::Duration::from_secs_f64(ms.max(0.0) / 1000.0))
 }
 
-/// The request's phases on its clock: waiting for a worker, the worker's
-/// own phases, the response head reaching the edge, and sending the
-/// response.
+/// A phase shorter than this has no span (issue 1298): a microsecond.
+const SHORTEST_MS: f64 = 0.001;
+
+/// The edge's time with a request before it waited for a worker, which
+/// the spans of a request a worker or an upstream answered start with.
+fn lead_in(record: &admin::RequestRecord) -> f64 {
+    if record.app_ms > 0.0 || record.queue_ms > 0.0 {
+        record.edge_ms.unwrap_or(0.0).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The request's wait for the GIL before the application started, for
+/// a worker that has a GIL: one without still takes a moment to start
+/// running Python, which is in the `gil` phase and is no wait for a
+/// lock. The worker totals its waits for the GIL only when it has one.
+pub(crate) fn gil_waited(record: &admin::RequestRecord) -> Option<f64> {
+    record.gil_wait_ms.and(record.gil_ms)
+}
+
+/// Where the worker's clock starts on the request's (issue 1298): after
+/// the edge's own time with the request, its wait for a worker and its
+/// crossing to the worker.
+pub(crate) fn worker_clock(record: &admin::RequestRecord) -> f64 {
+    lead_in(record) + record.queue_ms + record.transit_ms.unwrap_or(0.0).max(0.0)
+}
+
+/// The request's phases on its clock, which starts as it arrives:
+/// routing at the edge, waiting for a worker, crossing to the worker,
+/// the worker's own phases, crossing back, the response head reaching
+/// the edge, and sending the response.
 fn timing(record: &admin::RequestRecord) -> admin::Panel {
     let span = |name: &str, start_ms: f64, duration_ms: f64, category: &str| admin::PanelSpan {
         name: name.to_owned(),
@@ -464,36 +492,78 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
     // response has ended.
 
     if record.status != 0 {
-        let mut request = span("request", 0.0, record.total_ms, "request");
+        // Issue 1298: the clock starts as the request arrives at the
+        // edge, which is before the edge starts the time it logs as the
+        // request's total: the total takes in only the end of the
+        // routing, what the queue, the worker and the response leave
+        // of it.
 
-        // A worker or an upstream answered: its time, and the queue's.
+        let lead = lead_in(record);
 
-        if record.app_ms > 0.0 || record.queue_ms > 0.0 {
-            let answered = record.queue_ms + record.app_ms;
-            request.children = vec![
-                span("waiting for a worker", 0.0, record.queue_ms, "edge"),
-                event("response head at the edge", answered, "edge"),
-                span(
-                    "sending the response",
-                    answered,
-                    record.total_ms - answered,
-                    "edge",
-                ),
-            ];
+        let within = match record.body_ms {
+            Some(body) => {
+                (record.total_ms - record.queue_ms - record.app_ms - body).clamp(0.0, lead)
+            }
+            None => 0.0,
+        };
+
+        let ends = lead + record.total_ms - within;
+        let mut request = span("request", 0.0, ends, "request");
+        let at = |ms: f64| worker_clock(record) + ms;
+        let taken = |ms: Option<f64>| ms.filter(|ms| *ms >= SHORTEST_MS);
+
+        // What the request went through before the application ran, as
+        // the worker timed it: the wait for a thread, that thread's wait
+        // for the GIL, building the environ or scope and, for ASGI, the
+        // wait for the event loop to run its task.
+
+        let pickup = record
+            .pickup_ms
+            .or(record.from_worker.as_ref().map(|worker| worker.thread_wait))
+            .unwrap_or(0.0);
+
+        let gil = match (&record.from_worker, record.pickup_ms) {
+            (Some(worker), None) => worker.gil_wait_first,
+            _ => record.gil_ms.unwrap_or(0.0),
+        };
+
+        let prepare = record.prepare_ms.unwrap_or(0.0);
+        let looped = record.loop_ms.unwrap_or(0.0);
+        let running = pickup + gil + prepare + looped;
+        let mut phases = Vec::new();
+
+        if record.pickup_ms.is_some() {
+            if let Some(ms) = taken(record.prepare_ms) {
+                phases.push(span(
+                    "preparing the request",
+                    at(pickup + gil),
+                    ms,
+                    "worker",
+                ));
+            }
+
+            if let Some(ms) = taken(record.loop_ms) {
+                phases.push(span(
+                    "waiting for the event loop",
+                    at(pickup + gil + prepare),
+                    ms,
+                    "contention",
+                ));
+            }
         }
 
-        // The worker's phases, on its clock, which starts as the queue
-        // ends.
+        if pickup > 0.0 && (record.pickup_ms.is_none() || pickup >= SHORTEST_MS) {
+            phases.push(span("waiting for a thread", at(0.0), pickup, "contention"));
+        }
 
-        if let Some(worker) = &record.from_worker {
-            let at = |ms: f64| record.queue_ms + ms;
-            let mut phases = Vec::new();
+        // The worker's phases, on its clock, which starts as the request
+        // reaches it.
 
+        let whole = if let Some(worker) = &record.from_worker {
             // The application runs once the waits it started with are
-            // over: for a thread, then for the GIL.
+            // over.
 
             if worker.to_start_response > 0.0 {
-                let running = worker.thread_wait + worker.gil_wait_first;
                 phases.push(span(
                     "running the application",
                     at(running),
@@ -531,32 +601,35 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
                 ));
             }
 
-            // What held the request up, where it can be placed: the wait
-            // for a thread, every wait for the GIL and every stretch with
-            // the event loop held.
-
-            if worker.thread_wait > 0.0 {
-                phases.push(span(
-                    "waiting for a thread",
-                    at(0.0),
-                    worker.thread_wait,
-                    "contention",
-                ));
-            }
+            // What held the request up, where it can be placed: every
+            // wait for the GIL and every stretch with the event loop
+            // held.
 
             let waits = worker.gil_waits as usize;
-            phases.extend(stretches(
+            let gil_waits = stretches(
                 "waiting for the GIL",
                 &worker.gil_wait_stretches,
-                record.queue_ms,
+                worker_clock(record),
                 |index| format!("wait {} of {}", index + 1, waits.max(index + 1)),
-            ));
+            );
+
+            // The wait for the GIL as the request started is the first
+            // of those stretches; without them it has a span of its own.
+
+            if gil_waits.is_none()
+                && record.pickup_ms.is_some()
+                && let Some(ms) = taken(gil_waited(record))
+            {
+                phases.push(span("waiting for the GIL", at(pickup), ms, "contention"));
+            }
+
+            phases.extend(gil_waits);
 
             let held = worker.loop_held_stretches.len();
             phases.extend(stretches(
                 "event loop held",
                 &worker.loop_held_stretches,
-                record.queue_ms,
+                worker_clock(record),
                 |index| format!("stretch {} of {held}", index + 1),
             ));
 
@@ -564,13 +637,35 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
             // worker, each outermost load a segment named by its module,
             // with the loads nested in it inside its segment.
 
-            phases.extend(importing(worker, record.queue_ms));
+            phases.extend(importing(worker, worker_clock(record)));
 
             // Issue 787: a wait on a module another request was loading,
             // which is the request's own time but not its load.
 
-            phases.extend(waiting_for_imports(worker, record.queue_ms));
+            phases.extend(waiting_for_imports(worker, worker_clock(record)));
 
+            Some(span("in the worker", at(0.0), worker.to_close, "worker"))
+        } else if record.pickup_ms.is_some() {
+            // The worker's own record has not come, or is not kept: the
+            // phases it sent with the response are what there is.
+
+            if let Some(ms) = taken(gil_waited(record)) {
+                phases.push(span("waiting for the GIL", at(pickup), ms, "contention"));
+            }
+
+            let handler = record.handler_ms.unwrap_or(0.0);
+
+            if let Some(ms) = taken(record.handler_ms) {
+                phases.push(span("running the application", at(running), ms, "worker"));
+                phases.push(event("response started", at(running + ms), "worker"));
+            }
+
+            Some(span("in the worker", at(0.0), running + handler, "worker"))
+        } else {
+            None
+        };
+
+        let whole = whole.map(|mut whole| {
             // A wait goes before the phase that starts with it, and a
             // moment before a period that starts then.
 
@@ -584,14 +679,57 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
                     .total_cmp(&other.start_ms)
                     .then_with(|| rank(one).cmp(&rank(other)))
             });
-            let mut whole = span("in the worker", at(0.0), worker.to_close, "worker");
             whole.children = phases;
+            whole
+        });
 
-            // It goes beside the edge's view of the same time, after the
-            // queue.
+        // A worker or an upstream answered: the edge's part before it,
+        // the crossings either side of the worker's, and the response.
 
-            let at = request.children.len().min(1);
-            request.children.insert(at, whole);
+        if record.app_ms > 0.0 || record.queue_ms > 0.0 {
+            let answered = lead + record.queue_ms + record.app_ms;
+
+            if lead >= SHORTEST_MS {
+                request
+                    .children
+                    .push(span("routing at the edge", 0.0, lead, "edge"));
+            }
+
+            request
+                .children
+                .push(span("waiting for a worker", lead, record.queue_ms, "edge"));
+
+            if let Some(ms) = taken(record.transit_ms) {
+                request.children.push(span(
+                    "crossing to the worker",
+                    lead + record.queue_ms,
+                    ms,
+                    "edge",
+                ));
+            }
+
+            // The worker's part goes beside the edge's view of the same
+            // time.
+
+            request.children.extend(whole);
+
+            if let Some(ms) = taken(record.return_ms) {
+                request
+                    .children
+                    .push(span("crossing back", answered - ms, ms, "edge"));
+            }
+
+            request
+                .children
+                .push(event("response head at the edge", answered, "edge"));
+            request.children.push(span(
+                "sending the response",
+                answered,
+                ends - answered,
+                "edge",
+            ));
+        } else {
+            request.children.extend(whole);
         }
 
         spans.push(request);
@@ -610,15 +748,105 @@ fn timing(record: &admin::RequestRecord) -> admin::Panel {
         title: "Timing".to_owned(),
         spans,
         values,
-        tables: record
-            .from_worker
-            .as_ref()
-            .map(|worker| [during(worker), modules(worker, record.queue_ms)])
+        tables: [phases(record), waited(record)]
             .into_iter()
-            .flatten()
+            .chain(
+                record
+                    .from_worker
+                    .as_ref()
+                    .map(|worker| [during(worker), modules(worker, worker_clock(record))])
+                    .into_iter()
+                    .flatten(),
+            )
             .filter(|table| !table.rows.is_empty())
             .collect(),
         ..Default::default()
+    }
+}
+
+/// A time of the Timing panel's tables, written as the timeline above
+/// them writes its Starts and Takes, to a hundredth of a millisecond,
+/// so a phase reads the same in both.
+fn fine(ms: f64) -> String {
+    let rounded = (ms.max(0.0) * 100.0).round() / 100.0;
+
+    if (rounded * 10.0).fract() == 0.0 {
+        format!("{rounded:.1} ms")
+    } else {
+        format!("{rounded:.2} ms")
+    }
+}
+
+/// Where the request's time went, phase by phase (section 11.1), as the
+/// edge and the worker timed it: a row for each phase the request went
+/// through, in the order it did. Empty for a response no worker made.
+fn phases(record: &admin::RequestRecord) -> admin::PanelTable {
+    // The queue is not among the record's phases: it is the request's
+    // queue time, and holds the connect time.
+
+    let queue = (record.edge_ms.is_some() && (record.app_ms > 0.0 || record.queue_ms > 0.0))
+        .then_some(record.queue_ms);
+
+    let rows = [
+        ("edge", record.edge_ms),
+        ("queue", queue),
+        ("connect, within the queue", record.connect_ms),
+        ("transit", record.transit_ms),
+        ("pickup", record.pickup_ms),
+        ("gil", record.gil_ms),
+        ("prepare", record.prepare_ms),
+        ("loop", record.loop_ms),
+        ("handler", record.handler_ms),
+        ("return", record.return_ms),
+        ("body", record.body_ms),
+    ]
+    .into_iter()
+    .filter_map(|(phase, ms)| {
+        Some(admin::PanelRow {
+            cells: vec![phase.to_owned(), fine(ms?)],
+        })
+    })
+    .collect();
+
+    admin::PanelTable {
+        caption: "Phases".to_owned(),
+        columns: vec!["phase".to_owned(), "time".to_owned()],
+        rows,
+    }
+}
+
+/// What the request waited for at the points its worker measures a
+/// wait, totalled (section 5.3): a row for each wait the worker counts.
+fn waited(record: &admin::RequestRecord) -> admin::PanelTable {
+    let mut rows = Vec::new();
+    let mut row = |what: &str, took: String| {
+        rows.push(admin::PanelRow {
+            cells: vec![what.to_owned(), took],
+        });
+    };
+
+    if let Some(ms) = record.gil_wait_ms {
+        row(
+            "the GIL",
+            match record.gil_waits {
+                Some(waits) => format!("{} in {}", fine(ms), counted(waits, "wait")),
+                None => fine(ms),
+            },
+        );
+    }
+
+    if let Some(ms) = record.gc_pause_ms {
+        row("garbage collection", fine(ms));
+    }
+
+    if let Some(ms) = record.loop_held_ms {
+        row("the event loop", fine(ms));
+    }
+
+    admin::PanelTable {
+        caption: "Waited for, where the worker measured".to_owned(),
+        columns: vec!["what".to_owned(), "time".to_owned()],
+        rows,
     }
 }
 
@@ -725,8 +953,8 @@ fn modules(worker: &admin::WorkerPart, by: f64) -> admin::PanelTable {
                     load.module,
                     if load.deferred { " (deferred)" } else { "" }
                 ),
-                millis(by + load.at_ms),
-                millis(load.ms),
+                fine(by + load.at_ms),
+                fine(load.ms),
                 load.trigger.clone(),
             ],
         })
@@ -814,7 +1042,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
     };
 
     if worker.thread_wait > 0.0 {
-        row("waiting for a thread", millis(worker.thread_wait));
+        row("waiting for a thread", fine(worker.thread_wait));
     }
 
     if worker.gil_waits > 0 {
@@ -822,7 +1050,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "waiting for the GIL",
             format!(
                 "{} in {}",
-                millis(worker.gil_wait),
+                fine(worker.gil_wait),
                 counted(worker.gil_waits, "wait")
             ),
         );
@@ -847,7 +1075,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
                 format!(
                     "{} of {name} in {}",
                     generation.collections,
-                    millis(generation.ms)
+                    fine(generation.ms)
                 )
             })
             .collect();
@@ -855,7 +1083,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "garbage collection",
             format!(
                 "{} in {}: {}",
-                millis(ms),
+                fine(ms),
                 counted(collections, "collection"),
                 generations.join(", ")
             ),
@@ -867,7 +1095,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "modules loaded on first use",
             format!(
                 "{} in {}",
-                millis(worker.modules_ms),
+                fine(worker.modules_ms),
                 counted(worker.modules_loaded, "module")
             ),
         );
@@ -883,7 +1111,7 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "waiting for an import",
             format!(
                 "{} in {}: {}",
-                millis(worker.import_waits.iter().map(|wait| wait.ms).sum()),
+                fine(worker.import_waits.iter().map(|wait| wait.ms).sum()),
                 counted(
                     u32::try_from(worker.import_waits.len()).unwrap_or(u32::MAX),
                     "wait"
@@ -900,10 +1128,10 @@ fn during(worker: &admin::WorkerPart) -> admin::PanelTable {
             "event loop held",
             format!(
                 "{} in {}, the longest {} from {} on the worker's clock",
-                millis(held.iter().map(|stretch| stretch.ms).sum()),
+                fine(held.iter().map(|stretch| stretch.ms).sum()),
                 counted(u32::try_from(held.len()).unwrap_or(u32::MAX), "stretch"),
-                millis(worker.loop_lag),
-                millis(worker.loop_lag_at)
+                fine(worker.loop_lag),
+                fine(worker.loop_lag_at)
             ),
         );
     }
@@ -926,7 +1154,7 @@ fn logs(record: &admin::RequestRecord) -> admin::Panel {
             .iter()
             .map(|line| admin::PanelRow {
                 cells: vec![
-                    millis(record.queue_ms + line.at_ms),
+                    millis(worker_clock(record) + line.at_ms),
                     line.level.clone(),
                     line.logger.clone(),
                     line.message.clone(),
@@ -1368,6 +1596,207 @@ mod tests {
     }
 
     #[test]
+    fn the_timing_panel_lists_the_phases_a_request_went_through_and_its_waits() {
+        let record = admin::RequestRecord {
+            status: 200,
+            queue_ms: 0.4,
+            app_ms: 21.0,
+            total_ms: 22.0,
+            edge_ms: Some(0.011),
+            connect_ms: Some(0.35),
+            transit_ms: Some(0.024),
+            pickup_ms: Some(0.031),
+            gil_ms: Some(4.1),
+            prepare_ms: Some(0.014),
+            handler_ms: Some(16.8),
+            return_ms: Some(0.027),
+            body_ms: Some(0.6),
+            gil_wait_ms: Some(4.3),
+            gil_waits: Some(3),
+            gc_pause_ms: Some(0.0),
+            ..Default::default()
+        };
+        let panel = timing(&record);
+        let rows = |caption: &str| -> Vec<Vec<String>> {
+            panel
+                .tables
+                .iter()
+                .find(|table| table.caption == caption)
+                .map(|table| table.rows.iter().map(|row| row.cells.clone()).collect())
+                .unwrap_or_default()
+        };
+
+        // In the order the request went through them, the queue among
+        // them, and no loop for a request that had none.
+
+        assert_eq!(
+            rows("Phases"),
+            [
+                ["edge", "0.01 ms"],
+                ["queue", "0.4 ms"],
+                ["connect, within the queue", "0.35 ms"],
+                ["transit", "0.02 ms"],
+                ["pickup", "0.03 ms"],
+                ["gil", "4.1 ms"],
+                ["prepare", "0.01 ms"],
+                ["handler", "16.8 ms"],
+                ["return", "0.03 ms"],
+                ["body", "0.6 ms"],
+            ]
+        );
+        assert_eq!(
+            rows("Waited for, where the worker measured"),
+            [
+                ["the GIL", "4.3 ms in 3 waits"],
+                ["garbage collection", "0.0 ms"],
+            ]
+        );
+
+        // A response the edge made itself has neither table.
+
+        let own = admin::RequestRecord {
+            status: 404,
+            total_ms: 0.2,
+            ..Default::default()
+        };
+        assert!(timing(&own).tables.is_empty());
+    }
+
+    // Issue 1298: the stretches of a request either side of the
+    // application have spans of their own, in the order it went through
+    // them.
+
+    #[test]
+    fn the_timing_panel_has_a_span_for_each_phase_in_order() {
+        let record = |loop_ms: Option<f64>| admin::RequestRecord {
+            status: 200,
+            queue_ms: 2.0,
+            app_ms: 40.0,
+            total_ms: 46.5,
+            edge_ms: Some(1.0),
+            transit_ms: Some(0.5),
+            pickup_ms: Some(3.0),
+            gil_ms: Some(4.0),
+            prepare_ms: Some(0.25),
+            loop_ms,
+            handler_ms: Some(20.0),
+            return_ms: Some(0.75),
+            body_ms: Some(4.0),
+            gil_wait_ms: Some(4.0),
+            ..Default::default()
+        };
+        let spans_of = |record: &admin::RequestRecord| {
+            let request = timing(record).spans.remove(0);
+            let mut found = Vec::new();
+
+            for span in &request.children {
+                found.push((span.name.clone(), span.start_ms, span.duration_ms));
+
+                for inner in &span.children {
+                    found.push((
+                        format!("  {}", inner.name),
+                        inner.start_ms,
+                        inner.duration_ms,
+                    ));
+                }
+            }
+
+            (request, found)
+        };
+
+        // The clock starts as the request arrives: the total the edge
+        // logs starts half a millisecond before its routing ends.
+
+        let (request, found) = spans_of(&record(Some(11.5)));
+        assert_eq!((request.start_ms, request.duration_ms), (0.0, 47.0));
+        assert_eq!(
+            found,
+            [
+                ("routing at the edge".to_owned(), 0.0, 1.0),
+                ("waiting for a worker".to_owned(), 1.0, 2.0),
+                ("crossing to the worker".to_owned(), 3.0, 0.5),
+                ("in the worker".to_owned(), 3.5, 38.75),
+                ("  waiting for a thread".to_owned(), 3.5, 3.0),
+                ("  waiting for the GIL".to_owned(), 6.5, 4.0),
+                ("  preparing the request".to_owned(), 10.5, 0.25),
+                ("  waiting for the event loop".to_owned(), 10.75, 11.5),
+                ("  running the application".to_owned(), 22.25, 20.0),
+                ("  response started".to_owned(), 42.25, 0.0),
+                ("crossing back".to_owned(), 42.25, 0.75),
+                ("response head at the edge".to_owned(), 43.0, 0.0),
+                ("sending the response".to_owned(), 43.0, 4.0),
+            ]
+        );
+
+        // A request with no event loop has no wait for one, and a phase
+        // under a microsecond has no span.
+
+        let mut threaded = record(None);
+        threaded.prepare_ms = Some(0.0004);
+        let (_, found) = spans_of(&threaded);
+        let names: Vec<&str> = found.iter().map(|(name, _, _)| name.trim()).collect();
+        assert!(!names.contains(&"waiting for the event loop"));
+        assert!(!names.contains(&"preparing the request"));
+        assert!(names.contains(&"waiting for the GIL"));
+
+        // A worker without a GIL totals no waits for one, and the moment
+        // its thread took to start running Python is not drawn as one.
+
+        threaded.gil_wait_ms = None;
+        let (_, found) = spans_of(&threaded);
+        assert!(
+            found
+                .iter()
+                .all(|(name, _, _)| name.trim() != "waiting for the GIL")
+        );
+
+        // With the worker's own record, the waits for the GIL are its
+        // stretches, the first of them the wait as the request started,
+        // and its phases are on the same clock.
+
+        let mut whole = record(Some(11.5));
+        whole.from_worker = Some(admin::WorkerPart {
+            thread_wait: 3.0,
+            gil_wait_first: 4.0,
+            gil_waits: 2,
+            gil_wait_stretches: vec![
+                admin::Stretch {
+                    at_ms: 3.0,
+                    ms: 4.0,
+                },
+                admin::Stretch {
+                    at_ms: 25.0,
+                    ms: 1.0,
+                },
+            ],
+            to_start_response: 38.75,
+            to_first_byte: 38.75,
+            to_last_byte: 39.0,
+            to_close: 39.5,
+            ..Default::default()
+        });
+        let (_, found) = spans_of(&whole);
+        let inner: Vec<(&str, f64, f64)> = found
+            .iter()
+            .filter(|(name, _, _)| name.starts_with("  "))
+            .map(|(name, start, took)| (name.trim(), *start, *took))
+            .collect();
+        assert_eq!(
+            inner,
+            [
+                ("waiting for a thread", 3.5, 3.0),
+                ("waiting for the GIL", 6.5, 23.0),
+                ("preparing the request", 10.5, 0.25),
+                ("waiting for the event loop", 10.75, 11.5),
+                ("running the application", 22.25, 20.0),
+                ("response started", 42.25, 0.0),
+                ("producing the body", 42.25, 0.25),
+                ("finishing", 42.5, 0.5),
+            ]
+        );
+    }
+
+    #[test]
     fn the_timing_panel_draws_the_phases_as_spans() {
         let html = drawn("timing");
         assert!(
@@ -1427,6 +1856,43 @@ mod tests {
     }
 
     #[test]
+    fn the_timing_panels_legend_says_what_every_span_is() {
+        // Every name the timeline can draw, which the legend under it
+        // describes.
+
+        let legend = include_str!("../panels/timing.html");
+
+        for name in [
+            "request",
+            "routing at the edge",
+            "waiting for a worker",
+            "crossing to the worker",
+            "in the worker",
+            "waiting for a thread",
+            "waiting for the GIL",
+            "preparing the request",
+            "waiting for the event loop",
+            "running the application",
+            "producing the body",
+            "finishing",
+            "importing modules",
+            "waiting for an import",
+            "event loop held",
+            "crossing back",
+            "sending the response",
+        ] {
+            assert!(legend.contains(&format!("<dt>{name}</dt>")), "{name}");
+        }
+
+        for name in ["response started", "response head at the edge"] {
+            assert!(
+                legend.contains(&format!("<dt><em>{name}</em></dt>")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_timing_panel_marks_what_held_the_request_up() {
         let mut record = fixture();
         let worker = record.from_worker.as_mut().unwrap();
@@ -1480,13 +1946,13 @@ mod tests {
             html.contains("<caption>During the request</caption>"),
             "{html}"
         );
-        assert!(html.contains("0.4ms in 3 waits"), "{html}");
+        assert!(html.contains("0.4 ms in 3 waits"), "{html}");
         assert!(
-            html.contains("1.5ms in 1 collection: 1 of generation 2 in 1.5ms"),
+            html.contains("1.5 ms in 1 collection: 1 of generation 2 in 1.5 ms"),
             "{html}"
         );
         assert!(
-            html.contains("9.0ms in 1 stretch, the longest 9.0ms from 4.0ms"),
+            html.contains("9.0 ms in 1 stretch, the longest 9.0 ms from 4.0 ms"),
             "{html}"
         );
 
@@ -1518,7 +1984,7 @@ mod tests {
             "{html}"
         );
         assert!(
-            html.contains("98ms in 1 wait: shop.reports, loaded by request 01ALOADER"),
+            html.contains("98.0 ms in 1 wait: shop.reports, loaded by request 01ALOADER"),
             "{html}"
         );
     }
@@ -1562,7 +2028,7 @@ mod tests {
         // The table counts them, and each is a row below it, the nested
         // one indented and the one past the limit counted.
 
-        assert!(html.contains("1.5ms in 4 modules"), "{html}");
+        assert!(html.contains("1.5 ms in 4 modules"), "{html}");
         assert!(
             html.contains("<summary>Modules loaded on first use</summary>"),
             "{html}"
