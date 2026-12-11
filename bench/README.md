@@ -70,3 +70,9 @@ tables from the results (`charts.py`). It runs on Linux only:
 
 The first leaves its results in the VM, under `~/muru/bench/results/`; copy
 the directory to the host before drawing the charts.
+
+The results the pages were written from are kept in `pages/results/`, with
+the versions and the machine in its `manifest.json`, so the charts and
+tables can be redrawn without a run:
+
+    uv run python bench/pages/charts.py bench/pages/results
