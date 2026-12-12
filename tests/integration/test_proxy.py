@@ -58,6 +58,8 @@ def test_nothing_is_trusted_by_default(tmp_path: Path) -> None:
                 "X-Forwarded-Proto": "https",
                 "X-Real-IP": "203.0.113.6",
                 "Forwarded": "for=203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.8",
+                "True-Client-IP": "203.0.113.9",
             },
         )
 
@@ -68,6 +70,8 @@ def test_nothing_is_trusted_by_default(tmp_path: Path) -> None:
         assert "muru.proxy_addr" not in environ
         assert not any(key.startswith("HTTP_X_FORWARDED") for key in environ)
         assert "HTTP_X_REAL_IP" not in environ and "HTTP_FORWARDED" not in environ
+        assert "HTTP_CF_CONNECTING_IP" not in environ
+        assert "HTTP_TRUE_CLIENT_IP" not in environ
     finally:
         daemon.stop()
 

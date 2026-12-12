@@ -3606,8 +3606,8 @@ pub struct Proxy {
     pub trusted: Vec<String>,
     /// The header types applied from trusted peers: forwarded,
     /// x-forwarded-for, x-forwarded-proto, x-forwarded-host,
-    /// x-forwarded-port, x-forwarded-prefix and x-real-ip. The first four
-    /// when omitted.
+    /// x-forwarded-port, x-forwarded-prefix, x-real-ip, cf-connecting-ip
+    /// and true-client-ip. The first four when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("default" = ["forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]))]
     pub headers: Vec<String>,
@@ -3631,7 +3631,7 @@ pub const DEFAULT_PROXY_HEADERS: [&str; 4] = [
 ];
 
 /// Every header type `[proxy]` accepts.
-pub const PROXY_HEADERS: [&str; 7] = [
+pub const PROXY_HEADERS: [&str; 9] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-proto",
@@ -3639,6 +3639,8 @@ pub const PROXY_HEADERS: [&str; 7] = [
     "x-forwarded-port",
     "x-forwarded-prefix",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
 ];
 
 /// A virtual host, the `[host.NAME]` table (section 4.3).

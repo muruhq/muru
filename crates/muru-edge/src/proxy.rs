@@ -12,7 +12,7 @@ use http::HeaderMap;
 use muru_proto::edge::v1 as pb;
 
 /// Every forwarding header the edge knows, removed from untrusted peers.
-const FORWARDING_HEADERS: [&str; 7] = [
+const FORWARDING_HEADERS: [&str; 9] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-proto",
@@ -20,7 +20,15 @@ const FORWARDING_HEADERS: [&str; 7] = [
     "x-forwarded-port",
     "x-forwarded-prefix",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
 ];
+
+/// The header types that carry the client's address alone, as one
+/// address a content delivery network sets itself: X-Real-IP,
+/// CF-Connecting-IP (Cloudflare) and True-Client-IP (Akamai, and
+/// Cloudflare on request).
+const CLIENT_ADDRESS_HEADERS: [&str; 3] = ["x-real-ip", "cf-connecting-ip", "true-client-ip"];
 
 /// Who is trusted: an address range, or a class of addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +215,7 @@ impl Trust {
     pub fn detour() -> Self {
         Self {
             networks: vec![Network::Loopback],
-            headers: FORWARDING_HEADERS
+            headers: FORWARDING_HEADERS[..7]
                 .iter()
                 .map(|header| (*header).to_owned())
                 .collect(),
@@ -293,10 +301,14 @@ impl Trust {
                 "x-forwarded-prefix" => read_last(headers, "x-forwarded-prefix", |value| {
                     resolved.prefix = resolved.prefix.take().or_else(|| prefix(value));
                 }),
-                "x-real-ip" => read_last(headers, "x-real-ip", |value| {
-                    resolved.client = resolved.client.or_else(|| address(value));
-                }),
-                _ => {}
+                name => {
+                    if let Some(name) = CLIENT_ADDRESS_HEADERS.iter().find(|known| **known == name)
+                    {
+                        read_last(headers, name, |value| {
+                            resolved.client = resolved.client.or_else(|| address(value));
+                        });
+                    }
+                }
             }
         }
 
@@ -613,6 +625,41 @@ mod tests {
         let resolved = trust.resolve(&peer("192.0.2.1:4"), &mut map);
         assert_eq!(resolved, Resolved::default());
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn a_network_s_client_address_header_is_a_type_like_any_other() {
+        // Issue 1322: CF-Connecting-IP and True-Client-IP each carry one
+        // address. Named first, one wins over X-Forwarded-For; not named,
+        // it is removed as any other equivalent is.
+
+        for name in ["cf-connecting-ip", "true-client-ip"] {
+            let named = trust(&["loopback"], &[name, "x-forwarded-for"], true, false);
+            let mut map = headers(&[(name, "203.0.113.9"), ("x-forwarded-for", "198.51.100.1")]);
+            let resolved = named.resolve(&peer("127.0.0.1:4"), &mut map);
+            assert_eq!(resolved.client, Some(peer("203.0.113.9:0")), "{name}");
+            assert!(map.contains_key(name), "a configured header is kept");
+
+            let unnamed = trust(&["loopback"], &["x-forwarded-for"], true, false);
+            let mut map = headers(&[(name, "203.0.113.9"), ("x-forwarded-for", "198.51.100.1")]);
+            let resolved = unnamed.resolve(&peer("127.0.0.1:4"), &mut map);
+            assert_eq!(resolved.client, Some(peer("198.51.100.1:0")), "{name}");
+            assert!(!map.contains_key(name), "an equivalent not named goes");
+
+            let mut map = headers(&[(name, "203.0.113.9")]);
+            let resolved = named.resolve(&peer("192.0.2.1:4"), &mut map);
+            assert_eq!(resolved, Resolved::default(), "{name}");
+            assert!(map.is_empty(), "an untrusted peer's is removed");
+        }
+
+        // A development run's loopback trust and a detour's take neither.
+
+        for trust in [Trust::loopback(), Trust::detour()] {
+            let mut map = headers(&[("cf-connecting-ip", "203.0.113.9")]);
+            let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+            assert_eq!(resolved.client, None);
+            assert!(map.is_empty());
+        }
     }
 
     #[test]

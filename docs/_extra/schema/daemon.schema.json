@@ -896,7 +896,7 @@
             "x-forwarded-proto",
             "x-forwarded-host"
           ],
-          "description": "The header types applied from trusted peers: forwarded, x-forwarded-for, x-forwarded-proto, x-forwarded-host, x-forwarded-port, x-forwarded-prefix and x-real-ip. The first four when omitted.",
+          "description": "The header types applied from trusted peers: forwarded, x-forwarded-for, x-forwarded-proto, x-forwarded-host, x-forwarded-port, x-forwarded-prefix, x-real-ip, cf-connecting-ip and true-client-ip. The first four when omitted.",
           "items": {
             "type": "string"
           },

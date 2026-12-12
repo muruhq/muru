@@ -39,10 +39,20 @@ says that it is one.
 `loopback`, `private` (RFC 1918, unique local and link-local addresses)
 and `unix`. `headers` lists the header types to apply from a trusted
 peer: `forwarded` (RFC 7239), `x-forwarded-for`, `x-forwarded-proto`,
-`x-forwarded-host`, `x-forwarded-port`, `x-forwarded-prefix` and
-`x-real-ip`; the first four are used when the key is omitted. The types
-are read in the order listed, and where two name the same thing the first
-wins.
+`x-forwarded-host`, `x-forwarded-port`, `x-forwarded-prefix`,
+`x-real-ip`, `cf-connecting-ip` and `true-client-ip`; the first four are
+used when the key is omitted. The types are read in the order listed, and
+where two name the same thing the first wins.
+
+`x-real-ip`, `cf-connecting-ip` and `true-client-ip` each carry the
+client's address alone, as the network in front set it. Behind
+Cloudflare, name `cf-connecting-ip` before `x-forwarded-for`:
+
+```toml
+[proxy]
+trusted = ["loopback"]
+headers = ["cf-connecting-ip", "x-forwarded-for", "x-forwarded-proto"]
+```
 
 ## What the application sees
 
