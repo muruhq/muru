@@ -1395,6 +1395,14 @@ command = ['/bin/sleep', '600']
         assert serve.admin("/readyz") == (200, "ok\n")
         assert serve.admin("/startupz") == (200, "ok\n")
 
+        # Issue 1324: the metrics say how the services chosen are.
+
+        metrics = serve.admin("/metrics")[1]
+        assert '\nmuru_service_up{service="sidecar"} 1\n' in metrics, metrics
+        assert '\nmuru_service_instances{service="worker",state="running"} 1\n' in metrics
+        assert '\nmuru_service_start_time_seconds{service="worker",instance="0"} ' in metrics
+        assert 'service="extra"' not in metrics, metrics
+
         # The service commands work inside the container, on the
         # services chosen, and the lines kept are the service's log.
 

@@ -6126,6 +6126,7 @@ async fn run_with(
             &spool_dir,
             resolved.places.data.as_ref(),
         ),
+        Arc::clone(&services),
         serve_limits::SharedReport::default(),
     );
 

@@ -1053,12 +1053,15 @@ fn restart_under_way() -> Option<pb::RestartStatus> {
 /// What a run's and a serve's metrics say of where they run (section
 /// 11.1, issue 1261), beside the request figures: the file systems
 /// their directories are on and, under `muructl serve` in a cgroup v2,
-/// the cgroup's figures. Built once at the start and shared by the
-/// admin socket, the serve's admin port and the dashboard, so the three
-/// agree.
+/// the cgroup's figures; and of the project's services they supervise
+/// (issue 1324), which a serve has before its application is served.
+/// Built once at the start and shared by the admin socket, the serve's
+/// admin port and the dashboard, so the three agree.
 pub struct SystemSamples {
     /// The directories the run writes to, which its status gives too.
     pub dirs: Vec<muru_controller::filesystems::Dir>,
+    /// The project's services.
+    services: crate::run_services::Shared,
     /// The container's limits as the memory check last read them; none
     /// for a development run and outside a cgroup v2.
     limits: crate::serve_limits::SharedReport,
@@ -1069,13 +1072,18 @@ impl SystemSamples {
     /// what the daemon's waits.
     const FILE_SYSTEMS: Duration = Duration::from_secs(2);
 
-    /// The samples of `dirs`' file systems and of the limits `limits`
-    /// holds.
+    /// The samples of `dirs`' file systems, of `services` and of the
+    /// limits `limits` holds.
     pub fn new(
         dirs: Vec<muru_controller::filesystems::Dir>,
+        services: crate::run_services::Shared,
         limits: crate::serve_limits::SharedReport,
     ) -> Arc<Self> {
-        Arc::new(Self { dirs, limits })
+        Arc::new(Self {
+            dirs,
+            services,
+            limits,
+        })
     }
 
     /// The report the limits are kept in, for the memory check to fill.
@@ -1086,9 +1094,10 @@ impl SystemSamples {
     /// The samples now: the file systems asked off the runtime and left
     /// out when one does not answer in time, so a file system that
     /// hangs holds no scrape up, then the cgroup's figures as last
-    /// read, with no read of the cgroup for the scrape.
+    /// read, with no read of the cgroup for the scrape, and the
+    /// services as they are.
     pub async fn samples(&self) -> Vec<muru_edge::metrics::Sample> {
-        let mut samples = Vec::new();
+        let mut samples = self.services.lock().await.samples();
 
         let asked = {
             let dirs = self.dirs.clone();
@@ -2723,7 +2732,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("a directory");
         let dirs = vec![muru_controller::filesystems::Dir::new("run", dir.path())];
-        let system = super::SystemSamples::new(dirs, Default::default());
+        let system = super::SystemSamples::new(dirs, Default::default(), Default::default());
         let text = system.text().await;
         assert!(text.contains("\nmuru_filesystem_size_bytes{"), "{text}");
         assert!(text.contains("dirs=\"run\"} "), "{text}");
