@@ -552,6 +552,7 @@ impl Admin for Service {
 
         Ok(Response::new(pb::Status {
             file_systems,
+            tunnel: None,
             caps,
             services,
             budget_memory,

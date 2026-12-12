@@ -704,6 +704,13 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         run(args.timestamps || args.no_timestamps, "timestamps"),
     ));
 
+    // Section 13.17: the tunnel table, when a layer has one. It acts
+    // only with --tunnel, which is no setting.
+
+    if serving.tunnel != muru_config::RunTunnel::default() {
+        rows.push(Row::new("tunnel", &serving.tunnel, run(false, "tunnel")));
+    }
+
     let rows: Vec<Row> = rows.into_iter().flatten().collect();
 
     let mut notes = match source {

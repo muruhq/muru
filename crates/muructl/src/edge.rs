@@ -178,6 +178,7 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             spool,
             rate_buckets: args.rate_buckets.clone(),
             recorder: None,
+            tunnel: None,
         },
         inherited,
         Arc::clone(&resolver),

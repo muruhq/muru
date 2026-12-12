@@ -40,6 +40,11 @@ pub struct PreviewArgs {
     #[arg(long)]
     print: bool,
 
+    /// Print the link as a QR code as well, for a phone to scan: for an
+    /// entry link to a development run's tunnel.
+    #[arg(long, conflicts_with_all = ["list", "header"])]
+    qr: bool,
+
     /// Print the Muru-Preview header that previews the release without a
     /// cookie, for curl or a test client.
     #[arg(long, conflicts_with_all = ["list", "print", "host", "name", "valid_for"])]
@@ -267,9 +272,76 @@ fn open_link(link: &pb::PreviewLink, others: usize, release: &str) {
     });
 }
 
+/// A link as a QR code of half-height blocks, for a terminal.
+fn qr_code(link: &str) -> anyhow::Result<String> {
+    let code = qrcode::QrCode::new(link.as_bytes())
+        .map_err(|error| anyhow::anyhow!("the link does not fit a QR code: {error}"))?;
+
+    Ok(code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build())
+}
+
+/// `muructl preview` against a development run (section 13.17): a
+/// one-time entry link through the gate of its tunnel, printed for
+/// whoever it is passed on to and never opened here, since the browser
+/// on this machine reaches the run on loopback.
+async fn tunnel_link(client: &mut Client, args: &PreviewArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        args.target.is_none() && !args.header && !args.list,
+        "a development run has no release to preview: muructl preview gives an entry link to \
+         its tunnel, and takes --print, --qr and --valid-for alone"
+    );
+
+    let preview = mint(
+        client,
+        &(String::new(), String::new()),
+        Asked {
+            host: args.host.as_deref(),
+            name: args.name.as_deref(),
+            valid_for: args.valid_for,
+            new_secret: args.new_secret,
+            ..Asked::default()
+        },
+    )
+    .await?;
+
+    if args.output.json {
+        return crate::admin::print_answer(&preview);
+    }
+
+    let link = preview
+        .links
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("the run gave no entry link"))?;
+    println!("{}", link.url);
+
+    if args.qr {
+        println!("{}", qr_code(&link.url)?);
+    }
+
+    Ok(())
+}
+
 /// Run `muructl preview`.
 pub async fn preview(args: PreviewArgs) -> anyhow::Result<()> {
     let mut client = muru_controller::client::connect(&args.socket.endpoint()?).await?;
+
+    // Section 13.17: a development run is asked for an entry link to its
+    // tunnel; only a daemon has releases to preview.
+
+    if let Ok(status) = client.get_status(pb::GetStatusRequest {}).await
+        && status.get_ref().kind == "run"
+    {
+        return tunnel_link(&mut client, &args).await;
+    }
+
+    anyhow::ensure!(
+        !args.qr,
+        "--qr is for an entry link to a development run's tunnel"
+    );
+
     let target = target(&mut client, args.target.as_deref()).await?;
 
     // Every address's link is asked for, so the first whose name reaches

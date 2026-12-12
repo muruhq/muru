@@ -1004,7 +1004,7 @@ mod tests {
     #[test]
     fn a_detour_has_no_listener_flags() {
         for flag in [
-            "--bind", "--port", "--public", "--open", "--https", "--host",
+            "--bind", "--port", "--public", "--open", "--https", "--host", "--tunnel",
         ] {
             assert!(
                 DetourOnly::try_parse_from(["detour", flag, "x"]).is_err(),

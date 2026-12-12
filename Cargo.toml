@@ -68,6 +68,7 @@ pyo3 = "0.30"
 # TLS runs on the ring provider everywhere (ADR 0024): no aws-lc-rs, so no
 # cmake. Keep every rustls-family crate on the same provider features.
 rusqlite = { version = "0.43", features = ["bundled"] }
+qrcode = { version = "0.15", default-features = false }
 regex = "1"
 ring = "0.17"
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-io"] }

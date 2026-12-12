@@ -129,6 +129,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | user, group, umask, limits | application | daemon's user, none | 10.9 |
 | data_dir, media_dir, uploads_dir | application | STATE/data/APP, media, uploads (relative ones in data_dir) | 13.8 |
 | data_dir | `[tool.muru.run]`, muru.local.toml `[run]` | runs/NAME-HASH/data in the user state location | 13.8 |
+| tunnel: { access: link or open; open_paths; command; args; provider }, the quick tunnel `--tunnel` starts, which the table never starts | `[tool.muru.run.tunnel]`, muru.local.toml `[run.tunnel]` | access link, command cloudflared, provider cloudflared, no open paths | 13.17 |
 | data_dir, media_dir, uploads_dir, static_dir | `[tool.muru.serve]` (and `--data-dir` and the rest, `MURU_SERVE_DATA_DIR` and the rest) | none, media, uploads, staticfiles | 13.9 |
 | places.NAME: a default (a place reference or a relative path in the source), or { default, create, mode }, or {} for none | `[tool.muru.places]` | none; create no, mode as the umask leaves it | 4.9 |
 | places.NAME: a path or a place reference, or { path, create, mode }; a relative path is the project's with no `..`, and an absolute one is taken by muru.local.toml, the serve file, `--place` and `MURU_SERVE_PLACE_NAME` but not by the run and serve tables; the daemon's files take any path, a relative one from the file's directory | `[tool.muru.run.places]`, muru.local.toml `[places]`, `--place`; `[tool.muru.serve.places]`, the serve file's `[places]`, `MURU_SERVE_PLACE_NAME`, `--place`; `[app.NAME.places]`; the daemon's `[places]` | the declaration's default | 13.8 |
@@ -174,6 +175,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | Overlays | overlay.activated, overlay.ended, overlay.skipped, overlay.would_activate, overlay.warming, overlay.promoted, overlay.end_refused |
 | Clients | ratelimit.enforcing, client_class.list_reloaded |
 | Dashboard | dashboard.login_issued |
+| A run's tunnel | tunnel.started, tunnel.exited, tunnel.failed, tunnel.crash_looping, tunnel.stopped, tunnel.killed, tunnel.up, tunnel.down (section 13.17) |
 | Commands | command.started, command.finished, command.failed |
 | Detours | detour.opened, detour.traffic, detour.closed |
 | Debugging | request.soft_timeout, request.past_deadline, debug.profile, debug.trace, debug.memory, debug.exec, debug.bundle, debug.breakpoint, debug.breakpoint_expired, debug.attached, debug.detached |

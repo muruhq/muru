@@ -1960,6 +1960,13 @@ fn text_line(record: &Record) -> String {
         let _ = write!(line, " class={}", record.client_class);
     }
 
+    // A request that came through a run's tunnel is marked with the
+    // address its visitor had (section 13.17).
+
+    if record.listener == crate::tunnel::LISTENER {
+        let _ = write!(line, " tunnel={}", record.client);
+    }
+
     if let Some(worker) = record.worker {
         let _ = write!(line, " worker={worker}");
     }

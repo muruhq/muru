@@ -3606,8 +3606,8 @@ pub struct Proxy {
     pub trusted: Vec<String>,
     /// The header types applied from trusted peers: forwarded,
     /// x-forwarded-for, x-forwarded-proto, x-forwarded-host,
-    /// x-forwarded-port, x-forwarded-prefix and x-real-ip. The first four
-    /// when omitted.
+    /// x-forwarded-port, x-forwarded-prefix, x-real-ip, cf-connecting-ip
+    /// and true-client-ip. The first four when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("default" = ["forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]))]
     pub headers: Vec<String>,
@@ -3631,7 +3631,7 @@ pub const DEFAULT_PROXY_HEADERS: [&str; 4] = [
 ];
 
 /// Every header type `[proxy]` accepts.
-pub const PROXY_HEADERS: [&str; 7] = [
+pub const PROXY_HEADERS: [&str; 9] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-proto",
@@ -3639,6 +3639,8 @@ pub const PROXY_HEADERS: [&str; 7] = [
     "x-forwarded-port",
     "x-forwarded-prefix",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
 ];
 
 /// A virtual host, the `[host.NAME]` table (section 4.3).
@@ -9333,6 +9335,109 @@ pub struct RunSettings {
     /// one run. A table of muru.local.toml alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
+    /// The quick tunnel `muructl run --tunnel` starts (section 13.17):
+    /// who may use its public address and how its agent is run. The
+    /// table configures the tunnel and never starts one, which only the
+    /// flag does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<RunTunnel>,
+}
+
+/// Who may use the public address of a run's tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelAccess {
+    /// Whoever entered by an entry link, and anyone for `open_paths`.
+    #[default]
+    Link,
+    /// Anyone who has the address.
+    Open,
+}
+
+words!(TunnelAccess { Link => "link", Open => "open" });
+
+/// The agent that makes a tunnel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TunnelProvider {
+    /// Cloudflare's `cloudflared`, as a quick tunnel.
+    #[default]
+    Cloudflared,
+}
+
+words!(TunnelProvider { Cloudflared => "cloudflared" });
+
+/// The `[tool.muru.run.tunnel]` table of a pyproject.toml, or
+/// `[run.tunnel]` in a muru.toml and in muru.local.toml (section 13.17):
+/// the quick tunnel of `muructl run --tunnel`. It does nothing without
+/// the flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTunnel {
+    /// Who may use the tunnel's address: `link`, those who entered by an
+    /// entry link, or `open`, anyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "link"))]
+    pub access: Option<TunnelAccess>,
+    /// Path prefixes anyone may request through the tunnel without an
+    /// entry link, such as a webhook's. Each covers its own path and
+    /// those under it: `/webhooks` covers `/webhooks` and
+    /// `/webhooks/stripe`, not `/webhooksx`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_paths: Vec<String>,
+    /// The agent's program: a name found on `PATH`, or a path, a
+    /// relative one taken from the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub command: Option<String>,
+    /// Arguments passed to the agent as given, after Muru's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// The agent that makes the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub provider: Option<TunnelProvider>,
+}
+
+impl RunTunnel {
+    /// This table with `over` laid on top: a key `over` sets wins, and
+    /// the lists add, this table's entries first.
+    pub fn layered(&self, over: &RunTunnel) -> RunTunnel {
+        let join = |under: &[String], over: &[String]| {
+            under.iter().chain(over).cloned().collect::<Vec<_>>()
+        };
+
+        RunTunnel {
+            access: over.access.or(self.access),
+            open_paths: join(&self.open_paths, &over.open_paths),
+            command: over.command.clone().or_else(|| self.command.clone()),
+            args: join(&self.args, &over.args),
+            provider: over.provider.or(self.provider),
+        }
+    }
+
+    /// Check the values: each open path is a path, and the command is
+    /// not empty.
+    pub fn check(&self) -> Result<(), String> {
+        for path in &self.open_paths {
+            if !path.starts_with('/') {
+                return Err(format!("tunnel: open_paths: {path:?} must start with /"));
+            }
+
+            muru_common::paths::check_text(path)
+                .map_err(|error| format!("tunnel: open_paths: {error}"))?;
+        }
+
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|command| command.trim().is_empty())
+        {
+            return Err("tunnel: command is empty".to_owned());
+        }
+
+        Ok(())
+    }
 }
 
 impl RunSettings {
@@ -9390,12 +9495,20 @@ impl RunSettings {
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
             limits: over.limits.clone().or_else(|| self.limits.clone()),
+            tunnel: match (&self.tunnel, &over.tunnel) {
+                (Some(under), Some(over)) => Some(under.layered(over)),
+                (under, over) => over.clone().or_else(|| under.clone()),
+            },
         }
     }
 
     /// Check the values, as the flags they stand for are checked.
     pub fn check(&self) -> Result<(), String> {
         check_request_caps(self.limits.as_ref())?;
+
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.check()?;
+        }
 
         for (key, port) in [("port", &self.port), ("https_port", &self.https_port)] {
             if let Some(RunPort::Named(name)) = port
@@ -12270,6 +12383,38 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(bad("slow = 'soon'").starts_with("slow:"));
         assert!(bad("access_log = 'terminal'").contains("not on, errors or off"));
         assert!(bad("dashboard = 'yes'").contains("127.0.0.1:8081, or off"));
+    }
+
+    #[test]
+    fn a_run_s_tunnel_table_layers_and_is_checked() {
+        // Issue 1322: the project says which paths are open, a local
+        // file where the agent is; the lists add and a key set wins.
+
+        let read = |text: &str| toml::from_str::<RunSettings>(text).unwrap();
+        let project = read("[tunnel]\nopen_paths = ['/webhooks/']\naccess = 'open'\n");
+        let local = read(
+            "[tunnel]\ncommand = '/opt/bin/cloudflared'\nopen_paths = ['/hooks']\n\
+             access = 'link'\nargs = ['--protocol', 'http2']\n",
+        );
+        let layered = project.layered(&local).tunnel.unwrap();
+
+        assert_eq!(layered.access, Some(TunnelAccess::Link));
+        assert_eq!(layered.open_paths, ["/webhooks/", "/hooks"]);
+        assert_eq!(layered.command.as_deref(), Some("/opt/bin/cloudflared"));
+        assert_eq!(layered.args, ["--protocol", "http2"]);
+        assert_eq!(layered.provider, None);
+        assert_eq!(
+            project.layered(&RunSettings::default()).tunnel,
+            project.tunnel
+        );
+        assert_eq!(RunSettings::default().layered(&local).tunnel, local.tunnel);
+
+        let bad = |text: &str| read(text).check().unwrap_err();
+        assert!(bad("[tunnel]\nopen_paths = ['webhooks']").contains("must start with /"));
+        assert!(bad("[tunnel]\ncommand = ' '").contains("command is empty"));
+        assert!(toml::from_str::<RunSettings>("[tunnel]\nprovider = 'ngrok'").is_err());
+        assert!(toml::from_str::<RunSettings>("[tunnel]\naccess = 'private'").is_err());
+        assert!(toml::from_str::<RunSettings>("[tunnel]\nenabled = true").is_err());
     }
 
     #[test]

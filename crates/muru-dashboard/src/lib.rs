@@ -85,6 +85,9 @@ pub struct Data {
     pub listen: String,
     /// The HTTPS address, when TLS is on.
     pub https: Option<String>,
+    /// The run's tunnel, as its address and state, when it has one:
+    /// never an entry link.
+    pub tunnel: Option<String>,
     /// Figures for the last minute.
     pub summary: Summary,
     /// One row per worker.
@@ -327,6 +330,9 @@ pub struct RequestRow {
     pub worker: String,
     /// The request identifier.
     pub request_id: String,
+    /// The client's address, for a request that came through the run's
+    /// tunnel, which the row is marked for.
+    pub tunnel: Option<String>,
 }
 
 /// Produces the data for one rendering.
@@ -1800,6 +1806,25 @@ mod tests {
             .unwrap();
         assert!(page.contains(r#"<tr class="request queued">"#));
         assert!(page.contains(r#"<i class="ph-queue" style="width:90.0%"></i>"#));
+    }
+
+    // A request that came through a run's tunnel is marked in the list,
+    // with its visitor's address (section 13.17).
+
+    #[test]
+    fn a_request_through_the_tunnel_is_marked() {
+        let row = |tunnel: Option<&str>| super::RequestRow {
+            tunnel: tunnel.map(str::to_owned),
+            ..super::RequestRow::default()
+        };
+        let data = super::Data {
+            requests: vec![row(None), row(Some("203.0.113.7"))],
+            ..super::Data::default()
+        };
+        let page = super::RequestsFragment { data: &data }.render().unwrap();
+
+        assert_eq!(page.matches(r#"class="via""#).count(), 1);
+        assert!(page.contains(r#"title="Through the tunnel, from 203.0.113.7">tunnel</span>"#));
     }
 
     #[test]

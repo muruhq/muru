@@ -342,7 +342,7 @@ The same keys apply at `[listener.proxy]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `forwarded_headers` | string | `"keep"` | What becomes of the forwarding headers once applied. `keep`: The configured headers stay for the application, other forwarding headers are removed. `consume`: Every forwarding header is removed; the application sees only the resolved values. |
-| `headers` | array of strings | `["forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]` | The header types applied from trusted peers: forwarded, x-forwarded-for, x-forwarded-proto, x-forwarded-host, x-forwarded-port, x-forwarded-prefix and x-real-ip. The first four when omitted. |
+| `headers` | array of strings | `["forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]` | The header types applied from trusted peers: forwarded, x-forwarded-for, x-forwarded-proto, x-forwarded-host, x-forwarded-port, x-forwarded-prefix, x-real-ip, cf-connecting-ip and true-client-ip. The first four when omitted. |
 | `recursive` | boolean | `true` | Walk a chain of addresses from the right past trusted proxies to the first untrusted one, rather than take the rightmost. |
 | `trusted` | array of strings |  | Addresses, CIDR ranges, or the words loopback, private and unix. Nothing is trusted when empty. |
 

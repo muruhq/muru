@@ -116,6 +116,8 @@ pub enum Modes {
     DaemonAndServe,
     /// The daemon alone.
     Daemon,
+    /// `muructl run` alone, which is where a quick tunnel is.
+    Run,
 }
 
 impl Modes {
@@ -125,6 +127,7 @@ impl Modes {
             Self::All => true,
             Self::DaemonAndServe => mode != Mode::Run,
             Self::Daemon => mode == Mode::Daemon,
+            Self::Run => mode == Mode::Run,
         }
     }
 
@@ -135,6 +138,7 @@ impl Modes {
             Self::All => "",
             Self::DaemonAndServe => "; under the daemon and `muructl serve`",
             Self::Daemon => "; under the daemon",
+            Self::Run => "; under `muructl run --tunnel`",
         }
     }
 }
@@ -574,6 +578,18 @@ pub const FAMILIES: &[Family] = &[
         kind: Kind::Counter,
         help: "TLS handshakes a listener began, by result: completed, failed or timed_out.",
         modes: Modes::All,
+    },
+    Family {
+        name: "muru_tunnel_requests_total",
+        kind: Kind::Counter,
+        help: "Requests that arrived through the tunnel, by status class, the gate's own answers among them.",
+        modes: Modes::Run,
+    },
+    Family {
+        name: "muru_tunnel_gate_total",
+        kind: Kind::Counter,
+        help: "What the tunnel's gate answered itself, by outcome: refused (no gate cookie), entered (an entry link used) or entry_refused (an entry link unknown, used or expired).",
+        modes: Modes::Run,
     },
     Family {
         name: "muru_snapshot_version",
@@ -1045,6 +1061,9 @@ struct Inner {
     rate_limited: BTreeMap<(String, String, String), u64>,
     /// TLS handshakes by listener and result (section 4.3).
     tls_handshakes: BTreeMap<(String, &'static str), u64>,
+    /// Requests that arrived through a run's tunnel, by status class
+    /// (section 13.17).
+    tunnel_requests: BTreeMap<String, u64>,
     /// Body bytes received from clients and sent to them, by
     /// application, release and listener.
     bytes: BTreeMap<(String, String, String), (u64, u64)>,
@@ -1122,6 +1141,17 @@ impl Metrics {
             client_class: record.client_class.clone(),
         };
         *inner.requests.entry(key).or_default() += 1;
+
+        // Section 13.17: the tunnel's traffic has a family of its own,
+        // so the main one takes no listener label.
+
+        if record.listener == crate::tunnel::LISTENER {
+            *inner
+                .tunnel_requests
+                .entry(format!("{}xx", record.status / 100))
+                .or_default() += 1;
+        }
+
         let by_group = DurationKey {
             app: record.app.clone(),
             release: record.release.clone(),
@@ -1472,6 +1502,14 @@ impl Metrics {
                 value: *count as f64,
             });
             histogram.samples(LIVE_WORKER_DURATION, &labels, &mut samples);
+        }
+
+        for (status, count) in &inner.tunnel_requests {
+            samples.push(Sample::new(
+                crate::tunnel::REQUESTS,
+                &[("status", status.as_str())],
+                *count as f64,
+            ));
         }
 
         for ((listener, result), count) in &inner.tls_handshakes {
@@ -2127,7 +2165,7 @@ mod tests {
 
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/howto/metrics.md");
         let guide = std::fs::read_to_string(path).expect("the metrics how-to is readable");
-        let notes = [Modes::DaemonAndServe, Modes::Daemon].map(Modes::note);
+        let notes = [Modes::DaemonAndServe, Modes::Daemon, Modes::Run].map(Modes::note);
 
         for family in FAMILIES {
             let start = format!("| `{}` |", family.name);
@@ -2158,6 +2196,7 @@ mod tests {
                 Sample::new("muru_cgroup_cpu_quota", &[], 2.0),
                 Sample::new("muru_server_exits_total", &[], 3.0),
                 Sample::new(LIVE_WORKER_BUSY, &[], 4.0),
+                Sample::new(crate::tunnel::GATE, &[], 5.0),
             ]
         };
         let names = |mode| -> Vec<String> {
@@ -2168,6 +2207,7 @@ mod tests {
         };
 
         assert_eq!(names(Mode::Daemon).len(), 4);
+        assert!(!names(Mode::Daemon).contains(&crate::tunnel::GATE.to_owned()));
         assert_eq!(
             names(Mode::Serve),
             [
@@ -2176,7 +2216,44 @@ mod tests {
                 LIVE_WORKER_BUSY
             ]
         );
-        assert_eq!(names(Mode::Run), ["muru_requests_total", LIVE_WORKER_BUSY]);
+        assert_eq!(
+            names(Mode::Run),
+            ["muru_requests_total", LIVE_WORKER_BUSY, crate::tunnel::GATE]
+        );
+    }
+
+    #[test]
+    fn the_tunnel_s_requests_are_counted_by_status_class_in_a_family_of_their_own() {
+        // Issue 1322: the listener named tunnel marks them, and a run
+        // without a tunnel has no series of the family.
+
+        let metrics = Metrics::default();
+        metrics.observe(&record(200, "", Some(0), 4));
+        assert!(!render(&metrics.samples()).contains("muru_tunnel_requests_total"));
+
+        let through = |status: u16, reason: &str| Record {
+            listener: crate::tunnel::LISTENER.to_owned(),
+            ..record(status, reason, None, 0)
+        };
+        metrics.observe(&through(200, ""));
+        metrics.observe(&through(204, ""));
+        metrics.observe(&through(403, crate::tunnel::PRIVATE));
+        let text = render(&metrics.samples());
+
+        assert!(
+            text.contains("muru_tunnel_requests_total{status=\"2xx\"} 2\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("muru_tunnel_requests_total{status=\"4xx\"} 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "muru_request_bytes_total{app=\"shop\",release=\"r1\",listener=\"tunnel\"}"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

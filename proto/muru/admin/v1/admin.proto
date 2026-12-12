@@ -540,6 +540,20 @@ message Status {
   repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
   repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
   repeated FileSystem file_systems = 33; // the file systems the directories written to are on, each once, read when asked (issue 1258)
+  TunnelStatus tunnel = 34;         // a development run's quick tunnel (issue 1322); absent for a run without one, a serve and a daemon
+}
+
+// The quick tunnel of muructl run --tunnel (issue 1322): its public
+// address and where it stands. Never an entry link, which is a one-time
+// secret that reading status must not mint: PreviewRelease gives one.
+message TunnelStatus {
+  string url = 1;                   // https://NAME.trycloudflare.com while the tunnel is up; empty otherwise
+  string state = 2;                 // starting, up or restarting
+  string provider = 3;              // cloudflared
+  string access = 4;                // link: whoever entered by an entry link; open: anyone
+  repeated string open_paths = 5;   // the path prefixes anyone may request without an entry link
+  uint32 pid = 6;                   // the agent's process; 0 while it has none
+  uint64 restarts = 7;              // how often the agent was started again after an exit
 }
 
 // A file system that directories of Muru's are on (issue 1258), as
