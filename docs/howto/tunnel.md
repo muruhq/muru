@@ -23,7 +23,6 @@ muru: tunnel https://calm-river-example.trycloudflare.com (cloudflared quick tun
 muru: tunnel entry link, one use, valid 10m: https://calm-river-example.trycloudflare.com/_muru/tunnel/enter?token=6f1d...
 muru: more entry links: muructl preview --print
 muru: a new tunnel's address can take up to a minute to answer: asked for sooner, its name may be reported as not existing
-muru: a quick tunnel carries no Server-Sent Events, takes at most 200 requests in flight and has a new name each time it starts
 ```
 
 The tunnel starts before the application, which takes a few seconds.
@@ -205,13 +204,12 @@ A quick tunnel is for trying things out, and Cloudflare sets its limits:
   time. A run started soon after several others can be refused a tunnel
   for a few minutes.
 
-- It takes at most 200 requests in flight. Cloudflare answers the rest
-  with `429`.
-
-- It carries no Server-Sent Events.
-
-- Cloudflare limits the size of a request body and how long a response
-  may take.
+- Cloudflare limits what passes through it: how many requests are in
+  flight at once, the size of a request body, how long a response may
+  take, and the kinds of request and response it carries. The limits
+  are Cloudflare's and change with it, so consult
+  [Cloudflare's documentation of quick tunnels](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)
+  for what they are.
 
 `--tunnel` is a flag of `muructl run` alone. With `--public` as well,
 the run serves the local network directly and the tunnel beside it.

@@ -28,10 +28,6 @@ pub const LINK_VALID: Duration = Duration::from_secs(60);
 /// The longest an entry link can be used for.
 pub const LINK_VALID_MOST: Duration = Duration::from_secs(3600);
 
-/// What a quick tunnel cannot do, said once as a run with one starts.
-pub const LIMITS: &str = "a quick tunnel carries no Server-Sent Events, takes at most 200 \
-     requests in flight and has a new name each time it starts";
-
 /// What a run says with each new address: the agent is ready before the
 /// address is. Tried against a quick tunnel, the name was not yet in
 /// the DNS when the agent first said it was ready, Cloudflare's edge

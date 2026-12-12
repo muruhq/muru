@@ -6681,14 +6681,12 @@ async fn run_with(
     }
 
     // Section 13.17: the tunnel's address, who it is open to and an entry
-    // link, with what a quick tunnel cannot do, said once.
+    // link.
 
     if let Some(view) = &tunnel_view {
         for line in view.lines() {
             muru_common::muru_println!("{line}");
         }
-
-        muru_common::muru_println!("{}", run_tunnel::LIMITS);
     }
 
     let release_number = Arc::new(AtomicU32::new(1));
