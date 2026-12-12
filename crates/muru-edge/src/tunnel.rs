@@ -13,6 +13,7 @@
 //! is its own too, since routing expires a preview cookie that is no
 //! release's, and a visitor may need both at once.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -81,6 +82,10 @@ pub struct Gate {
     /// memory alone.
     secret: String,
     tokens: preview::Tokens,
+    /// The tunnel's public name as it is now, which the toolbar's Host
+    /// check takes for a request through the tunnel; none while the
+    /// tunnel is down.
+    hostname: RwLock<Option<String>>,
     refused: AtomicU64,
     entered: AtomicU64,
     entry_refused: AtomicU64,
@@ -140,6 +145,7 @@ impl Gate {
                 .collect(),
             secret: random(),
             tokens: preview::Tokens::default(),
+            hostname: RwLock::new(None),
             refused: AtomicU64::new(0),
             entered: AtomicU64::new(0),
             entry_refused: AtomicU64::new(0),
@@ -165,9 +171,20 @@ impl Gate {
         entry_target(&token)
     }
 
+    /// Tell the gate the tunnel's public name, each time the tunnel
+    /// comes up, or that it has none while the tunnel is down.
+    pub fn set_hostname(&self, hostname: Option<&str>) {
+        *self.hostname.write().expect("tunnel name poisoned") = hostname.map(str::to_owned);
+    }
+
+    /// The tunnel's public name as it is now.
+    pub(crate) fn hostname(&self) -> Option<String> {
+        self.hostname.read().expect("tunnel name poisoned").clone()
+    }
+
     /// Whether a request carries the gate cookie, its value compared in
     /// constant time.
-    fn admits(&self, headers: &http::HeaderMap) -> bool {
+    pub(crate) fn admits(&self, headers: &http::HeaderMap) -> bool {
         crate::routing::cookie(headers, COOKIE)
             .is_some_and(|given| crate::routing::same_secret(&self.secret, &given))
     }

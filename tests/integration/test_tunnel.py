@@ -41,18 +41,24 @@ def project(tmp_path: Path, table: str = "") -> tuple[Path, Path]:
     return directory, tmp_path / "state"
 
 
-def start(directory: Path, state: Path, mode: str = "ready") -> support.Server:
+def start(
+    directory: Path, state: Path, mode: str = "ready", args: tuple[str, ...] = ()
+) -> support.Server:
     return support.start(
         None,
         workers=1,
         chdir=directory,
-        args=["--tunnel"],
+        args=["--tunnel", *args],
         env={"FAKE_CLOUDFLARED_STATE": str(state), "FAKE_CLOUDFLARED_MODE": mode},
     )
 
 
 def through(
-    state: Path, method: str, path: str, cookie: str | None = None
+    state: Path,
+    method: str,
+    path: str,
+    cookie: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Make a request as a visitor to the tunnel's public address would."""
 
@@ -60,7 +66,7 @@ def through(
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
 
     try:
-        headers = {"Cookie": cookie} if cookie else {}
+        headers = {**(headers or {}), **({"Cookie": cookie} if cookie else {})}
         connection.request(method, path, headers=headers)
         response = connection.getresponse()
         found = {name.lower(): value for name, value in response.getheaders()}
@@ -233,6 +239,95 @@ def test_a_run_s_tunnel_is_gated_named_to_the_application_and_restarted(tmp_path
         return False
 
     assert wait_for(gone, timeout=10), f"the agent (pid {pid}) outlived the run"
+
+
+def enter(server: support.Server, state: Path) -> str:
+    """Use the run's first entry link, and give the gate's cookie."""
+
+    line = next(line for line in server.log().splitlines() if "tunnel entry link" in line)
+    status, headers, _ = through(state, "GET", entry_path(line))
+    assert status == 303, headers
+    return headers["set-cookie"].split(";", 1)[0]
+
+
+def test_the_toolbar_is_served_through_the_tunnel_to_a_browser_that_entered(
+    tmp_path: Path,
+) -> None:
+    # Issue 1329: the toolbar's Host check takes the tunnel's name, on
+    # the tunnel's listener alone and for a request with the gate's
+    # cookie, and a visitor to an open path gets no toolbar.
+
+    directory, state = project(tmp_path, 'open_paths = ["/page"]\n')
+    server = start(directory, state, args=("--toolbar",))
+    script = "/_muru/toolbar/toolbar.js"
+
+    try:
+        cookie = enter(server, state)
+        same_origin = {"Sec-Fetch-Site": "same-origin"}
+
+        status, headers, body = through(state, "GET", "/page", cookie=cookie)
+        assert status == 200
+        assert b"/_muru/toolbar/toolbar.js" in body, body
+
+        status, headers, body = through(state, "GET", script, cookie=cookie, headers=same_origin)
+        assert status == 200, body
+        assert headers["content-type"].startswith("text/javascript"), headers
+
+        # A page's own fetch of its records works too, and another
+        # site's page is still refused.
+
+        status, _, body = through(
+            state, "GET", "/_muru/toolbar/history", cookie=cookie, headers=same_origin
+        )
+        assert status == 200, body
+        cross = {"Sec-Fetch-Site": "cross-site"}
+        assert through(state, "GET", script, cookie=cookie, headers=cross)[0] == 403
+
+        # Without the cookie the script is the gate's to refuse, and an
+        # open path's page has no toolbar.
+
+        status, _, body = through(state, "GET", script)
+        assert status == 403
+        assert b"private" in body, body
+        status, _, body = through(state, "GET", "/page")
+        assert status == 200
+        assert b"/_muru/toolbar/" not in body, body
+
+        # The tunnel's name is answered on the tunnel's listener alone,
+        # and no other name is answered there.
+
+        name = {"Host": "fake-1.trycloudflare.com"}
+        assert server.request("GET", script, headers=name).status == 403
+        assert server.request("GET", script).status == 200
+
+        origin = json.loads((state / "args.json").read_text())
+        port = int(origin[origin.index("--url") + 1].rsplit(":", 1)[1])
+        direct = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+        try:
+            direct.request("GET", script, headers={"Cookie": cookie, "Host": "other.example"})
+            response = direct.getresponse()
+            response.read()
+            assert response.status == 403
+        finally:
+            direct.close()
+
+        # The check follows the tunnel's name when the agent starts again.
+
+        os.kill(int((state / "pid").read_text()), signal.SIGKILL)
+        assert server.wait_for_log("tunnel https://fake-2.trycloudflare.com", timeout=30)
+
+        def served() -> bool:
+            try:
+                found = through(state, "GET", script, cookie=cookie, headers=same_origin)
+            except OSError:
+                return False
+
+            return found[0] == 200
+
+        assert wait_for(served), server.log()
+    finally:
+        server.stop()
 
 
 def test_a_run_fails_when_its_tunnel_does_not_start(tmp_path: Path) -> None:

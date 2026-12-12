@@ -93,9 +93,20 @@ access = "open"
 ```
 
 Anyone who reaches the application through the tunnel sees a
-development run: error pages show tracebacks, and with the toolbar on
-they see the toolbar and its request records. The dashboard is not
-served through the tunnel.
+development run, whose error pages show tracebacks. The dashboard is
+not served through the tunnel.
+
+## The toolbar through the tunnel
+
+With `--toolbar`, a browser that entered by an entry link gets the
+[toolbar](toolbar.md) on the pages it loads through the tunnel, with
+the run's request records, as a browser on `localhost` does.
+
+No one else does. A visitor to one of the `open_paths` who has not
+entered gets the page without the toolbar, and the toolbar's own paths
+under `/_muru/toolbar/` answer `403`. Under `access = "open"` there are
+no entry links, so the toolbar is not served through the tunnel at all;
+it is still served on `localhost`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

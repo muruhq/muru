@@ -94,6 +94,16 @@ pub fn not_found() -> Response<ResponseBody> {
     plain(StatusCode::NOT_FOUND, "not found\n")
 }
 
+/// The answer under the reserved prefix to a request through a run's
+/// tunnel that does not hold the gate's cookie (issue 1329): a visitor
+/// to an open path, or anyone under open access.
+pub fn not_entered() -> Response<ResponseBody> {
+    plain(
+        StatusCode::FORBIDDEN,
+        "through the tunnel the toolbar answers only a browser that entered by an entry link\n",
+    )
+}
+
 /// Answer a request under the reserved prefix: under the toolbar's paths,
 /// its files, a record as JSON, one of its panels drawn, or the summaries
 /// of several records, and anything else not found, `path` being the
@@ -108,15 +118,21 @@ pub fn answer(
     links: &Links,
     recorder: &Recorder,
     renderer: &Renderer,
-    detour_run: bool,
+    hosts: Hosts<'_>,
 ) -> Response<ResponseBody> {
     if parts.method != Method::GET && parts.method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "only GET is served here\n");
     }
 
-    let hosts = (!detour_run).then(|| links.hosts());
+    let checked = match hosts {
+        Hosts::Any => allowed(&parts.headers, None),
+        Hosts::Run => allowed(&parts.headers, Some(&links.hosts())),
+        Hosts::Tunnel(name) => {
+            tunnel_host(&parts.headers, name).and_then(|()| allowed(&parts.headers, None))
+        }
+    };
 
-    if let Err(why) = allowed(&parts.headers, hosts.as_deref()) {
+    if let Err(why) = checked {
         return plain(StatusCode::FORBIDDEN, why);
     }
 
@@ -453,6 +469,38 @@ fn not_kept(request_id: &str) -> Response<ResponseBody> {
     let mut response = content("application/json", Bytes::from(body.to_string()));
     *response.status_mut() = StatusCode::NOT_FOUND;
     response
+}
+
+/// Which Host a request to the reserved prefix may name.
+#[derive(Debug, Clone, Copy)]
+pub enum Hosts<'a> {
+    /// Loopback and the run's own names: a request on a run's own
+    /// listeners.
+    Run,
+    /// Any, which is a detour's run: the daemon's edge has matched the
+    /// request to one of its virtual hosts already.
+    Any,
+    /// The name of the run's tunnel as it is now, and no other: a
+    /// request that arrived on the tunnel's listener and holds the
+    /// gate's cookie (section 4.24, issue 1329). None while the tunnel
+    /// has no name, when nothing is answered.
+    Tunnel(Option<&'a str>),
+}
+
+/// Why a request through a run's tunnel is refused for its Host, if it
+/// is: the Host is not the tunnel's name. Loopback names and the run's
+/// own are not the tunnel's, so they are refused here as any other.
+fn tunnel_host(headers: &HeaderMap, name: Option<&str>) -> Result<(), &'static str> {
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(crate::routing::host_only)
+        .unwrap_or_default();
+
+    match name {
+        Some(name) if name.eq_ignore_ascii_case(&host) => Ok(()),
+        _ => Err("through the tunnel the toolbar answers only to the tunnel's own name\n"),
+    }
 }
 
 /// Why a request to the reserved prefix is refused, if it is: a Host
@@ -1127,7 +1175,7 @@ mod tests {
                 &links,
                 &recorder,
                 &Renderer::new(None),
-                false,
+                Hosts::Run,
             )
         };
 
@@ -1276,6 +1324,31 @@ mod tests {
         assert!(allowed(&headers("x.echo.test", None), None).is_ok());
         assert!(allowed(&headers("shop.lan", Some("same-origin")), None).is_ok());
         assert!(allowed(&headers("shop.lan", Some("cross-site")), None).is_err());
+    }
+
+    // Issue 1329: a request through a run's tunnel names the tunnel's
+    // public host, which is the one Host answered there, as it is now.
+
+    #[test]
+    fn through_the_tunnel_only_the_tunnel_s_name_is_answered() {
+        let name = Some("calm-river.trycloudflare.com");
+        let headers = |host: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::HOST, HeaderValue::from_static(host));
+            headers
+        };
+        let asked = |host: &'static str| tunnel_host(&headers(host), name);
+
+        assert!(asked("calm-river.trycloudflare.com").is_ok());
+        assert!(asked("Calm-River.trycloudflare.com:443").is_ok());
+        assert!(asked("old-name.trycloudflare.com").is_err());
+        assert!(asked("localhost:8080").is_err());
+        assert!(asked("127.0.0.1").is_err());
+
+        // While the tunnel has no name nothing is answered.
+
+        let unnamed = headers("calm-river.trycloudflare.com");
+        assert!(tunnel_host(&unnamed, None).is_err());
     }
 
     #[test]

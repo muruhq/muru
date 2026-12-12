@@ -1899,6 +1899,13 @@ async fn serve<I>(
             let through_tunnel = shared.tunnel_on(&local);
             let mut gated = through_tunnel.and_then(|tunnel| tunnel.gate.answer(&mut parts));
 
+            // Issue 1329: through the tunnel the toolbar is for a browser
+            // that entered by an entry link, and for no one else: not a
+            // visitor to an open path, nor anyone under open access, who
+            // would read the run's request records.
+
+            let entered = through_tunnel.map(|tunnel| tunnel.gate.admits(&parts.headers));
+
             // Section 4.21: the daemon's edge tells a detour's run how each
             // request reached it, in a header only it sets. The header is
             // taken off before anything looks at the request, and believed
@@ -1928,6 +1935,18 @@ async fn serve<I>(
                     return Ok::<_, Infallible>(toolbar::not_found());
                 }
 
+                if entered == Some(false) {
+                    return Ok::<_, Infallible>(toolbar::not_entered());
+                }
+
+                let tunnel_name = through_tunnel.and_then(|tunnel| tunnel.gate.hostname());
+
+                let hosts = match (through_tunnel, detour_run) {
+                    (Some(_), _) => toolbar::Hosts::Tunnel(tunnel_name.as_deref()),
+                    (None, true) => toolbar::Hosts::Any,
+                    (None, false) => toolbar::Hosts::Run,
+                };
+
                 let renderer = shared
                     .renderer
                     .get_or_init(|| panels::Renderer::new(shared.links.dashboard()));
@@ -1937,7 +1956,7 @@ async fn serve<I>(
                     &shared.links,
                     recorder,
                     renderer,
-                    detour_run,
+                    hosts,
                 ));
             }
 
@@ -3054,6 +3073,7 @@ async fn serve<I>(
 
             if shared.links.toolbar_on()
                 && toolbar_for_request
+                && entered != Some(false)
                 && noted.as_ref().is_some_and(|noted| noted.recorded())
             {
                 match toolbar::insertable(&method, &parts.headers, &response) {

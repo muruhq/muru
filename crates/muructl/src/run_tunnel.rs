@@ -250,6 +250,14 @@ impl RunTunnel {
     /// Take what the tunnel says of itself into what is shared.
     fn note(&self) {
         let status = self.tunnel.status();
+
+        // Issue 1329: the gate is told the tunnel's name as it is now,
+        // for the toolbar's Host check, and that it has none while down.
+
+        self.view.gate.set_hostname(match status.state {
+            State::Up => status.hostname.as_deref(),
+            _ => None,
+        });
         *self.view.seen.lock().expect("tunnel poisoned") = Seen {
             state: status.state,
             hostname: status.hostname,
