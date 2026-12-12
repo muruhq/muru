@@ -351,19 +351,19 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_workers_desired",
         kind: Kind::Gauge,
         help: "Workers the autoscaler is bringing each group to, by application, release and group.",
-        modes: Modes::Daemon,
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_scaling_decisions_total",
         kind: Kind::Counter,
         help: "Autoscaler decisions, by application, release, group and direction.",
-        modes: Modes::Daemon,
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_churn_reaps_total",
         kind: Kind::Counter,
         help: "Workers the autoscaler reaped in the last hour, by application, release and group.",
-        modes: Modes::Daemon,
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_worker_requests_total",
@@ -657,7 +657,7 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_budget_memory_bytes",
         kind: Kind::Gauge,
         help: "The memory limit of the node's budget, where it has one.",
-        modes: Modes::Daemon,
+        modes: Modes::DaemonAndServe,
     },
 ];
 

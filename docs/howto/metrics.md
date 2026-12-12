@@ -72,9 +72,9 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
 | `muru_workers_ready` | gauge | app, release, group | workers listening for requests |
-| `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to; under the daemon |
-| `muru_scaling_decisions_total` | counter | app, release, group, direction | autoscaler decisions, `out` or `in`; under the daemon |
-| `muru_churn_reaps_total` | counter | app, release, group | workers the autoscaler reaped in the last hour, against its churn budget; under the daemon |
+| `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to; under the daemon and `muructl serve` |
+| `muru_scaling_decisions_total` | counter | app, release, group, direction | autoscaler decisions, `out` or `in`; under the daemon and `muructl serve` |
+| `muru_churn_reaps_total` | counter | app, release, group | workers the autoscaler reaped in the last hour, against its churn budget; under the daemon and `muructl serve` |
 | `muru_worker_requests_total` | counter | app, release, group, worker | requests a worker has served, as it last reported |
 | `muru_worker_requests_in_flight` | gauge | app, release, group, worker | requests a worker was serving when it last reported |
 | `muru_worker_modules_loaded_total` | counter | app, release, group, worker | modules a worker has loaded for the first time since the fork, as it last reported: a worker still loading code long after it started stands out |
@@ -123,7 +123,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_cgroup_cpu_periods_total` | counter | | the enforcement periods of the CPU quota that have passed; absent without a quota; under the daemon and `muructl serve` |
 | `muru_cgroup_cpu_throttled_periods_total` | counter | | the periods in which the cgroup used its whole quota and was stopped until the next; absent without a quota; under the daemon and `muructl serve` |
 | `muru_cgroup_cpu_throttled_seconds_total` | counter | | how long the quota has stopped the cgroup for; absent without a quota; under the daemon and `muructl serve` |
-| `muru_budget_memory_bytes` | gauge | | the memory limit of the [node's budget](scaling.md); absent when the node has none; under the daemon |
+| `muru_budget_memory_bytes` | gauge | | the memory that a scale-out is admitted against: the memory limit of the [node's budget](scaling.md) under the daemon, and under `muructl serve` the container's memory limit less the headroom kept under it; absent without a limit; under the daemon and `muructl serve` |
 
 A request answered before any release serves, or refused by the routing
 tables, carries no application or release labels. One the edge refuses

@@ -994,9 +994,11 @@ type Ready = BTreeMap<(String, String), Vec<(String, usize)>>;
 
 /// The samples of every release the run has served (issue 1325), from
 /// the builders the daemon's metrics use: the workers `ready`, what the
-/// workers last reported and the counts kept. A release that no longer
-/// serves keeps its counts, as a counter has to, and has no workers.
-fn release_samples(ready: &Ready) -> Vec<muru_edge::metrics::Sample> {
+/// workers last reported and the counts kept, with what the autoscalers
+/// of the release `scaled` names want and have done, which a serve has
+/// (issue 1323). A release that no longer serves keeps its counts, as a
+/// counter has to, and has no workers.
+fn release_samples(ready: &Ready, scaled: Option<Scaled<'_>>) -> Vec<muru_edge::metrics::Sample> {
     let releases = RELEASES.lock().expect("releases poisoned");
     let now = std::time::Instant::now();
     let nothing = Kept::default();
@@ -1007,6 +1009,11 @@ fn release_samples(ready: &Ready) -> Vec<muru_edge::metrics::Sample> {
     for key in keys {
         let kept = releases.get(key).unwrap_or(&nothing);
 
+        let scalers = match scaled {
+            Some(((app, release), scalers)) if (app, release) == (&*key.0, &*key.1) => scalers,
+            _ => &[],
+        };
+
         samples.extend(muru_controller::samples::release_samples(
             &muru_controller::samples::Release {
                 app: &key.0,
@@ -1014,7 +1021,7 @@ fn release_samples(ready: &Ready) -> Vec<muru_edge::metrics::Sample> {
                 ready: ready.get(key).map_or(&[], Vec::as_slice),
                 workers: &kept.workers,
                 counts: &kept.counts,
-                scalers: &[],
+                scalers,
             },
             now,
         ));
@@ -1022,6 +1029,12 @@ fn release_samples(ready: &Ready) -> Vec<muru_edge::metrics::Sample> {
 
     samples
 }
+
+/// A release, as application and release, with its groups' autoscalers.
+type Scaled<'a> = (
+    (&'a str, &'a str),
+    &'a [muru_controller::scaling::GroupScaling],
+);
 
 /// The restart of every worker the host has under way, as it last said
 /// how far it had got; none when none is.
@@ -1096,8 +1109,15 @@ impl SystemSamples {
             samples.extend(muru_controller::filesystems::samples(&systems));
         }
 
+        // Issue 1323: with a memory limit, what the serve admits its
+        // scale-outs against, as the daemon gives its node's budget.
+
         if let Some(limits) = &*self.limits.lock().expect("limits report poisoned") {
             samples.extend(muru_controller::filesystems::cgroup_samples(limits));
+            samples.extend(muru_controller::samples::budget_samples(
+                (limits.memory_max > 0)
+                    .then(|| crate::serve_scaling::budget_memory(limits.memory_max)),
+            ));
         }
 
         samples
@@ -1124,9 +1144,24 @@ pub async fn metrics_text(
 ) -> String {
     let system = system.samples().await;
     let routing = pools.current();
+
+    // Issue 1323: under serve, the autoscalers of the release it scales.
+
+    let releases = {
+        let scaling = processes
+            .scaling
+            .get()
+            .map(|scaling| scaling.lock().expect("scaling poisoned"));
+
+        release_samples(
+            &ready_workers(&routing),
+            scaling.as_ref().map(|scaling| scaling.scaled()),
+        )
+    };
+
     let samples = edge_samples(access_log.metrics(), &routing, connections)
         .into_iter()
-        .chain(release_samples(&ready_workers(&routing)))
+        .chain(releases)
         .chain(system);
     render(&aggregate(exported(processes.metrics_mode(), samples)))
 }
@@ -2712,6 +2747,14 @@ mod tests {
             text.contains("\nmuru_cgroup_memory_headroom_bytes 134217728\n"),
             "{text}"
         );
+
+        // Issue 1323: the limit less the headroom is what a scale-out
+        // is admitted against.
+
+        assert!(
+            text.contains("\nmuru_budget_memory_bytes 939524096\n"),
+            "{text}"
+        );
         assert!(!text.contains("muru_cgroup_cpu_quota"), "{text}");
     }
 
@@ -2798,13 +2841,17 @@ mod tests {
         super::count_worker_event(app, release, "worker.recycled", "", "max_requests");
         super::count_worker_event(app, release, "worker.exited", "", "crashed");
 
-        let told: Vec<Sample> = super::release_samples(&super::Ready::from([(
-            (app.to_owned(), release.to_owned()),
-            ready.clone(),
-        )]))
-        .into_iter()
-        .filter(|sample| sample.labels.contains(&("app".to_owned(), app.to_owned())))
-        .collect();
+        // A development run has no autoscaler, and a serve has its own.
+
+        let told = |scaled: Option<super::Scaled<'_>>| -> Vec<Sample> {
+            let ready = super::Ready::from([((app.to_owned(), release.to_owned()), ready.clone())]);
+
+            super::release_samples(&ready, scaled)
+                .into_iter()
+                .filter(|sample| sample.labels.contains(&("app".to_owned(), app.to_owned())))
+                .collect()
+        };
+        let scaled = Some(((app, release), &scalers[..]));
 
         let families = |samples: &[Sample]| -> BTreeSet<&'static str> {
             samples
@@ -2833,7 +2880,7 @@ mod tests {
         // A mode gives each of them but those the table of families
         // says it does not export, which are the only exceptions.
 
-        for mode in [Mode::Run, Mode::Serve] {
+        for (mode, told) in [(Mode::Run, told(None)), (Mode::Serve, told(scaled))] {
             let expected: BTreeSet<&str> = FAMILIES
                 .iter()
                 .filter(|family| family.modes.has(mode) && all.contains(family.name))
@@ -2845,12 +2892,12 @@ mod tests {
                 expected,
                 "{mode:?}"
             );
-        }
 
-        // What both give, they give alike.
+            // What both give, they give alike.
 
-        for sample in exported(Mode::Run, told) {
-            assert!(daemon.contains(&sample), "{sample:?} is the run's alone");
+            for sample in exported(mode, told) {
+                assert!(daemon.contains(&sample), "{sample:?} is not the daemon's");
+            }
         }
     }
 
