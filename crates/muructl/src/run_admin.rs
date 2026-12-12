@@ -308,6 +308,8 @@ pub struct RunState {
     pub host: SharedHostLink,
     /// What the application is served with, for its commands.
     pub served: Arc<Served>,
+    /// The run's quick tunnel (section 13.13); none without one.
+    pub tunnel: Option<crate::run_tunnel::Shared>,
     /// The commands running through the admin socket, which the run's
     /// shutdown stops and waits for.
     pub commands: muru_controller::commands::Underway,
@@ -664,6 +666,9 @@ pub struct Served {
     pub interpreter: Mutex<(PathBuf, Option<PathBuf>)>,
     /// The project's environment variables.
     pub env: Vec<(String, String)>,
+    /// The address of the run's tunnel (section 13.13), which a new
+    /// name replaces; none without a tunnel.
+    pub tunnel_url: Mutex<Option<String>>,
     /// What the application's processes start from when the environment
     /// is clean (issue 1052); none when the run passes its own on.
     pub base: Option<Vec<(String, String)>>,
@@ -675,6 +680,24 @@ impl Served {
     /// A rebuilt environment's interpreter and runtime library.
     pub fn replace(&self, python: PathBuf, pythonpath: Option<PathBuf>) {
         *self.interpreter.lock().expect("interpreter poisoned") = (python, pythonpath);
+    }
+
+    /// The address of the run's tunnel, as the workers are given it.
+    pub fn tunnel_url(&self) -> Option<String> {
+        self.tunnel_url.lock().expect("tunnel url poisoned").clone()
+    }
+
+    /// The tunnel has this address now.
+    pub fn set_tunnel_url(&self, url: Option<String>) {
+        *self.tunnel_url.lock().expect("tunnel url poisoned") = url;
+    }
+
+    /// The project's environment variables, with the tunnel's address
+    /// as it is now.
+    pub fn env(&self) -> Vec<(String, String)> {
+        let mut env = self.env.clone();
+        crate::run_tunnel::set_env(&mut env, self.tunnel_url().as_deref());
+        env
     }
 }
 
@@ -710,7 +733,7 @@ impl RunState {
             project: self.project.clone(),
             python,
             pythonpath,
-            env: self.served.env.clone(),
+            env: self.served.env(),
             base: self.served.base.clone(),
             secrets: std::sync::Arc::clone(&self.served.secrets),
         }
@@ -1817,6 +1840,74 @@ impl Admin for Service {
         ))
     }
 
+    /// Section 13.13: against a run with a tunnel, a one-time entry
+    /// link through the tunnel's gate. A run has no release to preview,
+    /// so what a preview asks of one is refused.
+    async fn preview_release(
+        &self,
+        request: Request<pb::PreviewReleaseRequest>,
+    ) -> Result<Response<pb::ReleasePreview>, Status> {
+        let request = request.into_inner();
+        let state = &self.state;
+
+        let Some(tunnel) = &state.tunnel else {
+            return Err(Status::failed_precondition(format!(
+                "muructl preview needs the daemon, or a development run with a tunnel: this is \
+                 the development run of {} ({}), started without --tunnel",
+                state.app,
+                state.listeners.join(", ")
+            )));
+        };
+
+        if request.new_secret || !request.host.is_empty() || !request.name.is_empty() {
+            return Err(Status::invalid_argument(
+                "an entry link to a run's tunnel takes --print, --qr and --valid-for alone",
+            ));
+        }
+
+        if !tunnel.gated() {
+            return Err(Status::failed_precondition(format!(
+                "the tunnel is open to anyone who has its address{}: it needs no entry link",
+                tunnel
+                    .url()
+                    .map(|url| format!(", {url}"))
+                    .unwrap_or_default()
+            )));
+        }
+
+        let valid_for = match request.valid_for_ms {
+            0 => crate::run_tunnel::LINK_VALID,
+            millis => Duration::from_millis(millis),
+        };
+
+        if valid_for > crate::run_tunnel::LINK_VALID_MOST {
+            return Err(Status::invalid_argument(
+                "an entry link is valid for at most 1h",
+            ));
+        }
+
+        let (Some(address), Some(url)) = (tunnel.url(), tunnel.link(valid_for)) else {
+            return Err(Status::failed_precondition(
+                "the tunnel is restarting and has no address for now",
+            ));
+        };
+
+        Ok(Response::new(pb::ReleasePreview {
+            links: vec![pb::PreviewLink {
+                url,
+                name: address.trim_start_matches("https://").to_owned(),
+                address,
+                bound: String::new(),
+            }],
+            header: String::new(),
+            others: 0,
+            unreachable: String::new(),
+            app: state.app.clone(),
+            release: state.release_named(),
+            valid_for_ms: valid_for.as_millis() as u64,
+        }))
+    }
+
     async fn get_status(
         &self,
         _: Request<pb::GetStatusRequest>,
@@ -1839,6 +1930,7 @@ impl Admin for Service {
 
         Ok(Response::new(pb::Status {
             file_systems,
+            tunnel: state.tunnel.as_ref().map(|tunnel| tunnel.status()),
             caps: state.caps.clone(),
             services: Vec::new(),
             budget_memory: None,
@@ -2717,7 +2809,6 @@ impl Admin for Service {
         preview_overlay(pb::PreviewOverlayRequest) -> pb::PreviewOverlayResponse, "muructl overlay";
         list_detours(pb::ListDetoursRequest) -> pb::ListDetoursResponse, "muructl detour";
         set_detour_traffic(pb::SetDetourTrafficRequest) -> pb::Detour, "muructl detour traffic";
-        preview_release(pb::PreviewReleaseRequest) -> pb::ReleasePreview, "muructl preview";
     }
 }
 

@@ -470,13 +470,7 @@ impl Tunnel {
     fn start_error(&self, reason: String) -> StartError {
         StartError {
             reason,
-            lines: self
-                .lines
-                .lock()
-                .expect("tunnel lines poisoned")
-                .iter()
-                .cloned()
-                .collect(),
+            lines: self.last_lines(),
         }
     }
 
@@ -525,7 +519,13 @@ impl Tunnel {
             events.push(Event {
                 kind: report.kind,
                 level: report.level,
-                message: format!("the tunnel's agent {}", report.message),
+                message: format!(
+                    "the tunnel's agent {}",
+                    report
+                        .message
+                        .strip_prefix("instance 0 ")
+                        .unwrap_or(&report.message)
+                ),
                 up: None,
             });
         }
@@ -589,6 +589,16 @@ impl Tunnel {
                 .and_then(|instance| instance.pid()),
             restarts: self.restarts,
         }
+    }
+
+    /// The last lines the agent wrote, the oldest first.
+    pub fn last_lines(&self) -> Vec<String> {
+        self.lines
+            .lock()
+            .expect("tunnel lines poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// The address of the agent's metrics server.

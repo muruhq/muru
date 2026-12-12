@@ -18,6 +18,7 @@
   <span>up {{ data.uptime }}</span>
   <span>http://{{ data.listen }}</span>
   {% if let Some(https) = data.https %}<span>https://{{ https }}</span>{% endif %}
+  {% if let Some(tunnel) = data.tunnel %}<span title="The run's tunnel">tunnel {{ tunnel }}</span>{% endif %}
 </header>
 <main>
   <section id="overview" hx-get="fragment/overview" hx-trigger="every 2s" hx-swap="innerHTML">

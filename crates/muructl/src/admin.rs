@@ -4900,6 +4900,11 @@ pub async fn show_status(
         println!("app      {}@{}", status.app, status.release);
         println!("project  {}", status.project);
         println!("serving  {}", status.listeners.join(", "));
+
+        if let Some(tunnel) = &status.tunnel {
+            println!("tunnel   {}", tunnel_line(tunnel));
+        }
+
         println!("socket   {}", status.socket);
 
         if !status.dashboard.is_empty() {
@@ -4981,6 +4986,28 @@ pub async fn show_status(
     }
 
     Ok(())
+}
+
+/// A development run's tunnel as one line of `muructl status` (section
+/// 13.13): its address while it is up, its state, and who it is open
+/// to. Never an entry link.
+fn tunnel_line(tunnel: &pb::TunnelStatus) -> String {
+    let reached = match (tunnel.access.as_str(), tunnel.open_paths.as_slice()) {
+        ("open", _) => "open to anyone who has the address".to_owned(),
+        (_, []) => "open to link holders".to_owned(),
+        (_, paths) => format!("open to link holders and {}", paths.join(", ")),
+    };
+
+    match tunnel.url.as_str() {
+        "" => format!(
+            "{} ({} quick tunnel, {reached})",
+            tunnel.state, tunnel.provider
+        ),
+        url => format!(
+            "{url} {} ({} quick tunnel, {reached})",
+            tunnel.state, tunnel.provider
+        ),
+    }
 }
 
 /// The node's caps on what an application may ask for a request, as
@@ -16063,6 +16090,10 @@ fn format_access_line(line: &str, timed: bool) -> String {
         }
     }
 
+    if text("listener") == muru_edge::tunnel::LISTENER {
+        out.push_str(&format!(" tunnel={}", text("client")));
+    }
+
     if let Some(worker) = record.get("worker").and_then(|v| v.as_u64()) {
         out.push_str(&format!(" worker={worker}"));
     }
@@ -16379,6 +16410,17 @@ mod tests {
     use super::metric_samples;
     use super::overlay_table;
     use super::pb;
+
+    #[test]
+    fn an_access_line_marks_a_request_that_came_through_the_tunnel() {
+        let record = r#"{"time":"2026-11-17T01:02:03.456Z","request_id":"01ABC","client":"203.0.113.7","listener":"tunnel","app":"shop","release":"r1","host":"","group":"default","mount":"default","method":"GET","target":"/","status":403,"reason":"tunnel_private","bytes":58,"queue_ms":0.0,"app_ms":0.0,"total_ms":0.1}"#;
+        let line = format_access_line(record, false);
+
+        assert!(
+            line.ends_with("reason=tunnel_private tunnel=203.0.113.7 id=01ABC"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn an_access_line_names_what_the_edge_text_format_names() {

@@ -59,6 +59,8 @@ pub struct Inputs {
     pub processes: Arc<crate::run_admin::RunProcesses>,
     /// The request records a development run keeps (section 11.7).
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
+    /// The run's tunnel, when it has one (section 13.13).
+    pub tunnel: Option<crate::run_tunnel::Shared>,
 }
 
 /// Bind the dashboard's address, which must be on loopback.
@@ -200,6 +202,15 @@ pub fn request_view(
         )
     };
 
+    // A request that came through the run's tunnel says so, with the
+    // address its visitor had (section 13.13).
+
+    let summary = if record.listener == muru_edge::tunnel::LISTENER {
+        format!("{summary}, through the tunnel from {}", record.client)
+    } else {
+        summary
+    };
+
     muru_dashboard::RequestView {
         request_id: record.request_id.clone(),
         summary,
@@ -329,6 +340,8 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
                 .worker
                 .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),
             request_id: record.request_id.clone(),
+            tunnel: (record.listener == muru_edge::tunnel::LISTENER)
+                .then(|| record.client.to_string()),
         })
         .collect();
     Data {
@@ -345,6 +358,7 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
         development: inputs.development,
         listen: inputs.listen.to_string(),
         https: inputs.https.map(|address| address.to_string()),
+        tunnel: inputs.tunnel.as_ref().map(|tunnel| tunnel.shown()),
         summary,
         workers,
         requests,

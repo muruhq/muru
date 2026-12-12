@@ -1,0 +1,272 @@
+"""A development run's tunnel (design specification section 13.13):
+`muructl run --tunnel` starts a tunnel agent, serves it a loopback
+listener of its own behind a gate that entry links open, tells the
+application its public address, and starts the agent again when it
+exits. The agent here is a stand-in, so no test reaches Cloudflare."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+import pytest
+from support import server as support
+
+FAKE = support.ROOT / "tests" / "support" / "fake_cloudflared.py"
+
+
+def project(tmp_path: Path, table: str = "") -> tuple[Path, Path]:
+    """A project whose tunnel agent is the stand-in, and the directory
+    the stand-in writes its state to."""
+
+    directory = tmp_path / "project"
+    directory.mkdir()
+    shutil.copy(support.FIXTURES / "plain_wsgi.py", directory)
+
+    agent = directory / "agent"
+    agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
+    agent.chmod(0o755)
+
+    (directory / "muru.toml").write_text(
+        f'entrypoint = "plain_wsgi:application"\n\n[run.tunnel]\ncommand = "./agent"\n{table}'
+    )
+    return directory, tmp_path / "state"
+
+
+def start(directory: Path, state: Path, mode: str = "ready") -> support.Server:
+    return support.start(
+        None,
+        workers=1,
+        chdir=directory,
+        args=["--tunnel"],
+        env={"FAKE_CLOUDFLARED_STATE": str(state), "FAKE_CLOUDFLARED_MODE": mode},
+    )
+
+
+def through(
+    state: Path, method: str, path: str, cookie: str | None = None
+) -> tuple[int, dict[str, str], bytes]:
+    """Make a request as a visitor to the tunnel's public address would."""
+
+    port = int((state / "port").read_text())
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+    try:
+        headers = {"Cookie": cookie} if cookie else {}
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        found = {name.lower(): value for name, value in response.getheaders()}
+        return response.status, found, response.read()
+    finally:
+        connection.close()
+
+
+def entry_path(line: str) -> str:
+    """The path and query of the entry link a line carries."""
+
+    link = line[line.index("https://") :].split()[0]
+    return link[link.index("/_muru/") :]
+
+
+def muructl(server: support.Server, *arguments: str) -> subprocess.CompletedProcess[str]:
+    path = support.muructl_path()
+    assert path is not None
+    return subprocess.run(
+        [str(path), *arguments, "--socket", str(server.admin_socket())],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+def wait_for(found, timeout: float = 30.0):  # type: ignore[no-untyped-def]
+    deadline = time.monotonic() + timeout
+
+    while True:
+        value = found()
+
+        if value or time.monotonic() > deadline:
+            return value
+
+        time.sleep(0.1)
+
+
+def test_a_run_s_tunnel_is_gated_named_to_the_application_and_restarted(tmp_path: Path) -> None:
+    directory, state = project(tmp_path, 'open_paths = ["/echo"]\n')
+    server = start(directory, state)
+
+    try:
+        log = server.log()
+        assert "tunnel https://fake-1.trycloudflare.com" in log, log
+        assert "open to link holders and /echo" in log, log
+
+        # The agent is started for a quick tunnel to a loopback listener
+        # that is not the one the run was told to bind.
+
+        arguments = json.loads((state / "args.json").read_text())
+        assert arguments[:2] == ["tunnel", "--no-autoupdate"], arguments
+        origin = arguments[arguments.index("--url") + 1]
+        assert origin.startswith("http://127.0.0.1:"), origin
+        assert origin != f"http://127.0.0.1:{server.port}"
+
+        # Without the cookie the tunnel serves nothing of the application
+        # or of Muru's own pages, and an open path is served to anyone.
+
+        status, headers, body = through(state, "GET", "/")
+        assert status == 403, body
+        assert "set-cookie" not in headers
+        assert through(state, "GET", "/_muru/toolbar/")[0] == 403
+        assert through(state, "POST", "/echo")[0] == 200
+        assert server.request("GET", "/").status == 200
+
+        # An entry link works once: it sets the cookie and sends the
+        # visitor to the site.
+
+        line = next(line for line in log.splitlines() if "tunnel entry link" in line)
+        enter = entry_path(line)
+        status, headers, _ = through(state, "GET", enter)
+        assert status == 303, headers
+        assert headers["location"] == "/"
+        cookie = headers["set-cookie"]
+        assert cookie.startswith("muru_tunnel="), cookie
+        assert all(part in cookie for part in ("HttpOnly", "Secure", "SameSite=Lax")), cookie
+        pair = cookie.split(";", 1)[0]
+        assert through(state, "GET", enter)[0] == 403
+
+        # With the cookie the application answers, and sees the visitor's
+        # address, the public name and scheme, and not the gate's cookie.
+
+        status, _, body = through(state, "GET", "/info", cookie=f"{pair}; mine=1")
+        assert status == 200, body
+        environ = json.loads(body)["environ"]
+        assert environ["REMOTE_ADDR"] == "203.0.113.7", environ
+        assert environ["wsgi.url_scheme"] == "https"
+        assert environ["HTTP_HOST"] == "fake-1.trycloudflare.com"
+        assert environ["HTTP_COOKIE"] == "mine=1"
+
+        status, _, body = through(state, "GET", "/env?name=MURU_TUNNEL_URL", cookie=pair)
+        assert json.loads(body)["value"] == "https://fake-1.trycloudflare.com", body
+
+        # muructl preview mints further links, and status tells the
+        # tunnel's state with no token in it.
+
+        printed = muructl(server, "preview", "--print")
+        assert printed.returncode == 0, printed.stderr
+        minted = entry_path(printed.stdout)
+        assert through(state, "GET", minted)[0] == 303
+
+        shown = muructl(server, "status", "--json")
+        assert shown.returncode == 0, shown.stderr
+        tunnel = json.loads(shown.stdout)["tunnel"]
+        assert tunnel["url"] == "https://fake-1.trycloudflare.com", tunnel
+        assert tunnel["state"] == "up"
+        assert tunnel["access"] == "link"
+        assert "token" not in shown.stdout
+
+        # Leaving takes the cookie away.
+
+        status, headers, _ = through(state, "GET", "/_muru/tunnel/leave", cookie=pair)
+        assert status == 200
+        assert "Max-Age=0" in headers["set-cookie"], headers
+
+        # The access log and the metrics tell the tunnel's requests apart,
+        # and no token is written down.
+
+        assert server.wait_for_log("reason=tunnel_entered"), server.log()
+        log = server.log()
+        assert "reason=tunnel_private tunnel=203.0.113.7" in log, log
+        assert "reason=tunnel_link_invalid" in log, log
+        assert "token=***" in log, log
+        assert minted.split("token=")[1] not in log
+
+        def dashboard(path: str) -> str:
+            address = f"http://127.0.0.1:{server.dashboard_port}{path}"
+
+            with urllib.request.urlopen(address, timeout=30) as response:
+                return str(response.read().decode())
+
+        front = dashboard("/")
+        assert "tunnel https://fake-1.trycloudflare.com" in front
+        assert 'title="Through the tunnel, from 203.0.113.7">tunnel</span>' in front
+        assert "token=" not in front.replace("token=***", "")
+        metrics = dashboard("/metrics")
+
+        assert 'muru_tunnel_gate_total{outcome="entered"} 2' in metrics, metrics
+        assert 'muru_tunnel_gate_total{outcome="entry_refused"} 1' in metrics, metrics
+        assert 'muru_tunnel_requests_total{status="2xx"}' in metrics, metrics
+
+        # When the agent dies it is started again, and the tunnel's new
+        # name reaches the application in a new release.
+
+        os.kill(int((state / "pid").read_text()), signal.SIGKILL)
+        assert server.wait_for_log("tunnel https://fake-2.trycloudflare.com", timeout=30)
+        assert server.wait_for_log("the tunnel's address changed", timeout=30), server.log()
+
+        def renamed() -> bool:
+            status, _, body = through(state, "GET", "/env?name=MURU_TUNNEL_URL", cookie=pair)
+            return status == 200 and b"fake-2" in body
+
+        assert wait_for(renamed), server.log()
+        assert (state / "starts").read_text().count("\n") == 2
+    finally:
+        server.stop()
+
+    # Stopping the run stops the agent.
+
+    pid = int((state / "pid").read_text())
+
+    def gone() -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+
+        return False
+
+    assert wait_for(gone, timeout=10), f"the agent (pid {pid}) outlived the run"
+
+
+def test_a_run_fails_when_its_tunnel_does_not_start(tmp_path: Path) -> None:
+    directory, state = project(tmp_path)
+
+    with pytest.raises(RuntimeError) as failure:
+        start(directory, state, mode="exit")
+
+    report = str(failure.value)
+    assert "the tunnel service is not reachable" in report, report
+    assert "serving plain_wsgi" not in report, report
+
+    # A missing agent is told before anything is started.
+
+    (directory / "agent").unlink()
+
+    with pytest.raises(RuntimeError) as failure:
+        start(directory, state)
+
+    assert "./agent" in str(failure.value), failure.value
+    assert (state / "starts").read_text().count("\n") == 1
+
+
+@pytest.mark.slow
+def test_a_run_fails_when_its_tunnel_is_not_ready_in_time(tmp_path: Path) -> None:
+    # The agent runs but never connects: the run gives it 30 seconds.
+
+    directory, state = project(tmp_path)
+    began = time.monotonic()
+
+    with pytest.raises(RuntimeError) as failure:
+        start(directory, state, mode="never-ready")
+
+    report = str(failure.value)
+    assert 25 < time.monotonic() - began < 60, report
+    assert "INF starting tunnel fake-1.trycloudflare.com" in report, report
+    assert "serving plain_wsgi" not in report, report
