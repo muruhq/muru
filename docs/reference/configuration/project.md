@@ -79,7 +79,7 @@ The `[tool.muru.build]` table: when and how the release's environment is built f
 | `extras` | array of strings |  | Extras the deployment environment includes. |
 | `groups` | array of strings |  | Dependency groups beyond the defaults; dev is never included. |
 | `source_builds` | boolean | `false` | Allow sdists to be built on the node. |
-| `when` | string | `auto`; `never` under `muructl run --allow-public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
+| `when` | string | `auto`; `never` under `muructl run --public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
 
 (config-project-tool-muru-client-class)=
 ## `[[tool.muru.client_class]]`
@@ -458,7 +458,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone). |
 | `clean_env` | boolean | `false` | Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with. |
 | `compression` | boolean | `true` | Whether responses are compressed; `false` is `--no-compression`. Not used by a detour, whose responses the daemon's edge compresses. |
-| `dashboard` | string | `127.0.0.1:8081`; off under `--allow-public` | The dashboard's address, or `off`. |
+| `dashboard` | string | `127.0.0.1:8081`; off under `--public` | The dashboard's address, or `off`. |
 | `data_dir` | string | runs/NAME-HASH/data in the user state directory, never in the project | The application's data directory, shared by every run of the project, a relative one taken from the project; its media and uploads parts are made in it. |
 | `env_file` | string |  | A `.env` file whose variables the run starts with, relative to the project. Its values override `[tool.muru.env]`. None is read unless this names one. |
 | `hosts` | array of strings |  | Names the development certificate covers besides localhost. Not used by a detour, which takes the daemon's host names. |

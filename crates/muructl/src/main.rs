@@ -827,7 +827,7 @@ struct RunArgs {
     memory: Vec<(String, String)>,
 
     /// Address for the read-only dashboard on loopback, or off. On at
-    /// 127.0.0.1:8081 by default, off with --allow-public unless given.
+    /// 127.0.0.1:8081 by default, off with --public unless given.
     #[arg(long, value_name = "ADDRESS")]
     dashboard: Option<String>,
 
@@ -844,7 +844,7 @@ struct RunArgs {
     /// Insert the debug toolbar into the application's HTML pages: a
     /// badge for the request that produced each page, opening to its
     /// timing, routing, response, logs, errors and connection. Off under
-    /// --allow-public.
+    /// --public.
     #[arg(long, conflicts_with = "no_toolbar")]
     toolbar: bool,
 
@@ -887,7 +887,7 @@ struct RunArgs {
     /// dashboard unless asked for), but this is still not the supported
     /// way to run in production, which is the daemon's job.
     #[arg(long)]
-    allow_public: bool,
+    public: bool,
 
     /// Show one of the traceback page's seasonal themes whatever the
     /// date, by name, or off for none. Hidden: finding it is the point.
@@ -2763,7 +2763,7 @@ impl Serving {
 
     /// Lay the flags over `settings`, the local file and the table
     /// already layered. Reload is on by default in development mode and
-    /// off under --allow-public, where only the flag turns it on.
+    /// off under --public, where only the flag turns it on.
     fn resolve(
         args: &RunArgs,
         settings: &muru_config::RunSettings,
@@ -2795,7 +2795,7 @@ impl Serving {
             false
         } else if args.reload {
             true
-        } else if args.allow_public {
+        } else if args.public {
             false
         } else {
             settings.reload.unwrap_or(true)
@@ -2887,7 +2887,7 @@ impl Serving {
                 .clone()
                 .or_else(|| settings.dashboard.clone()),
             compression: !args.no_compression && settings.compression != Some(false),
-            toolbar: !args.allow_public
+            toolbar: !args.public
                 && !args.no_toolbar
                 && (args.toolbar || settings.toolbar == Some(true)),
             timestamps: !args.no_timestamps
@@ -5162,7 +5162,7 @@ fn host_spec(
         pycache_prefix: None,
         bytecode: None,
         clean_env: base.is_some(),
-        development: !args.allow_public,
+        development: !args.public,
         app: resolved.entrypoint.clone(),
         name: Some(label.to_owned()),
         release: None,
@@ -5533,12 +5533,12 @@ async fn run_with(
         muru_common::log::json_lines(mode.json);
     }
 
-    let development = !args.allow_public;
+    let development = !args.public;
 
     if !args.bind.ip.is_loopback() && development {
         anyhow::bail!(
             "muructl run serves loopback addresses only, because it is development mode: error \
-             pages show tracebacks and no releases are kept. --allow-public serves {} with those \
+             pages show tracebacks and no releases are kept. --public serves {} with those \
              behaviours off, but production is the daemon's job (muructl daemon start)",
             args.bind.ip
         );
@@ -6126,6 +6126,7 @@ async fn run_with(
             &spool_dir,
             resolved.places.data.as_ref(),
         ),
+        Arc::clone(&services),
         serve_limits::SharedReport::default(),
     );
 
@@ -6518,7 +6519,7 @@ async fn run_with(
         );
     } else {
         muru_common::muru_println!(
-            "--allow-public: development behaviours are off, but muructl run is not the \
+            "--public: development behaviours are off, but muructl run is not the \
              supported way to run in production; that is the daemon (muructl daemon start)"
         );
     }
@@ -6685,13 +6686,8 @@ async fn run_with(
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples: Vec<_> = access_log
-                    .metrics()
-                    .samples()
-                    .into_iter()
-                    .chain(muru_edge::metrics::pool_samples(&routing))
-                    .chain(connections.samples())
-                    .collect();
+                let samples =
+                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
                 processes.observe(&samples);
 
                 // Section 13.9: the groups' policies, from the same
@@ -7085,6 +7081,7 @@ async fn run_with(
                 "runtime_library": library.version,
             }),
             limits: Arc::clone(&run_processes.limits),
+            processes: Arc::clone(&run_processes),
         });
     }
 
@@ -7296,7 +7293,7 @@ async fn run_with(
                         }));
                     }
                     muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting, .. } => {
-                        run_admin::set_worker_modules(&label, &format!("r{}", current.release), &workers);
+                        run_admin::set_worker_statuses(&label, &format!("r{}", current.release), &workers);
                         run_admin::set_swaps_waiting(&label, &format!("r{}", current.release), swaps_waiting);
 
                         // The relay may have been started again since.

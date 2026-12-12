@@ -1191,7 +1191,7 @@ pub struct HostSpec {
     pub clean_env: bool,
     /// Whether the host and its workers are a development run's, which
     /// `MURU_DEVELOPMENT=1` tells them (issue 852): `muructl run` without
-    /// `--allow-public`, and a detour; never the daemon's or a serve's.
+    /// `--public`, and a detour; never the daemon's or a serve's.
     pub development: bool,
     /// The user and group the host runs as, and its umask, when the
     /// daemon is root and the application names them (section 10.9).

@@ -65,6 +65,9 @@ pub struct Serving {
     pub settings: serde_json::Value,
     /// The container's limits and the memory guard, for `/status`.
     pub limits: crate::serve_limits::SharedReport,
+    /// The serve's processes, whose mode says which families its
+    /// metrics give.
+    pub processes: Arc<crate::run_admin::RunProcesses>,
 }
 
 impl Health {
@@ -183,6 +186,7 @@ impl Health {
                     &serving.access_log,
                     &serving.connections,
                     &self.system,
+                    &serving.processes,
                 )
                 .await
             }

@@ -63,7 +63,7 @@ muructl run shop.wsgi:application --https --host shop.localhost --port 9000 --re
 A key belongs in the table when it describes how this checkout serves
 rather than what the application is. `processes`, `threads`, the
 timeouts, the memory policy and the static directories describe the
-application and stay in `[tool.muru]`. `--bind` and `--allow-public` stay
+application and stay in `[tool.muru]`. `--bind` and `--public` stay
 on the command line, so that serving beyond loopback is something typed
 each time; so do `--python` and `--chdir`, which describe the machine and
 the invocation, `--single` and the link flags, and `--max-body-size`,
@@ -491,7 +491,7 @@ project and starts a new release when a source file changes, and the
 start-up line says so beside the directories and patterns watched.
 `--no-reload` turns it off for one run, and `reload = false` in the run
 table or in `muru.local.toml` for good; `--reload` turns it back on over
-a file that turned it off. Under `--allow-public` the run does not reload
+a file that turned it off. Under `--public` the run does not reload
 unless `--reload` is given, and the daemon never reloads.
 
 Files that `.gitignore` names are not watched, including what the

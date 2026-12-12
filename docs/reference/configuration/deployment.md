@@ -228,7 +228,7 @@ The `[tool.muru.build]` table: when and how the release's environment is built f
 | `extras` | array of strings |  | Extras the deployment environment includes. |
 | `groups` | array of strings |  | Dependency groups beyond the defaults; dev is never included. |
 | `source_builds` | boolean | `false` | Allow sdists to be built on the node. |
-| `when` | string | `auto`; `never` under `muructl run --allow-public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
+| `when` | string | `auto`; `never` under `muructl run --public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
 
 (config-deployment-app-name-release-id-commands-name)=
 ## `[app.NAME.release.ID.commands.NAME]`

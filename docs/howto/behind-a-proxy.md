@@ -24,7 +24,7 @@ on the same machine or in the same pod.
 So an application behind jupyter-server-proxy, code-server or another
 development proxy that mounts it under a path gets `SCRIPT_NAME` (or
 `root_path`) from X-Forwarded-Prefix as it is. The same holds with
-`--allow-public`, for loopback peers only. Their headers are all that is
+`--public`, for loopback peers only. Their headers are all that is
 trusted: a loopback peer is as often a browser as a proxy, so it keeps a
 client's share of connections and keep-alive timeout rather than a
 proxy's.

@@ -567,7 +567,9 @@ def test_a_workers_signals_do_not_wait_for_its_memory_to_be_measured() -> None:
     """Issue 1303: with a minute between a worker's memory measurements,
     what it says of its CPU and of the requests waiting for its event
     loop is in the metrics seconds after it starts serving, and goes on
-    being told as it changes."""
+    being told as it changes. Issue 1305: so are the requests it has
+    served and has in flight, the threads of its pools and the workers
+    ready, which a development run reports as the daemon does."""
 
     server = support.start(
         "plain_asgi:application", workers=1, args=["--memory", "check_interval=60s"]
@@ -580,6 +582,11 @@ def test_a_workers_signals_do_not_wait_for_its_memory_to_be_measured() -> None:
             f"muru_worker_loop_waiting{{{labels}}} ",
             f"muru_worker_loop_waiting_max{{{labels}}} ",
             f"muru_worker_cpu_seconds_total{{{labels}}} ",
+            f"muru_worker_requests_total{{{labels}}} ",
+            f"muru_worker_requests_in_flight{{{labels}}} ",
+            f'muru_worker_sync_threads_busy{{{labels},pool="loop"}} ',
+            f'muru_worker_sync_threads{{{labels},pool="loop"}} ',
+            'muru_workers_ready{app="plain-asgi",release="r1",group="default"} 1\n',
         ]
         wait_for(lambda: all(family in run_metrics(server) for family in wanted), timeout=20)
 

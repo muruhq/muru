@@ -515,8 +515,8 @@ pub fn run_settings(args: &crate::RunArgs, resolved: &crate::Resolved) -> Settin
         _ => toml::Value::Integer(i64::from(address.port())),
     };
 
-    let reload = if !args.reload && !args.no_reload && args.allow_public {
-        "default under --allow-public".to_owned()
+    let reload = if !args.reload && !args.no_reload && args.public {
+        "default under --public".to_owned()
     } else {
         run(args.reload || args.no_reload, "reload")
     };

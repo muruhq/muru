@@ -352,6 +352,15 @@ impl RunServices {
         self.services.values().flat_map(Service::holders).collect()
     }
 
+    /// The services' samples (section 11.1, issue 1324), each by its
+    /// name, from the builder the daemon's metrics use.
+    pub fn samples(&self) -> Vec<muru_edge::metrics::Sample> {
+        self.services
+            .iter()
+            .flat_map(|(name, service)| muru_controller::samples::service_samples(name, service))
+            .collect()
+    }
+
     /// Each service as `muructl service list` gives it.
     pub fn statuses(&self) -> Vec<Status> {
         self.services

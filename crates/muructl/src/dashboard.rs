@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use muru_dashboard::{Data, History, MetricsSource, RequestRow, Sampler, Source, Summary, Worker};
 use muru_edge::Pools;
 use muru_edge::access::{AccessLog, RING_CAPACITY, Record, format_bytes, format_duration};
-use muru_edge::metrics::pool_samples;
+use muru_edge::metrics::edge_samples;
 
 use muru_controller::logs::Logs;
 
@@ -84,14 +84,17 @@ pub async fn start(
     let access_log = Arc::clone(&inputs.access_log);
     let connections = inputs.connections.clone();
     let system = Arc::clone(&inputs.system);
+    let metered = Arc::clone(&inputs.processes);
     let metrics: MetricsSource = Arc::new(move || {
         let pools = Arc::clone(&pools);
         let access_log = Arc::clone(&access_log);
         let connections = connections.clone();
         let system = Arc::clone(&system);
+        let metered = Arc::clone(&metered);
 
         Box::pin(async move {
-            crate::run_admin::metrics_text(&pools, &access_log, &connections, &system).await
+            crate::run_admin::metrics_text(&pools, &access_log, &connections, &system, &metered)
+                .await
         })
     });
 
@@ -107,6 +110,7 @@ pub async fn start(
     );
     let sampled_pools = Arc::clone(&inputs.pools);
     let sampled_log = Arc::clone(&inputs.access_log);
+    let sampled_connections = inputs.connections.clone();
     tokio::spawn(async move {
         let mut sampler = Sampler::default();
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -114,12 +118,7 @@ pub async fn start(
         loop {
             ticks.tick().await;
             let routing = sampled_pools.current();
-            let samples: Vec<_> = sampled_log
-                .metrics()
-                .samples()
-                .into_iter()
-                .chain(pool_samples(&routing))
-                .collect();
+            let samples = edge_samples(sampled_log.metrics(), &routing, &sampled_connections);
             let workers = routing.default_pool().workers().len() as u64;
             let reading = muru_controller::dashboard::reading(&samples, workers);
             let now = SystemTime::now()

@@ -797,6 +797,13 @@ def test_a_projects_services_run_beside_a_development_run(tmp_path: Path) -> Non
         first = json.loads(command("service", "list", "--json").stdout)["services"][1]
         pid = first["instance_list"][0]["pid"]
 
+        # Issue 1324: the run's metrics say how its services are.
+
+        metrics = command("metrics").stdout
+        assert '\nmuru_service_up{service="worker"} 1\n' in metrics, metrics
+        assert '\nmuru_service_instances{service="reindex",state="stopped"} 1\n' in metrics
+        assert '\nmuru_service_restarts_total{service="worker"} 0\n' in metrics, metrics
+
         # A reload starts a new release, and the worker with it, so that
         # it runs the edited code.
 

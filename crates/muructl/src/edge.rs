@@ -520,15 +520,14 @@ impl EdgeControl for Control {
         _: Request<pb::MetricsRequest>,
     ) -> Result<Response<pb::MetricsReport>, Status> {
         let routing = self.pools.current();
-        let samples = self
-            .access_log
-            .metrics()
-            .samples()
-            .into_iter()
-            .chain(muru_edge::metrics::pool_samples(&routing))
-            .chain(self.connections.samples())
-            .map(|sample| sample.to_message())
-            .collect();
+        let samples = muru_edge::metrics::edge_samples(
+            self.access_log.metrics(),
+            &routing,
+            &self.connections,
+        )
+        .iter()
+        .map(muru_edge::metrics::Sample::to_message)
+        .collect();
         Ok(Response::new(pb::MetricsReport { samples }))
     }
 

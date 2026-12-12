@@ -406,7 +406,7 @@
         "when": {
           "$ref": "#/$defs/BuildWhen",
           "description": "When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one.",
-          "x-default": "`auto`; `never` under `muructl run --allow-public`"
+          "x-default": "`auto`; `never` under `muructl run --public`"
         }
       },
       "type": "object"

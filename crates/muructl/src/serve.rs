@@ -1696,7 +1696,7 @@ fn prepare(
 
     argv.extend(
         [
-            "--allow-public",
+            "--public",
             "--no-reload",
             "--build",
             "never",
@@ -2674,7 +2674,7 @@ mod tests {
         );
         assert!(layered.flag("timestamps"));
         assert_eq!(run.threads, Some(8));
-        assert!(run.allow_public);
+        assert!(run.public);
         assert_eq!(
             mode.admin_listen,
             Some("0.0.0.0:9090".parse().expect("address"))

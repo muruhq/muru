@@ -1011,6 +1011,7 @@ def test_the_guard_and_status_follow_a_memory_limit_changed_while_serving(
         metrics = serve.admin("/metrics")[1]
         assert f"\nmuru_cgroup_memory_max_bytes {512 << 20}\n" in metrics, metrics
         assert f"\nmuru_cgroup_memory_headroom_bytes {128 << 20}\n" in metrics, metrics
+        assert f"\nmuru_budget_memory_bytes {384 << 20}\n" in metrics, metrics
         assert "\nmuru_cgroup_memory_used_bytes " in metrics, metrics
 
         # Raised while it serves: said, and shown.
@@ -1210,6 +1211,15 @@ min_lifetime = '1s'
         assert scale.returncode == 0, scale.stderr
         assert "spare 1-2 workers" in scale.stdout, scale.stdout
 
+        # Issue 1323: the serve's metrics say what its autoscaler wants
+        # and has done, as the daemon's do.
+
+        metrics = serve.admin("/metrics")[1]
+        group = 'app="app",release="r1",group="default"'
+        assert f"\nmuru_workers_desired{{{group}}} 2\n" in metrics, metrics
+        assert f'\nmuru_scaling_decisions_total{{{group},direction="out"}} 1\n' in metrics
+        assert f"\nmuru_churn_reaps_total{{{group}}} 0\n" in metrics, metrics
+
         # Idle again: drained back to the floor.
 
         serve.wait_for("default: scale in from 2 to 1 workers", timeout=60)
@@ -1384,6 +1394,14 @@ command = ['/bin/sleep', '600']
         serve.wait_for("muru: service sidecar instance 0 started (pid ")
         assert serve.admin("/readyz") == (200, "ok\n")
         assert serve.admin("/startupz") == (200, "ok\n")
+
+        # Issue 1324: the metrics say how the services chosen are.
+
+        metrics = serve.admin("/metrics")[1]
+        assert '\nmuru_service_up{service="sidecar"} 1\n' in metrics, metrics
+        assert '\nmuru_service_instances{service="worker",state="running"} 1\n' in metrics
+        assert '\nmuru_service_start_time_seconds{service="worker",instance="0"} ' in metrics
+        assert 'service="extra"' not in metrics, metrics
 
         # The service commands work inside the container, on the
         # services chosen, and the lines kept are the service's log.
