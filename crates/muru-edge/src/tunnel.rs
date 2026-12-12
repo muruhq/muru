@@ -1,5 +1,5 @@
 //! The gate of a development run's tunnel (design specification section
-//! 13.13, ADR 0141, issue 1322). `muructl run --tunnel` gives the run a
+//! 13.17, ADR 0141, issue 1322). `muructl run --tunnel` gives the run a
 //! public address, which the tunnel's agent serves by connecting to a
 //! listener of its own. On that listener alone the edge answers paths
 //! under `/_muru/tunnel/` itself and, unless the tunnel is open to

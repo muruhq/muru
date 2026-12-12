@@ -308,7 +308,7 @@ pub struct RunState {
     pub host: SharedHostLink,
     /// What the application is served with, for its commands.
     pub served: Arc<Served>,
-    /// The run's quick tunnel (section 13.13); none without one.
+    /// The run's quick tunnel (section 13.17); none without one.
     pub tunnel: Option<crate::run_tunnel::Shared>,
     /// The commands running through the admin socket, which the run's
     /// shutdown stops and waits for.
@@ -666,7 +666,7 @@ pub struct Served {
     pub interpreter: Mutex<(PathBuf, Option<PathBuf>)>,
     /// The project's environment variables.
     pub env: Vec<(String, String)>,
-    /// The address of the run's tunnel (section 13.13), which a new
+    /// The address of the run's tunnel (section 13.17), which a new
     /// name replaces; none without a tunnel.
     pub tunnel_url: Mutex<Option<String>>,
     /// What the application's processes start from when the environment
@@ -1840,7 +1840,7 @@ impl Admin for Service {
         ))
     }
 
-    /// Section 13.13: against a run with a tunnel, a one-time entry
+    /// Section 13.17: against a run with a tunnel, a one-time entry
     /// link through the tunnel's gate. A run has no release to preview,
     /// so what a preview asks of one is refused.
     async fn preview_release(

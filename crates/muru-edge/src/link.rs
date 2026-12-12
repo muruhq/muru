@@ -1422,7 +1422,7 @@ pub struct Context<'a> {
     pub local: SocketAddr,
     /// What the listener is called wherever a listener is named: its
     /// address, or `tunnel` for the listener of a run's tunnel (section
-    /// 13.13).
+    /// 13.17).
     pub listener: &'a str,
     /// http, or https when the connection is inside TLS.
     pub scheme: &'static str,

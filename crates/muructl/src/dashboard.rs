@@ -59,7 +59,7 @@ pub struct Inputs {
     pub processes: Arc<crate::run_admin::RunProcesses>,
     /// The request records a development run keeps (section 11.7).
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
-    /// The run's tunnel, when it has one (section 13.13).
+    /// The run's tunnel, when it has one (section 13.17).
     pub tunnel: Option<crate::run_tunnel::Shared>,
 }
 
@@ -203,7 +203,7 @@ pub fn request_view(
     };
 
     // A request that came through the run's tunnel says so, with the
-    // address its visitor had (section 13.13).
+    // address its visitor had (section 13.17).
 
     let summary = if record.listener == muru_edge::tunnel::LISTENER {
         format!("{summary}, through the tunnel from {}", record.client)

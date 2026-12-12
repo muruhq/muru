@@ -2755,7 +2755,7 @@ struct Serving {
     /// Whether the application's processes start from a clean
     /// environment, and what is let through to one (issue 1052).
     start: clean_env::Start,
-    /// The tunnel table (section 13.13), which --tunnel alone acts on.
+    /// The tunnel table (section 13.17), which --tunnel alone acts on.
     tunnel: muru_config::RunTunnel,
 }
 
@@ -5697,7 +5697,7 @@ async fn run_with(
 
     let tls = tls(&args, &resolved.serving, &resolved.project, &label)?;
 
-    // Section 13.13: a tunnel whose agent is not installed stops the run
+    // Section 13.17: a tunnel whose agent is not installed stops the run
     // here, before anything is built.
 
     if args.tunnel {
@@ -6235,7 +6235,7 @@ async fn run_with(
         None => None,
     };
 
-    // Section 13.13: the tunnel starts before the workers, which are
+    // Section 13.17: the tunnel starts before the workers, which are
     // given its address, and its listener is bound before the tunnel's
     // agent is told of it. The gate makes the order safe: nothing is
     // served through the tunnel until the edge runs, and then only to
@@ -6680,7 +6680,7 @@ async fn run_with(
         }
     }
 
-    // Section 13.13: the tunnel's address, who it is open to and an entry
+    // Section 13.17: the tunnel's address, who it is open to and an entry
     // link, with what a quick tunnel cannot do, said once.
 
     if let Some(view) = &tunnel_view {
@@ -7113,7 +7113,7 @@ async fn run_with(
 
     let (changed_tx, mut changed) = mpsc::channel::<PathBuf>(64);
 
-    // Section 13.13: a tunnel that comes back under another name starts
+    // Section 13.17: a tunnel that comes back under another name starts
     // a new release, as a change does, for the workers to see it.
 
     let (moved_tx, mut moved) = mpsc::channel::<()>(1);
@@ -7251,7 +7251,7 @@ async fn run_with(
     let mut services_tick = tokio::time::interval(Duration::from_secs(1));
     services_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // Section 13.13: and so is the tunnel.
+    // Section 13.17: and so is the tunnel.
 
     let mut tunnel_tick = tokio::time::interval(Duration::from_secs(1));
     tunnel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -7598,7 +7598,7 @@ async fn run_with(
                 }
             }
             Some(cause) = reload_cause(&mut changed, &mut moved) => {
-                // Section 13.13: a tunnel under another name reloads
+                // Section 13.17: a tunnel under another name reloads
                 // with no file changed.
 
                 let mut paths: Vec<PathBuf> = cause.into_iter().collect();
@@ -7860,7 +7860,7 @@ async fn run_with(
         holding.abort();
     }
 
-    // Section 13.13: the tunnel stops first, its agent finishing the
+    // Section 13.17: the tunnel stops first, its agent finishing the
     // requests it carries while the edge drains.
 
     let tunnel_stopping = tunnel
@@ -8045,7 +8045,7 @@ async fn stop_tunnel(tunnel: Option<run_tunnel::RunTunnel>, grace: Duration) {
 }
 
 /// What starts a reload: a file that changed, or nothing but the
-/// tunnel's address (section 13.13). None once nothing can.
+/// tunnel's address (section 13.17). None once nothing can.
 async fn reload_cause(
     changed: &mut mpsc::Receiver<PathBuf>,
     moved: &mut mpsc::Receiver<()>,

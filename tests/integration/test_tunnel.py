@@ -1,4 +1,4 @@
-"""A development run's tunnel (design specification section 13.13):
+"""A development run's tunnel (design specification section 13.17):
 `muructl run --tunnel` starts a tunnel agent, serves it a loopback
 listener of its own behind a gate that entry links open, tells the
 application its public address, and starts the agent again when it

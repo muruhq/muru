@@ -1062,7 +1062,7 @@ struct Inner {
     /// TLS handshakes by listener and result (section 4.3).
     tls_handshakes: BTreeMap<(String, &'static str), u64>,
     /// Requests that arrived through a run's tunnel, by status class
-    /// (section 13.13).
+    /// (section 13.17).
     tunnel_requests: BTreeMap<String, u64>,
     /// Body bytes received from clients and sent to them, by
     /// application, release and listener.
@@ -1142,7 +1142,7 @@ impl Metrics {
         };
         *inner.requests.entry(key).or_default() += 1;
 
-        // Section 13.13: the tunnel's traffic has a family of its own,
+        // Section 13.17: the tunnel's traffic has a family of its own,
         // so the main one takes no listener label.
 
         if record.listener == crate::tunnel::LISTENER {

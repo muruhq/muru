@@ -1,5 +1,5 @@
 //! The quick tunnel of `muructl run --tunnel` (design specification
-//! section 13.13, issue 1322): a public HTTPS address for the run, from
+//! section 13.17, issue 1322): a public HTTPS address for the run, from
 //! a `cloudflared` quick tunnel this process supervises, behind a gate
 //! of entry links. The tunnel module of `muru-controller` runs the
 //! agent and the edge holds the gate; this is what joins them to a run.

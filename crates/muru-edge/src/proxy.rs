@@ -225,7 +225,7 @@ impl Trust {
         }
     }
 
-    /// What the listener of a run's tunnel trusts (section 13.13): its
+    /// What the listener of a run's tunnel trusts (section 13.17): its
     /// one peer, the tunnel's agent on loopback, as a proxy, for the
     /// client's address in CF-Connecting-IP, else X-Forwarded-For, and
     /// the scheme. The host is the request's own, which the agent sends

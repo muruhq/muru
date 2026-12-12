@@ -138,11 +138,11 @@ pub struct Config {
     /// none outside development mode.
     pub recorder: Option<Arc<recorder::Recorder>>,
     /// The listener of a development run's tunnel, with its gate
-    /// (section 13.13); none without a tunnel.
+    /// (section 13.17); none without a tunnel.
     pub tunnel: Option<TunnelListener>,
 }
 
-/// The listener a run opens for its tunnel's agent (section 13.13): a
+/// The listener a run opens for its tunnel's agent (section 13.17): a
 /// loopback port bound before the agent starts, which the agent is told
 /// to send its requests to. The gate and the trust in the agent's
 /// forwarding headers apply to this listener alone.
@@ -908,7 +908,7 @@ struct Shared {
     verifier: Arc<classify::Verifier>,
     /// The rate limits' buckets (section 4.15), kept across snapshots.
     buckets: ratelimit::Buckets,
-    /// The listener of a development run's tunnel (section 13.13).
+    /// The listener of a development run's tunnel (section 13.17).
     tunnel: Option<TunnelServed>,
 }
 
@@ -1167,7 +1167,7 @@ impl Edge {
             ));
         }
 
-        // Section 13.13: the tunnel's listener was bound before the
+        // Section 13.17: the tunnel's listener was bound before the
         // tunnel's agent started, and comes after the run's own.
 
         let tunnel = match config.tunnel {
@@ -1891,7 +1891,7 @@ async fn serve<I>(
 
             let mut refused = paths::arrive(&mut parts).err().map(paths::refused);
 
-            // Section 13.13: a request that arrived through a run's
+            // Section 13.17: a request that arrived through a run's
             // tunnel meets the gate before anything else looks at it,
             // the toolbar's paths included. What the gate answers itself
             // is given once the request has a record.
@@ -2264,7 +2264,7 @@ async fn serve<I>(
                     detour: None,
                 };
 
-                // Section 13.13: the gate's own answer, recorded as any
+                // Section 13.17: the gate's own answer, recorded as any
                 // response of the edge's is.
 
                 if let Some(answer) = gated.take() {

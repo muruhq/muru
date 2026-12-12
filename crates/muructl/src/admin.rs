@@ -4989,7 +4989,7 @@ pub async fn show_status(
 }
 
 /// A development run's tunnel as one line of `muructl status` (section
-/// 13.13): its address while it is up, its state, and who it is open
+/// 13.17): its address while it is up, its state, and who it is open
 /// to. Never an entry link.
 fn tunnel_line(tunnel: &pb::TunnelStatus) -> String {
     let reached = match (tunnel.access.as_str(), tunnel.open_paths.as_slice()) {

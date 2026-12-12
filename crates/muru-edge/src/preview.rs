@@ -129,7 +129,7 @@ pub fn is_header(name: &str) -> bool {
 
 /// A Cookie header's value as what serves the request gets it, without
 /// the preview cookie and the gate cookie of a run's tunnel (section
-/// 13.13), each of which carries a secret: the value itself when it has
+/// 13.17), each of which carries a secret: the value itself when it has
 /// neither, and nothing when they were all it held.
 pub fn cookies_without(value: &[u8]) -> Option<Cow<'_, [u8]>> {
     let is_preview = |pair: &&[u8]| {
@@ -222,7 +222,7 @@ fn page(
 
 /// A small page the edge answers with, optionally a redirect that sets a
 /// cookie, with the size of its body. The gate of a run's tunnel
-/// answers with the same pages (section 13.13).
+/// answers with the same pages (section 13.17).
 pub(crate) fn titled_page(
     title: &str,
     status: StatusCode,

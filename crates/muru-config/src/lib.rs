@@ -9335,7 +9335,7 @@ pub struct RunSettings {
     /// one run. A table of muru.local.toml alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
-    /// The quick tunnel `muructl run --tunnel` starts (section 13.13):
+    /// The quick tunnel `muructl run --tunnel` starts (section 13.17):
     /// who may use its public address and how its agent is run. The
     /// table configures the tunnel and never starts one, which only the
     /// flag does.
@@ -9368,7 +9368,7 @@ pub enum TunnelProvider {
 words!(TunnelProvider { Cloudflared => "cloudflared" });
 
 /// The `[tool.muru.run.tunnel]` table of a pyproject.toml, or
-/// `[run.tunnel]` in a muru.toml and in muru.local.toml (section 13.13):
+/// `[run.tunnel]` in a muru.toml and in muru.local.toml (section 13.17):
 /// the quick tunnel of `muructl run --tunnel`. It does nothing without
 /// the flag.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

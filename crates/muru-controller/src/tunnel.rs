@@ -1,5 +1,5 @@
 //! A tunnel agent as a supervised process (design specification section
-//! 13.13, issue 1322): `cloudflared`, which connects out to Cloudflare
+//! 13.17, issue 1322): `cloudflared`, which connects out to Cloudflare
 //! and carries requests back to an address the edge listens on.
 //!
 //! This module owns what every user of a tunnel needs: finding the

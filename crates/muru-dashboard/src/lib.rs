@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     // A request that came through a run's tunnel is marked in the list,
-    // with its visitor's address (section 13.13).
+    // with its visitor's address (section 13.17).
 
     #[test]
     fn a_request_through_the_tunnel_is_marked() {

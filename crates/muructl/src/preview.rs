@@ -283,7 +283,7 @@ fn qr_code(link: &str) -> anyhow::Result<String> {
         .build())
 }
 
-/// `muructl preview` against a development run (section 13.13): a
+/// `muructl preview` against a development run (section 13.17): a
 /// one-time entry link through the gate of its tunnel, printed for
 /// whoever it is passed on to and never opened here, since the browser
 /// on this machine reaches the run on loopback.
@@ -328,7 +328,7 @@ async fn tunnel_link(client: &mut Client, args: &PreviewArgs) -> anyhow::Result<
 pub async fn preview(args: PreviewArgs) -> anyhow::Result<()> {
     let mut client = muru_controller::client::connect(&args.socket.endpoint()?).await?;
 
-    // Section 13.13: a development run is asked for an entry link to its
+    // Section 13.17: a development run is asked for an entry link to its
     // tunnel; only a daemon has releases to preview.
 
     if let Ok(status) = client.get_status(pb::GetStatusRequest {}).await

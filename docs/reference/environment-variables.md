@@ -23,6 +23,7 @@ to one as `${env:NAME}`.
 | `MURU_GROUP` | The worker's group, in a worker |
 | `MURU_WORKER_ID` | The worker's index within its group, from 0, in a worker: the same as `muru.context().worker_id`, and given to the worker that replaces it. Not set in the host or a command |
 | `MURU_DEVELOPMENT` | `1` in a development run, `muructl run` without `--public` or `muructl detour run`, for its host, workers and commands; not set under the daemon or `muructl serve`. `muru.context().development` says the same |
+| `MURU_TUNNEL_URL` | The public address of a development run's [tunnel](../howto/tunnel.md), such as `https://calm-river-example.trycloudflare.com`, under `muructl run --tunnel`; not set otherwise |
 | `MURU_HTTP_BIND` | Where a managed server's instance listens: `unix:/path` or `127.0.0.1:PORT` |
 | `MURU_SERVER_INDEX` | A managed server's instance's index, from 0 |
 | `PORT` | The port a managed server's instance listens on, when it binds a port |
@@ -32,8 +33,8 @@ to one as `${env:NAME}`.
 
 These are the same however the application runs: under the daemon,
 `muructl run`, `muructl serve` and `muructl detour run`. Only
-`MURU_DEVELOPMENT`, the release names above and where the data and
-static directories are, below, differ.
+`MURU_DEVELOPMENT`, `MURU_TUNNEL_URL`, the release names above and
+where the data and static directories are, below, differ.
 
 Where the data and static directories are depends on how the
 application runs:
