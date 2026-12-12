@@ -1865,9 +1865,13 @@ impl Admin for Service {
             ));
         }
 
-        if !tunnel.gated() {
+        // Issue 1329: an open tunnel gives links when the toolbar is on,
+        // which only a browser that entered gets.
+
+        if !tunnel.gives_links() {
             return Err(Status::failed_precondition(format!(
-                "the tunnel is open to anyone who has its address{}: it needs no entry link",
+                "the tunnel is open to anyone who has its address{}: it needs no entry link, \
+                 and the toolbar, which a link would give, is off",
                 tunnel
                     .url()
                     .map(|url| format!(", {url}"))

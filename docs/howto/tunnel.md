@@ -116,9 +116,21 @@ the run's request records, as a browser on `localhost` does.
 
 No one else does. A visitor to one of the `open_paths` who has not
 entered gets the page without the toolbar, and the toolbar's own paths
-under `/_muru/toolbar/` answer `403`. Under `access = "open"` there are
-no entry links, so the toolbar is not served through the tunnel at all;
-it is still served on `localhost`.
+under `/_muru/toolbar/` answer `403`.
+
+Under `access = "open"` the same holds. Anyone with the address is
+served the application, without the toolbar. With `--toolbar` the run
+still prints an entry link, and `muructl preview --print` gives more,
+and a browser that enters by one gets the toolbar:
+
+```console
+muru: tunnel https://calm-river-example.trycloudflare.com (cloudflared quick tunnel, open to anyone who has the address)
+muru: tunnel entry link for the toolbar, one use, valid 10m: https://calm-river-example.trycloudflare.com/_muru/tunnel/enter?token=6f1d...
+muru: more entry links: muructl preview --print
+```
+
+Without the toolbar an open tunnel has no entry links, as there is
+nothing for one to give.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

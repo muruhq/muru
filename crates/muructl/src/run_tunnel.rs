@@ -53,6 +53,9 @@ struct Seen {
 pub struct View {
     gate: Arc<Gate>,
     provider: muru_config::TunnelProvider,
+    /// Whether the run's toolbar is on, which an entry link gives a
+    /// browser through an open tunnel.
+    toolbar: bool,
     seen: Mutex<Seen>,
 }
 
@@ -96,6 +99,13 @@ impl View {
         self.gate.access() == Access::Link
     }
 
+    /// Whether an entry link is worth giving: the gate asks for one, or
+    /// the tunnel is open and the toolbar is on, which only a browser
+    /// that entered gets (issue 1329).
+    pub fn gives_links(&self) -> bool {
+        self.gated() || self.toolbar
+    }
+
     /// A new one-time entry link that lasts `valid_for`, while the
     /// tunnel is up.
     pub fn link(&self, valid_for: Duration) -> Option<String> {
@@ -116,7 +126,8 @@ impl View {
 
     /// The lines a run says when its tunnel comes up, the first time and
     /// with each new address: the address and who it is open to, and an
-    /// entry link when the gate asks for one. None while it is down.
+    /// entry link when the gate asks for one, or for the toolbar when
+    /// the tunnel is open. None while it is down.
     pub fn lines(&self) -> Vec<String> {
         let Some(url) = self.url() else {
             return Vec::new();
@@ -128,9 +139,15 @@ impl View {
             self.reached_by()
         )];
 
-        if let (true, Some(link)) = (self.gated(), self.link(FIRST_LINK_VALID)) {
+        if let (true, Some(link)) = (self.gives_links(), self.link(FIRST_LINK_VALID)) {
+            let what = if self.gated() {
+                "tunnel entry link"
+            } else {
+                "tunnel entry link for the toolbar"
+            };
+
             lines.push(format!(
-                "tunnel entry link, one use, valid {}: {link}",
+                "{what}, one use, valid {}: {link}",
                 brief(FIRST_LINK_VALID)
             ));
             lines.push("more entry links: muructl preview --print".to_owned());
@@ -220,6 +237,7 @@ impl RunTunnel {
         origin: SocketAddr,
         grace: Duration,
         gate: Arc<Gate>,
+        toolbar: bool,
     ) -> Result<Self, StartError> {
         let tunnel = Tunnel::start(Setting {
             command: table.command.clone(),
@@ -237,6 +255,7 @@ impl RunTunnel {
         let view = Arc::new(View {
             gate,
             provider: table.provider.unwrap_or_default(),
+            toolbar,
             seen: Mutex::new(Seen {
                 state: State::Starting,
                 hostname: None,
@@ -319,6 +338,7 @@ mod tests {
         View {
             gate: gate(&table),
             provider: muru_config::TunnelProvider::Cloudflared,
+            toolbar: false,
             seen: Mutex::new(Seen {
                 state: match hostname {
                     Some(_) => State::Up,
@@ -355,10 +375,11 @@ mod tests {
         assert_eq!(lines[2], "more entry links: muructl preview --print");
         assert_eq!(lines[3], SETTLING);
 
-        // An open tunnel has no link to give, and one that is down no
+        // An open tunnel has no link to give unless the toolbar is on,
+        // which a browser gets by entering, and one that is down no
         // lines at all.
 
-        let open = view("access = 'open'", Some("calm-river.trycloudflare.com"));
+        let mut open = view("access = 'open'", Some("calm-river.trycloudflare.com"));
         assert_eq!(
             open.lines(),
             [
@@ -367,6 +388,18 @@ mod tests {
                 SETTLING
             ]
         );
+
+        open.toolbar = true;
+        let lines = open.lines();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[1].starts_with(
+                "tunnel entry link for the toolbar, one use, valid 10m: \
+                 https://calm-river.trycloudflare.com/_muru/tunnel/enter?token="
+            ),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "more entry links: muructl preview --print");
         assert!(view("", None).lines().is_empty());
         assert_eq!(view("", None).link(LINK_VALID), None);
     }

@@ -1901,8 +1901,8 @@ async fn serve<I>(
 
             // Issue 1329: through the tunnel the toolbar is for a browser
             // that entered by an entry link, and for no one else: not a
-            // visitor to an open path, nor anyone under open access, who
-            // would read the run's request records.
+            // visitor to an open path, nor one under open access who has
+            // not entered, who would read the run's request records.
 
             let entered = through_tunnel.map(|tunnel| tunnel.gate.admits(&parts.headers));
 

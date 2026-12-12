@@ -250,6 +250,34 @@ def enter(server: support.Server, state: Path) -> str:
     return headers["set-cookie"].split(";", 1)[0]
 
 
+def test_an_open_tunnel_gives_entry_links_for_the_toolbar(tmp_path: Path) -> None:
+    # Issue 1329: under open access anyone is served the application,
+    # and with the toolbar on an entry link gives a browser the toolbar.
+
+    directory, state = project(tmp_path, 'access = "open"\n')
+    server = start(directory, state, args=("--toolbar",))
+    script = "/_muru/toolbar/toolbar.js"
+
+    try:
+        log = server.log()
+        assert "open to anyone who has the address" in log, log
+        assert "tunnel entry link for the toolbar, one use, valid 10m" in log, log
+
+        status, _, body = through(state, "GET", "/page")
+        assert status == 200
+        assert b"/_muru/toolbar/" not in body, body
+        assert through(state, "GET", script)[0] == 403
+
+        cookie = enter(server, state)
+        same_origin = {"Sec-Fetch-Site": "same-origin"}
+        status, _, body = through(state, "GET", "/page", cookie=cookie)
+        assert status == 200
+        assert b"/_muru/toolbar/toolbar.js" in body, body
+        assert through(state, "GET", script, cookie=cookie, headers=same_origin)[0] == 200
+    finally:
+        server.stop()
+
+
 def test_the_toolbar_is_served_through_the_tunnel_to_a_browser_that_entered(
     tmp_path: Path,
 ) -> None:

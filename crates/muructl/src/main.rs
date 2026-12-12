@@ -6254,9 +6254,20 @@ async fn run_with(
         let origin = listener.local_addr()?;
         muru_common::muru_println!("starting the tunnel");
 
-        let started =
-            run_tunnel::RunTunnel::start(table, &project, origin, tunnel_grace, Arc::clone(&gate))
-                .await;
+        // Issue 1329: with the toolbar on, an open tunnel gives entry
+        // links too, since only a browser that entered gets the toolbar.
+
+        let toolbar = development && serve.is_none() && resolved.serving.toolbar;
+
+        let started = run_tunnel::RunTunnel::start(
+            table,
+            &project,
+            origin,
+            tunnel_grace,
+            Arc::clone(&gate),
+            toolbar,
+        )
+        .await;
 
         // A stop while the tunnel comes up stops the run then.
 
