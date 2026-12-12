@@ -22,10 +22,20 @@ muru: serving shop.wsgi:application on http://127.0.0.1:8080 with 1 worker of 4 
 muru: tunnel https://calm-river-example.trycloudflare.com (cloudflared quick tunnel, open to link holders)
 muru: tunnel entry link, one use, valid 10m: https://calm-river-example.trycloudflare.com/_muru/tunnel/enter?token=6f1d...
 muru: more entry links: muructl preview --print
+muru: a new tunnel's address can take up to a minute to answer: asked for sooner, its name may be reported as not existing
 muru: a quick tunnel carries no Server-Sent Events, takes at most 200 requests in flight and has a new name each time it starts
 ```
 
 The tunnel starts before the application, which takes a few seconds.
+
+The address is printed as soon as `cloudflared` reports the tunnel
+connected, and Cloudflare takes longer to serve a new name everywhere:
+for up to a minute a browser may be told that the name does not exist,
+or get an error page from Cloudflare numbered 530 or 1016. A browser or
+a machine that asked too soon can go on saying the name does not exist
+for about a minute. Give a new address a moment before you open it or
+pass it on.
+
 When `cloudflared` is not installed the run stops at once and says so.
 When the tunnel is not up within 30 seconds, or `cloudflared` exits
 first, the run stops with the last lines `cloudflared` wrote, which say

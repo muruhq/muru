@@ -32,6 +32,17 @@ pub const LINK_VALID_MOST: Duration = Duration::from_secs(3600);
 pub const LIMITS: &str = "a quick tunnel carries no Server-Sent Events, takes at most 200 \
      requests in flight and has a new name each time it starts";
 
+/// What a run says with each new address: the agent is ready before the
+/// address is. Tried against a quick tunnel, the name was not yet in
+/// the DNS when the agent first said it was ready, Cloudflare's edge
+/// answered some requests with a 530 for some 20 seconds more, and a
+/// resolver asked too soon remembered that the name did not exist for
+/// the zone's 60 seconds. Nothing the agent reports tells when that is
+/// over, and asking the name of the system's resolver to find out would
+/// be the early question that makes it remember.
+pub const SETTLING: &str = "a new tunnel's address can take up to a minute to answer: asked \
+     for sooner, its name may be reported as not existing";
+
 /// What the loop last saw of the tunnel.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -129,6 +140,7 @@ impl View {
             lines.push("more entry links: muructl preview --print".to_owned());
         }
 
+        lines.push(SETTLING.to_owned());
         lines
     }
 
@@ -345,6 +357,7 @@ mod tests {
             lines[1]
         );
         assert_eq!(lines[2], "more entry links: muructl preview --print");
+        assert_eq!(lines[3], SETTLING);
 
         // An open tunnel has no link to give, and one that is down no
         // lines at all.
@@ -354,7 +367,8 @@ mod tests {
             open.lines(),
             [
                 "tunnel https://calm-river.trycloudflare.com (cloudflared quick tunnel, open to \
-              anyone who has the address)"
+              anyone who has the address)",
+                SETTLING
             ]
         );
         assert!(view("", None).lines().is_empty());
