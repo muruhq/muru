@@ -5,12 +5,6 @@
 Reads what run.py wrote. The charts are static SVG on a white card, each
 drawn beside a table of the same figures in the page; what is printed is
 what those tables are written from.
-
-The PDF of the documentation cannot take an SVG, so each chart is wanted
-as a PDF beside it, and a page names the pair as `chart.*`. The PDFs are
-written when svglib and reportlab can be imported:
-
-    uv run --no-project --with svglib --with reportlab python bench/pages/charts.py ...
 """
 
 from __future__ import annotations
@@ -198,21 +192,6 @@ def bar_panel(
     return out
 
 
-def write(path: Path, svg: str) -> None:
-    """Write a chart, and its PDF beside it when the libraries for one are there."""
-
-    path.write_text(svg)
-
-    try:
-        from reportlab.graphics import renderPDF
-        from svglib.svglib import svg2rlg
-    except ImportError:
-        print(f"{path.name}: no PDF written, svglib and reportlab are not installed")
-        return
-
-    renderPDF.drawToFile(svg2rlg(str(path)), str(path.with_suffix(".pdf")))
-
-
 def pick(cells: Cells, **axes: Any) -> dict[str, Any]:
     """The one cell with those values."""
 
@@ -280,9 +259,8 @@ def share(cells: Cells, out: Path) -> None:
         62, 100, 420, 200, [str(c) for c in cpus], series, 0.1, 100, "handler CPU, ms"
     )
     title = "Muru's own time as a percentage of the response time"
-    write(
-        out / "muru-share.svg",
-        document(520, 360, title, f"At 50% of capacity. Log scale. {NOTE}", body),
+    (out / "muru-share.svg").write_text(
+        document(520, 360, title, f"At 50% of capacity. Log scale. {NOTE}", body)
     )
 
 
@@ -325,7 +303,7 @@ def uneven(cells: Cells, out: Path) -> None:
 
     title = "90th percentile response time when 2 requests in 100 are slow, ms"
     subtitle = f"Every request 1 ms of Python, 2% of them 50 ms more; 4 processes each. {NOTE}"
-    write(out / "uneven-p90.svg", document(900, 345, title, subtitle, body))
+    (out / "uneven-p90.svg").write_text(document(900, 345, title, subtitle, body))
 
 
 def pool(cells: Cells, out: Path) -> None:
@@ -363,7 +341,7 @@ def pool(cells: Cells, out: Path) -> None:
 
     title = "90th percentile response time for a blocking handler on a pool of threads, ms"
     subtitle = f"4 processes of 8 threads each, every server at the same request rates. {NOTE}"
-    write(out / "sync-pool-p90.svg", document(960, 580, title, subtitle, body))
+    (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body))
 
 
 def main() -> int:
