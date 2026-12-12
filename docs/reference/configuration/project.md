@@ -480,6 +480,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
+| `tunnel` | table, {ref}`[tool.muru.run.tunnel] <config-project-tool-muru-run-tunnel>` |  | The quick tunnel `muructl run --tunnel` starts: who may use its public address and how its agent is run. The table configures the tunnel and never starts one, which only the flag does. |
 | `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-project-tool-muru-run-places-name)=
@@ -494,6 +495,19 @@ The same keys apply at `[tool.muru.serve.places.NAME]`.
 | `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
 | `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
+(config-project-tool-muru-run-tunnel)=
+## `[tool.muru.run.tunnel]`
+
+The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a muru.toml and in muru.local.toml: the quick tunnel of `muructl run --tunnel`. It does nothing without the flag.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `access` | string | `"link"` | Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone. `link`: Whoever entered by an entry link, and anyone for `open_paths`. `open`: Anyone who has the address. |
+| `args` | array of strings |  | Arguments passed to the agent as given, after Muru's own. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the project. |
+| `open_paths` | array of strings |  | Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
 
 (config-project-tool-muru-scaling)=
 ## `[tool.muru.scaling]`

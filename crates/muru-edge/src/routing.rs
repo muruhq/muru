@@ -734,7 +734,7 @@ fn preview_parts(value: &str) -> Option<(&str, &str)> {
 
 /// Whether two secrets are the same, compared in constant time for
 /// their length.
-fn same_secret(own: &str, given: &str) -> bool {
+pub(crate) fn same_secret(own: &str, given: &str) -> bool {
     own.len() == given.len()
         && own
             .bytes()
@@ -3351,7 +3351,7 @@ pub(crate) fn wildcard_matches(suffix: &str, name: &str) -> bool {
 
 /// Whether a route's path prefix covers a request path, on a segment
 /// boundary: /api covers /api and /api/users but not /apiary.
-fn prefix_matches(prefix: &str, path: &str) -> bool {
+pub(crate) fn prefix_matches(prefix: &str, path: &str) -> bool {
     if prefix == "/" || prefix == path {
         return true;
     }

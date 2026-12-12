@@ -225,6 +225,23 @@ impl Trust {
         }
     }
 
+    /// What the listener of a run's tunnel trusts (section 13.13): its
+    /// one peer, the tunnel's agent on loopback, as a proxy, for the
+    /// client's address in CF-Connecting-IP, else X-Forwarded-For, and
+    /// the scheme. The host is the request's own, which the agent sends
+    /// as the public name.
+    pub fn tunnel() -> Self {
+        Self {
+            networks: vec![Network::Loopback],
+            headers: ["cf-connecting-ip", "x-forwarded-for", "x-forwarded-proto"]
+                .map(str::to_owned)
+                .to_vec(),
+            recursive: false,
+            consume: false,
+            headers_only: false,
+        }
+    }
+
     /// Compile the snapshot's proxy settings.
     pub fn from_snapshot(proxy: &pb::Proxy) -> Result<Self, String> {
         let mut networks = Vec::new();

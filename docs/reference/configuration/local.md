@@ -114,6 +114,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tracing] <config-local-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
+| `tunnel` | table, {ref}`[run.tunnel] <config-local-run-tunnel>` |  | The quick tunnel `muructl run --tunnel` starts: who may use its public address and how its agent is run. The table configures the tunnel and never starts one, which only the flag does. |
 | `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-local-run-limits)=
@@ -129,6 +130,19 @@ The operator's caps on the limits an application may ask for a request: a `limit
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
+
+(config-local-run-tunnel)=
+## `[run.tunnel]`
+
+The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a muru.toml and in muru.local.toml: the quick tunnel of `muructl run --tunnel`. It does nothing without the flag.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `access` | string | `"link"` | Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone. `link`: Whoever entered by an entry link, and anyone for `open_paths`. `open`: Anyone who has the address. |
+| `args` | array of strings |  | Arguments passed to the agent as given, after Muru's own. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the project. |
+| `open_paths` | array of strings |  | Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
 
 (config-local-secrets-name)=
 ## `[secrets.NAME]`

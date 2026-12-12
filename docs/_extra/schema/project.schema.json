@@ -1606,12 +1606,52 @@
           "$ref": "#/$defs/Tracing",
           "description": "Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's."
         },
+        "tunnel": {
+          "$ref": "#/$defs/RunTunnel",
+          "description": "The quick tunnel `muructl run --tunnel` starts: who may use its public address and how its agent is run. The table configures the tunnel and never starts one, which only the flag does."
+        },
         "vars": {
           "additionalProperties": {
             "type": "string"
           },
           "description": "The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`.",
           "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "RunTunnel": {
+      "additionalProperties": false,
+      "description": "The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a muru.toml and in muru.local.toml: the quick tunnel of `muructl run --tunnel`. It does nothing without the flag.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/TunnelAccess",
+          "default": "link",
+          "description": "Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone."
+        },
+        "args": {
+          "description": "Arguments passed to the agent as given, after Muru's own.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": "cloudflared",
+          "description": "The agent's program: a name found on `PATH`, or a path, a relative one taken from the project.",
+          "type": "string"
+        },
+        "open_paths": {
+          "description": "Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "provider": {
+          "$ref": "#/$defs/TunnelProvider",
+          "default": "cloudflared",
+          "description": "The agent that makes the tunnel."
         }
       },
       "type": "object"
@@ -2422,6 +2462,26 @@
         }
       },
       "type": "object"
+    },
+    "TunnelAccess": {
+      "description": "Who may use the public address of a run's tunnel.",
+      "oneOf": [
+        {
+          "const": "link",
+          "description": "Whoever entered by an entry link, and anyone for `open_paths`.",
+          "type": "string"
+        },
+        {
+          "const": "open",
+          "description": "Anyone who has the address.",
+          "type": "string"
+        }
+      ]
+    },
+    "TunnelProvider": {
+      "const": "cloudflared",
+      "description": "The agent that makes a tunnel.",
+      "type": "string"
     }
   },
   "$id": "https://docs.muruhq.dev/en/latest/schema/project.schema.json",

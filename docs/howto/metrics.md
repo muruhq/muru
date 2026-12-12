@@ -110,6 +110,8 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
+| `muru_tunnel_requests_total` | counter | status | requests that arrived through the run's [tunnel](tunnel.md), by status class, the gate's own answers among them; under `muructl run --tunnel` |
+| `muru_tunnel_gate_total` | counter | outcome | what the tunnel's gate answered itself: `refused` (no gate cookie), `entered` (an entry link used) or `entry_refused` (an entry link unknown, used or expired); under `muructl run --tunnel` |
 | `muru_snapshot_version` | gauge | | the routing snapshot in force at the edge, 0 in development mode |
 | `muru_filesystem_size_bytes` | gauge | device, dirs | the size of each [file system that the directories Muru writes to are on](disk-space.md#room-on-the-file-systems); `device` is the file system's device and `dirs` what of Muru's is on it, joined by commas, so each file system is one series |
 | `muru_filesystem_avail_bytes` | gauge | device, dirs | the room left on it for the user Muru runs as |

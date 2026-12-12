@@ -608,6 +608,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         spool: None,
         rate_buckets: None,
         recorder: None,
+        tunnel: None,
     })
     .await
     .map_err(|error| explain_bind_error(error, SocketAddr::new(args.bind.ip, 0)))?;
@@ -6314,6 +6315,7 @@ async fn run_with(
         spool: spool.clone(),
         rate_buckets: None,
         recorder: recorder.clone(),
+        tunnel: None,
     };
 
     // Section 13.12: a detour's edge serves its socket alone, which was

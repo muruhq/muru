@@ -1420,6 +1420,10 @@ pub struct Context<'a> {
     pub proxy: Option<SocketAddr>,
     /// The listener's address.
     pub local: SocketAddr,
+    /// What the listener is called wherever a listener is named: its
+    /// address, or `tunnel` for the listener of a run's tunnel (section
+    /// 13.13).
+    pub listener: &'a str,
     /// http, or https when the connection is inside TLS.
     pub scheme: &'static str,
     /// What TLS negotiated, when the connection is inside it.
@@ -1543,6 +1547,7 @@ impl<'a> Context<'a> {
             peer: self.peer,
             proxy: self.proxy,
             local: self.local,
+            listener: self.listener,
             scheme: self.scheme,
             tls: self.tls,
             development: self.development,
@@ -1821,7 +1826,7 @@ impl Recording {
                     .map_or_else(|| parts.uri.path().to_owned(), |target| target.to_string())
             }),
             version: format!("{:?}", parts.version),
-            listener: context.local.to_string(),
+            listener: context.listener.to_owned(),
             status: 0,
             reason: String::new(),
             bytes: 0,

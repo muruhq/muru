@@ -62,6 +62,7 @@ pub mod rules;
 pub mod static_files;
 pub mod tls;
 pub mod toolbar;
+pub mod tunnel;
 pub mod uploads;
 pub mod upstream;
 pub mod wake;
@@ -136,6 +137,42 @@ pub struct Config {
     /// Where a development run keeps its request records (section 11.7);
     /// none outside development mode.
     pub recorder: Option<Arc<recorder::Recorder>>,
+    /// The listener of a development run's tunnel, with its gate
+    /// (section 13.13); none without a tunnel.
+    pub tunnel: Option<TunnelListener>,
+}
+
+/// The listener a run opens for its tunnel's agent (section 13.13): a
+/// loopback port bound before the agent starts, which the agent is told
+/// to send its requests to. The gate and the trust in the agent's
+/// forwarding headers apply to this listener alone.
+#[derive(Debug, Clone)]
+pub struct TunnelListener {
+    /// The bound, listening socket.
+    pub listener: Arc<std::net::TcpListener>,
+    /// What decides who is let through.
+    pub gate: Arc<tunnel::Gate>,
+}
+
+/// How long the tunnel's listener keeps an idle connection of the agent
+/// open, at least: longer than the 90 seconds after which cloudflared
+/// closes one itself, so the agent never sends a request on a connection
+/// the edge is closing.
+const TUNNEL_KEEP_ALIVE: Duration = Duration::from_secs(120);
+
+/// The tunnel's listener as the connections it accepts see it.
+struct TunnelServed {
+    address: SocketAddr,
+    gate: Arc<tunnel::Gate>,
+    trust: proxy::Trust,
+}
+
+/// The limits in force on the tunnel's listener: the node's, with the
+/// longer idle wait for the agent.
+fn tunnel_limits(node: &Limits) -> Limits {
+    let mut limits = node.clone();
+    limits.keep_alive_timeout_proxy = limits.keep_alive_timeout_proxy.max(TUNNEL_KEEP_ALIVE);
+    limits
 }
 
 /// An HTTPS listener next to the HTTP one (section 13.1 in development).
@@ -871,6 +908,8 @@ struct Shared {
     verifier: Arc<classify::Verifier>,
     /// The rate limits' buckets (section 4.15), kept across snapshots.
     buckets: ratelimit::Buckets,
+    /// The listener of a development run's tunnel (section 13.13).
+    tunnel: Option<TunnelServed>,
 }
 
 /// Stops an edge accepting and lets its connections finish (section
@@ -899,6 +938,22 @@ impl Shared {
     /// accepting.
     fn tuning(&self, listener: usize) -> Arc<Tuning> {
         Arc::clone(&self.tuning[listener].read().expect("tuning poisoned"))
+    }
+
+    /// The tunnel's listener, when `local` is its address.
+    fn tunnel_on(&self, local: &SocketAddr) -> Option<&TunnelServed> {
+        self.tunnel
+            .as_ref()
+            .filter(|tunnel| tunnel.address == *local)
+    }
+
+    /// What the listener at `local` is called wherever a listener is
+    /// named: its address, or `tunnel`.
+    fn listener_name(&self, local: &SocketAddr) -> String {
+        match self.tunnel_on(local) {
+            Some(_) => tunnel::LISTENER.to_owned(),
+            None => local.to_string(),
+        }
     }
 }
 
@@ -929,9 +984,13 @@ impl LimitsControl {
         let shared = &self.shared;
 
         for (index, address) in shared.addresses.iter().enumerate() {
-            let own = listeners
-                .get(address)
-                .map_or_else(|| limits.clone(), |own| own.over(&limits));
+            let own = match shared.tunnel_on(address) {
+                Some(_) => tunnel_limits(&limits),
+                None => listeners
+                    .get(address)
+                    .map_or_else(|| limits.clone(), |own| own.over(&limits)),
+            };
+
             shared.admission[index].set_limits(own.max_connections, own.max_connections_per_client);
             *shared.tuning[index].write().expect("tuning poisoned") = Arc::new(Tuning::new(own));
         }
@@ -1108,6 +1167,25 @@ impl Edge {
             ));
         }
 
+        // Section 13.13: the tunnel's listener was bound before the
+        // tunnel's agent started, and comes after the run's own.
+
+        let tunnel = match config.tunnel {
+            Some(tunnel) => {
+                let listener = tunnel.listener.try_clone()?;
+                listener.set_nonblocking(true)?;
+                let listener = TcpListener::from_std(listener)?;
+                let address = listener.local_addr()?;
+                listeners.push((listener, None));
+                Some(TunnelServed {
+                    address,
+                    gate: tunnel.gate,
+                    trust: proxy::Trust::tunnel(),
+                })
+            }
+            None => None,
+        };
+
         let pools = Arc::new(Pools {
             current: RwLock::new(Arc::new(
                 routing::Routing::single(
@@ -1163,11 +1241,20 @@ impl Edge {
             .map(|(_, address, _)| *address)
             .chain(unix.as_ref().map(|_| UNIX_ADDRESS))
             .collect();
+        let is_tunnel = |address: &SocketAddr| {
+            tunnel
+                .as_ref()
+                .is_some_and(|tunnel| tunnel.address == *address)
+        };
+
         let admission = addresses
             .iter()
             .map(|address| {
                 Arc::new(connections::Connections::new(
-                    address.to_string(),
+                    match is_tunnel(address) {
+                        true => tunnel::LISTENER.to_owned(),
+                        false => address.to_string(),
+                    },
                     config.limits.max_connections,
                     config.limits.max_connections_per_client,
                 ))
@@ -1176,7 +1263,12 @@ impl Edge {
 
         let tuning = addresses
             .iter()
-            .map(|_| RwLock::new(Arc::new(Tuning::new(config.limits.clone()))))
+            .map(|address| {
+                RwLock::new(Arc::new(Tuning::new(match is_tunnel(address) {
+                    true => tunnel_limits(&config.limits),
+                    false => config.limits.clone(),
+                })))
+            })
             .collect();
 
         Ok(Self {
@@ -1218,6 +1310,7 @@ impl Edge {
                             .ok()
                     })
                     .unwrap_or_default(),
+                tunnel,
             }),
         })
     }
@@ -1276,6 +1369,10 @@ impl Shared {
             samples.extend(spool.samples());
         }
 
+        if let Some(tunnel) = &self.tunnel {
+            samples.extend(tunnel.gate.samples());
+        }
+
         samples
     }
 }
@@ -1292,6 +1389,11 @@ impl Edge {
             .iter()
             .find(|(_, _, acceptor)| acceptor.is_some())
             .map(|(_, address, _)| *address)
+    }
+
+    /// The address of the tunnel's listener, when there is one.
+    pub fn tunnel_addr(&self) -> Option<SocketAddr> {
+        self.shared.tunnel.as_ref().map(|tunnel| tunnel.address)
     }
 
     /// Every listener's address and whether it carries TLS.
@@ -1419,7 +1521,10 @@ async fn accept(
         // listener answers 503 while the reserve lasts and closes beyond
         // it, pausing a moment before the next accept.
 
-        let trusted = shared.pools.current().trust_on(&local).trusts(&peer);
+        let trusted = match shared.tunnel_on(&local) {
+            Some(tunnel) => tunnel.trust.trusts(&peer),
+            None => shared.pools.current().trust_on(&local).trusts(&peer),
+        };
 
         let guard = match admission.admit(peer.ip(), trusted) {
             connections::Admission::Accept(guard) => guard,
@@ -1719,7 +1824,7 @@ async fn serve<I>(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let redirect_to = shared.redirect_to.filter(|_| tls.is_none());
     let state = Arc::clone(&shared);
-    let listener = local.to_string();
+    let listener = shared.listener_name(&local);
     let limits = Arc::clone(&tuning.limits);
 
     // Section 4.18: an idle keep-alive connection waits this long for its
@@ -1786,6 +1891,14 @@ async fn serve<I>(
 
             let mut refused = paths::arrive(&mut parts).err().map(paths::refused);
 
+            // Section 13.13: a request that arrived through a run's
+            // tunnel meets the gate before anything else looks at it,
+            // the toolbar's paths included. What the gate answers itself
+            // is given once the request has a record.
+
+            let through_tunnel = shared.tunnel_on(&local);
+            let mut gated = through_tunnel.and_then(|tunnel| tunnel.gate.answer(&mut parts));
+
             // Section 4.21: the daemon's edge tells a detour's run how each
             // request reached it, in a header only it sets. The header is
             // taken off before anything looks at the request, and believed
@@ -1808,6 +1921,7 @@ async fn serve<I>(
             let toolbar_base = via.as_ref().map_or("", |via| via.base.as_str());
 
             if let Some(recorder) = shared.recorder.as_ref()
+                && gated.is_none()
                 && let Some(within) = toolbar::reserved_under(parts.uri.path(), toolbar_base)
             {
                 if !toolbar_for_request {
@@ -1826,7 +1940,11 @@ async fn serve<I>(
                     detour_run,
                 ));
             }
-            let forwarded = routing.trust_on(&local).resolve(&peer, &mut parts.headers);
+
+            let forwarded = match through_tunnel {
+                Some(tunnel) => tunnel.trust.resolve(&peer, &mut parts.headers),
+                None => routing.trust_on(&local).resolve(&peer, &mut parts.headers),
+            };
 
             // Section 4.19: a trusted proxy's own identifier for the
             // request stands, so its records and the edge's match.
@@ -1835,9 +1953,13 @@ async fn serve<I>(
             let accept_encoding = parts.headers.get(http::header::ACCEPT_ENCODING).cloned();
             let method = parts.method.clone();
 
+            // A tunnel's public side is HTTPS alone, so a request
+            // through it is taken as https when its agent does not say.
+
             let scheme: &'static str = match forwarded.scheme.as_deref() {
                 Some("https") => "https",
                 Some("http") => "http",
+                _ if through_tunnel.is_some() => "https",
                 _ => scheme,
             };
 
@@ -2095,6 +2217,7 @@ async fn serve<I>(
                     peer: client,
                     proxy,
                     local,
+                    listener: &listener,
                     scheme,
                     tls: tls.as_deref(),
                     development: shared.development,
@@ -2140,6 +2263,20 @@ async fn serve<I>(
                     connection_request: arrival.position,
                     detour: None,
                 };
+
+                // Section 13.13: the gate's own answer, recorded as any
+                // response of the edge's is.
+
+                if let Some(answer) = gated.take() {
+                    link::record(
+                        &context,
+                        &parts,
+                        answer.response.status().as_u16(),
+                        answer.reason,
+                        answer.bytes,
+                    );
+                    break answer.response;
+                }
 
                 if let Some(problem) = refused.take() {
                     break link::reject(&parts, &context, problem);
@@ -3750,6 +3887,7 @@ mod tests {
             spool: None,
             rate_buckets: None,
             recorder: None,
+            tunnel: None,
         })
         .await
         .expect("binding the edge")

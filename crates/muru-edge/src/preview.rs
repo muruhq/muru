@@ -128,12 +128,14 @@ pub fn is_header(name: &str) -> bool {
 }
 
 /// A Cookie header's value as what serves the request gets it, without
-/// the preview cookie: the value itself when it has none, and nothing
-/// when the preview cookie was all it held.
+/// the preview cookie and the gate cookie of a run's tunnel (section
+/// 13.13), each of which carries a secret: the value itself when it has
+/// neither, and nothing when they were all it held.
 pub fn cookies_without(value: &[u8]) -> Option<Cow<'_, [u8]>> {
     let is_preview = |pair: &&[u8]| {
         let name = pair.split(|byte| *byte == b'=').next().unwrap_or_default();
-        name.trim_ascii() == PREVIEW_COOKIE.as_bytes()
+        let name = name.trim_ascii();
+        name == PREVIEW_COOKIE.as_bytes() || name == crate::tunnel::COOKIE.as_bytes()
     };
 
     if !value
@@ -208,18 +210,31 @@ pub fn answer(
     }
 }
 
-/// A small page the edge answers with, optionally a redirect that sets a
-/// cookie.
+/// A small page of the preview's.
 fn page(
     status: StatusCode,
     text: &str,
     location: Option<&str>,
     cookie: Option<String>,
 ) -> Response<Body> {
+    titled_page("Muru preview", status, text, location, cookie).0
+}
+
+/// A small page the edge answers with, optionally a redirect that sets a
+/// cookie, with the size of its body. The gate of a run's tunnel
+/// answers with the same pages (section 13.13).
+pub(crate) fn titled_page(
+    title: &str,
+    status: StatusCode,
+    text: &str,
+    location: Option<&str>,
+    cookie: Option<String>,
+) -> (Response<Body>, u64) {
     let body = format!(
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Muru preview</title></head>\
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
          <body><p>{text}</p></body></html>\n"
     );
+    let bytes = body.len() as u64;
     let mut response = Response::new(
         Full::new(Bytes::from(body))
             .map_err(|never| match never {})
@@ -245,7 +260,7 @@ fn page(
         headers.insert(http::header::SET_COOKIE, cookie);
     }
 
-    response
+    (response, bytes)
 }
 
 #[cfg(test)]
@@ -367,6 +382,11 @@ mod tests {
             without("muru_previews=x; not_muru_preview=y").as_deref(),
             Some("muru_previews=x; not_muru_preview=y")
         );
+        assert_eq!(
+            without("muru_tunnel=0f1e; a=b; muru_preview=r2.0f").as_deref(),
+            Some("a=b")
+        );
+        assert_eq!(without("muru_tunnel=0f1e"), None);
         assert!(is_header("muru-preview") && !is_header("muru-previews"));
     }
 }
