@@ -345,7 +345,7 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_workers_ready",
         kind: Kind::Gauge,
         help: "Workers listening for requests.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_workers_desired",
@@ -369,7 +369,7 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_requests_total",
         kind: Kind::Counter,
         help: "Requests a worker has served since it started, as it last reported.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_modules_loaded_total",
@@ -399,19 +399,19 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_sync_threads_busy",
         kind: Kind::Gauge,
         help: "Threads of a worker's pool for synchronous code running a call, as it last reported.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_sync_threads",
         kind: Kind::Gauge,
         help: "Threads in a worker's pool for synchronous code.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_requests_in_flight",
         kind: Kind::Gauge,
         help: "Requests a worker was serving when it last reported.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_cpu_seconds_total",
@@ -423,7 +423,7 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_worker_memory_bytes",
         kind: Kind::Gauge,
         help: "A worker's memory as it last reported it, by measure: rss, pss or uss.",
-        modes: Modes::Daemon,
+        modes: Modes::All,
     },
     Family {
         name: "muru_handoff_queue_wait_seconds",

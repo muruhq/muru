@@ -71,20 +71,20 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
-| `muru_workers_ready` | gauge | app, release, group | workers listening for requests; under the daemon |
+| `muru_workers_ready` | gauge | app, release, group | workers listening for requests |
 | `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to; under the daemon |
 | `muru_scaling_decisions_total` | counter | app, release, group, direction | autoscaler decisions, `out` or `in`; under the daemon |
 | `muru_churn_reaps_total` | counter | app, release, group | workers the autoscaler reaped in the last hour, against its churn budget; under the daemon |
-| `muru_worker_requests_total` | counter | app, release, group, worker | requests a worker has served, as it last reported; under the daemon |
-| `muru_worker_requests_in_flight` | gauge | app, release, group, worker | requests a worker was serving when it last reported; under the daemon |
+| `muru_worker_requests_total` | counter | app, release, group, worker | requests a worker has served, as it last reported |
+| `muru_worker_requests_in_flight` | gauge | app, release, group, worker | requests a worker was serving when it last reported |
 | `muru_worker_modules_loaded_total` | counter | app, release, group, worker | modules a worker has loaded for the first time since the fork, as it last reported: a worker still loading code long after it started stands out |
 | `muru_worker_module_load_seconds_total` | counter | app, release, group, worker | the time those loads took, the outermost loads summed, so a module's own imports are not counted twice; [`preload_modules`](../how-it-works/preload.md#modules-loaded-on-first-use) moves such loads before the fork |
 | `muru_worker_load_seconds` | gauge | app, release, group, worker | how long a worker took to import the application itself, with per-worker imports (`preload = false`, or after the fallback from preload), its `on_load` hook not counted; absent for a worker forked from a host that loaded it |
 | `muru_release_load_seconds` | gauge | app, release | how long a release's host took to import the application before the fork: its instrumentation modules, the application, its mounts, its `preload_modules` and the `on_load` hook |
-| `muru_worker_sync_threads_busy` | gauge | app, release, group, worker, pool | threads running synchronous code for an [ASGI](asgi.md) worker's event loop when it last reported, by the [pool they belong to](asgi.md#one-event-loop-per-worker): `loop`, `anyio` or `asgiref`; absent for a worker without an event loop; under the daemon |
-| `muru_worker_sync_threads` | gauge | app, release, group, worker, pool | threads in that pool, so `muru_worker_sync_threads_busy` equal to it means every new call there waits for one; under the daemon |
+| `muru_worker_sync_threads_busy` | gauge | app, release, group, worker, pool | threads running synchronous code for an [ASGI](asgi.md) worker's event loop when it last reported, by the [pool they belong to](asgi.md#one-event-loop-per-worker): `loop`, `anyio` or `asgiref`; absent for a worker without an event loop |
+| `muru_worker_sync_threads` | gauge | app, release, group, worker, pool | threads in that pool, so `muru_worker_sync_threads_busy` equal to it means every new call there waits for one |
 | `muru_worker_cpu_seconds_total` | counter | app, release, group, worker | CPU time a worker has used, user and system, as it last reported; a worker reports each second |
-| `muru_worker_memory_bytes` | gauge | app, release, group, worker, measure | a worker's memory as `rss`, `pss` or `uss`, measured every `check_interval` of its [memory policy](memory.md); under the daemon |
+| `muru_worker_memory_bytes` | gauge | app, release, group, worker, measure | a worker's memory as `rss`, `pss` or `uss`, measured every `check_interval` of its [memory policy](memory.md) |
 | `muru_gil_wait_seconds` | histogram | app, release, group, worker | how long a worker's threads waited for the GIL when they had work to run, in buckets from 0.1 ms to 5 s, cumulative since the worker started and reported with its memory; absent until the worker has waited at all, so a free-threaded worker never reports it |
 | `muru_loop_lag_seconds` | histogram | app, release, group, worker | how much later than due an ASGI worker's event loop heartbeat ran, which beats twice a second, in the same buckets; absent for a worker without a loop |
 | `muru_worker_loop_waiting` | gauge | app, release, group, worker | requests an ASGI worker has scheduled on its event loop whose tasks had not started, as of its last report, which it makes each second; absent for a worker without a loop |
