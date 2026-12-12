@@ -181,7 +181,26 @@ fn last_lines(lines: &[String]) -> String {
         text.push_str(line);
     }
 
+    if let Some(meaning) = explain(lines) {
+        text.push('\n');
+        text.push_str(meaning);
+    }
+
     text
+}
+
+/// What the agent's last lines mean, where they name a failure a reader
+/// would have to look up: cloudflared's `quick tunnel provisioning
+/// failed with status 429` is trycloudflare's limit on making quick
+/// tunnels from one address in a short time.
+pub fn explain(lines: &[String]) -> Option<&'static str> {
+    lines
+        .iter()
+        .any(|line| line.contains("provisioning failed") && line.contains("429"))
+        .then_some(
+            "Cloudflare is limiting new quick tunnels from this address: wait a few minutes \
+             and try again",
+        )
 }
 
 /// Find the agent's program: `command` as a path when it has a directory
@@ -768,5 +787,31 @@ mod tests {
             .to_string()
             .ends_with("; it wrote nothing")
         );
+    }
+
+    // A failure cloudflared words tersely is said in plain words after
+    // its lines.
+
+    #[test]
+    fn a_refusal_to_make_a_quick_tunnel_is_explained() {
+        let refused = vec![
+            "INF Requesting new quick Tunnel on trycloudflare.com...".to_owned(),
+            "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
+                .to_owned(),
+        ];
+        let error = StartError {
+            reason: "the tunnel's agent exited".to_owned(),
+            lines: refused.clone(),
+        };
+
+        assert!(
+            error.to_string().ends_with(
+                "Tunnelstore request failed\nCloudflare is limiting new quick tunnels from \
+                 this address: wait a few minutes and try again"
+            ),
+            "{error}"
+        );
+        assert!(explain(&refused).is_some());
+        assert_eq!(explain(&["ERR one".to_owned()]), None);
     }
 }

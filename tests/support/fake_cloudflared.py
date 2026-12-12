@@ -16,7 +16,8 @@ Two variables set how it behaves:
 
 - `FAKE_CLOUDFLARED_MODE` is `ready` (the default), `never-ready`, which
   serves the metrics address but answers `/ready` with 503 for ever, or
-  `exit`, which writes two lines and exits with status 1.
+  `exit`, which writes the lines of a refused quick tunnel and exits with
+  status 1.
 """
 
 from __future__ import annotations
@@ -141,8 +142,15 @@ def main() -> int:
     (state / "pid").write_text(str(os.getpid()))
 
     if mode == "exit":
-        print("ERR failed to request quick Tunnel", flush=True)
-        print("ERR the tunnel service is not reachable", file=sys.stderr, flush=True)
+        # What cloudflared writes when trycloudflare refuses another quick
+        # tunnel from the same address.
+
+        print("INF Requesting new quick Tunnel on trycloudflare.com...", flush=True)
+        print(
+            "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed",
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
 
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))

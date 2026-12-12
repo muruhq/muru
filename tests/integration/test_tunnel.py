@@ -337,7 +337,8 @@ def test_a_run_fails_when_its_tunnel_does_not_start(tmp_path: Path) -> None:
         start(directory, state, mode="exit")
 
     report = str(failure.value)
-    assert "the tunnel service is not reachable" in report, report
+    assert "provisioning failed with status 429" in report, report
+    assert "Cloudflare is limiting new quick tunnels from this address" in report, report
     assert "serving plain_wsgi" not in report, report
 
     # A missing agent is told before anything is started.

@@ -7485,6 +7485,10 @@ async fn run_with(
                         for line in lines.iter().skip(lines.len().saturating_sub(5)) {
                             muru_common::muru_println!("tunnel: {line}");
                         }
+
+                        if let Some(meaning) = muru_controller::tunnel::explain(&lines) {
+                            muru_common::muru_println!("{meaning}");
+                        }
                     }
 
                     let Some(up) = &event.up else {

@@ -27,9 +27,12 @@ muru: a quick tunnel carries no Server-Sent Events, takes at most 200 requests i
 
 The tunnel starts before the application, which takes a few seconds.
 When `cloudflared` is not installed the run stops at once and says so.
-When the tunnel is not up within 30 seconds the run stops with the last
-lines `cloudflared` wrote, which say why: Cloudflare could not be
-reached, or it refused to make another tunnel just now.
+When the tunnel is not up within 30 seconds, or `cloudflared` exits
+first, the run stops with the last lines `cloudflared` wrote, which say
+why. Cloudflare limits how many quick tunnels one address makes in a
+short time, and refuses the next with `quick tunnel provisioning failed
+with status 429`. The run says so in plain words after the lines. Wait a
+few minutes and start the run again.
 
 Only the flag starts a tunnel. No setting in a project's files does.
 
@@ -187,6 +190,10 @@ A quick tunnel is for trying things out, and Cloudflare sets its limits:
 - It has no uptime guarantee.
 
 - Its name is new each time it starts.
+
+- Cloudflare limits how many quick tunnels one address makes in a short
+  time. A run started soon after several others can be refused a tunnel
+  for a few minutes.
 
 - It takes at most 200 requests in flight. Cloudflare answers the rest
   with `429`.
