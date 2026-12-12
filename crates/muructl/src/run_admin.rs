@@ -21,7 +21,7 @@ use muru_controller::host::{HostControl, WorkerReply};
 use muru_controller::logs::Logs;
 use muru_edge::Pools;
 use muru_edge::access::{AccessLog, Override};
-use muru_edge::metrics::{aggregate, pool_samples, render};
+use muru_edge::metrics::{Mode, aggregate, edge_samples, exported, render};
 use muru_proto::admin::v1 as pb;
 use muru_proto::admin::v1::admin_server::{Admin, AdminServer};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -461,6 +461,14 @@ impl RunProcesses {
         })
     }
 
+    /// The mode whose families the run's metrics give (issue 1325).
+    pub fn metrics_mode(&self) -> Mode {
+        match self.mode {
+            "serve" => Mode::Serve,
+            _ => Mode::Run,
+        }
+    }
+
     /// The serving host's pid and its relay's, as they are now; a new
     /// host has announced no workers yet.
     pub fn host(&self, host: Option<u32>, relay: Option<u32>) {
@@ -878,84 +886,141 @@ fn marked_worker(reply: WorkerReply) -> pb::Worker {
     }
 }
 
-/// Workers replaced and workers gone, by metric, application, release,
-/// group and reason, counted from the host's events. A process runs one
-/// application, so one count serves it.
-static WORKER_EVENTS: Mutex<BTreeMap<WorkerEvent, u64>> = Mutex::new(BTreeMap::new());
+/// What a run keeps of each release it has served for its metrics
+/// (section 11.1), by application and release: the counts the daemon
+/// keeps of a release too, and what the workers of the release that
+/// serves last reported. A process runs one application, so one table
+/// serves it.
+static RELEASES: Mutex<BTreeMap<(String, String), Kept>> = Mutex::new(BTreeMap::new());
 
-type WorkerEvent = (&'static str, String, String, String, String);
+/// One release's counts, and its workers' last reports while it serves.
+#[derive(Default)]
+struct Kept {
+    counts: muru_controller::samples::ReleaseCounts,
+    workers: Vec<muru_controller::host::WorkerStatus>,
+}
+
+/// Change what is kept of a release.
+fn keep(app: &str, release: &str, change: impl FnOnce(&mut Kept)) {
+    let mut releases = RELEASES.lock().expect("releases poisoned");
+    change(
+        releases
+            .entry((app.to_owned(), release.to_owned()))
+            .or_default(),
+    );
+}
 
 /// Section 11.1: count a host's event about a worker, as the daemon
 /// counts it, when it is a replacement or an exit.
 pub fn count_worker_event(app: &str, release: &str, kind: &str, group: &str, reason: &str) {
-    let name = match kind {
-        "worker.recycled" | "worker.timeout_killed" => "muru_worker_recycles_total",
-        "worker.exited" | "worker.oom_killed" => "muru_worker_exits_total",
-        _ => return,
-    };
-
-    let group = if group.is_empty() {
-        muru_edge::routing::DEFAULT_GROUP
-    } else {
-        group
-    };
-    let reason = if reason.is_empty() { "other" } else { reason };
-    let key = (
-        name,
-        app.to_owned(),
-        release.to_owned(),
-        group.to_owned(),
-        reason.to_owned(),
-    );
-    *WORKER_EVENTS
-        .lock()
-        .expect("worker events poisoned")
-        .entry(key)
-        .or_default() += 1;
+    keep(app, release, |kept| {
+        kept.counts.count_event(kind, group, reason);
+    });
 }
 
-/// Lines of each release's output its relay dropped, by application and
-/// release (section 11.3).
-static OUTPUT_DROPPED: Mutex<BTreeMap<(String, String), u64>> = Mutex::new(BTreeMap::new());
-
-/// Note what a release's relay reports it has dropped so far.
+/// Note what a release's relay reports it has dropped of its output so
+/// far (section 11.3).
 pub fn set_output_dropped(app: &str, release: &str, total: u64) {
-    OUTPUT_DROPPED
-        .lock()
-        .expect("output dropped poisoned")
-        .insert((app.to_owned(), release.to_owned()), total);
+    keep(app, release, |kept| {
+        kept.counts.output_dropped = Some(total);
+    });
 }
 
-fn output_dropped_samples() -> Vec<muru_edge::metrics::Sample> {
-    OUTPUT_DROPPED
-        .lock()
-        .expect("output dropped poisoned")
+/// Note how long a release's host took to load the application (issue
+/// 753).
+pub fn set_release_load(app: &str, release: &str, ms: u64) {
+    keep(app, release, |kept| kept.counts.load_ms = Some(ms));
+}
+
+/// Note the swaps a release's host says are waiting, by group (section
+/// 7.8), in place of what any release's host said before.
+pub fn set_swaps_waiting(app: &str, release: &str, waiting: BTreeMap<String, u32>) {
+    let mut releases = RELEASES.lock().expect("releases poisoned");
+
+    for kept in releases.values_mut() {
+        kept.counts.swaps_waiting.clear();
+    }
+
+    releases
+        .entry((app.to_owned(), release.to_owned()))
+        .or_default()
+        .counts
+        .swaps_waiting = waiting;
+}
+
+/// Note what a release's workers last reported, in place of what the
+/// workers of any release of the application reported before: the
+/// release that serves now is the one whose workers there are.
+pub fn set_worker_statuses(
+    app: &str,
+    release: &str,
+    workers: &[muru_controller::host::WorkerStatus],
+) {
+    let mut releases = RELEASES.lock().expect("releases poisoned");
+
+    for ((of_app, _), kept) in releases.iter_mut() {
+        if of_app == app {
+            kept.workers.clear();
+        }
+    }
+
+    releases
+        .entry((app.to_owned(), release.to_owned()))
+        .or_default()
+        .workers = workers.to_vec();
+}
+
+/// The workers listening for requests in each release `routing` holds,
+/// by group.
+fn ready_workers(routing: &muru_edge::routing::Routing) -> Ready {
+    routing
+        .app_pools()
         .iter()
-        .map(|((app, release), total)| {
-            muru_edge::metrics::Sample::new(
-                "muru_app_output_dropped_total",
-                &[("app", app.as_str()), ("release", release.as_str())],
-                *total as f64,
-            )
+        .map(|pools| {
+            let (app, release) = pools.labels();
+            let groups = pools
+                .pools()
+                .into_iter()
+                .map(|(group, pool)| (group, pool.workers().len()))
+                .collect();
+
+            ((app.to_owned(), release.to_owned()), groups)
         })
         .collect()
 }
 
-/// How long each release's host took to load the application, in
-/// milliseconds, and what each worker last reported of the modules it has
-/// loaded since the fork, by application and release (issue 753).
-static LOADS: Mutex<BTreeMap<(String, String), u64>> = Mutex::new(BTreeMap::new());
-static WORKER_MODULES: Mutex<BTreeMap<WorkerKey, (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
+/// Each release's workers listening for requests, by group.
+type Ready = BTreeMap<(String, String), Vec<(String, usize)>>;
 
-/// A worker by application, release, group and index.
-type WorkerKey = (String, String, String, u32);
+/// The samples of every release the run has served (issue 1325), from
+/// the builders the daemon's metrics use: the workers `ready`, what the
+/// workers last reported and the counts kept. A release that no longer
+/// serves keeps its counts, as a counter has to, and has no workers.
+fn release_samples(ready: &Ready) -> Vec<muru_edge::metrics::Sample> {
+    let releases = RELEASES.lock().expect("releases poisoned");
+    let now = std::time::Instant::now();
+    let nothing = Kept::default();
+    let mut samples = Vec::new();
+    let keys: std::collections::BTreeSet<&(String, String)> =
+        releases.keys().chain(ready.keys()).collect();
 
-/// Note how long a release's host took to load the application.
-pub fn set_release_load(app: &str, release: &str, ms: u64) {
-    LOADS
-        .lock()
-        .expect("loads poisoned")
-        .insert((app.to_owned(), release.to_owned()), ms);
+    for key in keys {
+        let kept = releases.get(key).unwrap_or(&nothing);
+
+        samples.extend(muru_controller::samples::release_samples(
+            &muru_controller::samples::Release {
+                app: &key.0,
+                release: &key.1,
+                ready: ready.get(key).map_or(&[], Vec::as_slice),
+                workers: &kept.workers,
+                counts: &kept.counts,
+                scalers: &[],
+            },
+            now,
+        ));
+    }
+
+    samples
 }
 
 /// The restart of every worker the host has under way, as it last said
@@ -970,139 +1035,6 @@ pub fn set_restart(restart: Option<pb::RestartStatus>) {
 
 fn restart_under_way() -> Option<pb::RestartStatus> {
     RESTART.lock().expect("restart poisoned").clone()
-}
-
-/// The voluntary swaps waiting their turn in each group of the release
-/// that runs, as its host last said (section 7.8).
-static SWAPS_WAITING: Mutex<BTreeMap<(String, String, String), u32>> = Mutex::new(BTreeMap::new());
-
-/// Note the swaps a release's host says are waiting, by group, in place
-/// of what any release's host said before.
-pub fn set_swaps_waiting(app: &str, release: &str, waiting: BTreeMap<String, u32>) {
-    *SWAPS_WAITING.lock().expect("swaps waiting poisoned") = waiting
-        .into_iter()
-        .map(|(group, count)| ((app.to_owned(), release.to_owned(), group), count))
-        .collect();
-}
-
-/// What each release's workers last reported, for the signals they
-/// report of themselves (section 7.3).
-static WORKER_SIGNALS: Mutex<BTreeMap<(String, String), Vec<muru_controller::host::WorkerStatus>>> =
-    Mutex::new(BTreeMap::new());
-
-/// Note what a release's workers last reported of the modules they have
-/// loaded and of themselves, in place of what the release's workers
-/// reported before.
-pub fn set_worker_modules(
-    app: &str,
-    release: &str,
-    workers: &[muru_controller::host::WorkerStatus],
-) {
-    // Issue 1296: what the workers say of themselves, which a run
-    // exports as the daemon does, for the release that runs now.
-
-    {
-        let mut signals = WORKER_SIGNALS.lock().expect("worker signals poisoned");
-        signals.retain(|(of_app, _), _| of_app != app);
-        signals.insert((app.to_owned(), release.to_owned()), workers.to_vec());
-    }
-
-    let mut kept = WORKER_MODULES.lock().expect("worker modules poisoned");
-    kept.retain(|(of_app, of_release, _, _), _| of_app != app || of_release != release);
-
-    for worker in workers {
-        kept.insert(
-            (
-                app.to_owned(),
-                release.to_owned(),
-                worker.group.clone(),
-                worker.index,
-            ),
-            (worker.modules, worker.modules_us, worker.load_us),
-        );
-    }
-}
-
-fn load_samples() -> Vec<muru_edge::metrics::Sample> {
-    let loads = LOADS.lock().expect("loads poisoned");
-    let modules = WORKER_MODULES.lock().expect("worker modules poisoned");
-    let mut samples: Vec<muru_edge::metrics::Sample> = loads
-        .iter()
-        .map(|((app, release), ms)| {
-            muru_edge::metrics::Sample::new(
-                "muru_release_load_seconds",
-                &[("app", app.as_str()), ("release", release.as_str())],
-                *ms as f64 / 1000.0,
-            )
-        })
-        .collect();
-
-    for ((app, release, group, index), (loaded, us, load_us)) in modules.iter() {
-        let index = index.to_string();
-
-        samples.extend(muru_edge::metrics::module_samples(
-            &[
-                ("app", app.as_str()),
-                ("release", release.as_str()),
-                ("group", group.as_str()),
-                ("worker", index.as_str()),
-            ],
-            *loaded,
-            *us,
-            *load_us,
-        ));
-    }
-
-    // Section 7.3: each worker's CPU time, waits for the GIL, event
-    // loop lateness and garbage collections.
-
-    for ((app, release), workers) in WORKER_SIGNALS
-        .lock()
-        .expect("worker signals poisoned")
-        .iter()
-    {
-        for worker in workers {
-            samples.extend(muru_controller::host::signal_samples(app, release, worker));
-        }
-    }
-
-    // Section 7.8: the swaps waiting their turn in each group.
-
-    let waiting = SWAPS_WAITING.lock().expect("swaps waiting poisoned");
-
-    for ((app, release, group), count) in waiting.iter() {
-        samples.push(muru_edge::metrics::Sample::new(
-            "muru_worker_swaps_waiting",
-            &[
-                ("app", app.as_str()),
-                ("release", release.as_str()),
-                ("group", group.as_str()),
-            ],
-            f64::from(*count),
-        ));
-    }
-
-    samples
-}
-
-fn worker_event_samples() -> Vec<muru_edge::metrics::Sample> {
-    WORKER_EVENTS
-        .lock()
-        .expect("worker events poisoned")
-        .iter()
-        .map(|((name, app, release, group, reason), count)| {
-            muru_edge::metrics::Sample::new(
-                name,
-                &[
-                    ("app", app.as_str()),
-                    ("release", release.as_str()),
-                    ("group", group.as_str()),
-                    ("reason", reason.as_str()),
-                ],
-                *count as f64,
-            )
-        })
-        .collect()
 }
 
 /// What a run's and a serve's metrics say of where they run (section
@@ -1174,33 +1106,29 @@ impl SystemSamples {
     /// The Prometheus text of these samples alone, which is what a
     /// serve's `/metrics` gives until its application is served.
     pub async fn text(&self) -> String {
-        render(&aggregate(self.samples().await))
+        render(&aggregate(exported(Mode::Serve, self.samples().await)))
     }
 }
 
-/// The Prometheus text of a run: the edge's request metrics, the pools'
-/// and the listeners', the workers replaced and gone, and what `system`
-/// gives of the file systems and the cgroup, which `/metrics` on the
-/// dashboard shows too.
+/// The Prometheus text of a run or a serve: the edge's sample set, what
+/// the daemon's metrics give of a release too, and what `system` gives
+/// of the file systems and the cgroup, less the families the mode of
+/// `processes` does not export. `/metrics` on the dashboard and on the
+/// serve's admin port show the same.
 pub async fn metrics_text(
     pools: &Pools,
     access_log: &AccessLog,
     connections: &muru_edge::ConnectionCounts,
     system: &SystemSamples,
+    processes: &RunProcesses,
 ) -> String {
     let system = system.samples().await;
     let routing = pools.current();
-    let samples = access_log
-        .metrics()
-        .samples()
+    let samples = edge_samples(access_log.metrics(), &routing, connections)
         .into_iter()
-        .chain(pool_samples(&routing))
-        .chain(connections.samples())
-        .chain(worker_event_samples())
-        .chain(output_dropped_samples())
-        .chain(load_samples())
+        .chain(release_samples(&ready_workers(&routing)))
         .chain(system);
-    render(&aggregate(samples))
+    render(&aggregate(exported(processes.metrics_mode(), samples)))
 }
 
 /// A development run as discovery sees it (section 13.8), from its
@@ -2237,6 +2165,7 @@ impl Admin for Service {
                 &state.access_log,
                 &state.connections,
                 &state.system,
+                &state.processes,
             )
             .await,
         }))
@@ -2784,6 +2713,145 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("muru_cgroup_cpu_quota"), "{text}");
+    }
+
+    /// A worker that has reported a figure for every family a worker
+    /// gives.
+    fn reporting_worker() -> muru_controller::host::WorkerStatus {
+        let observed = vec![1; muru_proto::worker::v1::SIGNAL_BOUNDS_US.len() + 1];
+
+        muru_controller::host::WorkerStatus {
+            requests: 9,
+            in_flight: 1,
+            modules: 3,
+            modules_us: 40,
+            load_us: 50,
+            sync_pools: vec![("loop".to_owned(), 1, 8)],
+            rss: Some(3 << 20),
+            cpu_ms: Some(70),
+            gil_wait: observed.clone(),
+            loop_lag: observed.clone(),
+            handoff_wait: observed.clone(),
+            loop_waiting: Some(0),
+            loop_waiting_max: Some(2),
+            gc: vec![muru_controller::host::GcGeneration {
+                generation: "2".to_owned(),
+                collections: 1,
+                nanos: 10,
+                collected: 4,
+                busy: 0,
+                waited: 0,
+                idle: observed.clone(),
+                idle_us: 5,
+                busy_pauses: observed,
+                busy_us: 5,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_gives_the_families_the_daemon_gives_of_a_release_but_those_its_mode_lacks() {
+        use std::collections::BTreeSet;
+
+        use muru_controller::samples::{Release, ReleaseCounts};
+        use muru_edge::metrics::{FAMILIES, Mode, Sample, exported, family_of};
+
+        // Issue 1325: the same release, as the daemon holds one and as
+        // a run is told of one by its host.
+
+        let (app, release) = ("families", "r1");
+        let workers = [reporting_worker()];
+        let ready = vec![("default".to_owned(), 1)];
+        let scalers = [muru_controller::scaling::GroupScaling::new(
+            "default",
+            Default::default(),
+            1,
+            None,
+        )];
+
+        let mut counts = ReleaseCounts {
+            load_ms: Some(120),
+            output_dropped: Some(2),
+            ..ReleaseCounts::default()
+        };
+        counts.swaps_waiting.insert("default".to_owned(), 1);
+        counts.count_event("worker.recycled", "", "max_requests");
+        counts.count_event("worker.exited", "", "crashed");
+
+        let daemon = muru_controller::samples::release_samples(
+            &Release {
+                app,
+                release,
+                ready: &ready,
+                workers: &workers,
+                counts: &counts,
+                scalers: &scalers,
+            },
+            std::time::Instant::now(),
+        );
+
+        super::set_worker_statuses(app, release, &workers);
+        super::set_release_load(app, release, 120);
+        super::set_output_dropped(app, release, 2);
+        super::set_swaps_waiting(app, release, counts.swaps_waiting.clone());
+        super::count_worker_event(app, release, "worker.recycled", "", "max_requests");
+        super::count_worker_event(app, release, "worker.exited", "", "crashed");
+
+        let told: Vec<Sample> = super::release_samples(&super::Ready::from([(
+            (app.to_owned(), release.to_owned()),
+            ready.clone(),
+        )]))
+        .into_iter()
+        .filter(|sample| sample.labels.contains(&("app".to_owned(), app.to_owned())))
+        .collect();
+
+        let families = |samples: &[Sample]| -> BTreeSet<&'static str> {
+            samples
+                .iter()
+                .map(|sample| family_of(sample).expect("a family").name)
+                .collect()
+        };
+        let all = families(&daemon);
+
+        // The fixture leaves out no family the builders give of a
+        // release: every one with these labels and nothing but them.
+
+        for name in [
+            "muru_workers_ready",
+            "muru_workers_desired",
+            "muru_worker_requests_in_flight",
+            "muru_worker_sync_threads",
+            "muru_worker_memory_bytes",
+            "muru_gc_pause_seconds",
+            "muru_worker_exits_total",
+            "muru_app_output_dropped_total",
+        ] {
+            assert!(all.contains(name), "{name} is not among {all:?}");
+        }
+
+        // A mode gives each of them but those the table of families
+        // says it does not export, which are the only exceptions.
+
+        for mode in [Mode::Run, Mode::Serve] {
+            let expected: BTreeSet<&str> = FAMILIES
+                .iter()
+                .filter(|family| family.modes.has(mode) && all.contains(family.name))
+                .map(|family| family.name)
+                .collect();
+
+            assert_eq!(
+                families(&exported(mode, told.clone())),
+                expected,
+                "{mode:?}"
+            );
+        }
+
+        // What both give, they give alike.
+
+        for sample in exported(Mode::Run, told) {
+            assert!(daemon.contains(&sample), "{sample:?} is the run's alone");
+        }
     }
 
     #[test]

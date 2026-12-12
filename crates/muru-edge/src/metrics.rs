@@ -93,7 +93,54 @@ pub enum Kind {
     Histogram,
 }
 
-/// A metric family: its name, kind and HELP text.
+/// One of the three ways Muru serves, each of which gives `/metrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The daemon, with an edge process of its own.
+    Daemon,
+    /// `muructl serve`, in a container.
+    Serve,
+    /// `muructl run`, in development.
+    Run,
+}
+
+/// The modes that export a family (issue 1325). This is the one place
+/// that says so: a run and a serve write no family their mode is not
+/// among, and the metrics guide's table is checked against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modes {
+    /// The daemon, `muructl serve` and `muructl run`.
+    All,
+    /// The daemon and `muructl serve`, which a development run has no
+    /// source for.
+    DaemonAndServe,
+    /// The daemon alone.
+    Daemon,
+}
+
+impl Modes {
+    /// Whether `mode` exports a family of these modes.
+    pub fn has(self, mode: Mode) -> bool {
+        match self {
+            Self::All => true,
+            Self::DaemonAndServe => mode != Mode::Run,
+            Self::Daemon => mode == Mode::Daemon,
+        }
+    }
+
+    /// What the metrics guide says at the end of a family's row, which
+    /// is nothing for a family every mode exports.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::DaemonAndServe => "; under the daemon and `muructl serve`",
+            Self::Daemon => "; under the daemon",
+        }
+    }
+}
+
+/// A metric family: its name, kind and HELP text, and the modes that
+/// export it.
 #[derive(Debug, Clone, Copy)]
 pub struct Family {
     /// The name every sample of the family starts with.
@@ -102,6 +149,8 @@ pub struct Family {
     pub kind: Kind,
     /// Its HELP line.
     pub help: &'static str,
+    /// The modes that export it.
+    pub modes: Modes,
 }
 
 /// Every family, in the order the exposition lists them.
@@ -110,421 +159,505 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_requests_total",
         kind: Kind::Counter,
         help: "Requests completed, by status class, the reason when the edge generated the response, and the client class.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_duration_seconds",
         kind: Kind::Histogram,
         help: "Time a request spent waiting for a worker (queue), in the application, and in total.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_phase_seconds",
         kind: Kind::Histogram,
         help: "Where a request's time went, phase by phase from the edge to the application and back, its wait for a worker (queue) included, with buckets from 1 microsecond.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_gil_wait_seconds",
         kind: Kind::Histogram,
         help: "How long each request waited for the GIL at the points its worker hands it to Python: as a thread picks it up, and for ASGI at each wake of its task. A sign of contention, not the time lost to it. Buckets from 1 microsecond.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_gc_pause_seconds",
         kind: Kind::Histogram,
         help: "The time of the garbage collections that ran in the worker while each request was in flight, with buckets from 1 microsecond.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_loop_held_seconds",
         kind: Kind::Histogram,
         help: "How long each ASGI request waited for its worker's event loop to run its task, at its start and at each wake, with buckets from 1 microsecond.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_wait_seconds",
         kind: Kind::Histogram,
         help: "How long each request a worker served waited in all: for a worker (queue), for a thread, for the GIL and for the event loop, with buckets from 1 microsecond.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_read_seconds",
         kind: Kind::Histogram,
         help: "How long requests took to arrive: from the first byte on the connection to the head being parsed, and an upload being received.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_response_send_blocked_seconds",
         kind: Kind::Histogram,
         help: "How long, over a response, the edge held the next piece of its body before the client took it.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_bytes_total",
         kind: Kind::Counter,
         help: "Body bytes received from clients, by application, release and listener; a WebSocket's count when it closes.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_response_bytes_total",
         kind: Kind::Counter,
         help: "Body bytes sent to clients, by application, release and listener; a WebSocket's count when it closes.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_link_connects_total",
         kind: Kind::Counter,
         help: "Connections the edge opened to workers, by group and outcome: ok, refused, timeout or error.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_link_connect_seconds",
         kind: Kind::Histogram,
         help: "How long opening a connection to a worker took, to its HELLO, for those that connected.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_request_retries_total",
         kind: Kind::Counter,
         help: "Requests sent again to another worker after the first closed its connection before reading them.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_access_log_dropped_total",
         kind: Kind::Counter,
         help: "Access log lines dropped because the writer had fallen behind; the requests are still counted.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_app_output_dropped_total",
         kind: Kind::Counter,
         help: "Lines of an application's output dropped because its log did not keep up or could not be written.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_requests_in_flight",
         kind: Kind::Gauge,
         help: "Requests the edge has taken and not yet answered; a WebSocket counts until its handshake is answered.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_websocket_connections",
         kind: Kind::Gauge,
         help: "WebSockets open, by application, release, group and mount.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_websockets_closed_total",
         kind: Kind::Counter,
         help: "WebSockets closed, by application, release, group and mount, which side closed, and how.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_websocket_duration_seconds",
         kind: Kind::Histogram,
         help: "How long WebSockets stayed open, by application, release and group.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_upload_spool_bytes",
         kind: Kind::Gauge,
         help: "Bytes of uploads the edge holds for requests in progress, by application.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_rate_limited_total",
         kind: Kind::Counter,
         help: "Requests a rate limit refused, delayed or only logged, by limit, client class and action.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_handoffs_total",
         kind: Kind::Counter,
         help: "Requests handed between WSGI and ASGI in the worker, by application, release, group and the interface handed to.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_auth_requests_total",
         kind: Kind::Counter,
         help: "Authentication sub-requests, by result: allowed, cached, denied or unavailable.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_queue_depth",
         kind: Kind::Gauge,
         help: "Requests waiting for a worker slot.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_slots_busy",
         kind: Kind::Gauge,
         help: "Worker slots holding a request, by side: threads, or the event loop.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_slots_total",
         kind: Kind::Gauge,
         help: "Worker slots across the workers, by side: threads, or the event loop's concurrency.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_edge_loop_lag_seconds",
         kind: Kind::Histogram,
         help: "How much later than due the edge's heartbeat, a task on its runtime that wakes every 100 ms, woke.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_edge_cpu_seconds_total",
         kind: Kind::Counter,
         help: "The CPU time, user and system, of the process the edge runs in.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_capacity_utilisation",
         kind: Kind::Gauge,
         help: "Busy worker slots over the slots, of the busier side, averaged over the last 30 seconds.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_upstream_health",
         kind: Kind::Gauge,
         help: "Whether an upstream address takes requests: 1 in service, 0 unhealthy or ejected.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_workers_ready",
         kind: Kind::Gauge,
         help: "Workers listening for requests.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_workers_desired",
         kind: Kind::Gauge,
         help: "Workers the autoscaler is bringing each group to, by application, release and group.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_scaling_decisions_total",
         kind: Kind::Counter,
         help: "Autoscaler decisions, by application, release, group and direction.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_churn_reaps_total",
         kind: Kind::Counter,
         help: "Workers the autoscaler reaped in the last hour, by application, release and group.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_worker_requests_total",
         kind: Kind::Counter,
         help: "Requests a worker has served since it started, as it last reported.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_worker_modules_loaded_total",
         kind: Kind::Counter,
         help: "Modules a worker has loaded for the first time since the fork, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_module_load_seconds_total",
         kind: Kind::Counter,
         help: "Time a worker has spent loading modules for the first time since the fork, the outermost loads summed, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_load_seconds",
         kind: Kind::Gauge,
         help: "How long a worker took to import the application itself, with per-worker imports.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_release_load_seconds",
         kind: Kind::Gauge,
         help: "How long a release's host took to import the application before the fork, by application and release.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_sync_threads_busy",
         kind: Kind::Gauge,
         help: "Threads of a worker's pool for synchronous code running a call, as it last reported.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_worker_sync_threads",
         kind: Kind::Gauge,
         help: "Threads in a worker's pool for synchronous code.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_worker_requests_in_flight",
         kind: Kind::Gauge,
         help: "Requests a worker was serving when it last reported.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_worker_cpu_seconds_total",
         kind: Kind::Counter,
         help: "CPU time a worker has used, user and system, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_memory_bytes",
         kind: Kind::Gauge,
         help: "A worker's memory as it last reported it, by measure: rss, pss or uss.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_handoff_queue_wait_seconds",
         kind: Kind::Histogram,
         help: "How long requests handed from ASGI to WSGI waited for a thread.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_gil_wait_seconds",
         kind: Kind::Histogram,
         help: "How long a worker's threads waited for the GIL when they had work to run, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_loop_lag_seconds",
         kind: Kind::Histogram,
         help: "How much later than due a worker's event loop heartbeat ran, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_loop_waiting",
         kind: Kind::Gauge,
         help: "Requests a worker has scheduled on its event loop whose tasks had not started, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_loop_waiting_max",
         kind: Kind::Gauge,
         help: "The most requests a worker had waiting for its event loop between its last two reports.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_gc_collections_total",
         kind: Kind::Counter,
         help: "Garbage collections a worker has run, by generation, as it last reported.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_gc_seconds_total",
         kind: Kind::Counter,
         help: "Time a worker has spent in garbage collection, by generation.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_gc_collected_objects_total",
         kind: Kind::Counter,
         help: "Objects a worker's garbage collections freed, by generation.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_gc_pause_seconds",
         kind: Kind::Histogram,
         help: "How long a worker's garbage collections paused it, by generation and whether requests were in flight.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_recycles_total",
         kind: Kind::Counter,
         help: "Workers their host replaced, by reason: max_requests, max_lifetime, memory, hard_timeout, loop_stalled or gil_stalled.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_swaps_waiting",
         kind: Kind::Gauge,
         help: "Replacements of a group's workers waiting their turn under its max_surge and max_unavailable.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_worker_exits_total",
         kind: Kind::Counter,
         help: "Workers that exited, by reason: scaled_in, crashed or start_failed.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_server_exits_total",
         kind: Kind::Counter,
         help: "Instances of a managed HTTP server release that exited, by outcome: clean or failed.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_server_memory_stops_total",
         kind: Kind::Counter,
         help: "Instances of a managed HTTP server release stopped for their memory, by reason: hard_limit, soft_limit or container_memory.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_server_memory_bytes",
         kind: Kind::Gauge,
         help: "What the process group of a managed HTTP server's instance holds, by measure: pss on Linux, rss elsewhere.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_instances",
         kind: Kind::Gauge,
         help: "Instances of a service in each state: stopped, starting, running, backoff, stopping, exited or failed.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_up",
         kind: Kind::Gauge,
         help: "Whether every instance of a service is running: 1 or 0.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_restarts_total",
         kind: Kind::Counter,
         help: "Starts of a service's instances that followed an exit the program made.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_exits_total",
         kind: Kind::Counter,
         help: "Exits a service's instances made themselves, by outcome: clean or failed.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_memory_stops_total",
         kind: Kind::Counter,
         help: "Instances of a service stopped for their memory, by reason: hard_limit, soft_limit or container_memory.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_memory_bytes",
         kind: Kind::Gauge,
         help: "What the process group of a service's instance holds, by measure: pss on Linux, rss elsewhere.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_service_start_time_seconds",
         kind: Kind::Gauge,
         help: "When the process of a service's instance was started, in seconds since the epoch.",
+        modes: Modes::Daemon,
     },
     Family {
         name: "muru_connections_open",
         kind: Kind::Gauge,
         help: "Connections open on a listener.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_connections_refused_total",
         kind: Kind::Counter,
         help: "Connections a listener refused, by reason: client_limit, overloaded (answered 503) or paused (closed).",
+        modes: Modes::All,
     },
     Family {
         name: "muru_tls_handshakes_total",
         kind: Kind::Counter,
         help: "TLS handshakes a listener began, by result: completed, failed or timed_out.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_snapshot_version",
         kind: Kind::Gauge,
         help: "The routing snapshot in force at the edge.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_filesystem_size_bytes",
         kind: Kind::Gauge,
         help: "The size of each file system that directories Muru writes to are on, by its device and those directories.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_filesystem_avail_bytes",
         kind: Kind::Gauge,
         help: "The room left on each of those file systems for an unprivileged user.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_filesystem_inodes",
         kind: Kind::Gauge,
         help: "How many inodes each of those file systems has, where it counts them.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_filesystem_inodes_avail",
         kind: Kind::Gauge,
         help: "The inodes left on each of those file systems for an unprivileged user.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_cgroup_memory_max_bytes",
         kind: Kind::Gauge,
         help: "The memory limit of the cgroup the instance runs in, where it has one.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_memory_used_bytes",
         kind: Kind::Gauge,
         help: "The memory the cgroup the instance runs in uses, less inactive file pages.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_memory_headroom_bytes",
         kind: Kind::Gauge,
         help: "The memory the memory guard keeps free in the cgroup, where it has a limit.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_cpu_quota",
         kind: Kind::Gauge,
         help: "The CPU quota of the cgroup the instance runs in, in CPUs, where it has one.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_cpu_usage_seconds_total",
         kind: Kind::Counter,
         help: "The CPU time the cgroup the instance runs in has used.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_cpu_periods_total",
         kind: Kind::Counter,
         help: "The enforcement periods of the cgroup's CPU quota that have passed, where it has one.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_cpu_throttled_periods_total",
         kind: Kind::Counter,
         help: "The periods in which the cgroup used its whole CPU quota and was stopped.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_cgroup_cpu_throttled_seconds_total",
         kind: Kind::Counter,
         help: "How long the cgroup's CPU quota has stopped it for.",
+        modes: Modes::DaemonAndServe,
     },
     Family {
         name: "muru_budget_memory_bytes",
         kind: Kind::Gauge,
         help: "The memory limit of the node's budget, where it has one.",
+        modes: Modes::Daemon,
     },
 ];
 
@@ -1792,6 +1925,37 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
     samples
 }
 
+/// The edge's whole sample set (issue 1325): the requests it completed,
+/// the worker pools of the routing in force, and its listeners'
+/// connections with what the upload spool holds. The edge process, a
+/// run's metrics, its one-second loop and its dashboard's history all
+/// take the set from here, so none of them leaves a part out.
+pub fn edge_samples(
+    metrics: &Metrics,
+    routing: &Routing,
+    connections: &crate::ConnectionCounts,
+) -> Vec<Sample> {
+    let mut samples = metrics.samples();
+    samples.extend(pool_samples(routing));
+    samples.extend(connections.samples());
+    samples
+}
+
+/// The family a sample is of; none for a sample of no family, which is
+/// never written.
+pub fn family_of(sample: &Sample) -> Option<&'static Family> {
+    FAMILIES.iter().find(|family| belongs(sample, family))
+}
+
+/// The samples `mode` exports (issue 1325): every one but those of a
+/// family whose modes it is not among.
+pub fn exported(mode: Mode, samples: impl IntoIterator<Item = Sample>) -> Vec<Sample> {
+    samples
+        .into_iter()
+        .filter(|sample| family_of(sample).is_none_or(|family| family.modes.has(mode)))
+        .collect()
+}
+
 /// Fold samples from several sources into one set: counters and gauges
 /// with the same name and labels are summed, and the snapshot version
 /// is the highest reported.
@@ -1954,6 +2118,65 @@ mod tests {
             "not in the guide: {undocumented:?}"
         );
         assert!(unexported.is_empty(), "in the guide only: {unexported:?}");
+    }
+
+    #[test]
+    fn the_guide_says_which_modes_export_a_family_as_the_table_of_families_does() {
+        // Issue 1325: a row ends with the note of its family's modes,
+        // and a family every mode exports has neither note.
+
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/howto/metrics.md");
+        let guide = std::fs::read_to_string(path).expect("the metrics how-to is readable");
+        let notes = [Modes::DaemonAndServe, Modes::Daemon].map(Modes::note);
+
+        for family in FAMILIES {
+            let start = format!("| `{}` |", family.name);
+            let row = guide
+                .lines()
+                .find(|line| line.starts_with(&start))
+                .unwrap_or_else(|| panic!("{} has no row", family.name));
+            let said = notes
+                .iter()
+                .find(|note| row.ends_with(&format!("{note} |")))
+                .copied()
+                .unwrap_or("");
+
+            assert_eq!(
+                said,
+                family.modes.note(),
+                "the row of {} says {said:?}",
+                family.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_mode_exports_no_family_its_mode_is_not_among() {
+        let samples = || {
+            vec![
+                Sample::new("muru_requests_total", &[], 1.0),
+                Sample::new("muru_cgroup_cpu_quota", &[], 2.0),
+                Sample::new("muru_server_exits_total", &[], 3.0),
+                Sample::new(LIVE_WORKER_BUSY, &[], 4.0),
+            ]
+        };
+        let names = |mode| -> Vec<String> {
+            exported(mode, samples())
+                .into_iter()
+                .map(|sample| sample.name)
+                .collect()
+        };
+
+        assert_eq!(names(Mode::Daemon).len(), 4);
+        assert_eq!(
+            names(Mode::Serve),
+            [
+                "muru_requests_total",
+                "muru_cgroup_cpu_quota",
+                LIVE_WORKER_BUSY
+            ]
+        );
+        assert_eq!(names(Mode::Run), ["muru_requests_total", LIVE_WORKER_BUSY]);
     }
 
     #[test]

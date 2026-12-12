@@ -6685,13 +6685,8 @@ async fn run_with(
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples: Vec<_> = access_log
-                    .metrics()
-                    .samples()
-                    .into_iter()
-                    .chain(muru_edge::metrics::pool_samples(&routing))
-                    .chain(connections.samples())
-                    .collect();
+                let samples =
+                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
                 processes.observe(&samples);
 
                 // Section 13.9: the groups' policies, from the same
@@ -7085,6 +7080,7 @@ async fn run_with(
                 "runtime_library": library.version,
             }),
             limits: Arc::clone(&run_processes.limits),
+            processes: Arc::clone(&run_processes),
         });
     }
 
@@ -7296,7 +7292,7 @@ async fn run_with(
                         }));
                     }
                     muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting, .. } => {
-                        run_admin::set_worker_modules(&label, &format!("r{}", current.release), &workers);
+                        run_admin::set_worker_statuses(&label, &format!("r{}", current.release), &workers);
                         run_admin::set_swaps_waiting(&label, &format!("r{}", current.release), swaps_waiting);
 
                         // The relay may have been started again since.

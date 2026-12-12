@@ -1748,15 +1748,14 @@ struct Running {
     control: Option<HostControl>,
     /// What the workers last reported, for metrics.
     status: Vec<crate::host::WorkerStatus>,
-    /// How long the host took to load the application, in milliseconds,
-    /// once it has said (issue 753).
-    load_ms: Option<u64>,
+    /// Section 11.1: what is counted of the release since it started:
+    /// how long its host took to load the application, the swaps
+    /// waiting their turn in the host, and the workers it replaced and
+    /// those that exited, by group and reason.
+    counts: crate::samples::ReleaseCounts,
     /// The workers the host is replacing for memory, for the memory
     /// guard (section 13.9).
     memory_replacements: Vec<crate::host::MemoryReplacement>,
-    /// The voluntary swaps waiting their turn in the host, by group
-    /// (section 7.8).
-    swaps_waiting: BTreeMap<String, u32>,
     /// Section 7.9: each group's surge allowance as last granted, and
     /// what the host was last told and when, so that it is told again
     /// when they change and now and then besides.
@@ -1765,10 +1764,6 @@ struct Running {
     /// Section 10.14: the restart of every worker its host has under
     /// way, as the host last said how far it had got.
     restart: Option<RestartProgress>,
-    /// Section 11.1: workers the host replaced, by group and reason, and
-    /// workers that exited, likewise, since the release started.
-    recycles: BTreeMap<(String, String), u64>,
-    exits: BTreeMap<(String, String), u64>,
     /// Section 7.3: the report the workers' signals are measured from,
     /// and when it arrived.
     signals_from: Option<(Instant, Vec<crate::host::WorkerStatus>)>,
@@ -7131,145 +7126,25 @@ impl Daemon {
                 groups.push((group.name.clone(), group.sockets.len()));
             }
 
-            for (group, workers) in groups {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_workers_ready",
-                    &[
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", group.as_str()),
-                    ],
-                    workers as f64,
-                ));
-            }
+            // Issue 1325: what a development run and `muructl serve`
+            // export of a release too, from the builders they share.
 
-            // Section 7.4: what the autoscaler wants and has done.
+            let counts = crate::samples::ReleaseCounts {
+                output_dropped: running.backend.output_dropped(),
+                ..running.counts.clone()
+            };
 
-            for scaling in &running.scalers {
-                let labels = [
-                    ("app", app.as_str()),
-                    ("release", id.as_str()),
-                    ("group", scaling.name.as_str()),
-                ];
-                let (outs, ins) = scaling.scaler.status(Instant::now()).decisions;
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_workers_desired",
-                    &labels,
-                    scaling.scaler.desired() as f64,
-                ));
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_churn_reaps_total",
-                    &labels,
-                    scaling.scaler.reaps() as f64,
-                ));
-
-                for (direction, count) in [("out", outs), ("in", ins)] {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_scaling_decisions_total",
-                        &[
-                            ("app", app.as_str()),
-                            ("release", id.as_str()),
-                            ("group", scaling.name.as_str()),
-                            ("direction", direction),
-                        ],
-                        count as f64,
-                    ));
-                }
-            }
-
-            // Issue 753: how long the host took to load the application.
-
-            if let Some(ms) = running.load_ms {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_release_load_seconds",
-                    &[("app", app.as_str()), ("release", id.as_str())],
-                    ms as f64 / 1000.0,
-                ));
-            }
-
-            // Sections 7.6 and 7.7: what each worker last reported.
-
-            for worker in &running.status {
-                let index = worker.index.to_string();
-                let labels = [
-                    ("app", app.as_str()),
-                    ("release", id.as_str()),
-                    ("group", worker.group.as_str()),
-                    ("worker", index.as_str()),
-                ];
-
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_requests_total",
-                    &labels,
-                    worker.requests as f64,
-                ));
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_requests_in_flight",
-                    &labels,
-                    worker.in_flight as f64,
-                ));
-                samples.extend(muru_edge::metrics::module_samples(
-                    &labels,
-                    worker.modules,
-                    worker.modules_us,
-                    worker.load_us,
-                ));
-
-                // Section 6.6: the pools an ASGI worker runs synchronous
-                // code on, each of which fills while every new call
-                // waits.
-
-                for (pool, busy, threads) in &worker.sync_pools {
-                    let mut labels = labels.to_vec();
-                    labels.push(("pool", pool.as_str()));
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_sync_threads_busy",
-                        &labels,
-                        *busy as f64,
-                    ));
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_sync_threads",
-                        &labels,
-                        *threads as f64,
-                    ));
-                }
-
-                // Section 7.3: the worker's own signals, its CPU time, its
-                // histograms once it has observed anything and its
-                // garbage collections.
-
-                samples.extend(crate::host::signal_samples(app, id, worker));
-
-                for (measure, bytes) in [
-                    ("rss", worker.rss),
-                    ("pss", worker.pss),
-                    ("uss", worker.uss),
-                ] {
-                    if let Some(bytes) = bytes {
-                        samples.push(muru_edge::metrics::Sample::new(
-                            "muru_worker_memory_bytes",
-                            &[
-                                ("app", app.as_str()),
-                                ("release", id.as_str()),
-                                ("group", worker.group.as_str()),
-                                ("worker", index.as_str()),
-                                ("measure", measure),
-                            ],
-                            bytes as f64,
-                        ));
-                    }
-                }
-            }
-
-            // Section 11.3: output the release's relay could not keep.
-
-            if let Some(dropped) = running.backend.output_dropped() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_app_output_dropped_total",
-                    &[("app", app.as_str()), ("release", id.as_str())],
-                    dropped as f64,
-                ));
-            }
+            samples.extend(crate::samples::release_samples(
+                &crate::samples::Release {
+                    app,
+                    release: id,
+                    ready: &groups,
+                    workers: &running.status,
+                    counts: &counts,
+                    scalers: &running.scalers,
+                },
+                Instant::now(),
+            ));
 
             // Section 9.9: a managed server's instances that exited.
 
@@ -7320,117 +7195,12 @@ impl Daemon {
                     ));
                 }
             }
-
-            // Section 7.8: the swaps waiting their turn in each group.
-
-            for (group, waiting) in &running.swaps_waiting {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_swaps_waiting",
-                    &[
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", group.as_str()),
-                    ],
-                    f64::from(*waiting),
-                ));
-            }
-
-            // Sections 7.6 and 7.7: workers replaced and workers gone.
-
-            for (name, counts) in [
-                ("muru_worker_recycles_total", &running.recycles),
-                ("muru_worker_exits_total", &running.exits),
-            ] {
-                for ((group, reason), count) in counts {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        name,
-                        &[
-                            ("app", app.as_str()),
-                            ("release", id.as_str()),
-                            ("group", group.as_str()),
-                            ("reason", reason.as_str()),
-                        ],
-                        *count as f64,
-                    ));
-                }
-            }
         }
 
         // Section 9.17: the services, each by its name.
 
         for (name, service) in &self.services {
-            let status = service.status();
-            let label = [("service", name.as_str())];
-            let mut states: BTreeMap<&str, u32> = BTreeMap::new();
-
-            for instance in &status.instances {
-                *states.entry(instance.state).or_default() += 1;
-
-                if instance.started_unix_ms != 0 {
-                    let index = instance.index.to_string();
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_service_start_time_seconds",
-                        &[("service", name.as_str()), ("instance", index.as_str())],
-                        instance.started_unix_ms as f64 / 1000.0,
-                    ));
-                }
-            }
-
-            // Issue 1008: what each instance's process group holds.
-
-            for instance in &status.instances {
-                let Some(size) = instance.memory else {
-                    continue;
-                };
-
-                let index = instance.index.to_string();
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_memory_bytes",
-                    &[
-                        ("service", name.as_str()),
-                        ("instance", index.as_str()),
-                        ("measure", crate::instance_memory::MEASURE),
-                    ],
-                    size as f64,
-                ));
-            }
-
-            for (state, count) in states {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_instances",
-                    &[("service", name.as_str()), ("state", state)],
-                    f64::from(count),
-                ));
-            }
-
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_service_up",
-                &label,
-                f64::from(u8::from(status.state == "running")),
-            ));
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_service_restarts_total",
-                &label,
-                status.restarts as f64,
-            ));
-
-            for (outcome, count) in service.exits() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_exits_total",
-                    &[("service", name.as_str()), ("outcome", outcome)],
-                    count as f64,
-                ));
-            }
-
-            // Issue 1014: the instances stopped for memory.
-
-            for (reason, count) in service.memory_stops() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_memory_stops_total",
-                    &[("service", name.as_str()), ("reason", reason)],
-                    count as f64,
-                ));
-            }
+            samples.extend(crate::samples::service_samples(name, service));
         }
 
         // Issue 1258: the file systems the daemon writes to, asked at
@@ -7466,13 +7236,7 @@ impl Daemon {
             defined.budget.budget.memory
         };
 
-        if let Some(memory) = budget_memory {
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_budget_memory_bytes",
-                &[],
-                memory as f64,
-            ));
-        }
+        samples.extend(crate::samples::budget_samples(budget_memory));
 
         muru_edge::metrics::render(&muru_edge::metrics::aggregate(samples))
     }
@@ -8790,14 +8554,11 @@ impl Daemon {
                         held: false,
                         control: Some(control),
                         status: Vec::new(),
-                        load_ms: None,
+                        counts: crate::samples::ReleaseCounts::default(),
                         memory_replacements: Vec::new(),
-                        swaps_waiting: BTreeMap::new(),
                         surge: BTreeMap::new(),
                         surge_told: None,
                         restart: None,
-                        recycles: BTreeMap::new(),
-                        exits: BTreeMap::new(),
                         signals_from: None,
                         scalers,
                         host_pss: None,
@@ -8937,14 +8698,11 @@ impl Daemon {
                         held: false,
                         control: None,
                         status: Vec::new(),
-                        load_ms: None,
+                        counts: crate::samples::ReleaseCounts::default(),
                         memory_replacements: Vec::new(),
-                        swaps_waiting: BTreeMap::new(),
                         surge: BTreeMap::new(),
                         surge_told: None,
                         restart: None,
-                        recycles: BTreeMap::new(),
-                        exits: BTreeMap::new(),
                         signals_from: None,
                         scalers: Vec::new(),
                         host_pss: None,
@@ -10861,14 +10619,11 @@ impl Daemon {
                 held: false,
                 control: None,
                 status: Vec::new(),
-                load_ms: None,
+                counts: crate::samples::ReleaseCounts::default(),
                 memory_replacements: Vec::new(),
-                swaps_waiting: BTreeMap::new(),
                 surge: BTreeMap::new(),
                 surge_told: None,
                 restart: None,
-                recycles: BTreeMap::new(),
-                exits: BTreeMap::new(),
                 signals_from: None,
                 scalers,
                 host_pss: None,
@@ -11239,14 +10994,11 @@ impl Daemon {
                 held: false,
                 control: None,
                 status: Vec::new(),
-                load_ms: None,
+                counts: crate::samples::ReleaseCounts::default(),
                 memory_replacements: Vec::new(),
-                swaps_waiting: BTreeMap::new(),
                 surge: BTreeMap::new(),
                 surge_told: None,
                 restart: None,
-                recycles: BTreeMap::new(),
-                exits: BTreeMap::new(),
                 signals_from: None,
                 scalers: Vec::new(),
                 host_pss: None,
@@ -12939,6 +12691,7 @@ impl Daemon {
     fn scaled_in(&self, key: &(String, String), group: &str) -> u64 {
         self.running.get(key).map_or(0, |running| {
             running
+                .counts
                 .exits
                 .get(&(group.to_owned(), "scaled_in".to_owned()))
                 .copied()
@@ -17162,7 +16915,7 @@ impl Daemon {
 
                     running.status = workers;
                     running.memory_replacements = memory_replacements;
-                    running.swaps_waiting = swaps_waiting;
+                    running.counts.swaps_waiting = swaps_waiting;
                 }
             }
             HostMessage::Restart {
@@ -17205,7 +16958,7 @@ impl Daemon {
                 // says so and a gauge from then on.
 
                 if let Some(running) = self.running.get_mut(&key) {
-                    running.load_ms = Some(ms);
+                    running.counts.load_ms = Some(ms);
                 }
 
                 if first {
@@ -17301,26 +17054,7 @@ impl Daemon {
                 // by group and reason.
 
                 if let Some(running) = self.running.get_mut(&key) {
-                    let counts = match kind.as_str() {
-                        "worker.recycled" | "worker.timeout_killed" => Some(&mut running.recycles),
-                        "worker.exited" | "worker.oom_killed" => Some(&mut running.exits),
-                        _ => None,
-                    };
-
-                    if let Some(counts) = counts {
-                        let group = if group.is_empty() {
-                            muru_edge::routing::DEFAULT_GROUP.to_owned()
-                        } else {
-                            group
-                        };
-
-                        let reason = if reason.is_empty() {
-                            "other".to_owned()
-                        } else {
-                            reason
-                        };
-                        *counts.entry((group, reason)).or_default() += 1;
-                    }
+                    running.counts.count_event(&kind, &group, &reason);
                 }
 
                 // Section 9.3: a crash or a timeout kill counts against
