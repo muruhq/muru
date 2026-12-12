@@ -58,7 +58,7 @@ Standard ASGI 3.0 keys (type, asgi, http_version, method, scheme, path, raw_path
 | MURU_STATIC_DIR | the release's own directory of built static files, `static:` in static entries (section 13.8, issue 850) |
 | MURU_PLACE_NAME | one for each named place of the release (section 4.9, issue 1030), NAME the place's name in upper case: the absolute path of the directory the place is bound to, in the host, its workers, commands and services |
 | MURU_LOG_LEVEL, MURU_LOG_FORMAT | Python logging defaults |
-| MURU_DEVELOPMENT | 1 in the host, workers and commands of a development run: muructl run without --allow-public, and a detour; never under the daemon or muructl serve (issue 852). `muru.context().development` says the same |
+| MURU_DEVELOPMENT | 1 in the host, workers and commands of a development run: muructl run without --public, and a detour; never under the daemon or muructl serve (issue 852). `muru.context().development` says the same |
 | MURU_HTTP_BIND, MURU_SERVER_INDEX, PORT | for each instance of a managed HTTP server (section 9.9): where it listens, as the upstream names it (`unix:/path` or `127.0.0.1:PORT`), its index from 0, and for a port bind the port |
 | MURU_UNDER_INIT | set to 1 by the built-in init of a container's PID 1 for the command it runs (section 6.10), which a daemon takes as the reason to shut down on SIGTERM |
 

@@ -318,7 +318,7 @@ pub struct RunState {
     /// What `muructl status --processes` lists (section 13.10).
     pub processes: Arc<RunProcesses>,
     /// The request records a development run keeps (section 11.7); none
-    /// under `--allow-public` and `muructl serve`.
+    /// under `--public` and `muructl serve`.
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
     /// The import reports of the last few loads (section 6.18).
     pub imports: Arc<ImportReports>,
@@ -2313,7 +2313,7 @@ impl Admin for Service {
                 if self.state.processes.mode == "serve" {
                     "muructl serve"
                 } else {
-                    "run with --allow-public"
+                    "run with --public"
                 },
                 self.state.app
             )));

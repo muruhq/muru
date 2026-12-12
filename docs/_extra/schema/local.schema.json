@@ -300,7 +300,7 @@
         "dashboard": {
           "description": "The dashboard's address, or `off`.",
           "type": "string",
-          "x-default": "`127.0.0.1:8081`; off under `--allow-public`"
+          "x-default": "`127.0.0.1:8081`; off under `--public`"
         },
         "data_dir": {
           "description": "The application's data directory, shared by every run of the project, a relative one taken from the project; its media and uploads parts are made in it.",

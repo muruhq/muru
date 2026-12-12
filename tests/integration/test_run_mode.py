@@ -1,4 +1,4 @@
-"""Development mode is said out loud, and public addresses need --allow-public
+"""Development mode is said out loud, and public addresses need --public
 (design specification section 13.1)."""
 
 from __future__ import annotations
@@ -58,17 +58,17 @@ def start_raw(*args: str) -> tuple[subprocess.Popen[bytes], Path]:
     return process, log
 
 
-def test_a_public_address_is_refused_without_allow_public() -> None:
+def test_a_public_address_is_refused_without_public() -> None:
     process, log = start_raw("--bind", "0.0.0.0", "--port", "auto")
     assert process.wait(timeout=30) != 0
     text = log.read_text()
     assert "serves loopback addresses only" in text
-    assert "--allow-public" in text
+    assert "--public" in text
     assert "daemon" in text
 
 
-def test_allow_public_turns_development_behaviours_off() -> None:
-    process, log = start_raw("--bind", "0.0.0.0", "--port", "auto", "--allow-public")
+def test_public_turns_development_behaviours_off() -> None:
+    process, log = start_raw("--bind", "0.0.0.0", "--port", "auto", "--public")
 
     try:
         deadline = time.monotonic() + 30
@@ -82,10 +82,10 @@ def test_allow_public_turns_development_behaviours_off() -> None:
         else:
             raise AssertionError(log.read_text())
 
-        # The --allow-public line comes after the serving line and the
+        # The --public line comes after the serving line and the
         # run's places (issue 1142), so the log is read once it is there.
 
-        while "muru: --allow-public: development behaviours are off" not in log.read_text():
+        while "muru: --public: development behaviours are off" not in log.read_text():
             assert time.monotonic() < deadline, log.read_text()
             assert process.poll() is None, log.read_text()
             time.sleep(0.05)

@@ -35,7 +35,7 @@ class Context:
     """threaded, process-per-request, async or free-threaded."""
 
     development: bool = False
-    """True in a development run: ``muructl run`` without ``--allow-public``, or a detour."""
+    """True in a development run: ``muructl run`` without ``--public``, or a detour."""
 
 
 _current: Context | None = None

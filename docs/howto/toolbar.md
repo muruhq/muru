@@ -9,7 +9,7 @@ with `muructl debug request` and through the MCP server, so a JSON API's
 requests can be inspected as easily as a page's, and every response
 tells the browser's own developer tools how long it took.
 
-All of this is part of development mode: under `--allow-public`,
+All of this is part of development mode: under `--public`,
 `muructl serve` and the daemon, there is no toolbar, responses carry
 neither header and no records are kept.
 

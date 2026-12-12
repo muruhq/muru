@@ -171,7 +171,7 @@ when = "always"
 ```
 
 In `muru.local.toml`, a `[build]` table with `when` sets it for one
-machine without touching the project. Under `--allow-public` nothing is
+machine without touching the project. Under `--public` nothing is
 built unasked.
 
 `muructl build` is the same procedure on its own, for a laptop, a

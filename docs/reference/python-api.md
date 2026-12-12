@@ -17,7 +17,7 @@ runs:
 | `worker_id` | The worker's index within its group, from 0, or `None` in the host (and outside Muru); the environment variable `MURU_WORKER_ID` holds the same in a worker |
 | `interface` | `wsgi`, `asgi` or `grpc`, detected from the callable or declared with `--interface` |
 | `process_model` | `threaded`, `process-per-request` (one thread per worker) or `free-threaded` (on a free-threaded interpreter) for WSGI; `async` for ASGI |
-| `development` | `True` in a development run, `muructl run` without `--allow-public` or `muructl detour run`, where `MURU_DEVELOPMENT` is `1` as well; `False` under the daemon and `muructl serve` |
+| `development` | `True` in a development run, `muructl run` without `--public` or `muructl detour run`, where `MURU_DEVELOPMENT` is `1` as well; `False` under the daemon and `muructl serve` |
 
 Outside Muru the defaults are `app="default"`, `release="dev"`,
 `group="default"`, `worker_id=None`, `interface="wsgi"`,

@@ -27,7 +27,7 @@ each worker's status, stacks, tasks and memory, read through the run's
 admin socket. Its Processes section shows the run, its host, the log
 relay and the workers as [`muructl status
 --processes`](daemon.md#the-processes) does. `--dashboard ADDRESS` moves it to another loopback address and
-`--dashboard off` turns it off; with `--allow-public` it is off unless
+`--dashboard off` turns it off; with `--public` it is off unless
 asked for. `/metrics` on the same address is the Prometheus exposition
 the [metrics guide](metrics.md) describes.
 

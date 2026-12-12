@@ -8986,7 +8986,7 @@ pub struct Build {
     /// a lock change, `never` builds nothing. `muructl serve` never builds
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`auto`; `never` under `muructl run --allow-public`"))]
+    #[schemars(extend("x-default" = "`auto`; `never` under `muructl run --public`"))]
     pub when: Option<BuildWhen>,
     /// Extras the deployment environment includes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -9259,7 +9259,7 @@ pub struct RunSettings {
     pub slow: Option<String>,
     /// The dashboard's address, or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-default" = "`127.0.0.1:8081`; off under `--allow-public`"))]
+    #[schemars(extend("x-default" = "`127.0.0.1:8081`; off under `--public`"))]
     pub dashboard: Option<String>,
     /// Whether responses are compressed; `false` is `--no-compression`.
     /// Not used by a detour, whose responses the daemon's edge compresses.
