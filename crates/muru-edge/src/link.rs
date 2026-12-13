@@ -1561,6 +1561,12 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    /// The port an application is told the server has, its
+    /// `SERVER_PORT`.
+    pub(crate) fn server_port(&self) -> u16 {
+        crate::server_port(self.local, self.scheme, self.forwarded_port)
+    }
+
     /// The context of a sub-request the edge makes for itself (section
     /// 4.16), under this request: the same client and connection, the
     /// hops so far, and no application until the handler is selected.

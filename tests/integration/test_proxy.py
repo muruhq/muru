@@ -379,12 +379,21 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         assert environ["muru.proxy_addr"] == name
         assert environ["muru.client_class"] == "default"
 
+        # A socket has no address or port of its own to tell the
+        # application: the name is the request's host and the port the
+        # default one of its scheme (issue 1342).
+
+        assert environ["SERVER_NAME"] == "echo.test"
+        assert environ["SERVER_PORT"] == "80"
+
         # The TCP listener has the node's table, which trusts nothing.
-        # Its client is a loopback one to a class's addresses.
+        # Its client is a loopback one to a class's addresses, and its
+        # port is its own.
 
         environ = environ_of(daemon, {"X-Forwarded-For": "203.0.113.5"})
         assert environ["REMOTE_ADDR"] == "127.0.0.1"
         assert environ["muru.client_class"] == "local"
+        assert environ["SERVER_PORT"] == str(port)
 
         # The access log's JSON says which listener each request came in
         # on, the socket by its resolved path (issue 1338).

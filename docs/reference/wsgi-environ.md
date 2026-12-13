@@ -11,7 +11,7 @@ it adds.
 | `REQUEST_METHOD`, `QUERY_STRING` | From the request line |
 | `SCRIPT_NAME`, `PATH_INFO` | The request's path in two parts, percent-decoded, its bytes as a Latin-1 string. `SCRIPT_NAME` is the prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, empty when there is none of them, and never ends with a slash. `PATH_INFO` is the rest, empty for a request to `SCRIPT_NAME` itself |
 | `SERVER_PROTOCOL` | `HTTP/1.0`, `HTTP/1.1` or `HTTP/2.0`, the client's protocol |
-| `SERVER_NAME`, `SERVER_PORT` | The listener's address and port |
+| `SERVER_NAME`, `SERVER_PORT` | The name of the [virtual host](../howto/virtual-hosts.md) the request matched, or the listener's address when none did, and the listener's port, or the port a [trusted proxy](../howto/behind-a-proxy.md) forwarded. On a Unix socket listener, a [named tunnel's](../howto/named-tunnel.md) included, which has no address or port, the name when no virtual host matched is the request's host without its port (`localhost` when the request names none), and the port when none was forwarded is the default one of the request's scheme: `443` for `https`, `80` for `http` |
 | `SERVER_SOFTWARE` | `muru/` and the version, such as `muru/1.0.0`, as `muru.__version__` gives it |
 | `REMOTE_ADDR`, `REMOTE_PORT` | The client's address and port |
 | `CONTENT_TYPE`, `CONTENT_LENGTH` | From the headers. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `CONTENT_LENGTH` |

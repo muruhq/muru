@@ -3763,6 +3763,44 @@ fn original_of(
     }
 }
 
+/// The address an application is told the server has, its `SERVER_NAME`
+/// when no virtual host matched: the listener's own, and for a Unix
+/// socket listener, which has none, the host name of the request's Host
+/// (`asked`, a forwarded host in its place), or `localhost` without one.
+fn server_address(local: SocketAddr, asked: Option<&[u8]>) -> String {
+    if local != UNIX_ADDRESS {
+        return local.ip().to_string();
+    }
+
+    let name = asked
+        .and_then(|host| std::str::from_utf8(host).ok())
+        .map(routing::host_only)
+        .unwrap_or_default();
+    let name = name.trim_start_matches('[').trim_end_matches(']');
+
+    if name.is_empty() {
+        "localhost".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The port an application is told the server has, its `SERVER_PORT`:
+/// the one a trusted proxy forwarded, else the listener's own, and for a
+/// Unix socket listener, which has none, the default port of the
+/// request's scheme.
+pub(crate) fn server_port(local: SocketAddr, scheme: &str, forwarded: Option<u16>) -> u16 {
+    if let Some(port) = forwarded {
+        return port;
+    }
+
+    match (local == UNIX_ADDRESS, scheme) {
+        (false, _) => local.port(),
+        (true, "https") => 443,
+        (true, _) => 80,
+    }
+}
+
 pub(crate) fn request_head(
     parts: &http::request::Parts,
     context: &link::Context<'_>,
@@ -3789,6 +3827,16 @@ pub(crate) fn request_head(
         (None, Some(authority)) => Some(Bytes::copy_from_slice(authority.as_str().as_bytes())),
         _ => None,
     };
+
+    // Issue 1342: a Unix socket has no address a client could use, so
+    // the name an application is told when no virtual host matched is
+    // the host the request is for.
+
+    let asked = forwarded_host
+        .as_deref()
+        .or(authority.as_deref())
+        .or_else(|| parts.headers.get(HOST).map(HeaderValue::as_bytes));
+    let server_address = server_address(local, asked);
 
     let host = forwarded_host.or(authority).map(|value| pb::Header {
         name: Bytes::from_static(b"host"),
@@ -3885,8 +3933,8 @@ pub(crate) fn request_head(
             port: u32::from(peer.port()),
         }),
         server: Some(pb::Peer {
-            address: local.ip().to_string(),
-            port: u32::from(context.forwarded_port.unwrap_or_else(|| local.port())),
+            address: server_address,
+            port: u32::from(context.server_port()),
         }),
         proxy: context.proxy.map(|proxy| match proxy {
             Peer::Tcp(proxy) => pb::Peer {
@@ -4042,6 +4090,35 @@ mod tests {
         RequestValues, Shared, Socket, TUNNEL_KEEP_ALIVE, TunnelListener, access, compression,
         errors, occasions, proxy, tunnel,
     };
+
+    #[test]
+    fn a_unix_socket_listener_tells_the_application_a_name_and_port_a_client_could_use() {
+        // Issue 1342: the placeholder address of a Unix socket listener
+        // is not what an application is told the server is.
+
+        let unix = super::UNIX_ADDRESS;
+        let tcp: SocketAddr = "192.0.2.7:8443".parse().unwrap();
+
+        assert_eq!(super::server_port(unix, "https", None), 443);
+        assert_eq!(super::server_port(unix, "http", None), 80);
+        assert_eq!(super::server_port(unix, "https", Some(8443)), 8443);
+        assert_eq!(super::server_port(tcp, "https", None), 8443);
+        assert_eq!(super::server_port(tcp, "http", Some(443)), 443);
+
+        let name = |host: Option<&str>| super::server_address(unix, host.map(str::as_bytes));
+        assert_eq!(name(Some("shop.example.com")), "shop.example.com");
+        assert_eq!(name(Some("shop.example.com:8443")), "shop.example.com");
+        assert_eq!(name(Some("[2001:db8::1]:8443")), "2001:db8::1");
+        assert_eq!(name(Some("")), "localhost");
+        assert_eq!(name(None), "localhost");
+
+        // A TCP listener's address is its own, whatever the Host.
+
+        assert_eq!(
+            super::server_address(tcp, Some(b"shop.example.com")),
+            "192.0.2.7"
+        );
+    }
 
     #[test]
     fn a_listening_socket_is_told_apart_by_the_family_of_its_address() {

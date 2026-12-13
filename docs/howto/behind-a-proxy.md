@@ -212,7 +212,11 @@ When its headers are trusted, the client is what they give and
 `muru.proxy_addr` is the listener's name, `unix:/run/muru/l/http.sock`.
 When they are not, `REMOTE_ADDR` is `127.0.0.1` with `REMOTE_PORT` `0`
 (ASGI: a `client` of `("127.0.0.1", 0)`), and the access log's client is
-`127.0.0.1`.
+`127.0.0.1`. The socket has no port either: `SERVER_PORT` (ASGI: the
+port of `server`) is the port a trusted `X-Forwarded-Port` gives, and
+otherwise the default port of the request's scheme, `443` for `https`
+and `80` for `http`. `SERVER_NAME`, when the request matched no virtual
+host, is the request's host without its port.
 
 **Rules by address.** A client that is a socket's peer, its headers not
 trusted or giving no client, is `unix` to the rules that match a

@@ -19,7 +19,7 @@ Muru fills them and what it adds.
 | `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, decoded as `path` is, which begins with it. Empty when there is none of them |
 | `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `content-length` pair |
 | `client` | `(address, port)` of the client |
-| `server` | `(address, port)` of the listener |
+| `server` | `(name, port)`: the name of the [virtual host](../howto/virtual-hosts.md) the request matched, or the listener's address when none did, and the listener's port, or the port a [trusted proxy](../howto/behind-a-proxy.md) forwarded. On a Unix socket listener, a [named tunnel's](../howto/named-tunnel.md) included, which has no address or port, the name when no virtual host matched is the request's host without its port (`localhost` when the request names none), and the port when none was forwarded is the default one of the request's scheme: `443` for `https`, `80` for `http` |
 | `state` | A copy, per request, of the dictionary the application filled during lifespan startup |
 | `subprotocols` | On a `websocket` scope: the subprotocols the client offered, in order |
 

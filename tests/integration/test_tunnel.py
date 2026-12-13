@@ -669,6 +669,13 @@ def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Pat
         assert (tunnel["name"], tunnel["state"], tunnel["pid"]) == ("tunnel", "up", agent), tunnel
         assert tunnel["socket"] == f"unix:{socket}"
 
+        # The application is told the public host and its scheme's port
+        # as the server's, the socket having neither (issue 1342).
+
+        environ = json.loads(through(state, "GET", "/info")[2])["environ"]
+        assert environ["HTTP_HOST"] == "tunnel.example.com", environ
+        assert (environ["SERVER_NAME"], environ["SERVER_PORT"]) == ("tunnel.example.com", "443")
+
         # At a stop the agent goes first: the edge answers the request
         # the agent makes as it stops, and the socket goes with the serve.
 
