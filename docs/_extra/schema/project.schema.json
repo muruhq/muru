@@ -1630,7 +1630,7 @@
           "description": "Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone."
         },
         "args": {
-          "description": "Arguments passed to the agent as given, after Muru's own.",
+          "description": "Further arguments for the agent, passed after Muru's own, such as `[\"--protocol\", \"http2\"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's.",
           "items": {
             "type": "string"
           },

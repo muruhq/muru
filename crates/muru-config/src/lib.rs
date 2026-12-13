@@ -9367,6 +9367,121 @@ pub enum TunnelProvider {
 
 words!(TunnelProvider { Cloudflared => "cloudflared" });
 
+/// The flags of `cloudflared` that are Muru's and no tunnel's `args` may
+/// give (section 13.17, issue 1333), each with every name cloudflared
+/// takes it by. cloudflared keeps the last value of a flag given twice,
+/// and `args` follow Muru's own arguments, so one of these in `args`
+/// would replace what Muru chose.
+///
+/// The first four are those Muru writes on every command line. The rest
+/// it keeps unset or sets for some tunnels: where requests are sent
+/// (`unix-socket`, `hello-world` and `bastion` each replace `url`, and a
+/// configuration file's `ingress` does too), and which tunnel the agent
+/// is (`name` makes a named tunnel of a quick one, and a token or
+/// credentials name another).
+pub const TUNNEL_FLAGS_OWNED: &[&[&str]] = &[
+    &["no-autoupdate"],
+    &["metrics"],
+    &["grace-period"],
+    &["url"],
+    &["unix-socket"],
+    &["hello-world"],
+    &["bastion"],
+    &["config"],
+    &["name", "n"],
+    &["token"],
+    &["token-file"],
+    &["credentials-file", "cred-file"],
+    &["credentials-contents"],
+];
+
+/// The words `cloudflared tunnel` takes as a command. One among a
+/// tunnel's `args` would run that command in place of the tunnel.
+const TUNNEL_COMMANDS: &[&str] = &[
+    "login",
+    "create",
+    "route",
+    "vnet",
+    "run",
+    "list",
+    "ready",
+    "info",
+    "delete",
+    "cleanup",
+    "token",
+    "diag",
+    "ingress",
+    "proxy-dns",
+    "db-connect",
+    "help",
+    "h",
+];
+
+/// The flag an argument gives, without its dashes or a value joined to
+/// it with `=`: cloudflared takes `--flag`, `-flag`, `--flag=value` and
+/// `-flag=value` alike. Nothing when the argument is not a flag.
+fn tunnel_flag(argument: &str) -> Option<&str> {
+    let name = argument
+        .strip_prefix("--")
+        .or_else(|| argument.strip_prefix('-'))?;
+    let name = name.split_once('=').map_or(name, |(name, _)| name);
+
+    (!name.is_empty()).then_some(name)
+}
+
+/// Check a tunnel's `args` (section 13.17, issue 1333): every entry is
+/// a flag, in any spelling cloudflared takes, or the value of the flag
+/// before it, and no flag is one of `TUNNEL_FLAGS_OWNED`.
+///
+/// An entry that is neither would be taken as a command, as the first
+/// word that is no flag is, or would end the flags, and so is refused.
+/// So is a value that is also a command's name unless it is joined to
+/// its flag, since whether a flag takes a value is cloudflared's to
+/// know: after a flag that takes none, the word is the command.
+pub fn check_tunnel_args(args: &[String]) -> Result<(), String> {
+    let mut before: Option<&str> = None;
+
+    for argument in args {
+        let Some(flag) = tunnel_flag(argument) else {
+            // Not a flag: the value of the flag before it, when that
+            // flag has no value joined to it already.
+
+            let takes = before.filter(|before| !before.contains('='));
+
+            let Some(given) = takes else {
+                return Err(format!(
+                    "{argument:?} is not a flag or the value of the flag before it"
+                ));
+            };
+
+            if TUNNEL_COMMANDS.contains(&argument.as_str()) {
+                return Err(format!(
+                    "{argument:?} after {given} is also a command of cloudflared's: write \
+                     {given}={argument}"
+                ));
+            }
+
+            before = None;
+            continue;
+        };
+
+        let owned = TUNNEL_FLAGS_OWNED
+            .iter()
+            .find(|names| names.contains(&flag));
+
+        if let Some(names) = owned {
+            return Err(format!(
+                "{argument:?} sets --{}, which is Muru's to set",
+                names[0]
+            ));
+        }
+
+        before = Some(argument);
+    }
+
+    Ok(())
+}
+
 /// The `[tool.muru.run.tunnel]` table of a pyproject.toml, or
 /// `[run.tunnel]` in a muru.toml and in muru.local.toml (section 13.17):
 /// the quick tunnel of `muructl run --tunnel`. It does nothing without
@@ -9390,7 +9505,12 @@ pub struct RunTunnel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "cloudflared"))]
     pub command: Option<String>,
-    /// Arguments passed to the agent as given, after Muru's own.
+    /// Further arguments for the agent, passed after Muru's own, such
+    /// as `["--protocol", "http2"]`. Each is a flag or the value of the
+    /// flag before it. A flag Muru sets itself or keeps unset is
+    /// refused: where the tunnel sends requests, its configuration
+    /// file, its identity, its metrics address, its grace period and
+    /// its updates are Muru's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     /// The agent that makes the tunnel.
@@ -9416,8 +9536,8 @@ impl RunTunnel {
         }
     }
 
-    /// Check the values: each open path is a path, and the command is
-    /// not empty.
+    /// Check the values: each open path is a path, the command is not
+    /// empty, and no argument is one Muru refuses.
     pub fn check(&self) -> Result<(), String> {
         for path in &self.open_paths {
             if !path.starts_with('/') {
@@ -9435,6 +9555,8 @@ impl RunTunnel {
         {
             return Err("tunnel: command is empty".to_owned());
         }
+
+        check_tunnel_args(&self.args).map_err(|error| format!("tunnel: args: {error}"))?;
 
         Ok(())
     }
@@ -12386,6 +12508,128 @@ traffic = { classes = { ai-crawler = 'r1' } }"
     }
 
     #[test]
+    fn a_tunnel_s_args_cannot_set_a_flag_that_is_muru_s() {
+        let check = |args: &[&str]| {
+            check_tunnel_args(&args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>())
+        };
+
+        // Issue 1333: what args is for passes, a value after its flag
+        // or joined to it, with one dash or two.
+
+        assert_eq!(check(&[]), Ok(()));
+        assert_eq!(check(&["--protocol", "http2"]), Ok(()));
+        assert_eq!(
+            check(&[
+                "--edge-ip-version=4",
+                "-region",
+                "us",
+                "--post-quantum",
+                "--edge-bind-address",
+                "192.0.2.1",
+                "--loglevel=info",
+                "--label=--url",
+            ]),
+            Ok(())
+        );
+
+        // Every flag that is Muru's is refused by every name and in
+        // every spelling cloudflared takes, and the message names the
+        // flag.
+
+        for names in TUNNEL_FLAGS_OWNED {
+            for name in *names {
+                for spelling in [
+                    format!("--{name}"),
+                    format!("-{name}"),
+                    format!("--{name}=x"),
+                    format!("-{name}=x"),
+                ] {
+                    let refused = check(&["--protocol", "http2", &spelling]).unwrap_err();
+
+                    assert_eq!(
+                        refused,
+                        format!("{spelling:?} sets --{}, which is Muru's to set", names[0])
+                    );
+                }
+            }
+        }
+
+        for flag in [
+            "url",
+            "unix-socket",
+            "hello-world",
+            "bastion",
+            "metrics",
+            "grace-period",
+            "no-autoupdate",
+            "config",
+            "name",
+            "n",
+            "token",
+            "token-file",
+            "credentials-file",
+            "cred-file",
+            "credentials-contents",
+        ] {
+            assert!(check(&[&format!("--{flag}")]).is_err(), "{flag}");
+        }
+
+        assert_eq!(
+            check(&["--url", "http://127.0.0.1:8000"]).unwrap_err(),
+            "\"--url\" sets --url, which is Muru's to set"
+        );
+        assert_eq!(
+            check(&["-n=mine"]).unwrap_err(),
+            "\"-n=mine\" sets --name, which is Muru's to set"
+        );
+
+        // A flag is matched whole and as cloudflared spells it.
+
+        assert_eq!(
+            check(&["--url-like", "--URL", "--metrics-update-freq=1s"]),
+            Ok(())
+        );
+
+        // A word that is no flag's value would be a command, or end
+        // the flags, and so would a command's name after a flag that
+        // takes no value.
+
+        let not_a_flag = "is not a flag or the value of the flag before it";
+
+        assert_eq!(
+            check(&["run"]).unwrap_err(),
+            format!("\"run\" {not_a_flag}")
+        );
+        assert!(
+            check(&["--protocol", "http2", "login"])
+                .unwrap_err()
+                .ends_with(not_a_flag)
+        );
+        assert!(
+            check(&["--loglevel=debug", "list"])
+                .unwrap_err()
+                .ends_with(not_a_flag)
+        );
+        assert!(
+            check(&["--", "run"])
+                .unwrap_err()
+                .starts_with("\"--\" is not a flag")
+        );
+        assert!(check(&["-"]).is_err());
+        assert!(check(&[""]).is_err());
+        assert_eq!(
+            check(&["--post-quantum", "run"]).unwrap_err(),
+            "\"run\" after --post-quantum is also a command of cloudflared's: write \
+             --post-quantum=run"
+        );
+        assert!(
+            check(&["--loglevel", "info"])
+                .unwrap_err()
+                .ends_with("write --loglevel=info")
+        );
+    }
+
+    #[test]
     fn a_run_s_tunnel_table_layers_and_is_checked() {
         // Issue 1322: the project says which paths are open, a local
         // file where the agent is; the lists add and a key set wins.
@@ -12412,6 +12656,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let bad = |text: &str| read(text).check().unwrap_err();
         assert!(bad("[tunnel]\nopen_paths = ['webhooks']").contains("must start with /"));
         assert!(bad("[tunnel]\ncommand = ' '").contains("command is empty"));
+        assert!(
+            bad("[tunnel]\nargs = ['--url', 'http://127.0.0.1:8000']")
+                .contains("tunnel: args: \"--url\" sets --url, which is Muru's to set")
+        );
         assert!(toml::from_str::<RunSettings>("[tunnel]\nprovider = 'ngrok'").is_err());
         assert!(toml::from_str::<RunSettings>("[tunnel]\naccess = 'private'").is_err());
         assert!(toml::from_str::<RunSettings>("[tunnel]\nenabled = true").is_err());

@@ -369,6 +369,22 @@ def test_a_run_fails_when_its_tunnel_does_not_start(tmp_path: Path) -> None:
     assert "Cloudflare is limiting new quick tunnels from this address" in report, report
     assert "serving plain_wsgi" not in report, report
 
+    # An argument that sets a flag which is Muru's is refused when the
+    # settings are read, and no agent is started (issue 1333).
+
+    settings = directory / "muru.toml"
+    sound = settings.read_text()
+    settings.write_text(sound + 'args = ["--protocol", "http2", "--url=http://127.0.0.1:8000"]\n')
+
+    with pytest.raises(RuntimeError) as failure:
+        start(directory, state)
+
+    report = str(failure.value)
+    assert "tunnel: args:" in report, report
+    assert "sets --url, which is Muru's to set" in report, report
+    assert "serving plain_wsgi" not in report, report
+    settings.write_text(sound)
+
     # A missing agent is told before anything is started.
 
     (directory / "agent").unlink()

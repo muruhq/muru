@@ -139,7 +139,7 @@ The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a m
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `access` | string | `"link"` | Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone. `link`: Whoever entered by an entry link, and anyone for `open_paths`. `open`: Anyone who has the address. |
-| `args` | array of strings |  | Arguments passed to the agent as given, after Muru's own. |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's. |
 | `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the project. |
 | `open_paths` | array of strings |  | Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`. |
 | `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |

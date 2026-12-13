@@ -137,10 +137,49 @@ nothing for one to give.
 | `access` | `"link"` | `link` serves those who entered by an entry link; `open` serves anyone |
 | `open_paths` | none | path prefixes served to anyone |
 | `command` | `"cloudflared"` | the program to run: a name on `PATH`, or a path, a relative one taken from the project |
-| `args` | none | further arguments for `cloudflared`, after Muru's own |
+| `args` | none | further flags for `cloudflared`, after Muru's own, other than those Muru sets |
 
 The lists of `open_paths` and `args` in `muru.local.toml` add to the
 project's.
+
+## Further flags for cloudflared
+
+`args` passes flags to `cloudflared` for its connection to Cloudflare,
+such as `--protocol http2` on a network that blocks UDP:
+
+```toml
+[tool.muru.run.tunnel]
+args = ["--protocol", "http2", "--edge-ip-version", "4"]
+```
+
+`--region`, `--edge-bind-address` and `--loglevel` are others.
+
+Muru starts `cloudflared` with `--no-autoupdate`, `--metrics`,
+`--grace-period` and `--url`, and `args` cannot set them. Nor can it
+set a flag that sends the tunnel elsewhere or makes it another tunnel:
+
+| Flag | What it is |
+| --- | --- |
+| `--url`, `--unix-socket`, `--hello-world`, `--bastion` | where the tunnel sends requests |
+| `--config` | the configuration file of `cloudflared` |
+| `--metrics` | the address Muru asks whether the tunnel is up |
+| `--grace-period` | how long requests in flight get when the run stops |
+| `--no-autoupdate` | `cloudflared` does not replace itself while the run supervises it |
+| `--name`, `-n`, `--token`, `--token-file`, `--credentials-file`, `--cred-file`, `--credentials-contents` | which tunnel `cloudflared` runs |
+
+Each is refused however it is written, as `--url`, `-url`,
+`--url=VALUE` or `-url=VALUE`, and the run stops when it reads the
+settings:
+
+```console
+$ muructl run --tunnel
+muru: error: /home/you/shop/muru.toml: [run] tunnel: args: "--url" sets --url, which is Muru's to set
+```
+
+Every entry of `args` is a flag or the value of the flag before it. A
+word that is neither, such as `run`, is refused. A value that is also
+the name of a command of `cloudflared tunnel`, such as `info`, is
+joined to its flag: `--loglevel=info`.
 
 ## The address in your application
 

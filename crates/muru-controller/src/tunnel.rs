@@ -253,7 +253,10 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// The agent's command line: Muru's own arguments, then `args` as given,
-/// so an argument given can add to what Muru set.
+/// so an argument given can add to what Muru set. It cannot replace it:
+/// the flags that are Muru's are `muru_config::TUNNEL_FLAGS_OWNED`, the
+/// one list of them, and `Tunnel::start` refuses `args` that give one,
+/// as the settings' own check does when they are read.
 pub fn command_line(
     program: &Path,
     origin: &Origin,
@@ -386,6 +389,13 @@ impl Tunnel {
             find(setting.command.as_deref(), &setting.cwd, path.as_deref()).map_err(failed)?;
         let metrics = free_port()
             .map_err(|error| failed(format!("no loopback port for the tunnel: {error}")))?;
+
+        // The settings were checked when they were read. A caller that
+        // built its arguments another way is held to the same rule
+        // (issue 1333).
+
+        muru_config::check_tunnel_args(&setting.args)
+            .map_err(|error| failed(format!("the tunnel's args: {error}")))?;
 
         let lines: Lines = Arc::default();
         let kept = Arc::clone(&lines);
@@ -663,6 +673,35 @@ mod tests {
                 "--protocol",
                 "http2",
             ]
+        );
+    }
+
+    // Issue 1333: a caller's arguments are checked as the settings' are,
+    // before anything is started.
+
+    #[tokio::test]
+    async fn a_tunnel_does_not_start_with_an_argument_that_is_muru_s() {
+        let setting = |args: &[&str]| Setting {
+            command: Some("/bin/sh".to_owned()),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            origin: Origin::Quick {
+                url: "http://127.0.0.1:4001".to_owned(),
+            },
+            grace: Duration::from_secs(1),
+            cwd: PathBuf::from("/"),
+            env: Vec::new(),
+            sink: None,
+        };
+
+        let refused = match Tunnel::start(setting(&["--url=http://127.0.0.1:8000"])).await {
+            Ok(_) => panic!("the tunnel started"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            refused.reason,
+            "the tunnel's args: \"--url=http://127.0.0.1:8000\" sets --url, which is Muru's \
+             to set"
         );
     }
 
