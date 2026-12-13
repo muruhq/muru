@@ -277,3 +277,7 @@ A quick tunnel is for trying things out, and Cloudflare sets its limits:
 
 `--tunnel` is a flag of `muructl run` alone. With `--public` as well,
 the run serves the local network directly and the tunnel beside it.
+
+The daemon and `muructl serve` take a tunnel with an account and
+hostnames of your own, in
+[a named Cloudflare Tunnel](named-tunnel.md).
