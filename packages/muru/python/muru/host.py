@@ -5726,6 +5726,11 @@ class Host:
             replacement.kill_at = now + self.stop_budget()
             self.signal(replacement.old_pid, signal.SIGTERM)
 
+        self.kill_if_due(replacement, now)
+
+    def kill_if_due(self, replacement: Replacement, now: float) -> None:
+        """Kill a replaced worker that was told to stop and whose time for it is up."""
+
         if (
             replacement.kill_at is not None
             and not replacement.killed
@@ -6192,7 +6197,14 @@ class Host:
                 pass
 
     def terminate_all(self) -> None:
-        """Stop every worker: SIGTERM, the time it has, then SIGKILL."""
+        """Stop every worker: SIGTERM, the time it has, then SIGKILL.
+
+        A worker that was being replaced and had been told to stop before
+        the host was keeps the time it was given then, where that is
+        less (issue 1347): one found stalled is killed a moment after,
+        whatever the shutdown timeout, since nothing it holds can finish
+        and it cannot answer the signal.
+        """
 
         left = self.time_to_stop()
 
@@ -6210,6 +6222,10 @@ class Host:
         deadline = time.monotonic() + left
 
         while self.workers and time.monotonic() < deadline:
+            for replacement in self.replacing.values():
+                if replacement.old_pid in self.workers:
+                    self.kill_if_due(replacement, time.monotonic())
+
             try:
                 pid, status = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
