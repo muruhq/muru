@@ -50,7 +50,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in buckets from 10 µs to 10 s; see [the client's part](#the-clients-part) |
 | `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the buckets of `muru_request_read_seconds` |
-| `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds, and `error` for a worker that closed the connection or answered anything else |
+| `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds or within what was left of the request's queue timeout, and `error` for a worker that closed the connection or answered anything else |
 | `muru_link_connect_seconds` | histogram | app, release, group | how long opening a connection took, from starting it to the worker's answer, for those that were opened; buckets from 10 microseconds |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
 | `muru_response_bytes_total` | counter | app, release, listener | body bytes sent to clients, counted the same way |
@@ -434,8 +434,9 @@ which they are opened is `rate(muru_link_connects_total[5m])`, which
 is near zero under a steady load, and rises after a deployment, when
 workers are replaced, and when a burst arrives after a quiet time. An
 `outcome` of `timeout` is a worker that took the connection and did
-not answer for 5 seconds, which is a worker that is stopped or has no
-CPU.
+not answer for 5 seconds, or for what was left of the queue timeout of
+the request that opened it, which is a worker that is stopped or has
+no CPU. That request is answered 503 with the reason `no_workers`.
 
 `edge`, `queue`, `return` and `body` are timed by the edge, so all
 four grow when the edge itself falls behind. `muru_edge_loop_lag_seconds`

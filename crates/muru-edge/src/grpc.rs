@@ -342,9 +342,11 @@ pub(crate) async fn handle(
     let mut rest = body.map(|body| (body, Decoder::new(protocol, encoding, limits.max_body_size)));
 
     let (back, reader, response_head) = loop {
+        let mut opening = false;
+
         let acquired = tokio::time::timeout(
             queue_timeout.saturating_sub(queued.elapsed()),
-            pool.acquire_avoiding(&head.mount, avoid, false),
+            pool.acquire_avoiding(&head.mount, avoid, false, &mut opening),
         )
         .await;
         recording.record.queue = queued.elapsed();
@@ -361,6 +363,20 @@ pub(crate) async fn handle(
             }
             Err(_) if deadline.is_some_and(|at| Instant::now() >= at) => {
                 let status = Status::new(code::DEADLINE_EXCEEDED, "Deadline exceeded");
+                return recorded(recording, trailers_only(protocol, &status));
+            }
+            Err(_) if opening => {
+                // Issue 1328: the call had its slot, and its time ran out
+                // on a worker that had still to answer on the connection
+                // opened for it, so no worker was busy.
+
+                tracing::warn!(
+                    "no worker connection for a gRPC call: the worker had not answered HELLO when the queue timeout ran out"
+                );
+                let status = Status::new(
+                    code::UNAVAILABLE,
+                    "No worker is available to take the call.",
+                );
                 return recorded(recording, trailers_only(protocol, &status));
             }
             Err(_) => {
