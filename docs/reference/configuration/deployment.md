@@ -581,7 +581,7 @@ The same keys apply at `[[app.NAME.client_class]]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
-| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers. |
 | `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
 | `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
 | `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
@@ -687,7 +687,7 @@ The same keys apply at `[app.NAME.release.ID.maintenance]`.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `bypass_cookie` | string |  | A `name=value` cookie that lets a client through. |
-| `exempt_addresses` | array of strings |  | Client addresses, or ranges in CIDR form, served as usual. |
+| `exempt_addresses` | array of strings |  | Client addresses, or ranges in CIDR form, served as usual, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers. |
 | `exempt_paths` | array of strings |  | Path prefixes served as usual while the application is in maintenance. |
 | `retry_after` | string | `"60s"` | The `Retry-After` the maintenance page carries, for example 5m. |
 

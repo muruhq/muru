@@ -34,7 +34,11 @@ const CLIENT_ADDRESS_HEADERS: [&str; 3] = ["x-real-ip", "cf-connecting-ip", "tru
 /// TCP peer, known by its address, or the peer of a Unix socket
 /// listener, which has none. The two are kinds of their own, so that
 /// `loopback` in a list of peers never means a Unix socket's and `unix`
-/// never a TCP peer's.
+/// never a TCP peer's. A request's client is one too (issue 1337): the
+/// address a trusted proxy's headers gave, as a TCP peer, or else the
+/// connection's own peer, so the address lists of client classes and of
+/// a maintenance window's exemptions, and a rate limit's key, tell a
+/// Unix socket's peer from a loopback client as `trusted` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Peer {
     /// A TCP peer, its address canonical.
@@ -47,7 +51,7 @@ pub enum Peer {
 /// one has to be an address: `REMOTE_ADDR` and an ASGI `client`, for an
 /// application, since frameworks expect an address there. Loopback,
 /// since only processes on the machine reach the socket. Nothing decides
-/// trust by it.
+/// trust by it, and no list of addresses is matched against it.
 pub const UNIX_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
 impl Peer {
@@ -63,6 +67,12 @@ impl Peer {
     /// Whether it is the peer of a Unix socket listener.
     pub fn is_unix(&self) -> bool {
         matches!(self, Self::Unix)
+    }
+
+    /// The client of a request: the address a trusted proxy's headers
+    /// gave, when they gave one, and otherwise the connection's peer.
+    pub fn client(self, forwarded: Option<SocketAddr>) -> Self {
+        forwarded.map_or(self, Self::Tcp)
     }
 }
 
@@ -156,7 +166,9 @@ fn is_private(address: IpAddr) -> bool {
     }
 }
 
-/// Parse an entry of `trusted`: an address, a CIDR range, or a word.
+/// Parse an entry of `trusted`, or of another list of peers or clients
+/// (a listener's `h2c`, a client class's `addresses`, a maintenance
+/// window's `exempt_addresses`): an address, a CIDR range, or a word.
 pub(crate) fn parse_network(text: &str) -> Result<Network, String> {
     let text = text.trim();
 
@@ -172,8 +184,8 @@ pub(crate) fn parse_network(text: &str) -> Result<Network, String> {
 
     if text.starts_with("unix:") {
         return Err(format!(
-            "{text:?} is not a peer: write \"unix\", with no colon, to trust the peers of Unix \
-             socket listeners"
+            "{text:?} is not a peer: write \"unix\", with no colon, for the peers of Unix socket \
+             listeners"
         ));
     }
 

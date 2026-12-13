@@ -4732,7 +4732,9 @@ pub struct ClientClass {
     /// configuration file's directory and read again when it changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent_list: Option<String>,
-    /// Client addresses and networks, such as 203.0.113.0/24.
+    /// Client addresses and networks, such as 203.0.113.0/24, or the
+    /// words loopback, private and unix: unix is the clients that are
+    /// the peers of Unix socket listeners, which no address covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
     /// A file of addresses and networks, one a line, as for
@@ -6567,7 +6569,9 @@ pub struct Maintenance {
     /// maintenance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_paths: Vec<String>,
-    /// Client addresses, or ranges in CIDR form, served as usual.
+    /// Client addresses, or ranges in CIDR form, served as usual, or
+    /// the words loopback, private and unix: unix is the clients that
+    /// are the peers of Unix socket listeners, which no address covers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_addresses: Vec<String>,
     /// A `name=value` cookie that lets a client through.
@@ -6785,10 +6789,25 @@ pub fn check_maintenance(table: &Maintenance) -> Result<(), String> {
             .map_err(|error| format!("maintenance: exempt_paths: {error}"))?;
     }
 
-    for address in &table.exempt_addresses {
+    // The entries are what the edge reads them as (`trusted` takes the
+    // same): an address, a range, or a word, `unix` being the peers of
+    // Unix socket listeners, which no address matches (issue 1337).
+
+    for address in table.exempt_addresses.iter().map(|address| address.trim()) {
+        if matches!(address, "loopback" | "private" | "unix") {
+            continue;
+        }
+
+        if address.starts_with("unix:") {
+            return Err(format!(
+                "maintenance: exempt_addresses: {address:?} is not a client: write \"unix\", with \
+                 no colon, for the peers of Unix socket listeners"
+            ));
+        }
+
         let (network, prefix) = match address.split_once('/') {
             Some((network, prefix)) => (network, Some(prefix)),
-            None => (address.as_str(), None),
+            None => (address, None),
         };
 
         let parsed: Option<std::net::IpAddr> = network.parse().ok();
@@ -6797,7 +6816,8 @@ pub fn check_maintenance(table: &Maintenance) -> Result<(), String> {
 
         if parsed.is_none() || !prefix_ok {
             return Err(format!(
-                "maintenance: exempt_addresses: {address:?} is not an address or a CIDR range"
+                "maintenance: exempt_addresses: {address:?} is not an address, a CIDR range, \
+                 loopback, private or unix"
             ));
         }
     }
@@ -11973,6 +11993,38 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let error = check_maintenance(&maintenance("500ms")).unwrap_err();
         assert!(error.contains("retry_after must be at least 1s"), "{error}");
         assert!(check_maintenance(&maintenance("5m")).is_ok());
+    }
+
+    #[test]
+    fn exempt_addresses_are_addresses_ranges_and_the_words() {
+        let maintenance = |address: &str| Maintenance {
+            exempt_addresses: vec![address.to_owned()],
+            ..Maintenance::default()
+        };
+
+        for address in [
+            "10.0.0.0/8",
+            "2001:db8::/32",
+            "192.0.2.1",
+            "loopback",
+            "private",
+            "unix",
+        ] {
+            assert!(
+                check_maintenance(&maintenance(address)).is_ok(),
+                "{address}"
+            );
+        }
+
+        for address in ["office", "10.0.0.0/33", "10.0.0.0/x", "localhost"] {
+            let error = check_maintenance(&maintenance(address)).unwrap_err();
+            assert!(error.contains("loopback, private or unix"), "{error}");
+        }
+
+        // Issue 1337: nginx's spelling is refused naming the word.
+
+        let error = check_maintenance(&maintenance("unix:/run/app.sock")).unwrap_err();
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
     }
 
     #[test]

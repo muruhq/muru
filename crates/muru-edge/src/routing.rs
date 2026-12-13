@@ -13,7 +13,7 @@
 //! the group's workers, else the default group's (section 7.1).
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use http::HeaderMap;
@@ -107,15 +107,16 @@ impl Maintenance {
     }
 
     /// Whether a request is served as usual: its path is exempt, or the
-    /// client's address is, or it carries the bypass cookie.
-    pub fn exempts(&self, path: &str, peer: IpAddr, headers: &HeaderMap) -> bool {
+    /// client is, by its address or as the peer of a Unix socket
+    /// listener, or it carries the bypass cookie.
+    pub fn exempts(&self, path: &str, client: &Peer, headers: &HeaderMap) -> bool {
         self.exempt_paths
             .iter()
             .any(|prefix| prefix_matches(prefix, path))
             || self
                 .exempt_addresses
                 .iter()
-                .any(|network| network.contains(peer))
+                .any(|network| network.admits(client))
             || self
                 .bypass_cookie
                 .as_ref()
@@ -426,8 +427,10 @@ fn mount_path_of<'a>(path: &'a str, stripped: &str) -> &'a str {
 pub struct Client<'a> {
     /// The request headers.
     pub headers: &'a HeaderMap,
-    /// The client's address, the key of last resort.
-    pub peer: IpAddr,
+    /// The client: its address, the key of last resort, or the peer of
+    /// a Unix socket listener, whose key is the address such a peer is
+    /// given.
+    pub peer: Peer,
     /// Whether the response travels inside TLS, which marks the cookies
     /// the edge issues Secure.
     pub secure: bool,
@@ -887,11 +890,11 @@ fn choose<'a>(
             .get(name.as_str())
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| client.peer.to_string()),
+            .unwrap_or_else(|| client.peer.address().ip().to_string()),
         Key::Cookie(name) => {
-            cookie(client.headers, name).unwrap_or_else(|| client.peer.to_string())
+            cookie(client.headers, name).unwrap_or_else(|| client.peer.address().ip().to_string())
         }
-        Key::Client => client.peer.to_string(),
+        Key::Client => client.peer.address().ip().to_string(),
     };
 
     let bucket = Policy::bucket(&policy.salt, &key);
@@ -2417,7 +2420,7 @@ impl Routing {
     /// The class of a request (section 4.14).
     pub fn classify(
         &self,
-        client: std::net::IpAddr,
+        client: Peer,
         headers: &HeaderMap,
         ja4: Option<&str>,
         verifier: &Arc<crate::classify::Verifier>,
@@ -2893,7 +2896,7 @@ impl Routing {
             // exemptions let through.
 
             if let Some(maintenance) = &host.maintenance
-                && !maintenance.exempts(path, client.peer, client.headers)
+                && !maintenance.exempts(path, &client.peer, client.headers)
             {
                 return Decision::Maintenance {
                     retry_after: maintenance.retry_after,
@@ -3568,11 +3571,44 @@ mod tests {
         assert!(routing.allows_h2c(&socket, &Peer::Unix));
     }
 
+    #[test]
+    fn a_maintenance_window_exempts_a_unix_sockets_peer_by_unix_alone() {
+        // Issue 1337: the untrusted peer of a Unix socket listener is no
+        // loopback client to `exempt_addresses`.
+
+        let window = |addresses: &[&str]| {
+            Maintenance::from_message(&pb::Maintenance {
+                on: true,
+                exempt_addresses: addresses.iter().map(|entry| (*entry).to_owned()).collect(),
+                ..Default::default()
+            })
+        };
+        let headers = HeaderMap::new();
+        let loopback = Peer::Tcp("127.0.0.1:0".parse().unwrap());
+
+        let addressed = window(&["127.0.0.1", "127.0.0.0/8", "loopback", "0.0.0.0/0"])
+            .unwrap()
+            .unwrap();
+        assert!(addressed.exempts("/", &loopback, &headers));
+        assert!(!addressed.exempts("/", &Peer::Unix, &headers));
+
+        let socket = window(&["unix"]).unwrap().unwrap();
+        assert!(socket.exempts("/", &Peer::Unix, &headers));
+        assert!(!socket.exempts("/", &loopback, &headers));
+
+        let error = window(&["unix:/run/app.sock"]).unwrap_err();
+        assert!(
+            error.starts_with("maintenance: exempt_addresses: "),
+            "{error}"
+        );
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
+    }
+
     /// A request with these headers, from a fixed client.
     fn client<'a>(headers: &'a HeaderMap, ids: &'a crate::errors::RequestIds) -> Client<'a> {
         Client {
             headers,
-            peer: "10.0.0.1".parse().unwrap(),
+            peer: Peer::Tcp("10.0.0.1:0".parse().unwrap()),
             secure: false,
             ids,
             client_class: "default",

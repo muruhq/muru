@@ -2247,6 +2247,13 @@ async fn serve<I>(
             let client = forwarded.client.unwrap_or_else(|| peer.address());
             let proxy = forwarded.client.map(|_| peer);
 
+            // Issue 1337: what is matched against the client, a class's
+            // addresses, a rate limit's key and a maintenance window's
+            // exemptions, knows the untrusted peer of a Unix socket from
+            // a loopback client, as `trusted` does.
+
+            let asker = peer.client(forwarded.client);
+
             // Section 4.14: the client's class, from the address and
             // headers the request arrived with, and the TLS fingerprint
             // when the client connected itself rather than through a
@@ -2256,7 +2263,7 @@ async fn serve<I>(
                 .as_ref()
                 .filter(|tls| proxy.is_none() && !tls.ja4.is_empty())
                 .map(|tls| tls.ja4.as_str());
-            let client_class = routing.classify(client.ip(), &parts.headers, ja4, &shared.verifier);
+            let client_class = routing.classify(asker, &parts.headers, ja4, &shared.verifier);
             let client_target = parts
                 .uri
                 .path_and_query()
@@ -2342,7 +2349,7 @@ async fn serve<I>(
             let response = loop {
                 let asking = routing::Client {
                     headers: &parts.headers,
-                    peer: client.ip(),
+                    peer: asker,
                     secure,
                     ids: &shared.request_ids,
                     client_class: &client_class,
@@ -2555,7 +2562,7 @@ async fn serve<I>(
                     let outcome = shared.buckets.check(
                         decision.limits(),
                         &client_class,
-                        client.ip(),
+                        &asker,
                         &parts.headers,
                         Instant::now(),
                     );
@@ -2633,7 +2640,7 @@ async fn serve<I>(
                             request_id: &sub_id,
                             client: &routing::Client {
                                 headers: &parts.headers,
-                                peer: client.ip(),
+                                peer: asker,
                                 secure,
                                 ids: &shared.request_ids,
                                 client_class: &client_class,
@@ -2747,7 +2754,7 @@ async fn serve<I>(
 
                         if origin.is_none()
                             && let Some(maintenance) = &selection.maintenance
-                            && !maintenance.exempts(parts.uri.path(), client.ip(), &parts.headers)
+                            && !maintenance.exempts(parts.uri.path(), &asker, &parts.headers)
                         {
                             let mut problem = errors::Problem::new(
                                 StatusCode::SERVICE_UNAVAILABLE,

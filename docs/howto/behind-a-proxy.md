@@ -214,6 +214,14 @@ When they are not, `REMOTE_ADDR` is `127.0.0.1` with `REMOTE_PORT` `0`
 (ASGI: a `client` of `("127.0.0.1", 0)`), and the access log's client is
 `127.0.0.1`.
 
+**Rules by address.** A client that is a socket's peer, its headers not
+trusted or giving no client, is `unix` to the rules that match a
+client's address too: `addresses` and `address_list` of a [client
+class](client-classes.md), and `exempt_addresses` of a [maintenance
+window](error-pages.md). `loopback`, `127.0.0.1` and a range do not
+match it. Under a [rate limit](client-classes.md)'s `address` key such
+clients share one bucket of their own.
+
 **Connections.** Every connection on a Unix socket listener has a
 proxy's [share of connections and keep-alive timeout](connections.md),
 whether or not its headers are trusted.

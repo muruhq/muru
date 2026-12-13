@@ -311,10 +311,18 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
 
     assert curl is not None
     trusted = "[listener.proxy]\ntrusted = ['unix']\nheaders = ['x-forwarded-for']\n"
+
+    # A class for loopback clients comes before the one for the peers of
+    # Unix sockets, which it must not take (issue 1337).
+
+    classes = (
+        "\n[[client_class]]\nname = 'local'\naddresses = ['loopback', '127.0.0.0/8']\n"
+        "\n[[client_class]]\nname = 'socket'\naddresses = ['unix']\n"
+    )
     daemon = start_daemon(
         tmp_path,
         listeners=[(support.free_port(), False)],
-        config_extra=f"\n[[listener]]\naddress = 'unix:http.sock'\n\n{trusted}",
+        config_extra=f"\n[[listener]]\naddress = 'unix:http.sock'\n\n{trusted}{classes}",
     )
     socket = daemon.run_dir / "l" / "http.sock"
     name = f"unix:{socket}"
@@ -362,11 +370,14 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         environ = seen()
         assert environ["REMOTE_ADDR"] == "203.0.113.5"
         assert environ["muru.proxy_addr"] == name
+        assert environ["muru.client_class"] == "default"
 
         # The TCP listener has the node's table, which trusts nothing.
+        # Its client is a loopback one to a class's addresses.
 
         environ = environ_of(daemon, {"X-Forwarded-For": "203.0.113.5"})
         assert environ["REMOTE_ADDR"] == "127.0.0.1"
+        assert environ["muru.client_class"] == "local"
 
         # A restart of the daemon keeps the edge and its listeners: the
         # same socket file answers afterwards.
@@ -386,12 +397,19 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         # the placeholder address a Unix socket's peer has.
 
         config = tmp_path / "muru.toml"
-        config.write_text(config.read_text().replace("['unix']", "['loopback']"))
+        config.write_text(
+            config.read_text().replace("trusted = ['unix']", "trusted = ['loopback']")
+        )
         daemon.muructl("daemon", "reload")
         environ = seen()
         assert environ["REMOTE_ADDR"] == "127.0.0.1"
         assert "HTTP_X_FORWARDED_FOR" not in environ
         assert "muru.proxy_addr" not in environ
+
+        # That address is what the application is told and not what a
+        # class matches: the peer is `unix` to it, and no loopback client.
+
+        assert environ["muru.client_class"] == "socket"
 
         # A reload that removes the listener removes its file.
 

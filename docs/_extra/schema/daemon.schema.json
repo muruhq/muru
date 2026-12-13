@@ -81,7 +81,7 @@
           "type": "string"
         },
         "addresses": {
-          "description": "Client addresses and networks, such as 203.0.113.0/24.",
+          "description": "Client addresses and networks, such as 203.0.113.0/24, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers.",
           "items": {
             "type": "string"
           },

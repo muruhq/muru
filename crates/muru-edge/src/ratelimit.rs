@@ -19,6 +19,7 @@ use http::{HeaderMap, StatusCode};
 use muru_proto::edge::v1 as pb;
 
 use crate::errors::Problem;
+use crate::proxy::Peer;
 use crate::routing::cookie;
 
 /// How often idle buckets are looked for.
@@ -108,7 +109,7 @@ impl Limit {
     }
 
     /// The bucket a request draws from.
-    fn key(&self, client: IpAddr, class: &str, headers: &HeaderMap) -> String {
+    fn key(&self, client: &Peer, class: &str, headers: &HeaderMap) -> String {
         let mut key = String::new();
 
         for (index, part) in self.key.iter().enumerate() {
@@ -117,9 +118,14 @@ impl Limit {
             }
 
             match part {
-                KeyPart::Address => {
-                    key.push_str(&masked(client, self.ipv4_prefix, self.ipv6_prefix))
-                }
+                // The peers of Unix socket listeners have no address,
+                // and draw from one bucket that no address shares.
+                KeyPart::Address => match client {
+                    Peer::Tcp(address) => {
+                        key.push_str(&masked(address.ip(), self.ipv4_prefix, self.ipv6_prefix));
+                    }
+                    Peer::Unix => key.push_str("unix"),
+                },
                 KeyPart::Class => key.push_str(class),
                 KeyPart::Header(name) => {
                     key.push_str(
@@ -316,7 +322,7 @@ impl Buckets {
         &self,
         limits: &[Arc<Limit>],
         class: &str,
-        client: IpAddr,
+        client: &Peer,
         headers: &HeaderMap,
         now: Instant,
     ) -> Outcome {
@@ -463,6 +469,11 @@ pub fn rejected(limit: &Limit, retry_after: u64) -> Problem {
 mod tests {
     use super::*;
 
+    /// A client at an address.
+    fn at(address: &str) -> Peer {
+        Peer::Tcp(std::net::SocketAddr::new(address.parse().unwrap(), 0))
+    }
+
     fn limit(action: &str, key: &[&str], classes: &[&str]) -> Arc<Limit> {
         Limit::from_message(&pb::RateLimit {
             name: "test".to_owned(),
@@ -483,9 +494,9 @@ mod tests {
     fn a_bucket_allows_its_burst_then_refuses_until_it_fills() {
         let buckets = Buckets::default();
         let limits = [limit("reject", &["address"], &[])];
-        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        let client = at("192.0.2.1");
         let start = Instant::now();
-        let check = |at: Instant| buckets.check(&limits, "default", client, &HeaderMap::new(), at);
+        let check = |at: Instant| buckets.check(&limits, "default", &client, &HeaderMap::new(), at);
 
         for _ in 0..3 {
             assert!(matches!(check(start).verdict, Verdict::Allow));
@@ -507,24 +518,24 @@ mod tests {
 
         // Another client has a bucket of its own.
 
-        let other: IpAddr = "192.0.2.2".parse().unwrap();
-        let outcome = buckets.check(&limits, "default", other, &HeaderMap::new(), start);
+        let other = at("192.0.2.2");
+        let outcome = buckets.check(&limits, "default", &other, &HeaderMap::new(), start);
         assert!(matches!(outcome.verdict, Verdict::Allow));
     }
 
     #[test]
     fn delay_holds_requests_and_log_only_counts() {
         let buckets = Buckets::default();
-        let client: IpAddr = "192.0.2.1".parse().unwrap();
+        let client = at("192.0.2.1");
         let start = Instant::now();
         let delaying = [limit("delay", &["address"], &[])];
 
         for _ in 0..3 {
-            buckets.check(&delaying, "default", client, &HeaderMap::new(), start);
+            buckets.check(&delaying, "default", &client, &HeaderMap::new(), start);
         }
 
         match buckets
-            .check(&delaying, "default", client, &HeaderMap::new(), start)
+            .check(&delaying, "default", &client, &HeaderMap::new(), start)
             .verdict
         {
             Verdict::Delay(wait) => assert_eq!(wait, Duration::from_millis(500)),
@@ -534,24 +545,24 @@ mod tests {
         // The next waits behind it, until the wait is over max_delay.
 
         assert!(matches!(
-            buckets.check(&delaying, "default", client, &HeaderMap::new(), start).verdict,
+            buckets.check(&delaying, "default", &client, &HeaderMap::new(), start).verdict,
             Verdict::Delay(wait) if wait == Duration::from_secs(1)
         ));
         assert!(matches!(
             buckets
-                .check(&delaying, "default", client, &HeaderMap::new(), start)
+                .check(&delaying, "default", &client, &HeaderMap::new(), start)
                 .verdict,
             Verdict::Reject { .. }
         ));
 
         let logging = [limit("log", &["address"], &[])];
-        let other: IpAddr = "192.0.2.9".parse().unwrap();
+        let other = at("192.0.2.9");
 
         for _ in 0..3 {
-            buckets.check(&logging, "default", other, &HeaderMap::new(), start);
+            buckets.check(&logging, "default", &other, &HeaderMap::new(), start);
         }
 
-        let logged = buckets.check(&logging, "default", other, &HeaderMap::new(), start);
+        let logged = buckets.check(&logging, "default", &other, &HeaderMap::new(), start);
         assert!(matches!(logged.verdict, Verdict::Allow));
         assert_eq!(logged.counted, vec![(Arc::from("test"), "logged")]);
     }
@@ -571,36 +582,18 @@ mod tests {
         // Other classes never draw.
 
         for _ in 0..10 {
-            let outcome = buckets.check(
-                &limits,
-                "default",
-                "192.0.2.1".parse().unwrap(),
-                &headers,
-                start,
-            );
+            let outcome = buckets.check(&limits, "default", &at("192.0.2.1"), &headers, start);
             assert!(matches!(outcome.verdict, Verdict::Allow));
         }
 
         // The class and header make the key, whatever the address.
 
         for address in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
-            let outcome = buckets.check(
-                &limits,
-                "ai-crawler",
-                address.parse().unwrap(),
-                &headers,
-                start,
-            );
+            let outcome = buckets.check(&limits, "ai-crawler", &at(address), &headers, start);
             assert!(matches!(outcome.verdict, Verdict::Allow));
         }
 
-        let outcome = buckets.check(
-            &limits,
-            "ai-crawler",
-            "192.0.2.4".parse().unwrap(),
-            &headers,
-            start,
-        );
+        let outcome = buckets.check(&limits, "ai-crawler", &at("192.0.2.4"), &headers, start);
         assert!(matches!(outcome.verdict, Verdict::Reject { .. }));
     }
 
@@ -618,6 +611,37 @@ mod tests {
             masked("::ffff:192.0.2.1".parse().unwrap(), 32, 64),
             "192.0.2.1/32"
         );
+    }
+
+    #[test]
+    fn the_peers_of_unix_sockets_draw_from_a_bucket_no_address_shares() {
+        // Issue 1337: an untrusted Unix socket's peer is 127.0.0.1 to
+        // the application, and not to a limit keyed by address.
+
+        let limit = limit("reject", &["address", "client_class"], &[]);
+        let headers = HeaderMap::new();
+        assert_eq!(
+            limit.key(&Peer::Unix, "default", &headers),
+            "unix\u{1f}default"
+        );
+        assert_eq!(
+            limit.key(&at("127.0.0.1"), "default", &headers),
+            "127.0.0.1/32\u{1f}default"
+        );
+
+        let buckets = Buckets::default();
+        let limits = [limit];
+        let start = Instant::now();
+
+        for _ in 0..3 {
+            let outcome = buckets.check(&limits, "default", &Peer::Unix, &headers, start);
+            assert!(matches!(outcome.verdict, Verdict::Allow));
+        }
+
+        let outcome = buckets.check(&limits, "default", &Peer::Unix, &headers, start);
+        assert!(matches!(outcome.verdict, Verdict::Reject { .. }));
+        let outcome = buckets.check(&limits, "default", &at("127.0.0.1"), &headers, start);
+        assert!(matches!(outcome.verdict, Verdict::Allow));
     }
 
     #[test]

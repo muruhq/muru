@@ -101,9 +101,18 @@ release, and a listener belongs to the node.
   expected it to cover a socket's peer no longer does; there are none
   outside Muru itself, where the detour's trust was changed.
 
-- Bad: for client classes, rate limits and `exempt_addresses`, every
-  untrusted Unix peer is the one address `127.0.0.1`, which a rule
-  written for loopback clients matches.
+- Good: client classes, rate limits and `exempt_addresses` follow
+  `trusted` (issue 1337). A client that is the untrusted peer of a Unix
+  socket is matched by `unix` in a class's `addresses` or a maintenance
+  window's `exempt_addresses` and by no address, range or other word,
+  and draws from a rate limit bucket of its own, so a rule written for
+  loopback clients does not take a socket's peers for them. As first
+  written, this record left those lists matching the placeholder
+  `127.0.0.1`.
+
+- Bad: what a list matches and what the application is told differ for
+  such a client: the application and the access log have `127.0.0.1`,
+  which `addresses = ['127.0.0.1']` does not match.
 
 - Bad: the resolved path, not the name as written, is what a front
   proxy's configuration needs, so every place that names a listener

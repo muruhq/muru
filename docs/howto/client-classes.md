@@ -40,8 +40,8 @@ addresses = ['203.0.113.0/24']
 | `user_agent` | the User-Agent contains one of the substrings, without regard to case |
 | `user_agent_regex` | the User-Agent matches one of the regular expressions |
 | `user_agent_list` | the User-Agent contains a substring from the file |
-| `addresses` | the client's address is one of these addresses or networks; `loopback` and `private` work too |
-| `address_list` | the client's address is in a network from the file |
+| `addresses` | the client's address is one of these addresses or networks; `loopback` and `private` work too, and `unix` is a client that connected on a [Unix socket listener](behind-a-proxy.md#a-proxy-on-a-unix-socket) |
+| `address_list` | the client's address is in a network from the file, whose entries are written as those of `addresses` are |
 | `ja4` | the JA4 fingerprint of the client's TLS ClientHello is one of these, or begins with one ending in `*` |
 | `ja4_list` | the JA4 fingerprint is one from the file, or begins with one ending in `*` |
 | `headers` | each named header is present and matches its regular expression |
@@ -54,6 +54,19 @@ one a [trusted proxy](behind-a-proxy.md) forwarded, so a CDN's verdict
 header, say `headers = { 'X-Bot-Score' = '^[0-2]?[0-9]$' }`, classifies
 what reaches you through it. Class names are lowercase letters, digits
 and hyphens, up to 63 characters.
+
+A client that connected on a [Unix socket
+listener](behind-a-proxy.md#a-proxy-on-a-unix-socket), with no trusted
+proxy's headers giving another client, has no address. `unix` in
+`addresses` or in an address list matches it and nothing else does:
+`loopback`, `127.0.0.1` and a range do not, though the application is
+told `127.0.0.1` for it. `unix:` with a colon is refused.
+
+```toml
+[[client_class]]
+name = 'socket'
+addresses = ['unix']
+```
 
 JA4 is FoxIO's fingerprint of how a client opens a TLS connection, such
 as `t13d1516h2_8daaf6152771_b186095e22b6`: it names the TLS library a
@@ -367,6 +380,11 @@ rate_limits = ['search']
 | `max_delay` | `1s` | the longest hold under `delay` |
 | `ipv4_prefix`, `ipv6_prefix` | 32, 64 | how much of an address makes the key, so that an IPv6 client's /64 shares one bucket |
 | `headers` | false | send the `RateLimit-Policy` and `RateLimit` fields with a 429 |
+
+Under the `address` key, the clients that connected on a [Unix socket
+listener](behind-a-proxy.md#a-proxy-on-a-unix-socket), with no trusted
+proxy's headers giving another client, share one bucket, which no
+client with an address draws from.
 
 A request draws from the host's limits, then the route's. A refusal is
 429 `rate_limited` with `Retry-After`, and a page configured for 429 or

@@ -16,7 +16,7 @@ use http::header::{HeaderName, USER_AGENT};
 use muru_proto::edge::v1 as pb;
 use regex::Regex;
 
-use crate::proxy::{Network, parse_network};
+use crate::proxy::{Network, Peer, parse_network};
 use crate::routing::cookie;
 
 /// The class of a request no rule matches.
@@ -145,19 +145,19 @@ impl Classifier {
     }
 
     /// The class of a request from `client` with `headers`, over a TLS
-    /// connection with the fingerprint `ja4` when it has one.
+    /// connection with the fingerprint `ja4` when it has one. The client
+    /// is an address, or the peer of a Unix socket listener, which only
+    /// `unix` in a rule's addresses matches (issue 1337).
     pub fn classify(
         &self,
-        client: IpAddr,
+        client: Peer,
         headers: &HeaderMap,
         ja4: Option<&str>,
         verifier: &Arc<Verifier>,
     ) -> Arc<str> {
-        let client = client.to_canonical();
-
         self.rules
             .iter()
-            .find(|rule| rule.matches(client, headers, ja4, verifier))
+            .find(|rule| rule.matches(&client, headers, ja4, verifier))
             .map_or_else(|| Arc::clone(&DEFAULT_CLASS), |rule| Arc::clone(&rule.name))
     }
 }
@@ -165,7 +165,7 @@ impl Classifier {
 impl Rule {
     fn matches(
         &self,
-        client: IpAddr,
+        client: &Peer,
         headers: &HeaderMap,
         ja4: Option<&str>,
         verifier: &Arc<Verifier>,
@@ -195,10 +195,7 @@ impl Rule {
         }
 
         if !self.addresses.is_empty()
-            && !self
-                .addresses
-                .iter()
-                .any(|network| network.contains(client))
+            && !self.addresses.iter().any(|network| network.admits(client))
         {
             return false;
         }
@@ -232,12 +229,20 @@ impl Rule {
 
         // Only a rule that matched on everything else asks for a lookup.
 
+        // A Unix socket's peer has no address to look up, so no name.
+
         if !self.verify_domains.is_empty() {
-            return verifier.confirmed(client).is_some_and(|name| {
-                self.verify_domains
-                    .iter()
-                    .any(|domain| name == *domain || name.ends_with(&format!(".{domain}")))
-            });
+            let Peer::Tcp(address) = client else {
+                return false;
+            };
+
+            return verifier
+                .confirmed(address.ip().to_canonical())
+                .is_some_and(|name| {
+                    self.verify_domains
+                        .iter()
+                        .any(|domain| name == *domain || name.ends_with(&format!(".{domain}")))
+                });
         }
 
         true
@@ -428,6 +433,11 @@ fn socket_v6(ip: Ipv6Addr) -> libc::sockaddr_in6 {
 mod tests {
     use super::*;
 
+    /// A client at an address.
+    fn at(address: &str) -> Peer {
+        Peer::Tcp(std::net::SocketAddr::new(address.parse().unwrap(), 0))
+    }
+
     fn classifier(classes: Vec<pb::ClientClass>) -> Classifier {
         Classifier::from_messages(&classes).unwrap()
     }
@@ -467,16 +477,16 @@ mod tests {
             },
         ]);
         let verifier = Verifier::new();
-        let outside: IpAddr = "198.51.100.7".parse().unwrap();
+        let outside = at("198.51.100.7");
 
-        let class = |client: IpAddr, pairs: &[(&str, &str)]| {
+        let class = |client: Peer, pairs: &[(&str, &str)]| {
             rules
                 .classify(client, &headers(pairs), None, &verifier)
                 .to_string()
         };
 
         assert_eq!(
-            class("203.0.113.9".parse().unwrap(), &[("user-agent", "gptbot")]),
+            class(at("203.0.113.9"), &[("user-agent", "gptbot")]),
             "partner"
         );
         assert_eq!(
@@ -515,7 +525,7 @@ mod tests {
             },
         ]);
         let verifier = Verifier::new();
-        let client: IpAddr = "198.51.100.7".parse().unwrap();
+        let client = at("198.51.100.7");
         let class = |ja4: Option<&str>| {
             rules
                 .classify(client, &HeaderMap::new(), ja4, &verifier)
@@ -535,6 +545,77 @@ mod tests {
             "default"
         );
         assert_eq!(class(None), "default");
+    }
+
+    #[test]
+    fn a_unix_sockets_peer_is_matched_by_unix_and_by_no_address() {
+        // Issue 1337: an untrusted Unix socket's peer is 127.0.0.1 to
+        // the application, and a rule for loopback clients is not for it.
+
+        let addressed = |name: &str, addresses: &[&str]| pb::ClientClass {
+            name: name.to_owned(),
+            addresses: addresses.iter().map(|entry| (*entry).to_owned()).collect(),
+            ..Default::default()
+        };
+        let rules = classifier(vec![
+            addressed(
+                "local",
+                &["loopback", "127.0.0.1", "127.0.0.0/8", "private"],
+            ),
+            addressed("everyone", &["0.0.0.0/0", "::/0"]),
+            addressed("socket", &["unix"]),
+        ]);
+        let verifier = Verifier::new();
+        let class = |client: Peer| {
+            rules
+                .classify(client, &HeaderMap::new(), None, &verifier)
+                .to_string()
+        };
+
+        assert_eq!(class(Peer::Unix), "socket");
+        assert_eq!(class(at("127.0.0.1")), "local");
+        assert_eq!(class(at("203.0.113.9")), "everyone");
+
+        // `unix` beside an address takes either, and is no TCP client.
+
+        let rules = classifier(vec![addressed("proxied", &["unix", "10.0.0.0/8"])]);
+        let class = |client: Peer| {
+            rules
+                .classify(client, &HeaderMap::new(), None, &verifier)
+                .to_string()
+        };
+
+        assert_eq!(class(Peer::Unix), "proxied");
+        assert_eq!(class(at("10.1.2.3")), "proxied");
+        assert_eq!(class(at("127.0.0.1")), "default");
+
+        // A rule that verifies by DNS has no address to look up.
+
+        let rules = classifier(vec![pb::ClientClass {
+            name: "verified".to_owned(),
+            addresses: vec!["unix".to_owned()],
+            verify_domains: vec!["localhost".to_owned()],
+            ..Default::default()
+        }]);
+
+        assert_eq!(
+            &*rules.classify(Peer::Unix, &HeaderMap::new(), None, &verifier),
+            "default"
+        );
+        assert!(verifier.cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unix_with_a_colon_is_refused_naming_the_word() {
+        let error = Classifier::from_messages(&[pb::ClientClass {
+            name: "socket".to_owned(),
+            addresses: vec!["unix:/run/app.sock".to_owned()],
+            ..Default::default()
+        }])
+        .unwrap_err();
+
+        assert!(error.starts_with("client_class socket: "), "{error}");
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
     }
 
     #[tokio::test]
@@ -557,7 +638,7 @@ mod tests {
         let request = headers(&[("user-agent", "Testbot/1.0")]);
 
         assert_eq!(
-            &*rules.classify(loopback, &request, None, &verifier),
+            &*rules.classify(at("127.0.0.1"), &request, None, &verifier),
             "claimed"
         );
 
@@ -573,7 +654,7 @@ mod tests {
         }
 
         assert_eq!(
-            &*rules.classify(loopback, &request, None, &verifier),
+            &*rules.classify(at("127.0.0.1"), &request, None, &verifier),
             "verified"
         );
 
@@ -584,7 +665,7 @@ mod tests {
             Some("crawl.example.org".to_owned()),
         );
         assert_eq!(
-            &*rules.classify("192.0.2.1".parse().unwrap(), &request, None, &verifier),
+            &*rules.classify(at("192.0.2.1"), &request, None, &verifier),
             "claimed"
         );
     }
