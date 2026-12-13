@@ -3512,8 +3512,17 @@ pub struct Listener {
     /// or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9,
     /// `.`, `_` and `-` not starting with a dot, is a socket in the
     /// directory `l` of the daemon's runtime directory. A Unix socket's
-    /// peers are `unix` in `trusted` and `h2c`.
+    /// peers are `unix` in `trusted` and `h2c`. Every listener has an
+    /// address or a `tunnel`, and not both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub address: String,
+    /// In place of an address, a named Cloudflare Tunnel (section
+    /// 13.18): the daemon runs the tunnel's agent and makes a Unix
+    /// socket for its requests, which the agent's user alone connects
+    /// to. Of the other keys a tunnel listener takes `limits` alone:
+    /// what it trusts of its agent is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<ListenerTunnel>,
     /// The user that owns a Unix socket, as a name or a number. Setting
     /// another user's needs a daemon running as root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3564,6 +3573,14 @@ impl Listener {
     /// path's length checked, by whoever knows the runtime directory.
     pub fn written(&self) -> Result<listen::Written, String> {
         let address = &self.address;
+
+        if address.is_empty() {
+            return Err(
+                "a listener has an address, as IP:PORT or unix: and a socket, or a tunnel table"
+                    .to_owned(),
+            );
+        }
+
         let written = listen::Written::parse(address)
             .map_err(|error| format!("listener address {address:?} {error}"))?;
 
@@ -3597,6 +3614,58 @@ impl Listener {
         }
 
         Ok(written)
+    }
+
+    /// What the listener is called in a message about its keys: its
+    /// address as written, or `tunnel` and its tunnel's name.
+    pub fn label(&self) -> String {
+        match &self.tunnel {
+            Some(tunnel) => format!("tunnel {}", tunnel.name()),
+            None => self.address.clone(),
+        }
+    }
+
+    /// The tunnel of a tunnel listener, checked with the keys that go
+    /// with one (section 13.18): it has no address, and none of the keys
+    /// of a socket's file, of TLS, of cleartext HTTP/2 or of trusted
+    /// proxies, since its socket, its one peer and what is trusted of
+    /// that peer are Muru's. None for a listener with an address.
+    pub fn tunnelled(&self) -> Result<Option<&ListenerTunnel>, String> {
+        let Some(tunnel) = &self.tunnel else {
+            return Ok(None);
+        };
+
+        let label = self.label();
+
+        if !self.address.is_empty() {
+            return Err(format!(
+                "listener {}: a listener has an address or a tunnel, and this one has both; \
+                 a tunnel's requests arrive on a socket Muru makes for it",
+                self.address
+            ));
+        }
+
+        let stated = [
+            ("owner", self.owner.is_some()),
+            ("group", self.group.is_some()),
+            ("mode", self.mode.is_some()),
+            ("tls", self.tls.on()),
+            ("h2c", self.h2c.is_some()),
+            ("proxy", self.proxy.is_some()),
+        ];
+
+        if let Some((key, _)) = stated.iter().find(|(_, stated)| *stated) {
+            return Err(format!(
+                "listener {label}: {key} is not for a tunnel listener, whose socket and whose \
+                 trust in its agent are Muru's; it takes limits alone"
+            ));
+        }
+
+        tunnel
+            .check()
+            .map_err(|error| format!("listener {label}: {error}"))?;
+
+        Ok(Some(tunnel))
     }
 
     /// The mode of a Unix socket listener's file: the one stated, which
@@ -9454,7 +9523,8 @@ words!(TunnelAccess { Link => "link", Open => "open" });
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelProvider {
-    /// Cloudflare's `cloudflared`, as a quick tunnel.
+    /// Cloudflare's `cloudflared`: a quick tunnel for a run, and a named
+    /// tunnel, given by its token, for the daemon and `muructl serve`.
     #[default]
     Cloudflared,
 }
@@ -9705,6 +9775,165 @@ impl RunTunnel {
         check_tunnel_args(&self.args).map_err(|error| format!("tunnel: args: {error}"))?;
 
         Ok(())
+    }
+}
+
+/// The name a tunnel listener has when its table gives none, and the
+/// name of `muructl serve`'s and a run's.
+pub const TUNNEL_NAME: &str = "tunnel";
+
+/// Check a tunnel listener's name: 1 to 24 lowercase letters, digits and
+/// hyphens, starting with a letter, as an instance's name is. It names
+/// the listener wherever a listener is named, and its socket, so it
+/// holds nothing an address or a path does.
+pub fn check_tunnel_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && name.len() <= 24
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|char| char.is_ascii_lowercase() || char.is_ascii_digit() || char == '-');
+
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "name {name:?} is not a tunnel's name: 1 to 24 lowercase letters, digits and \
+             hyphens, starting with a letter"
+        ))
+    }
+}
+
+/// Check what every tunnel table has of its agent: a command that is
+/// not empty, and no argument that is Muru's to set.
+fn check_tunnel_agent(command: Option<&str>, args: &[String]) -> Result<(), String> {
+    if command.is_some_and(|command| command.trim().is_empty()) {
+        return Err("command is empty".to_owned());
+    }
+
+    check_tunnel_args(args).map_err(|error| format!("args: {error}"))
+}
+
+/// The `tunnel` table of a `[[listener]]` in the daemon's file (section
+/// 13.18): a named Cloudflare Tunnel, whose agent the daemon runs and
+/// whose requests arrive on a Unix socket the daemon makes for it, in
+/// place of an address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListenerTunnel {
+    /// The agent that makes the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub provider: Option<TunnelProvider>,
+    /// The tunnel listener's name, 1 to 24 lowercase letters, digits and
+    /// hyphens starting with a letter, unique among the tunnel
+    /// listeners. It names the listener in the access log, metrics,
+    /// events and status, and its socket, `NAME.sock` in the directory
+    /// `t` of the daemon's runtime directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "tunnel"))]
+    pub name: Option<String>,
+    /// The tunnel's token, as a store declared in `[secrets.store]` and
+    /// a key in it. The agent is given it in its environment, never on
+    /// its command line.
+    pub token: SecretRef,
+    /// The agent's program: a name found on `PATH`, or an absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub command: Option<String>,
+    /// Further arguments for the agent, passed after Muru's own, such
+    /// as `["--protocol", "http2"]`. Each is a flag or the value of the
+    /// flag before it. A flag Muru sets itself or keeps unset is
+    /// refused: where the tunnel sends requests, its configuration
+    /// file, its identity, its metrics address, its grace period and
+    /// its updates are Muru's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+impl ListenerTunnel {
+    /// The listener's name: the one given, else `tunnel`.
+    pub fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or(TUNNEL_NAME)
+    }
+
+    /// Check the values: the name is a tunnel's, the token names a store
+    /// and a key, the command is not empty, and no argument is one Muru
+    /// refuses.
+    pub fn check(&self) -> Result<(), String> {
+        check_tunnel_name(self.name())?;
+
+        if self.token.store.is_empty() || self.token.key.is_empty() {
+            return Err("token names a store and a key in it, neither empty".to_owned());
+        }
+
+        check_tunnel_agent(self.command.as_deref(), &self.args)
+    }
+}
+
+/// The `[serve.tunnel]` table of the serve file and muru.serve.toml
+/// (section 13.18): a named Cloudflare Tunnel whose agent `muructl
+/// serve` runs beside the application, each replica its own on the same
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServeTunnel {
+    /// The agent that makes the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub provider: Option<TunnelProvider>,
+    /// The tunnel's token: `{ env = "NAME" }`, the variable the
+    /// platform gives it in, or `{ file = "PATH" }`, the file it is
+    /// mounted as. The agent is given it in its environment, never on
+    /// its command line.
+    pub token: SecretBinding,
+    /// The agent's program: a name found on `PATH`, or a path, a
+    /// relative one taken from the working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "cloudflared"))]
+    pub command: Option<String>,
+    /// Further arguments for the agent, passed after Muru's own, such
+    /// as `["--protocol", "http2"]`. Each is a flag or the value of the
+    /// flag before it, and a flag Muru sets itself or keeps unset is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Whether the container needs the tunnel: `/readyz` then waits for
+    /// it, and an agent that keeps exiting ends the process so the
+    /// container is replaced. With `false` the tunnel runs beside the
+    /// listen address without holding readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = true))]
+    pub required: Option<bool>,
+}
+
+impl ServeTunnel {
+    /// Whether the container needs the tunnel, which it does unless the
+    /// table says otherwise.
+    pub fn required(&self) -> bool {
+        self.required.unwrap_or(true)
+    }
+
+    /// Check the values: the token is bound to a variable or a file and
+    /// to one of them, the command is not empty, and no argument is one
+    /// Muru refuses.
+    pub fn check(&self) -> Result<(), String> {
+        match (&self.token.env, &self.token.file) {
+            (Some(variable), None) if valid_env_name(variable) => {}
+            (Some(variable), None) => {
+                return Err(format!("token: env = {variable:?} is not a variable name"));
+            }
+            (None, Some(file)) if !file.is_empty() => {}
+            _ => {
+                return Err(
+                    "token is bound to a variable, { env = \"NAME\" }, or to a file, \
+                     { file = \"PATH\" }, and to one of them"
+                        .to_owned(),
+                );
+            }
+        }
+
+        check_tunnel_agent(self.command.as_deref(), &self.args)
     }
 }
 
@@ -12244,6 +12473,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let mut document = Document {
             listener: vec![Listener {
                 address: "127.0.0.1:8080".to_owned(),
+                tunnel: None,
                 owner: None,
                 group: None,
                 mode: None,
@@ -12820,6 +13050,77 @@ traffic = { classes = { ai-crawler = 'r1' } }"
             check(&["--loglevel", "info"])
                 .unwrap_err()
                 .ends_with("write --loglevel=info")
+        );
+    }
+
+    // Section 13.18: a listener's tunnel table.
+
+    #[test]
+    fn a_listener_s_tunnel_table_is_checked_with_the_keys_that_go_with_it() {
+        let listener = |text: &str| toml::from_str::<Listener>(text).unwrap();
+        let token = "token = { store = 'node', key = 'cf' }";
+
+        let named = listener(&format!(
+            "[tunnel]\nname = 'office'\n{token}\nargs = ['--protocol', 'http2']\n"
+        ));
+        let tunnel = named.tunnelled().unwrap().unwrap();
+        assert_eq!(tunnel.name(), "office");
+        assert_eq!(named.label(), "tunnel office");
+
+        let plain = listener(&format!("tunnel = {{ {token} }}\n"));
+        assert_eq!(plain.tunnelled().unwrap().unwrap().name(), TUNNEL_NAME);
+        assert_eq!(
+            listener("address = '0.0.0.0:80'\n").tunnelled().unwrap(),
+            None
+        );
+
+        // A tunnel listener round-trips with no address written.
+
+        let written = toml::to_string(&plain).unwrap();
+        assert!(!written.contains("address"), "{written}");
+        assert_eq!(listener(&written), plain);
+
+        let refused = |text: &str| listener(text).tunnelled().unwrap_err();
+
+        assert!(
+            refused(&format!("address = '0.0.0.0:80'\ntunnel = {{ {token} }}\n"))
+                .contains("has an address or a tunnel")
+        );
+        assert!(
+            refused(&format!("tls = true\ntunnel = {{ {token} }}\n"))
+                .contains("tls is not for a tunnel listener")
+        );
+        assert!(
+            refused(&format!("tunnel = {{ name = 'Office', {token} }}\n"))
+                .contains("is not a tunnel's name")
+        );
+        assert!(
+            refused("tunnel = { token = { store = '', key = 'cf' } }\n")
+                .contains("token names a store and a key")
+        );
+        assert!(
+            refused(&format!("tunnel = {{ {token}, command = ' ' }}\n"))
+                .contains("command is empty")
+        );
+        assert!(
+            refused(&format!(
+                "tunnel = {{ {token}, args = ['--url=http://x'] }}\n"
+            ))
+            .contains("sets --url, which is Muru's to set")
+        );
+
+        // A token is required, and the table is strict.
+
+        assert!(toml::from_str::<Listener>("tunnel = {}\n").is_err());
+        assert!(
+            toml::from_str::<Listener>(&format!("tunnel = {{ {token}, access = 'open' }}\n"))
+                .is_err()
+        );
+        assert!(
+            listener("")
+                .written()
+                .unwrap_err()
+                .contains("or a tunnel table")
         );
     }
 

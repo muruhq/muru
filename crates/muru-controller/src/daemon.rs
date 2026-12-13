@@ -1134,6 +1134,9 @@ struct ListenerRecord {
     /// The listener's name: `IP:PORT`, or `unix:` and its path.
     address: String,
     tls: bool,
+    /// The name of the tunnel whose listener it is (section 13.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tunnel: Option<String>,
 }
 
 /// What a previous daemon left behind about a release's host, in the
@@ -2730,6 +2733,7 @@ fn bind_listener(
     address: &Address,
     tls: bool,
     sockets: &[crate::listen::SocketFile],
+    tunnels: &[crate::settings::TunnelSetting],
     service: Option<crate::host::Identity>,
 ) -> Result<crate::edges::Listener, String> {
     let socket = match address {
@@ -2747,8 +2751,23 @@ fn bind_listener(
     };
 
     socket
-        .map(|socket| crate::edges::Listener { socket, tls })
+        .map(|socket| crate::edges::Listener {
+            socket,
+            tls,
+            tunnel: tunnel_at(tunnels, address).map(|tunnel| tunnel.name.clone()),
+        })
         .map_err(|error| format!("cannot listen on {address}: {error}"))
+}
+
+/// The tunnel whose listener is at `address`, when it is one's (section
+/// 13.18).
+fn tunnel_at<'a>(
+    tunnels: &'a [crate::settings::TunnelSetting],
+    address: &Address,
+) -> Option<&'a crate::settings::TunnelSetting> {
+    tunnels
+        .iter()
+        .find(|tunnel| address.unix() == Some(tunnel.socket.as_path()))
 }
 
 /// Run the daemon until it is told to stop: bind the edge, serve the admin
@@ -2848,10 +2867,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let service = service_identity(settings.service_user.as_deref())?;
 
     // Section 13.8: the directories of the listeners' sockets, `l` for
-    // those the file names with a bare name and `t` for a tunnel's,
-    // made before anything binds in them. A socket in either that the
-    // configuration no longer names is what an earlier daemon left, and
-    // is removed, as the hosts' directories no running release owns are.
+    // those the file names with a bare name and `t` for the tunnel
+    // listeners', made before anything binds in them. A socket in
+    // either that the configuration no longer names is what an earlier
+    // daemon left, and is removed, as the hosts' directories no running
+    // release owns are.
 
     crate::listen::prepare_directories(&locations.run.path, service)
         .with_context(|| "preparing the directories of the listeners' sockets")?;
@@ -2862,11 +2882,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .map(|file| file.path.clone())
         .collect();
 
-    for (directory, keep) in [
-        (crate::listen::LISTENERS_DIR, named.as_slice()),
-        (crate::listen::TUNNELS_DIR, &[]),
-    ] {
-        for removed in crate::listen::sweep(&locations.run.path.join(directory), keep) {
+    for directory in [crate::listen::LISTENERS_DIR, crate::listen::TUNNELS_DIR] {
+        for removed in crate::listen::sweep(&locations.run.path.join(directory), &named) {
             tracing::info!(
                 socket = %removed.display(),
                 "removed a listener's socket the configuration no longer names"
@@ -2933,7 +2950,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             record
                 .listeners
                 .iter()
-                .filter_map(|listener| Some((listener.address.parse().ok()?, listener.tls)))
+                .filter_map(|listener| {
+                    Some(crate::edges::Known {
+                        address: listener.address.parse().ok()?,
+                        tls: listener.tls,
+                        tunnel: listener.tunnel.clone(),
+                    })
+                })
                 .collect(),
             edge_log.clone(),
             config.access_log.clone(),
@@ -2951,6 +2974,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let booted = adopted.is_none();
     let wanted_listeners = settings.listeners.clone();
     let wanted_sockets = settings.listener_sockets.clone();
+    let wanted_tunnels = settings.tunnels.clone();
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
@@ -3024,8 +3048,14 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
             for (address, tls) in &settings.listeners {
                 listeners.push(
-                    bind_listener(address, *tls, &settings.listener_sockets, service)
-                        .map_err(anyhow::Error::msg)?,
+                    bind_listener(
+                        address,
+                        *tls,
+                        &settings.listener_sockets,
+                        &settings.tunnels,
+                        service,
+                    )
+                    .map_err(anyhow::Error::msg)?,
                 );
             }
 
@@ -3452,7 +3482,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         None
     } else {
         daemon
-            .bind_listeners(&wanted_listeners, &wanted_sockets)
+            .bind_listeners(&wanted_listeners, &wanted_sockets, &wanted_tunnels)
             .map_err(anyhow::Error::msg)?
     };
 
@@ -4337,6 +4367,7 @@ fn write_edge_record(locations: &Locations, edge: &EdgeProcess) {
                 .map(|(address, tls)| ListenerRecord {
                     address: address.to_string(),
                     tls: *tls,
+                    tunnel: edge.tunnel_on(address).map(str::to_owned),
                 })
                 .collect(),
         },
@@ -5420,7 +5451,11 @@ impl Daemon {
             &self.certs,
             self.locations.mode == crate::locations::Mode::System,
         )?;
-        let listeners = self.bind_listeners(&settings.listeners, &settings.listener_sockets)?;
+        let listeners = self.bind_listeners(
+            &settings.listeners,
+            &settings.listener_sockets,
+            &settings.tunnels,
+        )?;
         let mut report = crate::reload::Report::new(&path);
 
         // Issue 894: what is read only at start and now differs from what
@@ -6030,6 +6065,7 @@ impl Daemon {
         &self,
         wanted: &[(Address, bool)],
         sockets: &[crate::listen::SocketFile],
+        tunnels: &[crate::settings::TunnelSetting],
     ) -> Result<Option<(Vec<crate::edges::Listener>, String)>, String> {
         let current = self.edge.listeners();
 
@@ -6063,8 +6099,12 @@ impl Daemon {
 
         for (address, tls) in wanted {
             let listener = match self.edge.socket_on(address) {
-                Some(socket) => Ok(crate::edges::Listener { socket, tls: *tls }),
-                None => bind_listener(address, *tls, sockets, self.service),
+                Some(socket) => Ok(crate::edges::Listener {
+                    socket,
+                    tls: *tls,
+                    tunnel: tunnel_at(tunnels, address).map(|tunnel| tunnel.name.clone()),
+                }),
+                None => bind_listener(address, *tls, sockets, tunnels, self.service),
             };
 
             // A reload that fails applies nothing, so the sockets it

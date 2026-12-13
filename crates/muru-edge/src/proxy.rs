@@ -316,14 +316,15 @@ impl Trust {
         }
     }
 
-    /// What the listener of a run's tunnel trusts (section 13.17): its
-    /// one peer, the tunnel's agent on loopback, as a proxy, for the
-    /// client's address in CF-Connecting-IP, else X-Forwarded-For, and
-    /// the scheme. The host is the request's own, which the agent sends
-    /// as the public name.
+    /// What a tunnel's listener trusts (sections 13.17 and 13.18): its
+    /// one peer, the tunnel's agent, on loopback for a run's and on a
+    /// Unix socket for a named tunnel's, as a proxy, for the client's
+    /// address in CF-Connecting-IP, else X-Forwarded-For, and the
+    /// scheme. The host is the request's own, which the agent sends as
+    /// the public name.
     pub fn tunnel() -> Self {
         Self {
-            networks: vec![Network::Loopback],
+            networks: vec![Network::Loopback, Network::Unix],
             headers: ["cf-connecting-ip", "x-forwarded-for", "x-forwarded-proto"]
                 .map(str::to_owned)
                 .to_vec(),

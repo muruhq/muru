@@ -1961,10 +1961,10 @@ fn text_line(record: &Record) -> String {
         let _ = write!(line, " class={}", record.client_class);
     }
 
-    // A request that came through a run's tunnel is marked with the
-    // address its visitor had (section 13.17).
+    // A request that came through a tunnel is marked with the address
+    // its visitor had (sections 13.17 and 13.18).
 
-    if record.listener == crate::tunnel::LISTENER {
+    if crate::tunnel::names(&record.listener) {
         let _ = write!(line, " tunnel={}", record.client);
     }
 
@@ -1987,7 +1987,7 @@ fn text_line(record: &Record) -> String {
 /// The structured form, one JSON object per line. `listener` is the
 /// name of the listener the request arrived on (issue 1338): its
 /// address, `unix:` and the socket's path for a Unix socket listener,
-/// or `tunnel` for the listener of a run's tunnel.
+/// or a tunnel listener's name, `tunnel` for a run's.
 pub fn json_line(record: &Record) -> String {
     let (date, hours, minutes, seconds, millis) = civil(record.started);
     let mut line = String::with_capacity(320);

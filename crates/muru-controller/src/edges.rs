@@ -30,6 +30,20 @@ pub struct Listener {
     pub socket: muru_edge::Socket,
     /// Whether the edge terminates TLS on it.
     pub tls: bool,
+    /// The name of the tunnel whose listener it is (section 13.18).
+    pub tunnel: Option<String>,
+}
+
+/// A listener an edge left running was given, as its record has it:
+/// what the descriptors it hands back are matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// What names the listener.
+    pub address: Address,
+    /// Whether it carries TLS.
+    pub tls: bool,
+    /// The name of the tunnel whose listener it is.
+    pub tunnel: Option<String>,
 }
 
 impl Listener {
@@ -131,10 +145,11 @@ impl EdgeProcess {
     /// Take over an edge a previous daemon started: it must answer on its
     /// control socket and hand its listeners back, so this daemon can
     /// respawn it later. `known` is the listeners the edge was given,
-    /// each with whether it carries TLS: what comes back is descriptors
-    /// alone, each told apart by the address it is bound to, so the
-    /// order they come in and a mix of TCP and Unix sockets are never
-    /// misread (section 13.4). Its snapshot is replaced by the caller.
+    /// each with whether it carries TLS and whether it is a tunnel's:
+    /// what comes back is descriptors alone, each told apart by the
+    /// address it is bound to, so the order they come in and a mix of
+    /// TCP and Unix sockets are never misread (section 13.4). Its
+    /// snapshot is replaced by the caller.
     #[allow(clippy::too_many_arguments)] // one call site, every argument a distinct location
     pub async fn adopt(
         pid: u32,
@@ -142,7 +157,7 @@ impl EdgeProcess {
         control: PathBuf,
         listener_socket: PathBuf,
         generation: u32,
-        known: Vec<(Address, bool)>,
+        known: Vec<Known>,
         log: PathBuf,
         access_log: Option<PathBuf>,
         spool: PathBuf,
@@ -173,10 +188,14 @@ impl EdgeProcess {
         while let Ok(fd) = crate::fdpass::recv_fd(&socket) {
             let socket = muru_edge::Socket::from(fd);
             let address = socket.address().ok();
-            let tls = known
+            let known = known
                 .iter()
-                .any(|(known, tls)| *tls && Some(known) == address.as_ref());
-            listeners.push(Listener { socket, tls });
+                .find(|known| Some(&known.address) == address.as_ref());
+            listeners.push(Listener {
+                socket,
+                tls: known.is_some_and(|known| known.tls),
+                tunnel: known.and_then(|known| known.tunnel.clone()),
+            });
         }
 
         anyhow::ensure!(!listeners.is_empty(), "the edge handed no listener back");
@@ -217,6 +236,16 @@ impl EdgeProcess {
             .iter()
             .filter_map(|listener| Some((listener.address()?, listener.tls)))
             .collect()
+    }
+
+    /// The name of the tunnel whose listener is at `address`, when the
+    /// edge serves it as one.
+    pub fn tunnel_on(&self, address: &Address) -> Option<&str> {
+        self.spec
+            .listeners
+            .iter()
+            .find(|listener| listener.address().as_ref() == Some(address))
+            .and_then(|listener| listener.tunnel.as_deref())
     }
 
     /// A copy of the listening socket of a listener the edge serves,
@@ -670,11 +699,13 @@ fn start(spec: &EdgeSpec, worker_sockets: &[String]) -> anyhow::Result<Child> {
 
     for (index, listener) in spec.listeners.iter().enumerate() {
         let fd = LISTENER_FD + index as i32;
-        command.arg("--listener").arg(if listener.tls {
-            format!("{fd}:tls")
-        } else {
-            fd.to_string()
-        });
+        command
+            .arg("--listener")
+            .arg(match (&listener.tunnel, listener.tls) {
+                (Some(name), _) => format!("{fd}:tunnel={name}"),
+                (None, true) => format!("{fd}:tls"),
+                (None, false) => fd.to_string(),
+            });
     }
 
     command

@@ -27,9 +27,11 @@ pub enum EdgeCommand {
 #[derive(Args)]
 pub struct EdgeRunArgs {
     /// A bound, listening socket as its file descriptor, with :tls when
-    /// the edge terminates TLS on it. The first is the main listener.
-    #[arg(long = "listener", value_name = "FD[:tls]", required = true, value_parser = parse_listener)]
-    listeners: Vec<(i32, bool)>,
+    /// the edge terminates TLS on it, or :tunnel=NAME when it is the
+    /// listener of the tunnel with that name. The first is the main
+    /// listener.
+    #[arg(long = "listener", value_name = "FD[:tls|:tunnel=NAME]", required = true, value_parser = parse_listener)]
+    listeners: Vec<HandedListener>,
 
     /// The Unix socket to serve the control protocol on.
     #[arg(long, value_name = "PATH")]
@@ -69,19 +71,31 @@ pub struct EdgeRunArgs {
     scope: String,
 }
 
-/// Parse FD or FD:tls.
-fn parse_listener(text: &str) -> Result<(i32, bool), String> {
-    let (fd, tls) = match text.split_once(':') {
-        Some((fd, "tls")) => (fd, true),
-        Some((_, other)) => return Err(format!("{other:?} is not tls")),
-        None => (text, false),
+/// A listener as the daemon hands it over: its descriptor, whether it
+/// carries TLS, and the tunnel's name when it is a tunnel's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandedListener {
+    fd: i32,
+    tls: bool,
+    tunnel: Option<String>,
+}
+
+/// Parse FD, FD:tls or FD:tunnel=NAME.
+fn parse_listener(text: &str) -> Result<HandedListener, String> {
+    let (fd, tls, tunnel) = match text.split_once(':') {
+        Some((fd, "tls")) => (fd, true, None),
+        Some((fd, kind)) => match kind.strip_prefix("tunnel=") {
+            Some(name) if muru_edge::tunnel::names(name) => (fd, false, Some(name.to_owned())),
+            _ => return Err(format!("{kind:?} is not tls or tunnel=NAME")),
+        },
+        None => (text, false, None),
     };
 
     let fd: i32 = fd
         .parse()
         .map_err(|_| format!("{text:?} is not a file descriptor number"))?;
 
-    Ok((fd, tls))
+    Ok(HandedListener { fd, tls, tunnel })
 }
 
 /// Run the edge until the daemon tells it to stop or a listener fails.
@@ -96,11 +110,13 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
 
     let mut inherited = Vec::new();
 
-    for (fd, tls) in &args.listeners {
+    for handed in &args.listeners {
+        let fd = handed.fd;
+
         // SAFETY: the daemon passed this descriptor for the edge to own,
         // and nothing else in this process refers to it.
 
-        let listener = unsafe { std::os::fd::OwnedFd::from_raw_fd(*fd) };
+        let listener = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
 
         // A TCP listener or a Unix socket, told apart by the address the
         // descriptor is bound to (section 4.2).
@@ -111,7 +127,8 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
             .with_context(|| format!("the inherited listener {fd} has no address"))?;
         inherited.push(muru_edge::Inherited {
             listener,
-            tls: *tls,
+            tls: handed.tls,
+            tunnel: handed.tunnel.clone(),
         });
     }
 
@@ -772,5 +789,32 @@ impl EdgeControl for Control {
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
             receiver,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Section 13.18: a tunnel's listener is handed over with its name.
+
+    #[test]
+    fn a_listener_is_handed_over_plain_with_tls_or_as_a_tunnel_s() {
+        let handed = |fd, tls, tunnel: Option<&str>| HandedListener {
+            fd,
+            tls,
+            tunnel: tunnel.map(str::to_owned),
+        };
+
+        assert_eq!(parse_listener("3"), Ok(handed(3, false, None)));
+        assert_eq!(parse_listener("4:tls"), Ok(handed(4, true, None)));
+        assert_eq!(
+            parse_listener("5:tunnel=office"),
+            Ok(handed(5, false, Some("office")))
+        );
+
+        for refused in ["x", "3:plain", "3:tunnel=", "3:tunnel=unix:/a", "tls"] {
+            assert!(parse_listener(refused).is_err(), "{refused}");
+        }
     }
 }

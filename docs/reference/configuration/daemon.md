@@ -223,7 +223,7 @@ A listener, one of the `[[listener]]` entries, in the daemon's own file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `address` | string | required | The address, as IP:PORT, or a Unix socket as `unix:/absolute/path` or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9, `.`, `_` and `-` not starting with a dot, is a socket in the directory `l` of the daemon's runtime directory. A Unix socket's peers are `unix` in `trusted` and `h2c`. |
+| `address` | string |  | The address, as IP:PORT, or a Unix socket as `unix:/absolute/path` or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9, `.`, `_` and `-` not starting with a dot, is a socket in the directory `l` of the daemon's runtime directory. A Unix socket's peers are `unix` in `trusted` and `h2c`. Every listener has an address or a `tunnel`, and not both. |
 | `group` | string | the owner's group | The group of a Unix socket, as a name or a number: the group a front proxy's user is in, to let it connect. A daemon that is not root can set a group it belongs to. |
 | `h2c` | array of strings | every client | On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback, private or, for the peers of a Unix socket, unix; every client when omitted, none when empty. The others are served HTTP/1.1. |
 | `limits` | table, {ref}`[listener.limits] <config-daemon-listener-limits>` |  | The listener's own limits on its connections and on reading a request's head, each replacing the `[limits]` value for the connections it accepts. |
@@ -231,6 +231,7 @@ A listener, one of the `[[listener]]` entries, in the daemon's own file.
 | `owner` | string | the service user, or the daemon's own user when it is not root | The user that owns a Unix socket, as a name or a number. Setting another user's needs a daemon running as root. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing. |
 | `tls` | boolean or string or table, {ref}`[listener.tls] <config-daemon-listener-tls>` | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `"certs:NAME"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims. |
+| `tunnel` | table, {ref}`[listener.tunnel] <config-daemon-listener-tunnel>` |  | In place of an address, a named Cloudflare Tunnel: the daemon runs the tunnel's agent and makes a Unix socket for its requests, which the agent's user alone connects to. Of the other keys a tunnel listener takes `limits` alone: what it trusts of its agent is fixed. |
 
 (config-daemon-listener-limits)=
 ## `[listener.limits]`
@@ -258,6 +259,29 @@ A certificate chain and private key, as PEM files.
 | --- | --- | --- | --- |
 | `certificate` | string | required | The certificate chain, leaf first. A relative path is taken from the file's directory. |
 | `key` | string | required | The private key. A relative path is taken from the file's directory. |
+
+(config-daemon-listener-tunnel)=
+## `[listener.tunnel]`
+
+The `tunnel` table of a `[[listener]]` in the daemon's file: a named Cloudflare Tunnel, whose agent the daemon runs and whose requests arrive on a Unix socket the daemon makes for it, in place of an address.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or an absolute path. |
+| `name` | string | `"tunnel"` | The tunnel listener's name, 1 to 24 lowercase letters, digits and hyphens starting with a letter, unique among the tunnel listeners. It names the listener in the access log, metrics, events and status, and its socket, `NAME.sock` in the directory `t` of the daemon's runtime directory. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
+| `token` | table, {ref}`[listener.tunnel.token] <config-daemon-listener-tunnel-token>` | required | The tunnel's token, as a store declared in `[secrets.store]` and a key in it. The agent is given it in its environment, never on its command line. |
+
+(config-daemon-listener-tunnel-token)=
+## `[listener.tunnel.token]`
+
+Which secret: a store declared in the daemon's file, and a key in it.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | string | required | The key within the store. |
+| `store` | string | required | The store's name. |
 
 (config-daemon-logging)=
 ## `[logging]`

@@ -12,6 +12,29 @@ use std::time::Duration;
 use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 
+/// A tunnel listener's tunnel (section 13.18): what its agent is
+/// started with, and where its requests arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelSetting {
+    /// The listener's name.
+    pub name: String,
+    /// The socket the daemon makes for the agent's requests, `NAME.sock`
+    /// in the directory `t` of the runtime directory.
+    pub socket: PathBuf,
+    /// The agent that makes the tunnel.
+    pub provider: muru_config::TunnelProvider,
+    /// The tunnel's token, as a store and a key in it.
+    pub token: muru_config::SecretRef,
+    /// The agent's program; `cloudflared` on `PATH` when none.
+    pub command: Option<String>,
+    /// Arguments passed to the agent after Muru's own.
+    pub args: Vec<String>,
+}
+
+/// The mode of a tunnel listener's socket: its owner connects, the
+/// service user the agent runs as, and no one else.
+pub const TUNNEL_SOCKET_MODE: u32 = 0o600;
+
 /// Settings a command line gives in place of the file's: `muructl daemon
 /// run --listen`, `--metrics`, `--dashboard` and `--user`. They hold
 /// across reloads, so a daemon started on `--listen` keeps that listener
@@ -39,6 +62,9 @@ pub struct NodeSettings {
     /// The files of the Unix socket listeners among them, each with the
     /// owner, group and mode its file is given.
     pub listener_sockets: Vec<crate::listen::SocketFile>,
+    /// Section 13.18: the tunnels of the listeners that are tunnels',
+    /// each with the socket the daemon makes for it.
+    pub tunnels: Vec<TunnelSetting>,
     /// The `[limits]` table with the defaults for the rest (section 4.6).
     pub limits: muru_edge::Limits,
     /// Which of the caps on what an application may ask for a request
@@ -267,6 +293,11 @@ impl NodeSettings {
             None => listeners_from(document, &resolved),
         };
 
+        let tunnels = match overrides.listen {
+            Some(_) => Vec::new(),
+            None => tunnels_from(document, &resolved),
+        };
+
         let proxy = document.proxy.as_ref().map(crate::daemon::proxy_message);
 
         // A [proxy] table the edge would refuse is refused here.
@@ -339,9 +370,22 @@ impl NodeSettings {
             .transpose()
             .map_err(|error| format!("[overlay_webhook]: {error}"))?;
 
+        // Section 13.18: a tunnel's token is in a store the file
+        // declares, known here and not when its agent first starts.
+
+        for tunnel in &tunnels {
+            if !secrets.iter().any(|store| store.name == tunnel.token.store) {
+                return Err(format!(
+                    "listener tunnel {}: token store = {:?} names no store of [secrets.store]",
+                    tunnel.name, tunnel.token.store
+                ));
+            }
+        }
+
         Ok(Self {
             listeners,
             listener_sockets,
+            tunnels,
             limits: limits_from(document)?,
             caps_stated: crate::caps::node_stated(document.limits.as_ref()),
             h2c: h2c_from(document, &resolved)?,
@@ -488,9 +532,11 @@ pub const DEFAULT_LISTENER: &str = "127.0.0.1:9080";
 /// The address of each `[[listener]]` of the file, in order, as it is
 /// named once resolved (section 4.2): a Unix socket by its absolute
 /// path, a bare name being a socket in the directory `l` of the runtime
-/// directory. The keys that go with a listener's kind are checked, and
-/// the length of a socket's path, which a bind would refuse with an
-/// error that says nothing of it.
+/// directory, and a tunnel listener by the socket Muru makes for it,
+/// `NAME.sock` in the directory `t` (section 13.18). The keys that go
+/// with a listener's kind are checked, and the length of a socket's
+/// path, which a bind would refuse with an error that says nothing of
+/// it.
 pub fn resolved_listeners(
     document: &muru_config::Document,
     run_dir: &Path,
@@ -499,6 +545,32 @@ pub fn resolved_listeners(
     let mut resolved: Vec<Address> = Vec::new();
 
     for listener in &document.listener {
+        if let Some(tunnel) = listener.tunnelled()? {
+            let address = Address::Unix(tunnel_socket(run_dir, tunnel.name()));
+
+            if let Some(path) = address.unix() {
+                muru_config::listen::check_path_length(path).map_err(|error| {
+                    format!(
+                        "listener {}: {error}; give a shorter run directory with --run-dir or \
+                         MURU_RUN_DIR",
+                        listener.label()
+                    )
+                })?;
+            }
+
+            if resolved.contains(&address) {
+                return Err(format!(
+                    "listener {}: the name is given twice: each tunnel listener has a name of \
+                     its own, and one without a name is called {}",
+                    listener.label(),
+                    muru_config::TUNNEL_NAME
+                ));
+            }
+
+            resolved.push(address);
+            continue;
+        }
+
         let address = listener.written()?.resolve(&directory);
 
         if let Some(path) = address.unix() {
@@ -509,6 +581,18 @@ pub fn resolved_listeners(
                     listener.address
                 )
             })?;
+
+            // Section 13.8: the directory of the tunnels' sockets is
+            // Muru's own, so no listener's path is in it.
+
+            if path.parent() == Some(run_dir.join(crate::listen::TUNNELS_DIR).as_path()) {
+                return Err(format!(
+                    "listener address {:?} is in the directory Muru keeps the sockets of \
+                     tunnel listeners in; give another path, or a tunnel table in place of \
+                     the address",
+                    listener.address
+                ));
+            }
         }
 
         if resolved.contains(&address) {
@@ -540,11 +624,19 @@ fn listeners_from(
 
     for (listener, address) in document.listener.iter().zip(resolved) {
         if let Some(path) = address.unix() {
+            // Section 13.18: a tunnel's socket is its agent's alone to
+            // connect to, the service user's.
+
+            let mode = match &listener.tunnel {
+                Some(_) => TUNNEL_SOCKET_MODE,
+                None => listener.socket_mode(),
+            };
+
             sockets.push(crate::listen::SocketFile {
                 path: path.to_path_buf(),
                 owner: listener.owner.clone(),
                 group: listener.group.clone(),
-                mode: listener.socket_mode(),
+                mode,
                 group_of_directory: false,
             });
         }
@@ -553,6 +645,35 @@ fn listeners_from(
     }
 
     (listeners, sockets)
+}
+
+/// The socket of the tunnel listener called `name`, under a runtime
+/// directory (section 13.18).
+pub fn tunnel_socket(run_dir: &Path, name: &str) -> PathBuf {
+    run_dir
+        .join(crate::listen::TUNNELS_DIR)
+        .join(format!("{name}.sock"))
+}
+
+/// The tunnels of the file's tunnel listeners, each with its socket.
+fn tunnels_from(document: &muru_config::Document, resolved: &[Address]) -> Vec<TunnelSetting> {
+    document
+        .listener
+        .iter()
+        .zip(resolved)
+        .filter_map(|(listener, address)| {
+            let tunnel = listener.tunnel.as_ref()?;
+
+            Some(TunnelSetting {
+                name: tunnel.name().to_owned(),
+                socket: address.unix()?.to_path_buf(),
+                provider: tunnel.provider.unwrap_or_default(),
+                token: tunnel.token.clone(),
+                command: tunnel.command.clone(),
+                args: tunnel.args.clone(),
+            })
+        })
+        .collect()
 }
 
 /// The metrics address: the override, else the [metrics] table's listen
@@ -881,7 +1002,7 @@ fn listener_limits_from(
             continue;
         };
 
-        let address = &listener.address;
+        let address = listener.label();
         let label = |key: &str| format!("listener {address}: limits.{key}");
         let mut limits = muru_edge::ListenerLimits::default();
 
@@ -1659,6 +1780,145 @@ mod tests {
             "[[listener]]\naddress = 'unix:http.sock'\n[listener.proxy]\ntrusted = ['unix:']\n",
         );
         assert!(error.contains("write \"unix\", with no colon"), "{error}");
+    }
+
+    #[test]
+    fn a_tunnel_listener_is_a_socket_muru_makes_named_by_its_tunnel() {
+        // Section 13.18: a listener with a tunnel table has no address;
+        // its socket is NAME.sock in the directory `t`, its agent's
+        // alone to connect to, and its limits are keyed by that socket.
+
+        const STORE: &str = "[secrets.store.node]\nkind = 'file'\n";
+
+        let read = settings(&format!(
+            "[[listener]]\naddress = '127.0.0.1:9080'\n\
+             [[listener]]\ntunnel = {{ token = {{ store = 'node', key = 'cf' }} }}\n\
+             [listener.limits]\nkeep_alive_timeout_proxy = '150s'\n\
+             [[listener]]\n\
+             [listener.tunnel]\nname = 'office'\ncommand = '/opt/bin/cloudflared'\n\
+             args = ['--protocol', 'http2']\ntoken = {{ store = 'node', key = 'office' }}\n\
+             {STORE}"
+        ))
+        .unwrap();
+
+        let socket = PathBuf::from("/run/muru/t/tunnel.sock");
+        assert_eq!(read.listeners[1], (Address::Unix(socket.clone()), false));
+        assert_eq!(
+            read.listener_sockets,
+            [
+                crate::listen::SocketFile {
+                    mode: 0o600,
+                    ..crate::listen::SocketFile::at(socket.clone())
+                },
+                crate::listen::SocketFile {
+                    mode: 0o600,
+                    ..crate::listen::SocketFile::at("/run/muru/t/office.sock".into())
+                },
+            ]
+        );
+        assert_eq!(
+            read.listener_limits[0].listener,
+            "unix:/run/muru/t/tunnel.sock"
+        );
+        assert_eq!(read.tunnels.len(), 2);
+        assert_eq!(read.tunnels[0].name, "tunnel");
+        assert_eq!(read.tunnels[0].socket, socket);
+        assert_eq!(read.tunnels[0].command, None);
+        assert_eq!(read.tunnels[1].name, "office");
+        assert_eq!(read.tunnels[1].args, ["--protocol", "http2"]);
+        assert_eq!(read.tunnels[1].token.key, "office");
+
+        // --listen serves that address alone, and no tunnel.
+
+        let document = muru_config::Document::parse(&format!(
+            "[[listener]]\ntunnel = {{ token = {{ store = 'node', key = 'cf' }} }}\n{STORE}"
+        ))
+        .unwrap();
+        let overridden = NodeSettings::from_document(
+            &document,
+            Path::new("/etc/muru/muru.toml"),
+            Path::new("/var/lib/muru/secrets"),
+            Path::new("/run/muru"),
+            &Overrides {
+                listen: Some("127.0.0.1:9081".parse().unwrap()),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert!(overridden.tunnels.is_empty());
+
+        let refused = |text: &str| settings(&format!("{text}{STORE}")).unwrap_err();
+        let token = "token = { store = 'node', key = 'cf' }";
+
+        // An address and a tunnel are two listeners, not one.
+
+        let error = refused(&format!(
+            "[[listener]]\naddress = '127.0.0.1:9080'\ntunnel = {{ {token} }}\n"
+        ));
+        assert!(error.contains("has an address or a tunnel"), "{error}");
+
+        let error = refused("[[listener]]\n");
+        assert!(error.contains("or a tunnel table"), "{error}");
+
+        // The socket, its one peer and what is trusted of it are Muru's.
+
+        for key in [
+            "mode = '0666'",
+            "group = 'www-data'",
+            "owner = 'muru'",
+            "tls = true",
+            "h2c = []",
+            "proxy = {}",
+        ] {
+            let error = refused(&format!("[[listener]]\ntunnel = {{ {token} }}\n{key}\n"));
+            assert!(error.contains("is not for a tunnel listener"), "{error}");
+        }
+
+        // A name is an instance's kind of name, and one of a kind.
+
+        for name in ["Office", "9lives", "a.b", "unix:x", &"a".repeat(25)] {
+            let error = refused(&format!(
+                "[[listener]]\ntunnel = {{ name = '{name}', {token} }}\n"
+            ));
+            assert!(error.contains("is not a tunnel's name"), "{error}");
+        }
+
+        let error = refused(&format!(
+            "[[listener]]\ntunnel = {{ {token} }}\n[[listener]]\ntunnel = {{ {token} }}\n"
+        ));
+        assert!(
+            error.contains("listener tunnel tunnel: the name is given twice"),
+            "{error}"
+        );
+
+        // The token is in a declared store, and never a flag.
+
+        let error = refused("[[listener]]\ntunnel = { token = { store = 'vault', key = 'cf' } }\n");
+        assert!(
+            error.contains("token store = \"vault\" names no store"),
+            "{error}"
+        );
+
+        let error = refused(&format!(
+            "[[listener]]\ntunnel = {{ {token}, args = ['--token', 'x'] }}\n"
+        ));
+        assert!(
+            error.contains("listener tunnel tunnel: args: \"--token\" sets --token"),
+            "{error}"
+        );
+
+        let error = refused(&format!(
+            "[[listener]]\ntunnel = {{ {token}, args = ['run'] }}\n"
+        ));
+        assert!(error.contains("is not a flag"), "{error}");
+
+        // The directory of the tunnels' sockets is no listener's.
+
+        let error = refused("[[listener]]\naddress = 'unix:/run/muru/t/tunnel.sock'\n");
+        assert!(
+            error.contains("keeps the sockets of tunnel listeners in"),
+            "{error}"
+        );
     }
 
     #[test]

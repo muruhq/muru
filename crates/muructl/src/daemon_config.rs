@@ -786,24 +786,43 @@ fn write_whole(path: &Path, text: &str) -> anyhow::Result<()> {
 /// The comment lines that say, for each `[[listener]]` whose address is
 /// a Unix socket's bare name, the path the name resolves to, which is
 /// what a front proxy is pointed at and what names the listener
-/// everywhere else.
+/// everywhere else; and for each that is a tunnel's, the socket Muru
+/// makes for it, which is what the tunnel's hostname is given as its
+/// service.
 fn resolved_sockets(listeners: &toml::Value, run: &Path) -> String {
     use muru_config::listen::{LISTENERS_DIR, Written};
 
     let directory = run.join(LISTENERS_DIR);
 
-    listeners
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|listener| listener.get("address")?.as_str())
-        .filter_map(|address| match Written::parse(address) {
+    let comment = |listener: &toml::Value| {
+        if let Some(tunnel) = listener.get("tunnel") {
+            let name = tunnel
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(muru_config::TUNNEL_NAME);
+
+            return Some(format!(
+                "# tunnel {name} is served on the socket unix:{}\n",
+                muru_controller::settings::tunnel_socket(run, name).display()
+            ));
+        }
+
+        let address = listener.get("address")?.as_str()?;
+
+        match Written::parse(address) {
             Ok(written @ Written::Name(_)) => Some(format!(
                 "# address = {address:?} is the socket {}\n",
                 written.resolve(&directory)
             )),
             _ => None,
-        })
+        }
+    };
+
+    listeners
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(comment)
         .collect()
 }
 
@@ -1109,6 +1128,26 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("is the socket unix:/srv"), "{shown}");
+        check(&shown).unwrap_or_else(|error| panic!("{error}\n{shown}"));
+
+        // A tunnel listener is shown with the socket Muru makes for it,
+        // which its hostname is given as its service.
+
+        let tunnels = "[[listener]]\ntunnel = { token = { store = \"node\", key = \"cf\" } }\n\n\
+                       [[listener]]\n\n[listener.tunnel]\nname = \"office\"\n\
+                       token = { store = \"node\", key = \"office\" }\n\n\
+                       [secrets.store.node]\nkind = \"file\"\n";
+        let shown = full_form(tunnels, &path, run, &[]).unwrap();
+        assert!(
+            shown
+                .contains("# tunnel tunnel is served on the socket unix:/run/muru/t/tunnel.sock\n"),
+            "{shown}"
+        );
+        assert!(
+            shown
+                .contains("# tunnel office is served on the socket unix:/run/muru/t/office.sock\n"),
+            "{shown}"
+        );
         check(&shown).unwrap_or_else(|error| panic!("{error}\n{shown}"));
 
         // With no file it is the defaults, and still a file.

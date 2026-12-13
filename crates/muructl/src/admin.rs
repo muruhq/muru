@@ -16095,7 +16095,7 @@ fn format_access_line(line: &str, timed: bool) -> String {
         }
     }
 
-    if text("listener") == muru_edge::tunnel::LISTENER {
+    if muru_edge::tunnel::names(text("listener")) {
         out.push_str(&format!(" tunnel={}", text("client")));
     }
 

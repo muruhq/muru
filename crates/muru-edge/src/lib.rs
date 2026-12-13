@@ -140,40 +140,47 @@ pub struct Config {
     /// Where a development run keeps its request records (section 11.7);
     /// none outside development mode.
     pub recorder: Option<Arc<recorder::Recorder>>,
-    /// The listener of a development run's tunnel, with its gate
-    /// (section 13.17); none without a tunnel.
+    /// The listener of a tunnel this process binds itself: a
+    /// development run's, with its gate (section 13.17), or a `muructl
+    /// serve` process's (section 13.18); none without a tunnel. A
+    /// daemon's edge is handed its tunnel listeners with the others.
     pub tunnel: Option<TunnelListener>,
 }
 
-/// The listener a run opens for its tunnel's agent (section 13.17): a
-/// loopback port bound before the agent starts, which the agent is told
-/// to send its requests to. The gate and the trust in the agent's
-/// forwarding headers apply to this listener alone.
+/// A listener opened for a tunnel's agent (sections 13.17 and 13.18): a
+/// loopback port or a Unix socket bound before the agent starts, which
+/// the agent sends its requests to. The trust in the agent's forwarding
+/// headers, the longer idle wait and the gate, when there is one, apply
+/// to this listener alone.
 #[derive(Debug, Clone)]
 pub struct TunnelListener {
+    /// What the listener is called wherever a listener is named.
+    pub name: String,
     /// The bound, listening socket.
-    pub listener: Arc<std::net::TcpListener>,
-    /// What decides who is let through.
-    pub gate: Arc<tunnel::Gate>,
+    pub listener: Arc<Socket>,
+    /// What decides who is let through: a run's tunnel has a gate, and a
+    /// named tunnel, which serves production traffic, has none.
+    pub gate: Option<Arc<tunnel::Gate>>,
 }
 
-/// How long the tunnel's listener keeps an idle connection of the agent
+/// How long a tunnel's listener keeps an idle connection of the agent
 /// open, at least: longer than the 90 seconds after which cloudflared
 /// closes one itself, so the agent never sends a request on a connection
 /// the edge is closing.
-const TUNNEL_KEEP_ALIVE: Duration = Duration::from_secs(120);
+pub const TUNNEL_KEEP_ALIVE: Duration = Duration::from_secs(120);
 
-/// The tunnel's listener as the connections it accepts see it.
+/// A tunnel's listener as the connections it accepts see it.
 struct TunnelServed {
-    address: SocketAddr,
-    gate: Arc<tunnel::Gate>,
+    address: Address,
+    name: String,
+    gate: Option<Arc<tunnel::Gate>>,
     trust: proxy::Trust,
 }
 
-/// The limits in force on the tunnel's listener: the node's, with the
-/// longer idle wait for the agent.
-fn tunnel_limits(node: &Limits) -> Limits {
-    let mut limits = node.clone();
+/// The limits in force on a tunnel's listener: the limits it would have
+/// as any listener, with the longer idle wait for the agent as a floor.
+fn tunnel_limits(own: &Limits) -> Limits {
+    let mut limits = own.clone();
     limits.keep_alive_timeout_proxy = limits.keep_alive_timeout_proxy.max(TUNNEL_KEEP_ALIVE);
     limits
 }
@@ -849,6 +856,7 @@ impl Pools {
 
 /// A bound, listening socket handed to the edge: a TCP one, or a Unix
 /// socket (section 4.2).
+#[derive(Debug)]
 pub enum Socket {
     /// A TCP listener.
     Tcp(std::net::TcpListener),
@@ -920,6 +928,8 @@ pub struct Inherited {
     /// Terminate TLS with the certificates of the snapshot's hosts; a
     /// Unix socket never does.
     pub tls: bool,
+    /// The listener is a tunnel's (section 13.18), with this name.
+    pub tunnel: Option<String>,
 }
 
 /// A listener could not be bound, most often because the port is in use.
@@ -978,8 +988,8 @@ struct Shared {
     verifier: Arc<classify::Verifier>,
     /// The rate limits' buckets (section 4.15), kept across snapshots.
     buckets: ratelimit::Buckets,
-    /// The listener of a development run's tunnel (section 13.17).
-    tunnel: Option<TunnelServed>,
+    /// The listeners that are tunnels' (sections 13.17 and 13.18).
+    tunnels: Vec<TunnelServed>,
 }
 
 /// Stops an edge accepting and lets its connections finish (section
@@ -1010,19 +1020,17 @@ impl Shared {
         Arc::clone(&self.tuning[listener].read().expect("tuning poisoned"))
     }
 
-    /// The tunnel's listener, when `local` is its address.
+    /// The tunnel's listener, when `local` is the address of one.
     fn tunnel_on(&self, local: &Address) -> Option<&TunnelServed> {
-        self.tunnel
-            .as_ref()
-            .filter(|tunnel| local.tcp() == Some(tunnel.address))
+        self.tunnels.iter().find(|tunnel| tunnel.address == *local)
     }
 
     /// What the listener at `local` is called wherever a listener is
-    /// named: its address, `unix:` and its path for a Unix socket, or
-    /// `tunnel`.
+    /// named: its address, `unix:` and its path for a Unix socket, or a
+    /// tunnel's name.
     fn listener_name(&self, local: &Address) -> String {
         match self.tunnel_on(local) {
-            Some(_) => tunnel::LISTENER.to_owned(),
+            Some(tunnel) => tunnel.name.clone(),
             None => local.to_string(),
         }
     }
@@ -1055,11 +1063,17 @@ impl LimitsControl {
         let shared = &self.shared;
 
         for (index, address) in shared.addresses.iter().enumerate() {
+            let own = listeners
+                .get(address)
+                .map_or_else(|| limits.clone(), |own| own.over(&limits));
+
+            // Section 13.18: a tunnel listener's own limits are laid
+            // over the node's as any listener's are, and its idle wait
+            // for the agent is never below the floor.
+
             let own = match shared.tunnel_on(address) {
-                Some(_) => tunnel_limits(&limits),
-                None => listeners
-                    .get(address)
-                    .map_or_else(|| limits.clone(), |own| own.over(&limits)),
+                Some(_) => tunnel_limits(&own),
+                None => own,
             };
 
             shared.admission[index].set_limits(own.max_connections, own.max_connections_per_client);
@@ -1181,8 +1195,21 @@ impl Edge {
         );
         let mut listeners = Vec::new();
         let mut unix = Vec::new();
+        let mut tunnels = Vec::new();
 
         for inherited in inherited {
+            // Section 13.18: a tunnel listener is one of the set, told
+            // from the others by the name it was handed over with.
+
+            if let Some(name) = inherited.tunnel {
+                tunnels.push(TunnelServed {
+                    address: inherited.listener.address()?,
+                    name,
+                    gate: None,
+                    trust: proxy::Trust::tunnel(),
+                });
+            }
+
             match inherited.listener {
                 Socket::Tcp(listener) => {
                     listener.set_nonblocking(true)?;
@@ -1194,11 +1221,11 @@ impl Edge {
             }
         }
 
-        Self::with_listeners(config, listeners, unix).await
+        Self::with_listeners(config, listeners, unix, tunnels).await
     }
 
     async fn with_listener(config: Config, http: TcpListener) -> anyhow::Result<Self> {
-        Self::with_listeners(config, vec![(http, None)], Vec::new()).await
+        Self::with_listeners(config, vec![(http, None)], Vec::new(), Vec::new()).await
     }
 
     /// Prepare the edge on a Unix socket bound elsewhere and no TCP
@@ -1213,13 +1240,14 @@ impl Edge {
         detour: bool,
     ) -> anyhow::Result<Self> {
         let unix = vec![unix_bound(listener, detour)?];
-        Self::with_listeners(config, Vec::new(), unix).await
+        Self::with_listeners(config, Vec::new(), unix, Vec::new()).await
     }
 
     async fn with_listeners(
         config: Config,
         mut listeners: Vec<(TcpListener, Option<Tls>)>,
-        unix: Vec<UnixBound>,
+        mut unix: Vec<UnixBound>,
+        mut tunnels: Vec<TunnelServed>,
     ) -> anyhow::Result<Self> {
         let local = match listeners.first() {
             Some((listener, _)) => listener.local_addr()?,
@@ -1249,24 +1277,28 @@ impl Edge {
             ));
         }
 
-        // Section 13.17: the tunnel's listener was bound before the
-        // tunnel's agent started, and comes after the run's own.
+        // Sections 13.17 and 13.18: the listener of a tunnel this
+        // process binds itself was bound before the tunnel's agent
+        // started, and comes after the process's own.
 
-        let tunnel = match config.tunnel {
-            Some(tunnel) => {
-                let listener = tunnel.listener.try_clone()?;
-                listener.set_nonblocking(true)?;
-                let listener = TcpListener::from_std(listener)?;
-                let address = listener.local_addr()?;
-                listeners.push((listener, None));
-                Some(TunnelServed {
-                    address,
-                    gate: tunnel.gate,
-                    trust: proxy::Trust::tunnel(),
-                })
+        if let Some(tunnel) = config.tunnel {
+            let address = tunnel.listener.address()?;
+
+            match tunnel.listener.try_clone()? {
+                Socket::Tcp(listener) => {
+                    listener.set_nonblocking(true)?;
+                    listeners.push((TcpListener::from_std(listener)?, None));
+                }
+                Socket::Unix(listener) => unix.push(unix_bound(listener, false)?),
             }
-            None => None,
-        };
+
+            tunnels.push(TunnelServed {
+                address,
+                name: tunnel.name,
+                gate: tunnel.gate,
+                trust: proxy::Trust::tunnel(),
+            });
+        }
 
         let pools = Arc::new(Pools {
             current: RwLock::new(Arc::new(
@@ -1323,19 +1355,16 @@ impl Edge {
             .map(|(_, address, _)| Address::Tcp(*address))
             .chain(unix.iter().map(|unix| unix.address.clone()))
             .collect();
-        let is_tunnel = |address: &Address| {
-            tunnel
-                .as_ref()
-                .is_some_and(|tunnel| address.tcp() == Some(tunnel.address))
-        };
+        let tunnel_at =
+            |address: &Address| tunnels.iter().find(|tunnel| tunnel.address == *address);
 
         let admission = addresses
             .iter()
             .map(|address| {
                 Arc::new(connections::Connections::new(
-                    match is_tunnel(address) {
-                        true => tunnel::LISTENER.to_owned(),
-                        false => address.to_string(),
+                    match tunnel_at(address) {
+                        Some(tunnel) => tunnel.name.clone(),
+                        None => address.to_string(),
                     },
                     config.limits.max_connections,
                     config.limits.max_connections_per_client,
@@ -1346,9 +1375,9 @@ impl Edge {
         let tuning = addresses
             .iter()
             .map(|address| {
-                RwLock::new(Arc::new(Tuning::new(match is_tunnel(address) {
-                    true => tunnel_limits(&config.limits),
-                    false => config.limits.clone(),
+                RwLock::new(Arc::new(Tuning::new(match tunnel_at(address) {
+                    Some(_) => tunnel_limits(&config.limits),
+                    None => config.limits.clone(),
                 })))
             })
             .collect();
@@ -1392,7 +1421,7 @@ impl Edge {
                             .ok()
                     })
                     .unwrap_or_default(),
-                tunnel,
+                tunnels,
             }),
         })
     }
@@ -1451,8 +1480,12 @@ impl Shared {
             samples.extend(spool.samples());
         }
 
-        if let Some(tunnel) = &self.tunnel {
-            samples.extend(tunnel.gate.samples());
+        for gate in self
+            .tunnels
+            .iter()
+            .filter_map(|tunnel| tunnel.gate.as_ref())
+        {
+            samples.extend(gate.samples());
         }
 
         samples
@@ -1471,11 +1504,6 @@ impl Edge {
             .iter()
             .find(|(_, _, acceptor)| acceptor.is_some())
             .map(|(_, address, _)| *address)
-    }
-
-    /// The address of the tunnel's listener, when there is one.
-    pub fn tunnel_addr(&self) -> Option<SocketAddr> {
-        self.shared.tunnel.as_ref().map(|tunnel| tunnel.address)
     }
 
     /// Every listener's address and whether it carries TLS, the Unix
@@ -2136,14 +2164,15 @@ async fn serve<I>(
             // is given once the request has a record.
 
             let through_tunnel = shared.tunnel_on(&on.listener);
-            let mut gated = through_tunnel.and_then(|tunnel| tunnel.gate.answer(&mut parts));
+            let gate = through_tunnel.and_then(|tunnel| tunnel.gate.as_ref());
+            let mut gated = gate.and_then(|gate| gate.answer(&mut parts));
 
             // Issue 1329: through the tunnel the toolbar is for a browser
             // that entered by an entry link, and for no one else: not a
             // visitor to an open path, nor one under open access who has
             // not entered, who would read the run's request records.
 
-            let entered = through_tunnel.map(|tunnel| tunnel.gate.admits(&parts.headers));
+            let entered = gate.map(|gate| gate.admits(&parts.headers));
 
             // Section 4.21: the daemon's edge tells a detour's run how each
             // request reached it, in a header only it sets. The header is
@@ -2178,7 +2207,7 @@ async fn serve<I>(
                     return Ok::<_, Infallible>(toolbar::not_entered());
                 }
 
-                let tunnel_name = through_tunnel.and_then(|tunnel| tunnel.gate.hostname());
+                let tunnel_name = gate.and_then(|gate| gate.hostname());
 
                 let hosts = match (through_tunnel, detour_run) {
                     (Some(_), _) => toolbar::Hosts::Tunnel(tunnel_name.as_deref()),
@@ -4009,8 +4038,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Bounds, CapLevel, Config, Edge, Limits, RequestLimits, RequestValues, access, compression,
-        errors, occasions, proxy,
+        Address, Bounds, CapLevel, Config, Edge, Limits, ListenerLimits, Peer, RequestLimits,
+        RequestValues, Shared, Socket, TUNNEL_KEEP_ALIVE, TunnelListener, access, compression,
+        errors, occasions, proxy, tunnel,
     };
 
     #[test]
@@ -4201,9 +4231,10 @@ mod tests {
         }
     }
 
-    /// An edge on a free loopback port with no workers.
-    async fn bare_edge() -> Edge {
-        Edge::bind(Config {
+    /// What an edge on a free loopback port with no workers is made
+    /// from.
+    fn bare_config() -> Config {
+        Config {
             listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             app: String::new(),
             release: String::new(),
@@ -4233,9 +4264,83 @@ mod tests {
             rate_buckets: None,
             recorder: None,
             tunnel: None,
+        }
+    }
+
+    /// An edge on a free loopback port with no workers.
+    async fn bare_edge() -> Edge {
+        Edge::bind(bare_config()).await.expect("binding the edge")
+    }
+
+    // Section 13.18: a tunnel's listener is one of the listeners, named
+    // by its tunnel, with no gate when it is a named tunnel's, and its
+    // idle wait for the agent has a floor that its own limits raise.
+
+    #[tokio::test]
+    async fn a_tunnel_listener_is_named_and_keeps_its_agent_s_idle_connections_longer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("office.sock");
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let address = Address::Unix(path);
+
+        let edge = Edge::bind(Config {
+            tunnel: Some(TunnelListener {
+                name: "office".to_owned(),
+                listener: Arc::new(Socket::Unix(socket)),
+                gate: None,
+            }),
+            ..bare_config()
         })
         .await
-        .expect("binding the edge")
+        .unwrap();
+
+        let shared = Arc::clone(&edge.shared);
+        let own = Address::Tcp(edge.local_addr());
+        assert_eq!(shared.addresses, [own.clone(), address.clone()]);
+        assert_eq!(shared.listener_name(&address), "office");
+        assert_eq!(shared.listener_name(&own), own.to_string());
+        assert!(shared.tunnel_on(&own).is_none());
+
+        let tunnel = shared.tunnel_on(&address).unwrap();
+        assert!(tunnel.gate.is_none());
+        assert!(tunnel.trust.trusts(&Peer::Unix));
+
+        let waits = |shared: &Shared| {
+            [0, 1].map(|index| shared.tuning(index).limits.keep_alive_timeout_proxy)
+        };
+
+        assert_eq!(
+            waits(&shared),
+            [
+                Limits::default().keep_alive_timeout_proxy,
+                TUNNEL_KEEP_ALIVE
+            ]
+        );
+
+        // The listener's own wait is in force when it is the longer, and
+        // the floor when it is not.
+
+        let own_wait = |seconds| {
+            std::collections::HashMap::from([(
+                address.clone(),
+                ListenerLimits {
+                    keep_alive_timeout_proxy: Some(Duration::from_secs(seconds)),
+                    ..ListenerLimits::default()
+                },
+            )])
+        };
+
+        edge.limits().apply(Limits::default(), &own_wait(150));
+        assert_eq!(waits(&shared)[1], Duration::from_secs(150));
+
+        edge.limits().apply(Limits::default(), &own_wait(30));
+        assert_eq!(waits(&shared)[1], TUNNEL_KEEP_ALIVE);
+
+        // A name is told from an address by having no colon.
+
+        assert!(tunnel::names("office") && tunnel::names(tunnel::LISTENER));
+        assert!(!tunnel::names("127.0.0.1:80") && !tunnel::names("unix:/run/muru/t/office.sock"));
+        assert!(!tunnel::names(""));
     }
 
     /// The accept loop counts as a connection while it runs, so a drain

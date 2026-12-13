@@ -204,7 +204,7 @@ pub fn request_view(
     // A request that came through the run's tunnel says so, with the
     // address its visitor had (section 13.17).
 
-    let summary = if record.listener == muru_edge::tunnel::LISTENER {
+    let summary = if muru_edge::tunnel::names(&record.listener) {
         format!("{summary}, through the tunnel from {}", record.client)
     } else {
         summary
@@ -339,8 +339,7 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
                 .worker
                 .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),
             request_id: record.request_id.clone(),
-            tunnel: (record.listener == muru_edge::tunnel::LISTENER)
-                .then(|| record.client.to_string()),
+            tunnel: muru_edge::tunnel::names(&record.listener).then(|| record.client.to_string()),
         })
         .collect();
     Data {

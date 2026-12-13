@@ -6331,8 +6331,9 @@ async fn run_with(
                 served.set_tunnel_url(Some(url));
                 tunnel = Some(started);
                 tunnel_listener = Some(muru_edge::TunnelListener {
-                    listener: Arc::new(listener),
-                    gate,
+                    name: muru_edge::tunnel::LISTENER.to_owned(),
+                    listener: Arc::new(muru_edge::Socket::Tcp(listener)),
+                    gate: Some(gate),
                 });
             }
             Err(failed) => {
