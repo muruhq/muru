@@ -11,10 +11,18 @@
 //! accepting, at a shutdown and when a reload removes its listener. A
 //! tunnel that cannot be started never stops the daemon: it is said in
 //! an event and tried again.
+//!
+//! An agent is started again by hand with `muructl tunnel restart`
+//! (issue 1340), which is how a token changed in its store reaches a
+//! tunnel that is up: a new agent is started beside the one that runs,
+//! and the old one is stopped once the new one says it is connected, so
+//! the tunnel's hostnames have a connector throughout.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
 
 use super::{Daemon, read_record, running_executable, write_record};
 use crate::settings::TunnelSetting;
@@ -35,6 +43,48 @@ const RETRY_EVERY: Duration = Duration::from_secs(10);
 /// The least an agent is told to give its requests in flight.
 const LEAST_GRACE: Duration = Duration::from_secs(1);
 
+/// How long the agent a restart by hand starts has to say it is
+/// connected, before it is stopped and the one that runs is kept, when
+/// whoever asked gave no time of their own.
+const RESTART_READY_WITHIN: Duration = tunnel::READY_WITHIN;
+
+/// What a restart of a tunnel's agent by hand did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restarted {
+    /// The tunnel listener's name.
+    pub name: String,
+    /// The agent that runs now.
+    pub pid: u32,
+    /// The agent it took over from, which has stopped; 0 when none ran.
+    pub previous_pid: u32,
+    /// How long the new agent took to say it was connected.
+    pub ready: Duration,
+    /// How long the old agent then took to stop.
+    pub stopped: Duration,
+}
+
+/// Answers a restart by hand: what it did, or why it did nothing.
+pub type RestartDone = oneshot::Sender<Result<Restarted, String>>;
+
+/// A restart by hand that is under way: the agent started to take over
+/// from the one that runs, until it says it is connected.
+struct Replacement {
+    /// The new agent.
+    tunnel: Tunnel,
+    /// When it was started.
+    began: Instant,
+    /// How long it has from then to say it is connected.
+    within: Duration,
+    /// Answered when the restart is over.
+    done: RestartDone,
+}
+
+/// The slot of the agent that takes over from the one in `slot`: the
+/// two alternate, so the relay's files of one are never the other's.
+fn other_slot(slot: u32) -> u32 {
+    u32::from(slot == 0)
+}
+
 /// A tunnel listener's agent under the daemon.
 pub(super) struct Agent {
     /// The listener's tunnel, as the file gives it.
@@ -47,6 +97,8 @@ pub(super) struct Agent {
     retry_at: Instant,
     /// The record as last written.
     written: String,
+    /// The agent a restart by hand started, until it takes over.
+    replacing: Option<Replacement>,
 }
 
 /// A tunnel listener as status gives it.
@@ -199,6 +251,7 @@ impl Daemon {
                 failure: None,
                 retry_at: Instant::now(),
                 written: String::new(),
+                replacing: None,
             };
 
             self.start_agent(&mut agent).await;
@@ -295,11 +348,7 @@ impl Daemon {
             command: setting.command.clone(),
             args: setting.args.clone(),
             origin: tunnel::Origin::Token(self.token_source(setting)),
-            grace: self
-                .shutdown
-                .budget
-                .saturating_sub(crate::shutdown::EDGE_RESERVE)
-                .max(LEAST_GRACE),
+            grace: self.agent_grace(),
             cwd: dirs.files.clone(),
             env: self.daemon_base(None, identity),
             sink: None,
@@ -327,7 +376,31 @@ impl Daemon {
 
         let started = match self.tunnel_setting(&agent.setting, 0) {
             Ok(setting) => match &record {
-                Some(record) => Tunnel::adopt(setting, record).map_err(|error| error.to_string()),
+                Some(record) => {
+                    let adopted = Tunnel::adopt(setting.clone(), record);
+
+                    // A daemon that was killed during a restart by hand
+                    // left the agent it had started running with no
+                    // record of it. The record names the other, so that
+                    // one is stopped.
+
+                    if let Ok(tunnel) = &adopted
+                        && let Some(pid) =
+                            tunnel::stop_unrecorded(&setting, other_slot(tunnel.slot()))
+                    {
+                        self.events.emit(
+                            "tunnel.stopped",
+                            &subject(&name),
+                            "warning",
+                            &format!(
+                                "an agent (pid {pid}) that a restart had started beside the \
+                                 recorded one, and no daemon had recorded, was asked to stop"
+                            ),
+                        );
+                    }
+
+                    adopted.map_err(|error| error.to_string())
+                }
                 None => Tunnel::start(setting)
                     .await
                     .map_err(|error| error.to_string()),
@@ -429,10 +502,227 @@ impl Daemon {
                 None => {}
             }
 
+            if let Some(replacement) = agent.replacing.take() {
+                self.follow_restart(&name, &mut agent, replacement).await;
+            }
+
             self.tunnels.insert(name, agent);
         }
 
         self.publish_tunnels();
+    }
+
+    /// Start a tunnel's agent again by hand (issue 1340): a new agent is
+    /// started beside the one that runs, with the token as its store
+    /// has it now, and `follow_restart` has it take over once it says it
+    /// is connected. A named tunnel takes several connectors at once, so
+    /// its hostnames have one throughout. A tunnel with no agent, its
+    /// token not in the store until now, has one started at once.
+    /// `within` is how long the new agent has to be connected, 30
+    /// seconds when none is given, and `done` is answered when the
+    /// restart is over.
+    pub(super) async fn restart_tunnel(
+        &mut self,
+        name: &str,
+        within: Option<Duration>,
+        done: RestartDone,
+    ) {
+        if !self
+            .tunnel_settings
+            .iter()
+            .any(|setting| setting.name == name)
+        {
+            let _ = done.send(Err(format!("there is no tunnel listener {name}")));
+            return;
+        }
+
+        let Some(mut agent) = self.tunnels.remove(name) else {
+            let _ = done.send(Err(format!(
+                "the agent of tunnel {name} has not been started yet: it waits for the \
+                 releases of the daemon's start to be ready"
+            )));
+            return;
+        };
+
+        let within = within.unwrap_or(RESTART_READY_WITHIN);
+        self.begin_restart(name, &mut agent, within, done).await;
+        self.tunnels.insert(name.to_owned(), agent);
+        self.publish_tunnels();
+    }
+
+    /// The first step of a restart by hand: the new agent is started,
+    /// or, for a tunnel that has none, its agent.
+    async fn begin_restart(
+        &self,
+        name: &str,
+        agent: &mut Agent,
+        within: Duration,
+        done: RestartDone,
+    ) {
+        if agent.replacing.is_some() {
+            let _ = done.send(Err(format!(
+                "a restart of the agent of tunnel {name} is under way already"
+            )));
+            return;
+        }
+
+        let Some(running) = &agent.tunnel else {
+            self.start_agent(agent).await;
+
+            let _ = done.send(match (&agent.tunnel, &agent.failure) {
+                (Some(tunnel), _) => Ok(Restarted {
+                    name: name.to_owned(),
+                    pid: tunnel.status().pid.unwrap_or(0),
+                    previous_pid: 0,
+                    ready: Duration::ZERO,
+                    stopped: Duration::ZERO,
+                }),
+                (None, failure) => Err(format!(
+                    "the agent of tunnel {name} could not be started: {}",
+                    failure.as_deref().unwrap_or("no reason was given")
+                )),
+            });
+            return;
+        };
+
+        let previous = running.status().pid;
+
+        let started = match self.tunnel_setting(&agent.setting, other_slot(running.slot())) {
+            Ok(setting) => Tunnel::start(setting)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+
+        match started {
+            Ok(tunnel) => {
+                let of =
+                    |pid: Option<u32>| pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
+
+                self.events.emit(
+                    "tunnel.started",
+                    &subject(name),
+                    "info",
+                    &format!(
+                        "a new agent was started{} for a restart; it takes over from the \
+                         agent{} once it is connected",
+                        of(tunnel.status().pid),
+                        of(previous)
+                    ),
+                );
+
+                agent.replacing = Some(Replacement {
+                    tunnel,
+                    began: Instant::now(),
+                    within,
+                    done,
+                });
+            }
+            Err(error) => {
+                let _ = done.send(Err(format!(
+                    "a new agent for tunnel {name} could not be started: {error}; the agent \
+                     that runs was left as it is"
+                )));
+            }
+        }
+    }
+
+    /// A restart by hand, looked at once a second: the new agent takes
+    /// over when it says it is connected, and the old one is then
+    /// stopped as at a shutdown, asked to and waited for while its
+    /// requests in flight finish, on a task of its own so that the
+    /// daemon is not kept from anything else. A new agent that is not
+    /// connected within the time it was given, or was given up on, is
+    /// stopped and the old one stays the tunnel's.
+    async fn follow_restart(&self, name: &str, agent: &mut Agent, mut replacement: Replacement) {
+        for event in replacement.tunnel.check().await {
+            self.events
+                .emit(event.kind, &subject(name), event.level, &event.message);
+        }
+
+        let status = replacement.tunnel.status();
+        let waited = replacement.began.elapsed();
+
+        if status.state != tunnel::State::Up {
+            let gone = status.state == tunnel::State::Failed;
+
+            if !gone && waited < replacement.within {
+                agent.replacing = Some(replacement);
+                return;
+            }
+
+            let why = match (gone, status.failure) {
+                (true, Some(failure)) => format!("the new agent {failure}"),
+                (true, None) => "the new agent kept exiting".to_owned(),
+                (false, _) => format!(
+                    "the new agent did not say it was connected within {}",
+                    muru_config::format_duration(replacement.within)
+                ),
+            };
+
+            let message =
+                format!("{why}; it was stopped, and the agent that runs was left as it is");
+
+            self.events
+                .emit("tunnel.restart_failed", &subject(name), "warning", &message);
+            let Replacement { tunnel, done, .. } = replacement;
+            tokio::spawn(tunnel.stop((Instant::now() + LEAST_GRACE).into()));
+            let _ = done.send(Err(format!("tunnel {name} was not restarted: {message}")));
+            return;
+        }
+
+        // The new agent is the tunnel's from here, and the one recorded
+        // for the next daemon.
+
+        let Replacement { tunnel, done, .. } = replacement;
+        let pid = status.pid.unwrap_or(0);
+        let old = agent.tunnel.replace(tunnel);
+        agent.failure = None;
+        agent.keep_record(&self.locations.tunnel_dirs(name).files.join(RECORD));
+
+        let previous_pid = old.as_ref().and_then(|old| old.status().pid).unwrap_or(0);
+        let kill_at = Instant::now() + self.agent_grace();
+        let events = self.events.clone();
+        let name = name.to_owned();
+
+        tokio::spawn(async move {
+            let began = Instant::now();
+
+            if let Some(old) = old {
+                old.stop(kill_at.into()).await;
+            }
+
+            let stopped = began.elapsed();
+
+            events.emit(
+                "tunnel.restarted",
+                &subject(&name),
+                "info",
+                &format!(
+                    "a new agent (pid {pid}) was connected after {:.1} s and took over; the \
+                     agent before it (pid {previous_pid}) stopped in {:.1} s",
+                    waited.as_secs_f64(),
+                    stopped.as_secs_f64()
+                ),
+            );
+
+            let _ = done.send(Ok(Restarted {
+                name,
+                pid,
+                previous_pid,
+                ready: waited,
+                stopped,
+            }));
+        });
+    }
+
+    /// How long an agent is given for its requests in flight when it is
+    /// asked to stop: the shutdown budget less the edge's reserve.
+    fn agent_grace(&self) -> Duration {
+        self.shutdown
+            .budget
+            .saturating_sub(crate::shutdown::EDGE_RESERVE)
+            .max(LEAST_GRACE)
     }
 
     /// Stop the agents of the tunnels named, each asked to at once and
@@ -450,9 +740,23 @@ impl Daemon {
 
             let dirs = self.locations.tunnel_dirs(&name);
 
+            // A restart by hand that had not finished is given up: the
+            // agent it started goes with the one that runs.
+
+            let replacing = agent.replacing.map(|replacement| {
+                let _ = replacement.done.send(Err(format!(
+                    "the agent of tunnel {name} was stopped before the new agent was connected"
+                )));
+                replacement.tunnel
+            });
+
             let Some(tunnel) = agent.tunnel else {
                 // An agent a daemon before recorded that could not be
                 // taken over keeps its record, for a daemon that can.
+
+                if let Some(replacing) = replacing {
+                    replacing.kill();
+                }
 
                 if !dirs.files.join(RECORD).exists() {
                     dirs.remove();
@@ -462,7 +766,13 @@ impl Daemon {
             };
 
             stops.push(async move {
-                tunnel.stop(kill_at.into()).await;
+                let replacing = async {
+                    if let Some(replacing) = replacing {
+                        replacing.stop(kill_at.into()).await;
+                    }
+                };
+
+                futures::future::join(tunnel.stop(kill_at.into()), replacing).await;
                 dirs.remove();
                 name
             });
@@ -555,6 +865,18 @@ impl Daemon {
         for (name, mut agent) in std::mem::take(&mut self.tunnels) {
             agent.keep_record(&self.locations.tunnel_dirs(&name).files.join(RECORD));
 
+            // The record has the agent that runs. One a restart by hand
+            // started and that is not connected yet has no record for
+            // the next daemon to take it over by, so it does not stay.
+
+            if let Some(replacement) = agent.replacing {
+                replacement.tunnel.kill();
+                let _ = replacement.done.send(Err(format!(
+                    "the daemon detached before the new agent of tunnel {name} was connected; \
+                     the agent that runs was left as it is"
+                )));
+            }
+
             if let Some(tunnel) = agent.tunnel {
                 tunnel.release();
             }
@@ -566,6 +888,10 @@ impl Daemon {
         for agent in self.tunnels.values() {
             if let Some(tunnel) = &agent.tunnel {
                 tunnel.reopen_log();
+            }
+
+            if let Some(replacement) = &agent.replacing {
+                replacement.tunnel.reopen_log();
             }
         }
     }
@@ -591,6 +917,19 @@ impl Daemon {
                 let agent = self.tunnels.get(&setting.name);
                 let status = agent.and_then(|agent| agent.tunnel.as_ref().map(Tunnel::status));
 
+                // A restart by hand under way is said, while nothing is
+                // wrong.
+
+                let taking_over = agent
+                    .and_then(|agent| agent.replacing.as_ref())
+                    .and_then(|replacement| replacement.tunnel.status().pid)
+                    .map(|pid| {
+                        format!(
+                            "a new agent (pid {pid}) is starting, to take over once it is \
+                             connected"
+                        )
+                    });
+
                 // Why the agent could not be started: at first, or again
                 // after an exit.
 
@@ -612,7 +951,7 @@ impl Daemon {
                     },
                     pid: status.as_ref().and_then(|status| status.pid),
                     restarts: status.as_ref().map_or(0, |status| status.restarts),
-                    detail: failure.unwrap_or_default(),
+                    detail: failure.or(taking_over).unwrap_or_default(),
                 }
             })
             .collect();
@@ -642,6 +981,15 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Issue 1340: the agent a restart starts beside the one that runs
+    // has the other of the two slots, whichever that one has.
+
+    #[test]
+    fn a_restart_s_agent_has_the_other_slot() {
+        assert_eq!(other_slot(0), 1);
+        assert_eq!(other_slot(1), 0);
+    }
 
     #[test]
     fn a_reload_says_which_tunnels_agents_it_stopped_and_started() {

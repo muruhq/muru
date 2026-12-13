@@ -91,6 +91,7 @@ gRPC service muru.admin.v1 on the admin socket, optionally over TCP with mTLS, p
 | ReloadDaemonConfig | POST /v1/daemon:reload | re-read the daemon configuration |
 | UpgradeDaemon | POST /v1/daemon:upgrade | re-exec and replace edges |
 | RestartDaemon | POST /v1/daemon:restart | re-exec from the running binary, edges kept |
+| RestartTunnel | POST /v1/tunnels/{name}:restart | start a tunnel listener's agent again: a new agent beside the running one, with the token as its store has it now, and the old one stopped once the new one is connected, within `timeout_ms` or 30 seconds; answered when the old agent has gone, with `name`, `pid`, `previous_pid`, `ready_ms`, `stopped_ms` and the tunnel as GetStatus gives it (section 13.18); the daemon's alone |
 | Backup, Restore | POST /v1/daemon:backup, :restore | state store |
 | ActivateOverlay, EndOverlay, PromoteOverlay | POST /v1/overlays/{overlay}:activate, :end, :promote | overlay control |
 | PreviewOverlay | GET /v1/overlays/{overlay}:preview | effective changes if activated |

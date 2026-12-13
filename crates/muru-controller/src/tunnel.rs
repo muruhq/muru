@@ -685,6 +685,27 @@ impl Built {
     }
 }
 
+/// Stop an agent that runs under a relay in `setting`'s directories as
+/// the agent of `slot` and that no tunnel's record names: one a daemon
+/// started to take over from another and did not live to record or to
+/// stop. Gives its pid when there was one.
+pub fn stop_unrecorded(setting: &Setting, slot: u32) -> Option<u32> {
+    let relay = setting.relay.clone()?;
+
+    crate::supervisor::stop_unrecorded(
+        &crate::supervisor::RelaySpec {
+            executable: relay.executable,
+            dirs: relay.dirs,
+            settings: relay.settings,
+            release: relay.title,
+            kind: "tunnel",
+            watcher: relay.watcher,
+            dropped: Arc::default(),
+        },
+        slot,
+    )
+}
+
 /// A tunnel: its agent under the supervisor, and what it last said of
 /// itself.
 pub struct Tunnel {
@@ -1040,6 +1061,12 @@ impl Tunnel {
         self.supervisor.stop_until(kill_at).await;
     }
 
+    /// Kill the agent without waiting for it to go: for one started to
+    /// take over from another that its user can no longer wait for.
+    pub fn kill(self) {
+        self.supervisor.kill_all();
+    }
+
     /// Leave the agent running under its relay and forget it, for a
     /// daemon that detaches: its record, taken before, is what the next
     /// daemon takes it over by.
@@ -1222,6 +1249,43 @@ mod tests {
         }
 
         assert!(!crate::host::alive(pid));
+    }
+
+    // Issue 1340: an agent started beside another has a slot of its
+    // own, which its record carries to the daemon that takes it over.
+
+    #[tokio::test]
+    async fn an_agent_s_slot_is_in_its_record_and_kept_when_it_is_taken_over() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let setting = |slot: u32| Setting {
+            command: Some(sleeper(directory.path())),
+            args: Vec::new(),
+            origin: Origin::Token(TokenSource::fixed(Token::new("a-secret-token").unwrap())),
+            grace: Duration::from_secs(2),
+            cwd: directory.path().to_path_buf(),
+            env: Vec::new(),
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: None,
+            slot,
+        };
+
+        let first = Tunnel::start(setting(1)).await.unwrap();
+        assert_eq!(first.slot(), 1);
+
+        let record = first.record();
+        assert_eq!(record.agent.instances[0].index, 1);
+        first.release();
+
+        // The daemon that takes it over asks for no slot: the record's
+        // is the agent's.
+
+        let second = Tunnel::adopt(setting(0), &record).unwrap();
+        assert_eq!(second.slot(), 1);
+        second.stop(Instant::now() + Duration::from_secs(5)).await;
     }
 
     // Issue 1340: the token is asked of its source at every start of

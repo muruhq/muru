@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -537,21 +538,80 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         assert wait_for(lambda: counted in daemon.muructl("metrics").stdout), metrics
         assert "muru_tunnel_gate_total" not in metrics
 
-        # Nothing of the token is written down.
+        # The token is changed in its store, and a restart by hand has
+        # a new agent take it (issue 1340). One that does not connect in
+        # the time it is given is stopped, and the agent that runs stays
+        # the tunnel's.
+
+        daemon.muructl("secret", "set", "node", "tunnel-token", stdin="another-token\n")
+        kept = {name: (state / name).read_text() for name in ("pid", "port")}
+        (state / "mode").write_text("never-ready")
+        refused = daemon.muructl("tunnel", "restart", "tunnel", "--timeout", "2s", check=False)
+        assert refused.returncode != 0, refused.stdout
+        assert "the new agent did not say it was connected within 2s" in refused.stderr
+        assert "the agent that runs was left as it is" in refused.stderr, refused.stderr
+        assert "tunnel.restart_failed" in daemon.events()
+        unconnected = int((state / "pid").read_text())
+        assert unconnected != agent and wait_for(lambda: not pid_alive(unconnected))
+        assert tunnel()["pid"] == agent and tunnel()["state"] == "up", tunnel()
+
+        (state / "mode").unlink()
+        (state / "last").unlink(missing_ok=True)
+
+        for name, text in kept.items():
+            (state / name).write_text(text)
+
+        # A restart starts a new agent beside the one that runs and
+        # stops the old one once the new one is connected: requests are
+        # answered throughout, the one the old agent makes as it stops
+        # included, and the new agent has the store's token.
+
+        statuses: list[int] = []
+        restarted = threading.Event()
+
+        def visit() -> None:
+            while not restarted.is_set():
+                statuses.append(through(state, "GET", "/")[0])
+
+        visitor = threading.Thread(target=visit)
+        visitor.start()
+
+        try:
+            answer = json.loads(daemon.muructl("tunnel", "restart", "--json").stdout)
+        finally:
+            restarted.set()
+            visitor.join()
+
+        assert statuses and set(statuses) == {200}, statuses
+        assert (answer["name"], answer["previous_pid"]) == ("tunnel", agent), answer
+        assert not pid_alive(agent)
+        assert (state / "last").read_text() == "200"
+        (state / "last").unlink()
+        previous, agent = agent, int((state / "pid").read_text())
+        assert agent != previous and answer["pid"] == agent == tunnel()["pid"], answer
+        assert answer["tunnel"]["state"] == tunnel()["state"] == "up", answer
+        digest = hashlib.sha256(b"another-token").hexdigest()
+        assert (state / "token.sha256").read_text() == digest
+        assert "tunnel.restarted" in daemon.events()
+        assert through(state, "GET", "/info")[0] == 200
+
+        # Nothing of either token is written down.
 
         record = daemon.files_dir / "t" / "tunnel" / "tunnel.toml"
         assert record.exists()
 
         for written in [*daemon.files_dir.rglob("*"), *(tmp_path / "logs").rglob("*")]:
             if written.is_file():
-                assert b"the-token" not in written.read_bytes(), written
+                content = written.read_bytes()
+                assert b"the-token" not in content and b"another-token" not in content, written
 
-        # A restart of the daemon takes the agent over as it runs.
+        # A restart of the daemon takes the agent over as it runs, which
+        # is the one the restart by hand started.
 
         daemon.muructl("daemon", "restart")
         assert wait_for(lambda: "tunnel.adopted" in daemon.events())
         assert tunnel()["pid"] == agent and tunnel()["state"] == "up", tunnel()
-        assert len((state / "starts").read_text().splitlines()) == 1
+        assert len((state / "starts").read_text().splitlines()) == 3
         assert through(state, "GET", "/info")[0] == 200
 
         # A reload that removes the listener stops the agent while the

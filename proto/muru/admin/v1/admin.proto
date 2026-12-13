@@ -116,6 +116,12 @@ service Admin {
   // Start, stop, restart or signal a service, or one instance of it.
   rpc ActOnService(ActOnServiceRequest) returns (ActOnServiceResponse);
 
+  // Start the agent of a daemon's tunnel listener again (issue 1340): a
+  // new agent beside the running one, with the token as its store has it
+  // now, and the old one stopped once the new one is connected. Answered
+  // when the old agent has gone. Only the daemon serves it.
+  rpc RestartTunnel(RestartTunnelRequest) returns (RestartTunnelResponse);
+
   // Declarative configuration: apply a document, compare
   // one with desired state, or export desired state as one.
   rpc ApplyConfig(ApplyConfigRequest) returns (ConfigReport);
@@ -554,6 +560,20 @@ message TunnelBrief {
   uint32 pid = 5;                   // the agent's process; 0 while it has none
   uint64 restarts = 6;              // how often the agent was started again after an exit
   string detail = 7;                // why the agent could not be started or was given up on; empty otherwise
+}
+
+message RestartTunnelRequest {
+  string name = 1;                  // the tunnel listener's name
+  optional uint64 timeout_ms = 2;   // how long the new agent has to say it is connected before it is stopped and the old one kept; 30 seconds when absent
+}
+
+message RestartTunnelResponse {
+  string name = 1;                  // the tunnel listener's name
+  uint32 pid = 2;                   // the agent that runs now
+  uint32 previous_pid = 3;          // the agent it took over from, which has stopped; 0 when none ran
+  uint64 ready_ms = 4;              // how long the new agent took to say it was connected; 0 when none ran before, and the answer does not wait
+  uint64 stopped_ms = 5;            // how long the old agent then took to stop
+  TunnelBrief tunnel = 6;           // the tunnel as status has it now
 }
 
 // The quick tunnel of muructl run --tunnel (issue 1322): its public

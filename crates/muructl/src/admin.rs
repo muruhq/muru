@@ -4801,6 +4801,92 @@ pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The commands for the agents of the daemon's tunnel listeners.
+#[derive(Subcommand)]
+pub enum TunnelCommand {
+    /// Start a tunnel listener's agent again, so that it takes the
+    /// tunnel's token as its secret store has it now. A new agent is
+    /// started beside the one that runs, and the old one is stopped once
+    /// the new one is connected, so the tunnel's hostnames are served
+    /// throughout. When the new agent is not connected in time it is
+    /// stopped, the old one is left running and the command fails.
+    Restart {
+        /// The tunnel listener's name.
+        #[arg(value_name = "NAME", default_value = "tunnel")]
+        name: String,
+
+        /// How long the new agent has to be connected (default 30s).
+        #[arg(long, value_name = "DURATION", value_parser = muru_config::parse_duration)]
+        timeout: Option<Duration>,
+
+        #[command(flatten)]
+        socket: SocketArgs,
+
+        #[command(flatten)]
+        output: JsonArgs,
+    },
+}
+
+impl TunnelCommand {
+    /// What the command changes, for what is said when a name chose the
+    /// instance.
+    pub fn change(&self) -> String {
+        match self {
+            Self::Restart { name, .. } => format!("restarting the agent of tunnel {name}"),
+        }
+    }
+}
+
+/// `muructl tunnel`: start a tunnel listener's agent again.
+pub async fn tunnel(command: TunnelCommand) -> anyhow::Result<()> {
+    let TunnelCommand::Restart {
+        name,
+        timeout,
+        socket,
+        output,
+    } = command;
+
+    let mut client = client::connect(&socket.endpoint()?).await?;
+    let answer = client
+        .restart_tunnel(pb::RestartTunnelRequest {
+            name,
+            timeout_ms: timeout
+                .map(|timeout| u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+        })
+        .await
+        .map_err(|status| anyhow::anyhow!("{}", status.message()))?
+        .into_inner();
+
+    if output.json {
+        return print_answer(&answer);
+    }
+
+    println!("muru: {}", tunnel_restarted_line(&answer));
+    Ok(())
+}
+
+/// What a restart of a tunnel's agent did, in a line.
+fn tunnel_restarted_line(answer: &pb::RestartTunnelResponse) -> String {
+    let seconds = |millis: u64| Duration::from_millis(millis).as_secs_f64();
+
+    if answer.previous_pid == 0 {
+        return format!(
+            "tunnel {} had no agent running; one was started (pid {})",
+            answer.name, answer.pid
+        );
+    }
+
+    format!(
+        "tunnel {}: a new agent (pid {}) was connected after {:.1} s and took over; the agent \
+         before it (pid {}) stopped in {:.1} s",
+        answer.name,
+        answer.pid,
+        seconds(answer.ready_ms),
+        answer.previous_pid,
+        seconds(answer.stopped_ms)
+    )
+}
+
 /// Re-read the daemon's configuration file.
 pub async fn daemon_reload(socket: SocketArgs, json: bool) -> anyhow::Result<()> {
     let mut client = client::connect(&socket.endpoint()?).await?;
@@ -17599,6 +17685,41 @@ mod logs_list_tests {
                 "        File \"a.py\", line 1, in run",
             ],
             "{text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_says_which_agent_took_over_and_how_long_each_step_took() {
+        let answer = pb::RestartTunnelResponse {
+            name: "tunnel".to_owned(),
+            pid: 4520,
+            previous_pid: 4391,
+            ready_ms: 1234,
+            stopped_ms: 400,
+            tunnel: None,
+        };
+
+        assert_eq!(
+            tunnel_restarted_line(&answer),
+            "tunnel tunnel: a new agent (pid 4520) was connected after 1.2 s and took over; \
+             the agent before it (pid 4391) stopped in 0.4 s"
+        );
+
+        let started = pb::RestartTunnelResponse {
+            previous_pid: 0,
+            ready_ms: 0,
+            stopped_ms: 0,
+            ..answer
+        };
+
+        assert_eq!(
+            tunnel_restarted_line(&started),
+            "tunnel tunnel had no agent running; one was started (pid 4520)"
         );
     }
 }

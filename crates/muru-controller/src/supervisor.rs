@@ -591,6 +591,21 @@ impl Relayed {
     }
 }
 
+/// Ask the relay whose record for the instance `index` is among
+/// `relay`'s files to stop its instance, when that relay still runs and
+/// its record gives the instance no end: for an instance no supervisor's
+/// record names, which whoever started it never came to record or to
+/// stop. Gives the instance's pid when one was asked.
+pub fn stop_unrecorded(relay: &RelaySpec, index: u32) -> Option<u32> {
+    let record = ProcessRecord::read(&relay.record(index))?;
+
+    if record.status.is_some() || !still_running(record.relay_pid, record.relay_start_time) {
+        return None;
+    }
+
+    signal_process(record.relay_pid, libc::SIGTERM).then_some(record.pid)
+}
+
 /// How long a relay that was started has to say how the start went.
 const RELAY_START_WAIT: Duration = Duration::from_secs(10);
 

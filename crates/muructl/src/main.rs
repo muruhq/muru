@@ -201,6 +201,12 @@ enum Command {
         command: service::ServiceCommand,
     },
 
+    /// Manage the agents of the daemon's tunnel listeners.
+    Tunnel {
+        #[command(subcommand)]
+        command: admin::TunnelCommand,
+    },
+
     /// Restore traffic to an application's previous release.
     Rollback {
         /// The application.
@@ -1328,6 +1334,11 @@ fn running(command: &Command) -> admin::Running {
             change: command.change(),
             ..admin::Running::default()
         },
+        Command::Tunnel { command } => admin::Running {
+            daemon_only: true,
+            change: Some(command.change()),
+            project: None,
+        },
         Command::Open(args) => admin::Running {
             daemon_only: args.app().is_some(),
             ..admin::Running::default()
@@ -1608,6 +1619,7 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Runtime { command } => runtime.block_on(provision::run(command)),
         Command::Secret { command } => runtime.block_on(admin::secret(command)),
+        Command::Tunnel { command } => runtime.block_on(admin::tunnel(command)),
         Command::Cert { command } => runtime.block_on(admin::cert(command)),
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),

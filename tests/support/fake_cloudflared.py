@@ -30,7 +30,10 @@ These variables set how it behaves:
   serves the metrics address but answers `/ready` with 503 for ever,
   `ready-when-told`, which answers `/ready` with 503 until the state
   directory has a file `ready`, or `exit`, which writes the lines of a
-  refused quick tunnel and exits with status 1.
+  refused quick tunnel and exits with status 1. A file `mode` in the
+  state directory, read at the start, stands over the variable, so that
+  a test gives the next agent started another mode than the one that
+  runs.
 """
 
 from __future__ import annotations
@@ -196,6 +199,9 @@ def main() -> int:
     mode = os.environ.get("FAKE_CLOUDFLARED_MODE", "ready")
     state.mkdir(parents=True, exist_ok=True)
 
+    if (state / "mode").exists():
+        mode = (state / "mode").read_text().strip()
+
     with (state / "starts").open("a+") as starts:
         starts.seek(0)
         number = len(starts.readlines()) + 1
@@ -263,7 +269,12 @@ def main() -> int:
         split_address(option(arguments, "--metrics")), metrics_handler(hostname, told, not named)
     )
     public = ThreadingHTTPServer(("127.0.0.1", 0), public_handler(hostname, origin))
-    (state / "port").write_text(str(public.server_address[1]))
+
+    # The port is written whole, since a test may read it while another
+    # agent of the same tunnel is serving.
+
+    (state / "port.new").write_text(str(public.server_address[1]))
+    os.replace(state / "port.new", state / "port")
 
     threading.Thread(target=metrics.serve_forever, daemon=True).start()
     public.serve_forever()

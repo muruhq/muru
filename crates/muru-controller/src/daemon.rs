@@ -41,6 +41,7 @@ mod previewing;
 mod tunnels;
 
 pub use tunnels::Brief as TunnelBrief;
+pub use tunnels::Restarted as TunnelRestarted;
 
 /// How long requests in flight on a drained release may take to finish
 /// before its workers are stopped anyway (section 9.5 drain_timeout).
@@ -873,6 +874,18 @@ pub enum Command {
         /// Answered with the index of each instance it was done to, and
         /// for a signal the pid it went to, or why it could not be done.
         done: oneshot::Sender<Result<Vec<(u32, u32)>, String>>,
+    },
+    /// Start the agent of a tunnel listener again by hand (section
+    /// 13.18, issue 1340).
+    RestartTunnel {
+        /// The tunnel listener.
+        name: String,
+        /// How long the new agent has to say it is connected; none is
+        /// the usual 30 seconds.
+        within: Option<Duration>,
+        /// Answered when the new agent has taken over and the old one
+        /// has gone, or with why nothing was done.
+        done: tunnels::RestartDone,
     },
     /// Restart every instance of a managed server release by hand, one
     /// at a time, or end such a restart (section 9.9, issue 393).
@@ -9526,6 +9539,9 @@ impl Daemon {
                 }
 
                 let _ = done.send(answer);
+            }
+            Command::RestartTunnel { name, within, done } => {
+                self.restart_tunnel(&name, within, done).await;
             }
             Command::RestartServers {
                 app,

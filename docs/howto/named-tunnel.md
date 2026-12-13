@@ -123,9 +123,44 @@ token of its own.
 
 - A stop that leaves everything serving leaves the agent running.
 
-The agent is given the token when it is started. After changing the
-token in its store, remove the listener and reload, then add it back
-and reload again.
+### Changing the token
+
+The agent is given the token each time it is started, as the store has
+it then. After changing the token at Cloudflare, set it in its store
+and start the agent again:
+
+```console
+$ muructl secret set node cloudflared-token
+$ muructl tunnel restart
+muru: tunnel tunnel: a new agent (pid 4520) was connected after 1.2 s and took over; the agent before it (pid 4391) stopped in 0.4 s
+```
+
+`muructl tunnel restart` takes the listener's name, `tunnel` when none
+is given. It starts a new agent beside the one that runs, waits for the
+new agent to report that it is connected, and then asks the old one to
+stop, which finishes the requests it carries first. The hostnames are
+served throughout.
+
+- When the new agent is not connected within 30 seconds, or the time
+  `--timeout` gives, it is stopped, the old agent is left running and
+  the command fails, saying why. The same happens when the new agent
+  cannot be started, the token not being in its store.
+
+- A tunnel whose agent could not be started so far has one started at
+  once.
+
+- `--json` prints what was done: both agents' processes and how long
+  each step took.
+
+- `muructl events` records `tunnel.restarted`, or
+  `tunnel.restart_failed`.
+
+An agent that exits and is started again by the daemon also takes the
+token as the store has it then. When the token is no longer in the
+store, the tunnel's state is `failed` until it is.
+
+`muructl daemon restart`, an upgrade and `muructl daemon reload` leave
+a running agent with the token it has.
 
 The agent's output is in `tunnels/NAME.log` in the daemon's log
 directory. `cloudflared` writes `Configuration file /dev/null was
@@ -175,6 +210,11 @@ muru: the tunnel is up
 
 - When `cloudflared` is not found or the token cannot be read,
   `muructl serve` does not start, and says which.
+
+- An agent that exits and is started again reads the token again, so
+  it has the file's content as it is then. To change the token, replace
+  the container, as for its other secrets. `muructl tunnel restart` is
+  the daemon's.
 
 - On `SIGTERM`, `/readyz` fails and the agent is asked to stop at the
   same moment. `muructl serve` waits for the agent to finish the
@@ -281,8 +321,9 @@ writes it to no file.
   listener's name and the status class.
 
 - `muructl events` shows `tunnel.started`, `tunnel.adopted`,
-  `tunnel.up`, `tunnel.down`, `tunnel.exited`, `tunnel.failed` and
-  `tunnel.stopped`, under the subject `tunnel NAME`.
+  `tunnel.up`, `tunnel.down`, `tunnel.exited`, `tunnel.failed`,
+  `tunnel.stopped`, `tunnel.restarted` and `tunnel.restart_failed`,
+  under the subject `tunnel NAME`.
 
 - The daemon's dashboard names each tunnel and its state beside the
   listeners.
@@ -296,7 +337,9 @@ writes it to no file.
   visitor gets Cloudflare's error 1033 until an agent connects again:
   through a daemon's shutdown and next start, and through the removal
   and return of a tunnel listener. A daemon restart or upgrade keeps
-  the agent and has no such gap.
+  the agent and has no such gap, and neither has
+  `muructl tunnel restart`, which has two agents connected while one
+  takes over from the other.
 
 - **Cloudflare limits what passes through a tunnel**: how long a
   response may take before Cloudflare answers `524` while the worker

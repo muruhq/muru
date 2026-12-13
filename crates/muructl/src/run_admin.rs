@@ -2109,6 +2109,26 @@ impl Admin for Service {
         }))
     }
 
+    /// Section 13.18: a tunnel's agent is started again by hand under
+    /// the daemon alone, and each of the others says why it has no need
+    /// of it.
+    async fn restart_tunnel(
+        &self,
+        _: Request<pb::RestartTunnelRequest>,
+    ) -> Result<Response<pb::RestartTunnelResponse>, Status> {
+        let why = if self.state.named_tunnel.is_some() {
+            "muructl tunnel restart is for a daemon's tunnel listener: under muructl serve the \
+             container is replaced to give its tunnel another token, and its agent reads the \
+             token again whenever it is started after an exit"
+        } else {
+            "muructl tunnel restart is for a daemon's tunnel listener: there is no named \
+             tunnel here, and a development run's quick tunnel has no token to change and \
+             would come back under another address"
+        };
+
+        Err(Status::failed_precondition(why))
+    }
+
     /// Section 9.17: start, stop, restart or signal one of them. Nothing
     /// is kept: a service stopped here is started with the next run.
     async fn act_on_service(
