@@ -1446,7 +1446,7 @@ pub struct Context<'a> {
     /// The client's address: the peer, or what a trusted proxy forwarded.
     pub peer: SocketAddr,
     /// The peer that connected, when it was a trusted proxy (section 4.7).
-    pub proxy: Option<SocketAddr>,
+    pub proxy: Option<crate::proxy::Peer>,
     /// The listener's address.
     pub local: SocketAddr,
     /// What the listener is called wherever a listener is named: its

@@ -68,6 +68,9 @@ pub mod upstream;
 pub mod wake;
 pub mod websocket;
 
+pub use muru_common::listen::Address;
+pub use proxy::{Peer, UNIX_ADDRESS};
+
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 
@@ -844,11 +847,78 @@ impl Pools {
     }
 }
 
+/// A bound, listening socket handed to the edge: a TCP one, or a Unix
+/// socket (section 4.2).
+pub enum Socket {
+    /// A TCP listener.
+    Tcp(std::net::TcpListener),
+    /// A Unix socket listener.
+    Unix(std::os::unix::net::UnixListener),
+}
+
+impl Socket {
+    /// The address the socket is bound to, as a listener is named.
+    pub fn address(&self) -> std::io::Result<Address> {
+        match self {
+            Self::Tcp(listener) => listener.local_addr().map(Address::from),
+            Self::Unix(listener) => unix_address(&listener.local_addr()?),
+        }
+    }
+
+    /// Another descriptor of the same listening socket.
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(listener) => listener.try_clone().map(Self::Tcp),
+            Self::Unix(listener) => listener.try_clone().map(Self::Unix),
+        }
+    }
+}
+
+impl std::os::fd::AsRawFd for Socket {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match self {
+            Self::Tcp(listener) => listener.as_raw_fd(),
+            Self::Unix(listener) => listener.as_raw_fd(),
+        }
+    }
+}
+
+impl From<std::os::fd::OwnedFd> for Socket {
+    /// A listening socket from its descriptor, told apart by the family
+    /// of the address it is bound to rather than by where it comes in a
+    /// list, so a changed order or a mix of kinds is never misread. A
+    /// descriptor whose address cannot be read is taken as TCP, and
+    /// fails as one where it is used.
+    fn from(fd: std::os::fd::OwnedFd) -> Self {
+        let unix = std::os::unix::net::UnixListener::from(fd);
+
+        // getsockname on a socket of another family gives an address
+        // that is not a Unix one, which the standard library refuses.
+
+        match unix.local_addr() {
+            Ok(_) => Self::Unix(unix),
+            Err(_) => Self::Tcp(std::net::TcpListener::from(std::os::fd::OwnedFd::from(
+                unix,
+            ))),
+        }
+    }
+}
+
+/// The address of a Unix socket listener from what it is bound to: its
+/// path, which is absolute since it was bound by one.
+fn unix_address(bound: &std::os::unix::net::SocketAddr) -> std::io::Result<Address> {
+    bound
+        .as_pathname()
+        .map(|path| Address::Unix(path.to_path_buf()))
+        .ok_or_else(|| std::io::Error::other("the Unix socket listener is bound to no path"))
+}
+
 /// A listener handed to the edge by the daemon, with whether it carries TLS.
 pub struct Inherited {
     /// The bound, listening socket.
-    pub listener: std::net::TcpListener,
-    /// Terminate TLS with the certificates of the snapshot's hosts.
+    pub listener: Socket,
+    /// Terminate TLS with the certificates of the snapshot's hosts; a
+    /// Unix socket never does.
     pub tls: bool,
 }
 
@@ -886,7 +956,7 @@ struct Shared {
     tuning: Vec<RwLock<Arc<Tuning>>>,
     /// The listeners' addresses, in listener order, by which a snapshot
     /// names them.
-    addresses: Vec<SocketAddr>,
+    addresses: Vec<Address>,
     /// Where plain HTTP requests are redirected instead of being served.
     redirect_to: Option<SocketAddr>,
     /// The port of the first TLS listener, for hosts that insist on HTTPS.
@@ -941,15 +1011,16 @@ impl Shared {
     }
 
     /// The tunnel's listener, when `local` is its address.
-    fn tunnel_on(&self, local: &SocketAddr) -> Option<&TunnelServed> {
+    fn tunnel_on(&self, local: &Address) -> Option<&TunnelServed> {
         self.tunnel
             .as_ref()
-            .filter(|tunnel| tunnel.address == *local)
+            .filter(|tunnel| local.tcp() == Some(tunnel.address))
     }
 
     /// What the listener at `local` is called wherever a listener is
-    /// named: its address, or `tunnel`.
-    fn listener_name(&self, local: &SocketAddr) -> String {
+    /// named: its address, `unix:` and its path for a Unix socket, or
+    /// `tunnel`.
+    fn listener_name(&self, local: &Address) -> String {
         match self.tunnel_on(local) {
             Some(_) => tunnel::LISTENER.to_owned(),
             None => local.to_string(),
@@ -979,7 +1050,7 @@ impl LimitsControl {
     pub fn apply(
         &self,
         limits: Limits,
-        listeners: &std::collections::HashMap<SocketAddr, ListenerLimits>,
+        listeners: &std::collections::HashMap<Address, ListenerLimits>,
     ) {
         let shared = &self.shared;
 
@@ -1056,13 +1127,16 @@ enum Tls {
     Hosts(Arc<tls::Resolver>),
 }
 
-/// The address a connection on a Unix socket listener is given for its
-/// peer and its listener: loopback, since only processes on the machine
-/// reach the socket. A detour's run serves the daemon's edge this way,
-/// and trusts it as a development run trusts loopback peers (section
-/// 13.12).
-pub const UNIX_ADDRESS: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+/// A Unix socket listener as its accept loop has it (section 4.2).
+struct UnixBound {
+    listener: tokio::net::UnixListener,
+    /// What the listener is named by: `unix:` and its path.
+    address: Address,
+    /// The socket is a detour's run's (section 13.12), reached by the
+    /// daemon's edge alone, whose word on how a request reached it is
+    /// believed.
+    detour: bool,
+}
 
 /// The Server-Timing metric that marks a response to a request carrying
 /// a detour's preview which the detour's paths sent to the serving
@@ -1072,8 +1146,9 @@ pub const SERVED_ELSEWHERE: &str = "muru-release";
 /// A bound edge, ready to run.
 pub struct Edge {
     listeners: Vec<(TcpListener, SocketAddr, Option<Tls>)>,
-    /// A Unix socket listener, the one a detour's run serves on.
-    unix: Option<tokio::net::UnixListener>,
+    /// The Unix socket listeners: a daemon's edge's, a `muructl serve`
+    /// process's, or the one a detour's run serves on.
+    unix: Vec<UnixBound>,
     local: SocketAddr,
     shared: Arc<Shared>,
 }
@@ -1105,39 +1180,46 @@ impl Edge {
             "the edge needs at least one listener"
         );
         let mut listeners = Vec::new();
+        let mut unix = Vec::new();
 
         for inherited in inherited {
-            inherited.listener.set_nonblocking(true)?;
-            let listener = TcpListener::from_std(inherited.listener)?;
-            let tls = inherited.tls.then(|| Tls::Hosts(Arc::clone(&resolver)));
-            listeners.push((listener, tls));
+            match inherited.listener {
+                Socket::Tcp(listener) => {
+                    listener.set_nonblocking(true)?;
+                    let listener = TcpListener::from_std(listener)?;
+                    let tls = inherited.tls.then(|| Tls::Hosts(Arc::clone(&resolver)));
+                    listeners.push((listener, tls));
+                }
+                Socket::Unix(listener) => unix.push(unix_bound(listener, false)?),
+            }
         }
 
-        Self::with_listeners(config, listeners, None).await
+        Self::with_listeners(config, listeners, unix).await
     }
 
     async fn with_listener(config: Config, http: TcpListener) -> anyhow::Result<Self> {
-        Self::with_listeners(config, vec![(http, None)], None).await
+        Self::with_listeners(config, vec![(http, None)], Vec::new()).await
     }
 
     /// Prepare the edge on a Unix socket bound elsewhere and no TCP
-    /// listener: a detour's run, which binds its socket before its
-    /// workers start so the daemon can check it (section 13.12). It takes
-    /// HTTP/1.1 and HTTP/2 by prior knowledge alike, told apart by the
-    /// connection preface, and never TLS.
+    /// listener of its own: a `muructl serve` process told to listen on
+    /// one (section 13.9), or with `detour` a detour's run, which binds
+    /// its socket before its workers start so the daemon can check it
+    /// (section 13.12). It takes HTTP/1.1 and HTTP/2 by prior knowledge
+    /// alike, told apart by the connection preface, and never TLS.
     pub async fn bind_unix(
         config: Config,
         listener: std::os::unix::net::UnixListener,
+        detour: bool,
     ) -> anyhow::Result<Self> {
-        listener.set_nonblocking(true)?;
-        let listener = tokio::net::UnixListener::from_std(listener)?;
-        Self::with_listeners(config, Vec::new(), Some(listener)).await
+        let unix = vec![unix_bound(listener, detour)?];
+        Self::with_listeners(config, Vec::new(), unix).await
     }
 
     async fn with_listeners(
         config: Config,
         mut listeners: Vec<(TcpListener, Option<Tls>)>,
-        unix: Option<tokio::net::UnixListener>,
+        unix: Vec<UnixBound>,
     ) -> anyhow::Result<Self> {
         let local = match listeners.first() {
             Some((listener, _)) => listener.local_addr()?,
@@ -1233,18 +1315,18 @@ impl Edge {
             .find(|(_, _, acceptor)| acceptor.is_some())
             .map(|(_, address, _)| address.port());
 
-        // The Unix listener, when there is one, comes after the TCP ones
-        // in the listeners' admission and tuning.
+        // The Unix listeners come after the TCP ones in the listeners'
+        // admission and tuning.
 
-        let addresses: Vec<SocketAddr> = bound
+        let addresses: Vec<Address> = bound
             .iter()
-            .map(|(_, address, _)| *address)
-            .chain(unix.as_ref().map(|_| UNIX_ADDRESS))
+            .map(|(_, address, _)| Address::Tcp(*address))
+            .chain(unix.iter().map(|unix| unix.address.clone()))
             .collect();
-        let is_tunnel = |address: &SocketAddr| {
+        let is_tunnel = |address: &Address| {
             tunnel
                 .as_ref()
-                .is_some_and(|tunnel| tunnel.address == *address)
+                .is_some_and(|tunnel| address.tcp() == Some(tunnel.address))
         };
 
         let admission = addresses
@@ -1396,11 +1478,13 @@ impl Edge {
         self.shared.tunnel.as_ref().map(|tunnel| tunnel.address)
     }
 
-    /// Every listener's address and whether it carries TLS.
-    pub fn listeners(&self) -> Vec<(SocketAddr, bool)> {
+    /// Every listener's address and whether it carries TLS, the Unix
+    /// socket listeners after the TCP ones.
+    pub fn listeners(&self) -> Vec<(Address, bool)> {
         self.listeners
             .iter()
-            .map(|(_, address, acceptor)| (*address, acceptor.is_some()))
+            .map(|(_, address, acceptor)| (Address::Tcp(*address), acceptor.is_some()))
+            .chain(self.unix.iter().map(|unix| (unix.address.clone(), false)))
             .collect()
     }
 
@@ -1457,11 +1541,11 @@ impl Edge {
             })
             .collect();
 
-        if let Some(listener) = self.unix {
+        for (index, unix) in self.unix.into_iter().enumerate() {
             accepting.push(Box::pin(accept_unix(
-                listener,
+                unix,
                 Arc::clone(&self.shared),
-                unix_index,
+                unix_index + index,
             )));
         }
 
@@ -1493,6 +1577,11 @@ async fn accept(
 ) -> anyhow::Result<()> {
     let mut draining = shared.draining.subscribe();
     let admission = Arc::clone(&shared.admission[index]);
+    let on = Arc::new(Local {
+        listener: Address::Tcp(local),
+        address: local,
+        detour: false,
+    });
 
     // The loop counts as a connection while it runs, so a drain waits for
     // it to see the drain: a connection accepted as the drain begins is
@@ -1521,18 +1610,19 @@ async fn accept(
         // address. Everything from here on, trust and limits and what
         // the logs and the application are told, has the IPv4 address.
 
-        let peer = proxy::canonical(peer);
+        let peer = Peer::Tcp(proxy::canonical(peer));
+        let on = Arc::clone(&on);
 
         // Section 4.18: a client over its share is closed at once; a full
         // listener answers 503 while the reserve lasts and closes beyond
         // it, pausing a moment before the next accept.
 
-        let trusted = match shared.tunnel_on(&local) {
+        let trusted = match shared.tunnel_on(&on.listener) {
             Some(tunnel) => tunnel.trust.trusts(&peer),
-            None => shared.pools.current().trust_on(&local).trusts(&peer),
+            None => shared.pools.current().trust_on(&on.listener).trusts(&peer),
         };
 
-        let guard = match admission.admit(peer.ip(), trusted) {
+        let guard = match admission.admit(peer.address().ip(), trusted) {
             connections::Admission::Accept(guard) => guard,
             connections::Admission::ClientLimit => {
                 tracing::debug!(%peer, "connection closed: the client holds its share");
@@ -1540,34 +1630,11 @@ async fn accept(
                 continue;
             }
             connections::Admission::Overloaded => {
-                let admission = Arc::clone(&admission);
-                let plain = acceptor.is_none();
-                admission.overload_started();
-                tokio::spawn(async move {
-                    let mut stream = stream;
-
-                    // The answer is written and the write side closed, then
-                    // whatever the client sent is read until it closes too,
-                    // so the client sees the answer rather than a reset.
-
-                    if plain {
-                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-                        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                            stream.write_all(connections::OVERLOADED).await?;
-                            stream.shutdown().await?;
-                            let mut sink = [0u8; 4096];
-
-                            while stream.read(&mut sink).await? > 0 {}
-
-                            Ok::<(), std::io::Error>(())
-                        })
-                        .await;
-                    }
-
-                    drop(stream);
-                    admission.overload_finished();
-                });
+                tokio::spawn(overloaded(
+                    stream,
+                    Arc::clone(&admission),
+                    acceptor.is_none(),
+                ));
                 continue;
             }
             connections::Admission::Paused => {
@@ -1590,7 +1657,7 @@ async fn accept(
                     // Section 6.13: a listener may keep cleartext HTTP/2
                     // to some clients.
 
-                    if !shared.pools.current().allows_h2c(&local, &peer)
+                    if !shared.pools.current().allows_h2c(&on.listener, &peer)
                         && opens_http2(&stream, tuning.limits.header_read_timeout).await
                     {
                         refuse_http2(stream).await;
@@ -1606,8 +1673,7 @@ async fn accept(
                         false,
                     ));
                     serve(
-                        stream, peer, local, None, shared, tuning, token, guard, trusted,
-                        connection,
+                        stream, peer, on, None, shared, tuning, token, guard, trusted, connection,
                     )
                     .await;
                 });
@@ -1647,7 +1713,7 @@ async fn accept(
                             serve(
                                 stream,
                                 peer,
-                                local,
+                                on,
                                 Some(info),
                                 shared,
                                 tuning,
@@ -1673,23 +1739,81 @@ async fn accept(
     }
 }
 
+/// A listener as the connections it accepts know it.
+struct Local {
+    /// What names the listener: its address, or `unix:` and its path.
+    listener: Address,
+    /// The listener as an address, for what has to be one: its own, or
+    /// the placeholder a Unix socket is given.
+    address: SocketAddr,
+    /// A detour's run's socket (section 13.12).
+    detour: bool,
+}
+
+/// A Unix socket bound elsewhere as a listener of the edge.
+fn unix_bound(
+    listener: std::os::unix::net::UnixListener,
+    detour: bool,
+) -> anyhow::Result<UnixBound> {
+    let address = unix_address(&listener.local_addr()?)?;
+    listener.set_nonblocking(true)?;
+
+    Ok(UnixBound {
+        listener: tokio::net::UnixListener::from_std(listener)?,
+        address,
+        detour,
+    })
+}
+
+/// Answer a connection a full listener cannot take with 503, when it is
+/// cleartext, and close it (section 4.18): the answer is written and the
+/// write side closed, then whatever the client sent is read until it
+/// closes too, so the client sees the answer rather than a reset.
+async fn overloaded<S>(mut stream: S, admission: Arc<connections::Connections>, plain: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    admission.overload_started();
+
+    if plain {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            stream.write_all(connections::OVERLOADED).await?;
+            stream.shutdown().await?;
+            let mut sink = [0u8; 4096];
+
+            while stream.read(&mut sink).await? > 0 {}
+
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+    }
+
+    drop(stream);
+    admission.overload_finished();
+}
+
 /// Accept connections on a Unix socket listener and serve each on its
-/// own task, until the edge drains. The peer is the daemon's edge, a
-/// proxy by construction: it takes a proxy's share of connections and
-/// keep-alive, and HTTP/2 by prior knowledge is always allowed.
-async fn accept_unix(
-    listener: tokio::net::UnixListener,
-    shared: Arc<Shared>,
-    index: usize,
-) -> anyhow::Result<()> {
+/// own task, until the edge drains. Every connection comes from the one
+/// peer with no address, a front proxy or the daemon's edge, so each is
+/// admitted as a proxy's whether or not its headers are trusted (section
+/// 4.18): it takes a proxy's share of connections and keep-alive. Its
+/// forwarding headers are applied only where `unix` is trusted.
+async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyhow::Result<()> {
     let mut draining = shared.draining.subscribe();
     let admission = Arc::clone(&shared.admission[index]);
+    let on = Arc::new(Local {
+        listener: unix.address,
+        address: UNIX_ADDRESS,
+        detour: unix.detour,
+    });
 
     // As a TCP listener's loop does, this one counts as a connection
     // while it runs, the listener dropped before the count.
 
     let accepting = Accepting {
-        listener,
+        listener: unix.listener,
         _token: Arc::clone(&shared.connections),
     };
 
@@ -1704,9 +1828,14 @@ async fn accept_unix(
         };
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
+        let on = Arc::clone(&on);
 
         let guard = match admission.admit(UNIX_ADDRESS.ip(), true) {
             connections::Admission::Accept(guard) => guard,
+            connections::Admission::Overloaded => {
+                tokio::spawn(overloaded(stream, Arc::clone(&admission), true));
+                continue;
+            }
             _ => {
                 drop(stream);
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1718,6 +1847,20 @@ async fn accept_unix(
         let tuning = shared.tuning(index);
 
         tokio::spawn(async move {
+            // Section 6.13: a listener may keep cleartext HTTP/2 to some
+            // peers, or with an empty list to none. A Unix socket cannot
+            // be looked at without reading, so what was read to tell is
+            // put back in front of the stream.
+
+            let mut stream = Prefixed::new(stream);
+
+            if !shared.pools.current().allows_h2c(&on.listener, &Peer::Unix)
+                && stream.opens_http2(tuning.limits.header_read_timeout).await
+            {
+                refuse_http2(stream).await;
+                return;
+            }
+
             let connection = Arc::new(development::Connection::new(
                 shared.request_ids.next(),
                 accepted,
@@ -1725,8 +1868,8 @@ async fn accept_unix(
             ));
             serve(
                 stream,
-                UNIX_ADDRESS,
-                UNIX_ADDRESS,
+                Peer::Unix,
+                on,
                 None,
                 shared,
                 tuning,
@@ -1737,6 +1880,94 @@ async fn accept_unix(
             )
             .await;
         });
+    }
+}
+
+/// A stream with what was read from it ahead of time put back in front:
+/// the reads give those bytes first, then the stream's own.
+struct Prefixed<S> {
+    read: Vec<u8>,
+    given: usize,
+    stream: S,
+}
+
+impl<S: AsyncRead + Unpin> Prefixed<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            read: Vec::new(),
+            given: 0,
+            stream,
+        }
+    }
+
+    /// Whether the stream opens with the HTTP/2 preface, read within
+    /// `timeout` and kept for whoever reads the stream next.
+    async fn opens_http2(&mut self, timeout: Duration) -> bool {
+        use tokio::io::AsyncReadExt as _;
+
+        let reading = async {
+            while self.read.len() < HTTP2_PREFACE.len() {
+                let mut buffer = [0u8; HTTP2_PREFACE.len()];
+                let wanted = HTTP2_PREFACE.len() - self.read.len();
+                let read = self.stream.read(&mut buffer[..wanted]).await.ok()?;
+                self.read.extend_from_slice(&buffer[..read]);
+
+                if read == 0 || self.read[..] != HTTP2_PREFACE[..self.read.len()] {
+                    return Some(false);
+                }
+            }
+
+            Some(true)
+        };
+
+        tokio::time::timeout(timeout, reading)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+
+        if this.given < this.read.len() {
+            let take = (this.read.len() - this.given).min(buffer.remaining());
+            buffer.put_slice(&this.read[this.given..this.given + take]);
+            this.given += take;
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        std::pin::Pin::new(&mut this.stream).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 
@@ -1797,7 +2028,7 @@ async fn opens_http2(stream: &tokio::net::TcpStream, timeout: Duration) -> bool 
 
 /// Answer a client that may not speak HTTP/2 in cleartext with 505, in
 /// HTTP/1.1, and close.
-async fn refuse_http2(mut stream: tokio::net::TcpStream) {
+async fn refuse_http2<S: AsyncWrite + Unpin>(mut stream: S) {
     use tokio::io::AsyncWriteExt as _;
 
     let _ = stream
@@ -1814,8 +2045,8 @@ async fn refuse_http2(mut stream: tokio::net::TcpStream) {
 #[allow(clippy::too_many_arguments)] // one call site per listener kind, each argument a distinct fact
 async fn serve<I>(
     io: I,
-    peer: SocketAddr,
-    local: SocketAddr,
+    peer: Peer,
+    on: Arc<Local>,
     tls: Option<pb::TlsInfo>,
     shared: Arc<Shared>,
     tuning: Arc<Tuning>,
@@ -1830,7 +2061,8 @@ async fn serve<I>(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let redirect_to = shared.redirect_to.filter(|_| tls.is_none());
     let state = Arc::clone(&shared);
-    let listener = shared.listener_name(&local);
+    let listener = shared.listener_name(&on.listener);
+    let local = on.address;
     let limits = Arc::clone(&tuning.limits);
 
     // Section 4.18: an idle keep-alive connection waits this long for its
@@ -1871,6 +2103,7 @@ async fn serve<I>(
         let served = Arc::clone(&served);
         let limits = Arc::clone(&limits);
         let connection = Arc::clone(&connection);
+        let on = Arc::clone(&on);
         let _ = first_request.send_replace(true);
         async move {
             // Section 11.7: the request's place on its connection, and in
@@ -1902,7 +2135,7 @@ async fn serve<I>(
             // the toolbar's paths included. What the gate answers itself
             // is given once the request has a record.
 
-            let through_tunnel = shared.tunnel_on(&local);
+            let through_tunnel = shared.tunnel_on(&on.listener);
             let mut gated = through_tunnel.and_then(|tunnel| tunnel.gate.answer(&mut parts));
 
             // Issue 1329: through the tunnel the toolbar is for a browser
@@ -1915,10 +2148,10 @@ async fn serve<I>(
             // Section 4.21: the daemon's edge tells a detour's run how each
             // request reached it, in a header only it sets. The header is
             // taken off before anything looks at the request, and believed
-            // only on the Unix socket, which the daemon's edge alone
-            // reaches.
+            // only on the run's own Unix socket, which the daemon's edge
+            // alone reaches.
 
-            let detour_run = local == UNIX_ADDRESS;
+            let detour_run = on.detour;
             let via = detour::Via::take(&mut parts.headers, detour_run);
             let toolbar_for_request = toolbar::for_request(detour_run, via.as_ref());
 
@@ -1968,7 +2201,9 @@ async fn serve<I>(
 
             let forwarded = match through_tunnel {
                 Some(tunnel) => tunnel.trust.resolve(&peer, &mut parts.headers),
-                None => routing.trust_on(&local).resolve(&peer, &mut parts.headers),
+                None => routing
+                    .trust_on(&on.listener)
+                    .resolve(&peer, &mut parts.headers),
             };
 
             // Section 4.19: a trusted proxy's own identifier for the
@@ -2005,7 +2240,11 @@ async fn serve<I>(
             }
 
             let redirect_to = redirect_to.filter(|_| !secure);
-            let client = forwarded.client.unwrap_or(peer);
+
+            // ADR 0142: an application is told an address for the peer
+            // of a Unix socket too, the loopback placeholder.
+
+            let client = forwarded.client.unwrap_or_else(|| peer.address());
             let proxy = forwarded.client.map(|_| peer);
 
             // Section 4.14: the client's class, from the address and
@@ -2654,12 +2893,18 @@ async fn serve<I>(
                                     .and_then(|value| value.to_str().ok())
                             })
                             .and_then(|value| value.parse::<http::uri::Authority>().ok());
-                        let listing = routing.local_listing(
-                            local,
-                            host.as_deref(),
-                            context.scheme,
-                            asked.and_then(|authority| authority.port_u16()),
-                        );
+
+                        // A Unix socket is no loopback listener a
+                        // browser reaches by a name.
+
+                        let listing = on.listener.tcp().and_then(|listener| {
+                            routing.local_listing(
+                                listener,
+                                host.as_deref(),
+                                context.scheme,
+                                asked.and_then(|authority| authority.port_u16()),
+                            )
+                        });
 
                         link::Handled::Response(link::reject(
                             &parts,
@@ -3607,9 +3852,18 @@ pub(crate) fn request_head(
             address: local.ip().to_string(),
             port: u32::from(context.forwarded_port.unwrap_or_else(|| local.port())),
         }),
-        proxy: context.proxy.map(|proxy| pb::Peer {
-            address: proxy.ip().to_string(),
-            port: u32::from(proxy.port()),
+        proxy: context.proxy.map(|proxy| match proxy {
+            Peer::Tcp(proxy) => pb::Peer {
+                address: proxy.ip().to_string(),
+                port: u32::from(proxy.port()),
+            },
+
+            // The proxy on a Unix socket is named by the socket, the
+            // listener's name: `unix:` and its path.
+            Peer::Unix => pb::Peer {
+                address: context.listener.to_owned(),
+                port: 0,
+            },
         }),
         tls: context.tls.cloned(),
         content_length,
@@ -3751,6 +4005,64 @@ mod tests {
         Bounds, CapLevel, Config, Edge, Limits, RequestLimits, RequestValues, access, compression,
         errors, occasions, proxy,
     };
+
+    #[test]
+    fn a_listening_socket_is_told_apart_by_the_family_of_its_address() {
+        // Section 13.4: what an edge hands back to a restarted daemon is
+        // descriptors alone, of TCP and Unix listeners in any order.
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("http.sock");
+        let unix = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let tcp6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let bound = tcp.local_addr().unwrap();
+        let bound6 = tcp6.local_addr().unwrap();
+
+        let socket = super::Socket::from(std::os::fd::OwnedFd::from(unix));
+        assert!(matches!(socket, super::Socket::Unix(_)));
+        assert_eq!(
+            socket.address().unwrap(),
+            super::Address::Unix(path.clone())
+        );
+        assert_eq!(
+            socket.address().unwrap().to_string(),
+            format!("unix:{}", path.display())
+        );
+
+        for (listener, bound) in [(tcp, bound), (tcp6, bound6)] {
+            let socket = super::Socket::from(std::os::fd::OwnedFd::from(listener));
+            assert!(matches!(socket, super::Socket::Tcp(_)));
+            assert_eq!(socket.address().unwrap(), super::Address::Tcp(bound));
+            assert_eq!(socket.try_clone().unwrap().address().unwrap(), bound.into());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_read_to_look_for_the_http2_preface_is_given_back() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Section 6.13: a Unix socket cannot be peeked at, so the bytes
+        // read to tell HTTP/2 by prior knowledge from HTTP/1.1 are put
+        // back in front of the stream.
+
+        for (sent, http2) in [
+            (&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nrest"[..], true),
+            (&b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], false),
+            (&b"PRI"[..], false),
+        ] {
+            let (mut client, server) = tokio::io::duplex(256);
+            client.write_all(sent).await.unwrap();
+            drop(client);
+
+            let mut stream = super::Prefixed::new(server);
+            assert_eq!(stream.opens_http2(Duration::from_secs(5)).await, http2);
+
+            let mut read = Vec::new();
+            stream.read_to_end(&mut read).await.unwrap();
+            assert_eq!(read, sent);
+        }
+    }
 
     #[test]
     fn a_request_without_its_body_loses_the_headers_that_describe_it() {

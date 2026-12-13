@@ -155,6 +155,9 @@ const RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120)
 struct Target {
     path: PathBuf,
     secrets: PathBuf,
+    /// The daemon's runtime directory, which a Unix socket listener
+    /// named by a bare name is resolved in.
+    run: PathBuf,
     running: Option<(client::Endpoint, pb::Status)>,
     /// The daemon's admin socket and its log, for a restart.
     socket: PathBuf,
@@ -173,7 +176,7 @@ impl Target {
 
     /// Check `text` as the daemon would were it the file.
     fn check(&self, text: &str) -> anyhow::Result<()> {
-        checked(text, &self.path, &self.secrets)
+        checked(text, &self.path, &self.secrets, &self.run)
     }
 
     /// The flags the daemon was started with that stand over the file.
@@ -187,8 +190,8 @@ impl Target {
 /// Check `text` as the daemon checks its file, as though it were at
 /// `path`. A refusal names the file, which some of the daemon's own
 /// messages leave to whoever started it to know.
-fn checked(text: &str, path: &Path, secrets: &Path) -> anyhow::Result<()> {
-    NodeSettings::check(text, path, secrets, &Overrides::default())
+fn checked(text: &str, path: &Path, secrets: &Path, run: &Path) -> anyhow::Result<()> {
+    NodeSettings::check(text, path, secrets, run, &Overrides::default())
         .map(drop)
         .map_err(|error| {
             let at = path.display().to_string();
@@ -212,6 +215,7 @@ async fn target(place: &Where) -> anyhow::Result<Target> {
         return Ok(Target {
             path: locations.config.path.clone(),
             secrets: locations.state.path.join("secrets"),
+            run: locations.run.path.clone(),
             running: None,
             socket,
             log,
@@ -236,6 +240,9 @@ async fn target(place: &Where) -> anyhow::Result<Target> {
     Ok(Target {
         path: PathBuf::from(&status.config),
         secrets: Path::new(&status.state_dir).join("secrets"),
+        run: socket
+            .parent()
+            .map_or_else(|| locations.run.path.clone(), Path::to_path_buf),
         running: Some((endpoint, status)),
         socket,
         log,
@@ -313,7 +320,7 @@ fn show(target: &Target, full: bool, json: bool) -> anyhow::Result<()> {
 
     if json {
         let document = if full {
-            full_form(&text, &target.path, target.start_flags())?
+            full_form(&text, &target.path, &target.run, target.start_flags())?
         } else {
             text
         };
@@ -326,7 +333,10 @@ fn show(target: &Target, full: bool, json: bool) -> anyhow::Result<()> {
     }
 
     if full {
-        print!("{}", full_form(&text, &target.path, target.start_flags())?);
+        print!(
+            "{}",
+            full_form(&text, &target.path, &target.run, target.start_flags())?
+        );
         return Ok(());
     }
 
@@ -364,7 +374,7 @@ fn check(target: &Target, file: Option<PathBuf>, json: bool) -> anyhow::Result<(
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let path = std::fs::canonicalize(&file).unwrap_or(file);
-    checked(&text, &path, &target.secrets)?;
+    checked(&text, &path, &target.secrets, &target.run)?;
     valid(&path)
 }
 
@@ -773,11 +783,38 @@ fn write_whole(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The comment lines that say, for each `[[listener]]` whose address is
+/// a Unix socket's bare name, the path the name resolves to, which is
+/// what a front proxy is pointed at and what names the listener
+/// everywhere else.
+fn resolved_sockets(listeners: &toml::Value, run: &Path) -> String {
+    use muru_config::listen::{LISTENERS_DIR, Written};
+
+    let directory = run.join(LISTENERS_DIR);
+
+    listeners
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|listener| listener.get("address")?.as_str())
+        .filter_map(|address| match Written::parse(address) {
+            Ok(written @ Written::Name(_)) => Some(format!(
+                "# address = {address:?} is the socket {}\n",
+                written.resolve(&directory)
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Every setting of the file's plain tables: what the file sets, marked
 /// so, and every other key as a comment with its default. The tables
 /// that hold a list or named entries are written as the file has them.
 /// The result is a file the daemon takes, and means what the file means.
-fn full_form(text: &str, path: &Path, flags: &[String]) -> anyhow::Result<String> {
+/// A Unix socket listener the file names by a bare name is written as
+/// the file has it, with the path it resolves to in `run`, the daemon's
+/// runtime directory, in a comment beside it.
+fn full_form(text: &str, path: &Path, run: &Path, flags: &[String]) -> anyhow::Result<String> {
     let mut file: toml::Table = text
         .parse()
         .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
@@ -848,6 +885,10 @@ fn full_form(text: &str, path: &Path, flags: &[String]) -> anyhow::Result<String
                     name.clone(),
                     own.clone(),
                 )]))?);
+
+                if name == "listener" {
+                    out.push_str(&resolved_sockets(own, run));
+                }
             } else {
                 out.push_str(&format!("\n# {name}: none in the file\n"));
             }
@@ -1028,14 +1069,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("muru.toml");
         let check = |text: &str| {
-            NodeSettings::check(text, &path, directory.path(), &Overrides::default()).map(drop)
+            NodeSettings::check(
+                text,
+                &path,
+                directory.path(),
+                directory.path(),
+                &Overrides::default(),
+            )
+            .map(drop)
         };
 
         check(TEMPLATE).unwrap();
+        let run = Path::new("/run/muru");
 
         let text = "[[listener]]\naddress = \"127.0.0.1:8080\"\n\n[limits]\nmax_body_size = \"50MB\"\n\n\
                     [condition.busy]\nwhen = \"queue_depth{app='shop'} > 5\"\n";
-        let full = full_form(text, &path, &["--metrics".to_owned()]).unwrap();
+        let full = full_form(text, &path, run, &["--metrics".to_owned()]).unwrap();
         check(&full).unwrap_or_else(|error| panic!("{error}\n{full}"));
         assert!(
             full.contains("max_body_size = \"50MB\"  # the file"),
@@ -1046,15 +1095,31 @@ mod tests {
         assert!(full.contains("started with --metrics"), "{full}");
         assert!(full.contains("[[listener]]"), "{full}");
 
+        // A Unix socket listener named by a bare name is shown as the
+        // file writes it, with the path it resolves to beside it.
+
+        let sockets = "[[listener]]\naddress = \"unix:http.sock\"\n\n\
+                       [[listener]]\naddress = \"unix:/srv/api.sock\"\n";
+        let shown = full_form(sockets, &path, run, &[]).unwrap();
+        assert!(shown.contains("address = \"unix:http.sock\"\n"), "{shown}");
+        assert!(
+            shown.contains(
+                "# address = \"unix:http.sock\" is the socket unix:/run/muru/l/http.sock\n"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("is the socket unix:/srv"), "{shown}");
+        check(&shown).unwrap_or_else(|error| panic!("{error}\n{shown}"));
+
         // With no file it is the defaults, and still a file.
 
-        check(&full_form("", &path, &[]).unwrap()).unwrap();
+        check(&full_form("", &path, run, &[]).unwrap()).unwrap();
 
         // Issue 1161: a relative path is shown as it is read, from the
         // file's directory.
 
         let relative = "[tools]\nwheel_dir = \"wheels\"\nuv = \"uv\"\n";
-        let shown = full_form(relative, &path, &[]).unwrap();
+        let shown = full_form(relative, &path, run, &[]).unwrap();
         let wheels = path.parent().unwrap().join("wheels");
         assert!(
             shown.contains(&format!("wheel_dir = \"{}\"", wheels.display())),

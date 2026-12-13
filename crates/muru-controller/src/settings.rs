@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 
 /// Settings a command line gives in place of the file's: `muructl daemon
@@ -32,8 +33,12 @@ pub struct Overrides {
 #[derive(Debug, Clone)]
 pub struct NodeSettings {
     /// The listeners, each with whether it carries TLS; the first is the
-    /// main one.
-    pub listeners: Vec<(SocketAddr, bool)>,
+    /// main one. A Unix socket listener is its resolved path (section
+    /// 4.2), a bare name being a socket in the runtime directory.
+    pub listeners: Vec<(Address, bool)>,
+    /// The files of the Unix socket listeners among them, each with the
+    /// owner, group and mode its file is given.
+    pub listener_sockets: Vec<crate::listen::SocketFile>,
     /// The `[limits]` table with the defaults for the rest (section 4.6).
     pub limits: muru_edge::Limits,
     /// Which of the caps on what an application may ask for a request
@@ -175,15 +180,21 @@ impl Overrides {
 impl NodeSettings {
     /// Read and check the file at `path`, which need not exist, with the
     /// overrides laid over it. A file store without a path lives under
-    /// `secrets_dir`.
-    pub fn read(path: &Path, secrets_dir: &Path, overrides: &Overrides) -> Result<Self, String> {
+    /// `secrets_dir`, and a Unix socket listener named by a bare name is
+    /// a socket under `run_dir`, the daemon's runtime directory.
+    pub fn read(
+        path: &Path,
+        secrets_dir: &Path,
+        run_dir: &Path,
+        overrides: &Overrides,
+    ) -> Result<Self, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(format!("reading {}: {error}", path.display())),
         };
 
-        Self::check(&text, path, secrets_dir, overrides)
+        Self::check(&text, path, secrets_dir, run_dir, overrides)
     }
 
     /// The settings a file with this text would give were it at `path`,
@@ -194,6 +205,7 @@ impl NodeSettings {
         text: &str,
         path: &Path,
         secrets_dir: &Path,
+        run_dir: &Path,
         overrides: &Overrides,
     ) -> Result<Self, String> {
         let document = muru_config::Document::parse(text)
@@ -211,7 +223,7 @@ impl NodeSettings {
             ));
         }
 
-        Self::from_document(&document, path, secrets_dir, overrides)
+        Self::from_document(&document, path, secrets_dir, run_dir, overrides)
     }
 
     /// The settings read only when the daemon starts, each as the reload
@@ -229,11 +241,13 @@ impl NodeSettings {
     }
 
     /// The settings of a parsed file, checked, with the overrides laid
-    /// over it.
+    /// over it. `run_dir` is the daemon's runtime directory, which a
+    /// Unix socket listener named by a bare name is resolved in.
     pub fn from_document(
         document: &muru_config::Document,
         path: &Path,
         secrets_dir: &Path,
+        run_dir: &Path,
         overrides: &Overrides,
     ) -> Result<Self, String> {
         // Issue 1161: the file's paths are absolute before anything
@@ -243,9 +257,14 @@ impl NodeSettings {
         absolute_paths(&mut document, path);
         let document = &document;
 
-        let listeners = match overrides.listen {
-            Some(listen) => vec![(muru_config::listen::canonical(listen), false)],
-            None => listeners_from(document)?,
+        // Section 4.2: each listener's address is resolved once, here,
+        // and is what names the listener everywhere from now on.
+
+        let resolved = resolved_listeners(document, run_dir)?;
+
+        let (listeners, listener_sockets) = match overrides.listen {
+            Some(listen) => (vec![(Address::from(listen), false)], Vec::new()),
+            None => listeners_from(document, &resolved),
         };
 
         let proxy = document.proxy.as_ref().map(crate::daemon::proxy_message);
@@ -322,11 +341,12 @@ impl NodeSettings {
 
         Ok(Self {
             listeners,
+            listener_sockets,
             limits: limits_from(document)?,
             caps_stated: crate::caps::node_stated(document.limits.as_ref()),
-            h2c: h2c_from(document)?,
-            listener_limits: listener_limits_from(document)?,
-            listener_proxies: listener_proxies_from(document)?,
+            h2c: h2c_from(document, &resolved)?,
+            listener_limits: listener_limits_from(document, &resolved)?,
+            listener_proxies: listener_proxies_from(document, &resolved)?,
             listener_certificates: listener_certificates_from(document)?,
             metrics: metrics_from(document, overrides.metrics)?,
             dashboard: dashboard_from(document, overrides.dashboard)?,
@@ -465,24 +485,74 @@ pub fn absolute_paths(document: &mut muru_config::Document, path: &Path) {
 /// be up on one machine at once.
 pub const DEFAULT_LISTENER: &str = "127.0.0.1:9080";
 
-/// The listeners of the file, or plain HTTP on the default address.
-fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, bool)>, String> {
+/// The address of each `[[listener]]` of the file, in order, as it is
+/// named once resolved (section 4.2): a Unix socket by its absolute
+/// path, a bare name being a socket in the directory `l` of the runtime
+/// directory. The keys that go with a listener's kind are checked, and
+/// the length of a socket's path, which a bind would refuse with an
+/// error that says nothing of it.
+pub fn resolved_listeners(
+    document: &muru_config::Document,
+    run_dir: &Path,
+) -> Result<Vec<Address>, String> {
+    let directory = run_dir.join(crate::listen::LISTENERS_DIR);
+    let mut resolved: Vec<Address> = Vec::new();
+
+    for listener in &document.listener {
+        let address = listener.written()?.resolve(&directory);
+
+        if let Some(path) = address.unix() {
+            muru_config::listen::check_path_length(path).map_err(|error| {
+                format!(
+                    "listener address {:?}: {error}; give a shorter path, or a shorter run \
+                     directory with --run-dir or MURU_RUN_DIR",
+                    listener.address
+                )
+            })?;
+        }
+
+        if resolved.contains(&address) {
+            return Err(format!(
+                "listener address {:?} is given twice: {address} is one listener",
+                listener.address
+            ));
+        }
+
+        resolved.push(address);
+    }
+
+    Ok(resolved)
+}
+
+/// The listeners of the file, or plain HTTP on the default address, and
+/// the files of those that are Unix sockets.
+fn listeners_from(
+    document: &muru_config::Document,
+    resolved: &[Address],
+) -> (Vec<(Address, bool)>, Vec<crate::listen::SocketFile>) {
     if document.listener.is_empty() {
-        return Ok(vec![(
-            DEFAULT_LISTENER.parse().expect("a literal address"),
-            false,
-        )]);
+        let default: SocketAddr = DEFAULT_LISTENER.parse().expect("a literal address");
+        return (vec![(Address::Tcp(default), false)], Vec::new());
     }
 
     let mut listeners = Vec::new();
+    let mut sockets = Vec::new();
 
-    for listener in &document.listener {
-        let address = muru_config::listen::tcp(&listener.address)
-            .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
-        listeners.push((address, listener.tls.on()));
+    for (listener, address) in document.listener.iter().zip(resolved) {
+        if let Some(path) = address.unix() {
+            sockets.push(crate::listen::SocketFile {
+                path: path.to_path_buf(),
+                owner: listener.owner.clone(),
+                group: listener.group.clone(),
+                mode: listener.socket_mode(),
+                group_of_directory: false,
+            });
+        }
+
+        listeners.push((address.clone(), listener.tls.on()));
     }
 
-    Ok(listeners)
+    (listeners, sockets)
 }
 
 /// The metrics address: the override, else the [metrics] table's listen
@@ -716,10 +786,13 @@ fn event_retention_from(
 }
 
 /// Section 6.13: the listeners that limit cleartext HTTP/2, checked.
-fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, String> {
+fn h2c_from(
+    document: &muru_config::Document,
+    resolved: &[Address],
+) -> Result<Vec<pb::H2cPolicy>, String> {
     let mut policies = Vec::new();
 
-    for listener in &document.listener {
+    for (listener, address) in document.listener.iter().zip(resolved) {
         let Some(allowed) = &listener.h2c else {
             continue;
         };
@@ -734,7 +807,7 @@ fn h2c_from(document: &muru_config::Document) -> Result<Vec<pb::H2cPolicy>, Stri
         muru_edge::proxy::Networks::parse(allowed)
             .map_err(|error| format!("listener {}: h2c: {error}", listener.address))?;
         policies.push(pb::H2cPolicy {
-            listener: listener.address.clone(),
+            listener: address.to_string(),
             allowed: allowed.clone(),
         });
     }
@@ -759,6 +832,9 @@ pub fn listener_certificates_from(
             .check()
             .map_err(|error| format!("listener {}: {error}", listener.address))?;
 
+        // A listener's own certificate means TLS, which a Unix socket
+        // listener is refused before this.
+
         let address = muru_config::listen::tcp(&listener.address)
             .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
         all.push((address, certificate.clone()));
@@ -771,10 +847,11 @@ pub fn listener_certificates_from(
 /// it, checked as the `[proxy]` table is.
 fn listener_proxies_from(
     document: &muru_config::Document,
+    resolved: &[Address],
 ) -> Result<Vec<pb::ListenerProxy>, String> {
     let mut all = Vec::new();
 
-    for listener in &document.listener {
+    for (listener, address) in document.listener.iter().zip(resolved) {
         let Some(table) = &listener.proxy else {
             continue;
         };
@@ -783,7 +860,7 @@ fn listener_proxies_from(
         muru_edge::proxy::Trust::from_snapshot(&proxy)
             .map_err(|error| format!("listener {}: proxy: {error}", listener.address))?;
         all.push(pb::ListenerProxy {
-            listener: listener.address.clone(),
+            listener: address.to_string(),
             proxy: Some(proxy),
         });
     }
@@ -795,10 +872,11 @@ fn listener_proxies_from(
 /// carries it, checked as the `[limits]` table's same keys are.
 fn listener_limits_from(
     document: &muru_config::Document,
+    resolved: &[Address],
 ) -> Result<Vec<pb::ListenerLimits>, String> {
     let mut all = Vec::new();
 
-    for listener in &document.listener {
+    for (listener, resolved) in document.listener.iter().zip(resolved) {
         let Some(table) = &listener.limits else {
             continue;
         };
@@ -863,7 +941,7 @@ fn listener_limits_from(
         }
 
         if !limits.is_empty() {
-            all.push(limits.to_message(address));
+            all.push(limits.to_message(&resolved.to_string()));
         }
     }
 
@@ -1208,6 +1286,7 @@ mod tests {
             &document,
             Path::new("/etc/muru/muru.toml"),
             Path::new("/var/lib/muru/secrets"),
+            Path::new("/run/muru"),
             &Overrides::default(),
         )
     }
@@ -1275,7 +1354,12 @@ mod tests {
         let path = directory.path().join("muru.toml");
         let read = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            NodeSettings::read(&path, directory.path(), &Overrides::default())
+            NodeSettings::read(
+                &path,
+                directory.path(),
+                directory.path(),
+                &Overrides::default(),
+            )
         };
 
         for (text, table) in [
@@ -1464,9 +1548,117 @@ mod tests {
             1
         );
         assert_eq!(
-            crate::urls::address_name(settings.listeners[0].0),
+            crate::urls::address_name(settings.listeners[0].0.tcp().unwrap()),
             "localhost"
         );
+    }
+
+    #[test]
+    fn a_unix_listener_is_named_by_its_resolved_path() {
+        // Section 4.2: a bare name is a socket in the directory `l` of
+        // the runtime directory, and the resolved path names the
+        // listener in every table the edge is sent.
+
+        let settings = settings(
+            "[[listener]]\naddress = '127.0.0.1:9080'\n\
+             [[listener]]\naddress = 'unix:http.sock'\ngroup = 'www-data'\nmode = '0666'\n\
+             h2c = ['unix']\n\
+             [listener.limits]\nmax_connections = 50\n\
+             [listener.proxy]\ntrusted = ['unix']\nheaders = ['x-forwarded-for']\n\
+             [[listener]]\naddress = 'unix:/srv/sockets/api.sock'\n",
+        )
+        .unwrap();
+        let named = "unix:/run/muru/l/http.sock";
+
+        assert_eq!(
+            settings
+                .listeners
+                .iter()
+                .map(|(address, tls)| (address.to_string(), *tls))
+                .collect::<Vec<_>>(),
+            [
+                ("127.0.0.1:9080".to_owned(), false),
+                (named.to_owned(), false),
+                ("unix:/srv/sockets/api.sock".to_owned(), false),
+            ]
+        );
+        assert_eq!(
+            settings.listener_sockets,
+            [
+                crate::listen::SocketFile {
+                    group: Some("www-data".to_owned()),
+                    mode: 0o666,
+                    ..crate::listen::SocketFile::at("/run/muru/l/http.sock".into())
+                },
+                crate::listen::SocketFile::at("/srv/sockets/api.sock".into()),
+            ]
+        );
+        assert_eq!(settings.listener_sockets[1].mode, 0o660);
+        assert_eq!(settings.h2c[0].listener, named);
+        assert_eq!(settings.listener_limits[0].listener, named);
+        assert_eq!(settings.listener_proxies[0].listener, named);
+    }
+
+    #[test]
+    fn a_listeners_keys_are_checked_against_its_kind() {
+        let refused = |text: &str| settings(text).unwrap_err();
+
+        // The keys of a socket's file are refused on a TCP listener, and
+        // TLS on a Unix socket.
+
+        for key in ["owner = 'muru'", "group = 'www-data'", "mode = '0660'"] {
+            let error = refused(&format!("[[listener]]\naddress = '0.0.0.0:80'\n{key}\n"));
+            assert!(error.contains("is for a Unix socket listener"), "{error}");
+        }
+
+        let error = refused("[[listener]]\naddress = 'unix:http.sock'\ntls = true\n");
+        assert!(
+            error.contains("tls is not for a Unix socket listener"),
+            "{error}"
+        );
+
+        let error = refused("[[listener]]\naddress = 'unix:http.sock'\nmode = 'rw'\n");
+        assert!(error.contains("is not a mode"), "{error}");
+
+        // A relative path has no meaning of its own, and a name is
+        // lower case and at most 29 characters.
+
+        let error = refused("[[listener]]\naddress = 'unix:run/http.sock'\n");
+        assert!(error.contains("is a relative path"), "{error}");
+
+        let error = refused(&format!(
+            "[[listener]]\naddress = 'unix:{}'\n",
+            "a".repeat(30)
+        ));
+        assert!(error.contains("1 to 29 characters"), "{error}");
+
+        // The path's length is checked when the file is read, with the
+        // limit named.
+
+        let error = refused(&format!(
+            "[[listener]]\naddress = 'unix:/{}'\n",
+            "s".repeat(muru_config::listen::PATH_LIMIT)
+        ));
+        assert!(
+            error.contains(&format!("past the {}", muru_config::listen::PATH_LIMIT)),
+            "{error}"
+        );
+
+        // The same socket twice is one listener.
+
+        let error = refused(
+            "[[listener]]\naddress = 'unix:http.sock'\n\
+             [[listener]]\naddress = 'unix:/run/muru/l/http.sock'\n",
+        );
+        assert!(error.contains("is given twice"), "{error}");
+
+        // `unix:` in a list of peers is nginx's spelling; here it is the
+        // word.
+
+        let error = refused(
+            "[[listener]]\naddress = 'unix:http.sock'\n[listener.proxy]\ntrusted = ['unix:']\n",
+        );
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
     }
 
     #[test]
@@ -1599,6 +1791,7 @@ mod tests {
             &document,
             Path::new("muru.toml"),
             Path::new("secrets"),
+            Path::new("run"),
             &Overrides {
                 listen: Some("127.0.0.1:9000".parse().unwrap()),
                 user: Some("svc".to_owned()),

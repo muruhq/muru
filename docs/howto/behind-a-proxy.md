@@ -37,7 +37,7 @@ says that it is one.
 
 `trusted` lists addresses, CIDR ranges (IPv4 or IPv6), or the words
 `loopback`, `private` (RFC 1918, unique local and link-local addresses)
-and `unix`. `headers` lists the header types to apply from a trusted
+and `unix`, the peers of [a Unix socket listener](#a-proxy-on-a-unix-socket). `headers` lists the header types to apply from a trusted
 peer: `forwarded` (RFC 7239), `x-forwarded-for`, `x-forwarded-proto`,
 `x-forwarded-host`, `x-forwarded-port`, `x-forwarded-prefix`,
 `x-real-ip`, `cf-connecting-ip` and `true-client-ip`; the first four are
@@ -141,6 +141,104 @@ A trusted proxy's connections are exempt from the per-client connection
 share and are kept idle for `keep_alive_timeout_proxy`, as the
 [connections guide](connections.md) describes, on the listeners where it
 is trusted.
+
+## A proxy on a Unix socket
+
+A front proxy on the same machine can reach the daemon on a Unix socket.
+A listener's `address` is then `unix:` and the socket's path, or a bare
+name:
+
+```toml
+[[listener]]
+address = "unix:http.sock"
+group = "www-data"
+
+[listener.proxy]
+trusted = ["unix"]
+headers = ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]
+```
+
+| Address | The socket |
+| --- | --- |
+| `unix:NAME` | `NAME` in the directory `l` of the daemon's runtime directory: `/run/muru/l/http.sock` for a system daemon. A name is 1 to 29 characters of `a` to `z`, `0` to `9`, `.`, `_` and `-`, and does not start with a dot |
+| `unix:/absolute/path` | that path, in a directory that exists already |
+
+Any other relative path is refused, and so is a path longer than a
+socket's address holds, 103 bytes on macOS and 107 on Linux.
+
+Three keys beside the address say who may connect:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `owner` | the service user, or the daemon's own user when it is not root | the user that owns the socket, as a name or a number |
+| `group` | the owner's group | the socket's group: the one the proxy's user is in |
+| `mode` | `"0660"` | the socket's mode, in octal |
+
+A daemon that is not running as root sets a group it belongs to and a
+mode, and refuses another `owner`. The keys are refused on a listener
+with an `IP:PORT` address, and `tls` is refused on a Unix socket.
+
+Wherever Muru names the listener it gives `unix:` and the socket's whole
+path, which is what the proxy's configuration needs:
+
+```console
+$ muructl status
+serving  unix:/run/muru/l/http.sock
+```
+
+`muructl daemon start`, the daemon's log, `muructl status --json` and
+`muructl instance list` show the same, and `muructl daemon config show
+--full` shows the address as written with the socket it is beside it.
+For nginx:
+
+```nginx
+location / {
+    proxy_pass http://unix:/run/muru/l/http.sock:;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+**Trust.** `unix` in `trusted` is every connection that arrives on a
+Unix socket listener. `loopback`, `private`, an address and a range are
+TCP peers alone, so `trusted = ["loopback"]` does not trust a socket's
+peers, and nothing is trusted until `unix` is listed. `unix:` with a
+colon is refused. Who can connect at all is decided by the socket's
+owner, group and mode.
+
+**What the application sees.** A connection on a socket has no address.
+When its headers are trusted, the client is what they give and
+`muru.proxy_addr` is the listener's name, `unix:/run/muru/l/http.sock`.
+When they are not, `REMOTE_ADDR` is `127.0.0.1` with `REMOTE_PORT` `0`
+(ASGI: a `client` of `("127.0.0.1", 0)`), and the access log's client is
+`127.0.0.1`.
+
+**Connections.** Every connection on a Unix socket listener has a
+proxy's [share of connections and keep-alive timeout](connections.md),
+whether or not its headers are trusted.
+
+**HTTP/2.** A listener's `h2c` key takes `unix` for a socket's peers:
+left out, a proxy may speak HTTP/2 without TLS; `h2c = []` serves
+HTTP/1.1 alone.
+
+**The socket file.** The daemon makes the socket when it starts and
+keeps it across `muructl daemon restart`, an upgrade and a replacement
+of the edge, so the proxy's connections are not refused while the daemon
+is away. `muructl daemon stop --shutdown` removes it, and so does a
+`muructl daemon reload` after the listener is taken out of the file. A
+socket file left by a daemon that was killed is replaced at the next
+start. A socket something still answers on is not taken: the daemon
+refuses to start and names it. A file at the path that is not a socket
+is never removed.
+
+A Unix socket listener gives an application no URL of its own: `muructl
+open` and the URLs `muructl status` lists come from the `IP:PORT`
+listeners.
+
+Under `muructl serve`, `--listen unix:/PATH` does the same for a proxy
+in the same pod, as the [containers guide](containers.md#a-proxy-in-the-same-pod)
+shows.
 
 `muructl daemon reload` applies a changed `[proxy]` table and a changed
 `proxy` table of a listener to the requests that arrive from then on.

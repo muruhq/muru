@@ -4,7 +4,6 @@
 //! connection. The daemon pushes routing snapshots over the edge's control
 //! socket; the edge keeps the last good one.
 
-use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,9 +100,14 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
         // SAFETY: the daemon passed this descriptor for the edge to own,
         // and nothing else in this process refers to it.
 
-        let listener = unsafe { std::net::TcpListener::from_raw_fd(*fd) };
+        let listener = unsafe { std::os::fd::OwnedFd::from_raw_fd(*fd) };
+
+        // A TCP listener or a Unix socket, told apart by the address the
+        // descriptor is bound to (section 4.2).
+
+        let listener = muru_edge::Socket::from(listener);
         listener
-            .local_addr()
+            .address()
             .with_context(|| format!("the inherited listener {fd} has no address"))?;
         inherited.push(muru_edge::Inherited {
             listener,
@@ -111,7 +115,14 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
         });
     }
 
-    let listen = inherited[0].listener.local_addr()?;
+    // The edge is given its listeners and binds none of its own, so the
+    // address it would bind is only a placeholder when every listener is
+    // a Unix socket.
+
+    let listen = inherited
+        .iter()
+        .find_map(|inherited| inherited.listener.address().ok()?.tcp())
+        .unwrap_or(muru_edge::UNIX_ADDRESS);
 
     let handing_back = match &args.listener_socket {
         Some(path) => {
@@ -340,7 +351,7 @@ async fn reopen_files(
 /// closes.
 fn hand_back_listeners(
     path: &std::path::Path,
-    listeners: Vec<std::net::TcpListener>,
+    listeners: Vec<muru_edge::Socket>,
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
     let _ = std::fs::remove_file(path);
     let socket = std::os::unix::net::UnixListener::bind(path)
@@ -361,7 +372,7 @@ fn hand_back_listeners(
 struct Control {
     pools: Arc<muru_edge::Pools>,
     resolver: Arc<muru_edge::tls::Resolver>,
-    listeners: Vec<(SocketAddr, bool)>,
+    listeners: Vec<(muru_edge::Address, bool)>,
     access_log: Arc<muru_edge::access::AccessLog>,
     connections: muru_edge::ConnectionCounts,
     version: AtomicU64,

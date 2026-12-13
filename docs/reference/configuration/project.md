@@ -556,7 +556,9 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `factory` | boolean | `false` | Whether the entrypoint is a factory. |
 | `hooks` | string |  | The module providing the lifecycle hooks. |
 | `interface` | string | `"auto"` | The interface the entrypoint speaks. |
-| `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
+| `listen` | string | `"0.0.0.0:8080"` | Where the application is served: IP:PORT, or `unix:/PATH`, a Unix socket at an absolute path, for a proxy in the same pod that mounts the socket's directory too. |
+| `listen_group` | string | the group of the socket's directory | The group of the Unix socket `listen` names, as a name or a number. |
+| `listen_mode` | string | `"0660"` | The mode of the Unix socket `listen` names, in octal. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |

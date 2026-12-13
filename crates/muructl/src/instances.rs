@@ -425,6 +425,7 @@ pub fn configured(locations: &muru_controller::locations::Locations) -> Vec<regi
     let Ok(settings) = muru_controller::settings::NodeSettings::read(
         &locations.config.path,
         &locations.state.path.join("secrets"),
+        &locations.run.path,
         &muru_controller::settings::Overrides::default(),
     ) else {
         return Vec::new();
@@ -878,6 +879,15 @@ pub fn listen_column(listeners: &[registry::Listener]) -> String {
     let mut parts = Vec::new();
 
     for (address, tls) in addresses {
+        // A Unix socket listener is its whole name, `unix:` and its
+        // path, which has no host to leave out of the next.
+
+        if address.starts_with(muru_config::listen::UNIX_PREFIX) {
+            previous_host = None;
+            parts.push(address.to_owned());
+            continue;
+        }
+
         let (host, port) = address.rsplit_once(':').unwrap_or((address, ""));
 
         let shown = if previous_host == Some(host) {

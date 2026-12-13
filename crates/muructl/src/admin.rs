@@ -1548,6 +1548,7 @@ pub async fn daemon_run(args: DaemonRunArgs) -> anyhow::Result<()> {
     let settings = muru_controller::settings::NodeSettings::read(
         &locations.config.path,
         &locations.state.path.join("secrets"),
+        &locations.run.path,
         &overrides,
     )
     .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1919,15 +1920,19 @@ fn refuse_held_addresses(args: &DaemonRunArgs, locations: &Locations) -> anyhow:
     let Ok(settings) = muru_controller::settings::NodeSettings::read(
         &locations.config.path,
         &locations.state.path.join("secrets"),
+        &locations.run.path,
         &overrides,
     ) else {
         return Ok(());
     };
 
+    // A Unix socket listener in use is found by the bind, which connects
+    // to it; these are the addresses the registry is asked about.
+
     let addresses = settings
         .listeners
         .iter()
-        .map(|(address, _)| (*address, "listener"))
+        .filter_map(|(address, _)| Some((address.tcp()?, "listener")))
         .chain(
             settings
                 .dashboard

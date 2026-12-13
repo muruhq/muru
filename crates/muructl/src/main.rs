@@ -5929,8 +5929,27 @@ async fn run_with(
         .canonicalize()
         .unwrap_or_else(|_| resolved.project.clone());
     let (planned_http, planned_https) = addresses(&args, &resolved.serving);
-    let planned =
-        run_admin::configured_listeners(planned_http, tls.is_some().then_some(planned_https));
+
+    // Section 13.9: a serve process told to listen on a Unix socket is
+    // named by it wherever its listener is named, as `unix:` and the
+    // socket's path.
+
+    let serve_socket: Option<muru_edge::Address> = serve
+        .as_ref()
+        .and_then(|mode| mode.listen_socket.as_ref())
+        .map(|file| muru_edge::Address::Unix(file.path.clone()));
+
+    let planned = match &serve_socket {
+        Some(address) => vec![muru_controller::registry::Listener {
+            name: "http".to_owned(),
+            configured: address.to_string(),
+            bound: None,
+            tls: false,
+        }],
+        None => {
+            run_admin::configured_listeners(planned_http, tls.is_some().then_some(planned_https))
+        }
+    };
 
     let registered = match &serve {
         Some(mode) => run_admin::Registration::for_serve(
@@ -6457,9 +6476,27 @@ async fn run_with(
         None => (None, None),
     };
 
-    let bound = match detour_socket {
-        Some(listener) => muru_edge::Edge::bind_unix(edge_config, listener).await,
-        None => muru_edge::Edge::bind(edge_config).await,
+    // Section 13.9: serve binds its Unix socket as the daemon binds a
+    // listener's, a file a container that restarted left being removed
+    // when nothing answers on it, and serves it through the same code as
+    // a detour's.
+
+    let serve_listener = serve
+        .as_ref()
+        .and_then(|mode| mode.listen_socket.as_ref())
+        .map(|file| {
+            muru_controller::listen::bind(file, None).map_err(|error| {
+                anyhow::anyhow!("cannot listen on unix:{}: {error}", file.path.display())
+            })
+        });
+
+    let bound = match (detour_socket, serve_listener) {
+        (Some(listener), _) => muru_edge::Edge::bind_unix(edge_config, listener, true).await,
+        (None, Some(Ok(listener))) => {
+            muru_edge::Edge::bind_unix(edge_config, listener, false).await
+        }
+        (None, Some(Err(error))) => Err(error),
+        (None, None) => muru_edge::Edge::bind(edge_config).await,
     };
 
     watch_class_lists(Arc::clone(&class_policies), Arc::clone(&client_classes));
@@ -6505,7 +6542,21 @@ async fn run_with(
             )
         }
         (Some(https), _) => format!("http://{} and https://{https}", edge.local_addr()),
-        (None, _) => format!("http://{}", edge.local_addr()),
+        (None, _) => match &serve_socket {
+            Some(socket) => socket.to_string(),
+            None => format!("http://{}", edge.local_addr()),
+        },
+    };
+
+    // The addresses the edge serves, as a listener is named.
+
+    let serving_on: Vec<muru_edge::Address> = match (&detour, &serve_socket) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(socket)) => vec![socket.clone()],
+        (None, None) => std::iter::once(edge.local_addr())
+            .chain(edge.https_addr())
+            .map(muru_edge::Address::from)
+            .collect(),
     };
 
     // The workers said in HELLO what they are and how much they take at
@@ -6719,13 +6770,7 @@ async fn run_with(
         label.clone(),
         resolved.entrypoint.clone(),
         groups,
-        if detour.is_some() {
-            Vec::new()
-        } else {
-            std::iter::once(edge.local_addr())
-                .chain(edge.https_addr())
-                .collect()
-        },
+        serving_on.clone(),
         Arc::clone(&release_number),
         system.limits(),
     );
@@ -6950,14 +6995,7 @@ async fn run_with(
     let mut admin_serving = None;
 
     if let Some(registration) = &registration {
-        let bound: Vec<SocketAddr> = if detour.is_some() {
-            Vec::new()
-        } else {
-            std::iter::once(edge.local_addr())
-                .chain(edge.https_addr())
-                .collect()
-        };
-        registration.served(&bound, dashboard_address);
+        registration.served(&serving_on, dashboard_address);
 
         if let Some(directory) = &library.pythonpath {
             registration.note_runtime(directory);
@@ -6998,7 +7036,10 @@ async fn run_with(
 
     let mut title = match &detour_held {
         Some((_, opened, _)) => format!("{title} {}", detour::name(opened)),
-        None => format!("{title} {}", edge.local_addr()),
+        None => match &serve_socket {
+            Some(socket) => format!("{title} {socket}"),
+            None => format!("{title} {}", edge.local_addr()),
+        },
     };
 
     if let Some(address) = dashboard_address {
@@ -7022,7 +7063,10 @@ async fn run_with(
     if let Some(registration) = &registration {
         let mut listeners = match &detour_held {
             Some((_, opened, _)) => vec![format!("detour {}", detour::name(opened))],
-            None => vec![format!("http://{}", edge.local_addr())],
+            None => match &serve_socket {
+                Some(socket) => vec![socket.to_string()],
+                None => vec![format!("http://{}", edge.local_addr())],
+            },
         };
 
         if let Some(https) = edge.https_addr() {
@@ -7226,7 +7270,9 @@ async fn run_with(
             settings: serde_json::json!({
                 "app": label,
                 "entrypoint": resolved.entrypoint,
-                "listen": edge.local_addr().to_string(),
+                "listen": serve_socket
+                    .as_ref()
+                    .map_or_else(|| edge.local_addr().to_string(), ToString::to_string),
                 "processes": resolved.processes,
                 "threads": resolved.threads,
                 "groups": resolved.groups.keys().collect::<Vec<_>>(),
@@ -8048,6 +8094,13 @@ async fn run_with(
 
     if let Some(mode) = &serve {
         let _ = std::fs::remove_file(mode.run_dir.join(serve::PROBE_SOCKET));
+
+        // The socket serve listened on is its own, so it goes with the
+        // serve, as a daemon's does at a full shutdown.
+
+        if let Some(file) = &mode.listen_socket {
+            muru_controller::listen::remove(&file.path);
+        }
     }
 
     outcome

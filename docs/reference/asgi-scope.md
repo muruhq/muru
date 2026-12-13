@@ -40,7 +40,7 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `site_mode` | Only when the route has a [site mode](../howto/client-classes.md#method-restrictions-and-site-modes), such as `read-only` |
 | `upload_precheck` | `True` on an upload route's precheck, the request's headers sent before its body |
 | `tls` | Over HTTPS only: a dictionary with `version`, `cipher`, `server_name`, `alpn` and `ja4` |
-| `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, while `client` is the client it forwarded |
+| `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, or for a proxy on a Unix socket listener the listener's name, `unix:` and the socket's path, while `client` is the client it forwarded |
 | `subrequest` | Only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md); `muru.is_subrequest(scope)` reads it |
 | `rewritten_by` | Only on a client's request that a [rewrite rule](../howto/rewrite-rules.md) sent to this path: `"route"` for a rule of a route, `"project"` for a rule of the release, and `"project"` when a rule of each applied |
 | `original_method`, `original_path`, `original_query`, `original_host` | With `subrequest` or `rewritten_by`: the method, path, query string and host of the request as the client sent it, the path decoded as the scope's `path` is |

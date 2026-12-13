@@ -3508,8 +3508,27 @@ pub struct Compression {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Listener {
-    /// The address, as IP:PORT.
+    /// The address, as IP:PORT, or a Unix socket as `unix:/absolute/path`
+    /// or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9,
+    /// `.`, `_` and `-` not starting with a dot, is a socket in the
+    /// directory `l` of the daemon's runtime directory. A Unix socket's
+    /// peers are `unix` in `trusted` and `h2c`.
     pub address: String,
+    /// The user that owns a Unix socket, as a name or a number. Setting
+    /// another user's needs a daemon running as root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the service user, or the daemon's own user when it is not root"))]
+    pub owner: Option<String>,
+    /// The group of a Unix socket, as a name or a number: the group a
+    /// front proxy's user is in, to let it connect. A daemon that is not
+    /// root can set a group it belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the owner's group"))]
+    pub group: Option<String>,
+    /// The mode of a Unix socket, in octal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "0660"))]
+    pub mode: Option<String>,
     /// Whether TLS is terminated on it, with the certificates of the
     /// virtual hosts it serves, chosen by SNI. In place of `true`, a
     /// certificate of the listener's own, as `"certs:NAME"`, an entry
@@ -3520,9 +3539,9 @@ pub struct Listener {
     #[schemars(extend("default" = false))]
     pub tls: ListenerTls,
     /// Section 6.13: on a listener without TLS, the clients that may
-    /// speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or
-    /// private; every client when omitted, none when empty. The others
-    /// are served HTTP/1.1.
+    /// speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback,
+    /// private or, for the peers of a Unix socket, unix; every client
+    /// when omitted, none when empty. The others are served HTTP/1.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "every client"))]
     pub h2c: Option<Vec<String>>,
@@ -3536,6 +3555,58 @@ pub struct Listener {
     /// it accepts. An empty table trusts nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<Proxy>,
+}
+
+impl Listener {
+    /// The listener's address as written, with the keys that go with its
+    /// kind checked (section 4.2): `owner`, `group` and `mode` are a
+    /// Unix socket's, and `tls` is not. A bare name is resolved, and the
+    /// path's length checked, by whoever knows the runtime directory.
+    pub fn written(&self) -> Result<listen::Written, String> {
+        let address = &self.address;
+        let written = listen::Written::parse(address)
+            .map_err(|error| format!("listener address {address:?} {error}"))?;
+
+        if !written.is_unix() {
+            let stated = [
+                ("owner", &self.owner),
+                ("group", &self.group),
+                ("mode", &self.mode),
+            ];
+
+            if let Some((key, _)) = stated.iter().find(|(_, value)| value.is_some()) {
+                return Err(format!(
+                    "listener {address}: {key} is for a Unix socket listener, one whose address \
+                     is unix: and a path, and this one is a TCP address"
+                ));
+            }
+
+            return Ok(written);
+        }
+
+        if self.tls.on() {
+            return Err(format!(
+                "listener {address}: tls is not for a Unix socket listener, whose clients are \
+                 on the same host: the front proxy that connects to it terminates TLS"
+            ));
+        }
+
+        if let Some(mode) = &self.mode {
+            listen::parse_mode(mode)
+                .map_err(|error| format!("listener {address}: mode = {error}"))?;
+        }
+
+        Ok(written)
+    }
+
+    /// The mode of a Unix socket listener's file: the one stated, which
+    /// [`Listener::written`] has checked, else 0660.
+    pub fn socket_mode(&self) -> u32 {
+        self.mode
+            .as_deref()
+            .and_then(|mode| listen::parse_mode(mode).ok())
+            .unwrap_or(listen::DEFAULT_MODE)
+    }
 }
 
 /// A listener's `limits` table (sections 4.6 and 4.18): the keys of
@@ -3602,8 +3673,9 @@ words!(ForwardedHeaders { Keep => "keep", Consume => "consume" });
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
-    /// Addresses, CIDR ranges, or the words loopback, private and unix.
-    /// Nothing is trusted when empty.
+    /// Addresses, CIDR ranges, or the words loopback, private and unix:
+    /// unix is the peers of Unix socket listeners, which loopback does
+    /// not cover. Nothing is trusted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted: Vec<String>,
     /// The header types applied from trusted peers: forwarded,
@@ -9792,10 +9864,21 @@ pub struct ServeSettings {
     /// The application as module:callable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entrypoint: Option<String>,
-    /// Where the application is served, IP:PORT.
+    /// Where the application is served: IP:PORT, or `unix:/PATH`, a
+    /// Unix socket at an absolute path, for a proxy in the same pod that
+    /// mounts the socket's directory too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "0.0.0.0:8080"))]
     pub listen: Option<String>,
+    /// The mode of the Unix socket `listen` names, in octal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("default" = "0660"))]
+    pub listen_mode: Option<String>,
+    /// The group of the Unix socket `listen` names, as a name or a
+    /// number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-default" = "the group of the socket's directory"))]
+    pub listen_group: Option<String>,
     /// Where the probes and metrics are served, IP:PORT or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "0.0.0.0:9090"))]
@@ -12109,6 +12192,9 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let mut document = Document {
             listener: vec![Listener {
                 address: "127.0.0.1:8080".to_owned(),
+                owner: None,
+                group: None,
+                mode: None,
                 tls: ListenerTls::Flag(false),
                 h2c: Some(vec!["loopback".to_owned()]),
                 limits: Some(ListenerLimits {

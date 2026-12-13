@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
+use muru_config::listen::Address;
 use muru_config::{Host, Route};
 
 use crate::daemon::Info;
@@ -47,21 +48,24 @@ pub fn name_of(app: &str) -> String {
 
 /// The listeners that answer automatic names: the loopback ones of a
 /// user daemon that has them on.
-pub fn listeners(mode: Mode, on: bool, listeners: &[(SocketAddr, bool)]) -> Vec<SocketAddr> {
+pub fn listeners(mode: Mode, on: bool, listeners: &[(Address, bool)]) -> Vec<SocketAddr> {
     if !on || mode != Mode::User {
         return Vec::new();
     }
 
+    // A Unix socket listener is no loopback address a browser opens a
+    // name on, so it answers none.
+
     listeners
         .iter()
-        .map(|(address, _)| *address)
+        .filter_map(|(address, _)| address.tcp())
         .filter(|address| address.ip().is_loopback())
         .collect()
 }
 
 /// Whether every listener answers automatic names, so that several
 /// applications can serve with no host declared.
-pub fn cover(mode: Mode, on: bool, all: &[(SocketAddr, bool)]) -> bool {
+pub fn cover(mode: Mode, on: bool, all: &[(Address, bool)]) -> bool {
     !all.is_empty() && listeners(mode, on, all).len() == all.len()
 }
 
@@ -308,6 +312,19 @@ mod tests {
         assert!(!cover(Mode::User, true, &all));
         assert!(cover(Mode::User, true, &all[..2]));
         assert!(!cover(Mode::User, true, &[]));
+
+        // A Unix socket listener answers no name, so with one the
+        // listeners do not all answer them.
+
+        let with_socket = [
+            all[0].clone(),
+            (
+                "unix:/run/muru/l/http.sock".parse().expect("an address"),
+                false,
+            ),
+        ];
+        assert_eq!(listeners(Mode::User, true, &with_socket).len(), 1);
+        assert!(!cover(Mode::User, true, &with_socket));
     }
 
     #[test]

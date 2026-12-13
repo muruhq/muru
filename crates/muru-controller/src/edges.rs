@@ -16,18 +16,27 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use hyper_util::rt::TokioIo;
+use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 use muru_proto::edge::v1::edge_control_client::EdgeControlClient;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tonic::transport::{Channel, Endpoint, Uri};
 
-/// A listener the daemon bound for the edge.
+/// A listener the daemon bound for the edge: a TCP one or a Unix
+/// socket (section 4.2).
 pub struct Listener {
     /// The bound, listening socket.
-    pub socket: std::net::TcpListener,
+    pub socket: muru_edge::Socket,
     /// Whether the edge terminates TLS on it.
     pub tls: bool,
+}
+
+impl Listener {
+    /// What names the listener: its address, or `unix:` and its path.
+    pub fn address(&self) -> Option<Address> {
+        self.socket.address().ok()
+    }
 }
 
 /// How an edge is started.
@@ -121,8 +130,11 @@ impl EdgeProcess {
 
     /// Take over an edge a previous daemon started: it must answer on its
     /// control socket and hand its listeners back, so this daemon can
-    /// respawn it later. `tls` says which of them carry TLS, in order.
-    /// Its snapshot is replaced by the caller.
+    /// respawn it later. `known` is the listeners the edge was given,
+    /// each with whether it carries TLS: what comes back is descriptors
+    /// alone, each told apart by the address it is bound to, so the
+    /// order they come in and a mix of TCP and Unix sockets are never
+    /// misread (section 13.4). Its snapshot is replaced by the caller.
     #[allow(clippy::too_many_arguments)] // one call site, every argument a distinct location
     pub async fn adopt(
         pid: u32,
@@ -130,7 +142,7 @@ impl EdgeProcess {
         control: PathBuf,
         listener_socket: PathBuf,
         generation: u32,
-        tls: Vec<bool>,
+        known: Vec<(Address, bool)>,
         log: PathBuf,
         access_log: Option<PathBuf>,
         spool: PathBuf,
@@ -159,10 +171,12 @@ impl EdgeProcess {
         let mut listeners = Vec::new();
 
         while let Ok(fd) = crate::fdpass::recv_fd(&socket) {
-            listeners.push(Listener {
-                socket: std::net::TcpListener::from(fd),
-                tls: tls.get(listeners.len()).copied().unwrap_or(false),
-            });
+            let socket = muru_edge::Socket::from(fd);
+            let address = socket.address().ok();
+            let tls = known
+                .iter()
+                .any(|(known, tls)| *tls && Some(known) == address.as_ref());
+            listeners.push(Listener { socket, tls });
         }
 
         anyhow::ensure!(!listeners.is_empty(), "the edge handed no listener back");
@@ -192,27 +206,27 @@ impl EdgeProcess {
     }
 
     /// The address the edge's first listener serves.
-    pub fn listen(&self) -> std::io::Result<std::net::SocketAddr> {
-        self.spec.listeners[0].socket.local_addr()
+    pub fn listen(&self) -> std::io::Result<Address> {
+        self.spec.listeners[0].socket.address()
     }
 
     /// Every listener's address and whether it carries TLS.
-    pub fn listeners(&self) -> Vec<(std::net::SocketAddr, bool)> {
+    pub fn listeners(&self) -> Vec<(Address, bool)> {
         self.spec
             .listeners
             .iter()
-            .filter_map(|listener| Some((listener.socket.local_addr().ok()?, listener.tls)))
+            .filter_map(|listener| Some((listener.address()?, listener.tls)))
             .collect()
     }
 
-    /// A copy of the listening socket on an address the edge serves, so
-    /// a replacement on changed listeners keeps the backlog of those it
-    /// keeps.
-    pub fn socket_on(&self, address: std::net::SocketAddr) -> Option<std::net::TcpListener> {
+    /// A copy of the listening socket of a listener the edge serves,
+    /// found by its name, so a replacement on changed listeners keeps
+    /// the backlog of those it keeps.
+    pub fn socket_on(&self, address: &Address) -> Option<muru_edge::Socket> {
         self.spec
             .listeners
             .iter()
-            .find(|listener| listener.socket.local_addr().ok() == Some(address))
+            .find(|listener| listener.address().as_ref() == Some(address))
             .and_then(|listener| listener.socket.try_clone().ok())
     }
 

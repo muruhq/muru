@@ -1456,6 +1456,13 @@ impl Identity {
         unsafe { libc::geteuid() }
     }
 
+    /// The group id this process runs with.
+    pub fn current_gid() -> u32 {
+        // SAFETY: getegid has no preconditions and cannot fail.
+
+        unsafe { libc::getegid() }
+    }
+
     /// Give a path to the identity's user and group.
     pub fn own(&self, path: &Path) -> std::io::Result<()> {
         std::os::unix::fs::chown(path, Some(self.uid), Some(self.gid))
@@ -1464,6 +1471,37 @@ impl Identity {
     /// Whether this is the superuser.
     pub fn is_root(&self) -> bool {
         self.uid == 0
+    }
+}
+
+/// The user id a name or a number stands for, with the user's primary
+/// group when the password database has the user: what the `owner` of a
+/// listener's socket names (section 4.2).
+pub fn user_ids(user: &str) -> anyhow::Result<(u32, Option<u32>)> {
+    if let Ok(uid) = user.parse::<u32>() {
+        return Ok((uid, None));
+    }
+
+    let identity = Identity::lookup(user, None, None)?;
+    Ok((identity.uid, Some(identity.gid)))
+}
+
+/// The group id a name or a number stands for: what the `group` of a
+/// listener's socket names (section 4.2).
+pub fn group_id(group: &str) -> anyhow::Result<u32> {
+    if let Ok(gid) = group.parse::<u32>() {
+        return Ok(gid);
+    }
+
+    let name = std::ffi::CString::new(group)?;
+
+    // SAFETY: getgrnam takes a NUL-terminated name and returns a pointer
+    // to static storage or null; the field is read at once.
+
+    unsafe {
+        let entry = libc::getgrnam(name.as_ptr());
+        anyhow::ensure!(!entry.is_null(), "no group named {group}");
+        Ok((*entry).gr_gid)
     }
 }
 

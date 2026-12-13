@@ -223,9 +223,12 @@ A listener, one of the `[[listener]]` entries, in the daemon's own file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `address` | string | required | The address, as IP:PORT. |
-| `h2c` | array of strings | every client | On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or private; every client when omitted, none when empty. The others are served HTTP/1.1. |
+| `address` | string | required | The address, as IP:PORT, or a Unix socket as `unix:/absolute/path` or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9, `.`, `_` and `-` not starting with a dot, is a socket in the directory `l` of the daemon's runtime directory. A Unix socket's peers are `unix` in `trusted` and `h2c`. |
+| `group` | string | the owner's group | The group of a Unix socket, as a name or a number: the group a front proxy's user is in, to let it connect. A daemon that is not root can set a group it belongs to. |
+| `h2c` | array of strings | every client | On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback, private or, for the peers of a Unix socket, unix; every client when omitted, none when empty. The others are served HTTP/1.1. |
 | `limits` | table, {ref}`[listener.limits] <config-daemon-listener-limits>` |  | The listener's own limits on its connections and on reading a request's head, each replacing the `[limits]` value for the connections it accepts. |
+| `mode` | string | `"0660"` | The mode of a Unix socket, in octal. |
+| `owner` | string | the service user, or the daemon's own user when it is not root | The user that owns a Unix socket, as a name or a number. Setting another user's needs a daemon running as root. |
 | `proxy` | table, {ref}`[proxy] <config-daemon-proxy>` |  | The listener's own trusted proxies and header types, in place of the whole `[proxy]` table for the connections it accepts. An empty table trusts nothing. |
 | `tls` | boolean or string or table, {ref}`[listener.tls] <config-daemon-listener-tls>` | `false` | Whether TLS is terminated on it, with the certificates of the virtual hosts it serves, chosen by SNI. In place of `true`, a certificate of the listener's own, as `"certs:NAME"`, an entry of the daemon's certificate store, or a `{ certificate, key }` table of PEM files: TLS is on, and that certificate is served to a connection no host with a certificate of its own claims. |
 
@@ -344,7 +347,7 @@ The same keys apply at `[listener.proxy]`.
 | `forwarded_headers` | string | `"keep"` | What becomes of the forwarding headers once applied. `keep`: The configured headers stay for the application, other forwarding headers are removed. `consume`: Every forwarding header is removed; the application sees only the resolved values. |
 | `headers` | array of strings | `["forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host"]` | The header types applied from trusted peers: forwarded, x-forwarded-for, x-forwarded-proto, x-forwarded-host, x-forwarded-port, x-forwarded-prefix, x-real-ip, cf-connecting-ip and true-client-ip. The first four when omitted. |
 | `recursive` | boolean | `true` | Walk a chain of addresses from the right past trusted proxies to the first untrusted one, rather than take the rightmost. |
-| `trusted` | array of strings |  | Addresses, CIDR ranges, or the words loopback, private and unix. Nothing is trusted when empty. |
+| `trusted` | array of strings |  | Addresses, CIDR ranges, or the words loopback, private and unix: unix is the peers of Unix socket listeners, which loopback does not cover. Nothing is trusted when empty. |
 
 (config-daemon-rate-limit-name)=
 ## `[rate_limit.NAME]`

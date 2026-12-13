@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 use tokio::sync::{mpsc, oneshot};
 
@@ -1130,7 +1131,8 @@ struct EdgeRecord {
 /// One of the edge's listeners, for re-adoption.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ListenerRecord {
-    address: SocketAddr,
+    /// The listener's name: `IP:PORT`, or `unix:` and its path.
+    address: String,
     tls: bool,
 }
 
@@ -1341,7 +1343,7 @@ pub struct Info {
     pub locations: Locations,
     /// The addresses the edge serves, each with whether it carries TLS,
     /// as a reload may change them.
-    pub listeners: std::sync::RwLock<Vec<(SocketAddr, bool)>>,
+    pub listeners: std::sync::RwLock<Vec<(Address, bool)>>,
     /// The node's limits (section 4.6), as a reload may change them.
     pub limits: std::sync::RwLock<muru_edge::Limits>,
     /// Which of the node's caps on a request the `[limits]` table
@@ -2701,12 +2703,52 @@ struct Daemon {
 }
 
 /// The listeners as a start says them: each as a URL, joined with `and`.
-fn serving_on_text(listeners: &[(SocketAddr, bool)]) -> String {
+fn serving_on_text(listeners: &[(Address, bool)]) -> String {
     listeners
         .iter()
-        .map(|(address, tls)| format!("{}://{address}", if *tls { "https" } else { "http" }))
+        .map(listener_text)
         .collect::<Vec<_>>()
         .join(" and ")
+}
+
+/// One listener as a line names it: a URL, or for a Unix socket `unix:`
+/// and its path, which is what a front proxy is pointed at.
+pub(crate) fn listener_text((address, tls): &(Address, bool)) -> String {
+    match address {
+        Address::Tcp(address) => {
+            format!("{}://{address}", if *tls { "https" } else { "http" })
+        }
+        Address::Unix(_) => address.to_string(),
+    }
+}
+
+/// Bind one listener for the edge (ADR 0002): a TCP address, or a Unix
+/// socket, whose file is given the owner, group and mode `sockets` has
+/// for it. The error names the listener, a Unix socket by its resolved
+/// path, with whoever holds it when it is in use (issue 808).
+fn bind_listener(
+    address: &Address,
+    tls: bool,
+    sockets: &[crate::listen::SocketFile],
+    service: Option<crate::host::Identity>,
+) -> Result<crate::edges::Listener, String> {
+    let socket = match address {
+        Address::Tcp(tcp) => std::net::TcpListener::bind(tcp)
+            .map(muru_edge::Socket::Tcp)
+            .map_err(|error| bind_refused(error, *tcp, "listener").to_string()),
+        Address::Unix(path) => {
+            let file = sockets
+                .iter()
+                .find(|file| file.path == *path)
+                .cloned()
+                .unwrap_or_else(|| crate::listen::SocketFile::at(path.clone()));
+            crate::listen::bind(&file, service).map(muru_edge::Socket::Unix)
+        }
+    };
+
+    socket
+        .map(|socket| crate::edges::Listener { socket, tls })
+        .map_err(|error| format!("cannot listen on {address}: {error}"))
 }
 
 /// Run the daemon until it is told to stop: bind the edge, serve the admin
@@ -2805,6 +2847,33 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let service = service_identity(settings.service_user.as_deref())?;
 
+    // Section 13.8: the directories of the listeners' sockets, `l` for
+    // those the file names with a bare name and `t` for a tunnel's,
+    // made before anything binds in them. A socket in either that the
+    // configuration no longer names is what an earlier daemon left, and
+    // is removed, as the hosts' directories no running release owns are.
+
+    crate::listen::prepare_directories(&locations.run.path, service)
+        .with_context(|| "preparing the directories of the listeners' sockets")?;
+
+    let named: Vec<PathBuf> = settings
+        .listener_sockets
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+
+    for (directory, keep) in [
+        (crate::listen::LISTENERS_DIR, named.as_slice()),
+        (crate::listen::TUNNELS_DIR, &[]),
+    ] {
+        for removed in crate::listen::sweep(&locations.run.path.join(directory), keep) {
+            tracing::info!(
+                socket = %removed.display(),
+                "removed a listener's socket the configuration no longer names"
+            );
+        }
+    }
+
     if let (Some(service), Some(access_log)) = (&service, &config.access_log) {
         let _ = std::fs::OpenOptions::new()
             .create(true)
@@ -2864,7 +2933,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             record
                 .listeners
                 .iter()
-                .map(|listener| listener.tls)
+                .filter_map(|listener| Some((listener.address.parse().ok()?, listener.tls)))
                 .collect(),
             edge_log.clone(),
             config.access_log.clone(),
@@ -2881,6 +2950,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let booted = adopted.is_none();
     let wanted_listeners = settings.listeners.clone();
+    let wanted_sockets = settings.listener_sockets.clone();
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
@@ -2953,10 +3023,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             let mut listeners = Vec::new();
 
             for (address, tls) in &settings.listeners {
-                let socket = std::net::TcpListener::bind(address)
-                    .map_err(|error| bind_refused(error, *address, "listener"))
-                    .with_context(|| format!("cannot listen on {address}"))?;
-                listeners.push(crate::edges::Listener { socket, tls: *tls });
+                listeners.push(
+                    bind_listener(address, *tls, &settings.listener_sockets, service)
+                        .map_err(anyhow::Error::msg)?,
+                );
             }
 
             let (control, listener_socket) =
@@ -3382,7 +3452,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         None
     } else {
         daemon
-            .bind_listeners(&wanted_listeners)
+            .bind_listeners(&wanted_listeners, &wanted_sockets)
             .map_err(anyhow::Error::msg)?
     };
 
@@ -3713,10 +3783,22 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         daemon.stop_all_until(deadline).await;
         daemon.stop_services(deadline).await;
         let _ = stopping_runs.await;
+        let served = daemon.edge.listeners();
         daemon
             .edge
             .stop_within(deadline.saturating_duration_since(Instant::now()))
             .await;
+
+        // Section 4.2: a full shutdown removes the files of the Unix
+        // socket listeners, which a daemon that detaches leaves with the
+        // edge that still serves them.
+
+        for (address, _) in &served {
+            if let Some(path) = address.unix() {
+                crate::listen::remove(path);
+            }
+        }
+
         forget_edge(&daemon.locations);
         daemon.events.emit(
             "daemon.stopped",
@@ -3868,7 +3950,7 @@ pub const INSTANCE_ID_FILE: &str = "instance-id";
 fn daemon_record(
     id: crate::registry::InstanceId,
     locations: &Locations,
-    listeners: &[(SocketAddr, bool)],
+    listeners: &[(Address, bool)],
     dashboard: Option<SocketAddr>,
     edge_pid: Option<u32>,
 ) -> crate::registry::Record {
@@ -4253,7 +4335,7 @@ fn write_edge_record(locations: &Locations, edge: &EdgeProcess) {
                 .listeners()
                 .iter()
                 .map(|(address, tls)| ListenerRecord {
-                    address: *address,
+                    address: address.to_string(),
                     tls: *tls,
                 })
                 .collect(),
@@ -5238,9 +5320,7 @@ impl Daemon {
                 .read()
                 .expect("listeners poisoned")
                 .iter()
-                .map(|(address, tls)| {
-                    format!("{}://{address}", if *tls { "https" } else { "http" })
-                })
+                .map(listener_text)
                 .collect(),
             edge_pid: self
                 .info
@@ -5308,6 +5388,7 @@ impl Daemon {
         crate::settings::NodeSettings::read(
             &self.locations.config.path,
             &self.locations.state.path.join("secrets"),
+            &self.locations.run.path,
             &self.overrides,
         )
         .map_err(|error| format!("the daemon is not restarted: {error}"))?;
@@ -5320,6 +5401,7 @@ impl Daemon {
         let settings = crate::settings::NodeSettings::read(
             &path,
             &self.locations.state.path.join("secrets"),
+            &self.locations.run.path,
             &self.overrides,
         )?;
         let clients = settings.client_rules.policies(&self.store)?;
@@ -5338,7 +5420,7 @@ impl Daemon {
             &self.certs,
             self.locations.mode == crate::locations::Mode::System,
         )?;
-        let listeners = self.bind_listeners(&settings.listeners)?;
+        let listeners = self.bind_listeners(&settings.listeners, &settings.listener_sockets)?;
         let mut report = crate::reload::Report::new(&path);
 
         // Issue 894: what is read only at start and now differs from what
@@ -5946,34 +6028,67 @@ impl Daemon {
     /// backlog survives the replacement. None when the set is unchanged.
     fn bind_listeners(
         &self,
-        wanted: &[(SocketAddr, bool)],
+        wanted: &[(Address, bool)],
+        sockets: &[crate::listen::SocketFile],
     ) -> Result<Option<(Vec<crate::edges::Listener>, String)>, String> {
         let current = self.edge.listeners();
+
+        // A Unix socket listener that is kept has the owner, group and
+        // mode the file states now, whether or not the set changed.
+
+        for file in sockets {
+            if current
+                .iter()
+                .any(|(address, _)| address.unix() == Some(&file.path))
+            {
+                crate::listen::apply(file, self.service)
+                    .map_err(|error| format!("listener unix:{}: {error}", file.path.display()))?;
+            }
+        }
 
         if wanted.len() == current.len() && wanted.iter().all(|listener| current.contains(listener))
         {
             return Ok(None);
         }
 
-        let mut listeners = Vec::new();
+        // An empty directory in the runtime location may have been
+        // removed by age (section 13.8), so the listeners' is made again
+        // before a socket is bound in it.
 
-        for &(address, tls) in wanted {
-            let socket = match self.edge.socket_on(address) {
-                Some(socket) => socket,
-                None => std::net::TcpListener::bind(address).map_err(|error| {
-                    format!(
-                        "cannot listen on {address}: {}",
-                        bind_refused(error, address, "listener")
-                    )
-                })?,
+        crate::listen::prepare_directories(&self.locations.run.path, self.service)
+            .map_err(|error| format!("preparing the listeners' directories: {error}"))?;
+
+        let mut listeners = Vec::new();
+        let mut bound: Vec<&Address> = Vec::new();
+
+        for (address, tls) in wanted {
+            let listener = match self.edge.socket_on(address) {
+                Some(socket) => Ok(crate::edges::Listener { socket, tls: *tls }),
+                None => bind_listener(address, *tls, sockets, self.service),
             };
 
-            listeners.push(crate::edges::Listener { socket, tls });
+            // A reload that fails applies nothing, so the sockets it
+            // bound before the one that failed are removed again.
+
+            match listener {
+                Ok(listener) => {
+                    if self.edge.socket_on(address).is_none() {
+                        bound.push(address);
+                    }
+
+                    listeners.push(listener);
+                }
+                Err(error) => {
+                    for path in bound.iter().filter_map(|address| address.unix()) {
+                        crate::listen::remove(path);
+                    }
+
+                    return Err(error);
+                }
+            }
         }
 
-        let describe = |(address, tls): &(SocketAddr, bool)| {
-            format!("{}://{address}", if *tls { "https" } else { "http" })
-        };
+        let describe = listener_text;
         let added: Vec<String> = wanted
             .iter()
             .filter(|listener| !current.contains(listener))
@@ -6100,8 +6215,8 @@ impl Daemon {
             .edge
             .listeners()
             .into_iter()
-            .find(|(_, tls)| !tls)
-            .map(|(address, _)| address.port())
+            .find_map(|(address, tls)| address.tcp().filter(|_| !tls))
+            .map(|address| address.port())
         else {
             return Err("the edge has no plain HTTP listener to probe through".to_owned());
         };
@@ -17081,9 +17196,21 @@ impl Daemon {
         where_: &str,
     ) -> Result<u32, String> {
         let grace = self.drain_grace();
+        let before = self.edge.listeners();
 
         match self.edge.replace(grace, listeners).await {
             Ok((old_pid, applied)) => {
+                // Section 4.2: the file of a Unix socket listener the
+                // replacement no longer serves is removed.
+
+                let after = self.edge.listeners();
+
+                for (address, _) in before.iter().filter(|before| !after.contains(before)) {
+                    if let Some(path) = address.unix() {
+                        crate::listen::remove(path);
+                    }
+                }
+
                 let pid = self.edge.pid().unwrap_or(0);
                 self.info
                     .edge_pid

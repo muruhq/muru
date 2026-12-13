@@ -619,11 +619,16 @@
       "description": "A listener, one of the `[[listener]]` entries, in the daemon's own file.",
       "properties": {
         "address": {
-          "description": "The address, as IP:PORT.",
+          "description": "The address, as IP:PORT, or a Unix socket as `unix:/absolute/path` or `unix:NAME`. A bare name, 1 to 29 characters of a to z, 0 to 9, `.`, `_` and `-` not starting with a dot, is a socket in the directory `l` of the daemon's runtime directory. A Unix socket's peers are `unix` in `trusted` and `h2c`.",
           "type": "string"
         },
+        "group": {
+          "description": "The group of a Unix socket, as a name or a number: the group a front proxy's user is in, to let it connect. A daemon that is not root can set a group it belongs to.",
+          "type": "string",
+          "x-default": "the owner's group"
+        },
         "h2c": {
-          "description": "On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback or private; every client when omitted, none when empty. The others are served HTTP/1.1.",
+          "description": "On a listener without TLS, the clients that may speak HTTP/2 in cleartext (h2c), as addresses, ranges, loopback, private or, for the peers of a Unix socket, unix; every client when omitted, none when empty. The others are served HTTP/1.1.",
           "items": {
             "type": "string"
           },
@@ -633,6 +638,16 @@
         "limits": {
           "$ref": "#/$defs/ListenerLimits",
           "description": "The listener's own limits on its connections and on reading a request's head, each replacing the `[limits]` value for the connections it accepts."
+        },
+        "mode": {
+          "default": "0660",
+          "description": "The mode of a Unix socket, in octal.",
+          "type": "string"
+        },
+        "owner": {
+          "description": "The user that owns a Unix socket, as a name or a number. Setting another user's needs a daemon running as root.",
+          "type": "string",
+          "x-default": "the service user, or the daemon's own user when it is not root"
         },
         "proxy": {
           "$ref": "#/$defs/Proxy",
@@ -908,7 +923,7 @@
           "type": "boolean"
         },
         "trusted": {
-          "description": "Addresses, CIDR ranges, or the words loopback, private and unix. Nothing is trusted when empty.",
+          "description": "Addresses, CIDR ranges, or the words loopback, private and unix: unix is the peers of Unix socket listeners, which loopback does not cover. Nothing is trusted when empty.",
           "items": {
             "type": "string"
           },

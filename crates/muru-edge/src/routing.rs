@@ -17,11 +17,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use http::HeaderMap;
+use muru_common::listen::Address;
 use muru_proto::edge::v1 as pb;
 
 use crate::errors::{Chain, ErrorPolicy, Problem};
 use crate::link::LinkPool;
-use crate::proxy::{Network, Trust};
+use crate::proxy::{Network, Peer, Trust};
 use crate::upstream::Upstream;
 
 /// What the snapshot says about one virtual host.
@@ -1652,10 +1653,10 @@ pub struct Routing {
     local_apps: Vec<String>,
     /// Section 6.13: the listeners that limit cleartext HTTP/2 to some
     /// clients.
-    h2c: HashMap<SocketAddr, crate::proxy::Networks>,
+    h2c: HashMap<Address, crate::proxy::Networks>,
     /// Section 4.7: the listeners with proxy settings of their own, in
     /// place of the node's for their connections.
-    listener_trust: HashMap<SocketAddr, Trust>,
+    listener_trust: HashMap<Address, Trust>,
     /// Whether any host or route has compression settings or header
     /// rules of its own.
     sites_vary: bool,
@@ -2104,10 +2105,10 @@ impl Routing {
         let mut h2c = HashMap::new();
 
         for policy in &snapshot.h2c {
-            let listener: SocketAddr = policy
+            let listener: Address = policy
                 .listener
                 .parse()
-                .map_err(|_| anyhow::anyhow!("h2c: {:?} is not IP:PORT", policy.listener))?;
+                .map_err(|_| anyhow::anyhow!("h2c: {:?} is not a listener", policy.listener))?;
             let networks = crate::proxy::Networks::parse(&policy.allowed)
                 .map_err(|error| anyhow::anyhow!("listener {listener}: h2c: {error}"))?;
             h2c.insert(listener, networks);
@@ -2116,10 +2117,10 @@ impl Routing {
         let mut listener_trust = HashMap::new();
 
         for own in &snapshot.listener_proxies {
-            let listener: SocketAddr = own
+            let listener: Address = own
                 .listener
                 .parse()
-                .map_err(|_| anyhow::anyhow!("proxy: {:?} is not IP:PORT", own.listener))?;
+                .map_err(|_| anyhow::anyhow!("proxy: {:?} is not a listener", own.listener))?;
             let trust = Trust::from_snapshot(&own.proxy.clone().unwrap_or_default())
                 .map_err(|error| anyhow::anyhow!("listener {listener}: proxy: {error}"))?;
             listener_trust.insert(listener, trust);
@@ -2568,13 +2569,13 @@ impl Routing {
     /// Which peers may speak for the client (section 4.7) on the
     /// listener at `local`: the listener's own settings when it has
     /// them, else the node's.
-    pub fn trust_on(&self, local: &SocketAddr) -> &Trust {
+    pub fn trust_on(&self, local: &Address) -> &Trust {
         self.listener_trust.get(local).unwrap_or(&self.trust)
     }
 
     /// Section 6.13: whether a client may speak HTTP/2 in cleartext on
     /// the listener at `local`.
-    pub fn allows_h2c(&self, local: &SocketAddr, peer: &SocketAddr) -> bool {
+    pub fn allows_h2c(&self, local: &Address, peer: &Peer) -> bool {
         self.h2c
             .get(local)
             .is_none_or(|networks| networks.contains(peer))
@@ -3549,14 +3550,22 @@ mod tests {
     #[test]
     fn a_listener_may_keep_cleartext_http2_to_some_clients() {
         let routing = routing();
-        let limited: SocketAddr = "0.0.0.0:8080".parse().unwrap();
-        let open: SocketAddr = "0.0.0.0:8081".parse().unwrap();
-        let inside: SocketAddr = "10.1.2.3:50000".parse().unwrap();
-        let outside: SocketAddr = "203.0.113.9:50000".parse().unwrap();
+        let limited: Address = "0.0.0.0:8080".parse().unwrap();
+        let open: Address = "0.0.0.0:8081".parse().unwrap();
+        let socket: Address = "unix:/run/muru/l/http.sock".parse().unwrap();
+        let peer = |text: &str| Peer::Tcp(text.parse().unwrap());
+        let inside = peer("10.1.2.3:50000");
+        let outside = peer("203.0.113.9:50000");
         assert!(routing.allows_h2c(&limited, &inside));
-        assert!(routing.allows_h2c(&limited, &"127.0.0.1:1".parse().unwrap()));
+        assert!(routing.allows_h2c(&limited, &peer("127.0.0.1:1")));
         assert!(!routing.allows_h2c(&limited, &outside));
         assert!(routing.allows_h2c(&open, &outside));
+
+        // A Unix socket's peer is no loopback client, and a listener
+        // that says nothing lets every peer.
+
+        assert!(!routing.allows_h2c(&limited, &Peer::Unix));
+        assert!(routing.allows_h2c(&socket, &Peer::Unix));
     }
 
     /// A request with these headers, from a fixed client.

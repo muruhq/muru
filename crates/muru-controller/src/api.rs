@@ -570,9 +570,7 @@ impl Admin for Service {
                 .read()
                 .expect("listeners poisoned")
                 .iter()
-                .map(|(address, tls)| {
-                    format!("{}://{address}", if *tls { "https" } else { "http" })
-                })
+                .map(crate::daemon::listener_text)
                 .collect(),
             started_unix_ms: info.started_unix_ms,
             app_count: apps.len() as u32,

@@ -592,6 +592,32 @@ async fn list_sockets(installation: &Installation, report: &mut Report) {
         }
     }
 
+    // The listeners that are Unix sockets with a bare name, and the
+    // tunnels' sockets (section 13.8): the edge accepts on each, so one
+    // nothing answers on was left by a daemon that is gone.
+
+    let edge_owner =
+        record::<EdgeRecord>(&locations.edge_record()).map(|edge| format!("edge pid {}", edge.pid));
+
+    for (directory, what) in [
+        (muru_config::listen::LISTENERS_DIR, "listener"),
+        (muru_config::listen::TUNNELS_DIR, "tunnel's listener"),
+    ] {
+        for name in names(&run.join(directory)) {
+            let path = run.join(directory).join(&name);
+            let condition = connected(&path);
+            let owner = matches!(condition, Condition::Answering)
+                .then(|| edge_owner.clone())
+                .flatten();
+            report.socket(
+                &path,
+                &format!("{what} unix:{}", path.display()),
+                owner,
+                condition,
+            );
+        }
+    }
+
     // Each host, by its release's number.
 
     let hosts: BTreeSet<String> = names(&run.join(locations::HOSTS_DIR))
@@ -660,6 +686,8 @@ async fn list_sockets(installation: &Installation, report: &mut Report) {
             locations::HOSTS_DIR,
             muru_controller::daemon::COMMANDS_DIR,
             locations::INSTANCES_DIR,
+            muru_config::listen::LISTENERS_DIR,
+            muru_config::listen::TUNNELS_DIR,
             "registry",
         ];
 

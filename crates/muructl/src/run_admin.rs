@@ -401,7 +401,7 @@ pub struct RunProcesses {
     /// The worker groups, the default first.
     pub groups: Vec<String>,
     /// The addresses the edge serves.
-    pub listeners: Vec<SocketAddr>,
+    pub listeners: Vec<muru_edge::Address>,
     /// When the run started, Unix milliseconds.
     pub started_unix_ms: u64,
     /// The release that serves, by number.
@@ -442,7 +442,7 @@ impl RunProcesses {
         app: String,
         entrypoint: String,
         groups: Vec<String>,
-        listeners: Vec<SocketAddr>,
+        listeners: Vec<muru_edge::Address>,
         release: Arc<AtomicU32>,
         limits: crate::serve_limits::SharedReport,
     ) -> Arc<Self> {
@@ -544,10 +544,10 @@ impl RunProcesses {
         let me = std::process::id();
         let seen = self.seen.lock().expect("run processes poisoned");
         let release = format!("r{}", self.release.load(Ordering::Relaxed));
-        let listening: Vec<(SocketAddr, bool)> = self
+        let listening: Vec<(muru_edge::Address, bool)> = self
             .listeners
             .iter()
-            .map(|address| (*address, false))
+            .map(|address| (address.clone(), false))
             .collect();
 
         let mut known = vec![Known {
@@ -647,11 +647,15 @@ impl RunProcesses {
     }
 }
 
-/// The ports listened on, as `:8080, :8443`.
-fn ports(listeners: &[(SocketAddr, bool)]) -> String {
+/// The ports listened on, as `:8080, :8443`, a Unix socket as `unix:`
+/// and its path.
+fn ports(listeners: &[(muru_edge::Address, bool)]) -> String {
     listeners
         .iter()
-        .map(|(address, _)| format!(":{}", address.port()))
+        .map(|(address, _)| match address.tcp() {
+            Some(address) => format!(":{}", address.port()),
+            None => address.to_string(),
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1523,7 +1527,7 @@ impl Registration {
     }
 
     /// Record the addresses bound and the dashboard, once they are known.
-    pub fn served(&self, bound: &[SocketAddr], dashboard: Option<SocketAddr>) {
+    pub fn served(&self, bound: &[muru_edge::Address], dashboard: Option<SocketAddr>) {
         let Some(entry) = &self.entry else {
             return;
         };
