@@ -249,6 +249,10 @@ impl RunTunnel {
             cwd: project.to_path_buf(),
             env: std::env::vars().collect(),
             sink: None,
+            identity: None,
+            relay: None,
+            log: std::path::PathBuf::new(),
+            give_up_after: None,
         })
         .await?;
 
