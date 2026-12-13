@@ -1517,6 +1517,12 @@ async fn accept(
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
 
+        // A listener on [::] gives an IPv4 client as an IPv4-mapped IPv6
+        // address. Everything from here on, trust and limits and what
+        // the logs and the application are told, has the IPv4 address.
+
+        let peer = proxy::canonical(peer);
+
         // Section 4.18: a client over its share is closed at once; a full
         // listener answers 503 while the reserve lasts and closes beyond
         // it, pausing a moment before the next accept.

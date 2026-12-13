@@ -77,9 +77,13 @@ def test_nothing_is_trusted_by_default(tmp_path: Path) -> None:
 
 
 def test_trusted_loopback_resolves_client_scheme_host_port_and_prefix(tmp_path: Path) -> None:
+    dual = support.free_port()
     daemon = with_proxy(
         tmp_path,
-        """
+        f"""
+[[listener]]
+address = "[::]:{dual}"
+
 [proxy]
 trusted = ["loopback", "10.0.0.0/8"]
 headers = [
@@ -126,6 +130,20 @@ headers = [
         assert plain["REMOTE_ADDR"] == "127.0.0.1"
         assert "muru.proxy_addr" not in plain
         assert plain["SCRIPT_NAME"] == ""
+
+        # A listener on [::] takes IPv4 connections too, and the client on
+        # 127.0.0.1 is the loopback peer it is on an IPv4 listener, never
+        # the IPv4-mapped IPv6 address the socket gives for it.
+
+        response = daemon.request("/info", port=dual, headers={"X-Forwarded-For": "203.0.113.5"})
+        assert response.status == 200, response.body
+        environ = json.loads(response.body)["environ"]
+        assert environ["REMOTE_ADDR"] == "203.0.113.5"
+        assert environ["muru.proxy_addr"] == "127.0.0.1"
+
+        response = daemon.request("/info", port=dual)
+        assert response.status == 200, response.body
+        assert json.loads(response.body)["environ"]["REMOTE_ADDR"] == "127.0.0.1"
     finally:
         daemon.stop()
 

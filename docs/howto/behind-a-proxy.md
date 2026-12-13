@@ -44,6 +44,13 @@ peer: `forwarded` (RFC 7239), `x-forwarded-for`, `x-forwarded-proto`,
 used when the key is omitted. The types are read in the order listed, and
 where two name the same thing the first wins.
 
+A listener on `[::]` takes IPv4 connections as well as IPv6 ones. The
+edge knows an IPv4 peer there by its IPv4 address, `127.0.0.1` and not
+`::ffff:127.0.0.1`, so `loopback`, `private` and an IPv4 range match it
+as they do on an IPv4 listener, and the application and the access log
+are given the IPv4 address. An address a forwarding header carries in
+that form is read the same way.
+
 `x-real-ip`, `cf-connecting-ip` and `true-client-ip` each carry the
 client's address alone, as the network in front set it. Behind
 Cloudflare, name `cf-connecting-ip` before `x-forwarded-for`:

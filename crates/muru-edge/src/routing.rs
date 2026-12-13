@@ -2471,9 +2471,9 @@ impl Routing {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
+                .is_ok_and(|address| address.to_canonical().is_loopback());
 
-        if self.local_apps.is_empty() || !listener.ip().is_loopback() || !loopback {
+        if self.local_apps.is_empty() || !listener.ip().to_canonical().is_loopback() || !loopback {
             return None;
         }
 

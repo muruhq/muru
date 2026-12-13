@@ -43,11 +43,20 @@ impl Network {
     pub(crate) fn contains(&self, address: IpAddr) -> bool {
         match self {
             Network::Range(network, prefix) => in_range(*network, *prefix, address),
-            Network::Loopback => address.is_loopback(),
+            Network::Loopback => address.to_canonical().is_loopback(),
             Network::Private => is_private(address),
             Network::Unix => false,
         }
     }
+}
+
+/// An address as the edge knows it: an IPv4-mapped IPv6 address, which is
+/// what a dual-stack listener gives for an IPv4 client, as the IPv4
+/// address it carries. A peer is made canonical once, when its connection
+/// is accepted, and an address a forwarding header gives when it is read,
+/// so trust, limits, logs and the application all see the one form.
+pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 /// Whether `address` lies in the `prefix`-bit network of `network`.
@@ -457,6 +466,11 @@ fn read_last(headers: &HeaderMap, name: &'static str, mut take: impl FnMut(&str)
 /// or without a port, or an RFC 7239 obfuscated or unknown identifier,
 /// which gives nothing.
 fn address(text: &str) -> Option<SocketAddr> {
+    parse_address(text).map(canonical)
+}
+
+/// The address `text` writes, as it writes it.
+fn parse_address(text: &str) -> Option<SocketAddr> {
     let text = text.trim().trim_matches('"');
 
     if text.is_empty() || text.starts_with('_') || text == "unknown" {
@@ -559,6 +573,39 @@ mod tests {
 
     fn peer(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    /// On a dual-stack listener an IPv4 client arrives as an IPv4-mapped
+    /// IPv6 address: each word and a range match it as they match the
+    /// IPv4 address it carries.
+    #[test]
+    fn an_ipv4_mapped_address_matches_as_its_ipv4_address() {
+        let mapped = |text: &str| peer(text).ip();
+
+        assert!(Network::Loopback.contains(mapped("[::ffff:127.0.0.1]:5")));
+        assert!(Network::Loopback.contains(mapped("[::ffff:127.9.8.7]:5")));
+        assert!(!Network::Loopback.contains(mapped("[::ffff:10.1.1.1]:5")));
+
+        assert!(Network::Private.contains(mapped("[::ffff:192.168.1.9]:5")));
+        assert!(Network::Private.contains(mapped("[::ffff:169.254.0.1]:5")));
+        assert!(!Network::Private.contains(mapped("[::ffff:203.0.113.9]:5")));
+
+        let range = parse_network("10.0.0.0/8").unwrap();
+        assert!(range.contains(mapped("[::ffff:10.1.1.1]:5")));
+        assert!(!range.contains(mapped("[::ffff:11.1.1.1]:5")));
+
+        let trust = trust(&["loopback"], &["x-forwarded-for"], true, false);
+        assert!(trust.trusts(&peer("[::ffff:127.0.0.1]:5")));
+
+        // A peer is made canonical when it is accepted, and an address a
+        // proxy on a dual-stack listener forwards when it is read.
+
+        assert_eq!(canonical(peer("[::ffff:127.0.0.1]:5")), peer("127.0.0.1:5"));
+        assert_eq!(canonical(peer("[::1]:5")), peer("[::1]:5"));
+
+        let mut map = headers(&[("x-forwarded-for", "::ffff:203.0.113.5")]);
+        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        assert_eq!(resolved.client, Some(peer("203.0.113.5:0")));
     }
 
     #[test]
