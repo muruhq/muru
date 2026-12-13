@@ -252,6 +252,33 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// The configuration file the agent is given: one that holds nothing.
+/// Without `--config`, cloudflared reads `config.yml` from the home
+/// directory's `.cloudflared` and other default places, and an `ingress`
+/// list there replaces `--url` (issue 1335). A file that can hold
+/// nothing fails loudly, and not open, should a cloudflared refuse it.
+const NO_CONFIG: &str = "/dev/null";
+
+/// What cloudflared says of `NO_CONFIG` as it starts, at the level of an
+/// error though it is none. The line is not kept or passed on, so a
+/// start that fails for another reason does not show it as a cause.
+const NO_CONFIG_LINE: &str = "Configuration file /dev/null was empty";
+
+/// An environment without the variables cloudflared reads the flags
+/// that are Muru's from (issue 1335): `TUNNEL_HELLO_WORLD=true` or
+/// `TUNNEL_BASTION=true` inherited from a shell would replace the
+/// origin as the flag would. Variables of other flags stay, as those
+/// flags may be given in `args`.
+pub fn environment(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.into_iter()
+        .filter(|(name, _)| {
+            !muru_config::TUNNEL_FLAGS_OWNED
+                .iter()
+                .any(|owned| owned.variable == Some(name.as_str()))
+        })
+        .collect()
+}
+
 /// The agent's command line: Muru's own arguments, then `args` as given,
 /// so an argument given can add to what Muru set. It cannot replace it:
 /// the flags that are Muru's are `muru_config::TUNNEL_FLAGS_OWNED`, the
@@ -272,6 +299,8 @@ pub fn command_line(
         metrics.to_string(),
         "--grace-period".to_owned(),
         format!("{}s", grace.as_secs().max(1)),
+        "--config".to_owned(),
+        NO_CONFIG.to_owned(),
     ];
 
     match origin {
@@ -401,6 +430,10 @@ impl Tunnel {
         let kept = Arc::clone(&lines);
         let passed_on = setting.sink.clone();
         let sink = Sink(Arc::new(move |index, stderr, line: String| {
+            if line.contains(NO_CONFIG_LINE) {
+                return;
+            }
+
             {
                 let mut kept = kept.lock().expect("tunnel lines poisoned");
                 kept.push_back(line.clone());
@@ -417,7 +450,7 @@ impl Tunnel {
 
         let spec = Spec {
             cwd: setting.cwd.clone(),
-            env: setting.env.clone(),
+            env: environment(setting.env.clone()),
             identity: None,
             log: PathBuf::new(),
             relay: None,
@@ -668,11 +701,49 @@ mod tests {
                 "127.0.0.1:4002",
                 "--grace-period",
                 "8s",
+                "--config",
+                "/dev/null",
                 "--url",
                 "http://127.0.0.1:4001",
                 "--protocol",
                 "http2",
             ]
+        );
+    }
+
+    // Issue 1335: a variable that would set a flag of Muru's is not the
+    // agent's, and one of a flag args may give is.
+
+    #[test]
+    fn the_agent_s_environment_has_no_variable_of_a_flag_that_is_muru_s() {
+        let pair = |name: &str| (name.to_owned(), "x".to_owned());
+        let kept = [
+            "PATH",
+            "HOME",
+            "TUNNEL_LOGLEVEL",
+            "TUNNEL_REGION",
+            "MURU_TUNNEL_URL",
+        ];
+        let removed = [
+            "NO_AUTOUPDATE",
+            "TUNNEL_METRICS",
+            "TUNNEL_GRACE_PERIOD",
+            "TUNNEL_URL",
+            "TUNNEL_UNIX_SOCKET",
+            "TUNNEL_HELLO_WORLD",
+            "TUNNEL_BASTION",
+            "TUNNEL_NAME",
+            "TUNNEL_TOKEN",
+            "TUNNEL_TOKEN_FILE",
+            "TUNNEL_CRED_FILE",
+            "TUNNEL_CRED_CONTENTS",
+        ];
+
+        let env = kept.iter().chain(&removed).map(|name| pair(name)).collect();
+
+        assert_eq!(
+            environment(env),
+            kept.iter().map(|name| pair(name)).collect::<Vec<_>>()
         );
     }
 

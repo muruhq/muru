@@ -9367,32 +9367,84 @@ pub enum TunnelProvider {
 
 words!(TunnelProvider { Cloudflared => "cloudflared" });
 
-/// The flags of `cloudflared` that are Muru's and no tunnel's `args` may
-/// give (section 13.17, issue 1333), each with every name cloudflared
-/// takes it by. cloudflared keeps the last value of a flag given twice,
-/// and `args` follow Muru's own arguments, so one of these in `args`
-/// would replace what Muru chose.
+/// A flag of `cloudflared` that is Muru's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelFlag {
+    /// Every name cloudflared takes the flag by, without dashes, the
+    /// one it is known by first.
+    pub names: &'static [&'static str],
+    /// The environment variable cloudflared reads the flag from when it
+    /// is not on the command line, when it has one.
+    pub variable: Option<&'static str>,
+}
+
+/// The flags of `cloudflared` that are Muru's (section 13.17, issues
+/// 1333 and 1335). No tunnel's `args` may give one: cloudflared keeps
+/// the last value of a flag given twice, and `args` follow Muru's own
+/// arguments, so one of these in `args` would replace what Muru chose.
+/// And the agent's environment has none of their variables, which
+/// would set a flag Muru left off the command line.
 ///
-/// The first four are those Muru writes on every command line. The rest
-/// it keeps unset or sets for some tunnels: where requests are sent
-/// (`unix-socket`, `hello-world` and `bastion` each replace `url`, and a
-/// configuration file's `ingress` does too), and which tunnel the agent
-/// is (`name` makes a named tunnel of a quick one, and a token or
+/// The first four are those Muru writes on every command line, and
+/// `config` it writes to keep a configuration file of the machine out.
+/// The rest it keeps unset or sets for some tunnels: where requests are
+/// sent (`unix-socket`, `hello-world` and `bastion` each replace `url`,
+/// and a configuration file's `ingress` does too), and which tunnel the
+/// agent is (`name` makes a named tunnel of a quick one, and a token or
 /// credentials name another).
-pub const TUNNEL_FLAGS_OWNED: &[&[&str]] = &[
-    &["no-autoupdate"],
-    &["metrics"],
-    &["grace-period"],
-    &["url"],
-    &["unix-socket"],
-    &["hello-world"],
-    &["bastion"],
-    &["config"],
-    &["name", "n"],
-    &["token"],
-    &["token-file"],
-    &["credentials-file", "cred-file"],
-    &["credentials-contents"],
+pub const TUNNEL_FLAGS_OWNED: &[TunnelFlag] = &[
+    TunnelFlag {
+        names: &["no-autoupdate"],
+        variable: Some("NO_AUTOUPDATE"),
+    },
+    TunnelFlag {
+        names: &["metrics"],
+        variable: Some("TUNNEL_METRICS"),
+    },
+    TunnelFlag {
+        names: &["grace-period"],
+        variable: Some("TUNNEL_GRACE_PERIOD"),
+    },
+    TunnelFlag {
+        names: &["url"],
+        variable: Some("TUNNEL_URL"),
+    },
+    TunnelFlag {
+        names: &["unix-socket"],
+        variable: Some("TUNNEL_UNIX_SOCKET"),
+    },
+    TunnelFlag {
+        names: &["hello-world"],
+        variable: Some("TUNNEL_HELLO_WORLD"),
+    },
+    TunnelFlag {
+        names: &["bastion"],
+        variable: Some("TUNNEL_BASTION"),
+    },
+    TunnelFlag {
+        names: &["config"],
+        variable: None,
+    },
+    TunnelFlag {
+        names: &["name", "n"],
+        variable: Some("TUNNEL_NAME"),
+    },
+    TunnelFlag {
+        names: &["token"],
+        variable: Some("TUNNEL_TOKEN"),
+    },
+    TunnelFlag {
+        names: &["token-file"],
+        variable: Some("TUNNEL_TOKEN_FILE"),
+    },
+    TunnelFlag {
+        names: &["credentials-file", "cred-file"],
+        variable: Some("TUNNEL_CRED_FILE"),
+    },
+    TunnelFlag {
+        names: &["credentials-contents"],
+        variable: Some("TUNNEL_CRED_CONTENTS"),
+    },
 ];
 
 /// The words `cloudflared tunnel` takes as a command. One among a
@@ -9467,12 +9519,12 @@ pub fn check_tunnel_args(args: &[String]) -> Result<(), String> {
 
         let owned = TUNNEL_FLAGS_OWNED
             .iter()
-            .find(|names| names.contains(&flag));
+            .find(|owned| owned.names.contains(&flag));
 
-        if let Some(names) = owned {
+        if let Some(owned) = owned {
             return Err(format!(
                 "{argument:?} sets --{}, which is Muru's to set",
-                names[0]
+                owned.names[0]
             ));
         }
 
@@ -12536,8 +12588,10 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         // every spelling cloudflared takes, and the message names the
         // flag.
 
-        for names in TUNNEL_FLAGS_OWNED {
-            for name in *names {
+        for owned in TUNNEL_FLAGS_OWNED {
+            let names = owned.names;
+
+            for name in names {
                 for spelling in [
                     format!("--{name}"),
                     format!("-{name}"),

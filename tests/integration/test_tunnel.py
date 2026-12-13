@@ -49,7 +49,13 @@ def start(
         workers=1,
         chdir=directory,
         args=["--tunnel", *args],
-        env={"FAKE_CLOUDFLARED_STATE": str(state), "FAKE_CLOUDFLARED_MODE": mode},
+        env={
+            "FAKE_CLOUDFLARED_STATE": str(state),
+            "FAKE_CLOUDFLARED_MODE": mode,
+            # What a shell may hold for a cloudflared of its own.
+            "TUNNEL_HELLO_WORLD": "true",
+            "TUNNEL_LOGLEVEL": "info",
+        },
     )
 
 
@@ -123,6 +129,12 @@ def test_a_run_s_tunnel_is_gated_named_to_the_application_and_restarted(tmp_path
         origin = arguments[arguments.index("--url") + 1]
         assert origin.startswith("http://127.0.0.1:"), origin
         assert origin != f"http://127.0.0.1:{server.port}"
+
+        # No configuration file of the machine's and no variable of the
+        # run's environment sends it anywhere else (issue 1335).
+
+        assert arguments[arguments.index("--config") + 1] == "/dev/null", arguments
+        assert json.loads((state / "env.json").read_text()) == ["TUNNEL_LOGLEVEL"]
 
         # Without the cookie the tunnel serves nothing of the application
         # or of Muru's own pages, and an open path is served to anyone.
@@ -368,6 +380,11 @@ def test_a_run_fails_when_its_tunnel_does_not_start(tmp_path: Path) -> None:
     assert "provisioning failed with status 429" in report, report
     assert "Cloudflare is limiting new quick tunnels from this address" in report, report
     assert "serving plain_wsgi" not in report, report
+
+    # What the agent says of the empty configuration file Muru gives it
+    # is not among its last lines (issue 1335).
+
+    assert "was empty" not in report, report
 
     # An argument that sets a flag which is Muru's is refused when the
     # settings are read, and no agent is started (issue 1333).

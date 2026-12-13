@@ -11,8 +11,9 @@ Two variables set how it behaves:
 
 - `FAKE_CLOUDFLARED_STATE` names a directory it writes what a test reads:
   `starts`, a line for each start with the name that start was given,
-  `args.json`, the arguments of the last start, `pid`, and `port`, the
-  loopback port that stands in for the public address.
+  `args.json`, the arguments of the last start, `env.json`, the names of
+  the variables cloudflared reads that the last start had, `pid`, and
+  `port`, the loopback port that stands in for the public address.
 
 - `FAKE_CLOUDFLARED_MODE` is `ready` (the default), `never-ready`, which
   serves the metrics address but answers `/ready` with 503 for ever, or
@@ -139,7 +140,14 @@ def main() -> int:
         starts.write(f"{hostname}\n")
 
     (state / "args.json").write_text(json.dumps(arguments))
+    read = sorted(name for name in os.environ if name.startswith(("TUNNEL_", "NO_AUTOUPDATE")))
+    (state / "env.json").write_text(json.dumps(read))
     (state / "pid").write_text(str(os.getpid()))
+
+    if "--config" in arguments and option(arguments, "--config") == "/dev/null":
+        # What cloudflared says of a configuration file that holds nothing.
+
+        print("ERR Configuration file /dev/null was empty", flush=True)
 
     if mode == "exit":
         # What cloudflared writes when trycloudflare refuses another quick

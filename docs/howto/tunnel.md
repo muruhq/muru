@@ -155,8 +155,9 @@ args = ["--protocol", "http2", "--edge-ip-version", "4"]
 `--region`, `--edge-bind-address` and `--loglevel` are others.
 
 Muru starts `cloudflared` with `--no-autoupdate`, `--metrics`,
-`--grace-period` and `--url`, and `args` cannot set them. Nor can it
-set a flag that sends the tunnel elsewhere or makes it another tunnel:
+`--grace-period`, `--config` and `--url`, and `args` cannot set them.
+Nor can it set a flag that sends the tunnel elsewhere or makes it
+another tunnel:
 
 | Flag | What it is |
 | --- | --- |
@@ -180,6 +181,17 @@ Every entry of `args` is a flag or the value of the flag before it. A
 word that is neither, such as `run`, is refused. A value that is also
 the name of a command of `cloudflared tunnel`, such as `info`, is
 joined to its flag: `--loglevel=info`.
+
+The tunnel takes none of these from anywhere else. `cloudflared` is
+started with an empty configuration file, so a `config.yml` in
+`~/.cloudflared` or `/etc/cloudflared` is not read, and without the
+environment variables that stand for the flags in the table:
+`TUNNEL_URL`, `TUNNEL_UNIX_SOCKET`, `TUNNEL_HELLO_WORLD`,
+`TUNNEL_BASTION`, `TUNNEL_METRICS`, `TUNNEL_GRACE_PERIOD`,
+`NO_AUTOUPDATE`, `TUNNEL_NAME`, `TUNNEL_TOKEN`, `TUNNEL_TOKEN_FILE`,
+`TUNNEL_CRED_FILE` and `TUNNEL_CRED_CONTENTS`. Other variables that
+`cloudflared` reads, such as `TUNNEL_LOGLEVEL`, reach it from the
+run's environment.
 
 ## The address in your application
 
