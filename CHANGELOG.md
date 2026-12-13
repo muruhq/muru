@@ -9,6 +9,53 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a47 (2026-12-13)
+
+### Added
+
+- Added Unix socket listeners, for a front proxy on the same machine: `address = "unix:/absolute/path"`, or `unix:NAME` for a socket in the directory `l` of the daemon's runtime directory, with `owner`, `group` and `mode` beside it. The socket is kept across a daemon restart, an upgrade and an edge replacement, and is named `unix:` and its whole path wherever a listener is named. `unix` in `trusted` became the peers of Unix socket listeners alone, which `loopback` does not cover. `muructl serve --listen unix:/PATH`, with `--listen-group` and `--listen-mode`, does the same for a proxy in the same pod. ([#157](https://github.com/muruhq/muru/issues/157))
+- Added named Cloudflare Tunnels to the daemon and `muructl serve`. A
+  `[[listener]]` of the daemon's file can be a tunnel's, with `tunnel = {
+  token = { store, key } }`, and a serve file takes a `[serve.tunnel]`
+  table. Muru runs `cloudflared` with the tunnel's token in its
+  environment, serves its requests on a Unix socket of its own, shown by
+  `muructl status` for the hostname's service at Cloudflare, starts the
+  agent once requests can be answered and stops it before it stops
+  accepting connections. ([#481](https://github.com/muruhq/muru/issues/481))
+- Added `muructl run --tunnel`, which gives a development run a public HTTPS address from a cloudflared quick tunnel: a visitor needs a one-time entry link, which the run prints and `muructl preview --print` mints, unless the project's `[tool.muru.run.tunnel]` table opens the path or the whole address, and the application has the address as `MURU_TUNNEL_URL`. Added the `cf-connecting-ip` and `true-client-ip` header types to the `[proxy]` table's `headers`, each the client's address as Cloudflare or another network in front set it. ([#1322](https://github.com/muruhq/muru/issues/1322))
+- Added `listener` to the access log's JSON line: the listener a request arrived on, as its address, `unix:` and the socket's path for a Unix socket listener, or `tunnel` for a run's tunnel. ([#1338](https://github.com/muruhq/muru/issues/1338))
+- Added `muructl tunnel restart [NAME]`, which starts the agent of a daemon's tunnel listener again so that it takes the tunnel's token as its secret store has it now. A new agent is started beside the one that runs and the old one is stopped once the new one is connected, so the tunnel's hostnames are served throughout; a new agent that is not connected within `--timeout` (30 seconds) is stopped, the old one is kept and the command fails. The events are `tunnel.restarted` and `tunnel.restart_failed`. ([#1340](https://github.com/muruhq/muru/issues/1340))
+
+### Changed
+
+- Changed `muru_tunnel_requests_total` to carry `app` and `listener` labels
+  beside `status`, and to be exported by the daemon and `muructl serve` as
+  well as `muructl run --tunnel`, so that the requests of a named tunnel are
+  counted by application and by tunnel. A development run's series now have
+  its application and the listener `tunnel`. ([#481](https://github.com/muruhq/muru/issues/481))
+- Renamed `muructl run --allow-public` to `--public`. `--allow-public` is no longer accepted. ([#1321](https://github.com/muruhq/muru/issues/1321))
+- The table of the metrics guide says, at the end of a family's row, which of the daemon, `muructl serve` and `muructl run` report it when not all three do. After a reload, a development run no longer reports `muru_worker_modules_loaded_total`, `muru_worker_module_load_seconds_total` and `muru_worker_load_seconds` for the workers of the release it replaced, which are gone. ([#1325](https://github.com/muruhq/muru/issues/1325))
+- A client that connected on a Unix socket listener, with no trusted proxy's headers giving another client, is no longer a loopback client to the rules that match a client's address. `unix` in a client class's `addresses` or `address_list`, or in a maintenance window's `exempt_addresses`, matches such a client, and `loopback`, `127.0.0.1` and every other address or range no longer do; under a rate limit's `address` key these clients draw from a bucket of their own. The application is still told `127.0.0.1` for them. `exempt_addresses` now takes the words `loopback` and `private` as well. ([#1337](https://github.com/muruhq/muru/issues/1337))
+- Changed when a named tunnel's token is read: at every start of its agent, not once. An agent that exits and is started again has the token as its secret store has it then under the daemon, and as its variable or file has it under `muructl serve`. An agent that cannot be started again because the token is no longer there makes the tunnel `failed`, with the reason in `muructl status` and a `tunnel.failed` event, and is tried again. ([#1340](https://github.com/muruhq/muru/issues/1340))
+
+### Fixed
+
+- `muructl run` and `muructl serve` now report `muru_worker_requests_in_flight`, `muru_worker_sync_threads_busy`, `muru_worker_sync_threads`, `muru_worker_requests_total`, `muru_worker_memory_bytes` and `muru_workers_ready`, which only the daemon reported although the workers gave the figures in every case. ([#1305](https://github.com/muruhq/muru/issues/1305))
+- `muructl serve` now reports `muru_workers_desired`, `muru_scaling_decisions_total` and `muru_churn_reaps_total` for its autoscaler, and `muru_budget_memory_bytes`, the container's memory limit less the headroom, which is what it admits a scale-out against. ([#1323](https://github.com/muruhq/muru/issues/1323))
+- `muructl run` and `muructl serve` now report the `muru_service_` families for the project's services they run: `muru_service_instances`, `muru_service_up`, `muru_service_restarts_total`, `muru_service_exits_total`, `muru_service_memory_bytes`, `muru_service_memory_stops_total` and `muru_service_start_time_seconds`. `muructl serve` reports them from its start, before its application is served. ([#1324](https://github.com/muruhq/muru/issues/1324))
+- A request whose queue timeout ran out while it waited for a worker to answer on a new connection is now answered 503 with the reason `no_workers`, and the connection is counted in `muru_link_connects_total` with the outcome `timeout`. It was answered `queue_full`, though no worker was busy, and the connection was not counted. ([#1328](https://github.com/muruhq/muru/issues/1328))
+- An IPv4 client of a listener on `[::]` is now known by its IPv4 address, so `trusted = ["loopback"]` trusts a proxy that connects on `127.0.0.1`, and `REMOTE_ADDR`, the ASGI `client`, the access log and request records give `127.0.0.1`. The peer was the IPv4-mapped IPv6 address `::ffff:127.0.0.1`, which `loopback` did not match though `private` and a range did, so the proxy's forwarding headers were removed. An IPv4-mapped address in a forwarding header is read as its IPv4 address too. ([#1332](https://github.com/muruhq/muru/issues/1332))
+- The `args` of a run's tunnel table can no longer set a `cloudflared` flag that is Muru's: `--url`, `--unix-socket`, `--hello-world`, `--bastion`, `--config`, `--metrics`, `--grace-period`, `--no-autoupdate`, `--name`, `--token`, `--token-file`, `--credentials-file` and `--credentials-contents`, in any spelling `cloudflared` takes. They were passed on after Muru's own and replaced them, so `args = ["--url", "http://127.0.0.1:8000"]` put the run's own listener on the tunnel's public address with no entry link needed. The run now refuses such an entry when it reads the settings, and one that is not a flag or a flag's value, such as `run`. ([#1333](https://github.com/muruhq/muru/issues/1333))
+- A listener or dashboard address written as an IPv4-mapped IPv6 address, such as `[::ffff:127.0.0.1]:9080`, is now read as the IPv4 address it carries. It was treated as a public address: the dashboard refused it as not loopback, and a listener written that way gave its applications no automatic names. ([#1334](https://github.com/muruhq/muru/issues/1334))
+- A run's tunnel no longer takes where it sends requests from the environment or from a `cloudflared` configuration file of the machine. `TUNNEL_HELLO_WORLD` or `TUNNEL_BASTION` in the run's environment, or an `ingress` list in `~/.cloudflared/config.yml`, replaced the address Muru gave `cloudflared` and published something else at the tunnel's address, with no entry link needed. `cloudflared` is now started with an empty configuration file and without the variables of the flags Muru sets. ([#1335](https://github.com/muruhq/muru/issues/1335))
+- A request on a Unix socket listener, a named tunnel's socket included, no longer reaches the application with `SERVER_PORT` `0` and, when no virtual host matched, `SERVER_NAME` `127.0.0.1` (ASGI: `server`). The port is the one a trusted proxy forwarded, else the default port of the request's scheme, `443` for `https` and `80` for `http`, and the name when no virtual host matched is the request's host without its port, or `localhost` when the request names none. A detour's run is told the same port. ([#1342](https://github.com/muruhq/muru/issues/1342))
+- A run that was stopped just after one of its workers, already being replaced for the hard timeout, was found stalled no longer waits the whole shutdown timeout for that worker: it is killed a second after the stall was found, as it is when the run carries on. ([#1347](https://github.com/muruhq/muru/issues/1347))
+
+### Documentation
+
+- The documentation is no longer published as a PDF on Read the Docs. It was over 1,000 pages, and Mermaid diagrams appeared in it only as source listings. ([#1318](https://github.com/muruhq/muru/issues/1318))
+
+
 ## 0.1.0a46 (2026-12-11)
 
 ### Added
