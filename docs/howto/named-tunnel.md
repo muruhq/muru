@@ -30,7 +30,7 @@ A development run has a tunnel of another kind, with no account, in
 
 4. Add a public hostname to the tunnel, and as its Service URL give
    `unix:` and the socket's path, such as
-   `unix:/run/muru/t/tunnel.sock`. The scheme of the URL sets the kind
+   `unix:/run/muru/t/cloudflared.sock`. The scheme of the URL sets the kind
    of service. The agent takes a new or changed hostname up while it
    runs.
 
@@ -63,7 +63,7 @@ The `tunnel` table takes these keys:
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `token` | none, and required | the store and the key the tunnel's token is kept under |
-| `name` | `tunnel` | the listener's name: 1 to 24 lowercase letters, digits and hyphens, starting with a letter, and unique among the tunnel listeners |
+| `name` | `cloudflared` | the listener's name: 1 to 24 lowercase letters, digits and hyphens, starting with a letter, and unique among the tunnel listeners |
 | `command` | `cloudflared` | the agent's program: a name found on `PATH`, or an absolute path |
 | `args` | none | further arguments for the agent, as [below](#arguments-for-the-agent) |
 | `provider` | `cloudflared` | the agent that makes the tunnel; `cloudflared` is the only one |
@@ -79,8 +79,8 @@ and the socket, written as Cloudflare's dashboard takes it:
 $ muructl status
 daemon   pid 4120 version 1.0.0
 edge     pid 4127
-serving  http://127.0.0.1:8080, unix:/run/muru/t/tunnel.sock
-tunnel   tunnel up (cloudflared, pid 4391) on unix:/run/muru/t/tunnel.sock
+serving  http://127.0.0.1:8080, unix:/run/muru/t/cloudflared.sock
+tunnel   cloudflared up (cloudflared, pid 4391) on unix:/run/muru/t/cloudflared.sock
 ```
 
 `muructl status --json` has the same in `tunnels`, and
@@ -132,10 +132,10 @@ and start the agent again:
 ```console
 $ muructl secret set node cloudflared-token
 $ muructl tunnel restart
-muru: tunnel tunnel: a new agent (pid 4520) was connected after 1.2 s and took over; the agent before it (pid 4391) stopped in 0.4 s
+muru: tunnel cloudflared: a new agent (pid 4520) was connected after 1.2 s and took over; the agent before it (pid 4391) stopped in 0.4 s
 ```
 
-`muructl tunnel restart` takes the listener's name, `tunnel` when none
+`muructl tunnel restart` takes the listener's name, `cloudflared` when none
 is given. It starts a new agent beside the one that runs, waits for the
 new agent to report that it is connected, and then asks the old one to
 stop, which finishes the requests it carries first. The hostnames are
@@ -185,13 +185,13 @@ token = { env = 'CLOUDFLARED_TOKEN' }
 | `args` | none | further arguments for the agent |
 | `provider` | `cloudflared` | the agent that makes the tunnel |
 
-The socket is `t/tunnel.sock` in the run directory,
-`/run/muru/t/tunnel.sock` unless `--run-dir` names another, and the
+The socket is `t/cloudflared.sock` in the run directory,
+`/run/muru/t/cloudflared.sock` unless `--run-dir` names another, and the
 start says so:
 
 ```console
 $ muructl serve --config /etc/muru/serve.toml
-muru: tunnel on unix:/run/muru/t/tunnel.sock; its agent is started once the application is ready
+muru: tunnel on unix:/run/muru/t/cloudflared.sock; its agent is started once the application is ready
 muru: the tunnel's agent was started
 muru: the tunnel is up
 ```
@@ -312,7 +312,7 @@ writes it to no file.
 
 ## Telling the tunnel's requests apart
 
-- The access log's JSON line has `"listener": "tunnel"`, or the
+- The access log's JSON line has `"listener": "cloudflared"`, or the
   listener's `name`, and the text line has `tunnel=` and the visitor's
   address.
 

@@ -85,7 +85,7 @@ any local process, which could then set `CF-Connecting-IP`, so the trust
 would be weaker than a run's, whose port is random and short-lived. The
 socket is `RUNTIME/t/NAME.sock`, mode 0600 and owned by the user the
 agent runs as, in the directory ADR 0142 set aside for the sockets Muru
-names, and under serve `RUNDIR/t/tunnel.sock`. Its path is fixed by the
+names, and under serve `RUNDIR/t/cloudflared.sock`. Its path is fixed by the
 listener's name, so what was typed at Cloudflare stays right. A locally
 managed tunnel stays a later step: it has the operator run cloudflared's
 own login and create commands first.

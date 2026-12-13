@@ -37,8 +37,8 @@ pub const COOKIE: &str = "muru_tunnel";
 
 /// What a run's tunnel's listener is called wherever a listener is
 /// named, in place of its address, which is a loopback port chosen at
-/// random. A named tunnel's listener is called by its own name, which
-/// is this one when its configuration gives none (section 13.18).
+/// random. A named tunnel's listener is called by its own name,
+/// `cloudflared` when its configuration gives none (section 13.18).
 pub const LISTENER: &str = "tunnel";
 
 /// Whether a listener's name, as a record or a label carries it, is a

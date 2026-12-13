@@ -1139,8 +1139,9 @@ mod tests {
                        [secrets.store.node]\nkind = \"file\"\n";
         let shown = full_form(tunnels, &path, run, &[]).unwrap();
         assert!(
-            shown
-                .contains("# tunnel tunnel is served on the socket unix:/run/muru/t/tunnel.sock\n"),
+            shown.contains(
+                "# tunnel cloudflared is served on the socket unix:/run/muru/t/cloudflared.sock\n"
+            ),
             "{shown}"
         );
         assert!(

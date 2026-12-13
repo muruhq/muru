@@ -4812,7 +4812,7 @@ pub enum TunnelCommand {
     /// stopped, the old one is left running and the command fails.
     Restart {
         /// The tunnel listener's name.
-        #[arg(value_name = "NAME", default_value = "tunnel")]
+        #[arg(value_name = "NAME", default_value = muru_config::TUNNEL_NAME)]
         name: String,
 
         /// How long the new agent has to be connected (default 30s).
@@ -17696,7 +17696,7 @@ mod tunnel_tests {
     #[test]
     fn a_restart_says_which_agent_took_over_and_how_long_each_step_took() {
         let answer = pb::RestartTunnelResponse {
-            name: "tunnel".to_owned(),
+            name: "cloudflared".to_owned(),
             pid: 4520,
             previous_pid: 4391,
             ready_ms: 1234,
@@ -17706,7 +17706,7 @@ mod tunnel_tests {
 
         assert_eq!(
             tunnel_restarted_line(&answer),
-            "tunnel tunnel: a new agent (pid 4520) was connected after 1.2 s and took over; \
+            "tunnel cloudflared: a new agent (pid 4520) was connected after 1.2 s and took over; \
              the agent before it (pid 4391) stopped in 0.4 s"
         );
 
@@ -17719,7 +17719,7 @@ mod tunnel_tests {
 
         assert_eq!(
             tunnel_restarted_line(&started),
-            "tunnel tunnel had no agent running; one was started (pid 4520)"
+            "tunnel cloudflared had no agent running; one was started (pid 4520)"
         );
     }
 }

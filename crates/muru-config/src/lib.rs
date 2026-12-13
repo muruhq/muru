@@ -9779,8 +9779,10 @@ impl RunTunnel {
 }
 
 /// The name a tunnel listener has when its table gives none, and the
-/// name of `muructl serve`'s and a run's.
-pub const TUNNEL_NAME: &str = "tunnel";
+/// name of `muructl serve`'s: the provider's, so that a message which
+/// names "tunnel NAME" does not read "tunnel tunnel". A run's quick
+/// tunnel is not named by it: its listener is `tunnel`.
+pub const TUNNEL_NAME: &str = "cloudflared";
 
 /// Check a tunnel listener's name: 1 to 24 lowercase letters, digits and
 /// hyphens, starting with a letter, as an instance's name is. It names
@@ -9831,7 +9833,7 @@ pub struct ListenerTunnel {
     /// events and status, and its socket, `NAME.sock` in the directory
     /// `t` of the daemon's runtime directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("default" = "tunnel"))]
+    #[schemars(extend("default" = "cloudflared"))]
     pub name: Option<String>,
     /// The tunnel's token, as a store declared in `[secrets.store]` and
     /// a key in it. The agent is given it in its environment, never on
@@ -9852,7 +9854,7 @@ pub struct ListenerTunnel {
 }
 
 impl ListenerTunnel {
-    /// The listener's name: the one given, else `tunnel`.
+    /// The listener's name: the one given, else `cloudflared`.
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or(TUNNEL_NAME)
     }

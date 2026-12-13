@@ -5,7 +5,7 @@
 //!
 //! The serve file's `[serve.tunnel]` table asks for it. Serve makes a
 //! Unix socket for the agent's requests in its run directory, which its
-//! edge serves as the listener `tunnel`, and starts the agent once the
+//! edge serves as the listener `cloudflared`, and starts the agent once the
 //! application is otherwise ready, so the tunnel takes no request the
 //! edge cannot answer. A tunnel that is required holds `/readyz` until
 //! it is up and ends the process when its agent keeps exiting, as a
@@ -21,8 +21,9 @@ use muru_controller::tunnel::{
 };
 use muru_proto::admin::v1 as pb;
 
-/// The file of the tunnel's socket, in `t` of the run directory.
-const SOCKET: &str = "tunnel.sock";
+/// The file of the tunnel's socket, in `t` of the run directory: the
+/// tunnel's name, as a daemon's tunnel listener's is.
+const SOCKET: &str = "cloudflared.sock";
 
 /// The mode of the tunnel's socket and of its directory: the user serve
 /// runs as, which the agent runs as too, and no one else.
@@ -356,7 +357,7 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(planned.socket, Path::new("/run/muru/t/tunnel.sock"));
+        assert_eq!(planned.socket, Path::new("/run/muru/t/cloudflared.sock"));
         assert_eq!(planned.directory, Path::new("/etc/muru"));
         assert_eq!(planned.from, "[serve.tunnel] in /etc/muru/serve.toml");
         assert!(!planned.table.required());

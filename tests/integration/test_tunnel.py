@@ -460,7 +460,7 @@ def pid_alive(pid: int) -> bool:
 def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path: Path) -> None:
     state = tmp_path / "agent-state"
     run_dir = support.short_dir("muru-run-")
-    socket = run_dir / "t" / "tunnel.sock"
+    socket = run_dir / "t" / "cloudflared.sock"
     listener = (
         "\n[[listener]]\n"
         f"tunnel = {{ token = {{ store = 'node', key = 'tunnel-token' }}, "
@@ -497,7 +497,7 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         assert "tunnel.failed" in daemon.events()
         assert socket.is_socket() and socket.stat().st_mode & 0o777 == 0o600
         shown = daemon.muructl("status").stdout
-        assert f"tunnel   tunnel failed (cloudflared) on unix:{socket}: " in shown, shown
+        assert f"tunnel   cloudflared failed (cloudflared) on unix:{socket}: " in shown, shown
 
         daemon.muructl("secret", "set", "node", "tunnel-token", stdin="the-token\n")
         daemon.deploy("shop", SHOP)
@@ -525,16 +525,18 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         agent = int((state / "pid").read_text())
         assert tunnel()["pid"] == agent
         access = json.loads((tmp_path / "logs" / "access.log").read_text().splitlines()[-1])
-        assert (access["client"], access["listener"]) == ("203.0.113.7", "tunnel"), access
+        assert (access["client"], access["listener"]) == ("203.0.113.7", "cloudflared"), access
         assert access["host"] == "tunnel.example.com", access
         shown = daemon.muructl("status").stdout
-        assert f"tunnel   tunnel up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, shown
+        assert f"tunnel   cloudflared up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, (
+            shown
+        )
 
         # The requests through the tunnel are counted by application and
         # by the tunnel's listener, and the gate's family stays a run's.
 
         metrics = daemon.muructl("metrics").stdout
-        counted = 'muru_tunnel_requests_total{app="shop",listener="tunnel",status="2xx"} 1'
+        counted = 'muru_tunnel_requests_total{app="shop",listener="cloudflared",status="2xx"} 1'
         assert wait_for(lambda: counted in daemon.muructl("metrics").stdout), metrics
         assert "muru_tunnel_gate_total" not in metrics
 
@@ -546,7 +548,7 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         daemon.muructl("secret", "set", "node", "tunnel-token", stdin="another-token\n")
         kept = {name: (state / name).read_text() for name in ("pid", "port")}
         (state / "mode").write_text("never-ready")
-        refused = daemon.muructl("tunnel", "restart", "tunnel", "--timeout", "2s", check=False)
+        refused = daemon.muructl("tunnel", "restart", "cloudflared", "--timeout", "2s", check=False)
         assert refused.returncode != 0, refused.stdout
         assert "the new agent did not say it was connected within 2s" in refused.stderr
         assert "the agent that runs was left as it is" in refused.stderr, refused.stderr
@@ -583,7 +585,7 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
             visitor.join()
 
         assert statuses and set(statuses) == {200}, statuses
-        assert (answer["name"], answer["previous_pid"]) == ("tunnel", agent), answer
+        assert (answer["name"], answer["previous_pid"]) == ("cloudflared", agent), answer
         assert not pid_alive(agent)
         assert (state / "last").read_text() == "200"
         (state / "last").unlink()
@@ -597,7 +599,7 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
 
         # Nothing of either token is written down.
 
-        record = daemon.files_dir / "t" / "tunnel" / "tunnel.toml"
+        record = daemon.files_dir / "t" / "cloudflared" / "tunnel.toml"
         assert record.exists()
 
         for written in [*daemon.files_dir.rglob("*"), *(tmp_path / "logs").rglob("*")]:
@@ -621,11 +623,11 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         with_tunnel = config.read_text()
         config.write_text(with_tunnel.replace(listener, ""))
         reloaded = daemon.muructl("daemon", "reload").stdout
-        assert "the tunnels' agents (that of tunnel stopped)" in reloaded, reloaded
+        assert "the tunnels' agents (that of cloudflared stopped)" in reloaded, reloaded
         assert wait_for(lambda: not pid_alive(agent))
         assert (state / "last").read_text() == "200"
         assert wait_for(lambda: not socket.exists())
-        assert not record.exists() and not (run_dir / "t" / "tunnel").exists()
+        assert not record.exists() and not (run_dir / "t" / "cloudflared").exists()
         assert json.loads(daemon.muructl("status", "--json").stdout)["tunnels"] == []
 
         # One that adds it again starts an agent once the edge has the
@@ -652,7 +654,7 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
 def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Path) -> None:
     state = tmp_path / "agent-state"
     run_dir = support.short_dir("muru-serve-")
-    socket = run_dir / "t" / "tunnel.sock"
+    socket = run_dir / "t" / "cloudflared.sock"
     admin_port = support.free_port()
     (tmp_path / "token").write_text("the-token\n")
     config = tmp_path / "serve.toml"
@@ -713,7 +715,7 @@ def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Pat
             ).stdout
         )
         counted = re.compile(
-            r'muru_tunnel_requests_total\{app="[^"]+",listener="tunnel",status="2xx"\} 1\n'
+            r'muru_tunnel_requests_total\{app="[^"]+",listener="cloudflared",status="2xx"\} 1\n'
         )
         assert wait_for(lambda: counted.search(serve.admin("/metrics")[1])), serve.admin("/metrics")
         (tunnel,) = status["tunnels"]
@@ -725,8 +727,12 @@ def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Pat
             check=True,
             timeout=60,
         ).stdout
-        assert f"tunnel   tunnel up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, shown
-        assert (tunnel["name"], tunnel["state"], tunnel["pid"]) == ("tunnel", "up", agent), tunnel
+        assert f"tunnel   cloudflared up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, (
+            shown
+        )
+        assert (tunnel["name"], tunnel["state"], tunnel["pid"]) == ("cloudflared", "up", agent), (
+            tunnel
+        )
         assert tunnel["socket"] == f"unix:{socket}"
 
         # The application is told the public host and its scheme's port

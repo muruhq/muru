@@ -754,7 +754,7 @@
           "type": "string"
         },
         "name": {
-          "default": "tunnel",
+          "default": "cloudflared",
           "description": "The tunnel listener's name, 1 to 24 lowercase letters, digits and hyphens starting with a letter, unique among the tunnel listeners. It names the listener in the access log, metrics, events and status, and its socket, `NAME.sock` in the directory `t` of the daemon's runtime directory.",
           "type": "string"
         },

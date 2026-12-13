@@ -269,7 +269,7 @@ The `tunnel` table of a `[[listener]]` in the daemon's file: a named Cloudflare 
 | --- | --- | --- | --- |
 | `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's. |
 | `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or an absolute path. |
-| `name` | string | `"tunnel"` | The tunnel listener's name, 1 to 24 lowercase letters, digits and hyphens starting with a letter, unique among the tunnel listeners. It names the listener in the access log, metrics, events and status, and its socket, `NAME.sock` in the directory `t` of the daemon's runtime directory. |
+| `name` | string | `"cloudflared"` | The tunnel listener's name, 1 to 24 lowercase letters, digits and hyphens starting with a letter, unique among the tunnel listeners. It names the listener in the access log, metrics, events and status, and its socket, `NAME.sock` in the directory `t` of the daemon's runtime directory. |
 | `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
 | `token` | table, {ref}`[listener.tunnel.token] <config-daemon-listener-tunnel-token>` | required | The tunnel's token, as a store declared in `[secrets.store]` and a key in it. The agent is given it in its environment, never on its command line. |
 

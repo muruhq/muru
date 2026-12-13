@@ -6370,11 +6370,11 @@ async fn run_with(
     let tunnel_view = tunnel.as_ref().map(run_tunnel::RunTunnel::view);
 
     // Section 13.18: a serve's named tunnel has a socket of its own in
-    // the run directory, which the edge serves as the listener `tunnel`
-    // with no gate. Its agent is not started yet: it waits until the
-    // application is ready, so the tunnel brings no request the edge
-    // cannot answer. A tunnel that is required holds readiness from the
-    // first probe.
+    // the run directory, which the edge serves as the listener
+    // `cloudflared` with no gate. Its agent is not started yet: it waits
+    // until the application is ready, so the tunnel brings no request
+    // the edge cannot answer. A tunnel that is required holds readiness
+    // from the first probe.
 
     let mut serve_tunnel: Option<serve_tunnel::ServeTunnel> = None;
 

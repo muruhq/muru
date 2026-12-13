@@ -1823,7 +1823,7 @@ mod tests {
         ))
         .unwrap();
 
-        let socket = PathBuf::from("/run/muru/t/tunnel.sock");
+        let socket = PathBuf::from("/run/muru/t/cloudflared.sock");
         assert_eq!(read.listeners[1], (Address::Unix(socket.clone()), false));
         assert_eq!(
             read.listener_sockets,
@@ -1840,10 +1840,10 @@ mod tests {
         );
         assert_eq!(
             read.listener_limits[0].listener,
-            "unix:/run/muru/t/tunnel.sock"
+            "unix:/run/muru/t/cloudflared.sock"
         );
         assert_eq!(read.tunnels.len(), 2);
-        assert_eq!(read.tunnels[0].name, "tunnel");
+        assert_eq!(read.tunnels[0].name, "cloudflared");
         assert_eq!(read.tunnels[0].socket, socket);
         assert_eq!(read.tunnels[0].command, None);
         assert_eq!(read.tunnels[1].name, "office");
@@ -1909,7 +1909,7 @@ mod tests {
             "[[listener]]\ntunnel = {{ {token} }}\n[[listener]]\ntunnel = {{ {token} }}\n"
         ));
         assert!(
-            error.contains("listener tunnel tunnel: the name is given twice"),
+            error.contains("listener tunnel cloudflared: the name is given twice"),
             "{error}"
         );
 
@@ -1925,7 +1925,7 @@ mod tests {
             "[[listener]]\ntunnel = {{ {token}, args = ['--token', 'x'] }}\n"
         ));
         assert!(
-            error.contains("listener tunnel tunnel: args: \"--token\" sets --token"),
+            error.contains("listener tunnel cloudflared: args: \"--token\" sets --token"),
             "{error}"
         );
 
@@ -1936,7 +1936,7 @@ mod tests {
 
         // The directory of the tunnels' sockets is no listener's.
 
-        let error = refused("[[listener]]\naddress = 'unix:/run/muru/t/tunnel.sock'\n");
+        let error = refused("[[listener]]\naddress = 'unix:/run/muru/t/cloudflared.sock'\n");
         assert!(
             error.contains("keeps the sockets of tunnel listeners in"),
             "{error}"
