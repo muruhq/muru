@@ -1091,6 +1091,18 @@ mod tests {
         );
 
         second.stop(Instant::now() + Duration::from_secs(5)).await;
+
+        // An agent that was taken over is gone to its supervisor once
+        // nothing can be read of it, which on macOS is a moment before
+        // this process, whose child it still is, can reap it (issue
+        // 1343).
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while crate::host::alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
         assert!(!crate::host::alive(pid));
     }
 
