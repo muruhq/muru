@@ -237,7 +237,8 @@ visitors need a new link.
   recent requests marks those that came through the tunnel.
 
 - The [metrics](metrics.md) count the tunnel's requests in
-  `muru_tunnel_requests_total` and the gate's own answers in
+  `muru_tunnel_requests_total`, with the application and the listener
+  `tunnel` as labels, and the gate's own answers in
   `muru_tunnel_gate_total`.
 
 - `muructl events` shows `tunnel.up` each time the tunnel comes up and

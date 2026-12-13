@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -226,7 +227,9 @@ def test_a_run_s_tunnel_is_gated_named_to_the_application_and_restarted(tmp_path
 
         assert 'muru_tunnel_gate_total{outcome="entered"} 2' in metrics, metrics
         assert 'muru_tunnel_gate_total{outcome="entry_refused"} 1' in metrics, metrics
-        assert 'muru_tunnel_requests_total{status="2xx"}' in metrics, metrics
+        assert re.search(
+            r'muru_tunnel_requests_total\{app="[^"]+",listener="tunnel",status="2xx"\}', metrics
+        ), metrics
 
         # When the agent dies it is started again, and the tunnel's new
         # name reaches the application in a new release.
@@ -526,6 +529,14 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         shown = daemon.muructl("status").stdout
         assert f"tunnel   tunnel up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, shown
 
+        # The requests through the tunnel are counted by application and
+        # by the tunnel's listener, and the gate's family stays a run's.
+
+        metrics = daemon.muructl("metrics").stdout
+        counted = 'muru_tunnel_requests_total{app="shop",listener="tunnel",status="2xx"} 1'
+        assert wait_for(lambda: counted in daemon.muructl("metrics").stdout), metrics
+        assert "muru_tunnel_gate_total" not in metrics
+
         # Nothing of the token is written down.
 
         record = daemon.files_dir / "t" / "tunnel" / "tunnel.toml"
@@ -641,6 +652,10 @@ def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Pat
                 timeout=60,
             ).stdout
         )
+        counted = re.compile(
+            r'muru_tunnel_requests_total\{app="[^"]+",listener="tunnel",status="2xx"\} 1\n'
+        )
+        assert wait_for(lambda: counted.search(serve.admin("/metrics")[1])), serve.admin("/metrics")
         (tunnel,) = status["tunnels"]
         agent = int((state / "pid").read_text())
         shown = subprocess.run(
