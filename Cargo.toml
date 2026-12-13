@@ -19,7 +19,7 @@ default-members = [
 
 [workspace.package]
 # The only place the project version is stated. Change it with `just bump`.
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -68,6 +68,7 @@ pyo3 = "0.30"
 # TLS runs on the ring provider everywhere (ADR 0024): no aws-lc-rs, so no
 # cmake. Keep every rustls-family crate on the same provider features.
 rusqlite = { version = "0.43", features = ["bundled"] }
+qrcode = { version = "0.15", default-features = false }
 regex = "1"
 ring = "0.17"
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-io"] }
@@ -77,6 +78,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 schemars = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = "0.6"
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
 terminal_size = "0.4"

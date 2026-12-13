@@ -834,18 +834,22 @@ impl LinkPool {
     /// mount, waiting for the first to free one if every worker is busy.
     #[cfg(test)]
     pub(crate) async fn acquire(&self, mount: &str) -> io::Result<Lease> {
-        self.acquire_avoiding(mount, None, false).await
+        self.acquire_avoiding(mount, None, false, &mut false).await
     }
 
     /// As `acquire`, but not from `avoid` while there is another worker:
     /// the one that closed its connection before reading the request
     /// (section 4.8); `upgrade` says the request is a WebSocket
-    /// handshake, which a mount may bound (section 6.7).
+    /// handshake, which a mount may bound (section 6.7). `opening` is set
+    /// while the request has a slot and waits on a connection it is
+    /// opening, so a caller that gives up the wait can tell a worker
+    /// that did not answer from workers that stayed busy (issue 1328).
     pub(crate) async fn acquire_avoiding(
         &self,
         mount: &str,
         avoid: Option<usize>,
         upgrade: bool,
+        opening: &mut bool,
     ) -> io::Result<Lease> {
         if self.workers.is_empty() {
             let Some(key) = &self.wake else {
@@ -865,7 +869,7 @@ impl LinkPool {
             let waiting = Waiting(&self.waiting);
             let pool = crate::wake::wakes().wait(key).await?;
             drop(waiting);
-            let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade)).await?;
+            let mut lease = Box::pin(pool.acquire_avoiding(mount, None, upgrade, opening)).await?;
             lease.woken.get_or_insert(pool);
             return Ok(lease);
         }
@@ -945,7 +949,9 @@ impl LinkPool {
                 Some(conn) => conn,
                 None => {
                     let began = Instant::now();
+                    *opening = true;
                     let connected = connect(&worker.path, self.connects.as_deref()).await;
+                    *opening = false;
                     connecting = Some(connecting.unwrap_or_default() + began.elapsed());
 
                     match connected {
@@ -1044,7 +1050,9 @@ fn sides(hello: &pb::Hello) -> (Option<Side>, Option<Side>, bool) {
 
 /// Open a connection to the worker at `path` and trade HELLOs with it,
 /// within `HELLO_TIMEOUT`, counting how it went and how long it took in
-/// `connects` (section 11.1).
+/// `connects` (section 11.1). A connect given up before it ends, as by
+/// a request whose queue timeout ran out first, is counted as a timeout
+/// (issue 1328).
 async fn connect(
     path: &PathBuf,
     connects: Option<&crate::metrics::ConnectTally>,
@@ -1059,7 +1067,12 @@ async fn connect_within(
 ) -> io::Result<(Conn, pb::Hello)> {
     use crate::metrics::ConnectOutcome;
 
-    let began = Instant::now();
+    let mut counted = Counted {
+        connects,
+        began: Instant::now(),
+        outcome: None,
+    };
+
     let mut reached = false;
     let answered = tokio::time::timeout(within, handshake(path, &mut reached)).await;
 
@@ -1083,11 +1096,27 @@ async fn connect_within(
         ),
     };
 
-    if let Some(connects) = connects {
-        connects.count(outcome, began.elapsed());
-    }
-
+    counted.outcome = Some(outcome);
     connected
+}
+
+/// Counts one connect when it is dropped: by how it went, or as a
+/// timeout where it was given up while the worker had still to answer.
+struct Counted<'a> {
+    connects: Option<&'a crate::metrics::ConnectTally>,
+    began: Instant,
+    outcome: Option<crate::metrics::ConnectOutcome>,
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        if let Some(connects) = self.connects {
+            let outcome = self
+                .outcome
+                .unwrap_or(crate::metrics::ConnectOutcome::Timeout);
+            connects.count(outcome, self.began.elapsed());
+        }
+    }
 }
 
 /// `reached` is set once the socket is connected to.
@@ -1417,9 +1446,13 @@ pub struct Context<'a> {
     /// The client's address: the peer, or what a trusted proxy forwarded.
     pub peer: SocketAddr,
     /// The peer that connected, when it was a trusted proxy (section 4.7).
-    pub proxy: Option<SocketAddr>,
+    pub proxy: Option<crate::proxy::Peer>,
     /// The listener's address.
     pub local: SocketAddr,
+    /// What the listener is called wherever a listener is named: its
+    /// address, or `tunnel` for the listener of a run's tunnel (section
+    /// 13.17).
+    pub listener: &'a str,
     /// http, or https when the connection is inside TLS.
     pub scheme: &'static str,
     /// What TLS negotiated, when the connection is inside it.
@@ -1528,6 +1561,12 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    /// The port an application is told the server has, its
+    /// `SERVER_PORT`.
+    pub(crate) fn server_port(&self) -> u16 {
+        crate::server_port(self.local, self.scheme, self.forwarded_port)
+    }
+
     /// The context of a sub-request the edge makes for itself (section
     /// 4.16), under this request: the same client and connection, the
     /// hops so far, and no application until the handler is selected.
@@ -1543,6 +1582,7 @@ impl<'a> Context<'a> {
             peer: self.peer,
             proxy: self.proxy,
             local: self.local,
+            listener: self.listener,
             scheme: self.scheme,
             tls: self.tls,
             development: self.development,
@@ -1821,7 +1861,7 @@ impl Recording {
                     .map_or_else(|| parts.uri.path().to_owned(), |target| target.to_string())
             }),
             version: format!("{:?}", parts.version),
-            listener: context.local.to_string(),
+            listener: context.listener.to_owned(),
             status: 0,
             reason: String::new(),
             bytes: 0,
@@ -2522,10 +2562,11 @@ async fn handle_inner(
         let (back, mut reader, mut writer, end, upgrading) = loop {
             let queued = Instant::now();
             recording.queued(queued);
+            let mut opening = false;
 
             let acquired = tokio::time::timeout(
                 queue_timeout,
-                pool.acquire_avoiding(&head.mount, avoid, upgrade.is_some()),
+                pool.acquire_avoiding(&head.mount, avoid, upgrade.is_some(), &mut opening),
             )
             .await;
 
@@ -2538,6 +2579,25 @@ async fn handle_inner(
                 Ok(Ok(lease)) => lease,
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "no worker connection");
+                    let mut problem = Problem::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no_workers",
+                        "No worker is available to handle the request.",
+                    );
+                    problem.retry_after = Some(1);
+                    *failing.recording.lock().expect("recording poisoned") = Some(recording);
+                    return failing.respond(problem);
+                }
+                Err(_) if opening => {
+                    // Issue 1328: the request had its slot, and its time
+                    // ran out on a worker that had still to answer on the
+                    // connection opened for it. No worker was busy, so it
+                    // is refused as it is when the worker's own time to
+                    // answer runs out first.
+
+                    tracing::warn!(
+                        "no worker connection: the worker had not answered HELLO when the queue timeout ran out"
+                    );
                     let mut problem = Problem::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "no_workers",
@@ -5064,8 +5124,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (pool, mut held) = two_busy_workers(dir.path()).await;
         let waiter = Arc::clone(&pool);
-        let mut retried =
-            tokio::spawn(async move { waiter.acquire_avoiding("", Some(0), false).await.unwrap() });
+        let mut retried = tokio::spawn(async move {
+            waiter
+                .acquire_avoiding("", Some(0), false, &mut false)
+                .await
+                .unwrap()
+        });
 
         while pool.waiting() < 1 {
             tokio::task::yield_now().await;
@@ -5250,6 +5314,45 @@ mod tests {
             ConnectOutcome::Error,
         ] {
             assert_eq!(connects.counted(failed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_given_up_before_the_worker_answers_is_counted_as_a_timeout() {
+        use crate::metrics::{ConnectOutcome, ConnectTally};
+
+        // Issue 1328: a worker that takes the connection and says
+        // nothing, and a request whose queue timeout runs out before
+        // the worker's time to answer does.
+
+        let dir = tempfile::tempdir().unwrap();
+        let connects = ConnectTally::default();
+        let silent = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&silent).unwrap();
+
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let given_up = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            connect_within(&silent, Some(&connects), super::HELLO_TIMEOUT),
+        )
+        .await;
+
+        assert!(given_up.is_err());
+        assert_eq!(connects.counted(ConnectOutcome::Timeout), 1);
+
+        for other in [
+            ConnectOutcome::Ok,
+            ConnectOutcome::Refused,
+            ConnectOutcome::Error,
+        ] {
+            assert_eq!(connects.counted(other), 0);
         }
     }
 

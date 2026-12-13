@@ -113,7 +113,7 @@ pub async fn run(command: RuntimeCommand) -> anyhow::Result<()> {
 
 /// The build mode in force for a run: the flag, else `muru.local.toml`,
 /// else the project's `[tool.muru.build]`, else auto in development mode
-/// and never under --allow-public, where nothing is built unasked.
+/// and never under --public, where nothing is built unasked.
 pub fn effective_when(
     flag: Option<&str>,
     local: Option<muru_config::BuildWhen>,

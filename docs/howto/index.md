@@ -21,6 +21,8 @@ Recipes for specific tasks, assuming you already know the basics. The
 - [Develop behind a local daemon with a detour](detours.md): a
   development run served through a daemon's routing as a release of the
   application.
+- [A public address for a development run](tunnel.md): a quick tunnel
+  to a development run, entry links, and paths open to webhooks.
 - [Interpreters and environments](interpreters.md): the interpreter, the
   environment Muru builds with uv, and the runtime library.
 - [HTTPS in development](https.md): HTTPS and HTTP/2 with a local
@@ -42,6 +44,9 @@ Recipes for specific tasks, assuming you already know the basics. The
 - [Running under systemd](systemd.md): the daemon as a system service.
 - [Per-application users](users.md): the edge and each application as a
   user of its own.
+- [A named Cloudflare Tunnel](named-tunnel.md): the daemon or
+  `muructl serve` running the agent of a tunnel, with a listener the
+  agent alone reaches.
 - [Secrets](secrets.md): credentials delivered to a release without
   appearing in its configuration.
 - [Running commands](commands.md): management commands with a release's
@@ -197,6 +202,7 @@ starlette-and-fastapi
 local-development
 run-settings
 detours
+tunnel
 interpreters
 https
 certificates
@@ -207,6 +213,7 @@ daemon
 commands-and-files
 systemd
 users
+named-tunnel
 secrets
 environment
 commands

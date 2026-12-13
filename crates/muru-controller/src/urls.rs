@@ -8,6 +8,7 @@
 
 use std::net::SocketAddr;
 
+use muru_config::listen::Address;
 use muru_config::{Host, Route};
 
 /// One address an application can be reached at.
@@ -227,10 +228,19 @@ pub fn for_app(
     app: &str,
     routes: &[Route],
     hosts: &[(String, Host)],
-    listeners: &[(SocketAddr, bool)],
+    listeners: &[(Address, bool)],
     name: Option<&str>,
     local: &crate::local_names::Names,
 ) -> Vec<Candidate> {
+    // A URL is an address a browser opens, which a Unix socket listener
+    // has none of.
+
+    let listeners: Vec<(SocketAddr, bool)> = listeners
+        .iter()
+        .filter_map(|(address, tls)| Some((address.tcp()?, *tls)))
+        .collect();
+    let listeners = listeners.as_slice();
+
     if local.hosts.is_empty() {
         return declared(app, routes, hosts, listeners, name);
     }
@@ -456,7 +466,7 @@ mod tests {
 
     #[test]
     fn the_default_route_canonical_name_and_https_come_first() {
-        let listeners: Vec<(SocketAddr, bool)> = vec![
+        let listeners: Vec<(Address, bool)> = vec![
             ("0.0.0.0:80".parse().expect("address"), false),
             ("0.0.0.0:443".parse().expect("address"), true),
         ];
@@ -494,7 +504,7 @@ mod tests {
 
     #[test]
     fn a_host_answers_on_its_own_listeners_and_no_host_means_every_listener() {
-        let listeners: Vec<(SocketAddr, bool)> = vec![
+        let listeners: Vec<(Address, bool)> = vec![
             ("127.0.0.1:8080".parse().expect("address"), false),
             ("127.0.0.1:9000".parse().expect("address"), false),
         ];
@@ -525,7 +535,7 @@ mod tests {
 
     #[test]
     fn a_nameless_default_host_a_static_fallback_and_a_name_asked_for_give_urls() {
-        let listeners: Vec<(SocketAddr, bool)> =
+        let listeners: Vec<(Address, bool)> =
             vec![("127.0.0.1:49292".parse().expect("address"), false)];
         let urls = |routes: &[Route], hosts: &[(String, Host)], name: Option<&str>| {
             for_app("echo", routes, hosts, &listeners, name, &none())

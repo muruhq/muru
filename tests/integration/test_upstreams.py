@@ -491,9 +491,21 @@ def test_a_chunked_body_is_passed_on_as_it_arrives(site: Fixture) -> None:
     # It is counted on the way: one over the route's max_body_size is
     # answered 413, and the upstream is not held to have failed.
 
+    abandoned = site.socket.abandoned
     over = chunked_put(site.daemon.port, "/socket/upload", [b"x" * 4096] * 20)
     assert over.status == 413, over.body
     assert report(call(site.daemon.port, "/socket/path"))["upstream"] == "socket"
+
+    # The upstream had the start of the body, and saw the request given
+    # up part way through it, not a body that ended.
+
+    deadline = time.monotonic() + 10
+
+    while site.socket.abandoned == abandoned and time.monotonic() < deadline:
+        time.sleep(0.1)
+
+    assert site.socket.abandoned == abandoned + 1
+    assert not any(seen["path"] == "/socket/upload" for seen in site.socket.requests)
 
 
 def test_ambiguous_framing_never_reaches_the_upstream(site: Fixture) -> None:

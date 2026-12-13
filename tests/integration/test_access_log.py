@@ -349,8 +349,9 @@ def test_a_slow_client_is_timed_reading_its_request_and_taking_its_response(
     tmp_path: Path,
 ) -> None:
     """Issue 1293: two stretches of a request are its client's. A head
-    sent in two writes 200 ms apart took that long to arrive, read_ms,
-    and a client that takes a large response slowly kept the edge from
+    sent in two writes 200 ms apart took about that long to arrive,
+    read_ms, counted from when the edge read the first of them, and a
+    client that takes a large response slowly kept the edge from
     sending it for most of that time, send_blocked_ms. Both are
     histograms by group as well."""
 
@@ -385,7 +386,16 @@ def test_a_slow_client_is_timed_reading_its_request_and_taking_its_response(
 
         assert answer.startswith(b"HTTP/1.1 200 "), answer[:100]
         halved = line_of("/info")
-        assert isinstance(halved["read_ms"], float) and 200 <= halved["read_ms"] < 2000, halved
+
+        # The edge counts from its own read of the first part, which
+        # follows the client's write by however long the edge took to
+        # wake, so it counts that much less than the client's pause, and
+        # nothing says how much less: 29 microseconds failed a bound of
+        # 200 (issue 1346). The edge gets the 100 ms that a request sent
+        # in one piece is given below to have arrived at once, which
+        # leaves a bound that only a head that came in parts can meet.
+
+        assert isinstance(halved["read_ms"], float) and 100 <= halved["read_ms"] < 2000, halved
 
         # A response of one piece is never held: there is nothing to say.
 

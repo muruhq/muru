@@ -467,6 +467,22 @@ impl Locations {
         }
     }
 
+    /// Both directories of the agent of the tunnel listener called
+    /// `name` (section 13.18): its relay's socket in a directory beside
+    /// the listener's socket in the runtime location, and its record and
+    /// its relay's among the runtime files.
+    pub fn tunnel_dirs(&self, name: &str) -> HostDirs {
+        HostDirs {
+            sockets: self.run.path.join(crate::listen::TUNNELS_DIR).join(name),
+            files: self.files().join(crate::listen::TUNNELS_DIR).join(name),
+        }
+    }
+
+    /// Where the output of a tunnel listener's agent is written.
+    pub fn tunnel_log(&self, name: &str) -> PathBuf {
+        self.logs.path.join("tunnels").join(format!("{name}.log"))
+    }
+
     /// The directory a service's command runs in when its table names
     /// none: one of its own under the state directory.
     pub fn service_cwd(&self, name: &str) -> PathBuf {

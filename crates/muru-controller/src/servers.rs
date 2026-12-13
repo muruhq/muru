@@ -1475,6 +1475,8 @@ fn process_spec(
         stop_signal: stop_signal(spec),
         stop_group: false,
         events: EVENTS,
+        start_env: None,
+        first_index: 0,
     }
 }
 

@@ -319,6 +319,12 @@ impl Scaling {
             .collect()
     }
 
+    /// The release whose groups these are, as application and release,
+    /// with each group's autoscaler, for its metrics (issue 1323).
+    pub fn scaled(&self) -> ((&str, &str), &[GroupScaling]) {
+        ((&self.app, &self.release), &self.groups)
+    }
+
     /// Each group's state, for `muructl scale status`.
     pub fn status(&self) -> muru_proto::admin::v1::ScaleStatus {
         let now = Instant::now();
@@ -367,6 +373,13 @@ impl Scaling {
     }
 }
 
+/// The memory a scale-out is admitted against in a container whose
+/// `memory.max` is `limit`: the limit less the headroom kept under it,
+/// which is the budget the serve's metrics give.
+pub fn budget_memory(limit: u64) -> u64 {
+    limit.saturating_sub(muru_controller::cgroup::headroom(limit))
+}
+
 /// How many of the workers a scale-out from `from` to `to` asks for fit
 /// under the container's memory, with what held it back: the budget is
 /// `memory.max` less the headroom, and what is used is what the cgroup
@@ -390,7 +403,7 @@ fn admit(
     }
 
     let budget = Budget {
-        memory: Some(memory.limit.saturating_sub(memory.headroom())),
+        memory: Some(budget_memory(memory.limit)),
         ..Budget::default()
     };
     let used = Usage {

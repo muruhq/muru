@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use muru_dashboard::{Data, History, MetricsSource, RequestRow, Sampler, Source, Summary, Worker};
 use muru_edge::Pools;
 use muru_edge::access::{AccessLog, RING_CAPACITY, Record, format_bytes, format_duration};
-use muru_edge::metrics::pool_samples;
+use muru_edge::metrics::edge_samples;
 
 use muru_controller::logs::Logs;
 
@@ -59,12 +59,13 @@ pub struct Inputs {
     pub processes: Arc<crate::run_admin::RunProcesses>,
     /// The request records a development run keeps (section 11.7).
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
+    /// The run's tunnel, when it has one (section 13.17).
+    pub tunnel: Option<crate::run_tunnel::Shared>,
 }
 
 /// Bind the dashboard's address, which must be on loopback.
 pub async fn bind(address: &str) -> anyhow::Result<tokio::net::TcpListener> {
-    let address: SocketAddr = address
-        .parse()
+    let address: SocketAddr = muru_config::listen::tcp(address)
         .map_err(|_| anyhow::anyhow!("{address:?} is not an address such as 127.0.0.1:8081"))?;
     anyhow::ensure!(
         address.ip().is_loopback(),
@@ -84,14 +85,17 @@ pub async fn start(
     let access_log = Arc::clone(&inputs.access_log);
     let connections = inputs.connections.clone();
     let system = Arc::clone(&inputs.system);
+    let metered = Arc::clone(&inputs.processes);
     let metrics: MetricsSource = Arc::new(move || {
         let pools = Arc::clone(&pools);
         let access_log = Arc::clone(&access_log);
         let connections = connections.clone();
         let system = Arc::clone(&system);
+        let metered = Arc::clone(&metered);
 
         Box::pin(async move {
-            crate::run_admin::metrics_text(&pools, &access_log, &connections, &system).await
+            crate::run_admin::metrics_text(&pools, &access_log, &connections, &system, &metered)
+                .await
         })
     });
 
@@ -107,6 +111,7 @@ pub async fn start(
     );
     let sampled_pools = Arc::clone(&inputs.pools);
     let sampled_log = Arc::clone(&inputs.access_log);
+    let sampled_connections = inputs.connections.clone();
     tokio::spawn(async move {
         let mut sampler = Sampler::default();
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -114,12 +119,7 @@ pub async fn start(
         loop {
             ticks.tick().await;
             let routing = sampled_pools.current();
-            let samples: Vec<_> = sampled_log
-                .metrics()
-                .samples()
-                .into_iter()
-                .chain(pool_samples(&routing))
-                .collect();
+            let samples = edge_samples(sampled_log.metrics(), &routing, &sampled_connections);
             let workers = routing.default_pool().workers().len() as u64;
             let reading = muru_controller::dashboard::reading(&samples, workers);
             let now = SystemTime::now()
@@ -199,6 +199,15 @@ pub fn request_view(
             record.status,
             format_duration(Duration::from_secs_f64(record.total_ms.max(0.0) / 1000.0))
         )
+    };
+
+    // A request that came through the run's tunnel says so, with the
+    // address its visitor had (section 13.17).
+
+    let summary = if muru_edge::tunnel::names(&record.listener) {
+        format!("{summary}, through the tunnel from {}", record.client)
+    } else {
+        summary
     };
 
     muru_dashboard::RequestView {
@@ -330,6 +339,7 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
                 .worker
                 .map_or_else(|| "-".to_owned(), |worker| worker.to_string()),
             request_id: record.request_id.clone(),
+            tunnel: muru_edge::tunnel::names(&record.listener).then(|| record.client.to_string()),
         })
         .collect();
     Data {
@@ -346,6 +356,7 @@ fn collect(inputs: &Inputs, history: &History) -> Data {
         development: inputs.development,
         listen: inputs.listen.to_string(),
         https: inputs.https.map(|address| address.to_string()),
+        tunnel: inputs.tunnel.as_ref().map(|tunnel| tunnel.shown()),
         summary,
         workers,
         requests,

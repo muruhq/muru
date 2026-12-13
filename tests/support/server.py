@@ -253,10 +253,10 @@ def dashboard_args(args: Sequence[str]) -> tuple[list[str], int | None]:
     A run's dashboard is on 127.0.0.1:8081 unless told otherwise, so every
     run the tests start would take the same port, and fail to when a run
     outside the tests holds it (issue 378). A free port is chosen unless
-    `args` set the dashboard, or --allow-public, which turns it off.
+    `args` set the dashboard, or --public, which turns it off.
     """
 
-    if {"--dashboard", "--allow-public"} & set(args):
+    if {"--dashboard", "--public"} & set(args):
         return [], None
 
     port = free_port()
@@ -555,7 +555,7 @@ def start(
     extra environment variables. With `https`, a free HTTPS port is chosen
     and passed as --https-port (the caller adds --https, --https-only or
     --tls-cert). `host` is the address to bind, which is loopback unless a
-    test needs the server reachable from a container (with --allow-public
+    test needs the server reachable from a container (with --public
     in `args`). With `new_session`, muructl leads a session of its own, so
     a test can signal its process group as a terminal's Ctrl-C would. When
     muructl exits before its workers are ready, the RuntimeError raised
@@ -563,7 +563,7 @@ def start(
     to leave it to muructl's default; a `--reload` or `--no-reload` in
     `args` is left as given. The dashboard is on a free port, recorded as
     the server's `dashboard_port`, unless `args` set --dashboard or
-    --allow-public. `cwd` is the directory muructl is started in, for a
+    --public. `cwd` is the directory muructl is started in, for a
     test of what a relative path means.
     """
 

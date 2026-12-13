@@ -48,6 +48,9 @@ pub struct Health {
     /// Set once every required service has been running: the startup
     /// probe waits for it.
     services_started: AtomicBool,
+    /// A required tunnel (section 13.18), with whether it is up; none
+    /// without one.
+    tunnel: std::sync::Mutex<Option<bool>>,
 }
 
 /// The running application, as the probes and metrics see it.
@@ -65,6 +68,9 @@ pub struct Serving {
     pub settings: serde_json::Value,
     /// The container's limits and the memory guard, for `/status`.
     pub limits: crate::serve_limits::SharedReport,
+    /// The serve's processes, whose mode says which families its
+    /// metrics give.
+    pub processes: Arc<crate::run_admin::RunProcesses>,
 }
 
 impl Health {
@@ -85,6 +91,7 @@ impl Health {
             serving: OnceLock::new(),
             services: std::sync::Mutex::new(Vec::new()),
             services_started: AtomicBool::new(false),
+            tunnel: std::sync::Mutex::new(None),
         })
     }
 
@@ -114,6 +121,19 @@ impl Health {
             .map(|(name, _)| name.clone())
     }
 
+    /// A required tunnel, with whether it is up, as last looked at:
+    /// readiness waits for it.
+    pub fn tunnel(&self, up: bool) {
+        *self.tunnel.lock().expect("tunnel poisoned") = Some(up);
+    }
+
+    /// Whether everything but a required tunnel is ready, which is when
+    /// the tunnel's agent is started: the edge can then answer what the
+    /// tunnel brings.
+    pub fn ready_but_for_tunnel(&self) -> bool {
+        self.ready_without_tunnel().is_ok()
+    }
+
     /// The host has reported: it is alive.
     pub fn host_heard(&self) {
         self.host_heard.store(now_ms(), Ordering::Relaxed);
@@ -136,9 +156,22 @@ impl Health {
         self.stopping.store(true, Ordering::Relaxed);
     }
 
-    /// Whether every required group has `min_ready` workers, and if not,
-    /// which does not.
+    /// Whether the container is ready: every required group has
+    /// `min_ready` workers, every required service runs and a required
+    /// tunnel is up; if not, what is not.
     fn ready(&self) -> Result<(), String> {
+        self.ready_without_tunnel()?;
+
+        if *self.tunnel.lock().expect("tunnel poisoned") == Some(false) {
+            return Err("the required tunnel is not up".to_owned());
+        }
+
+        Ok(())
+    }
+
+    /// Whether every required group has `min_ready` workers and every
+    /// required service runs, and if not, which does not.
+    fn ready_without_tunnel(&self) -> Result<(), String> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err("stopping".to_owned());
         }
@@ -183,6 +216,7 @@ impl Health {
                     &serving.access_log,
                     &serving.connections,
                     &self.system,
+                    &serving.processes,
                 )
                 .await
             }

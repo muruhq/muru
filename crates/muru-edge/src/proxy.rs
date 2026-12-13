@@ -12,7 +12,7 @@ use http::HeaderMap;
 use muru_proto::edge::v1 as pb;
 
 /// Every forwarding header the edge knows, removed from untrusted peers.
-const FORWARDING_HEADERS: [&str; 7] = [
+const FORWARDING_HEADERS: [&str; 9] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-proto",
@@ -20,7 +20,70 @@ const FORWARDING_HEADERS: [&str; 7] = [
     "x-forwarded-port",
     "x-forwarded-prefix",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
 ];
+
+/// The header types that carry the client's address alone, as one
+/// address a content delivery network sets itself: X-Real-IP,
+/// CF-Connecting-IP (Cloudflare) and True-Client-IP (Akamai, and
+/// Cloudflare on request).
+const CLIENT_ADDRESS_HEADERS: [&str; 3] = ["x-real-ip", "cf-connecting-ip", "true-client-ip"];
+
+/// Who is at the other end of a connection (section 4.7, ADR 0142): a
+/// TCP peer, known by its address, or the peer of a Unix socket
+/// listener, which has none. The two are kinds of their own, so that
+/// `loopback` in a list of peers never means a Unix socket's and `unix`
+/// never a TCP peer's. A request's client is one too (issue 1337): the
+/// address a trusted proxy's headers gave, as a TCP peer, or else the
+/// connection's own peer, so the address lists of client classes and of
+/// a maintenance window's exemptions, and a rate limit's key, tell a
+/// Unix socket's peer from a loopback client as `trusted` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Peer {
+    /// A TCP peer, its address canonical.
+    Tcp(SocketAddr),
+    /// The peer of a Unix socket listener.
+    Unix,
+}
+
+/// The address a Unix socket's peer and its listener are given wherever
+/// one has to be an address: `REMOTE_ADDR` and an ASGI `client`, for an
+/// application, since frameworks expect an address there. Loopback,
+/// since only processes on the machine reach the socket. Nothing decides
+/// trust by it, and no list of addresses is matched against it.
+pub const UNIX_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+impl Peer {
+    /// The peer as an address: its own, or the placeholder a Unix
+    /// socket's peer is given.
+    pub fn address(&self) -> SocketAddr {
+        match self {
+            Self::Tcp(address) => *address,
+            Self::Unix => UNIX_ADDRESS,
+        }
+    }
+
+    /// Whether it is the peer of a Unix socket listener.
+    pub fn is_unix(&self) -> bool {
+        matches!(self, Self::Unix)
+    }
+
+    /// The client of a request: the address a trusted proxy's headers
+    /// gave, when they gave one, and otherwise the connection's peer.
+    pub fn client(self, forwarded: Option<SocketAddr>) -> Self {
+        forwarded.map_or(self, Self::Tcp)
+    }
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(address) => write!(formatter, "{address}"),
+            Self::Unix => formatter.write_str("unix"),
+        }
+    }
+}
 
 /// Who is trusted: an address range, or a class of addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,14 +95,37 @@ pub(crate) enum Network {
 }
 
 impl Network {
+    /// Whether an address lies in it, which a Unix socket's peer, having
+    /// no address, never does.
     pub(crate) fn contains(&self, address: IpAddr) -> bool {
         match self {
             Network::Range(network, prefix) => in_range(*network, *prefix, address),
-            Network::Loopback => address.is_loopback(),
+            Network::Loopback => address.to_canonical().is_loopback(),
             Network::Private => is_private(address),
             Network::Unix => false,
         }
     }
+
+    /// Whether a connection's peer is one of its: `unix` is the peers of
+    /// Unix socket listeners and no other, and every other entry is TCP
+    /// peers alone, so `loopback` does not take a Unix socket's peer for
+    /// one of its own.
+    pub(crate) fn admits(&self, peer: &Peer) -> bool {
+        match (self, peer) {
+            (Network::Unix, peer) => peer.is_unix(),
+            (_, Peer::Unix) => false,
+            (network, Peer::Tcp(address)) => network.contains(address.ip()),
+        }
+    }
+}
+
+/// An address as the edge knows it: an IPv4-mapped IPv6 address, which is
+/// what a dual-stack listener gives for an IPv4 client, as the IPv4
+/// address it carries. A peer is made canonical once, when its connection
+/// is accepted, and an address a forwarding header gives when it is read,
+/// so trust, limits, logs and the application all see the one form.
+pub(crate) fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
 }
 
 /// Whether `address` lies in the `prefix`-bit network of `network`.
@@ -80,7 +166,9 @@ fn is_private(address: IpAddr) -> bool {
     }
 }
 
-/// Parse an entry of `trusted`: an address, a CIDR range, or a word.
+/// Parse an entry of `trusted`, or of another list of peers or clients
+/// (a listener's `h2c`, a client class's `addresses`, a maintenance
+/// window's `exempt_addresses`): an address, a CIDR range, or a word.
 pub(crate) fn parse_network(text: &str) -> Result<Network, String> {
     let text = text.trim();
 
@@ -89,6 +177,16 @@ pub(crate) fn parse_network(text: &str) -> Result<Network, String> {
         "private" => return Ok(Network::Private),
         "unix" => return Ok(Network::Unix),
         _ => {}
+    }
+
+    // Someone coming from nginx writes its `unix:`. Here that introduces
+    // a socket's path, as in an address, so the word is said.
+
+    if text.starts_with("unix:") {
+        return Err(format!(
+            "{text:?} is not a peer: write \"unix\", with no colon, for the peers of Unix socket \
+             listeners"
+        ));
     }
 
     let (address, prefix) = match text.split_once('/') {
@@ -130,8 +228,8 @@ impl Networks {
     }
 
     /// Whether a peer lies in one of them.
-    pub fn contains(&self, peer: &SocketAddr) -> bool {
-        self.0.iter().any(|network| network.contains(peer.ip()))
+    pub fn contains(&self, peer: &Peer) -> bool {
+        self.0.iter().any(|network| network.admits(peer))
     }
 }
 
@@ -202,16 +300,35 @@ impl Trust {
     }
 
     /// What a detour's run trusts (section 13.12): its one peer, the
-    /// daemon's edge, which reaches it on its Unix socket as loopback,
-    /// for every forwarding header X-Real-IP included, and as a proxy.
+    /// daemon's edge, which reaches it on its Unix socket, for every
+    /// forwarding header X-Real-IP included, and as a proxy. It is
+    /// `trusted = ["unix"]` as a listener's `proxy` table would write it.
     pub fn detour() -> Self {
         Self {
-            networks: vec![Network::Loopback],
-            headers: FORWARDING_HEADERS
+            networks: vec![Network::Unix],
+            headers: FORWARDING_HEADERS[..7]
                 .iter()
                 .map(|header| (*header).to_owned())
                 .collect(),
             recursive: true,
+            consume: false,
+            headers_only: false,
+        }
+    }
+
+    /// What a tunnel's listener trusts (sections 13.17 and 13.18): its
+    /// one peer, the tunnel's agent, on loopback for a run's and on a
+    /// Unix socket for a named tunnel's, as a proxy, for the client's
+    /// address in CF-Connecting-IP, else X-Forwarded-For, and the
+    /// scheme. The host is the request's own, which the agent sends as
+    /// the public name.
+    pub fn tunnel() -> Self {
+        Self {
+            networks: vec![Network::Loopback, Network::Unix],
+            headers: ["cf-connecting-ip", "x-forwarded-for", "x-forwarded-proto"]
+                .map(str::to_owned)
+                .to_vec(),
+            recursive: false,
             consume: false,
             headers_only: false,
         }
@@ -248,22 +365,20 @@ impl Trust {
 
     /// Whether a peer is a trusted proxy, for the connection share and
     /// timeouts a proxy gets (section 4.18).
-    pub fn trusts(&self, peer: &SocketAddr) -> bool {
+    pub fn trusts(&self, peer: &Peer) -> bool {
         !self.headers_only && self.speaks_for_client(peer)
     }
 
     /// Whether a peer's forwarding headers are applied.
-    fn speaks_for_client(&self, peer: &SocketAddr) -> bool {
-        self.networks
-            .iter()
-            .any(|network| network.contains(peer.ip()))
+    fn speaks_for_client(&self, peer: &Peer) -> bool {
+        self.networks.iter().any(|network| network.admits(peer))
     }
 
     /// Apply the headers of a request from `peer`: from an untrusted peer
     /// every forwarding header goes and nothing is resolved; from a
     /// trusted one the configured types are read, then the headers are
     /// kept or consumed as configured.
-    pub fn resolve(&self, peer: &SocketAddr, headers: &mut HeaderMap) -> Resolved {
+    pub fn resolve(&self, peer: &Peer, headers: &mut HeaderMap) -> Resolved {
         if !self.speaks_for_client(peer) {
             remove_all(headers);
             return Resolved::default();
@@ -293,10 +408,14 @@ impl Trust {
                 "x-forwarded-prefix" => read_last(headers, "x-forwarded-prefix", |value| {
                     resolved.prefix = resolved.prefix.take().or_else(|| prefix(value));
                 }),
-                "x-real-ip" => read_last(headers, "x-real-ip", |value| {
-                    resolved.client = resolved.client.or_else(|| address(value));
-                }),
-                _ => {}
+                name => {
+                    if let Some(name) = CLIENT_ADDRESS_HEADERS.iter().find(|known| **known == name)
+                    {
+                        read_last(headers, name, |value| {
+                            resolved.client = resolved.client.or_else(|| address(value));
+                        });
+                    }
+                }
             }
         }
 
@@ -394,7 +513,7 @@ impl Trust {
             };
             chosen = Some(*candidate);
 
-            if !self.recursive || !self.trusts(candidate) {
+            if !self.recursive || !self.trusts(&Peer::Tcp(*candidate)) {
                 break;
             }
         }
@@ -428,6 +547,11 @@ fn read_last(headers: &HeaderMap, name: &'static str, mut take: impl FnMut(&str)
 /// or without a port, or an RFC 7239 obfuscated or unknown identifier,
 /// which gives nothing.
 fn address(text: &str) -> Option<SocketAddr> {
+    parse_address(text).map(canonical)
+}
+
+/// The address `text` writes, as it writes it.
+fn parse_address(text: &str) -> Option<SocketAddr> {
     let text = text.trim().trim_matches('"');
 
     if text.is_empty() || text.starts_with('_') || text == "unknown" {
@@ -532,6 +656,43 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn tcp(text: &str) -> Peer {
+        Peer::Tcp(peer(text))
+    }
+
+    /// On a dual-stack listener an IPv4 client arrives as an IPv4-mapped
+    /// IPv6 address: each word and a range match it as they match the
+    /// IPv4 address it carries.
+    #[test]
+    fn an_ipv4_mapped_address_matches_as_its_ipv4_address() {
+        let mapped = |text: &str| peer(text).ip();
+
+        assert!(Network::Loopback.contains(mapped("[::ffff:127.0.0.1]:5")));
+        assert!(Network::Loopback.contains(mapped("[::ffff:127.9.8.7]:5")));
+        assert!(!Network::Loopback.contains(mapped("[::ffff:10.1.1.1]:5")));
+
+        assert!(Network::Private.contains(mapped("[::ffff:192.168.1.9]:5")));
+        assert!(Network::Private.contains(mapped("[::ffff:169.254.0.1]:5")));
+        assert!(!Network::Private.contains(mapped("[::ffff:203.0.113.9]:5")));
+
+        let range = parse_network("10.0.0.0/8").unwrap();
+        assert!(range.contains(mapped("[::ffff:10.1.1.1]:5")));
+        assert!(!range.contains(mapped("[::ffff:11.1.1.1]:5")));
+
+        let trust = trust(&["loopback"], &["x-forwarded-for"], true, false);
+        assert!(trust.trusts(&tcp("[::ffff:127.0.0.1]:5")));
+
+        // A peer is made canonical when it is accepted, and an address a
+        // proxy on a dual-stack listener forwards when it is read.
+
+        assert_eq!(canonical(peer("[::ffff:127.0.0.1]:5")), peer("127.0.0.1:5"));
+        assert_eq!(canonical(peer("[::1]:5")), peer("[::1]:5"));
+
+        let mut map = headers(&[("x-forwarded-for", "::ffff:203.0.113.5")]);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
+        assert_eq!(resolved.client, Some(peer("203.0.113.5:0")));
+    }
+
     #[test]
     fn networks_parse_and_match() {
         assert!(
@@ -585,7 +746,7 @@ mod tests {
         let trust = trust(&["10.0.0.0/8"], &["x-forwarded-for"], true, false);
         let id = |value: &str, from: &str| {
             trust
-                .resolve(&peer(from), &mut headers(&[("x-request-id", value)]))
+                .resolve(&tcp(from), &mut headers(&[("x-request-id", value)]))
                 .request_id
         };
 
@@ -599,7 +760,7 @@ mod tests {
         );
         assert_eq!(
             trust
-                .resolve(&peer("10.0.0.1:4"), &mut HeaderMap::new())
+                .resolve(&tcp("10.0.0.1:4"), &mut HeaderMap::new())
                 .request_id,
             None
         );
@@ -610,9 +771,118 @@ mod tests {
         let trust = trust(&["10.0.0.0/8"], &["x-forwarded-for"], true, false);
         let mut map = headers(&[("x-forwarded-for", "203.0.113.5"), ("x-real-ip", "1.2.3.4")]);
 
-        let resolved = trust.resolve(&peer("192.0.2.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("192.0.2.1:4"), &mut map);
         assert_eq!(resolved, Resolved::default());
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn a_network_s_client_address_header_is_a_type_like_any_other() {
+        // Issue 1322: CF-Connecting-IP and True-Client-IP each carry one
+        // address. Named first, one wins over X-Forwarded-For; not named,
+        // it is removed as any other equivalent is.
+
+        for name in ["cf-connecting-ip", "true-client-ip"] {
+            let named = trust(&["loopback"], &[name, "x-forwarded-for"], true, false);
+            let mut map = headers(&[(name, "203.0.113.9"), ("x-forwarded-for", "198.51.100.1")]);
+            let resolved = named.resolve(&tcp("127.0.0.1:4"), &mut map);
+            assert_eq!(resolved.client, Some(peer("203.0.113.9:0")), "{name}");
+            assert!(map.contains_key(name), "a configured header is kept");
+
+            let unnamed = trust(&["loopback"], &["x-forwarded-for"], true, false);
+            let mut map = headers(&[(name, "203.0.113.9"), ("x-forwarded-for", "198.51.100.1")]);
+            let resolved = unnamed.resolve(&tcp("127.0.0.1:4"), &mut map);
+            assert_eq!(resolved.client, Some(peer("198.51.100.1:0")), "{name}");
+            assert!(!map.contains_key(name), "an equivalent not named goes");
+
+            let mut map = headers(&[(name, "203.0.113.9")]);
+            let resolved = named.resolve(&tcp("192.0.2.1:4"), &mut map);
+            assert_eq!(resolved, Resolved::default(), "{name}");
+            assert!(map.is_empty(), "an untrusted peer's is removed");
+        }
+
+        // A development run's loopback trust and a detour's take neither.
+
+        for (trust, peer) in [
+            (Trust::loopback(), tcp("127.0.0.1:4")),
+            (Trust::detour(), Peer::Unix),
+        ] {
+            let mut map = headers(&[
+                ("cf-connecting-ip", "203.0.113.9"),
+                ("x-forwarded-proto", "https"),
+            ]);
+            let resolved = trust.resolve(&peer, &mut map);
+            assert_eq!(resolved.client, None);
+            assert_eq!(resolved.scheme.as_deref(), Some("https"));
+            assert!(!map.contains_key("cf-connecting-ip"));
+        }
+    }
+
+    #[test]
+    fn unix_trusts_the_peers_of_unix_sockets_and_loopback_does_not() {
+        // ADR 0142: the two are kinds of their own. A node that trusts
+        // loopback for a proxy on a TCP port does not trust a Unix
+        // listener's peers with it, and `unix` trusts no TCP peer.
+
+        let forwarded = || headers(&[("x-forwarded-for", "203.0.113.9")]);
+        let unix = trust(&["unix"], &["x-forwarded-for"], false, false);
+        let loopback = trust(
+            &["loopback", "private", "0.0.0.0/0", "::/0"],
+            &[],
+            false,
+            false,
+        );
+
+        assert!(unix.trusts(&Peer::Unix));
+        assert!(!unix.trusts(&tcp("127.0.0.1:4")));
+        assert!(!loopback.trusts(&Peer::Unix));
+        assert!(loopback.trusts(&tcp("127.0.0.1:4")));
+
+        let mut map = forwarded();
+        let resolved = unix.resolve(&Peer::Unix, &mut map);
+        assert_eq!(resolved.client, Some(peer("203.0.113.9:0")));
+
+        let mut map = forwarded();
+        let resolved = loopback.resolve(&Peer::Unix, &mut map);
+        assert_eq!(resolved, Resolved::default());
+        assert!(map.is_empty(), "an untrusted peer's headers are removed");
+
+        // A detour's run trusts its socket's peer and nothing on TCP.
+
+        assert!(Trust::detour().trusts(&Peer::Unix));
+        assert!(!Trust::detour().trusts(&tcp("127.0.0.1:4")));
+
+        // The same holds of a listener's h2c clients.
+
+        let clients = |entries: &[&str]| {
+            Networks::parse(
+                &entries
+                    .iter()
+                    .map(|entry| (*entry).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert!(clients(&["unix"]).contains(&Peer::Unix));
+        assert!(!clients(&["loopback"]).contains(&Peer::Unix));
+        assert!(!clients(&["unix"]).contains(&tcp("127.0.0.1:4")));
+
+        // What an application is told of a Unix socket's peer is an
+        // address all the same.
+
+        assert_eq!(Peer::Unix.address(), peer("127.0.0.1:0"));
+    }
+
+    #[test]
+    fn unix_with_a_colon_is_refused_naming_the_word() {
+        let error = Trust::from_snapshot(&pb::Proxy {
+            trusted: vec!["unix:".to_owned()],
+            ..pb::Proxy::default()
+        })
+        .unwrap_err();
+
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
+        assert!(parse_network("unix:/run/muru/http.sock").is_err());
     }
 
     #[test]
@@ -631,7 +901,7 @@ mod tests {
             ("x-real-ip", "198.51.100.9"),
         ]);
 
-        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert_eq!(resolved.client, Some(peer("203.0.113.5:0")));
         assert_eq!(resolved.scheme.as_deref(), Some("https"));
         assert_eq!(resolved.host.as_deref(), Some("shop.example.com"));
@@ -650,7 +920,7 @@ mod tests {
         };
         let mut map = headers(&[("x-forwarded-for", "203.0.113.5, 10.1.1.1")]);
         assert_eq!(
-            rightmost.resolve(&peer("127.0.0.1:4"), &mut map).client,
+            rightmost.resolve(&tcp("127.0.0.1:4"), &mut map).client,
             Some(peer("10.1.1.1:0"))
         );
 
@@ -659,7 +929,7 @@ mod tests {
             ..trust
         };
         let mut map = headers(&[("x-forwarded-for", "203.0.113.5")]);
-        consuming.resolve(&peer("127.0.0.1:4"), &mut map);
+        consuming.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert!(map.is_empty());
     }
 
@@ -671,13 +941,13 @@ mod tests {
             "for=\"[2001:db8::1]:4711\";proto=https;host=shop.example.com, for=127.0.0.1",
         )]);
 
-        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert_eq!(resolved.client, Some(peer("[2001:db8::1]:4711")));
         assert_eq!(resolved.scheme, None, "proto came from a farther element");
         assert_eq!(resolved.host, None);
 
         let mut map = headers(&[("forwarded", "for=_hidden;proto=https")]);
-        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert_eq!(
             resolved.client, None,
             "an obfuscated identifier gives no address"
@@ -705,14 +975,14 @@ mod tests {
             ("x-forwarded-prefix", "no-slash"),
         ]);
 
-        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert_eq!(resolved, Resolved::default());
 
         let mut map = headers(&[
             ("x-forwarded-prefix", "/app/"),
             ("x-forwarded-port", "8443"),
         ]);
-        let resolved = trust.resolve(&peer("127.0.0.1:4"), &mut map);
+        let resolved = trust.resolve(&tcp("127.0.0.1:4"), &mut map);
         assert_eq!(resolved.prefix.as_deref(), Some("/app"));
         assert_eq!(resolved.port, Some(8443));
     }

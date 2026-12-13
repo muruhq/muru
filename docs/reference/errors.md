@@ -38,7 +38,7 @@ precisely than the status, appears in the access log line as
 | 503 | `auth_unavailable` | The route's [authentication handler](../howto/auth-subrequests.md) could not decide: it failed, answered something other than 2xx, 3xx, 401 or 403, redirected internally, or did not answer within its timeout |
 | 503 | `maintenance` | The application is in maintenance mode (`muructl maintenance on`) and nothing exempted the request; `Retry-After` is the release's `retry_after`, 60 s by default (see the [error pages guide](../howto/error-pages.md)) |
 | 503 | `read_only` | The route refuses the method while its site is read-only (see the [client classes guide](../howto/client-classes.md#method-restrictions-and-site-modes)) |
-| 503 | `no_workers` | No worker is available at all, with `Retry-After: 1` |
+| 503 | `no_workers` | No worker is available at all, or the worker the request was given did not answer when a connection was opened to it, with `Retry-After: 1` |
 | 503 | `queue_full` | Every worker thread was busy for longer than the queue timeout, with `Retry-After: 1` |
 | 503 | `cold_start_timeout` | The request's group had no worker, because it was [scaled to zero](../howto/scaling.md#scale-to-zero), its host was starting or its workers were on their way, and none started within the queue timeout, with `Retry-After: 1` |
 | 503 | `upstream_starting` | Every instance of a [managed server](../howto/managed-servers.md) was starting again and too many requests were already waiting for one to answer, with `Retry-After: 1` |

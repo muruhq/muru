@@ -505,6 +505,26 @@ pub fn holder_of(registries: &[PathBuf], address: std::net::SocketAddr) -> Optio
         })
 }
 
+/// The live instance in `registries` that serves the Unix socket
+/// listener named `name`, `unix:` and its path, other than this process.
+pub fn socket_holder(registries: &[PathBuf], name: &str) -> Option<Holder> {
+    let me = std::process::id();
+
+    registries
+        .iter()
+        .flat_map(|registry| live(registry))
+        .filter(|record| record.pid != me)
+        .find_map(|record| {
+            let what = record
+                .listeners
+                .iter()
+                .find(|listener| listener.bound.as_deref() == Some(name))
+                .map(|listener| listener.name.clone())?;
+
+            Some(Holder { record, what })
+        })
+}
+
 /// What to say of a bind refused because `address` is in use, when a
 /// live instance holds it: `port 8000 on 127.0.0.1 is in use by the
 /// development run of shop in ~/src/shop (pid 4123); CHOOSE, or stop it`.

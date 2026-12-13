@@ -682,15 +682,12 @@ pub fn program_of<S: AsRef<str>>(command: &[S]) -> Option<String> {
 
 /// The addresses listened on, as a phrase: `:80, :443` for every
 /// interface, the address itself otherwise.
-pub fn addresses(listeners: &[(std::net::SocketAddr, bool)]) -> String {
+pub fn addresses(listeners: &[(muru_config::listen::Address, bool)]) -> String {
     listeners
         .iter()
-        .map(|(address, _)| {
-            if address.ip().is_unspecified() {
-                format!(":{}", address.port())
-            } else {
-                address.to_string()
-            }
+        .map(|(address, _)| match address.tcp() {
+            Some(address) if address.ip().is_unspecified() => format!(":{}", address.port()),
+            _ => address.to_string(),
         })
         .collect::<Vec<_>>()
         .join(", ")

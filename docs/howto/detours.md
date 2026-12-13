@@ -98,7 +98,7 @@ detour as it is:
 | `compression` | the daemon's edge compresses responses, by its hosts' settings |
 
 `muructl detour run --print-config` lists them as not used by a detour.
-`--bind`, `--port`, `--allow-public` and `--open` do not exist on
+`--bind`, `--port`, `--public` and `--open` do not exist on
 `detour run`.
 
 ## Entering preview

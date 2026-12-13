@@ -50,7 +50,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_request_retries_total` | counter | app, release, group | requests sent to a second worker after the first could not be connected to or closed its connection before reading them, as a worker that is stopping does; such a request is marked `retried` in the [access log](logging.md) |
 | `muru_request_read_seconds` | histogram | app, release, group | how long each request took to arrive: from its first byte on the connection to its head being read, with the time receiving an [upload](uploads.md), in buckets from 10 µs to 10 s; see [the client's part](#the-clients-part) |
 | `muru_response_send_blocked_seconds` | histogram | app, release, group | how long, over each response sent in more than one piece, the next piece waited for the client to take the one before, in the buckets of `muru_request_read_seconds` |
-| `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds, and `error` for a worker that closed the connection or answered anything else |
+| `muru_link_connects_total` | counter | app, release, group, outcome | connections the edge opened to the group's workers: `ok`, `refused` when the worker's socket could not be connected to, `timeout` when the worker did not answer within 5 seconds or within what was left of the request's queue timeout, and `error` for a worker that closed the connection or answered anything else |
 | `muru_link_connect_seconds` | histogram | app, release, group | how long opening a connection took, from starting it to the worker's answer, for those that were opened; buckets from 10 microseconds |
 | `muru_request_bytes_total` | counter | app, release, listener | body bytes received from clients, by the address of the listener they arrived on; a WebSocket's messages are counted when it closes |
 | `muru_response_bytes_total` | counter | app, release, listener | body bytes sent to clients, counted the same way |
@@ -71,11 +71,11 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
-| `muru_workers_ready` | gauge | app, release, group | workers listening for requests (under the daemon) |
-| `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to |
-| `muru_scaling_decisions_total` | counter | app, release, group, direction | autoscaler decisions, `out` or `in` |
-| `muru_churn_reaps_total` | counter | app, release, group | workers the autoscaler reaped in the last hour, against its churn budget |
-| `muru_worker_requests_total` | counter | app, release, group, worker | requests a worker has served, as it last reported (under the daemon) |
+| `muru_workers_ready` | gauge | app, release, group | workers listening for requests |
+| `muru_workers_desired` | gauge | app, release, group | workers the [autoscaler](scaling.md) is bringing the group to; under the daemon and `muructl serve` |
+| `muru_scaling_decisions_total` | counter | app, release, group, direction | autoscaler decisions, `out` or `in`; under the daemon and `muructl serve` |
+| `muru_churn_reaps_total` | counter | app, release, group | workers the autoscaler reaped in the last hour, against its churn budget; under the daemon and `muructl serve` |
+| `muru_worker_requests_total` | counter | app, release, group, worker | requests a worker has served, as it last reported |
 | `muru_worker_requests_in_flight` | gauge | app, release, group, worker | requests a worker was serving when it last reported |
 | `muru_worker_modules_loaded_total` | counter | app, release, group, worker | modules a worker has loaded for the first time since the fork, as it last reported: a worker still loading code long after it started stands out |
 | `muru_worker_module_load_seconds_total` | counter | app, release, group, worker | the time those loads took, the outermost loads summed, so a module's own imports are not counted twice; [`preload_modules`](../how-it-works/preload.md#modules-loaded-on-first-use) moves such loads before the fork |
@@ -97,33 +97,35 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_worker_swaps_waiting` | gauge | app, release, group | replacements of the group's workers waiting their turn under its [`max_surge` and `max_unavailable`](recycling.md#how-many-at-once-and-in-which-order) |
 | `muru_worker_recycles_total` | counter | app, release, group, reason | workers their host replaced since the release started: `max_requests`, `max_lifetime`, `memory` ([recycling](recycling.md) and the [memory policy](memory.md)), `container_memory` (the [memory guard](containers.md#the-memory-guard), when the container is short of memory), `hard_timeout`, `loop_stalled` or `gil_stalled` ([timeouts](timeouts.md)) |
 | `muru_worker_exits_total` | counter | app, release, group, reason | workers that exited since the release started: `scaled_in` by the autoscaler, `crashed` (exited on their own and were restarted), `oom_killed` (killed by the kernel for memory, under [`muructl serve`](containers.md#container-limits)) or `start_failed` (a replacement or a worker of an optional group that never became ready, or a worker that did not report ready within the start timeout) |
-| `muru_server_exits_total` | counter | app, release, outcome | instances of a managed HTTP server release that exited since the daemon started or took the release over: `clean` (a status the release's `restart.success_exit_codes` names) or `failed` (any other status, or killed by a signal) |
-| `muru_server_memory_bytes` | gauge | app, release, instance, measure | what the process group of a managed HTTP server's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
-| `muru_server_memory_stops_total` | counter | app, release, reason | instances of a managed HTTP server release stopped for their memory since the daemon started or took the release over: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
+| `muru_server_exits_total` | counter | app, release, outcome | instances of a managed HTTP server release that exited since the daemon started or took the release over: `clean` (a status the release's `restart.success_exit_codes` names) or `failed` (any other status, or killed by a signal); under the daemon |
+| `muru_server_memory_bytes` | gauge | app, release, instance, measure | what the process group of a managed HTTP server's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere; under the daemon |
+| `muru_server_memory_stops_total` | counter | app, release, reason | instances of a managed HTTP server release stopped for their memory since the daemon started or took the release over: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice); under the daemon |
 | `muru_service_instances` | gauge | service, state | instances of a [service](services.md) in each state: `stopped`, `starting`, `running`, `backoff`, `stopping`, `exited` or `failed` |
 | `muru_service_up` | gauge | service | 1 when every instance of the service is `running`, else 0 |
-| `muru_service_restarts_total` | counter | service | starts of the service's instances that followed an exit the program made, since the daemon started or took the service over |
+| `muru_service_restarts_total` | counter | service | starts of the service's instances that followed an exit the program made, since the daemon started or took the service over, or since the `muructl run` or `muructl serve` started |
 | `muru_service_exits_total` | counter | service, outcome | exits the service's instances made themselves: `clean` (a status its `restart.success_exit_codes` names) or `failed` |
 | `muru_service_memory_bytes` | gauge | service, instance, measure | what the process group of a service's instance holds, measured every five seconds: `pss` on Linux, `rss` elsewhere |
-| `muru_service_memory_stops_total` | counter | service, reason | instances of a service stopped for their memory since the daemon started: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
+| `muru_service_memory_stops_total` | counter | service, reason | instances of a service stopped for their memory since the daemon, the `muructl run` or the `muructl serve` started: `hard_limit`, `soft_limit` or `container_memory` (the memory guard's choice) |
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
+| `muru_tunnel_requests_total` | counter | app, listener, status | requests that arrived through a tunnel, by application, the tunnel's listener (`tunnel` for a [run's tunnel](tunnel.md), and `cloudflared` for a [named tunnel](named-tunnel.md) with no name of its own) and status class; a run's count includes the gate's own answers |
+| `muru_tunnel_gate_total` | counter | outcome | what the gate of a run's [tunnel](tunnel.md) answered itself: `refused` (no gate cookie), `entered` (an entry link used) or `entry_refused` (an entry link unknown, used or expired); under `muructl run --tunnel` |
 | `muru_snapshot_version` | gauge | | the routing snapshot in force at the edge, 0 in development mode |
 | `muru_filesystem_size_bytes` | gauge | device, dirs | the size of each [file system that the directories Muru writes to are on](disk-space.md#room-on-the-file-systems); `device` is the file system's device and `dirs` what of Muru's is on it, joined by commas, so each file system is one series |
 | `muru_filesystem_avail_bytes` | gauge | device, dirs | the room left on it for the user Muru runs as |
 | `muru_filesystem_inodes` | gauge | device, dirs | how many inodes it has; absent for a file system that counts none |
 | `muru_filesystem_inodes_avail` | gauge | device, dirs | the inodes left on it for the user Muru runs as |
-| `muru_cgroup_memory_max_bytes` | gauge | | the memory limit of the cgroup the daemon or `muructl serve` runs in; absent without a cgroup v2 or a limit |
-| `muru_cgroup_memory_used_bytes` | gauge | | the memory that cgroup uses, less inactive file pages; absent without a cgroup v2 |
-| `muru_cgroup_memory_headroom_bytes` | gauge | | the memory the [memory guard](memory.md) keeps free in it; absent without a limit |
-| `muru_cgroup_cpu_quota` | gauge | | the cgroup's CPU quota in CPUs; absent without one |
-| `muru_cgroup_cpu_usage_seconds_total` | counter | | the CPU time that cgroup has used, from its `cpu.stat`; absent without a cgroup v2 |
-| `muru_cgroup_cpu_periods_total` | counter | | the enforcement periods of the CPU quota that have passed; absent without a quota |
-| `muru_cgroup_cpu_throttled_periods_total` | counter | | the periods in which the cgroup used its whole quota and was stopped until the next; absent without a quota |
-| `muru_cgroup_cpu_throttled_seconds_total` | counter | | how long the quota has stopped the cgroup for; absent without a quota |
-| `muru_budget_memory_bytes` | gauge | | the memory limit of the [node's budget](scaling.md); absent when the node has none |
+| `muru_cgroup_memory_max_bytes` | gauge | | the memory limit of the cgroup the daemon or `muructl serve` runs in; absent without a cgroup v2 or a limit; under the daemon and `muructl serve` |
+| `muru_cgroup_memory_used_bytes` | gauge | | the memory that cgroup uses, less inactive file pages; absent without a cgroup v2; under the daemon and `muructl serve` |
+| `muru_cgroup_memory_headroom_bytes` | gauge | | the memory the [memory guard](memory.md) keeps free in it; absent without a limit; under the daemon and `muructl serve` |
+| `muru_cgroup_cpu_quota` | gauge | | the cgroup's CPU quota in CPUs; absent without one; under the daemon and `muructl serve` |
+| `muru_cgroup_cpu_usage_seconds_total` | counter | | the CPU time that cgroup has used, from its `cpu.stat`; absent without a cgroup v2; under the daemon and `muructl serve` |
+| `muru_cgroup_cpu_periods_total` | counter | | the enforcement periods of the CPU quota that have passed; absent without a quota; under the daemon and `muructl serve` |
+| `muru_cgroup_cpu_throttled_periods_total` | counter | | the periods in which the cgroup used its whole quota and was stopped until the next; absent without a quota; under the daemon and `muructl serve` |
+| `muru_cgroup_cpu_throttled_seconds_total` | counter | | how long the quota has stopped the cgroup for; absent without a quota; under the daemon and `muructl serve` |
+| `muru_budget_memory_bytes` | gauge | | the memory that a scale-out is admitted against: the memory limit of the [node's budget](scaling.md) under the daemon, and under `muructl serve` the container's memory limit less the headroom kept under it; absent without a limit; under the daemon and `muructl serve` |
 
 A request answered before any release serves, or refused by the routing
 tables, carries no application or release labels. One the edge refuses
@@ -132,10 +134,12 @@ restriction or maintenance, carries that application's labels. One
 answered from a static directory carries none, including one a [client
 class's route](overlays.md#what-an-overlay-changes) sends to a snapshot.
 
-The file system families come from the daemon, `muructl serve` and a
-development run, each for the directories its `muructl status` lists.
-The cgroup families come from the daemon and from `muructl serve`, in a
-cgroup v2. The budget family is the daemon's.
+A family is reported under the daemon, `muructl serve` and `muructl run`
+alike unless its row ends by saying otherwise: "under the daemon" for
+one that only the daemon reports, and "under the daemon and `muructl
+serve`" for one that a development run does not report. The file system
+families are for the directories that `muructl status` lists in each
+case, and the cgroup families are reported in a cgroup v2.
 
 Under the daemon the edge is a process of its own, and
 `muru_edge_cpu_seconds_total` is that process's CPU time. In a
@@ -430,8 +434,9 @@ which they are opened is `rate(muru_link_connects_total[5m])`, which
 is near zero under a steady load, and rises after a deployment, when
 workers are replaced, and when a burst arrives after a quiet time. An
 `outcome` of `timeout` is a worker that took the connection and did
-not answer for 5 seconds, which is a worker that is stopped or has no
-CPU.
+not answer for 5 seconds, or for what was left of the queue timeout of
+the request that opened it, which is a worker that is stopped or has
+no CPU. That request is answered 503 with the reason `no_workers`.
 
 `edge`, `queue`, `return` and `body` are timed by the edge, so all
 four grow when the edge itself falls behind. `muru_edge_loop_lag_seconds`

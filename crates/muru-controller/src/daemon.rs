@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
+use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,6 +38,10 @@ use crate::store::Store;
 
 mod detouring;
 mod previewing;
+mod tunnels;
+
+pub use tunnels::Brief as TunnelBrief;
+pub use tunnels::Restarted as TunnelRestarted;
 
 /// How long requests in flight on a drained release may take to finish
 /// before its workers are stopped anyway (section 9.5 drain_timeout).
@@ -870,6 +875,18 @@ pub enum Command {
         /// for a signal the pid it went to, or why it could not be done.
         done: oneshot::Sender<Result<Vec<(u32, u32)>, String>>,
     },
+    /// Start the agent of a tunnel listener again by hand (section
+    /// 13.18, issue 1340).
+    RestartTunnel {
+        /// The tunnel listener.
+        name: String,
+        /// How long the new agent has to say it is connected; none is
+        /// the usual 30 seconds.
+        within: Option<Duration>,
+        /// Answered when the new agent has taken over and the old one
+        /// has gone, or with why nothing was done.
+        done: tunnels::RestartDone,
+    },
     /// Restart every instance of a managed server release by hand, one
     /// at a time, or end such a restart (section 9.9, issue 393).
     RestartServers {
@@ -1130,8 +1147,12 @@ struct EdgeRecord {
 /// One of the edge's listeners, for re-adoption.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ListenerRecord {
-    address: SocketAddr,
+    /// The listener's name: `IP:PORT`, or `unix:` and its path.
+    address: String,
     tls: bool,
+    /// The name of the tunnel whose listener it is (section 13.18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tunnel: Option<String>,
 }
 
 /// What a previous daemon left behind about a release's host, in the
@@ -1341,7 +1362,7 @@ pub struct Info {
     pub locations: Locations,
     /// The addresses the edge serves, each with whether it carries TLS,
     /// as a reload may change them.
-    pub listeners: std::sync::RwLock<Vec<(SocketAddr, bool)>>,
+    pub listeners: std::sync::RwLock<Vec<(Address, bool)>>,
     /// The node's limits (section 4.6), as a reload may change them.
     pub limits: std::sync::RwLock<muru_edge::Limits>,
     /// Which of the node's caps on a request the `[limits]` table
@@ -1420,6 +1441,9 @@ pub struct Info {
     /// The services (section 9.17), by name, as the daemon last checked
     /// them.
     pub services: std::sync::Mutex<Vec<crate::services::Status>>,
+    /// The tunnel listeners (section 13.18), each with where its agent
+    /// stands, as the daemon last checked them.
+    pub tunnels: std::sync::Mutex<Vec<TunnelBrief>>,
     /// The restart by hand of each managed server release's instances
     /// (issue 393): how far the one under way has got, or why the last
     /// stopped early, as the daemon last checked them.
@@ -1748,15 +1772,14 @@ struct Running {
     control: Option<HostControl>,
     /// What the workers last reported, for metrics.
     status: Vec<crate::host::WorkerStatus>,
-    /// How long the host took to load the application, in milliseconds,
-    /// once it has said (issue 753).
-    load_ms: Option<u64>,
+    /// Section 11.1: what is counted of the release since it started:
+    /// how long its host took to load the application, the swaps
+    /// waiting their turn in the host, and the workers it replaced and
+    /// those that exited, by group and reason.
+    counts: crate::samples::ReleaseCounts,
     /// The workers the host is replacing for memory, for the memory
     /// guard (section 13.9).
     memory_replacements: Vec<crate::host::MemoryReplacement>,
-    /// The voluntary swaps waiting their turn in the host, by group
-    /// (section 7.8).
-    swaps_waiting: BTreeMap<String, u32>,
     /// Section 7.9: each group's surge allowance as last granted, and
     /// what the host was last told and when, so that it is told again
     /// when they change and now and then besides.
@@ -1765,10 +1788,6 @@ struct Running {
     /// Section 10.14: the restart of every worker its host has under
     /// way, as the host last said how far it had got.
     restart: Option<RestartProgress>,
-    /// Section 11.1: workers the host replaced, by group and reason, and
-    /// workers that exited, likewise, since the release started.
-    recycles: BTreeMap<(String, String), u64>,
-    exits: BTreeMap<(String, String), u64>,
     /// Section 7.3: the report the workers' signals are measured from,
     /// and when it arrived.
     signals_from: Option<(Instant, Vec<crate::host::WorkerStatus>)>,
@@ -2688,6 +2707,16 @@ struct Daemon {
     /// Section 9.17: the services, by name: a node's by its own, and a
     /// project's as `APP/NAME`.
     services: BTreeMap<String, crate::services::Service>,
+    /// Section 13.18: the agents of the tunnel listeners, by the
+    /// listener's name.
+    tunnels: BTreeMap<String, tunnels::Agent>,
+    /// Section 13.18: the tunnels of the listeners the edge serves, as
+    /// the file last gave them.
+    tunnel_settings: Vec<crate::settings::TunnelSetting>,
+    /// Section 13.18: until when, on a start from nothing, the tunnels'
+    /// agents wait for the releases to be ready; none once they need
+    /// not.
+    tunnels_held: Option<Instant>,
     /// Section 9.17: why a project's service could not be brought up for
     /// its release, as last said, so that it is said once.
     service_failures: BTreeMap<String, String>,
@@ -2706,12 +2735,68 @@ struct Daemon {
 }
 
 /// The listeners as a start says them: each as a URL, joined with `and`.
-fn serving_on_text(listeners: &[(SocketAddr, bool)]) -> String {
+fn serving_on_text(listeners: &[(Address, bool)]) -> String {
     listeners
         .iter()
-        .map(|(address, tls)| format!("{}://{address}", if *tls { "https" } else { "http" }))
+        .map(listener_text)
         .collect::<Vec<_>>()
         .join(" and ")
+}
+
+/// One listener as a line names it: a URL, or for a Unix socket `unix:`
+/// and its path, which is what a front proxy is pointed at.
+pub(crate) fn listener_text((address, tls): &(Address, bool)) -> String {
+    match address {
+        Address::Tcp(address) => {
+            format!("{}://{address}", if *tls { "https" } else { "http" })
+        }
+        Address::Unix(_) => address.to_string(),
+    }
+}
+
+/// Bind one listener for the edge (ADR 0002): a TCP address, or a Unix
+/// socket, whose file is given the owner, group and mode `sockets` has
+/// for it. The error names the listener, a Unix socket by its resolved
+/// path, with whoever holds it when it is in use (issue 808).
+fn bind_listener(
+    address: &Address,
+    tls: bool,
+    sockets: &[crate::listen::SocketFile],
+    tunnels: &[crate::settings::TunnelSetting],
+    service: Option<crate::host::Identity>,
+) -> Result<crate::edges::Listener, String> {
+    let socket = match address {
+        Address::Tcp(tcp) => std::net::TcpListener::bind(tcp)
+            .map(muru_edge::Socket::Tcp)
+            .map_err(|error| bind_refused(error, *tcp, "listener").to_string()),
+        Address::Unix(path) => {
+            let file = sockets
+                .iter()
+                .find(|file| file.path == *path)
+                .cloned()
+                .unwrap_or_else(|| crate::listen::SocketFile::at(path.clone()));
+            crate::listen::bind(&file, service).map(muru_edge::Socket::Unix)
+        }
+    };
+
+    socket
+        .map(|socket| crate::edges::Listener {
+            socket,
+            tls,
+            tunnel: tunnel_at(tunnels, address).map(|tunnel| tunnel.name.clone()),
+        })
+        .map_err(|error| format!("cannot listen on {address}: {error}"))
+}
+
+/// The tunnel whose listener is at `address`, when it is one's (section
+/// 13.18).
+fn tunnel_at<'a>(
+    tunnels: &'a [crate::settings::TunnelSetting],
+    address: &Address,
+) -> Option<&'a crate::settings::TunnelSetting> {
+    tunnels
+        .iter()
+        .find(|tunnel| address.unix() == Some(tunnel.socket.as_path()))
 }
 
 /// Run the daemon until it is told to stop: bind the edge, serve the admin
@@ -2810,6 +2895,31 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let service = service_identity(settings.service_user.as_deref())?;
 
+    // Section 13.8: the directories of the listeners' sockets, `l` for
+    // those the file names with a bare name and `t` for the tunnel
+    // listeners', made before anything binds in them. A socket in
+    // either that the configuration no longer names is what an earlier
+    // daemon left, and is removed, as the hosts' directories no running
+    // release owns are.
+
+    crate::listen::prepare_directories(&locations.run.path, service)
+        .with_context(|| "preparing the directories of the listeners' sockets")?;
+
+    let named: Vec<PathBuf> = settings
+        .listener_sockets
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+
+    for directory in [crate::listen::LISTENERS_DIR, crate::listen::TUNNELS_DIR] {
+        for removed in crate::listen::sweep(&locations.run.path.join(directory), &named) {
+            tracing::info!(
+                socket = %removed.display(),
+                "removed a listener's socket the configuration no longer names"
+            );
+        }
+    }
+
     if let (Some(service), Some(access_log)) = (&service, &config.access_log) {
         let _ = std::fs::OpenOptions::new()
             .create(true)
@@ -2869,7 +2979,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             record
                 .listeners
                 .iter()
-                .map(|listener| listener.tls)
+                .filter_map(|listener| {
+                    Some(crate::edges::Known {
+                        address: listener.address.parse().ok()?,
+                        tls: listener.tls,
+                        tunnel: listener.tunnel.clone(),
+                    })
+                })
                 .collect(),
             edge_log.clone(),
             config.access_log.clone(),
@@ -2886,6 +3002,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     let booted = adopted.is_none();
     let wanted_listeners = settings.listeners.clone();
+    let wanted_sockets = settings.listener_sockets.clone();
+    let wanted_tunnels = settings.tunnels.clone();
     let read_at_start = settings.at_start();
     let provisioning =
         crate::provision::Provisioning::for_daemon(&settings.tools, &locations.state.path);
@@ -2958,10 +3076,16 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             let mut listeners = Vec::new();
 
             for (address, tls) in &settings.listeners {
-                let socket = std::net::TcpListener::bind(address)
-                    .map_err(|error| bind_refused(error, *address, "listener"))
-                    .with_context(|| format!("cannot listen on {address}"))?;
-                listeners.push(crate::edges::Listener { socket, tls: *tls });
+                listeners.push(
+                    bind_listener(
+                        address,
+                        *tls,
+                        &settings.listener_sockets,
+                        &settings.tunnels,
+                        service,
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                );
             }
 
             let (control, listener_socket) =
@@ -3046,6 +3170,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         service,
         servers: std::sync::Mutex::new(HashMap::new()),
         services: std::sync::Mutex::new(Vec::new()),
+        tunnels: std::sync::Mutex::new(Vec::new()),
         server_restarts: std::sync::Mutex::new(HashMap::new()),
         conditions: std::sync::Mutex::new(Vec::new()),
         provisioning,
@@ -3309,6 +3434,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         start_queue: HashMap::new(),
         restores: HashMap::new(),
         services: BTreeMap::new(),
+        tunnels: BTreeMap::new(),
+        tunnel_settings: Vec::new(),
+        tunnels_held: None,
         service_failures: BTreeMap::new(),
         promoting: BTreeSet::new(),
         stops: HashMap::new(),
@@ -3387,7 +3515,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         None
     } else {
         daemon
-            .bind_listeners(&wanted_listeners)
+            .bind_listeners(&wanted_listeners, &wanted_sockets, &wanted_tunnels)
             .map_err(anyhow::Error::msg)?
     };
 
@@ -3407,6 +3535,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
         None => {}
     }
+
+    // Section 13.18: the tunnels of the listeners the edge now serves.
+    // A daemon that took over an edge takes over their agents; on a
+    // start from nothing they wait for the releases.
+
+    daemon.set_tunnels(wanted_tunnels.clone());
+    daemon.begin_tunnels().await;
 
     let serving_on = serving_on_text(&daemon.edge.listeners());
 
@@ -3574,6 +3709,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.check_hosts().await;
                 daemon.sync_app_services().await;
                 daemon.check_services().await;
+                daemon.check_tunnels(applying).await;
                 daemon.run_schedules().await;
                 daemon.expire_sticky().await;
                 daemon.expire_retained().await;
@@ -3701,10 +3837,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     if drain_on_exit {
         // The shutdown, as the stop signal and muructl daemon stop
-        // --shutdown both run it, inside the policy's budget: the delay
-        // with the edge still accepting, the drain of the requests in
-        // flight, every host stopped at once, and the edge last, so the
-        // workers' WebSocket close frames get through it.
+        // --shutdown both run it, inside the policy's budget: the
+        // tunnels' agents first, the delay with the edge still accepting,
+        // the drain of the requests in flight, every host stopped at
+        // once, and the edge last, so the workers' WebSocket close frames
+        // get through it.
 
         let policy = daemon.shutdown.clone();
         let started = Instant::now();
@@ -3714,14 +3851,38 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             tokio::spawn(
                 async move { runs.stop_all("the daemon shut down", deadline.into()).await },
             );
-        daemon.drain_edge(&policy, deadline).await;
+
+        // Section 13.18: a tunnel's agent stops before the edge stops
+        // accepting. It has the delay and the drain's share of the
+        // budget for its requests in flight, and what it takes of the
+        // delay the edge does not wait again.
+
+        let agents_by = deadline
+            .checked_sub(crate::shutdown::drain_reserve(daemon.largest_exit_grace()))
+            .unwrap_or(started);
+        daemon.stop_tunnels(agents_by).await;
+
+        let delay = policy.delay.saturating_sub(started.elapsed());
+        daemon.drain_edge(delay, deadline).await;
         daemon.stop_all_until(deadline).await;
         daemon.stop_services(deadline).await;
         let _ = stopping_runs.await;
+        let served = daemon.edge.listeners();
         daemon
             .edge
             .stop_within(deadline.saturating_duration_since(Instant::now()))
             .await;
+
+        // Section 4.2: a full shutdown removes the files of the Unix
+        // socket listeners, which a daemon that detaches leaves with the
+        // edge that still serves them.
+
+        for (address, _) in &served {
+            if let Some(path) = address.unix() {
+                crate::listen::remove(path);
+            }
+        }
+
         forget_edge(&daemon.locations);
         daemon.events.emit(
             "daemon.stopped",
@@ -3873,7 +4034,7 @@ pub const INSTANCE_ID_FILE: &str = "instance-id";
 fn daemon_record(
     id: crate::registry::InstanceId,
     locations: &Locations,
-    listeners: &[(SocketAddr, bool)],
+    listeners: &[(Address, bool)],
     dashboard: Option<SocketAddr>,
     edge_pid: Option<u32>,
 ) -> crate::registry::Record {
@@ -4258,8 +4419,9 @@ fn write_edge_record(locations: &Locations, edge: &EdgeProcess) {
                 .listeners()
                 .iter()
                 .map(|(address, tls)| ListenerRecord {
-                    address: *address,
+                    address: address.to_string(),
                     tls: *tls,
+                    tunnel: edge.tunnel_on(address).map(str::to_owned),
                 })
                 .collect(),
         },
@@ -5243,9 +5405,15 @@ impl Daemon {
                 .read()
                 .expect("listeners poisoned")
                 .iter()
-                .map(|(address, tls)| {
-                    format!("{}://{address}", if *tls { "https" } else { "http" })
-                })
+                .map(listener_text)
+                .collect(),
+            tunnels: self
+                .info
+                .tunnels
+                .lock()
+                .expect("tunnels poisoned")
+                .iter()
+                .map(|tunnel| format!("{} {}", tunnel.name, tunnel.state))
                 .collect(),
             edge_pid: self
                 .info
@@ -5313,6 +5481,7 @@ impl Daemon {
         crate::settings::NodeSettings::read(
             &self.locations.config.path,
             &self.locations.state.path.join("secrets"),
+            &self.locations.run.path,
             &self.overrides,
         )
         .map_err(|error| format!("the daemon is not restarted: {error}"))?;
@@ -5325,6 +5494,7 @@ impl Daemon {
         let settings = crate::settings::NodeSettings::read(
             &path,
             &self.locations.state.path.join("secrets"),
+            &self.locations.run.path,
             &self.overrides,
         )?;
         let clients = settings.client_rules.policies(&self.store)?;
@@ -5343,7 +5513,12 @@ impl Daemon {
             &self.certs,
             self.locations.mode == crate::locations::Mode::System,
         )?;
-        let listeners = self.bind_listeners(&settings.listeners)?;
+        let listeners = self.bind_listeners(
+            &settings.listeners,
+            &settings.listener_sockets,
+            &settings.tunnels,
+        )?;
+        let tunnels = settings.tunnels.clone();
         let mut report = crate::reload::Report::new(&path);
 
         // Issue 894: what is read only at start and now differs from what
@@ -5765,12 +5940,28 @@ impl Daemon {
         // Section 13.4: changed listeners take a new edge, which gets the
         // snapshot just pushed before the old one is told to stop.
 
+        // Section 13.18: the agent of a tunnel listener that goes, or
+        // whose tunnel table changed, stops while the edge still has the
+        // listener, and that of one that comes starts once the edge has
+        // it.
+
+        let agents_were = self.tunnel_pids();
+        self.stop_tunnels_not_in(&tunnels, Instant::now() + self.drain_grace())
+            .await;
+
         match listeners {
             Some((listeners, what)) => match self.replace_edge(Some(listeners), &what).await {
                 Ok(_) => report.changed("[[listener]]", &format!("{what}; the edge was replaced")),
                 Err(error) => report.failed("[[listener]]", &error),
             },
             None => report.unchanged("[[listener]]"),
+        }
+
+        self.follow_tunnels(tunnels).await;
+
+        match tunnels::agents_changed(&agents_were, &self.tunnel_pids()) {
+            Some(what) => report.changed("the tunnels' agents", &what),
+            None => report.unchanged("the tunnels' agents"),
         }
 
         self.events.emit(
@@ -5951,34 +6142,72 @@ impl Daemon {
     /// backlog survives the replacement. None when the set is unchanged.
     fn bind_listeners(
         &self,
-        wanted: &[(SocketAddr, bool)],
+        wanted: &[(Address, bool)],
+        sockets: &[crate::listen::SocketFile],
+        tunnels: &[crate::settings::TunnelSetting],
     ) -> Result<Option<(Vec<crate::edges::Listener>, String)>, String> {
         let current = self.edge.listeners();
+
+        // A Unix socket listener that is kept has the owner, group and
+        // mode the file states now, whether or not the set changed.
+
+        for file in sockets {
+            if current
+                .iter()
+                .any(|(address, _)| address.unix() == Some(&file.path))
+            {
+                crate::listen::apply(file, self.service)
+                    .map_err(|error| format!("listener unix:{}: {error}", file.path.display()))?;
+            }
+        }
 
         if wanted.len() == current.len() && wanted.iter().all(|listener| current.contains(listener))
         {
             return Ok(None);
         }
 
-        let mut listeners = Vec::new();
+        // An empty directory in the runtime location may have been
+        // removed by age (section 13.8), so the listeners' is made again
+        // before a socket is bound in it.
 
-        for &(address, tls) in wanted {
-            let socket = match self.edge.socket_on(address) {
-                Some(socket) => socket,
-                None => std::net::TcpListener::bind(address).map_err(|error| {
-                    format!(
-                        "cannot listen on {address}: {}",
-                        bind_refused(error, address, "listener")
-                    )
-                })?,
+        crate::listen::prepare_directories(&self.locations.run.path, self.service)
+            .map_err(|error| format!("preparing the listeners' directories: {error}"))?;
+
+        let mut listeners = Vec::new();
+        let mut bound: Vec<&Address> = Vec::new();
+
+        for (address, tls) in wanted {
+            let listener = match self.edge.socket_on(address) {
+                Some(socket) => Ok(crate::edges::Listener {
+                    socket,
+                    tls: *tls,
+                    tunnel: tunnel_at(tunnels, address).map(|tunnel| tunnel.name.clone()),
+                }),
+                None => bind_listener(address, *tls, sockets, tunnels, self.service),
             };
 
-            listeners.push(crate::edges::Listener { socket, tls });
+            // A reload that fails applies nothing, so the sockets it
+            // bound before the one that failed are removed again.
+
+            match listener {
+                Ok(listener) => {
+                    if self.edge.socket_on(address).is_none() {
+                        bound.push(address);
+                    }
+
+                    listeners.push(listener);
+                }
+                Err(error) => {
+                    for path in bound.iter().filter_map(|address| address.unix()) {
+                        crate::listen::remove(path);
+                    }
+
+                    return Err(error);
+                }
+            }
         }
 
-        let describe = |(address, tls): &(SocketAddr, bool)| {
-            format!("{}://{address}", if *tls { "https" } else { "http" })
-        };
+        let describe = listener_text;
         let added: Vec<String> = wanted
             .iter()
             .filter(|listener| !current.contains(listener))
@@ -6105,8 +6334,8 @@ impl Daemon {
             .edge
             .listeners()
             .into_iter()
-            .find(|(_, tls)| !tls)
-            .map(|(address, _)| address.port())
+            .find_map(|(address, tls)| address.tcp().filter(|_| !tls))
+            .map(|address| address.port())
         else {
             return Err("the edge has no plain HTTP listener to probe through".to_owned());
         };
@@ -7131,145 +7360,25 @@ impl Daemon {
                 groups.push((group.name.clone(), group.sockets.len()));
             }
 
-            for (group, workers) in groups {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_workers_ready",
-                    &[
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", group.as_str()),
-                    ],
-                    workers as f64,
-                ));
-            }
+            // Issue 1325: what a development run and `muructl serve`
+            // export of a release too, from the builders they share.
 
-            // Section 7.4: what the autoscaler wants and has done.
+            let counts = crate::samples::ReleaseCounts {
+                output_dropped: running.backend.output_dropped(),
+                ..running.counts.clone()
+            };
 
-            for scaling in &running.scalers {
-                let labels = [
-                    ("app", app.as_str()),
-                    ("release", id.as_str()),
-                    ("group", scaling.name.as_str()),
-                ];
-                let (outs, ins) = scaling.scaler.status(Instant::now()).decisions;
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_workers_desired",
-                    &labels,
-                    scaling.scaler.desired() as f64,
-                ));
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_churn_reaps_total",
-                    &labels,
-                    scaling.scaler.reaps() as f64,
-                ));
-
-                for (direction, count) in [("out", outs), ("in", ins)] {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_scaling_decisions_total",
-                        &[
-                            ("app", app.as_str()),
-                            ("release", id.as_str()),
-                            ("group", scaling.name.as_str()),
-                            ("direction", direction),
-                        ],
-                        count as f64,
-                    ));
-                }
-            }
-
-            // Issue 753: how long the host took to load the application.
-
-            if let Some(ms) = running.load_ms {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_release_load_seconds",
-                    &[("app", app.as_str()), ("release", id.as_str())],
-                    ms as f64 / 1000.0,
-                ));
-            }
-
-            // Sections 7.6 and 7.7: what each worker last reported.
-
-            for worker in &running.status {
-                let index = worker.index.to_string();
-                let labels = [
-                    ("app", app.as_str()),
-                    ("release", id.as_str()),
-                    ("group", worker.group.as_str()),
-                    ("worker", index.as_str()),
-                ];
-
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_requests_total",
-                    &labels,
-                    worker.requests as f64,
-                ));
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_requests_in_flight",
-                    &labels,
-                    worker.in_flight as f64,
-                ));
-                samples.extend(muru_edge::metrics::module_samples(
-                    &labels,
-                    worker.modules,
-                    worker.modules_us,
-                    worker.load_us,
-                ));
-
-                // Section 6.6: the pools an ASGI worker runs synchronous
-                // code on, each of which fills while every new call
-                // waits.
-
-                for (pool, busy, threads) in &worker.sync_pools {
-                    let mut labels = labels.to_vec();
-                    labels.push(("pool", pool.as_str()));
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_sync_threads_busy",
-                        &labels,
-                        *busy as f64,
-                    ));
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_worker_sync_threads",
-                        &labels,
-                        *threads as f64,
-                    ));
-                }
-
-                // Section 7.3: the worker's own signals, its CPU time, its
-                // histograms once it has observed anything and its
-                // garbage collections.
-
-                samples.extend(crate::host::signal_samples(app, id, worker));
-
-                for (measure, bytes) in [
-                    ("rss", worker.rss),
-                    ("pss", worker.pss),
-                    ("uss", worker.uss),
-                ] {
-                    if let Some(bytes) = bytes {
-                        samples.push(muru_edge::metrics::Sample::new(
-                            "muru_worker_memory_bytes",
-                            &[
-                                ("app", app.as_str()),
-                                ("release", id.as_str()),
-                                ("group", worker.group.as_str()),
-                                ("worker", index.as_str()),
-                                ("measure", measure),
-                            ],
-                            bytes as f64,
-                        ));
-                    }
-                }
-            }
-
-            // Section 11.3: output the release's relay could not keep.
-
-            if let Some(dropped) = running.backend.output_dropped() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_app_output_dropped_total",
-                    &[("app", app.as_str()), ("release", id.as_str())],
-                    dropped as f64,
-                ));
-            }
+            samples.extend(crate::samples::release_samples(
+                &crate::samples::Release {
+                    app,
+                    release: id,
+                    ready: &groups,
+                    workers: &running.status,
+                    counts: &counts,
+                    scalers: &running.scalers,
+                },
+                Instant::now(),
+            ));
 
             // Section 9.9: a managed server's instances that exited.
 
@@ -7320,117 +7429,12 @@ impl Daemon {
                     ));
                 }
             }
-
-            // Section 7.8: the swaps waiting their turn in each group.
-
-            for (group, waiting) in &running.swaps_waiting {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_worker_swaps_waiting",
-                    &[
-                        ("app", app.as_str()),
-                        ("release", id.as_str()),
-                        ("group", group.as_str()),
-                    ],
-                    f64::from(*waiting),
-                ));
-            }
-
-            // Sections 7.6 and 7.7: workers replaced and workers gone.
-
-            for (name, counts) in [
-                ("muru_worker_recycles_total", &running.recycles),
-                ("muru_worker_exits_total", &running.exits),
-            ] {
-                for ((group, reason), count) in counts {
-                    samples.push(muru_edge::metrics::Sample::new(
-                        name,
-                        &[
-                            ("app", app.as_str()),
-                            ("release", id.as_str()),
-                            ("group", group.as_str()),
-                            ("reason", reason.as_str()),
-                        ],
-                        *count as f64,
-                    ));
-                }
-            }
         }
 
         // Section 9.17: the services, each by its name.
 
         for (name, service) in &self.services {
-            let status = service.status();
-            let label = [("service", name.as_str())];
-            let mut states: BTreeMap<&str, u32> = BTreeMap::new();
-
-            for instance in &status.instances {
-                *states.entry(instance.state).or_default() += 1;
-
-                if instance.started_unix_ms != 0 {
-                    let index = instance.index.to_string();
-                    samples.push(muru_edge::metrics::Sample::new(
-                        "muru_service_start_time_seconds",
-                        &[("service", name.as_str()), ("instance", index.as_str())],
-                        instance.started_unix_ms as f64 / 1000.0,
-                    ));
-                }
-            }
-
-            // Issue 1008: what each instance's process group holds.
-
-            for instance in &status.instances {
-                let Some(size) = instance.memory else {
-                    continue;
-                };
-
-                let index = instance.index.to_string();
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_memory_bytes",
-                    &[
-                        ("service", name.as_str()),
-                        ("instance", index.as_str()),
-                        ("measure", crate::instance_memory::MEASURE),
-                    ],
-                    size as f64,
-                ));
-            }
-
-            for (state, count) in states {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_instances",
-                    &[("service", name.as_str()), ("state", state)],
-                    f64::from(count),
-                ));
-            }
-
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_service_up",
-                &label,
-                f64::from(u8::from(status.state == "running")),
-            ));
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_service_restarts_total",
-                &label,
-                status.restarts as f64,
-            ));
-
-            for (outcome, count) in service.exits() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_exits_total",
-                    &[("service", name.as_str()), ("outcome", outcome)],
-                    count as f64,
-                ));
-            }
-
-            // Issue 1014: the instances stopped for memory.
-
-            for (reason, count) in service.memory_stops() {
-                samples.push(muru_edge::metrics::Sample::new(
-                    "muru_service_memory_stops_total",
-                    &[("service", name.as_str()), ("reason", reason)],
-                    count as f64,
-                ));
-            }
+            samples.extend(crate::samples::service_samples(name, service));
         }
 
         // Issue 1258: the file systems the daemon writes to, asked at
@@ -7466,13 +7470,7 @@ impl Daemon {
             defined.budget.budget.memory
         };
 
-        if let Some(memory) = budget_memory {
-            samples.push(muru_edge::metrics::Sample::new(
-                "muru_budget_memory_bytes",
-                &[],
-                memory as f64,
-            ));
-        }
+        samples.extend(crate::samples::budget_samples(budget_memory));
 
         muru_edge::metrics::render(&muru_edge::metrics::aggregate(samples))
     }
@@ -8790,14 +8788,11 @@ impl Daemon {
                         held: false,
                         control: Some(control),
                         status: Vec::new(),
-                        load_ms: None,
+                        counts: crate::samples::ReleaseCounts::default(),
                         memory_replacements: Vec::new(),
-                        swaps_waiting: BTreeMap::new(),
                         surge: BTreeMap::new(),
                         surge_told: None,
                         restart: None,
-                        recycles: BTreeMap::new(),
-                        exits: BTreeMap::new(),
                         signals_from: None,
                         scalers,
                         host_pss: None,
@@ -8937,14 +8932,11 @@ impl Daemon {
                         held: false,
                         control: None,
                         status: Vec::new(),
-                        load_ms: None,
+                        counts: crate::samples::ReleaseCounts::default(),
                         memory_replacements: Vec::new(),
-                        swaps_waiting: BTreeMap::new(),
                         surge: BTreeMap::new(),
                         surge_told: None,
                         restart: None,
-                        recycles: BTreeMap::new(),
-                        exits: BTreeMap::new(),
                         signals_from: None,
                         scalers: Vec::new(),
                         host_pss: None,
@@ -9238,6 +9230,10 @@ impl Daemon {
             );
             service.release();
         }
+
+        // Section 13.18: and the tunnels' agents, each under its relay.
+
+        self.release_tunnels();
     }
 
     async fn carry_out(&mut self, command: Command) {
@@ -9543,6 +9539,9 @@ impl Daemon {
                 }
 
                 let _ = done.send(answer);
+            }
+            Command::RestartTunnel { name, within, done } => {
+                self.restart_tunnel(&name, within, done).await;
             }
             Command::RestartServers {
                 app,
@@ -10861,14 +10860,11 @@ impl Daemon {
                 held: false,
                 control: None,
                 status: Vec::new(),
-                load_ms: None,
+                counts: crate::samples::ReleaseCounts::default(),
                 memory_replacements: Vec::new(),
-                swaps_waiting: BTreeMap::new(),
                 surge: BTreeMap::new(),
                 surge_told: None,
                 restart: None,
-                recycles: BTreeMap::new(),
-                exits: BTreeMap::new(),
                 signals_from: None,
                 scalers,
                 host_pss: None,
@@ -11239,14 +11235,11 @@ impl Daemon {
                 held: false,
                 control: None,
                 status: Vec::new(),
-                load_ms: None,
+                counts: crate::samples::ReleaseCounts::default(),
                 memory_replacements: Vec::new(),
-                swaps_waiting: BTreeMap::new(),
                 surge: BTreeMap::new(),
                 surge_told: None,
                 restart: None,
-                recycles: BTreeMap::new(),
-                exits: BTreeMap::new(),
                 signals_from: None,
                 scalers: Vec::new(),
                 host_pss: None,
@@ -12939,6 +12932,7 @@ impl Daemon {
     fn scaled_in(&self, key: &(String, String), group: &str) -> u64 {
         self.running.get(key).map_or(0, |running| {
             running
+                .counts
                 .exits
                 .get(&(group.to_owned(), "scaled_in".to_owned()))
                 .copied()
@@ -17162,7 +17156,7 @@ impl Daemon {
 
                     running.status = workers;
                     running.memory_replacements = memory_replacements;
-                    running.swaps_waiting = swaps_waiting;
+                    running.counts.swaps_waiting = swaps_waiting;
                 }
             }
             HostMessage::Restart {
@@ -17205,7 +17199,7 @@ impl Daemon {
                 // says so and a gauge from then on.
 
                 if let Some(running) = self.running.get_mut(&key) {
-                    running.load_ms = Some(ms);
+                    running.counts.load_ms = Some(ms);
                 }
 
                 if first {
@@ -17301,26 +17295,7 @@ impl Daemon {
                 // by group and reason.
 
                 if let Some(running) = self.running.get_mut(&key) {
-                    let counts = match kind.as_str() {
-                        "worker.recycled" | "worker.timeout_killed" => Some(&mut running.recycles),
-                        "worker.exited" | "worker.oom_killed" => Some(&mut running.exits),
-                        _ => None,
-                    };
-
-                    if let Some(counts) = counts {
-                        let group = if group.is_empty() {
-                            muru_edge::routing::DEFAULT_GROUP.to_owned()
-                        } else {
-                            group
-                        };
-
-                        let reason = if reason.is_empty() {
-                            "other".to_owned()
-                        } else {
-                            reason
-                        };
-                        *counts.entry((group, reason)).or_default() += 1;
-                    }
+                    running.counts.count_event(&kind, &group, &reason);
                 }
 
                 // Section 9.3: a crash or a timeout kill counts against
@@ -17347,9 +17322,21 @@ impl Daemon {
         where_: &str,
     ) -> Result<u32, String> {
         let grace = self.drain_grace();
+        let before = self.edge.listeners();
 
         match self.edge.replace(grace, listeners).await {
             Ok((old_pid, applied)) => {
+                // Section 4.2: the file of a Unix socket listener the
+                // replacement no longer serves is removed.
+
+                let after = self.edge.listeners();
+
+                for (address, _) in before.iter().filter(|before| !after.contains(before)) {
+                    if let Some(path) = address.unix() {
+                        crate::listen::remove(path);
+                    }
+                }
+
                 let pid = self.edge.pid().unwrap_or(0);
                 self.info
                     .edge_pid
@@ -17410,13 +17397,13 @@ impl Daemon {
     /// finish, within what the budget leaves for the workers' shutdown
     /// work and a moment for the edge. The edge itself stays up for the WebSockets until it is
     /// stopped last.
-    async fn drain_edge(&mut self, policy: &crate::shutdown::Policy, deadline: Instant) {
+    async fn drain_edge(&mut self, delay: Duration, deadline: Instant) {
         let grace = deadline
             .saturating_duration_since(Instant::now())
-            .saturating_sub(policy.delay)
+            .saturating_sub(delay)
             .saturating_sub(crate::shutdown::drain_reserve(self.largest_exit_grace()));
 
-        match self.edge.drain(policy.delay, grace).await {
+        match self.edge.drain(delay, grace).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::warn!(
@@ -18085,6 +18072,8 @@ impl Daemon {
         for service in self.services.values() {
             service.reopen_log();
         }
+
+        self.reopen_tunnel_logs();
 
         self.runs.reopen();
 

@@ -79,7 +79,7 @@ The `[tool.muru.build]` table: when and how the release's environment is built f
 | `extras` | array of strings |  | Extras the deployment environment includes. |
 | `groups` | array of strings |  | Dependency groups beyond the defaults; dev is never included. |
 | `source_builds` | boolean | `false` | Allow sdists to be built on the node. |
-| `when` | string | `auto`; `never` under `muructl run --allow-public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
+| `when` | string | `auto`; `never` under `muructl run --public` | When an environment is built: `auto` builds a missing one and leaves an existing one alone, `always` builds on every start and on a lock change, `never` builds nothing. `muructl serve` never builds one. `auto`: Build a missing environment; leave an existing one alone at start, and under `muructl run` build when the lock changes. `always`: Build before every start too. `never`: Build nothing. |
 
 (config-project-tool-muru-client-class)=
 ## `[[tool.muru.client_class]]`
@@ -89,7 +89,7 @@ A `[[client_class]]` rule. A request gets the class when every input the rule na
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
-| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers. |
 | `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
 | `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
 | `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
@@ -300,7 +300,7 @@ What maintenance mode lets through, the `maintenance` table of a release.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `bypass_cookie` | string |  | A `name=value` cookie that lets a client through. |
-| `exempt_addresses` | array of strings |  | Client addresses, or ranges in CIDR form, served as usual. |
+| `exempt_addresses` | array of strings |  | Client addresses, or ranges in CIDR form, served as usual, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers. |
 | `exempt_paths` | array of strings |  | Path prefixes served as usual while the application is in maintenance. |
 | `retry_after` | string | `"60s"` | The `Retry-After` the maintenance page carries, for example 5m. |
 
@@ -458,7 +458,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `access_log_query` | string | `"keep"` | What the access log keeps of each request's query string: `keep` (the default), `mask` (secret parameters' values as `***`) or `drop` (the path alone). |
 | `clean_env` | boolean | `false` | Start the application's host, workers, commands and services from a clean environment: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TZ` and `TMPDIR`, what `pass_env` names, the project's `env` and what Muru sets, in place of everything `muructl run` was started with. |
 | `compression` | boolean | `true` | Whether responses are compressed; `false` is `--no-compression`. Not used by a detour, whose responses the daemon's edge compresses. |
-| `dashboard` | string | `127.0.0.1:8081`; off under `--allow-public` | The dashboard's address, or `off`. |
+| `dashboard` | string | `127.0.0.1:8081`; off under `--public` | The dashboard's address, or `off`. |
 | `data_dir` | string | runs/NAME-HASH/data in the user state directory, never in the project | The application's data directory, shared by every run of the project, a relative one taken from the project; its media and uploads parts are made in it. |
 | `env_file` | string |  | A `.env` file whose variables the run starts with, relative to the project. Its values override `[tool.muru.env]`. None is read unless this names one. |
 | `hosts` | array of strings |  | Names the development certificate covers besides localhost. Not used by a detour, which takes the daemon's host names. |
@@ -480,6 +480,7 @@ The `[tool.muru.run]` table of a pyproject.toml, or `[run]` in a muru.toml and i
 | `tls_key` | string |  | Its private key, relative to the project. Not used by a detour. |
 | `toolbar` | boolean | `false` | Whether the edge inserts the development toolbar into the run's HTML pages. |
 | `tracing` | boolean or table, {ref}`[tool.muru.tracing] <config-project-tool-muru-tracing>` |  | Tracing with wrapture for `muructl run`, as a boolean or a table with `config`, in place of the project's `tracing`. The daemon and `muructl serve` take the project's. |
+| `tunnel` | table, {ref}`[tool.muru.run.tunnel] <config-project-tool-muru-run-tunnel>` |  | The quick tunnel `muructl run --tunnel` starts: who may use its public address and how its agent is run. The table configures the tunnel and never starts one, which only the flag does. |
 | `vars` | table of strings |  | The values of the project's named values for every checkout's run, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. A key of the project's own run table; in muru.local.toml the table is `[vars]`. |
 
 (config-project-tool-muru-run-places-name)=
@@ -494,6 +495,19 @@ The same keys apply at `[tool.muru.serve.places.NAME]`.
 | `create` | string |  | Whether the directory is made when it is missing, in place of what the declaration says. `no`: Nothing is made, and a missing directory stops the start. `dir`: The directory alone is made; its parent must exist. `parents`: The directory and every missing directory above it are made. |
 | `mode` | integer |  | The permissions of each directory that is made, as an octal number such as 0o750, in place of what the declaration says. |
 | `path` | string | required | The directory: an absolute path, a relative path, or a place reference such as `media:reports`. |
+
+(config-project-tool-muru-run-tunnel)=
+## `[tool.muru.run.tunnel]`
+
+The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a muru.toml and in muru.local.toml: the quick tunnel of `muructl run --tunnel`. It does nothing without the flag.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `access` | string | `"link"` | Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone. `link`: Whoever entered by an entry link, and anyone for `open_paths`. `open`: Anyone who has the address. |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the project. |
+| `open_paths` | array of strings |  | Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
 
 (config-project-tool-muru-scaling)=
 ## `[tool.muru.scaling]`
@@ -542,7 +556,9 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `factory` | boolean | `false` | Whether the entrypoint is a factory. |
 | `hooks` | string |  | The module providing the lifecycle hooks. |
 | `interface` | string | `"auto"` | The interface the entrypoint speaks. |
-| `listen` | string | `"0.0.0.0:8080"` | Where the application is served, IP:PORT. |
+| `listen` | string | `"0.0.0.0:8080"` | Where the application is served: IP:PORT, or `unix:/PATH`, a Unix socket at an absolute path, for a proxy in the same pod that mounts the socket's directory too. |
+| `listen_group` | string | the group of the socket's directory | The group of the Unix socket `listen` names, as a name or a number. |
+| `listen_mode` | string | `"0660"` | The mode of the Unix socket `listen` names, in octal. |
 | `log_format` | string | `"text"` | The lines on standard output: `text` (the default), or `json` for a log collector. |
 | `max_connections` | integer | `65536` | Connections open at once. |
 | `max_connections_per_client` | integer | `256` | Connections one client may have open. |
@@ -570,8 +586,32 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
+| `tunnel` | table, {ref}`[tool.muru.serve.tunnel] <config-project-tool-muru-serve-tunnel>` |  | A named Cloudflare Tunnel whose agent runs beside the application. A table of the serve file alone. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
 | `vars` | table of strings |  | The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. |
+
+(config-project-tool-muru-serve-tunnel)=
+## `[tool.muru.serve.tunnel]`
+
+The `[serve.tunnel]` table of the serve file and muru.serve.toml: a named Cloudflare Tunnel whose agent `muructl serve` runs beside the application, each replica its own on the same token.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it, and a flag Muru sets itself or keeps unset is refused. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the working directory. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
+| `required` | boolean | `true` | Whether the container needs the tunnel: `/readyz` then waits for it, and an agent that keeps exiting ends the process so the container is replaced. With `false` the tunnel runs beside the listen address without holding readiness. |
+| `token` | table, {ref}`[tool.muru.serve.tunnel.token] <config-project-tool-muru-serve-tunnel-token>` | required | The tunnel's token: `{ env = "NAME" }`, the variable the platform gives it in, or `{ file = "PATH" }`, the file it is mounted as. The agent is given it in its environment, never on its command line. |
+
+(config-project-tool-muru-serve-tunnel-token)=
+## `[tool.muru.serve.tunnel.token]`
+
+Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | string |  | The environment variable whose value is the secret's. |
+| `file` | string |  | The file whose contents are the secret's. A relative path is taken from the directory of the file that names it. |
 
 (config-project-tool-muru-services-name)=
 ## `[tool.muru.services.NAME]`

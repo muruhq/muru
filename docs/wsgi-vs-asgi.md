@@ -129,7 +129,7 @@ the pools evenly filled. When each worker process accepts connections
 itself, a connection stays with the process that accepted it, and the
 requests on it go to that process however busy its pool is.
 
-```{image} images/performance/sync-pool-p90.*
+```{image} images/performance/sync-pool-p90.svg
 :alt: 90th percentile response time for a blocking handler on a pool of threads, for Muru WSGI, Muru ASGI, Muru ASGI with concurrency 8, gunicorn, uvicorn, Granian WSGI and Granian ASGI at 50, 75 and 90 percent load
 :width: 100%
 ```

@@ -42,7 +42,7 @@ def test_a_project_with_a_lock_and_no_environment_is_built_once(tmp_path: Path) 
         prov.stop(process)
 
 
-def test_never_and_allow_public_do_not_build(tmp_path: Path) -> None:
+def test_never_and_public_do_not_build(tmp_path: Path) -> None:
     directory = prov.locked_project(tmp_path / "project")
     env = prov.offline_env(tmp_path, wheels_for(tmp_path))
 
@@ -65,11 +65,11 @@ def test_never_and_allow_public_do_not_build(tmp_path: Path) -> None:
     assert completed.returncode == 0, completed.stderr
     assert not (directory / ".venv").exists()
 
-    # Under --allow-public the first-run build is off, and the line names
+    # Under --public the first-run build is off, and the line names
     # the command that builds.
 
     process, log = prov.run_until_serving(
-        directory, env, "--allow-public", "--bind", "127.0.0.1", python=Path(sys.executable)
+        directory, env, "--public", "--bind", "127.0.0.1", python=Path(sys.executable)
     )
 
     try:

@@ -39,11 +39,13 @@ mod release_metadata;
 mod render;
 mod run_admin;
 mod run_services;
+mod run_tunnel;
 mod secret_bindings;
 mod serve;
 mod serve_admin;
 mod serve_limits;
 mod serve_scaling;
+mod serve_tunnel;
 mod service;
 mod skill;
 mod source;
@@ -197,6 +199,12 @@ enum Command {
     Service {
         #[command(subcommand)]
         command: service::ServiceCommand,
+    },
+
+    /// Manage the agents of the daemon's tunnel listeners.
+    Tunnel {
+        #[command(subcommand)]
+        command: admin::TunnelCommand,
     },
 
     /// Restore traffic to an application's previous release.
@@ -608,6 +616,7 @@ async fn serve_static(args: ServeStaticArgs) -> anyhow::Result<()> {
         spool: None,
         rate_buckets: None,
         recorder: None,
+        tunnel: None,
     })
     .await
     .map_err(|error| explain_bind_error(error, SocketAddr::new(args.bind.ip, 0)))?;
@@ -827,7 +836,7 @@ struct RunArgs {
     memory: Vec<(String, String)>,
 
     /// Address for the read-only dashboard on loopback, or off. On at
-    /// 127.0.0.1:8081 by default, off with --allow-public unless given.
+    /// 127.0.0.1:8081 by default, off with --public unless given.
     #[arg(long, value_name = "ADDRESS")]
     dashboard: Option<String>,
 
@@ -844,7 +853,7 @@ struct RunArgs {
     /// Insert the debug toolbar into the application's HTML pages: a
     /// badge for the request that produced each page, opening to its
     /// timing, routing, response, logs, errors and connection. Off under
-    /// --allow-public.
+    /// --public.
     #[arg(long, conflicts_with = "no_toolbar")]
     toolbar: bool,
 
@@ -887,7 +896,16 @@ struct RunArgs {
     /// dashboard unless asked for), but this is still not the supported
     /// way to run in production, which is the daemon's job.
     #[arg(long)]
-    allow_public: bool,
+    public: bool,
+
+    /// Give the run a public HTTPS address for as long as it runs, from
+    /// a cloudflared quick tunnel: a random name under trycloudflare.com,
+    /// with no account. Requests through it need an entry link, which
+    /// the run prints and muructl preview gives more of, unless the
+    /// project's tunnel settings open it or some of its paths. Needs
+    /// cloudflared installed.
+    #[arg(long)]
+    tunnel: bool,
 
     /// Show one of the traceback page's seasonal themes whatever the
     /// date, by name, or off for none. Hidden: finding it is the point.
@@ -1099,7 +1117,10 @@ struct Bind {
 }
 
 fn parse_bind(text: &str) -> Result<Bind, String> {
-    if let Ok(address) = text.parse::<SocketAddr>() {
+    // Issue 1334: an IPv4-mapped address is the IPv4 address it carries,
+    // so a mapped loopback address is loopback to the check below.
+
+    if let Ok(address) = muru_config::listen::tcp(text) {
         return Ok(Bind {
             ip: address.ip(),
             port: Some(address.port()),
@@ -1107,7 +1128,10 @@ fn parse_bind(text: &str) -> Result<Bind, String> {
     }
 
     text.parse::<IpAddr>()
-        .map(|ip| Bind { ip, port: None })
+        .map(|ip| Bind {
+            ip: ip.to_canonical(),
+            port: None,
+        })
         .map_err(|_| format!("{text:?} is not an address such as 127.0.0.1 or 127.0.0.1:9000"))
 }
 
@@ -1220,7 +1244,7 @@ fn explain_dashboard_error(error: anyhow::Error, address: &str) -> anyhow::Error
         return error.context(format!("the dashboard cannot be served on {address}"));
     }
 
-    let parsed = address.parse::<SocketAddr>().ok();
+    let parsed = muru_config::listen::tcp(address).ok();
     let instead = "choose another address with --dashboard ADDRESS, or turn it off with \
                    --dashboard off";
 
@@ -1309,6 +1333,11 @@ fn running(command: &Command) -> admin::Running {
         Command::Service { command } => admin::Running {
             change: command.change(),
             ..admin::Running::default()
+        },
+        Command::Tunnel { command } => admin::Running {
+            daemon_only: true,
+            change: Some(command.change()),
+            project: None,
         },
         Command::Open(args) => admin::Running {
             daemon_only: args.app().is_some(),
@@ -1590,6 +1619,7 @@ fn main() -> anyhow::Result<()> {
         }),
         Command::Runtime { command } => runtime.block_on(provision::run(command)),
         Command::Secret { command } => runtime.block_on(admin::secret(command)),
+        Command::Tunnel { command } => runtime.block_on(admin::tunnel(command)),
         Command::Cert { command } => runtime.block_on(admin::cert(command)),
         Command::Logging { command } => runtime.block_on(admin::logging(command)),
         Command::Deploy(args) => exit_with(runtime, admin::deploy(*args)),
@@ -2744,6 +2774,8 @@ struct Serving {
     /// Whether the application's processes start from a clean
     /// environment, and what is let through to one (issue 1052).
     start: clean_env::Start,
+    /// The tunnel table (section 13.17), which --tunnel alone acts on.
+    tunnel: muru_config::RunTunnel,
 }
 
 impl Serving {
@@ -2763,7 +2795,7 @@ impl Serving {
 
     /// Lay the flags over `settings`, the local file and the table
     /// already layered. Reload is on by default in development mode and
-    /// off under --allow-public, where only the flag turns it on.
+    /// off under --public, where only the flag turns it on.
     fn resolve(
         args: &RunArgs,
         settings: &muru_config::RunSettings,
@@ -2795,7 +2827,7 @@ impl Serving {
             false
         } else if args.reload {
             true
-        } else if args.allow_public {
+        } else if args.public {
             false
         } else {
             settings.reload.unwrap_or(true)
@@ -2887,7 +2919,7 @@ impl Serving {
                 .clone()
                 .or_else(|| settings.dashboard.clone()),
             compression: !args.no_compression && settings.compression != Some(false),
-            toolbar: !args.allow_public
+            toolbar: !args.public
                 && !args.no_toolbar
                 && (args.toolbar || settings.toolbar == Some(true)),
             timestamps: !args.no_timestamps
@@ -2905,6 +2937,7 @@ impl Serving {
                 serve: false,
             }
             .checked()?,
+            tunnel: settings.tunnel.clone().unwrap_or_default(),
         })
     }
 
@@ -4289,7 +4322,7 @@ async fn take_services(
         project: project.to_path_buf(),
         python,
         pythonpath,
-        env: served.env.clone(),
+        env: served.env(),
         base: served.base.clone(),
         places: places.clone().for_release(&format!("r{release}")),
         secrets: Arc::clone(&served.secrets),
@@ -5162,7 +5195,7 @@ fn host_spec(
         pycache_prefix: None,
         bytecode: None,
         clean_env: base.is_some(),
-        development: !args.allow_public,
+        development: !args.public,
         app: resolved.entrypoint.clone(),
         name: Some(label.to_owned()),
         release: None,
@@ -5533,12 +5566,12 @@ async fn run_with(
         muru_common::log::json_lines(mode.json);
     }
 
-    let development = !args.allow_public;
+    let development = !args.public;
 
     if !args.bind.ip.is_loopback() && development {
         anyhow::bail!(
             "muructl run serves loopback addresses only, because it is development mode: error \
-             pages show tracebacks and no releases are kept. --allow-public serves {} with those \
+             pages show tracebacks and no releases are kept. --public serves {} with those \
              behaviours off, but production is the daemon's job (muructl daemon start)",
             args.bind.ip
         );
@@ -5682,6 +5715,24 @@ async fn run_with(
     // with nothing to clean up.
 
     let tls = tls(&args, &resolved.serving, &resolved.project, &label)?;
+
+    // Section 13.17: a tunnel whose agent is not installed stops the run
+    // here, before anything is built.
+
+    if args.tunnel {
+        anyhow::ensure!(
+            serve.is_none() && detour.is_none(),
+            "--tunnel is muructl run's alone"
+        );
+        run_tunnel::find(&resolved.serving.tunnel, &resolved.project)?;
+    }
+
+    // Section 13.18: and so does a serve whose tunnel cannot run, its
+    // agent not installed or its token not where the table says.
+
+    if let Some(planned) = serve.as_ref().and_then(|mode| mode.tunnel.as_ref()) {
+        planned.check(&resolved.project)?;
+    }
 
     let access_log_file = resolved
         .serving
@@ -5898,8 +5949,27 @@ async fn run_with(
         .canonicalize()
         .unwrap_or_else(|_| resolved.project.clone());
     let (planned_http, planned_https) = addresses(&args, &resolved.serving);
-    let planned =
-        run_admin::configured_listeners(planned_http, tls.is_some().then_some(planned_https));
+
+    // Section 13.9: a serve process told to listen on a Unix socket is
+    // named by it wherever its listener is named, as `unix:` and the
+    // socket's path.
+
+    let serve_socket: Option<muru_edge::Address> = serve
+        .as_ref()
+        .and_then(|mode| mode.listen_socket.as_ref())
+        .map(|file| muru_edge::Address::Unix(file.path.clone()));
+
+    let planned = match &serve_socket {
+        Some(address) => vec![muru_controller::registry::Listener {
+            name: "http".to_owned(),
+            configured: address.to_string(),
+            bound: None,
+            tls: false,
+        }],
+        None => {
+            run_admin::configured_listeners(planned_http, tls.is_some().then_some(planned_https))
+        }
+    };
 
     let registered = match &serve {
         Some(mode) => run_admin::Registration::for_serve(
@@ -6082,6 +6152,7 @@ async fn run_with(
 
     let served = Arc::new(run_admin::Served {
         interpreter: std::sync::Mutex::new((spec.python.clone(), spec.pythonpath.clone())),
+        tunnel_url: std::sync::Mutex::new(None),
         env: served_env,
         base: resolved.serving.start.base(),
         secrets: Arc::clone(&resolved.secrets),
@@ -6126,6 +6197,7 @@ async fn run_with(
             &spool_dir,
             resolved.places.data.as_ref(),
         ),
+        Arc::clone(&services),
         serve_limits::SharedReport::default(),
     );
 
@@ -6208,13 +6280,151 @@ async fn run_with(
         None => None,
     };
 
-    let mut current = HostProcess::start(
+    // Section 13.17: the tunnel starts before the workers, which are
+    // given its address, and its listener is bound before the tunnel's
+    // agent is told of it. The gate makes the order safe: nothing is
+    // served through the tunnel until the edge runs, and then only to
+    // whoever the gate lets in. A tunnel that does not come up ends the
+    // run, since the workers would start without the address they were
+    // promised.
+
+    let tunnel_grace = requests_budget.min(muru_controller::shutdown::DEFAULT_BUDGET);
+    let mut tunnel: Option<run_tunnel::RunTunnel> = None;
+    let mut tunnel_listener = None;
+
+    if args.tunnel {
+        let table = &resolved.serving.tunnel;
+        let gate = run_tunnel::gate(table);
+        let listener = run_tunnel::bind()?;
+        let origin = listener.local_addr()?;
+        muru_common::muru_println!("starting the tunnel");
+
+        // Issue 1329: with the toolbar on, an open tunnel gives entry
+        // links too, since only a browser that entered gets the toolbar.
+
+        let toolbar = development && serve.is_none() && resolved.serving.toolbar;
+
+        let started = run_tunnel::RunTunnel::start(
+            table,
+            &project,
+            origin,
+            tunnel_grace,
+            Arc::clone(&gate),
+            toolbar,
+        )
+        .await;
+
+        // A stop while the tunnel comes up stops the run then.
+
+        let up = match started {
+            Ok(mut started) => {
+                let up = tokio::select! {
+                    up = started.wait_up() => Some(up),
+                    _ = interrupt.recv() => None,
+                    _ = terminate.recv() => None,
+                };
+
+                match up {
+                    Some(Ok(url)) => Ok((started, url)),
+                    Some(Err(error)) => {
+                        stop_tunnel(Some(started), tunnel_grace).await;
+                        Err(Some(error))
+                    }
+                    None => {
+                        stop_tunnel(Some(started), tunnel_grace).await;
+                        Err(None)
+                    }
+                }
+            }
+            Err(error) => Err(Some(error)),
+        };
+
+        match up {
+            Ok((started, url)) => {
+                run_events.record(
+                    muru_controller::tunnel::UP_EVENT,
+                    &label,
+                    "info",
+                    &format!("the tunnel is up at {url}"),
+                );
+                run_tunnel::set_env(&mut spec.env, Some(&url));
+                served.set_tunnel_url(Some(url));
+                tunnel = Some(started);
+                tunnel_listener = Some(muru_edge::TunnelListener {
+                    name: muru_edge::tunnel::LISTENER.to_owned(),
+                    listener: Arc::new(muru_edge::Socket::Tcp(listener)),
+                    gate: Some(gate),
+                });
+            }
+            Err(failed) => {
+                let _ = std::fs::remove_dir_all(&run_dir);
+
+                return match failed {
+                    Some(error) => Err(anyhow::anyhow!("--tunnel: {error}")),
+                    None => Ok(()),
+                };
+            }
+        }
+    }
+
+    let tunnel_view = tunnel.as_ref().map(run_tunnel::RunTunnel::view);
+
+    // Section 13.18: a serve's named tunnel has a socket of its own in
+    // the run directory, which the edge serves as the listener
+    // `cloudflared` with no gate. Its agent is not started yet: it waits
+    // until the application is ready, so the tunnel brings no request
+    // the edge cannot answer. A tunnel that is required holds readiness
+    // from the first probe.
+
+    let mut serve_tunnel: Option<serve_tunnel::ServeTunnel> = None;
+
+    if let Some(mode) = &serve
+        && let Some(planned) = &mode.tunnel
+    {
+        let listener = planned.bind()?;
+        tunnel_listener = Some(muru_edge::TunnelListener {
+            name: muru_config::TUNNEL_NAME.to_owned(),
+            listener: Arc::new(muru_edge::Socket::Unix(listener)),
+            gate: None,
+        });
+
+        let grace = mode
+            .shutdown
+            .budget
+            .saturating_sub(muru_controller::shutdown::EDGE_RESERVE)
+            .max(Duration::from_secs(1));
+        let running = serve_tunnel::ServeTunnel::new(planned.clone(), &resolved.project, grace);
+
+        if running.required()
+            && let Some(health) = &health
+        {
+            health.tunnel(false);
+        }
+
+        muru_common::muru_println!(
+            "tunnel on unix:{}; its agent is started once the application is ready",
+            planned.socket.display()
+        );
+        serve_tunnel = Some(running);
+    }
+
+    let named_tunnel = serve_tunnel.as_ref().map(serve_tunnel::ServeTunnel::shared);
+
+    let started = HostProcess::start(
         &spec,
         &host_dirs(1),
         1,
         &logs,
         relay_watcher(&label, "r1", &run_events),
-    )?;
+    );
+
+    let mut current = match started {
+        Ok(current) => current,
+        Err(error) => {
+            stop_tunnel(tunnel.take(), tunnel_grace).await;
+            return Err(error);
+        }
+    };
 
     // Issue 673: a stop while the workers come up, the application still
     // loading, stops the run then rather than once they are ready.
@@ -6228,11 +6438,13 @@ async fn run_with(
     match started {
         Some(Ok(())) => {}
         Some(Err(error)) => {
+            stop_tunnel(tunnel.take(), tunnel_grace).await;
             current.stop(stop_budget).await;
             let _ = std::fs::remove_dir_all(&run_dir);
             return Err(error);
         }
         None => {
+            stop_tunnel(tunnel.take(), tunnel_grace).await;
             current.stop(stop_budget).await;
             let _ = std::fs::remove_dir_all(&run_dir);
             return Ok(());
@@ -6313,6 +6525,7 @@ async fn run_with(
         spool: spool.clone(),
         rate_buckets: None,
         recorder: recorder.clone(),
+        tunnel: tunnel_listener,
     };
 
     // Section 13.12: a detour's edge serves its socket alone, which was
@@ -6325,9 +6538,27 @@ async fn run_with(
         None => (None, None),
     };
 
-    let bound = match detour_socket {
-        Some(listener) => muru_edge::Edge::bind_unix(edge_config, listener).await,
-        None => muru_edge::Edge::bind(edge_config).await,
+    // Section 13.9: serve binds its Unix socket as the daemon binds a
+    // listener's, a file a container that restarted left being removed
+    // when nothing answers on it, and serves it through the same code as
+    // a detour's.
+
+    let serve_listener = serve
+        .as_ref()
+        .and_then(|mode| mode.listen_socket.as_ref())
+        .map(|file| {
+            muru_controller::listen::bind(file, None).map_err(|error| {
+                anyhow::anyhow!("cannot listen on unix:{}: {error}", file.path.display())
+            })
+        });
+
+    let bound = match (detour_socket, serve_listener) {
+        (Some(listener), _) => muru_edge::Edge::bind_unix(edge_config, listener, true).await,
+        (None, Some(Ok(listener))) => {
+            muru_edge::Edge::bind_unix(edge_config, listener, false).await
+        }
+        (None, Some(Err(error))) => Err(error),
+        (None, None) => muru_edge::Edge::bind(edge_config).await,
     };
 
     watch_class_lists(Arc::clone(&class_policies), Arc::clone(&client_classes));
@@ -6335,6 +6566,7 @@ async fn run_with(
     let edge = match bound {
         Ok(edge) => edge,
         Err(error) => {
+            stop_tunnel(tunnel.take(), tunnel_grace).await;
             current.stop(stop_budget).await;
             let _ = std::fs::remove_dir_all(&run_dir);
             return Err(explain_bind_error(error, https_address));
@@ -6372,7 +6604,21 @@ async fn run_with(
             )
         }
         (Some(https), _) => format!("http://{} and https://{https}", edge.local_addr()),
-        (None, _) => format!("http://{}", edge.local_addr()),
+        (None, _) => match &serve_socket {
+            Some(socket) => socket.to_string(),
+            None => format!("http://{}", edge.local_addr()),
+        },
+    };
+
+    // The addresses the edge serves, as a listener is named.
+
+    let serving_on: Vec<muru_edge::Address> = match (&detour, &serve_socket) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(socket)) => vec![socket.clone()],
+        (None, None) => std::iter::once(edge.local_addr())
+            .chain(edge.https_addr())
+            .map(muru_edge::Address::from)
+            .collect(),
     };
 
     // The workers said in HELLO what they are and how much they take at
@@ -6508,17 +6754,22 @@ async fn run_with(
         );
     } else if development {
         muru_common::muru_println!(
-            "development mode: error pages show tracebacks, no releases are kept{} and only \
-             loopback is served; production runs under the daemon (muructl daemon start)",
+            "development mode: error pages show tracebacks, no releases are kept{} and {}; \
+             production runs under the daemon (muructl daemon start)",
             if resolved.serving.reload {
                 ", the run reloads on change"
             } else {
                 ""
+            },
+            if tunnel_view.is_some() {
+                "only loopback and the tunnel are served"
+            } else {
+                "only loopback is served"
             }
         );
     } else {
         muru_common::muru_println!(
-            "--allow-public: development behaviours are off, but muructl run is not the \
+            "--public: development behaviours are off, but muructl run is not the \
              supported way to run in production; that is the daemon (muructl daemon start)"
         );
     }
@@ -6559,6 +6810,15 @@ async fn run_with(
         }
     }
 
+    // Section 13.17: the tunnel's address, who it is open to and an entry
+    // link.
+
+    if let Some(view) = &tunnel_view {
+        for line in view.lines() {
+            muru_common::muru_println!("{line}");
+        }
+    }
+
     let release_number = Arc::new(AtomicU32::new(1));
 
     // Section 13.10: what status --processes lists, and the live figures,
@@ -6572,13 +6832,7 @@ async fn run_with(
         label.clone(),
         resolved.entrypoint.clone(),
         groups,
-        if detour.is_some() {
-            Vec::new()
-        } else {
-            std::iter::once(edge.local_addr())
-                .chain(edge.https_addr())
-                .collect()
-        },
+        serving_on.clone(),
         Arc::clone(&release_number),
         system.limits(),
     );
@@ -6685,13 +6939,8 @@ async fn run_with(
             loop {
                 ticks.tick().await;
                 let routing = pools.current();
-                let samples: Vec<_> = access_log
-                    .metrics()
-                    .samples()
-                    .into_iter()
-                    .chain(muru_edge::metrics::pool_samples(&routing))
-                    .chain(connections.samples())
-                    .collect();
+                let samples =
+                    muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
                 processes.observe(&samples);
 
                 // Section 13.9: the groups' policies, from the same
@@ -6769,6 +7018,7 @@ async fn run_with(
                 logs: logs.clone(),
                 processes: Arc::clone(&run_processes),
                 recorder: recorder.clone(),
+                tunnel: tunnel_view.clone(),
             },
         )
         .await
@@ -6791,6 +7041,7 @@ async fn run_with(
                 dashboard_address = Some(address);
             }
             Err(error) => {
+                stop_tunnel(tunnel.take(), tunnel_grace).await;
                 current.stop(stop_budget).await;
                 let _ = std::fs::remove_dir_all(&run_dir);
                 return Err(error.context("the dashboard cannot be served"));
@@ -6806,14 +7057,7 @@ async fn run_with(
     let mut admin_serving = None;
 
     if let Some(registration) = &registration {
-        let bound: Vec<SocketAddr> = if detour.is_some() {
-            Vec::new()
-        } else {
-            std::iter::once(edge.local_addr())
-                .chain(edge.https_addr())
-                .collect()
-        };
-        registration.served(&bound, dashboard_address);
+        registration.served(&serving_on, dashboard_address);
 
         if let Some(directory) = &library.pythonpath {
             registration.note_runtime(directory);
@@ -6854,7 +7098,10 @@ async fn run_with(
 
     let mut title = match &detour_held {
         Some((_, opened, _)) => format!("{title} {}", detour::name(opened)),
-        None => format!("{title} {}", edge.local_addr()),
+        None => match &serve_socket {
+            Some(socket) => format!("{title} {socket}"),
+            None => format!("{title} {}", edge.local_addr()),
+        },
     };
 
     if let Some(address) = dashboard_address {
@@ -6878,7 +7125,10 @@ async fn run_with(
     if let Some(registration) = &registration {
         let mut listeners = match &detour_held {
             Some((_, opened, _)) => vec![format!("detour {}", detour::name(opened))],
-            None => vec![format!("http://{}", edge.local_addr())],
+            None => match &serve_socket {
+                Some(socket) => vec![socket.to_string()],
+                None => vec![format!("http://{}", edge.local_addr())],
+            },
         };
 
         if let Some(https) = edge.https_addr() {
@@ -6916,6 +7166,8 @@ async fn run_with(
             spool: Some(spool_dir.clone()),
             caps: status_caps(&args, &resolved),
             system: Arc::clone(&system),
+            tunnel: tunnel_view.clone(),
+            named_tunnel: named_tunnel.clone(),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {
@@ -6982,6 +7234,11 @@ async fn run_with(
     }
 
     let (changed_tx, mut changed) = mpsc::channel::<PathBuf>(64);
+
+    // Section 13.17: a tunnel that comes back under another name starts
+    // a new release, as a change does, for the workers to see it.
+
+    let (moved_tx, mut moved) = mpsc::channel::<()>(1);
     let mut requires_python =
         muru_provision::interpreter::requires_python(&resolved.project).map(|set| set.to_string());
 
@@ -7076,7 +7333,9 @@ async fn run_with(
             settings: serde_json::json!({
                 "app": label,
                 "entrypoint": resolved.entrypoint,
-                "listen": edge.local_addr().to_string(),
+                "listen": serve_socket
+                    .as_ref()
+                    .map_or_else(|| edge.local_addr().to_string(), ToString::to_string),
                 "processes": resolved.processes,
                 "threads": resolved.threads,
                 "groups": resolved.groups.keys().collect::<Vec<_>>(),
@@ -7085,6 +7344,7 @@ async fn run_with(
                 "runtime_library": library.version,
             }),
             limits: Arc::clone(&run_processes.limits),
+            processes: Arc::clone(&run_processes),
         });
     }
 
@@ -7114,6 +7374,16 @@ async fn run_with(
 
     let mut services_tick = tokio::time::interval(Duration::from_secs(1));
     services_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Section 13.17: and so is the tunnel.
+
+    let mut tunnel_tick = tokio::time::interval(Duration::from_secs(1));
+    tunnel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Section 13.18: and a serve's named tunnel.
+
+    let mut serve_tunnel_tick = tokio::time::interval(Duration::from_secs(1));
+    serve_tunnel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Ctrl-C and SIGTERM both stop the run in order: the host is told to
     // stop and its workers finish what they are serving.
@@ -7296,7 +7566,7 @@ async fn run_with(
                         }));
                     }
                     muru_controller::host::HostMessage::Status { workers, host_rss, memory_replacements, swaps_waiting, .. } => {
-                        run_admin::set_worker_modules(&label, &format!("r{}", current.release), &workers);
+                        run_admin::set_worker_statuses(&label, &format!("r{}", current.release), &workers);
                         run_admin::set_swaps_waiting(&label, &format!("r{}", current.release), swaps_waiting);
 
                         // The relay may have been started again since.
@@ -7314,6 +7584,134 @@ async fn run_with(
                         }
 
                         run_processes.status(workers);
+                    }
+                }
+            }
+            _ = tunnel_tick.tick(), if tunnel.is_some() => {
+                let Some(running) = &mut tunnel else {
+                    continue;
+                };
+
+                // Losing the tunnel never stops the run: its agent is
+                // started again for as long as the run lasts, and each
+                // time it comes up the run says where, with a new link.
+
+                for event in running.check().await {
+                    // A tunnel that came up is said by its lines, below.
+
+                    match event.level {
+                        _ if event.up.is_some() => {}
+                        "error" => muru_common::muru_println!("error: {}", event.message),
+                        "warning" => muru_common::muru_println!("warning: {}", event.message),
+                        _ => muru_common::muru_println!("{}", event.message),
+                    }
+
+                    run_events.record(event.kind, &label, event.level, &event.message);
+
+                    if event.kind == "tunnel.exited" {
+                        let lines = running.last_lines();
+
+                        for line in lines.iter().skip(lines.len().saturating_sub(5)) {
+                            muru_common::muru_println!("tunnel: {line}");
+                        }
+
+                        if let Some(meaning) = muru_controller::tunnel::explain(&lines) {
+                            muru_common::muru_println!("{meaning}");
+                        }
+                    }
+
+                    let Some(up) = &event.up else {
+                        continue;
+                    };
+
+                    let view = running.view();
+
+                    for line in view.lines() {
+                        muru_common::muru_println!("{line}");
+                    }
+
+                    if up.renamed {
+                        served.set_tunnel_url(view.url());
+                        let _ = moved_tx.try_send(());
+                    }
+                }
+            }
+            _ = serve_tunnel_tick.tick(), if serve_tunnel.is_some() => {
+                let Some(running) = &mut serve_tunnel else {
+                    continue;
+                };
+
+                // Section 13.18: the agent starts when everything else
+                // of readiness passes. One that cannot be started ends
+                // a container that needs its tunnel, and is tried again
+                // for one that does not.
+
+                if !running.started() {
+                    let ready = health
+                        .as_ref()
+                        .is_some_and(|health| health.ready_but_for_tunnel());
+
+                    if !ready {
+                        continue;
+                    }
+
+                    match running.start().await {
+                        Ok(()) => {
+                            let message = "the tunnel's agent was started";
+                            muru_common::muru_println!("{message}");
+                            run_events.record("tunnel.started", &label, "info", message);
+                        }
+                        Err(refusal) if running.required() => {
+                            break Err(anyhow::anyhow!(
+                                "the required tunnel's agent could not be started: {}",
+                                refusal.unwrap_or_default()
+                            ));
+                        }
+                        Err(Some(refusal)) => {
+                            let message = format!(
+                                "the tunnel's agent could not be started: {refusal}; it is \
+                                 tried again"
+                            );
+                            muru_common::muru_println!("error: {message}");
+                            run_events.record("tunnel.failed", &label, "error", &message);
+                        }
+                        Err(None) => {}
+                    }
+
+                    continue;
+                }
+
+                for event in running.check().await {
+                    match event.level {
+                        "error" => muru_common::muru_println!("error: {}", event.message),
+                        "warning" => muru_common::muru_println!("warning: {}", event.message),
+                        _ => muru_common::muru_println!("{}", event.message),
+                    }
+
+                    run_events.record(event.kind, &label, event.level, &event.message);
+
+                    if event.kind == "tunnel.exited" {
+                        let lines = running.last_lines();
+
+                        for line in lines.iter().skip(lines.len().saturating_sub(5)) {
+                            muru_common::muru_println!("tunnel: {line}");
+                        }
+                    }
+                }
+
+                // A required tunnel is part of the container's health,
+                // and one whose agent keeps exiting ends the container,
+                // for whatever runs it to replace.
+
+                if running.required() {
+                    if let Some(health) = &health {
+                        health.tunnel(running.up());
+                    }
+
+                    if running.failed() {
+                        break Err(anyhow::anyhow!(
+                            "the required tunnel's agent keeps exiting, and is not started again"
+                        ));
                     }
                 }
             }
@@ -7411,10 +7809,18 @@ async fn run_with(
                     muru_controller::guard::Action::Nothing => {}
                 }
             }
-            Some(path) = changed.recv() => {
-                let mut paths = vec![path];
-                settle(&mut changed, &mut paths).await;
-                muru_common::muru_println!("reloading, {} changed", describe(&paths));
+            Some(cause) = reload_cause(&mut changed, &mut moved) => {
+                // Section 13.17: a tunnel under another name reloads
+                // with no file changed.
+
+                let mut paths: Vec<PathBuf> = cause.into_iter().collect();
+
+                if paths.is_empty() {
+                    muru_common::muru_println!("reloading, the tunnel's address changed");
+                } else {
+                    settle(&mut changed, &mut paths).await;
+                    muru_common::muru_println!("reloading, {} changed", describe(&paths));
+                }
 
                 // Issue 783: a change to a settings file reads the
                 // project's settings again, and the release that follows
@@ -7551,6 +7957,7 @@ async fn run_with(
                         Ok((env, shown_env)) => {
                             spec.env = env;
                             spec.shown_env = shown_env;
+                            run_tunnel::set_env(&mut spec.env, served.tunnel_url().as_deref());
                         }
                         Err(error) => {
                             muru_common::muru_println!("release r{release} failed to start: {error}; release r{} keeps serving", current.release);
@@ -7665,6 +8072,47 @@ async fn run_with(
         holding.abort();
     }
 
+    // Section 13.18: a serve's named tunnel stops first, and readiness
+    // fails at the same moment. Its agent is waited for while the edge
+    // still accepts, so the requests it carries are answered and
+    // Cloudflare sends this replica no more; it has the delay and the
+    // drain's share of the budget, and what it takes of the delay is not
+    // waited again.
+
+    let stop_began = Instant::now();
+
+    if let Some(running) = serve_tunnel.take() {
+        if let Some(health) = &health {
+            health.stopping();
+        }
+
+        let budget = serve
+            .as_ref()
+            .map_or(muru_controller::shutdown::DEFAULT_BUDGET, |mode| {
+                mode.shutdown.budget
+            });
+        let kill_at = stop_began
+            + budget.saturating_sub(muru_controller::shutdown::drain_reserve(
+                timeouts.exit_grace,
+            ));
+
+        if running.stop(kill_at.into()).await {
+            let message = format!(
+                "the tunnel's agent stopped in {:.1} s, before the edge stops accepting",
+                stop_began.elapsed().as_secs_f64()
+            );
+            muru_common::muru_println!("{message}");
+            run_events.record("tunnel.stopped", &label, "info", &message);
+        }
+    }
+
+    // Section 13.17: the tunnel stops first, its agent finishing the
+    // requests it carries while the edge drains.
+
+    let tunnel_stopping = tunnel
+        .take()
+        .map(|tunnel| tokio::spawn(stop_tunnel(Some(tunnel), tunnel_grace)));
+
     // Section 13.9: readiness fails first, so a platform stops sending
     // traffic while the requests in flight finish.
 
@@ -7720,13 +8168,14 @@ async fn run_with(
         // ends the delay. Then the drain and the host, inside the budget.
 
         let policy = &mode.shutdown;
-        let deadline = Instant::now() + policy.budget;
+        let deadline = stop_began + policy.budget;
+        let delay = policy.delay.saturating_sub(stop_began.elapsed());
 
-        if signalled && !policy.delay.is_zero() {
+        if signalled && !delay.is_zero() {
             drainer.announce();
 
             tokio::select! {
-                () = tokio::time::sleep(policy.delay) => {}
+                () = tokio::time::sleep(delay) => {}
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
@@ -7818,14 +8267,54 @@ async fn run_with(
         let _ = tokio::time::timeout(Duration::from_secs(1), serving).await;
     }
 
+    if let Some(stopping) = tunnel_stopping {
+        let _ = stopping.await;
+    }
+
     drop(registration);
     let _ = std::fs::remove_dir_all(&run_dir);
 
     if let Some(mode) = &serve {
         let _ = std::fs::remove_file(mode.run_dir.join(serve::PROBE_SOCKET));
+
+        // The socket serve listened on is its own, so it goes with the
+        // serve, as a daemon's does at a full shutdown.
+
+        if let Some(file) = &mode.listen_socket {
+            muru_controller::listen::remove(&file.path);
+        }
+
+        // And the tunnel's, with its directory.
+
+        if let Some(planned) = &mode.tunnel {
+            planned.remove();
+        }
     }
 
     outcome
+}
+
+/// Stop a run's tunnel, when it has one: its agent is asked to stop and
+/// killed when it is still there a moment after its grace period.
+async fn stop_tunnel(tunnel: Option<run_tunnel::RunTunnel>, grace: Duration) {
+    if let Some(tunnel) = tunnel {
+        tunnel
+            .stop(tokio::time::Instant::now() + grace + Duration::from_secs(1))
+            .await;
+    }
+}
+
+/// What starts a reload: a file that changed, or nothing but the
+/// tunnel's address (section 13.17). None once nothing can.
+async fn reload_cause(
+    changed: &mut mpsc::Receiver<PathBuf>,
+    moved: &mut mpsc::Receiver<()>,
+) -> Option<Option<PathBuf>> {
+    tokio::select! {
+        Some(path) = changed.recv() => Some(Some(path)),
+        Some(()) = moved.recv() => Some(None),
+        else => None,
+    }
 }
 
 /// Keep collecting changes until none has arrived for the debounce period.

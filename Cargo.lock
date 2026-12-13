@@ -1419,7 +1419,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muru-common"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "jiff 0.2.43",
  "libc",
@@ -1430,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "muru-config"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "jiff 0.2.43",
  "muru-common",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "muru-controller"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1468,6 +1468,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "socket2",
  "tar",
  "tempfile",
  "thiserror",
@@ -1484,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "muru-dashboard"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "anyhow",
  "askama",
@@ -1504,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "muru-edge"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -1550,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "muru-proto"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "bytes",
  "libc",
@@ -1566,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "muru-provision"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "bytes",
  "http",
@@ -1585,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "muru-py"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "bytes",
  "libc",
@@ -1601,15 +1602,15 @@ dependencies = [
 
 [[package]]
 name = "muru-supervisor"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 
 [[package]]
 name = "muru-testkit"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 
 [[package]]
 name = "muructl"
-version = "0.1.0-alpha.46"
+version = "0.1.0-alpha.47"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1631,6 +1632,7 @@ dependencies = [
  "muru-edge",
  "muru-proto",
  "muru-provision",
+ "qrcode",
  "ring",
  "rmcp",
  "rustls-pki-types",
@@ -2111,6 +2113,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quote"

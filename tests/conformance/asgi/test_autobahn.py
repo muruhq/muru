@@ -53,13 +53,13 @@ def test_autobahn(tmp_path: Path) -> None:
         pytest.fail("the Autobahn suite needs a running container runtime")
 
     # The fixture must listen beyond loopback for the container to reach
-    # it on macOS, which --allow-public permits.
+    # it on macOS, which --public permits.
 
     instance = support.start(
         "plain_asgi:application",
         workers=1,
         threads=None,
-        args=["--dashboard", "off", "--allow-public"],
+        args=["--dashboard", "off", "--public"],
         host="0.0.0.0",
     )
 

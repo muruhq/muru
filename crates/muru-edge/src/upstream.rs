@@ -1311,12 +1311,7 @@ pub async fn handle(
 
     if shared.detour
         && !headers.contains_key("x-forwarded-port")
-        && let Ok(value) = HeaderValue::from_str(
-            &context
-                .forwarded_port
-                .unwrap_or_else(|| context.local.port())
-                .to_string(),
-        )
+        && let Ok(value) = HeaderValue::from_str(&context.server_port().to_string())
     {
         headers.insert(HeaderName::from_static("x-forwarded-port"), value);
     }

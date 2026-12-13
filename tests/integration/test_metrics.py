@@ -487,13 +487,13 @@ def test_a_request_that_opens_a_connection_to_its_worker_has_a_connect_phase(
         server.stop()
 
 
-def test_a_worker_that_takes_a_connection_and_does_not_answer_is_a_timeout() -> None:
-    """Issue 1294: a stopped worker's socket still takes connections,
-    and nothing answers the edge's HELLO on them. A request that has to
-    open one waits the 5 seconds a worker has to answer, and the
-    connection is counted as a timeout."""
+def unanswered(server: support.Server, least: float, most: float) -> None:
+    """Stop the run's one worker, hold its idle connection with one
+    request, and check that a second, which has to open a connection the
+    worker never answers on, is refused between `least` and `most`
+    seconds later as having no worker, with the connection counted as a
+    timeout."""
 
-    server = support.start("plain_wsgi:application", workers=1, threads=2)
     pid = None
 
     try:
@@ -502,17 +502,21 @@ def test_a_worker_that_takes_a_connection_and_does_not_answer_is_a_timeout() -> 
         os.kill(pid, signal.SIGSTOP)
 
         # The first request takes the connection kept idle and waits on
-        # the stopped worker; the second has to open one.
+        # the stopped worker; the second has to open one. A request
+        # takes the idle connection in the same step as its slot, so the
+        # first has it once the edge counts a slot busy.
 
         answers: list[int] = []
         first = threading.Thread(target=lambda: answers.append(server.get("/").status))
         first.start()
-        time.sleep(0.3)
+        busy = 'muru_slots_busy{app="plain-wsgi",release="r1",group="default",side="threads"} 1\n'
+        wait_for(lambda: busy in run_metrics(server), timeout=10)
         started = time.monotonic()
-        second = server.get("/")
+        second = server.get("/", headers={"Accept": "application/json"})
         waited = time.monotonic() - started
         assert second.status == 503, second
-        assert 4 < waited < 15, waited
+        assert json.loads(second.body)["reason"] == "no_workers", second
+        assert least < waited < most, waited
 
         text = run_metrics(server)
         assert connects(text, "plain-wsgi", "timeout") == 1, text
@@ -531,6 +535,30 @@ def test_a_worker_that_takes_a_connection_and_does_not_answer_is_a_timeout() -> 
             os.kill(pid, signal.SIGCONT)
 
         server.stop()
+
+
+def test_a_worker_that_takes_a_connection_and_does_not_answer_is_a_timeout() -> None:
+    """Issue 1294: a stopped worker's socket still takes connections,
+    and nothing answers the edge's HELLO on them. A request that has to
+    open one waits the 5 seconds a worker has to answer, and the
+    connection is counted as a timeout. The queue timeout is 5 seconds
+    as well and runs out with it (issue 1328): whichever is first, the
+    request had its slot and no worker answered, so it is refused as
+    having no worker and not as one that found every worker busy."""
+
+    unanswered(support.start("plain_wsgi:application", workers=1, threads=2), 4, 15)
+
+
+def test_a_connection_given_up_at_the_queue_timeout_is_a_timeout() -> None:
+    """Issue 1328: a request whose queue timeout runs out while it waits
+    for a worker to answer on a new connection has waited for no slot.
+    The connection is counted as a timeout, and the request is refused
+    as having no worker."""
+
+    server = support.start(
+        "plain_wsgi:application", workers=1, threads=2, args=["--timeout", "queue=1s"]
+    )
+    unanswered(server, 0.8, 4)
 
 
 def histogram(text: str, family: str, labels: str) -> tuple[dict[str, int], float, int]:
@@ -567,7 +595,9 @@ def test_a_workers_signals_do_not_wait_for_its_memory_to_be_measured() -> None:
     """Issue 1303: with a minute between a worker's memory measurements,
     what it says of its CPU and of the requests waiting for its event
     loop is in the metrics seconds after it starts serving, and goes on
-    being told as it changes."""
+    being told as it changes. Issue 1305: so are the requests it has
+    served and has in flight, the threads of its pools and the workers
+    ready, which a development run reports as the daemon does."""
 
     server = support.start(
         "plain_asgi:application", workers=1, args=["--memory", "check_interval=60s"]
@@ -580,6 +610,11 @@ def test_a_workers_signals_do_not_wait_for_its_memory_to_be_measured() -> None:
             f"muru_worker_loop_waiting{{{labels}}} ",
             f"muru_worker_loop_waiting_max{{{labels}}} ",
             f"muru_worker_cpu_seconds_total{{{labels}}} ",
+            f"muru_worker_requests_total{{{labels}}} ",
+            f"muru_worker_requests_in_flight{{{labels}}} ",
+            f'muru_worker_sync_threads_busy{{{labels},pool="loop"}} ',
+            f'muru_worker_sync_threads{{{labels},pool="loop"}} ',
+            'muru_workers_ready{app="plain-asgi",release="r1",group="default"} 1\n',
         ]
         wait_for(lambda: all(family in run_metrics(server) for family in wanted), timeout=20)
 

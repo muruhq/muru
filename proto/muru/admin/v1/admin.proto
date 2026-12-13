@@ -116,6 +116,12 @@ service Admin {
   // Start, stop, restart or signal a service, or one instance of it.
   rpc ActOnService(ActOnServiceRequest) returns (ActOnServiceResponse);
 
+  // Start the agent of a daemon's tunnel listener again (issue 1340): a
+  // new agent beside the running one, with the token as its store has it
+  // now, and the old one stopped once the new one is connected. Answered
+  // when the old agent has gone. Only the daemon serves it.
+  rpc RestartTunnel(RestartTunnelRequest) returns (RestartTunnelResponse);
+
   // Declarative configuration: apply a document, compare
   // one with desired state, or export desired state as one.
   rpc ApplyConfig(ApplyConfigRequest) returns (ConfigReport);
@@ -540,6 +546,47 @@ message Status {
   repeated ServiceBrief services = 31; // the services the daemon keeps running, each with its state; empty for a run
   repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
   repeated FileSystem file_systems = 33; // the file systems the directories written to are on, each once, read when asked (issue 1258)
+  TunnelStatus tunnel = 34;         // a development run's quick tunnel (issue 1322); absent for a run without one, a serve and a daemon
+  repeated TunnelBrief tunnels = 35; // the named tunnels (issue 481): a daemon's tunnel listeners, each with its agent's state, and a serve's one; empty for a run
+}
+
+// A named tunnel (issue 481): the listener its agent's requests arrive
+// on, and where its agent stands. Never anything of its token.
+message TunnelBrief {
+  string name = 1;                  // the listener's name, tunnel when the file gives none
+  string socket = 2;                // unix: and the absolute path of the listener's socket, which is what each of the tunnel's hostnames is given as its service at Cloudflare
+  string state = 3;                 // waiting (for the releases of the start, or a serve's readiness), starting, up, restarting or failed
+  string provider = 4;              // cloudflared
+  uint32 pid = 5;                   // the agent's process; 0 while it has none
+  uint64 restarts = 6;              // how often the agent was started again after an exit
+  string detail = 7;                // why the agent could not be started or was given up on; empty otherwise
+}
+
+message RestartTunnelRequest {
+  string name = 1;                  // the tunnel listener's name
+  optional uint64 timeout_ms = 2;   // how long the new agent has to say it is connected before it is stopped and the old one kept; 30 seconds when absent
+}
+
+message RestartTunnelResponse {
+  string name = 1;                  // the tunnel listener's name
+  uint32 pid = 2;                   // the agent that runs now
+  uint32 previous_pid = 3;          // the agent it took over from, which has stopped; 0 when none ran
+  uint64 ready_ms = 4;              // how long the new agent took to say it was connected; 0 when none ran before, and the answer does not wait
+  uint64 stopped_ms = 5;            // how long the old agent then took to stop
+  TunnelBrief tunnel = 6;           // the tunnel as status has it now
+}
+
+// The quick tunnel of muructl run --tunnel (issue 1322): its public
+// address and where it stands. Never an entry link, which is a one-time
+// secret that reading status must not mint: PreviewRelease gives one.
+message TunnelStatus {
+  string url = 1;                   // https://NAME.trycloudflare.com while the tunnel is up; empty otherwise
+  string state = 2;                 // starting, up or restarting
+  string provider = 3;              // cloudflared
+  string access = 4;                // link: whoever entered by an entry link; open: anyone
+  repeated string open_paths = 5;   // the path prefixes anyone may request without an entry link
+  uint32 pid = 6;                   // the agent's process; 0 while it has none
+  uint64 restarts = 7;              // how often the agent was started again after an exit
 }
 
 // A file system that directories of Muru's are on (issue 1258), as
@@ -2277,7 +2324,7 @@ message LogArchive {
 
 message LogInfo {
   string name = 1;                  // its path relative to the log directory
-  string kind = 2;                  // access, edge, daemon, host, release, service (with the service's name as release), or commands for a command's runs' files
+  string kind = 2;                  // access, edge, daemon, host, release, service (with the service's name as release), tunnel (with the tunnel's name as release), or commands for a command's runs' files
   string app = 3;                   // the application of a release's log or a command's runs
   string release = 4;               // the release of a release's log; the command, for a command's runs
   repeated string hosts = 5;        // the virtual hosts that name this file
