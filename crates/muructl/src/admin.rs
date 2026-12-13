@@ -4965,6 +4965,10 @@ pub async fn show_status(
         println!("services {}", services_line(&status.services));
     }
 
+    for tunnel in &status.tunnels {
+        println!("tunnel   {}", named_tunnel_line(tunnel));
+    }
+
     println!("websockets {} open", status.websockets);
 
     if !status.no_host.is_empty() {
@@ -4991,6 +4995,27 @@ pub async fn show_status(
     }
 
     Ok(())
+}
+
+/// A named tunnel as one line of `muructl status` (section 13.18): its
+/// name, where its agent stands, and the socket its requests arrive on,
+/// written as the tunnel's hostnames are given it at Cloudflare.
+fn named_tunnel_line(tunnel: &pb::TunnelBrief) -> String {
+    let agent = match (tunnel.pid, tunnel.restarts) {
+        (0, _) => String::new(),
+        (pid, 0) => format!(", pid {pid}"),
+        (pid, restarts) => format!(", pid {pid}, started again {restarts} times"),
+    };
+
+    let detail = match tunnel.detail.lines().next() {
+        Some(detail) if !detail.is_empty() => format!(": {detail}"),
+        _ => String::new(),
+    };
+
+    format!(
+        "{} {} ({}{agent}) on {}{detail}",
+        tunnel.name, tunnel.state, tunnel.provider, tunnel.socket
+    )
 }
 
 /// A development run's tunnel as one line of `muructl status` (section

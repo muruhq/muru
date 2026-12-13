@@ -13,6 +13,7 @@
   <span>daemon pid {{ data.pid }}, version {{ data.version }}</span>
   <span>up {{ data.uptime }}</span>
   {% for listener in data.listeners %}<span>{{ listener }}</span>{% endfor %}
+  {% for tunnel in data.tunnels %}<span title="A tunnel listener and its agent">tunnel {{ tunnel }}</span>{% endfor %}
   <span>edge pid {{ data.edge_pid }}, snapshot {{ data.snapshot_version }}</span>
 </header>
 <main>

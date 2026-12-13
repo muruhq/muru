@@ -548,7 +548,15 @@ pub fn resolved_listeners(
         if let Some(tunnel) = listener.tunnelled()? {
             let address = Address::Unix(tunnel_socket(run_dir, tunnel.name()));
 
-            if let Some(path) = address.unix() {
+            // The socket of the agent's log relay is the longer path of
+            // the two the tunnel has in the runtime directory.
+
+            let relay = run_dir
+                .join(crate::listen::TUNNELS_DIR)
+                .join(tunnel.name())
+                .join("relay-0.sock");
+
+            for path in address.unix().into_iter().chain([relay.as_path()]) {
                 muru_config::listen::check_path_length(path).map_err(|error| {
                     format!(
                         "listener {}: {error}; give a shorter run directory with --run-dir or \
@@ -556,6 +564,20 @@ pub fn resolved_listeners(
                         listener.label()
                     )
                 })?;
+            }
+
+            // The agent runs in a directory of Muru's own, so a command
+            // that is a path says where it is from the root.
+
+            if let Some(command) = &tunnel.command
+                && command.contains('/')
+                && !command.starts_with('/')
+            {
+                return Err(format!(
+                    "listener {}: command = {command:?} is a relative path: the daemon's \
+                     tunnel takes a name found on PATH or an absolute path",
+                    listener.label()
+                ));
             }
 
             if resolved.contains(&address) {

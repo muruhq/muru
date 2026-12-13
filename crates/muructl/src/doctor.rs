@@ -605,6 +605,26 @@ async fn list_sockets(installation: &Installation, report: &mut Report) {
     ] {
         for name in names(&run.join(directory)) {
             let path = run.join(directory).join(&name);
+
+            // Section 13.18: a directory beside the tunnels' sockets is
+            // that of a tunnel's agent, with its log relay's socket.
+
+            if path.is_dir() {
+                let relay = path.join("relay-0.sock");
+
+                if relay.exists() {
+                    let condition = connected(&relay);
+                    report.socket(
+                        &relay,
+                        &format!("tunnel {name}'s agent's log relay"),
+                        None,
+                        condition,
+                    );
+                }
+
+                continue;
+            }
+
             let condition = connected(&path);
             let owner = matches!(condition, Condition::Answering)
                 .then(|| edge_owner.clone())

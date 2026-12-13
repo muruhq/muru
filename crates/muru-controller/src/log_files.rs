@@ -119,6 +119,9 @@ pub enum Kind {
     /// A service's output (section 9.17); the log's `release` is the
     /// service's name.
     Service,
+    /// The output of a tunnel listener's agent (section 13.18); the
+    /// log's `release` is the tunnel's name.
+    Tunnel,
 }
 
 impl Kind {
@@ -132,6 +135,7 @@ impl Kind {
             Kind::Release => "release",
             Kind::Commands => "commands",
             Kind::Service => "service",
+            Kind::Tunnel => "tunnel",
         }
     }
 }
@@ -204,6 +208,15 @@ pub fn list(directory: &Path, existing: Option<&Existing>) -> io::Result<Vec<Log
     for (name, metadata) in regular_files(&directory.join("services"))? {
         let qualified = format!("services/{name}");
         add(&mut logs, &qualified, &metadata, existing, service_log);
+    }
+
+    // Section 13.18: the log of each tunnel listener's agent, in
+    // `tunnels`. The tunnels are in the daemon's file and not the store,
+    // so none is taken for orphaned.
+
+    for (name, metadata) in regular_files(&directory.join("tunnels"))? {
+        let qualified = format!("tunnels/{name}");
+        add(&mut logs, &qualified, &metadata, existing, tunnel_log);
     }
 
     let apps = directory.join("apps");
@@ -395,6 +408,19 @@ fn service_log(base: &str, existing: Option<&Existing>) -> Option<Classified> {
         release: service.to_owned(),
         hosts: Vec::new(),
         orphaned: existing.is_some_and(|existing| !existing.services.contains(service)),
+    })
+}
+
+/// A file in `tunnels`: the log of a tunnel listener's agent.
+fn tunnel_log(base: &str, _existing: Option<&Existing>) -> Option<Classified> {
+    let tunnel = base.strip_suffix(".log")?;
+
+    Some(Classified {
+        kind: Kind::Tunnel,
+        app: String::new(),
+        release: tunnel.to_owned(),
+        hosts: Vec::new(),
+        orphaned: false,
     })
 }
 

@@ -38,6 +38,9 @@ use crate::store::Store;
 
 mod detouring;
 mod previewing;
+mod tunnels;
+
+pub use tunnels::Brief as TunnelBrief;
 
 /// How long requests in flight on a drained release may take to finish
 /// before its workers are stopped anyway (section 9.5 drain_timeout).
@@ -1425,6 +1428,9 @@ pub struct Info {
     /// The services (section 9.17), by name, as the daemon last checked
     /// them.
     pub services: std::sync::Mutex<Vec<crate::services::Status>>,
+    /// The tunnel listeners (section 13.18), each with where its agent
+    /// stands, as the daemon last checked them.
+    pub tunnels: std::sync::Mutex<Vec<TunnelBrief>>,
     /// The restart by hand of each managed server release's instances
     /// (issue 393): how far the one under way has got, or why the last
     /// stopped early, as the daemon last checked them.
@@ -2688,6 +2694,16 @@ struct Daemon {
     /// Section 9.17: the services, by name: a node's by its own, and a
     /// project's as `APP/NAME`.
     services: BTreeMap<String, crate::services::Service>,
+    /// Section 13.18: the agents of the tunnel listeners, by the
+    /// listener's name.
+    tunnels: BTreeMap<String, tunnels::Agent>,
+    /// Section 13.18: the tunnels of the listeners the edge serves, as
+    /// the file last gave them.
+    tunnel_settings: Vec<crate::settings::TunnelSetting>,
+    /// Section 13.18: until when, on a start from nothing, the tunnels'
+    /// agents wait for the releases to be ready; none once they need
+    /// not.
+    tunnels_held: Option<Instant>,
     /// Section 9.17: why a project's service could not be brought up for
     /// its release, as last said, so that it is said once.
     service_failures: BTreeMap<String, String>,
@@ -3141,6 +3157,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         service,
         servers: std::sync::Mutex::new(HashMap::new()),
         services: std::sync::Mutex::new(Vec::new()),
+        tunnels: std::sync::Mutex::new(Vec::new()),
         server_restarts: std::sync::Mutex::new(HashMap::new()),
         conditions: std::sync::Mutex::new(Vec::new()),
         provisioning,
@@ -3404,6 +3421,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         start_queue: HashMap::new(),
         restores: HashMap::new(),
         services: BTreeMap::new(),
+        tunnels: BTreeMap::new(),
+        tunnel_settings: Vec::new(),
+        tunnels_held: None,
         service_failures: BTreeMap::new(),
         promoting: BTreeSet::new(),
         stops: HashMap::new(),
@@ -3502,6 +3522,13 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         }
         None => {}
     }
+
+    // Section 13.18: the tunnels of the listeners the edge now serves.
+    // A daemon that took over an edge takes over their agents; on a
+    // start from nothing they wait for the releases.
+
+    daemon.set_tunnels(wanted_tunnels.clone());
+    daemon.begin_tunnels().await;
 
     let serving_on = serving_on_text(&daemon.edge.listeners());
 
@@ -3669,6 +3696,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.check_hosts().await;
                 daemon.sync_app_services().await;
                 daemon.check_services().await;
+                daemon.check_tunnels(applying).await;
                 daemon.run_schedules().await;
                 daemon.expire_sticky().await;
                 daemon.expire_retained().await;
@@ -3796,10 +3824,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     if drain_on_exit {
         // The shutdown, as the stop signal and muructl daemon stop
-        // --shutdown both run it, inside the policy's budget: the delay
-        // with the edge still accepting, the drain of the requests in
-        // flight, every host stopped at once, and the edge last, so the
-        // workers' WebSocket close frames get through it.
+        // --shutdown both run it, inside the policy's budget: the
+        // tunnels' agents first, the delay with the edge still accepting,
+        // the drain of the requests in flight, every host stopped at
+        // once, and the edge last, so the workers' WebSocket close frames
+        // get through it.
 
         let policy = daemon.shutdown.clone();
         let started = Instant::now();
@@ -3809,7 +3838,19 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
             tokio::spawn(
                 async move { runs.stop_all("the daemon shut down", deadline.into()).await },
             );
-        daemon.drain_edge(&policy, deadline).await;
+
+        // Section 13.18: a tunnel's agent stops before the edge stops
+        // accepting. It has the delay and the drain's share of the
+        // budget for its requests in flight, and what it takes of the
+        // delay the edge does not wait again.
+
+        let agents_by = deadline
+            .checked_sub(crate::shutdown::drain_reserve(daemon.largest_exit_grace()))
+            .unwrap_or(started);
+        daemon.stop_tunnels(agents_by).await;
+
+        let delay = policy.delay.saturating_sub(started.elapsed());
+        daemon.drain_edge(delay, deadline).await;
         daemon.stop_all_until(deadline).await;
         daemon.stop_services(deadline).await;
         let _ = stopping_runs.await;
@@ -5353,6 +5394,14 @@ impl Daemon {
                 .iter()
                 .map(listener_text)
                 .collect(),
+            tunnels: self
+                .info
+                .tunnels
+                .lock()
+                .expect("tunnels poisoned")
+                .iter()
+                .map(|tunnel| format!("{} {}", tunnel.name, tunnel.state))
+                .collect(),
             edge_pid: self
                 .info
                 .edge_pid
@@ -5456,6 +5505,7 @@ impl Daemon {
             &settings.listener_sockets,
             &settings.tunnels,
         )?;
+        let tunnels = settings.tunnels.clone();
         let mut report = crate::reload::Report::new(&path);
 
         // Issue 894: what is read only at start and now differs from what
@@ -5877,12 +5927,28 @@ impl Daemon {
         // Section 13.4: changed listeners take a new edge, which gets the
         // snapshot just pushed before the old one is told to stop.
 
+        // Section 13.18: the agent of a tunnel listener that goes, or
+        // whose tunnel table changed, stops while the edge still has the
+        // listener, and that of one that comes starts once the edge has
+        // it.
+
+        let agents_were = self.tunnel_pids();
+        self.stop_tunnels_not_in(&tunnels, Instant::now() + self.drain_grace())
+            .await;
+
         match listeners {
             Some((listeners, what)) => match self.replace_edge(Some(listeners), &what).await {
                 Ok(_) => report.changed("[[listener]]", &format!("{what}; the edge was replaced")),
                 Err(error) => report.failed("[[listener]]", &error),
             },
             None => report.unchanged("[[listener]]"),
+        }
+
+        self.follow_tunnels(tunnels).await;
+
+        match tunnels::agents_changed(&agents_were, &self.tunnel_pids()) {
+            Some(what) => report.changed("the tunnels' agents", &what),
+            None => report.unchanged("the tunnels' agents"),
         }
 
         self.events.emit(
@@ -9151,6 +9217,10 @@ impl Daemon {
             );
             service.release();
         }
+
+        // Section 13.18: and the tunnels' agents, each under its relay.
+
+        self.release_tunnels();
     }
 
     async fn carry_out(&mut self, command: Command) {
@@ -17311,13 +17381,13 @@ impl Daemon {
     /// finish, within what the budget leaves for the workers' shutdown
     /// work and a moment for the edge. The edge itself stays up for the WebSockets until it is
     /// stopped last.
-    async fn drain_edge(&mut self, policy: &crate::shutdown::Policy, deadline: Instant) {
+    async fn drain_edge(&mut self, delay: Duration, deadline: Instant) {
         let grace = deadline
             .saturating_duration_since(Instant::now())
-            .saturating_sub(policy.delay)
+            .saturating_sub(delay)
             .saturating_sub(crate::shutdown::drain_reserve(self.largest_exit_grace()));
 
-        match self.edge.drain(policy.delay, grace).await {
+        match self.edge.drain(delay, grace).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::warn!(
@@ -17986,6 +18056,8 @@ impl Daemon {
         for service in self.services.values() {
             service.reopen_log();
         }
+
+        self.reopen_tunnel_logs();
 
         self.runs.reopen();
 

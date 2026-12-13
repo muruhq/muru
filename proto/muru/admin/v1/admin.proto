@@ -541,6 +541,19 @@ message Status {
   repeated RequestCap caps = 32;    // the node's caps on what an application may ask for a request, all six keys, each from the daemon's [limits] or built-in; a run's and a serve's from their options and tables (issue 1255)
   repeated FileSystem file_systems = 33; // the file systems the directories written to are on, each once, read when asked (issue 1258)
   TunnelStatus tunnel = 34;         // a development run's quick tunnel (issue 1322); absent for a run without one, a serve and a daemon
+  repeated TunnelBrief tunnels = 35; // the named tunnels (issue 481): a daemon's tunnel listeners, each with its agent's state, and a serve's one; empty for a run
+}
+
+// A named tunnel (issue 481): the listener its agent's requests arrive
+// on, and where its agent stands. Never anything of its token.
+message TunnelBrief {
+  string name = 1;                  // the listener's name, tunnel when the file gives none
+  string socket = 2;                // unix: and the absolute path of the listener's socket, which is what each of the tunnel's hostnames is given as its service at Cloudflare
+  string state = 3;                 // waiting (for the releases of the start, or a serve's readiness), starting, up, restarting or failed
+  string provider = 4;              // cloudflared
+  uint32 pid = 5;                   // the agent's process; 0 while it has none
+  uint64 restarts = 6;              // how often the agent was started again after an exit
+  string detail = 7;                // why the agent could not be started or was given up on; empty otherwise
 }
 
 // The quick tunnel of muructl run --tunnel (issue 1322): its public
@@ -2291,7 +2304,7 @@ message LogArchive {
 
 message LogInfo {
   string name = 1;                  // its path relative to the log directory
-  string kind = 2;                  // access, edge, daemon, host, release, service (with the service's name as release), or commands for a command's runs' files
+  string kind = 2;                  // access, edge, daemon, host, release, service (with the service's name as release), tunnel (with the tunnel's name as release), or commands for a command's runs' files
   string app = 3;                   // the application of a release's log or a command's runs
   string release = 4;               // the release of a release's log; the command, for a command's runs
   repeated string hosts = 5;        // the virtual hosts that name this file

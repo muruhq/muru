@@ -550,9 +550,28 @@ impl Admin for Service {
                 .map_err(internal)?
         };
 
+        // Issue 481: the tunnel listeners, each with its agent's state.
+
+        let tunnels = info
+            .tunnels
+            .lock()
+            .expect("tunnels poisoned")
+            .iter()
+            .map(|tunnel| pb::TunnelBrief {
+                name: tunnel.name.clone(),
+                socket: format!("unix:{}", tunnel.socket.display()),
+                state: tunnel.state.to_owned(),
+                provider: tunnel.provider.to_owned(),
+                pid: tunnel.pid.unwrap_or(0),
+                restarts: tunnel.restarts,
+                detail: tunnel.detail.clone(),
+            })
+            .collect();
+
         Ok(Response::new(pb::Status {
             file_systems,
             tunnel: None,
+            tunnels,
             caps,
             services,
             budget_memory,

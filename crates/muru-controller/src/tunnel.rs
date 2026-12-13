@@ -904,6 +904,12 @@ impl Tunnel {
             .collect()
     }
 
+    /// Have the agent's relay open its log again by name, after the
+    /// file was renamed.
+    pub fn reopen_log(&self) -> Vec<tokio::sync::watch::Receiver<u64>> {
+        self.supervisor.reopen()
+    }
+
     /// The address of the agent's metrics server.
     pub fn metrics(&self) -> SocketAddr {
         self.metrics

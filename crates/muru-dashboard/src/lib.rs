@@ -393,6 +393,8 @@ pub struct NodeData {
     pub uptime: String,
     /// The addresses the edge serves, as URLs.
     pub listeners: Vec<String>,
+    /// The named tunnels, each as its name and where its agent stands.
+    pub tunnels: Vec<String>,
     /// The edge process's pid.
     pub edge_pid: u32,
     /// The routing snapshot in force.
@@ -1327,6 +1329,7 @@ async fn respond_node(
             "pid": data.pid,
             "uptime": data.uptime,
             "listeners": data.listeners,
+            "tunnels": data.tunnels,
             "edge_pid": data.edge_pid,
             "snapshot_version": data.snapshot_version,
             "metrics": data.metrics,

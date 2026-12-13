@@ -1937,6 +1937,7 @@ impl Admin for Service {
         .map_err(|error| Status::internal(error.to_string()))?;
 
         Ok(Response::new(pb::Status {
+            tunnels: Vec::new(),
             file_systems,
             tunnel: state.tunnel.as_ref().map(|tunnel| tunnel.status()),
             caps: state.caps.clone(),
