@@ -80,6 +80,12 @@ trusted proxy's connection `keep_alive_timeout_proxy` does. A client
 whose idle connection was closed between requests retries on a new one,
 which browsers and HTTP libraries do.
 
+Every connection on a [Unix socket listener](behind-a-proxy.md#a-proxy-on-a-unix-socket)
+is a proxy's: it is exempt from `max_connections_per_client` and kept
+idle for `keep_alive_timeout_proxy`, whether or not the listener trusts
+its forwarding headers. `max_connections` applies to it as to any
+listener.
+
 Each listener's open connections and what it refused are served on
 `/metrics` as `muru_connections_open` and
 `muru_connections_refused_total` by reason: `client_limit`, `overloaded`

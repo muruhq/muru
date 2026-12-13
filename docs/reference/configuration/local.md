@@ -43,7 +43,7 @@ A `[[client_class]]` rule. A request gets the class when every input the rule na
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `address_list` | string |  | A file of addresses and networks, one a line, as for `user_agent_list`. |
-| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24. |
+| `addresses` | array of strings |  | Client addresses and networks, such as 203.0.113.0/24, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers. |
 | `cookies` | table of strings |  | Cookies by name, each value matched by a regular expression. |
 | `headers` | table of strings |  | Request headers by name, each value matched by a regular expression: a CDN's verdict, say. |
 | `ja4` | array of strings |  | JA4 fingerprints of the client's TLS ClientHello, or their beginnings ending in `*`. |
@@ -139,7 +139,7 @@ The `[tool.muru.run.tunnel]` table of a pyproject.toml, or `[run.tunnel]` in a m
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `access` | string | `"link"` | Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone. `link`: Whoever entered by an entry link, and anyone for `open_paths`. `open`: Anyone who has the address. |
-| `args` | array of strings |  | Arguments passed to the agent as given, after Muru's own. |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's. |
 | `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the project. |
 | `open_paths` | array of strings |  | Path prefixes anyone may request through the tunnel without an entry link, such as a webhook's. Each covers its own path and those under it: `/webhooks` covers `/webhooks` and `/webhooks/stripe`, not `/webhooksx`. |
 | `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |

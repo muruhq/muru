@@ -582,8 +582,8 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_tunnel_requests_total",
         kind: Kind::Counter,
-        help: "Requests that arrived through the tunnel, by status class, the gate's own answers among them.",
-        modes: Modes::Run,
+        help: "Requests that arrived through a tunnel, by application, the tunnel's listener and status class, a development run's gate's own answers among them.",
+        modes: Modes::All,
     },
     Family {
         name: "muru_tunnel_gate_total",
@@ -1061,9 +1061,9 @@ struct Inner {
     rate_limited: BTreeMap<(String, String, String), u64>,
     /// TLS handshakes by listener and result (section 4.3).
     tls_handshakes: BTreeMap<(String, &'static str), u64>,
-    /// Requests that arrived through a run's tunnel, by status class
-    /// (section 13.17).
-    tunnel_requests: BTreeMap<String, u64>,
+    /// Requests that arrived through a tunnel, by application, the
+    /// tunnel's listener and status class (sections 13.17 and 13.18).
+    tunnel_requests: BTreeMap<(String, String, String), u64>,
     /// Body bytes received from clients and sent to them, by
     /// application, release and listener.
     bytes: BTreeMap<(String, String, String), (u64, u64)>,
@@ -1142,14 +1142,18 @@ impl Metrics {
         };
         *inner.requests.entry(key).or_default() += 1;
 
-        // Section 13.17: the tunnel's traffic has a family of its own,
-        // so the main one takes no listener label.
+        // Sections 13.17 and 13.18: a tunnel's traffic has a family of
+        // its own, so the main one takes no listener label. A daemon's
+        // tunnel carries every application of the node and a daemon may
+        // have several, so the family says which of each.
 
-        if record.listener == crate::tunnel::LISTENER {
-            *inner
-                .tunnel_requests
-                .entry(format!("{}xx", record.status / 100))
-                .or_default() += 1;
+        if crate::tunnel::names(&record.listener) {
+            let key = (
+                record.app.clone(),
+                record.listener.clone(),
+                format!("{}xx", record.status / 100),
+            );
+            *inner.tunnel_requests.entry(key).or_default() += 1;
         }
 
         let by_group = DurationKey {
@@ -1504,10 +1508,14 @@ impl Metrics {
             histogram.samples(LIVE_WORKER_DURATION, &labels, &mut samples);
         }
 
-        for (status, count) in &inner.tunnel_requests {
+        for ((app, listener, status), count) in &inner.tunnel_requests {
             samples.push(Sample::new(
                 crate::tunnel::REQUESTS,
-                &[("status", status.as_str())],
+                &[
+                    ("app", app.as_str()),
+                    ("listener", listener.as_str()),
+                    ("status", status.as_str()),
+                ],
                 *count as f64,
             ));
         }
@@ -2238,14 +2246,34 @@ mod tests {
         metrics.observe(&through(200, ""));
         metrics.observe(&through(204, ""));
         metrics.observe(&through(403, crate::tunnel::PRIVATE));
+
+        // Issue 481: a daemon's tunnel listener has a name of its own,
+        // and the family says which listener and which application.
+
+        metrics.observe(&Record {
+            listener: "office".to_owned(),
+            app: "blog".to_owned(),
+            ..record(200, "", Some(0), 4)
+        });
         let text = render(&metrics.samples());
 
         assert!(
-            text.contains("muru_tunnel_requests_total{status=\"2xx\"} 2\n"),
+            text.contains(
+                "muru_tunnel_requests_total{app=\"blog\",listener=\"office\",status=\"2xx\"} 1\n"
+            ),
+            "{text}"
+        );
+
+        assert!(
+            text.contains(
+                "muru_tunnel_requests_total{app=\"shop\",listener=\"tunnel\",status=\"2xx\"} 2\n"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("muru_tunnel_requests_total{status=\"4xx\"} 1\n"),
+            text.contains(
+                "muru_tunnel_requests_total{app=\"shop\",listener=\"tunnel\",status=\"4xx\"} 1\n"
+            ),
             "{text}"
         );
         assert!(

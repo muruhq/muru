@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -77,9 +78,13 @@ def test_nothing_is_trusted_by_default(tmp_path: Path) -> None:
 
 
 def test_trusted_loopback_resolves_client_scheme_host_port_and_prefix(tmp_path: Path) -> None:
+    dual = support.free_port()
     daemon = with_proxy(
         tmp_path,
-        """
+        f"""
+[[listener]]
+address = "[::]:{dual}"
+
 [proxy]
 trusted = ["loopback", "10.0.0.0/8"]
 headers = [
@@ -126,6 +131,20 @@ headers = [
         assert plain["REMOTE_ADDR"] == "127.0.0.1"
         assert "muru.proxy_addr" not in plain
         assert plain["SCRIPT_NAME"] == ""
+
+        # A listener on [::] takes IPv4 connections too, and the client on
+        # 127.0.0.1 is the loopback peer it is on an IPv4 listener, never
+        # the IPv4-mapped IPv6 address the socket gives for it.
+
+        response = daemon.request("/info", port=dual, headers={"X-Forwarded-For": "203.0.113.5"})
+        assert response.status == 200, response.body
+        environ = json.loads(response.body)["environ"]
+        assert environ["REMOTE_ADDR"] == "203.0.113.5"
+        assert environ["muru.proxy_addr"] == "127.0.0.1"
+
+        response = daemon.request("/info", port=dual)
+        assert response.status == 200, response.body
+        assert json.loads(response.body)["environ"]["REMOTE_ADDR"] == "127.0.0.1"
     finally:
         daemon.stop()
 
@@ -270,6 +289,165 @@ def test_a_listener_has_proxy_settings_of_its_own(tmp_path: Path) -> None:
         assert environ["REMOTE_ADDR"] == "127.0.0.1"
         assert "HTTP_X_FORWARDED_FOR" not in environ
         assert seen(public)["REMOTE_ADDR"] == "203.0.113.5"
+    finally:
+        daemon.stop()
+
+
+def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Path) -> None:
+    # Section 4.2: a listener on a Unix socket, named in the file by a
+    # bare name, which is a socket in the directory `l` of the daemon's
+    # runtime directory. It is served through curl as a front proxy on
+    # the host would reach it.
+
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    curl = shutil.which("curl")
+
+    if curl is None:
+        support.unavailable("curl is not installed")
+
+    assert curl is not None
+    trusted = "[listener.proxy]\ntrusted = ['unix']\nheaders = ['x-forwarded-for']\n"
+
+    # A class for loopback clients comes before the one for the peers of
+    # Unix sockets, which it must not take (issue 1337).
+
+    classes = (
+        "\n[[client_class]]\nname = 'local'\naddresses = ['loopback', '127.0.0.0/8']\n"
+        "\n[[client_class]]\nname = 'socket'\naddresses = ['unix']\n"
+    )
+    port = support.free_port()
+    daemon = start_daemon(
+        tmp_path,
+        listeners=[(port, False)],
+        config_extra=f"\n[[listener]]\naddress = 'unix:http.sock'\n\n{trusted}{classes}",
+    )
+    socket = daemon.run_dir / "l" / "http.sock"
+    name = f"unix:{socket}"
+
+    def seen() -> dict[str, Any]:
+        completed = subprocess.run(
+            [
+                curl,
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--max-time",
+                "30",
+                "--unix-socket",
+                str(socket),
+                "-H",
+                "X-Forwarded-For: 203.0.113.5",
+                "http://echo.test/info",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        environ: dict[str, Any] = json.loads(completed.stdout)["environ"]
+        return environ
+
+    def logged() -> set[str]:
+        """The listeners the access log's records name."""
+
+        lines = daemon.muructl("logs", "--access", "--json").stdout.splitlines()
+        return {json.loads(line)["listener"] for line in lines}
+
+    try:
+        deploy_echo(daemon)
+
+        # The daemon made the socket, open to its owner and group alone,
+        # and names the listener by the socket's resolved path.
+
+        mode = os.stat(socket)
+        assert stat.S_ISSOCK(mode.st_mode)
+        assert stat.S_IMODE(mode.st_mode) == 0o660
+        assert stat.S_IMODE(os.stat(socket.parent).st_mode) == 0o755
+        assert stat.S_IMODE(os.stat(daemon.run_dir / "t").st_mode) == 0o750
+        status = daemon.muructl("status").stdout
+        assert name in status, status
+
+        # `unix` trusts the socket's peer: the forwarded client is the
+        # application's, with the socket as the proxy that connected.
+
+        environ = seen()
+        assert environ["REMOTE_ADDR"] == "203.0.113.5"
+        assert environ["muru.proxy_addr"] == name
+        assert environ["muru.client_class"] == "default"
+
+        # A socket has no address or port of its own to tell the
+        # application: the name is the request's host and the port the
+        # default one of its scheme (issue 1342).
+
+        assert environ["SERVER_NAME"] == "echo.test"
+        assert environ["SERVER_PORT"] == "80"
+
+        # The TCP listener has the node's table, which trusts nothing.
+        # Its client is a loopback one to a class's addresses, and its
+        # port is its own.
+
+        environ = environ_of(daemon, {"X-Forwarded-For": "203.0.113.5"})
+        assert environ["REMOTE_ADDR"] == "127.0.0.1"
+        assert environ["muru.client_class"] == "local"
+        assert environ["SERVER_PORT"] == str(port)
+
+        # The access log's JSON says which listener each request came in
+        # on, the socket by its resolved path (issue 1338).
+
+        listeners = {name, f"127.0.0.1:{port}"}
+        deadline = time.monotonic() + 30
+
+        while logged() != listeners and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        assert logged() == listeners
+
+        # A restart of the daemon keeps the edge and its listeners: the
+        # same socket file answers afterwards.
+
+        edge = daemon.muructl("status").stdout
+        daemon.muructl("daemon", "restart")
+        assert os.stat(socket).st_ino == mode.st_ino
+        assert seen()["REMOTE_ADDR"] == "203.0.113.5"
+        after = daemon.muructl("status").stdout
+        assert name in after, after
+        assert [line for line in edge.splitlines() if line.startswith("edge")] == [
+            line for line in after.splitlines() if line.startswith("edge")
+        ]
+
+        # `loopback` is TCP peers alone: with it in place of `unix` the
+        # socket's peer is trusted no longer, and the application is told
+        # the placeholder address a Unix socket's peer has.
+
+        config = tmp_path / "muru.toml"
+        config.write_text(
+            config.read_text().replace("trusted = ['unix']", "trusted = ['loopback']")
+        )
+        daemon.muructl("daemon", "reload")
+        environ = seen()
+        assert environ["REMOTE_ADDR"] == "127.0.0.1"
+        assert "HTTP_X_FORWARDED_FOR" not in environ
+        assert "muru.proxy_addr" not in environ
+
+        # That address is what the application is told and not what a
+        # class matches: the peer is `unix` to it, and no loopback client.
+
+        assert environ["muru.client_class"] == "socket"
+
+        # A reload that removes the listener removes its file.
+
+        config.write_text(config.read_text().split("\n[[listener]]\naddress = 'unix:")[0])
+        daemon.muructl("daemon", "reload")
+        deadline = time.monotonic() + 30
+
+        while socket.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        assert not socket.exists()
     finally:
         daemon.stop()
 

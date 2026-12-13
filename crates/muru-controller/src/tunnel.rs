@@ -1,6 +1,7 @@
-//! A tunnel agent as a supervised process (design specification section
-//! 13.17, issue 1322): `cloudflared`, which connects out to Cloudflare
-//! and carries requests back to an address the edge listens on.
+//! A tunnel agent as a supervised process (design specification
+//! sections 13.17 and 13.18, issues 1322 and 481): `cloudflared`, which
+//! connects out to Cloudflare and carries requests back to an address
+//! the edge listens on.
 //!
 //! This module owns what every user of a tunnel needs: finding the
 //! binary, building its command line, supervising the process on the
@@ -9,9 +10,18 @@
 //! Both are on the agent's metrics server, on a loopback port chosen
 //! here; the agent's log lines are never parsed.
 //!
+//! A named tunnel is given by its token, which the agent takes from its
+//! environment and nothing writes to disk. The token is asked of where
+//! it is kept at every start of the agent, one after an exit included,
+//! so an agent started again has the token as it is then (issue 1340).
+//! Its agent can run under a log relay with a record of it kept by its
+//! user, so that the next daemon takes the agent over and goes on asking
+//! whether it is ready.
+//!
 //! When the tunnel starts relative to what it serves is its user's
 //! choice. A development run starts it before its workers, which need
-//! its address, behind a gate that makes that safe.
+//! its address, behind a gate that makes that safe; a daemon and a
+//! `muructl serve` process start it once they can answer its requests.
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -23,7 +33,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::time::Instant;
 
 use crate::supervisor::{
-    Change, EventNames, InstanceSpec, RestartPolicy, Sink, Spec, State as InstanceState, Supervisor,
+    Change, EventNames, InstanceSpec, RestartPolicy, Sink, Spec, StartEnv, StartEnvError,
+    State as InstanceState, Supervisor,
 };
 
 /// How long a tunnel has from its start to be ready and, a quick tunnel,
@@ -66,8 +77,71 @@ pub const UP_EVENT: &str = "tunnel.up";
 /// The event of a tunnel that was up and no longer answers as ready.
 pub const DOWN_EVENT: &str = "tunnel.down";
 
-/// What the tunnel carries requests to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The variable cloudflared reads a tunnel's token from.
+pub const TOKEN_VARIABLE: &str = "TUNNEL_TOKEN";
+
+/// A named tunnel's token, which is shown nowhere.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// A token as its store, variable or file gives it, without the
+    /// space around it. An empty one is refused.
+    pub fn new(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+
+        if text.is_empty() {
+            return Err("the tunnel's token is empty".to_owned());
+        }
+
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Token(*****)")
+    }
+}
+
+/// Where a named tunnel's token is kept, asked at every start of the
+/// agent: a secret store, a file or a variable, as the tunnel's user
+/// has it. Its error is why there is no token, and never has a value.
+#[derive(Clone)]
+pub struct TokenSource(Arc<TokenFn>);
+
+/// What a `TokenSource` asks.
+type TokenFn = dyn Fn() -> futures::future::BoxFuture<'static, Result<Token, String>> + Send + Sync;
+
+impl TokenSource {
+    /// A source that asks `resolve` each time.
+    pub fn new<Asked, Answer>(resolve: Asked) -> Self
+    where
+        Asked: Fn() -> Answer + Send + Sync + 'static,
+        Answer: Future<Output = Result<Token, String>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(resolve())))
+    }
+
+    /// A source that gives the same token each time.
+    pub fn fixed(token: Token) -> Self {
+        Self::new(move || std::future::ready(Ok(token.clone())))
+    }
+
+    /// The token as it is now.
+    pub async fn resolve(&self) -> Result<Token, String> {
+        (self.0)().await
+    }
+}
+
+impl std::fmt::Debug for TokenSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TokenSource(*****)")
+    }
+}
+
+/// What the tunnel is and where it carries requests to.
+#[derive(Debug, Clone)]
 pub enum Origin {
     /// A quick tunnel: a random public name for as long as the agent
     /// runs, with no account, to the HTTP address `url`.
@@ -75,6 +149,37 @@ pub enum Origin {
         /// The address the agent sends requests to, as `http://IP:PORT`.
         url: String,
     },
+    /// A named tunnel, by its token (section 13.18). Its hostnames and
+    /// the service each is sent to are set at Cloudflare, so the agent
+    /// is told no origin: `--url` would not replace them. The token is
+    /// asked of its source at every start of the agent.
+    Token(TokenSource),
+}
+
+/// How a tunnel's agent runs under a log relay (ADR 0059), which
+/// outlives a daemon so that the next one takes the agent over.
+#[derive(Clone)]
+pub struct Relay {
+    /// The executable to run `relay run` from: this program.
+    pub executable: PathBuf,
+    /// Where the relay's control socket and its record go.
+    pub dirs: crate::locations::HostDirs,
+    /// What the relay queues and does when full.
+    pub settings: crate::host::RelaySettings,
+    /// What the relay's process title names it for.
+    pub title: String,
+    /// Hears what the relay reports.
+    pub watcher: crate::host::RelayWatcher,
+}
+
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Relay")
+            .field("dirs", &self.dirs)
+            .field("title", &self.title)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a tunnel is started with.
@@ -96,7 +201,39 @@ pub struct Setting {
     /// The agent's whole environment.
     pub env: Vec<(String, String)>,
     /// Takes each line the agent writes, beside the last few kept here.
+    /// An agent under a relay writes its lines to `log` and none here.
     pub sink: Option<Sink>,
+    /// Whom the agent runs as, when not as this process.
+    pub identity: Option<crate::host::Identity>,
+    /// The agent's log relay, with which the agent outlives this
+    /// process; none starts the agent directly.
+    pub relay: Option<Relay>,
+    /// The file the agent's lines go to through its relay; not used
+    /// without one.
+    pub log: PathBuf,
+    /// Quick exits in a row after which the agent is left failed; none
+    /// never gives up.
+    pub give_up_after: Option<u32>,
+    /// Which of a tunnel's agents this is, 0 unless another runs beside
+    /// it: the number its relay's files and its lines' tags have, so
+    /// that an agent started to take over from one that still runs, in
+    /// the same directories, is given another.
+    pub slot: u32,
+}
+
+/// A tunnel as recorded for the next daemon (section 13.18): its
+/// agent's process, and the address of the agent's metrics server,
+/// which was chosen when the agent started. It holds nothing of the
+/// agent's environment.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Record {
+    /// The address of the agent's metrics server.
+    pub metrics: SocketAddr,
+    /// How often the agent was started again after an exit.
+    #[serde(default)]
+    pub restarts: u64,
+    /// The agent's process, as its supervisor records it.
+    pub agent: crate::supervisor::Record,
 }
 
 /// Where a tunnel stands.
@@ -109,6 +246,10 @@ pub enum State {
     /// The agent exited or lost its connection after the tunnel was up,
     /// and the tunnel is coming back.
     Restarting,
+    /// The agent kept exiting and is no longer started, or could not be
+    /// started after an exit, its token no longer to be had above all,
+    /// and is tried again.
+    Failed,
 }
 
 impl State {
@@ -118,6 +259,7 @@ impl State {
             Self::Starting => "starting",
             Self::Up => "up",
             Self::Restarting => "restarting",
+            Self::Failed => "failed",
         }
     }
 }
@@ -156,16 +298,35 @@ pub struct Status {
     pub pid: Option<u32>,
     /// How often the agent was started again after an exit.
     pub restarts: u64,
+    /// Why the agent could not be started again after an exit, until a
+    /// start succeeds.
+    pub failure: Option<String>,
 }
 
 /// Why a tunnel could not be started, with the agent's last lines.
-#[derive(Debug, thiserror::Error)]
-#[error("{reason}{}", last_lines(.lines))]
+#[derive(Debug)]
 pub struct StartError {
     /// What went wrong.
     pub reason: String,
     /// The last lines the agent wrote.
     pub lines: Vec<String>,
+    /// Whether the token could not be had, so that no agent was run and
+    /// there are no lines of one to speak of.
+    pub no_token: bool,
+}
+
+impl std::error::Error for StartError {}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.reason)?;
+
+        if self.no_token {
+            return Ok(());
+        }
+
+        formatter.write_str(&last_lines(&self.lines))
+    }
 }
 
 /// The agent's last lines as an error shows them.
@@ -252,8 +413,43 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
+/// The configuration file the agent is given: one that holds nothing.
+/// Without `--config`, cloudflared reads `config.yml` from the home
+/// directory's `.cloudflared` and other default places, and an `ingress`
+/// list there replaces `--url` (issue 1335). A file that can hold
+/// nothing fails loudly, and not open, should a cloudflared refuse it.
+const NO_CONFIG: &str = "/dev/null";
+
+/// What cloudflared says of `NO_CONFIG` as it starts, at the level of an
+/// error though it is none. The line is not kept or passed on, so a
+/// start that fails for another reason does not show it as a cause.
+const NO_CONFIG_LINE: &str = "Configuration file /dev/null was empty";
+
+/// An environment without the variables cloudflared reads the flags
+/// that are Muru's from (issue 1335): `TUNNEL_HELLO_WORLD=true` or
+/// `TUNNEL_BASTION=true` inherited from a shell would replace the
+/// origin as the flag would. Variables of other flags stay, as those
+/// flags may be given in `args`.
+pub fn environment(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.into_iter()
+        .filter(|(name, _)| {
+            !muru_config::TUNNEL_FLAGS_OWNED
+                .iter()
+                .any(|owned| owned.variable == Some(name.as_str()))
+        })
+        .collect()
+}
+
 /// The agent's command line: Muru's own arguments, then `args` as given,
-/// so an argument given can add to what Muru set.
+/// so an argument given can add to what Muru set. It cannot replace it:
+/// the flags that are Muru's are `muru_config::TUNNEL_FLAGS_OWNED`, the
+/// one list of them, and `Tunnel::start` refuses `args` that give one,
+/// as the settings' own check does when they are read.
+///
+/// A named tunnel is run with `run`, the last word, after every flag:
+/// `args` holds flags and their values alone, so none of it is taken
+/// for the command. Its token is never here, where every user of the
+/// machine could read it: the agent has it in its environment.
 pub fn command_line(
     program: &Path,
     origin: &Origin,
@@ -269,17 +465,45 @@ pub fn command_line(
         metrics.to_string(),
         "--grace-period".to_owned(),
         format!("{}s", grace.as_secs().max(1)),
+        "--config".to_owned(),
+        NO_CONFIG.to_owned(),
     ];
 
-    match origin {
-        Origin::Quick { url } => {
-            line.push("--url".to_owned());
-            line.push(url.clone());
-        }
+    if let Origin::Quick { url } = origin {
+        line.push("--url".to_owned());
+        line.push(url.clone());
     }
 
     line.extend(args.iter().cloned());
+
+    if let Origin::Token(_) = origin {
+        line.push("run".to_owned());
+    }
+
     line
+}
+
+/// What a start of a named tunnel's agent has over the environment it
+/// was given: its token, as its source has it when the agent is
+/// started. The supervisor sets it over the environment `environment`
+/// took the variables of Muru's flags out of, here and nowhere else, so
+/// that no inherited `TUNNEL_TOKEN` is ever the one used, and it is in
+/// no record. A quick tunnel has nothing to add.
+fn start_environment(origin: &Origin) -> Option<StartEnv> {
+    let Origin::Token(source) = origin else {
+        return None;
+    };
+
+    let source = source.clone();
+
+    Some(StartEnv(Arc::new(move || {
+        let source = source.clone();
+
+        Box::pin(async move {
+            let token = source.resolve().await?;
+            Ok(vec![(TOKEN_VARIABLE.to_owned(), token.0)])
+        })
+    })))
 }
 
 /// A loopback port nothing listens on now, for the agent's metrics
@@ -351,46 +575,43 @@ async fn quick_hostname(metrics: SocketAddr) -> Option<String> {
 /// The agent's last lines.
 type Lines = Arc<Mutex<VecDeque<String>>>;
 
-/// A tunnel: its agent under the supervisor, and what it last said of
-/// itself.
-pub struct Tunnel {
-    supervisor: Supervisor,
-    metrics: SocketAddr,
-    quick: bool,
+/// What a tunnel's supervisor is made from, the same for an agent that
+/// is started and one that is taken over.
+struct Built {
+    program: PathBuf,
+    spec: Spec,
+    policy: RestartPolicy,
+    instance: InstanceSpec,
     lines: Lines,
-    state: State,
-    hostname: Option<String>,
-    /// The hostname the tunnel last had while up, which outlasts a
-    /// restart so that a new one is seen to be new.
-    last_hostname: Option<String>,
-    restarts: u64,
-    asked_at: Instant,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl Tunnel {
-    /// Start the agent. The tunnel is not up yet: `wait_up` waits for
-    /// it. A program that cannot be found or started is an error that
-    /// says so.
-    pub async fn start(setting: Setting) -> Result<Self, StartError> {
-        let failed = |reason: String| StartError {
-            reason,
-            lines: Vec::new(),
-        };
-
+impl Built {
+    /// Find the agent's program and build its command line for the
+    /// metrics address, its environment and how it is supervised.
+    fn of(setting: &Setting, metrics: SocketAddr) -> Result<Self, String> {
         let path = setting
             .env
             .iter()
             .find(|(name, _)| name == "PATH")
             .map(|(_, value)| std::ffi::OsString::from(value));
-        let program =
-            find(setting.command.as_deref(), &setting.cwd, path.as_deref()).map_err(failed)?;
-        let metrics = free_port()
-            .map_err(|error| failed(format!("no loopback port for the tunnel: {error}")))?;
+        let program = find(setting.command.as_deref(), &setting.cwd, path.as_deref())?;
+
+        // The settings were checked when they were read. A caller that
+        // built its arguments another way is held to the same rule
+        // (issue 1333).
+
+        muru_config::check_tunnel_args(&setting.args)
+            .map_err(|error| format!("the tunnel's args: {error}"))?;
 
         let lines: Lines = Arc::default();
         let kept = Arc::clone(&lines);
         let passed_on = setting.sink.clone();
         let sink = Sink(Arc::new(move |index, stderr, line: String| {
+            if line.contains(NO_CONFIG_LINE) {
+                return;
+            }
+
             {
                 let mut kept = kept.lock().expect("tunnel lines poisoned");
                 kept.push_back(line.clone());
@@ -405,22 +626,42 @@ impl Tunnel {
             }
         }));
 
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
         let spec = Spec {
             cwd: setting.cwd.clone(),
-            env: setting.env.clone(),
-            identity: None,
-            log: PathBuf::new(),
-            relay: None,
+            env: environment(setting.env.clone()),
+            identity: setting.identity,
+            log: setting.log.clone(),
+            relay: setting
+                .relay
+                .clone()
+                .map(|relay| crate::supervisor::RelaySpec {
+                    executable: relay.executable,
+                    dirs: relay.dirs,
+                    settings: relay.settings,
+                    release: relay.title,
+                    kind: "tunnel",
+                    watcher: relay.watcher,
+                    dropped: Arc::clone(&dropped),
+                }),
             sink: Some(sink),
             stop_signal: libc::SIGTERM,
             stop_group: false,
             events: EVENTS,
+            start_env: start_environment(&setting.origin),
+            first_index: setting.slot,
         };
 
         // The agent is started again whenever it exits, for as long as
-        // its user lasts: a tunnel that was up is never given up on.
+        // its user lasts, unless its user has it given up on: a tunnel
+        // that was up is otherwise never given up on.
 
-        let policy = RestartPolicy::default();
+        let policy = RestartPolicy {
+            give_up_after: setting.give_up_after,
+            ..RestartPolicy::default()
+        };
+
         let instance = InstanceSpec {
             command: command_line(
                 &program,
@@ -433,26 +674,171 @@ impl Tunnel {
             stale: Vec::new(),
         };
 
-        let supervisor = Supervisor::start(spec, policy, vec![instance], setting.grace)
-            .await
-            .map_err(|error| {
-                failed(format!(
-                    "{} could not be started: {error:#}",
-                    program.display()
-                ))
-            })?;
+        Ok(Self {
+            program,
+            spec,
+            policy,
+            instance,
+            lines,
+            dropped,
+        })
+    }
+}
+
+/// Stop an agent that runs under a relay in `setting`'s directories as
+/// the agent of `slot` and that no tunnel's record names: one a daemon
+/// started to take over from another and did not live to record or to
+/// stop. Gives its pid when there was one.
+pub fn stop_unrecorded(setting: &Setting, slot: u32) -> Option<u32> {
+    let relay = setting.relay.clone()?;
+
+    crate::supervisor::stop_unrecorded(
+        &crate::supervisor::RelaySpec {
+            executable: relay.executable,
+            dirs: relay.dirs,
+            settings: relay.settings,
+            release: relay.title,
+            kind: "tunnel",
+            watcher: relay.watcher,
+            dropped: Arc::default(),
+        },
+        slot,
+    )
+}
+
+/// A tunnel: its agent under the supervisor, and what it last said of
+/// itself.
+pub struct Tunnel {
+    supervisor: Supervisor,
+    metrics: SocketAddr,
+    quick: bool,
+    /// Lines the agent's relay dropped, which nothing here reports.
+    _dropped: Arc<std::sync::atomic::AtomicU64>,
+    lines: Lines,
+    state: State,
+    hostname: Option<String>,
+    /// The hostname the tunnel last had while up, which outlasts a
+    /// restart so that a new one is seen to be new.
+    last_hostname: Option<String>,
+    restarts: u64,
+    /// Why the agent could not be started again, as last said.
+    failure: Option<String>,
+    asked_at: Instant,
+}
+
+impl Tunnel {
+    /// Start the agent. The tunnel is not up yet: `wait_up` waits for
+    /// it, or `check` says when it is. A program that cannot be found
+    /// or started is an error that says so, and so is a named tunnel's
+    /// token that its source does not have.
+    pub async fn start(setting: Setting) -> Result<Self, StartError> {
+        let failed = |reason: String| StartError {
+            reason,
+            lines: Vec::new(),
+            no_token: false,
+        };
+
+        let metrics = free_port()
+            .map_err(|error| failed(format!("no loopback port for the tunnel: {error}")))?;
+        let built = Built::of(&setting, metrics).map_err(failed)?;
+        let program = built.program.clone();
+
+        let supervisor = Supervisor::start(
+            built.spec,
+            built.policy,
+            vec![built.instance],
+            setting.grace,
+        )
+        .await
+        .map_err(|error| match error.downcast::<StartEnvError>() {
+            Ok(StartEnvError(reason)) => StartError {
+                reason,
+                lines: Vec::new(),
+                no_token: true,
+            },
+            Err(error) => failed(format!(
+                "{} could not be started: {error:#}",
+                program.display()
+            )),
+        })?;
 
         Ok(Self {
             supervisor,
             metrics,
             quick: matches!(setting.origin, Origin::Quick { .. }),
-            lines,
+            _dropped: built.dropped,
+            lines: built.lines,
             state: State::Starting,
             hostname: None,
             last_hostname: None,
             restarts: 0,
+            failure: None,
             asked_at: Instant::now(),
         })
+    }
+
+    /// Take over the agent a previous daemon recorded (section 13.18),
+    /// which runs under its relay: an agent that is still there is left
+    /// as it is and asked whether it is ready at its recorded metrics
+    /// address, and one that ended while no daemon looked is started
+    /// again after the wait its exits call for. A tunnel whose agent was
+    /// there is taken as up, as it was under the daemon before, until
+    /// the agent says otherwise.
+    pub fn adopt(setting: Setting, record: &Record) -> Result<Self, StartError> {
+        let failed = |reason: String| StartError {
+            reason,
+            lines: Vec::new(),
+            no_token: false,
+        };
+
+        let built = Built::of(&setting, record.metrics).map_err(failed)?;
+        let supervisor = Supervisor::adopt(
+            built.spec,
+            built.policy,
+            vec![built.instance],
+            &record.agent,
+        )
+        .map_err(|error| failed(format!("the tunnel's agent was not taken over: {error:#}")))?;
+
+        let kept = supervisor
+            .instances()
+            .next()
+            .is_some_and(|instance| instance.state() == InstanceState::Running);
+
+        // An agent that was kept is asked at the first check.
+
+        let asked_at = Instant::now()
+            .checked_sub(RECHECK_INTERVAL)
+            .unwrap_or_else(Instant::now);
+
+        Ok(Self {
+            supervisor,
+            metrics: record.metrics,
+            quick: matches!(setting.origin, Origin::Quick { .. }),
+            _dropped: built.dropped,
+            lines: built.lines,
+            state: if kept { State::Up } else { State::Restarting },
+            hostname: None,
+            last_hostname: None,
+            restarts: record.restarts,
+            failure: None,
+            asked_at,
+        })
+    }
+
+    /// The tunnel as a record for the next daemon.
+    pub fn record(&self) -> Record {
+        Record {
+            metrics: self.metrics,
+            restarts: self.restarts,
+            agent: self.supervisor.record(),
+        }
+    }
+
+    /// What adoption found of the agent; none for a tunnel this process
+    /// started.
+    pub fn adopted(&self) -> Option<&crate::supervisor::Adopted> {
+        self.supervisor.adopted().first()
     }
 
     /// Wait for the tunnel to be up for the first time: the agent ready
@@ -490,6 +876,7 @@ impl Tunnel {
         StartError {
             reason,
             lines: self.last_lines(),
+            no_token: false,
         }
     }
 
@@ -525,41 +912,66 @@ impl Tunnel {
     pub async fn check(&mut self) -> Vec<Event> {
         let mut events = Vec::new();
 
+        let named = format!("instance {} ", self.slot());
+
         for report in self.supervisor.check().await {
+            let said = report
+                .message
+                .strip_prefix(&named)
+                .unwrap_or(&report.message);
+
             match report.change {
                 Change::Exited(_) => {
                     self.state = State::Restarting;
                     self.hostname = None;
                 }
-                Change::Started { again: true } => self.restarts += 1,
-                Change::Started { again: false } | Change::None => {}
+                Change::Started { again } => {
+                    self.restarts += u64::from(again);
+                    self.failure = None;
+
+                    if self.state == State::Failed {
+                        self.state = State::Restarting;
+                    }
+                }
+
+                // A start that failed, the token no longer to be had
+                // above all: the tunnel says so until one succeeds.
+                Change::None if report.kind == EVENTS.failed => {
+                    self.state = State::Failed;
+                    self.hostname = None;
+                    self.failure = Some(said.to_owned());
+                }
+                Change::None => {}
             }
 
             events.push(Event {
                 kind: report.kind,
                 level: report.level,
-                message: format!(
-                    "the tunnel's agent {}",
-                    report
-                        .message
-                        .strip_prefix("instance 0 ")
-                        .unwrap_or(&report.message)
-                ),
+                message: format!("the tunnel's agent {said}"),
                 up: None,
             });
         }
 
-        let running = self
+        let agent = self
             .supervisor
             .instances()
             .next()
-            .is_some_and(|instance| instance.state() == InstanceState::Running);
+            .map(crate::supervisor::Instance::state);
+        let running = agent == Some(InstanceState::Running);
+
+        // An agent that kept exiting and was given up on is not started
+        // again, and its tunnel says so.
+
+        if agent == Some(InstanceState::Failed) {
+            self.state = State::Failed;
+            self.hostname = None;
+        }
 
         // A tunnel that is up is asked less often than one coming up.
 
         let every = match self.state {
             State::Up => RECHECK_INTERVAL,
-            State::Starting | State::Restarting => POLL_INTERVAL,
+            State::Starting | State::Restarting | State::Failed => POLL_INTERVAL,
         };
 
         if !running || self.asked_at.elapsed() < every {
@@ -590,7 +1002,7 @@ impl Tunnel {
                     up: None,
                 });
             }
-            (State::Starting | State::Restarting, None) => {}
+            (State::Starting | State::Restarting | State::Failed, None) => {}
         }
 
         events
@@ -607,7 +1019,17 @@ impl Tunnel {
                 .next()
                 .and_then(|instance| instance.pid()),
             restarts: self.restarts,
+            failure: self.failure.clone(),
         }
+    }
+
+    /// Which of the tunnel's agents this is: the slot it was started
+    /// with, or the one its record gave.
+    pub fn slot(&self) -> u32 {
+        self.supervisor
+            .instances()
+            .next()
+            .map_or(0, crate::supervisor::Instance::index)
     }
 
     /// The last lines the agent wrote, the oldest first.
@@ -620,15 +1042,36 @@ impl Tunnel {
             .collect()
     }
 
+    /// Have the agent's relay open its log again by name, after the
+    /// file was renamed.
+    pub fn reopen_log(&self) -> Vec<tokio::sync::watch::Receiver<u64>> {
+        self.supervisor.reopen()
+    }
+
     /// The address of the agent's metrics server.
     pub fn metrics(&self) -> SocketAddr {
         self.metrics
     }
 
-    /// Stop the agent, which is killed when it is still there at
-    /// `kill_at`.
+    /// Stop the agent and wait for it to exit: it is asked to with
+    /// SIGTERM, on which it unregisters its connections at once,
+    /// finishes its requests in flight and exits when they are done. It
+    /// is killed when it is still there at `kill_at`.
     pub async fn stop(self, kill_at: Instant) {
         self.supervisor.stop_until(kill_at).await;
+    }
+
+    /// Kill the agent without waiting for it to go: for one started to
+    /// take over from another that its user can no longer wait for.
+    pub fn kill(self) {
+        self.supervisor.kill_all();
+    }
+
+    /// Leave the agent running under its relay and forget it, for a
+    /// daemon that detaches: its record, taken before, is what the next
+    /// daemon takes it over by.
+    pub fn release(self) {
+        self.supervisor.release();
     }
 }
 
@@ -658,11 +1101,403 @@ mod tests {
                 "127.0.0.1:4002",
                 "--grace-period",
                 "8s",
+                "--config",
+                "/dev/null",
                 "--url",
                 "http://127.0.0.1:4001",
                 "--protocol",
                 "http2",
             ]
+        );
+    }
+
+    // Section 13.18: a named tunnel is run by its token, which is in the
+    // agent's environment and never on its command line.
+
+    #[tokio::test]
+    async fn a_named_tunnel_is_run_with_no_origin_and_its_token_in_the_environment() {
+        let origin = Origin::Token(TokenSource::fixed(Token::new(" eyJhIjoiYSJ9\n").unwrap()));
+        let line = command_line(
+            Path::new("/opt/bin/cloudflared"),
+            &origin,
+            "127.0.0.1:4002".parse().unwrap(),
+            Duration::from_secs(30),
+            &["--protocol".to_owned(), "http2".to_owned()],
+        );
+
+        assert_eq!(
+            line,
+            [
+                "/opt/bin/cloudflared",
+                "tunnel",
+                "--no-autoupdate",
+                "--metrics",
+                "127.0.0.1:4002",
+                "--grace-period",
+                "30s",
+                "--config",
+                "/dev/null",
+                "--protocol",
+                "http2",
+                "run",
+            ]
+        );
+
+        // A token a shell held is not the agent's: the variables of
+        // Muru's flags are taken out of what the agent is given, and the
+        // token its source has is what a start sets over the rest.
+
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let inherited = vec![
+            pair("PATH", "/usr/bin"),
+            pair("TUNNEL_TOKEN", "another"),
+            pair("TUNNEL_URL", "http://127.0.0.1:9"),
+            pair("TUNNEL_LOGLEVEL", "debug"),
+        ];
+
+        assert_eq!(
+            environment(inherited),
+            [pair("PATH", "/usr/bin"), pair("TUNNEL_LOGLEVEL", "debug")]
+        );
+
+        let at_start = start_environment(&origin).unwrap();
+        assert_eq!(
+            (at_start.0)().await,
+            Ok(vec![pair("TUNNEL_TOKEN", "eyJhIjoiYSJ9")])
+        );
+
+        let quick = Origin::Quick {
+            url: "http://127.0.0.1:4001".to_owned(),
+        };
+        assert!(start_environment(&quick).is_none());
+
+        // The token is shown nowhere, and an empty one is no token.
+
+        assert_eq!(format!("{origin:?}"), "Token(TokenSource(*****))");
+        assert!(Token::new(" \n").is_err());
+    }
+
+    /// A stand-in agent that runs until it is told to stop, whatever
+    /// its arguments.
+    fn sleeper(directory: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let program = directory.join("agent");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    }
+
+    // Section 13.18: a tunnel's record is what the next daemon takes its
+    // agent over by, and holds nothing of the agent's environment.
+
+    #[tokio::test]
+    async fn a_tunnel_s_agent_is_taken_over_by_its_record() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let setting = Setting {
+            command: Some(sleeper(directory.path())),
+            args: Vec::new(),
+            origin: Origin::Token(TokenSource::fixed(Token::new("a-secret-token").unwrap())),
+            grace: Duration::from_secs(2),
+            cwd: directory.path().to_path_buf(),
+            env: Vec::new(),
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: None,
+            slot: 0,
+        };
+
+        let first = Tunnel::start(setting.clone()).await.unwrap();
+        let pid = first.status().pid.unwrap();
+        assert_eq!(first.status().state, State::Starting);
+        assert!(first.adopted().is_none());
+
+        let record = first.record();
+        let written = toml::to_string(&record).unwrap();
+        assert!(written.contains(&format!("metrics = \"{}\"", first.metrics())));
+        assert!(!written.contains("a-secret-token") && !written.contains("TUNNEL_TOKEN"));
+
+        // A daemon that detaches leaves the agent running, and the next
+        // one has the same process and metrics address, taken as up.
+
+        first.release();
+        let record: Record = toml::from_str(&written).unwrap();
+        let second = Tunnel::adopt(setting, &record).unwrap();
+
+        assert_eq!(second.status().pid, Some(pid));
+        assert_eq!(second.status().state, State::Up);
+        assert_eq!(second.metrics(), record.metrics);
+        assert_eq!(
+            second.adopted(),
+            Some(&crate::supervisor::Adopted::Kept(pid))
+        );
+
+        second.stop(Instant::now() + Duration::from_secs(5)).await;
+
+        // An agent that was taken over is gone to its supervisor once
+        // nothing can be read of it, which on macOS is a moment before
+        // this process, whose child it still is, can reap it (issue
+        // 1343).
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while crate::host::alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(!crate::host::alive(pid));
+    }
+
+    // Issue 1340: an agent started beside another has a slot of its
+    // own, which its record carries to the daemon that takes it over.
+
+    #[tokio::test]
+    async fn an_agent_s_slot_is_in_its_record_and_kept_when_it_is_taken_over() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let setting = |slot: u32| Setting {
+            command: Some(sleeper(directory.path())),
+            args: Vec::new(),
+            origin: Origin::Token(TokenSource::fixed(Token::new("a-secret-token").unwrap())),
+            grace: Duration::from_secs(2),
+            cwd: directory.path().to_path_buf(),
+            env: Vec::new(),
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: None,
+            slot,
+        };
+
+        let first = Tunnel::start(setting(1)).await.unwrap();
+        assert_eq!(first.slot(), 1);
+
+        let record = first.record();
+        assert_eq!(record.agent.instances[0].index, 1);
+        first.release();
+
+        // The daemon that takes it over asks for no slot: the record's
+        // is the agent's.
+
+        let second = Tunnel::adopt(setting(0), &record).unwrap();
+        assert_eq!(second.slot(), 1);
+        second.stop(Instant::now() + Duration::from_secs(5)).await;
+    }
+
+    // Issue 1340: the token is asked of its source at every start of
+    // the agent, so one started again after an exit has the token as it
+    // is then, and a start with no token to be had fails and is tried
+    // again.
+
+    #[tokio::test]
+    async fn an_agent_started_again_has_the_token_as_its_source_has_it_then() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let kept = directory.path().join("token");
+        let given = directory.path().join("given");
+        let program = directory.path().join("agent");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$TUNNEL_TOKEN\" >> {}\nexec sleep 60\n",
+                given.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let source = {
+            let kept = kept.clone();
+
+            TokenSource::new(move || {
+                let read = std::fs::read_to_string(&kept)
+                    .map_err(|_| "the token is not in its store".to_owned())
+                    .and_then(|text| Token::new(&text));
+                std::future::ready(read)
+            })
+        };
+
+        let setting = Setting {
+            command: Some(program.display().to_string()),
+            args: Vec::new(),
+            origin: Origin::Token(source),
+            grace: Duration::from_secs(2),
+            cwd: directory.path().to_path_buf(),
+            env: vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (TOKEN_VARIABLE.to_owned(), "inherited".to_owned()),
+            ],
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: None,
+            slot: 0,
+        };
+
+        // With no token to be had nothing is run, and the error is the
+        // source's own.
+
+        let refused = match Tunnel::start(setting.clone()).await {
+            Ok(_) => panic!("the tunnel started"),
+            Err(error) => error,
+        };
+
+        assert_eq!(refused.to_string(), "the token is not in its store");
+        assert!(!given.exists());
+
+        let tokens = || {
+            std::fs::read_to_string(&given)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        std::fs::write(&kept, "first\n").unwrap();
+        let mut tunnel = Tunnel::start(setting).await.unwrap();
+        let first = tunnel.status().pid.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        while tokens().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(tokens(), ["first"]);
+
+        // The token is no longer in its store when the agent exits: the
+        // agent is not started again without one, which the tunnel says.
+
+        std::fs::remove_file(&kept).unwrap();
+        crate::host::signal_process(first, libc::SIGKILL);
+
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        while tunnel.status().failure.is_none() && Instant::now() < deadline {
+            events.extend(tunnel.check().await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let status = tunnel.status();
+        assert_eq!((status.state, status.pid), (State::Failed, None));
+        assert!(
+            status.failure.as_deref().is_some_and(|failure| failure
+                .starts_with("could not be started: the token is not in its store; ")),
+            "{status:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.kind == "tunnel.failed"
+                && event.message.starts_with(
+                    "the tunnel's agent could not be started: the token is not in its store"
+                )),
+            "{events:?}"
+        );
+
+        // Once the store has a token again the next try starts the
+        // agent, with that token and not the one it had before.
+
+        std::fs::write(&kept, "second\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        while tunnel.status().pid.is_none() && Instant::now() < deadline {
+            tunnel.check().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let status = tunnel.status();
+        assert!(status.pid.is_some_and(|pid| pid != first), "{status:?}");
+        assert_eq!((status.state, status.failure), (State::Restarting, None));
+        assert_eq!(status.restarts, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        while tokens().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert_eq!(tokens(), ["first", "second"]);
+
+        // Nothing of either token is in the record.
+
+        let written = toml::to_string(&tunnel.record()).unwrap();
+        assert!(!written.contains("first") && !written.contains("second"));
+
+        tunnel.stop(Instant::now() + Duration::from_secs(5)).await;
+    }
+
+    // Issue 1335: a variable that would set a flag of Muru's is not the
+    // agent's, and one of a flag args may give is.
+
+    #[test]
+    fn the_agent_s_environment_has_no_variable_of_a_flag_that_is_muru_s() {
+        let pair = |name: &str| (name.to_owned(), "x".to_owned());
+        let kept = [
+            "PATH",
+            "HOME",
+            "TUNNEL_LOGLEVEL",
+            "TUNNEL_REGION",
+            "MURU_TUNNEL_URL",
+        ];
+        let removed = [
+            "NO_AUTOUPDATE",
+            "TUNNEL_METRICS",
+            "TUNNEL_GRACE_PERIOD",
+            "TUNNEL_URL",
+            "TUNNEL_UNIX_SOCKET",
+            "TUNNEL_HELLO_WORLD",
+            "TUNNEL_BASTION",
+            "TUNNEL_NAME",
+            "TUNNEL_TOKEN",
+            "TUNNEL_TOKEN_FILE",
+            "TUNNEL_CRED_FILE",
+            "TUNNEL_CRED_CONTENTS",
+        ];
+
+        let env = kept.iter().chain(&removed).map(|name| pair(name)).collect();
+
+        assert_eq!(
+            environment(env),
+            kept.iter().map(|name| pair(name)).collect::<Vec<_>>()
+        );
+    }
+
+    // Issue 1333: a caller's arguments are checked as the settings' are,
+    // before anything is started.
+
+    #[tokio::test]
+    async fn a_tunnel_does_not_start_with_an_argument_that_is_muru_s() {
+        let setting = |args: &[&str]| Setting {
+            command: Some("/bin/sh".to_owned()),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            origin: Origin::Quick {
+                url: "http://127.0.0.1:4001".to_owned(),
+            },
+            grace: Duration::from_secs(1),
+            cwd: PathBuf::from("/"),
+            env: Vec::new(),
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: None,
+            slot: 0,
+        };
+
+        let refused = match Tunnel::start(setting(&["--url=http://127.0.0.1:8000"])).await {
+            Ok(_) => panic!("the tunnel started"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            refused.reason,
+            "the tunnel's args: \"--url=http://127.0.0.1:8000\" sets --url, which is Muru's \
+             to set"
         );
     }
 
@@ -773,6 +1608,7 @@ mod tests {
         let error = StartError {
             reason: "the tunnel was not ready within 30 seconds".to_owned(),
             lines: vec!["ERR one".to_owned(), "ERR two".to_owned()],
+            no_token: false,
         };
 
         assert_eq!(
@@ -782,10 +1618,23 @@ mod tests {
         assert!(
             StartError {
                 reason: "x".to_owned(),
-                lines: Vec::new()
+                lines: Vec::new(),
+                no_token: false,
             }
             .to_string()
             .ends_with("; it wrote nothing")
+        );
+
+        // A token that could not be had ran no agent to write anything.
+
+        assert_eq!(
+            StartError {
+                reason: "secret node/token: not found".to_owned(),
+                lines: Vec::new(),
+                no_token: true,
+            }
+            .to_string(),
+            "secret node/token: not found"
         );
     }
 
@@ -802,6 +1651,7 @@ mod tests {
         let error = StartError {
             reason: "the tunnel's agent exited".to_owned(),
             lines: refused.clone(),
+            no_token: false,
         };
 
         assert!(

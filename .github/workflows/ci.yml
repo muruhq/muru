@@ -83,7 +83,12 @@ jobs:
           # an extension built for 3.15 and import nothing.
           key: ${{ matrix.python }}
       - run: uv python install ${{ matrix.python }}
-      - run: echo "PYO3_PYTHON=$(uv python find ${{ matrix.python }})" >> "$GITHUB_ENV"
+      # uv finds the interpreter by a path without its patch release, which
+      # stays the same when a new release replaces the old. pyo3 configures
+      # itself again only when PYO3_PYTHON changes, so it is given the
+      # resolved path, or a restored cache links against a libpython that
+      # is gone (issue 1345).
+      - run: echo "PYO3_PYTHON=$(realpath "$(uv python find ${{ matrix.python }})")" >> "$GITHUB_ENV"
       - run: cargo clippy -p muru-py --all-targets -- -D warnings
       # The tests link against the interpreter's libpython, outside the
       # target directory, so the loader is told where it is.

@@ -746,6 +746,8 @@ impl Setting {
             stop_signal: signal_number(self.table.stop_signal.as_deref().unwrap_or("TERM")),
             stop_group: self.table.stop_group.unwrap_or(false),
             events: EVENTS,
+            start_env: None,
+            first_index: 0,
         }
     }
 

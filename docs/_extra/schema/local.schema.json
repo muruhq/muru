@@ -89,7 +89,7 @@
           "type": "string"
         },
         "addresses": {
-          "description": "Client addresses and networks, such as 203.0.113.0/24.",
+          "description": "Client addresses and networks, such as 203.0.113.0/24, or the words loopback, private and unix: unix is the clients that are the peers of Unix socket listeners, which no address covers.",
           "items": {
             "type": "string"
           },
@@ -442,7 +442,7 @@
           "description": "Who may use the tunnel's address: `link`, those who entered by an entry link, or `open`, anyone."
         },
         "args": {
-          "description": "Arguments passed to the agent as given, after Muru's own.",
+          "description": "Further arguments for the agent, passed after Muru's own, such as `[\"--protocol\", \"http2\"]`. Each is a flag or the value of the flag before it. A flag Muru sets itself or keeps unset is refused: where the tunnel sends requests, its configuration file, its identity, its metrics address, its grace period and its updates are Muru's.",
           "items": {
             "type": "string"
           },

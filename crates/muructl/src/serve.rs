@@ -66,9 +66,21 @@ pub struct ServeArgs {
     #[command(flatten)]
     pub label: crate::instances::LabelArgs,
 
-    /// Where the application is served (default 0.0.0.0:8080).
+    /// Where the application is served, as IP:PORT, or as unix:/PATH for
+    /// a Unix socket a proxy in the same pod connects to, in a volume
+    /// both containers mount (default 0.0.0.0:8080).
     #[arg(long, value_name = "ADDRESS")]
     listen: Option<String>,
+
+    /// The mode of the Unix socket --listen names, in octal (default
+    /// 0660).
+    #[arg(long, value_name = "MODE")]
+    listen_mode: Option<String>,
+
+    /// The group of the Unix socket --listen names, as a name or a
+    /// number (default: the group of the socket's directory).
+    #[arg(long, value_name = "GROUP")]
+    listen_group: Option<String>,
 
     /// Where the probes and metrics are served, or off (default
     /// 0.0.0.0:9090).
@@ -337,6 +349,69 @@ pub struct ServeArgs {
     print_config: bool,
 }
 
+/// The address the run's own edge is told to bind when the application
+/// is served on a Unix socket instead: nothing binds it, since the edge
+/// is then given the socket.
+const UNUSED_BIND: SocketAddr = muru_edge::UNIX_ADDRESS;
+
+/// Where the application is served (section 13.9): a TCP address, or a
+/// Unix socket with the group and mode its file is given. The socket's
+/// path is absolute, in a volume the operator mounts in both containers:
+/// a sidecar reaches only what it mounts, and a bare name would be a
+/// socket in the run directory, among serve's own sockets and files.
+/// Serve runs as an arbitrary user and has no service user, so there is
+/// no owner to name, and the group is the directory's unless one is
+/// given, which with a volume's `fsGroup` both containers share.
+fn listener(
+    layered: &Layered,
+) -> anyhow::Result<(SocketAddr, Option<muru_controller::listen::SocketFile>)> {
+    use muru_config::listen::Written;
+
+    let written = layered.text("listen").unwrap_or(DEFAULT_LISTEN);
+    let (mode, group) = (layered.text("listen_mode"), layered.text("listen_group"));
+
+    let path = match Written::parse(written) {
+        Ok(Written::Tcp(address)) => {
+            if let Some((key, _)) = [("mode", mode), ("group", group)]
+                .iter()
+                .find(|(_, value)| value.is_some())
+            {
+                anyhow::bail!(
+                    "--listen-{key} is for a Unix socket, --listen unix:/PATH, and --listen \
+                     {written} is a TCP address"
+                );
+            }
+
+            return Ok((address, None));
+        }
+        Ok(Written::Path(path)) => path,
+        Ok(Written::Name(name)) => anyhow::bail!(
+            "--listen unix:{name} names no directory: give the socket's absolute path, in a \
+             volume the proxy's container mounts too, such as unix:/shared/{name}"
+        ),
+        Err(error) => anyhow::bail!("--listen {written} {error}"),
+    };
+
+    muru_config::listen::check_path_length(&path)
+        .map_err(|error| anyhow::anyhow!("--listen {written}: {error}"))?;
+
+    let mode = match mode {
+        Some(mode) => muru_config::listen::parse_mode(mode)
+            .map_err(|error| anyhow::anyhow!("--listen-mode {error}"))?,
+        None => muru_config::listen::DEFAULT_MODE,
+    };
+
+    let file = muru_controller::listen::SocketFile {
+        path,
+        owner: None,
+        group: group.map(str::to_owned),
+        mode,
+        group_of_directory: true,
+    };
+
+    Ok((UNUSED_BIND, Some(file)))
+}
+
 /// How a setting is given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -353,6 +428,8 @@ enum Kind {
 const KEYS: &[(&str, Kind)] = &[
     ("entrypoint", Kind::Text),
     ("listen", Kind::Text),
+    ("listen_mode", Kind::Text),
+    ("listen_group", Kind::Text),
     ("admin_listen", Kind::Text),
     ("admin_status", Kind::Flag),
     ("min_ready", Kind::Text),
@@ -593,6 +670,8 @@ fn from_flags(args: &ServeArgs) -> BTreeMap<&'static str, Value> {
 
     text("entrypoint", &args.app);
     text("listen", &args.listen);
+    text("listen_mode", &args.listen_mode);
+    text("listen_group", &args.listen_group);
     text("admin_listen", &args.admin_listen);
     text("min_ready", &args.min_ready);
     text("interface", &args.interface);
@@ -758,6 +837,9 @@ fn from_table(table: &muru_config::ServeSettings) -> BTreeMap<&'static str, Valu
 pub struct Mode {
     /// Where the probes and metrics are served, or nowhere.
     pub admin_listen: Option<SocketAddr>,
+    /// The Unix socket the application is served on, when `listen` names
+    /// one and not a TCP address (section 13.9).
+    pub listen_socket: Option<muru_controller::listen::SocketFile>,
     /// Whether `/status` is served.
     pub admin_status: bool,
     /// Workers ready in every group for `/readyz`.
@@ -783,6 +865,10 @@ pub struct Mode {
     /// options, the variables, the file a flag or the variable names,
     /// then muru.serve.toml.
     pub secrets: crate::secret_bindings::Bindings,
+    /// The named tunnel the uppermost serve file with a
+    /// `[serve.tunnel]` table asks for (section 13.18); none without
+    /// one.
+    pub tunnel: Option<crate::serve_tunnel::Planned>,
     /// What the serve files set in place of the project's settings,
     /// when one is read.
     pub overlay: Option<Overlay>,
@@ -1501,17 +1587,12 @@ fn prepare(
         _ => layered.text("entrypoint").map(str::to_owned),
     };
 
-    let listen: SocketAddr = layered
-        .text("listen")
-        .unwrap_or(DEFAULT_LISTEN)
-        .parse()
-        .with_context(|| "--listen takes IP:PORT")?;
+    let (listen, listen_socket) = listener(&layered)?;
 
     let admin_listen = match layered.text("admin_listen").unwrap_or(DEFAULT_ADMIN_LISTEN) {
         "off" => None,
         address => Some(
-            address
-                .parse::<SocketAddr>()
+            muru_config::listen::tcp(address)
                 .with_context(|| "--admin-listen takes IP:PORT or off")?,
         ),
     };
@@ -1597,6 +1678,7 @@ fn prepare(
 
     let mode = Mode {
         admin_listen,
+        listen_socket,
         admin_status: layered.flag("admin_status"),
         min_ready,
         run_dir: run_dir.clone(),
@@ -1633,6 +1715,7 @@ fn prepare(
         statics: layered.statics.clone(),
         classes: class_levels(&project, &files),
         secrets: secret_bindings(&project, &files, &args.secrets)?,
+        tunnel: crate::serve_tunnel::Planned::of(&files, &run_dir)?,
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
         revision: revision(&args.metadata, &read)?,
@@ -2712,6 +2795,73 @@ mod tests {
             panic!("a bad --trusted-proxy was accepted");
         };
         assert!(error.to_string().contains("--trusted-proxy"), "{error}");
+    }
+
+    #[test]
+    fn a_unix_socket_is_listened_on_by_its_absolute_path() {
+        // Section 13.9: the socket is in a volume a sidecar mounts too,
+        // with the directory's group unless one is given.
+
+        let args = parse(&[
+            "app:application",
+            "--listen",
+            "unix:/shared/http.sock",
+            "--trusted-proxy",
+            "unix",
+        ]);
+        let (_, mode, _) = prepare(&args, None, |_| None).expect("prepares");
+        let socket = mode.listen_socket.expect("a socket");
+        assert_eq!(socket.path, PathBuf::from("/shared/http.sock"));
+        assert_eq!(socket.mode, 0o660);
+        assert_eq!((socket.owner, socket.group), (None, None));
+        assert!(socket.group_of_directory);
+
+        let args = parse(&[
+            "app:application",
+            "--listen",
+            "unix:/shared/http.sock",
+            "--listen-mode",
+            "0666",
+            "--listen-group",
+            "101",
+        ]);
+        let (_, mode, _) = prepare(&args, None, |_| None).expect("prepares");
+        let socket = mode.listen_socket.expect("a socket");
+        assert_eq!((socket.mode, socket.group.as_deref()), (0o666, Some("101")));
+
+        // A TCP address has no socket, and the socket's keys are not its.
+
+        let args = parse(&["app:application"]);
+        let (_, mode, _) = prepare(&args, None, |_| None).expect("prepares");
+        assert!(mode.listen_socket.is_none());
+
+        for (argv, said) in [
+            (
+                &["--listen", "unix:http.sock"][..],
+                "give the socket's absolute path",
+            ),
+            (&["--listen", "unix:run/http.sock"][..], "relative path"),
+            (
+                &["--listen-mode", "0660"][..],
+                "--listen-mode is for a Unix socket",
+            ),
+            (
+                &["--listen-group", "www"][..],
+                "--listen-group is for a Unix socket",
+            ),
+            (
+                &["--listen", "unix:/shared/http.sock", "--listen-mode", "rw"][..],
+                "--listen-mode",
+            ),
+        ] {
+            let argv: Vec<&str> = std::iter::once("app:application")
+                .chain(argv.iter().copied())
+                .collect();
+            let Err(error) = prepare(&parse(&argv), None, |_| None) else {
+                panic!("{argv:?} was accepted");
+            };
+            assert!(format!("{error:#}").contains(said), "{error:#}");
+        }
     }
 
     #[test]

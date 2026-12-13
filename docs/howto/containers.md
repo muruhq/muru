@@ -497,7 +497,9 @@ caps     max_body_size 20MB (--max-body-size), queue_timeout 10s (MURU_SERVE_TIM
 | `ENTRYPOINT` or `PATH` | the working directory | a `module:callable`, or the project directory |
 | `--chdir DIR` | | the directory to find the project in |
 | `--config FILE` | | the [serve file](#the-serve-file), read over the project's settings |
-| `--listen ADDRESS` | `0.0.0.0:8080` | where the application is served |
+| `--listen ADDRESS` | `0.0.0.0:8080` | where the application is served: `IP:PORT`, or `unix:/PATH` for [a proxy in the same pod](#a-proxy-in-the-same-pod) |
+| `--listen-group GROUP` | the group of the socket's directory | the group of the Unix socket `--listen` names |
+| `--listen-mode MODE` | `0660` | the mode of the Unix socket `--listen` names, in octal |
 | `--admin-listen ADDRESS` | `0.0.0.0:9090` | where the probes and metrics are served, or `off` |
 | `--admin-status` | off | serve `/status` on the admin port too |
 | `--min-ready N` | 1 | the workers ready in each required [group](#worker-groups-and-mounts) for `/readyz` to pass |
@@ -1347,6 +1349,60 @@ requests or a long shutdown raises both the budget and the platform's
 grace period, with
 `stop_grace_period` in Compose or `terminationGracePeriodSeconds` in
 Kubernetes.
+
+## A proxy in the same pod
+
+A proxy that runs as a second container of the pod, such as nginx
+serving TLS or an authenticating proxy, can reach the application on a
+Unix socket in a volume both containers mount. `--listen` takes
+`unix:` and the socket's absolute path:
+
+```yaml
+spec:
+  securityContext:
+    fsGroup: 2000
+  volumes:
+    - name: shared
+      emptyDir: {}
+  containers:
+    - name: shop
+      image: registry.example.com/shop
+      args: ["--listen", "unix:/shared/http.sock", "--trusted-proxy", "unix"]
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+    - name: proxy
+      image: nginx
+      volumeMounts:
+        - name: shared
+          mountPath: /shared
+```
+
+The proxy sends requests to `unix:/shared/http.sock`; for nginx that is
+`proxy_pass http://unix:/shared/http.sock:;`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--listen unix:/PATH`, `MURU_SERVE_LISTEN`, `listen` | | the socket, at an absolute path in the shared volume; a name without a directory is refused |
+| `--listen-group GROUP`, `MURU_SERVE_LISTEN_GROUP`, `listen_group` | the group of the socket's directory | the socket's group, as a name or a number |
+| `--listen-mode MODE`, `MURU_SERVE_LISTEN_MODE`, `listen_mode` | `0660` | the socket's mode, in octal |
+
+With `fsGroup` the volume's directory has that group and both
+containers' processes are in it, so the socket's default group and mode
+let the proxy connect with nothing more set. `--listen-group` and
+`--listen-mode` are refused with an `IP:PORT` address.
+
+The socket's peers are `unix`, not `loopback`: the proxy's forwarding
+headers are applied with `--trusted-proxy unix`, and without it they are
+removed and the application sees `127.0.0.1` as the client. The proxy's
+connections have a proxy's share of connections and keep-alive timeout
+either way, as [behind a proxy](behind-a-proxy.md#a-proxy-on-a-unix-socket)
+describes.
+
+A socket file left in the volume by a container that restarted is
+replaced when the new one starts, and removed when serve stops. The
+probes and metrics stay on the admin port, `--admin-listen`, which is an
+`IP:PORT` address.
 
 ## Compose
 

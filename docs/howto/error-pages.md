@@ -236,7 +236,7 @@ retry_after = '5m'
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `exempt_paths` | none | path prefixes served as usual |
-| `exempt_addresses` | none | client addresses, or CIDR ranges, served as usual; the client is the one a trusted proxy forwarded, where there is one |
+| `exempt_addresses` | none | client addresses, or CIDR ranges, served as usual, or the words `loopback`, `private` and `unix`; the client is the one a trusted proxy forwarded, where there is one. `unix` is a client that connected on a [Unix socket listener](behind-a-proxy.md#a-proxy-on-a-unix-socket), which no address or other word matches |
 | `bypass_cookie` | none | a `name=value` cookie that lets a client through, for checking the site before turning maintenance off |
 | `retry_after` | `60s` | the `Retry-After` the page carries, in whole seconds, so at least `1s` |
 

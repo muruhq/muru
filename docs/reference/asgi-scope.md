@@ -19,7 +19,7 @@ Muru fills them and what it adds.
 | `root_path` | The prefix a [trusted proxy](../howto/behind-a-proxy.md) stripped, then the part the route strips ([`strip_prefix`](../howto/virtual-hosts.md#an-application-under-a-sub-path)), then the [mount's](../howto/mounts.md) path, decoded as `path` is, which begins with it. Empty when there is none of them |
 | `headers` | A list of `(name, value)` byte pairs, names lower case, in the order received. Hop-by-hop headers never appear. A body sent without `Content-Length` (chunked) reaches the application only where a rule sets [`chunked_body = "stream"`](../howto/request-settings.md#bodies-sent-without-a-length), and then there is no `content-length` pair |
 | `client` | `(address, port)` of the client |
-| `server` | `(address, port)` of the listener |
+| `server` | `(name, port)`: the name of the [virtual host](../howto/virtual-hosts.md) the request matched, or the listener's address when none did, and the listener's port, or the port a [trusted proxy](../howto/behind-a-proxy.md) forwarded. On a Unix socket listener, a [named tunnel's](../howto/named-tunnel.md) included, which has no address or port, the name when no virtual host matched is the request's host without its port (`localhost` when the request names none), and the port when none was forwarded is the default one of the request's scheme: `443` for `https`, `80` for `http` |
 | `state` | A copy, per request, of the dictionary the application filled during lifespan startup |
 | `subprotocols` | On a `websocket` scope: the subprotocols the client offered, in order |
 
@@ -40,7 +40,7 @@ names as the `muru.*` keys of the [WSGI environ](wsgi-environ.md):
 | `site_mode` | Only when the route has a [site mode](../howto/client-classes.md#method-restrictions-and-site-modes), such as `read-only` |
 | `upload_precheck` | `True` on an upload route's precheck, the request's headers sent before its body |
 | `tls` | Over HTTPS only: a dictionary with `version`, `cipher`, `server_name`, `alpn` and `ja4` |
-| `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, while `client` is the client it forwarded |
+| `proxy_addr` | Only when a trusted proxy forwarded the request: the address of the proxy that connected, or for a proxy on a Unix socket listener the listener's name, `unix:` and the socket's path, while `client` is the client it forwarded |
 | `subrequest` | Only on a request the edge made for itself: `"redirect"` for an [internal redirect](../howto/internal-redirects.md), `"error_page"` when the edge asks for an [error page](../howto/error-pages.md), `"auth_check"` for an [authentication sub-request](../howto/auth-subrequests.md); `muru.is_subrequest(scope)` reads it |
 | `rewritten_by` | Only on a client's request that a [rewrite rule](../howto/rewrite-rules.md) sent to this path: `"route"` for a rule of a route, `"project"` for a rule of the release, and `"project"` when a rule of each applied |
 | `original_method`, `original_path`, `original_query`, `original_host` | With `subrequest` or `rewritten_by`: the method, path, query string and host of the request as the client sent it, the path decoded as the scope's `path` is |

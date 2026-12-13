@@ -388,6 +388,49 @@ def test_a_worker_that_exits_badly_while_stopping_is_logged(
     assert "pid 4242" not in logged
 
 
+def test_a_stopping_host_kills_a_stalled_worker_when_its_moment_is_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """Issue 1347: a worker found stalled while being replaced is to be
+    killed a moment later, and a host told to stop in that moment kills
+    it then, not after the shutdown timeout, which a worker that cannot
+    run Python would use up."""
+
+    instance, state, _sent, _asked = replacing_host(tmp_path, monkeypatch)
+    instance.shutdown_timeout = 20.0
+    instance.replace(state, "a request ran too long", "worker.timeout_killed", "hard_timeout")
+    instance.replace(
+        state,
+        "stalled",
+        "worker.gil_stalled",
+        "gil_stall",
+        abandon={"which": "all", "reason": "worker_stalled"},
+    )
+    assert instance.replacing[0].kill_at is not None
+    instance.control_listener = None
+
+    # The worker goes only when it is killed, as one that holds its
+    # interpreter does.
+
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, signum: signals.append((pid, signum)))
+    monkeypatch.setattr(instance, "stop_orphans", lambda: None)
+
+    def waitpid(_pid: int, _flags: int) -> tuple[int, int]:
+        if (state.pid, signal.SIGKILL) in signals and state.pid in instance.workers:
+            return state.pid, int(signal.SIGKILL)
+
+        return 0, 0
+
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    started = time.monotonic()
+    instance.terminate_all()
+
+    assert time.monotonic() - started < host.STALLED_KILL_SECONDS + 2
+    assert signals.count((state.pid, signal.SIGKILL)) == 1
+    assert "worker 0 (pid 4242) did not stop, killing" in capfd.readouterr().err
+
+
 def test_a_timeout_kill_is_reported_at_the_decision_and_not_again_at_the_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

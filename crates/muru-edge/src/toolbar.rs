@@ -545,7 +545,7 @@ fn loopback(host: &str) -> bool {
         || host.to_ascii_lowercase().ends_with(".localhost")
         || host
             .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+            .is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
 /// Why a response gets no toolbar, when it does not.

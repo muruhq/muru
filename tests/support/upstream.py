@@ -7,6 +7,10 @@ that status, `/redirect` asks the edge for an internal redirect,
 `/sendfile` names the file of the request's `X-File` header in an
 `X-Muru-Sendfile` header, and `/auth` decides like an authentication
 handler.
+
+A request whose body ends before its framing says it is whole, as when
+the edge gives up on a request part way through the body, is not
+answered: the server counts it in `abandoned` and closes the connection.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ class Upstream:
         self.healthy = True
         self.requests: list[dict[str, object]] = []
         self.probes = 0
+        self.abandoned = 0
         upstream = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,31 +56,64 @@ class Upstream:
             def do_PUT(self) -> None:
                 self.answer()
 
-            def chunked(self) -> bytes:
-                """The body of a request sent with chunked encoding."""
+            def chunked(self) -> bytes | None:
+                """The body of a request sent with chunked encoding, or
+                None when the stream ended before the last chunk and the
+                blank line after it."""
 
                 body = b""
 
+                # A line with no newline is the end of the stream, which a
+                # chunk of size 0 is not to be taken for.
+
                 while True:
-                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                    line = self.rfile.readline()
+
+                    if not line.endswith(b"\n"):
+                        return None
+
+                    size = int(line.split(b";")[0].strip() or b"0", 16)
 
                     if size == 0:
                         break
 
-                    body += self.rfile.read(size)
-                    self.rfile.readline()
+                    chunk = self.rfile.read(size)
 
-                while self.rfile.readline().strip():
-                    pass
+                    if len(chunk) < size or not self.rfile.readline().endswith(b"\n"):
+                        return None
 
-                return body
+                    body += chunk
+
+                # Trailer fields, up to the blank line that ends the message.
+
+                while True:
+                    line = self.rfile.readline()
+
+                    if not line.endswith(b"\n"):
+                        return None
+
+                    if not line.strip():
+                        return body
 
             def answer(self) -> None:
+                body: bytes | None
+
                 if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
                     body = self.chunked()
                 else:
                     length = int(self.headers.get("Content-Length") or 0)
                     body = self.rfile.read(length) if length else b""
+
+                    if len(body) < length:
+                        body = None
+
+                # A body cut off is a request the client gave up on, and
+                # there is nobody to answer.
+
+                if body is None:
+                    upstream.abandoned += 1
+                    self.close_connection = True
+                    return
 
                 path = self.path.split("?")[0]
                 name = path.rstrip("/").rsplit("/", 1)[-1]

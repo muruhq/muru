@@ -451,6 +451,19 @@ impl Drop for DetourCloser {
     }
 }
 
+/// A tunnel listener as the API gives it.
+fn tunnel_brief(tunnel: &crate::daemon::TunnelBrief) -> pb::TunnelBrief {
+    pb::TunnelBrief {
+        name: tunnel.name.clone(),
+        socket: format!("unix:{}", tunnel.socket.display()),
+        state: tunnel.state.to_owned(),
+        provider: tunnel.provider.to_owned(),
+        pid: tunnel.pid.unwrap_or(0),
+        restarts: tunnel.restarts,
+        detail: tunnel.detail.clone(),
+    }
+}
+
 #[tonic::async_trait]
 impl Admin for Service {
     async fn list_processes(
@@ -550,9 +563,20 @@ impl Admin for Service {
                 .map_err(internal)?
         };
 
+        // Issue 481: the tunnel listeners, each with its agent's state.
+
+        let tunnels = info
+            .tunnels
+            .lock()
+            .expect("tunnels poisoned")
+            .iter()
+            .map(tunnel_brief)
+            .collect();
+
         Ok(Response::new(pb::Status {
             file_systems,
             tunnel: None,
+            tunnels,
             caps,
             services,
             budget_memory,
@@ -570,9 +594,7 @@ impl Admin for Service {
                 .read()
                 .expect("listeners poisoned")
                 .iter()
-                .map(|(address, tls)| {
-                    format!("{}://{address}", if *tls { "https" } else { "http" })
-                })
+                .map(crate::daemon::listener_text)
                 .collect(),
             started_unix_ms: info.started_unix_ms,
             app_count: apps.len() as u32,
@@ -4102,6 +4124,67 @@ impl Admin for Service {
         Ok(Response::new(pb::ListServicesResponse {
             services,
             missing,
+        }))
+    }
+
+    /// Section 13.18: start a tunnel listener's agent again, answered
+    /// when the new agent has taken over and the old one has gone.
+    async fn restart_tunnel(
+        &self,
+        request: Request<pb::RestartTunnelRequest>,
+    ) -> Result<Response<pb::RestartTunnelResponse>, Status> {
+        let request = request.into_inner();
+        let name = request.name;
+        let within = request.timeout_ms.map(Duration::from_millis);
+
+        if name.is_empty() {
+            return Err(Status::invalid_argument(
+                "a tunnel listener's name is needed",
+            ));
+        }
+
+        if within.is_some_and(|within| within.is_zero()) {
+            return Err(Status::invalid_argument(
+                "the time the new agent has to be connected in cannot be nothing",
+            ));
+        }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        self.handle
+            .commands
+            .send(Command::RestartTunnel {
+                name: name.clone(),
+                within,
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?;
+        let restarted = done_rx
+            .await
+            .map_err(|_| Status::unavailable("the daemon is stopping"))?
+            .map_err(|why| match why.starts_with("there is no tunnel listener") {
+                true => Status::not_found(why),
+                false => Status::failed_precondition(why),
+            })?;
+
+        let tunnel = self
+            .handle
+            .info
+            .tunnels
+            .lock()
+            .expect("tunnels poisoned")
+            .iter()
+            .find(|tunnel| tunnel.name == name)
+            .map(tunnel_brief);
+        let millis = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+
+        Ok(Response::new(pb::RestartTunnelResponse {
+            name: restarted.name,
+            pid: restarted.pid,
+            previous_pid: restarted.previous_pid,
+            ready_ms: millis(restarted.ready),
+            stopped_ms: millis(restarted.stopped),
+            tunnel,
         }))
     }
 

@@ -35,9 +35,19 @@ pub const LEAVE: &str = "leave";
 /// The gate cookie.
 pub const COOKIE: &str = "muru_tunnel";
 
-/// What the tunnel's listener is called wherever a listener is named,
-/// in place of its address, which is a loopback port chosen at random.
+/// What a run's tunnel's listener is called wherever a listener is
+/// named, in place of its address, which is a loopback port chosen at
+/// random. A named tunnel's listener is called by its own name,
+/// `cloudflared` when its configuration gives none (section 13.18).
 pub const LISTENER: &str = "tunnel";
+
+/// Whether a listener's name, as a record or a label carries it, is a
+/// tunnel's. Every other listener is named by its address, `IP:PORT` or
+/// `unix:` and a path, each of which has a colon, and a tunnel's name
+/// has none.
+pub fn names(listener: &str) -> bool {
+    !listener.is_empty() && !listener.contains(':')
+}
 
 /// The family of the requests that arrived through the tunnel.
 pub const REQUESTS: &str = "muru_tunnel_requests_total";

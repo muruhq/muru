@@ -13,15 +13,16 @@
 //! the group's workers, else the default group's (section 7.1).
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use http::HeaderMap;
+use muru_common::listen::Address;
 use muru_proto::edge::v1 as pb;
 
 use crate::errors::{Chain, ErrorPolicy, Problem};
 use crate::link::LinkPool;
-use crate::proxy::{Network, Trust};
+use crate::proxy::{Network, Peer, Trust};
 use crate::upstream::Upstream;
 
 /// What the snapshot says about one virtual host.
@@ -106,15 +107,16 @@ impl Maintenance {
     }
 
     /// Whether a request is served as usual: its path is exempt, or the
-    /// client's address is, or it carries the bypass cookie.
-    pub fn exempts(&self, path: &str, peer: IpAddr, headers: &HeaderMap) -> bool {
+    /// client is, by its address or as the peer of a Unix socket
+    /// listener, or it carries the bypass cookie.
+    pub fn exempts(&self, path: &str, client: &Peer, headers: &HeaderMap) -> bool {
         self.exempt_paths
             .iter()
             .any(|prefix| prefix_matches(prefix, path))
             || self
                 .exempt_addresses
                 .iter()
-                .any(|network| network.contains(peer))
+                .any(|network| network.admits(client))
             || self
                 .bypass_cookie
                 .as_ref()
@@ -425,8 +427,10 @@ fn mount_path_of<'a>(path: &'a str, stripped: &str) -> &'a str {
 pub struct Client<'a> {
     /// The request headers.
     pub headers: &'a HeaderMap,
-    /// The client's address, the key of last resort.
-    pub peer: IpAddr,
+    /// The client: its address, the key of last resort, or the peer of
+    /// a Unix socket listener, whose key is the address such a peer is
+    /// given.
+    pub peer: Peer,
     /// Whether the response travels inside TLS, which marks the cookies
     /// the edge issues Secure.
     pub secure: bool,
@@ -886,11 +890,11 @@ fn choose<'a>(
             .get(name.as_str())
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| client.peer.to_string()),
+            .unwrap_or_else(|| client.peer.address().ip().to_string()),
         Key::Cookie(name) => {
-            cookie(client.headers, name).unwrap_or_else(|| client.peer.to_string())
+            cookie(client.headers, name).unwrap_or_else(|| client.peer.address().ip().to_string())
         }
-        Key::Client => client.peer.to_string(),
+        Key::Client => client.peer.address().ip().to_string(),
     };
 
     let bucket = Policy::bucket(&policy.salt, &key);
@@ -1652,10 +1656,10 @@ pub struct Routing {
     local_apps: Vec<String>,
     /// Section 6.13: the listeners that limit cleartext HTTP/2 to some
     /// clients.
-    h2c: HashMap<SocketAddr, crate::proxy::Networks>,
+    h2c: HashMap<Address, crate::proxy::Networks>,
     /// Section 4.7: the listeners with proxy settings of their own, in
     /// place of the node's for their connections.
-    listener_trust: HashMap<SocketAddr, Trust>,
+    listener_trust: HashMap<Address, Trust>,
     /// Whether any host or route has compression settings or header
     /// rules of its own.
     sites_vary: bool,
@@ -2104,10 +2108,10 @@ impl Routing {
         let mut h2c = HashMap::new();
 
         for policy in &snapshot.h2c {
-            let listener: SocketAddr = policy
+            let listener: Address = policy
                 .listener
                 .parse()
-                .map_err(|_| anyhow::anyhow!("h2c: {:?} is not IP:PORT", policy.listener))?;
+                .map_err(|_| anyhow::anyhow!("h2c: {:?} is not a listener", policy.listener))?;
             let networks = crate::proxy::Networks::parse(&policy.allowed)
                 .map_err(|error| anyhow::anyhow!("listener {listener}: h2c: {error}"))?;
             h2c.insert(listener, networks);
@@ -2116,10 +2120,10 @@ impl Routing {
         let mut listener_trust = HashMap::new();
 
         for own in &snapshot.listener_proxies {
-            let listener: SocketAddr = own
+            let listener: Address = own
                 .listener
                 .parse()
-                .map_err(|_| anyhow::anyhow!("proxy: {:?} is not IP:PORT", own.listener))?;
+                .map_err(|_| anyhow::anyhow!("proxy: {:?} is not a listener", own.listener))?;
             let trust = Trust::from_snapshot(&own.proxy.clone().unwrap_or_default())
                 .map_err(|error| anyhow::anyhow!("listener {listener}: proxy: {error}"))?;
             listener_trust.insert(listener, trust);
@@ -2416,7 +2420,7 @@ impl Routing {
     /// The class of a request (section 4.14).
     pub fn classify(
         &self,
-        client: std::net::IpAddr,
+        client: Peer,
         headers: &HeaderMap,
         ja4: Option<&str>,
         verifier: &Arc<crate::classify::Verifier>,
@@ -2471,9 +2475,9 @@ impl Routing {
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
+                .is_ok_and(|address| address.to_canonical().is_loopback());
 
-        if self.local_apps.is_empty() || !listener.ip().is_loopback() || !loopback {
+        if self.local_apps.is_empty() || !listener.ip().to_canonical().is_loopback() || !loopback {
             return None;
         }
 
@@ -2568,13 +2572,13 @@ impl Routing {
     /// Which peers may speak for the client (section 4.7) on the
     /// listener at `local`: the listener's own settings when it has
     /// them, else the node's.
-    pub fn trust_on(&self, local: &SocketAddr) -> &Trust {
+    pub fn trust_on(&self, local: &Address) -> &Trust {
         self.listener_trust.get(local).unwrap_or(&self.trust)
     }
 
     /// Section 6.13: whether a client may speak HTTP/2 in cleartext on
     /// the listener at `local`.
-    pub fn allows_h2c(&self, local: &SocketAddr, peer: &SocketAddr) -> bool {
+    pub fn allows_h2c(&self, local: &Address, peer: &Peer) -> bool {
         self.h2c
             .get(local)
             .is_none_or(|networks| networks.contains(peer))
@@ -2892,7 +2896,7 @@ impl Routing {
             // exemptions let through.
 
             if let Some(maintenance) = &host.maintenance
-                && !maintenance.exempts(path, client.peer, client.headers)
+                && !maintenance.exempts(path, &client.peer, client.headers)
             {
                 return Decision::Maintenance {
                     retry_after: maintenance.retry_after,
@@ -3549,21 +3553,62 @@ mod tests {
     #[test]
     fn a_listener_may_keep_cleartext_http2_to_some_clients() {
         let routing = routing();
-        let limited: SocketAddr = "0.0.0.0:8080".parse().unwrap();
-        let open: SocketAddr = "0.0.0.0:8081".parse().unwrap();
-        let inside: SocketAddr = "10.1.2.3:50000".parse().unwrap();
-        let outside: SocketAddr = "203.0.113.9:50000".parse().unwrap();
+        let limited: Address = "0.0.0.0:8080".parse().unwrap();
+        let open: Address = "0.0.0.0:8081".parse().unwrap();
+        let socket: Address = "unix:/run/muru/l/http.sock".parse().unwrap();
+        let peer = |text: &str| Peer::Tcp(text.parse().unwrap());
+        let inside = peer("10.1.2.3:50000");
+        let outside = peer("203.0.113.9:50000");
         assert!(routing.allows_h2c(&limited, &inside));
-        assert!(routing.allows_h2c(&limited, &"127.0.0.1:1".parse().unwrap()));
+        assert!(routing.allows_h2c(&limited, &peer("127.0.0.1:1")));
         assert!(!routing.allows_h2c(&limited, &outside));
         assert!(routing.allows_h2c(&open, &outside));
+
+        // A Unix socket's peer is no loopback client, and a listener
+        // that says nothing lets every peer.
+
+        assert!(!routing.allows_h2c(&limited, &Peer::Unix));
+        assert!(routing.allows_h2c(&socket, &Peer::Unix));
+    }
+
+    #[test]
+    fn a_maintenance_window_exempts_a_unix_sockets_peer_by_unix_alone() {
+        // Issue 1337: the untrusted peer of a Unix socket listener is no
+        // loopback client to `exempt_addresses`.
+
+        let window = |addresses: &[&str]| {
+            Maintenance::from_message(&pb::Maintenance {
+                on: true,
+                exempt_addresses: addresses.iter().map(|entry| (*entry).to_owned()).collect(),
+                ..Default::default()
+            })
+        };
+        let headers = HeaderMap::new();
+        let loopback = Peer::Tcp("127.0.0.1:0".parse().unwrap());
+
+        let addressed = window(&["127.0.0.1", "127.0.0.0/8", "loopback", "0.0.0.0/0"])
+            .unwrap()
+            .unwrap();
+        assert!(addressed.exempts("/", &loopback, &headers));
+        assert!(!addressed.exempts("/", &Peer::Unix, &headers));
+
+        let socket = window(&["unix"]).unwrap().unwrap();
+        assert!(socket.exempts("/", &Peer::Unix, &headers));
+        assert!(!socket.exempts("/", &loopback, &headers));
+
+        let error = window(&["unix:/run/app.sock"]).unwrap_err();
+        assert!(
+            error.starts_with("maintenance: exempt_addresses: "),
+            "{error}"
+        );
+        assert!(error.contains("write \"unix\", with no colon"), "{error}");
     }
 
     /// A request with these headers, from a fixed client.
     fn client<'a>(headers: &'a HeaderMap, ids: &'a crate::errors::RequestIds) -> Client<'a> {
         Client {
             headers,
-            peer: "10.0.0.1".parse().unwrap(),
+            peer: Peer::Tcp("10.0.0.1:0".parse().unwrap()),
             secure: false,
             ids,
             client_class: "default",

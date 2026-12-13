@@ -292,7 +292,7 @@ mod tests {
             path,
             &Client {
                 headers: &headers,
-                peer: "127.0.0.1".parse().expect("an address"),
+                peer: crate::Peer::Tcp("127.0.0.1:0".parse().expect("an address")),
                 secure: false,
                 ids: &ids,
                 client_class: class,
@@ -316,7 +316,7 @@ mod tests {
         let ids = crate::errors::RequestIds::default();
         let client = Client {
             headers: &headers,
-            peer: "127.0.0.1".parse().expect("an address"),
+            peer: crate::Peer::Tcp("127.0.0.1:0".parse().expect("an address")),
             secure: false,
             ids: &ids,
             client_class: "default",

@@ -175,7 +175,7 @@ This is the initial key list. The generated reference (section 18.3) becomes aut
 | Overlays | overlay.activated, overlay.ended, overlay.skipped, overlay.would_activate, overlay.warming, overlay.promoted, overlay.end_refused |
 | Clients | ratelimit.enforcing, client_class.list_reloaded |
 | Dashboard | dashboard.login_issued |
-| A run's tunnel | tunnel.started, tunnel.exited, tunnel.failed, tunnel.crash_looping, tunnel.stopped, tunnel.killed, tunnel.up, tunnel.down (section 13.17) |
+| A tunnel | tunnel.started, tunnel.exited, tunnel.failed, tunnel.crash_looping, tunnel.gave_up, tunnel.stopped, tunnel.killed, tunnel.up, tunnel.down (section 13.17), and for a named tunnel tunnel.adopted as well, with tunnel.restarted and tunnel.restart_failed for a restart of a daemon's agent by hand, a daemon's under the subject `tunnel NAME` (section 13.18) |
 | Commands | command.started, command.finished, command.failed |
 | Detours | detour.opened, detour.traffic, detour.closed |
 | Debugging | request.soft_timeout, request.past_deadline, debug.profile, debug.trace, debug.memory, debug.exec, debug.bundle, debug.breakpoint, debug.breakpoint_expired, debug.attached, debug.detached |

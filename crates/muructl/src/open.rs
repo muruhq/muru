@@ -144,7 +144,7 @@ pub fn record_choices(record: &Record) -> Vec<Choice> {
         let Some(bound) = listener
             .bound
             .as_deref()
-            .and_then(|bound| bound.parse::<SocketAddr>().ok())
+            .and_then(|bound| muru_config::listen::tcp(bound).ok())
         else {
             continue;
         };
@@ -279,7 +279,7 @@ pub fn reachable(
     let mut left = Vec::new();
 
     for choice in choices {
-        let why = match choice.bound.parse::<SocketAddr>() {
+        let why = match muru_config::listen::tcp(&choice.bound) {
             Ok(bound) if !any_name => elsewhere(&choice.name, bound, resolve),
             _ => None,
         };

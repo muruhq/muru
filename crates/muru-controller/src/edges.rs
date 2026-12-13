@@ -16,18 +16,41 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use hyper_util::rt::TokioIo;
+use muru_config::listen::Address;
 use muru_proto::edge::v1 as pb;
 use muru_proto::edge::v1::edge_control_client::EdgeControlClient;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tonic::transport::{Channel, Endpoint, Uri};
 
-/// A listener the daemon bound for the edge.
+/// A listener the daemon bound for the edge: a TCP one or a Unix
+/// socket (section 4.2).
 pub struct Listener {
     /// The bound, listening socket.
-    pub socket: std::net::TcpListener,
+    pub socket: muru_edge::Socket,
     /// Whether the edge terminates TLS on it.
     pub tls: bool,
+    /// The name of the tunnel whose listener it is (section 13.18).
+    pub tunnel: Option<String>,
+}
+
+/// A listener an edge left running was given, as its record has it:
+/// what the descriptors it hands back are matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// What names the listener.
+    pub address: Address,
+    /// Whether it carries TLS.
+    pub tls: bool,
+    /// The name of the tunnel whose listener it is.
+    pub tunnel: Option<String>,
+}
+
+impl Listener {
+    /// What names the listener: its address, or `unix:` and its path.
+    pub fn address(&self) -> Option<Address> {
+        self.socket.address().ok()
+    }
 }
 
 /// How an edge is started.
@@ -121,8 +144,12 @@ impl EdgeProcess {
 
     /// Take over an edge a previous daemon started: it must answer on its
     /// control socket and hand its listeners back, so this daemon can
-    /// respawn it later. `tls` says which of them carry TLS, in order.
-    /// Its snapshot is replaced by the caller.
+    /// respawn it later. `known` is the listeners the edge was given,
+    /// each with whether it carries TLS and whether it is a tunnel's:
+    /// what comes back is descriptors alone, each told apart by the
+    /// address it is bound to, so the order they come in and a mix of
+    /// TCP and Unix sockets are never misread (section 13.4). Its
+    /// snapshot is replaced by the caller.
     #[allow(clippy::too_many_arguments)] // one call site, every argument a distinct location
     pub async fn adopt(
         pid: u32,
@@ -130,7 +157,7 @@ impl EdgeProcess {
         control: PathBuf,
         listener_socket: PathBuf,
         generation: u32,
-        tls: Vec<bool>,
+        known: Vec<Known>,
         log: PathBuf,
         access_log: Option<PathBuf>,
         spool: PathBuf,
@@ -159,9 +186,15 @@ impl EdgeProcess {
         let mut listeners = Vec::new();
 
         while let Ok(fd) = crate::fdpass::recv_fd(&socket) {
+            let socket = muru_edge::Socket::from(fd);
+            let address = socket.address().ok();
+            let known = known
+                .iter()
+                .find(|known| Some(&known.address) == address.as_ref());
             listeners.push(Listener {
-                socket: std::net::TcpListener::from(fd),
-                tls: tls.get(listeners.len()).copied().unwrap_or(false),
+                socket,
+                tls: known.is_some_and(|known| known.tls),
+                tunnel: known.and_then(|known| known.tunnel.clone()),
             });
         }
 
@@ -192,27 +225,37 @@ impl EdgeProcess {
     }
 
     /// The address the edge's first listener serves.
-    pub fn listen(&self) -> std::io::Result<std::net::SocketAddr> {
-        self.spec.listeners[0].socket.local_addr()
+    pub fn listen(&self) -> std::io::Result<Address> {
+        self.spec.listeners[0].socket.address()
     }
 
     /// Every listener's address and whether it carries TLS.
-    pub fn listeners(&self) -> Vec<(std::net::SocketAddr, bool)> {
+    pub fn listeners(&self) -> Vec<(Address, bool)> {
         self.spec
             .listeners
             .iter()
-            .filter_map(|listener| Some((listener.socket.local_addr().ok()?, listener.tls)))
+            .filter_map(|listener| Some((listener.address()?, listener.tls)))
             .collect()
     }
 
-    /// A copy of the listening socket on an address the edge serves, so
-    /// a replacement on changed listeners keeps the backlog of those it
-    /// keeps.
-    pub fn socket_on(&self, address: std::net::SocketAddr) -> Option<std::net::TcpListener> {
+    /// The name of the tunnel whose listener is at `address`, when the
+    /// edge serves it as one.
+    pub fn tunnel_on(&self, address: &Address) -> Option<&str> {
         self.spec
             .listeners
             .iter()
-            .find(|listener| listener.socket.local_addr().ok() == Some(address))
+            .find(|listener| listener.address().as_ref() == Some(address))
+            .and_then(|listener| listener.tunnel.as_deref())
+    }
+
+    /// A copy of the listening socket of a listener the edge serves,
+    /// found by its name, so a replacement on changed listeners keeps
+    /// the backlog of those it keeps.
+    pub fn socket_on(&self, address: &Address) -> Option<muru_edge::Socket> {
+        self.spec
+            .listeners
+            .iter()
+            .find(|listener| listener.address().as_ref() == Some(address))
             .and_then(|listener| listener.socket.try_clone().ok())
     }
 
@@ -656,11 +699,13 @@ fn start(spec: &EdgeSpec, worker_sockets: &[String]) -> anyhow::Result<Child> {
 
     for (index, listener) in spec.listeners.iter().enumerate() {
         let fd = LISTENER_FD + index as i32;
-        command.arg("--listener").arg(if listener.tls {
-            format!("{fd}:tls")
-        } else {
-            fd.to_string()
-        });
+        command
+            .arg("--listener")
+            .arg(match (&listener.tunnel, listener.tls) {
+                (Some(name), _) => format!("{fd}:tunnel={name}"),
+                (None, true) => format!("{fd}:tls"),
+                (None, false) => fd.to_string(),
+            });
     }
 
     command
