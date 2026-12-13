@@ -99,7 +99,42 @@ pub struct Spec {
     pub stop_group: bool,
     /// The event types to report under.
     pub events: EventNames,
+    /// Gives variables at every start of an instance, set over the
+    /// shared ones and the instance's own; none gives no more.
+    pub start_env: Option<StartEnv>,
+    /// The index of the first instance, the others following it. An
+    /// index names an instance in its relay's files and its lines' tags,
+    /// so two supervisors whose instances share directories are given
+    /// indexes apart. Adoption takes each index from the record.
+    pub first_index: u32,
 }
+
+/// Gives variables for an instance when it is asked, which is at every
+/// start: the first, one after an exit and one by hand. What it gives
+/// is what cannot be decided once, a secret that may have changed in
+/// its store since the start before (issue 1340). The variables go to
+/// the process and are kept nowhere: no record holds them. An error is
+/// why there are none, and the start fails with it as a program that
+/// cannot be started fails, to be tried again as the policy says.
+#[derive(Clone)]
+pub struct StartEnv(pub Arc<StartEnvFn>);
+
+/// What a `StartEnv` calls.
+pub type StartEnvFn = dyn Fn() -> futures::future::BoxFuture<'static, Result<Vec<(String, String)>, String>>
+    + Send
+    + Sync;
+
+impl fmt::Debug for StartEnv {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("StartEnv")
+    }
+}
+
+/// Why a start had no environment: what `StartEnv` gave as its error,
+/// which a caller can tell from a program that could not be run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StartEnvError(pub String);
 
 /// Takes a line an instance wrote: the instance's index, whether the
 /// line is from its standard error, and the line.
@@ -1354,7 +1389,7 @@ impl Supervisor {
         instances: Vec<InstanceSpec>,
         stop_within: Duration,
     ) -> anyhow::Result<Self> {
-        let instances = (0..)
+        let instances = (spec.first_index..)
             .zip(instances)
             .map(|(index, instance)| Instance::new(index, instance))
             .collect();
@@ -1533,6 +1568,14 @@ impl Supervisor {
     /// Start one instance's process, under its relay when the spec has
     /// one.
     async fn spawn(&mut self, position: usize) -> anyhow::Result<()> {
+        // What is decided at each start is asked for before anything is
+        // touched, so a start that has none leaves things as they were.
+
+        let fresh = match &self.spec.start_env {
+            Some(source) => (source.0)().await.map_err(StartEnvError)?,
+            None => Vec::new(),
+        };
+
         let instance = &self.instances[position];
 
         // An instance that crashed leaves its files behind, a socket it
@@ -1554,7 +1597,9 @@ impl Supervisor {
         };
 
         if let Some(relay) = self.spec.relay.clone() {
-            let process = self.spawn_relayed(position, &relay, &program).await?;
+            let process = self
+                .spawn_relayed(position, &relay, &program, fresh)
+                .await?;
             let instance = &mut self.instances[position];
             instance.process = Some(Process::Relayed(Box::new(process)));
             instance.started = Instant::now();
@@ -1589,6 +1634,7 @@ impl Supervisor {
             .env_clear()
             .envs(self.spec.env.iter().cloned())
             .envs(instance.spec.env.iter().cloned())
+            .envs(fresh)
             .envs(crate::instance::variables());
         crate::host::own_session(&mut command, self.spec.identity);
         crate::host::raise_oom_score(command.as_std_mut());
@@ -1632,12 +1678,14 @@ impl Supervisor {
     /// instance's `program`, and wait for it to say how that went. The
     /// relay runs in a session of its own, as whom the instance runs as,
     /// with the instance's environment and working directory, and its own
-    /// failure to start goes to the log.
+    /// failure to start goes to the log. `fresh` is what this start's
+    /// environment has over the shared one and the instance's own.
     async fn spawn_relayed(
         &self,
         position: usize,
         relay: &RelaySpec,
         program: &Path,
+        fresh: Vec<(String, String)>,
     ) -> anyhow::Result<Relayed> {
         let instance = &self.instances[position];
         let index = instance.index;
@@ -1689,6 +1737,7 @@ impl Supervisor {
             .env_clear()
             .envs(self.spec.env.iter().cloned())
             .envs(instance.spec.env.iter().cloned())
+            .envs(fresh)
             .envs(crate::instance::variables());
         crate::host::own_session(&mut command, self.spec.identity);
 
@@ -2342,7 +2391,7 @@ impl Supervisor {
     /// Supervise `instances`, indexed from 0, with none of them started:
     /// each is stopped until `start_instance` is called for it.
     pub fn idle(spec: Spec, policy: RestartPolicy, instances: Vec<InstanceSpec>) -> Self {
-        let instances = (0..)
+        let instances = (spec.first_index..)
             .zip(instances)
             .map(|(index, instance)| Instance {
                 left: Some(Left::Stopped),
@@ -2545,6 +2594,8 @@ mod tests {
             stop_signal: libc::SIGTERM,
             stop_group: false,
             events: EVENTS,
+            start_env: None,
+            first_index: 0,
         }
     }
 

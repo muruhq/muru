@@ -154,7 +154,7 @@ impl Daemon {
                 continue;
             };
 
-            let adopted = match self.tunnel_setting(setting).await {
+            let adopted = match self.tunnel_setting(setting, 0) {
                 Ok(setting) => Tunnel::adopt(setting, &record).map_err(|error| error.to_string()),
                 Err(error) => Err(error),
             };
@@ -208,25 +208,46 @@ impl Daemon {
         self.publish_tunnels();
     }
 
-    /// What a tunnel's agent is run with: its token from the store the
-    /// listener names, the daemon's clean environment, the service user
-    /// under a root daemon, and a log relay whose directories and log
-    /// are made here and given to that user.
-    async fn tunnel_setting(&self, setting: &TunnelSetting) -> Result<tunnel::Setting, String> {
+    /// Where a tunnel's token is asked for at every start of its agent
+    /// (issue 1340): the store the listener names, as the daemon has
+    /// its stores then, so that a token changed in its store, or a
+    /// store a reload changed, is what the next start has.
+    fn token_source(&self, setting: &TunnelSetting) -> tunnel::TokenSource {
+        let info = std::sync::Arc::clone(&self.info);
+        let binding = setting.token.clone();
+
+        tunnel::TokenSource::new(move || {
+            let store = info
+                .provisioning
+                .secret_stores()
+                .into_iter()
+                .find(|store| store.name == binding.store);
+            let binding = binding.clone();
+
+            async move {
+                let store = store.ok_or_else(|| {
+                    format!(
+                        "the token's store {} is not one of [secrets.store]",
+                        binding.store
+                    )
+                })?;
+
+                tunnel::Token::new(&store.resolve(&binding.key).await?)
+            }
+        })
+    }
+
+    /// What a tunnel's agent is run with: where its token is asked for,
+    /// the daemon's clean environment, the service user under a root
+    /// daemon, and a log relay whose directories and log are made here
+    /// and given to that user. `slot` is which of the tunnel's agents it
+    /// is.
+    fn tunnel_setting(
+        &self,
+        setting: &TunnelSetting,
+        slot: u32,
+    ) -> Result<tunnel::Setting, String> {
         let name = &setting.name;
-
-        let store = self
-            .secrets
-            .iter()
-            .find(|store| store.name == setting.token.store)
-            .ok_or_else(|| {
-                format!(
-                    "the token's store {} is not one of [secrets.store]",
-                    setting.token.store
-                )
-            })?;
-        let token = tunnel::Token::new(&store.resolve(&setting.token.key).await?)?;
-
         let identity = self.service;
         let dirs = self.locations.tunnel_dirs(name);
         let log = self.locations.tunnel_log(name);
@@ -273,7 +294,7 @@ impl Daemon {
         Ok(tunnel::Setting {
             command: setting.command.clone(),
             args: setting.args.clone(),
-            origin: tunnel::Origin::Token(token),
+            origin: tunnel::Origin::Token(self.token_source(setting)),
             grace: self
                 .shutdown
                 .budget
@@ -292,6 +313,7 @@ impl Daemon {
             }),
             log,
             give_up_after: None,
+            slot,
         })
     }
 
@@ -303,7 +325,7 @@ impl Daemon {
         let record_path = self.locations.tunnel_dirs(&name).files.join(RECORD);
         let record = read_record::<tunnel::Record>(&record_path);
 
-        let started = match self.tunnel_setting(&agent.setting).await {
+        let started = match self.tunnel_setting(&agent.setting, 0) {
             Ok(setting) => match &record {
                 Some(record) => Tunnel::adopt(setting, record).map_err(|error| error.to_string()),
                 None => Tunnel::start(setting)
@@ -568,7 +590,16 @@ impl Daemon {
             .map(|setting| {
                 let agent = self.tunnels.get(&setting.name);
                 let status = agent.and_then(|agent| agent.tunnel.as_ref().map(Tunnel::status));
-                let failure = agent.and_then(|agent| agent.failure.clone());
+
+                // Why the agent could not be started: at first, or again
+                // after an exit.
+
+                let failure = agent.and_then(|agent| agent.failure.clone()).or_else(|| {
+                    status
+                        .as_ref()
+                        .and_then(|status| status.failure.clone())
+                        .map(|failure| format!("the agent {failure}"))
+                });
 
                 Brief {
                     name: setting.name.clone(),

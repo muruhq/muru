@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use muru_controller::tunnel::{Event, Origin, Setting, StartError, State, Token, Tunnel};
+use muru_controller::tunnel::{
+    Event, Origin, Setting, StartError, State, Token, TokenSource, Tunnel,
+};
 use muru_proto::admin::v1 as pb;
 
 /// The file of the tunnel's socket, in `t` of the run directory.
@@ -240,7 +242,7 @@ impl ServeTunnel {
                 shared.state = status.state.as_str().to_owned();
                 shared.pid = status.pid.unwrap_or(0);
                 shared.restarts = status.restarts;
-                shared.detail = String::new();
+                shared.detail = status.failure.unwrap_or_default();
             }
             None => {
                 shared.detail = self.refusal.clone().unwrap_or_default();
@@ -252,29 +254,31 @@ impl ServeTunnel {
         }
     }
 
-    /// Start the agent, with the token as its binding gives it now, in
-    /// the project's directory with this process's environment. Whether
-    /// it was started; a refusal is given once for as long as it stays
-    /// the same.
+    /// Start the agent in the project's directory with this process's
+    /// environment. Its token is asked of its binding at every start of
+    /// the agent, this one and each after an exit, so a file that was
+    /// replaced is read again then. Whether it was started; a refusal
+    /// is given once for as long as it stays the same.
     pub async fn start(&mut self) -> Result<(), Option<String>> {
-        let started = match self.planned.token() {
-            Ok(token) => Tunnel::start(Setting {
-                command: self.planned.table.command.clone(),
-                args: self.planned.table.args.clone(),
-                origin: Origin::Token(token),
-                grace: self.grace,
-                cwd: self.project.clone(),
-                env: std::env::vars().collect(),
-                sink: None,
-                identity: None,
-                relay: None,
-                log: PathBuf::new(),
-                give_up_after: self.required().then_some(GIVE_UP_AFTER),
-            })
-            .await
-            .map_err(|error: StartError| error.to_string()),
-            Err(error) => Err(error),
-        };
+        let planned = self.planned.clone();
+        let token = TokenSource::new(move || std::future::ready(planned.token()));
+
+        let started = Tunnel::start(Setting {
+            command: self.planned.table.command.clone(),
+            args: self.planned.table.args.clone(),
+            origin: Origin::Token(token),
+            grace: self.grace,
+            cwd: self.project.clone(),
+            env: std::env::vars().collect(),
+            sink: None,
+            identity: None,
+            relay: None,
+            log: PathBuf::new(),
+            give_up_after: self.required().then_some(GIVE_UP_AFTER),
+            slot: 0,
+        })
+        .await
+        .map_err(|error: StartError| error.to_string());
 
         let outcome = match started {
             Ok(tunnel) => {

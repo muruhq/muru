@@ -253,6 +253,7 @@ impl RunTunnel {
             relay: None,
             log: std::path::PathBuf::new(),
             give_up_after: None,
+            slot: 0,
         })
         .await?;
 
@@ -311,6 +312,7 @@ impl RunTunnel {
             .ok_or_else(|| StartError {
                 reason: "the tunnel gave no address".to_owned(),
                 lines: Vec::new(),
+                no_token: false,
             })
     }
 
