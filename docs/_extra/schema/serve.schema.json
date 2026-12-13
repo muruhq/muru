@@ -488,12 +488,52 @@
           "type": "array",
           "x-default": "loopback peers, for their forwarding headers alone"
         },
+        "tunnel": {
+          "$ref": "#/$defs/ServeTunnel",
+          "description": "A named Cloudflare Tunnel whose agent runs beside the application. A table of the serve file alone."
+        },
         "uploads_dir": {
           "default": "uploads",
           "description": "The uploads part, never served, a relative one taken from the data directory.",
           "type": "string"
         }
       },
+      "type": "object"
+    },
+    "ServeTunnel": {
+      "additionalProperties": false,
+      "description": "The `[serve.tunnel]` table of the serve file and muru.serve.toml: a named Cloudflare Tunnel whose agent `muructl serve` runs beside the application, each replica its own on the same token.",
+      "properties": {
+        "args": {
+          "description": "Further arguments for the agent, passed after Muru's own, such as `[\"--protocol\", \"http2\"]`. Each is a flag or the value of the flag before it, and a flag Muru sets itself or keeps unset is refused.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "command": {
+          "default": "cloudflared",
+          "description": "The agent's program: a name found on `PATH`, or a path, a relative one taken from the working directory.",
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/TunnelProvider",
+          "default": "cloudflared",
+          "description": "The agent that makes the tunnel."
+        },
+        "required": {
+          "default": true,
+          "description": "Whether the container needs the tunnel: `/readyz` then waits for it, and an agent that keeps exiting ends the process so the container is replaced. With `false` the tunnel runs beside the listen address without holding readiness.",
+          "type": "boolean"
+        },
+        "token": {
+          "$ref": "#/$defs/SecretBinding",
+          "description": "The tunnel's token: `{ env = \"NAME\" }`, the variable the platform gives it in, or `{ file = \"PATH\" }`, the file it is mounted as. The agent is given it in its environment, never on its command line."
+        }
+      },
+      "required": [
+        "token"
+      ],
       "type": "object"
     },
     "StaticDir": {
@@ -567,6 +607,11 @@
         }
       },
       "type": "object"
+    },
+    "TunnelProvider": {
+      "const": "cloudflared",
+      "description": "The agent that makes a tunnel.",
+      "type": "string"
     }
   },
   "$id": "https://docs.muruhq.dev/en/latest/schema/serve.schema.json",

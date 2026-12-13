@@ -865,6 +865,10 @@ pub struct Mode {
     /// options, the variables, the file a flag or the variable names,
     /// then muru.serve.toml.
     pub secrets: crate::secret_bindings::Bindings,
+    /// The named tunnel the uppermost serve file with a
+    /// `[serve.tunnel]` table asks for (section 13.18); none without
+    /// one.
+    pub tunnel: Option<crate::serve_tunnel::Planned>,
     /// What the serve files set in place of the project's settings,
     /// when one is read.
     pub overlay: Option<Overlay>,
@@ -1711,6 +1715,7 @@ fn prepare(
         statics: layered.statics.clone(),
         classes: class_levels(&project, &files),
         secrets: secret_bindings(&project, &files, &args.secrets)?,
+        tunnel: crate::serve_tunnel::Planned::of(&files, &run_dir)?,
         overlay: Overlay::of(&files),
         files: files.iter().map(|(path, _)| path.clone()).collect(),
         revision: revision(&args.metadata, &read)?,

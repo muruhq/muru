@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 from support import server as support
 from support.daemon import SHOP, start_daemon
+from test_serve import start as start_serve
 
 FAKE = support.ROOT / "tests" / "support" / "fake_cloudflared.py"
 
@@ -575,3 +576,91 @@ def test_a_daemon_s_tunnel_listener_is_served_through_an_agent_it_keeps(tmp_path
         assert not socket.exists()
     finally:
         daemon.stop()
+
+
+def test_a_serve_s_required_tunnel_holds_readiness_and_stops_first(tmp_path: Path) -> None:
+    state = tmp_path / "agent-state"
+    run_dir = support.short_dir("muru-serve-")
+    socket = run_dir / "t" / "tunnel.sock"
+    admin_port = support.free_port()
+    (tmp_path / "token").write_text("the-token\n")
+    config = tmp_path / "serve.toml"
+    config.write_text(
+        f"[serve.tunnel]\ntoken = {{ file = 'token' }}\ncommand = '{stand_in(tmp_path)}'\n"
+    )
+    serve = start_serve(
+        tmp_path,
+        "--config",
+        str(config),
+        "--run-dir",
+        str(run_dir),
+        "--admin-listen",
+        f"127.0.0.1:{admin_port}",
+        "--shutdown-budget",
+        "6s",
+        env={
+            "FAKE_CLOUDFLARED_STATE": str(state),
+            "FAKE_CLOUDFLARED_MODE": "ready-when-told",
+            "FAKE_CLOUDFLARED_ORIGIN": str(socket),
+            "FAKE_CLOUDFLARED_LAST_REQUEST": "0.5",
+        },
+    )
+    serve.admin_port = admin_port
+
+    try:
+        # The agent is started once the application is ready, and
+        # readiness waits for the tunnel while the listen address serves.
+
+        serve.wait_for("the tunnel's agent was started", timeout=30)
+        assert f"tunnel on unix:{socket}; its agent is started once" in serve.output()
+        assert serve.admin("/readyz") == (503, "not ready: the required tunnel is not up\n")
+        assert serve.get("/")[0] == 200
+        assert socket.is_socket() and socket.stat().st_mode & 0o777 == 0o600
+
+        assert wait_for(lambda: (state / "token.sha256").exists()), serve.output()
+        arguments = json.loads((state / "args.json").read_text())
+        assert arguments[-1] == "run" and "--url" not in arguments, arguments
+        assert "the-token" not in " ".join(arguments)
+        digest = hashlib.sha256(b"the-token").hexdigest()
+        assert (state / "token.sha256").read_text() == digest
+
+        # Once the agent says its tunnel is connected the container is
+        # ready, and a visitor's request is served through it.
+
+        (state / "ready").write_text("")
+        assert wait_for(lambda: serve.admin("/readyz")[0] == 200), serve.output()
+        assert through(state, "GET", "/")[0] == 200
+        muructl_path = support.muructl_path()
+        assert muructl_path is not None
+        status = json.loads(
+            subprocess.run(
+                [str(muructl_path), "status", "--json", "--socket", str(run_dir / "admin.sock")],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout
+        )
+        (tunnel,) = status["tunnels"]
+        agent = int((state / "pid").read_text())
+        shown = subprocess.run(
+            [str(muructl_path), "status", "--socket", str(run_dir / "admin.sock")],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout
+        assert f"tunnel   tunnel up (cloudflared, pid {agent}) on unix:{socket}\n" in shown, shown
+        assert (tunnel["name"], tunnel["state"], tunnel["pid"]) == ("tunnel", "up", agent), tunnel
+        assert tunnel["socket"] == f"unix:{socket}"
+
+        # At a stop the agent goes first: the edge answers the request
+        # the agent makes as it stops, and the socket goes with the serve.
+
+        assert serve.stop() == 0
+        assert not pid_alive(agent)
+        assert (state / "last").read_text() == "200"
+        assert "the tunnel's agent stopped in " in serve.output(), serve.output()
+        assert not socket.exists()
+    finally:
+        serve.stop()

@@ -70,6 +70,8 @@ The table form of a place's binding.
 
 Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
 
+The same keys apply at `[serve.tunnel.token]`.
+
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `env` | string |  | The environment variable whose value is the secret's. |
@@ -124,6 +126,7 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
+| `tunnel` | table, {ref}`[serve.tunnel] <config-serve-serve-tunnel>` |  | A named Cloudflare Tunnel whose agent runs beside the application. A table of the serve file alone. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
 
 (config-serve-serve-limits)=
@@ -139,6 +142,19 @@ The operator's caps on the limits an application may ask for a request: a `limit
 | `request_deadline` | string | the wider cap, else 10m | The longest a request may take to produce its response head. |
 | `response_idle_timeout` | string | the wider cap, else 5m | The longest a worker may pause mid-response. |
 | `websocket_max_message_size` | string | the wider cap, else 64MB | The largest WebSocket message a client may send, for example 64MB. |
+
+(config-serve-serve-tunnel)=
+## `[serve.tunnel]`
+
+The `[serve.tunnel]` table of the serve file and muru.serve.toml: a named Cloudflare Tunnel whose agent `muructl serve` runs beside the application, each replica its own on the same token.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it, and a flag Muru sets itself or keeps unset is refused. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the working directory. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
+| `required` | boolean | `true` | Whether the container needs the tunnel: `/readyz` then waits for it, and an agent that keeps exiting ends the process so the container is replaced. With `false` the tunnel runs beside the listen address without holding readiness. |
+| `token` | table, {ref}`[secrets.NAME] <config-serve-secrets-name>` | required | The tunnel's token: `{ env = "NAME" }`, the variable the platform gives it in, or `{ file = "PATH" }`, the file it is mounted as. The agent is given it in its environment, never on its command line. |
 
 (config-serve-static)=
 ## `[[static]]`

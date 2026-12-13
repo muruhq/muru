@@ -45,6 +45,7 @@ mod serve;
 mod serve_admin;
 mod serve_limits;
 mod serve_scaling;
+mod serve_tunnel;
 mod service;
 mod skill;
 mod source;
@@ -5714,6 +5715,13 @@ async fn run_with(
         run_tunnel::find(&resolved.serving.tunnel, &resolved.project)?;
     }
 
+    // Section 13.18: and so does a serve whose tunnel cannot run, its
+    // agent not installed or its token not where the table says.
+
+    if let Some(planned) = serve.as_ref().and_then(|mode| mode.tunnel.as_ref()) {
+        planned.check(&resolved.project)?;
+    }
+
     let access_log_file = resolved
         .serving
         .access_log_file
@@ -6348,6 +6356,47 @@ async fn run_with(
     }
 
     let tunnel_view = tunnel.as_ref().map(run_tunnel::RunTunnel::view);
+
+    // Section 13.18: a serve's named tunnel has a socket of its own in
+    // the run directory, which the edge serves as the listener `tunnel`
+    // with no gate. Its agent is not started yet: it waits until the
+    // application is ready, so the tunnel brings no request the edge
+    // cannot answer. A tunnel that is required holds readiness from the
+    // first probe.
+
+    let mut serve_tunnel: Option<serve_tunnel::ServeTunnel> = None;
+
+    if let Some(mode) = &serve
+        && let Some(planned) = &mode.tunnel
+    {
+        let listener = planned.bind()?;
+        tunnel_listener = Some(muru_edge::TunnelListener {
+            name: muru_config::TUNNEL_NAME.to_owned(),
+            listener: Arc::new(muru_edge::Socket::Unix(listener)),
+            gate: None,
+        });
+
+        let grace = mode
+            .shutdown
+            .budget
+            .saturating_sub(muru_controller::shutdown::EDGE_RESERVE)
+            .max(Duration::from_secs(1));
+        let running = serve_tunnel::ServeTunnel::new(planned.clone(), &resolved.project, grace);
+
+        if running.required()
+            && let Some(health) = &health
+        {
+            health.tunnel(false);
+        }
+
+        muru_common::muru_println!(
+            "tunnel on unix:{}; its agent is started once the application is ready",
+            planned.socket.display()
+        );
+        serve_tunnel = Some(running);
+    }
+
+    let named_tunnel = serve_tunnel.as_ref().map(serve_tunnel::ServeTunnel::shared);
 
     let started = HostProcess::start(
         &spec,
@@ -7106,6 +7155,7 @@ async fn run_with(
             caps: status_caps(&args, &resolved),
             system: Arc::clone(&system),
             tunnel: tunnel_view.clone(),
+            named_tunnel: named_tunnel.clone(),
         });
 
         match run_admin::serve(state, admin_stop_rx).await {
@@ -7317,6 +7367,11 @@ async fn run_with(
 
     let mut tunnel_tick = tokio::time::interval(Duration::from_secs(1));
     tunnel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // Section 13.18: and a serve's named tunnel.
+
+    let mut serve_tunnel_tick = tokio::time::interval(Duration::from_secs(1));
+    serve_tunnel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Ctrl-C and SIGTERM both stop the run in order: the host is told to
     // stop and its workers finish what they are serving.
@@ -7566,6 +7621,85 @@ async fn run_with(
                     if up.renamed {
                         served.set_tunnel_url(view.url());
                         let _ = moved_tx.try_send(());
+                    }
+                }
+            }
+            _ = serve_tunnel_tick.tick(), if serve_tunnel.is_some() => {
+                let Some(running) = &mut serve_tunnel else {
+                    continue;
+                };
+
+                // Section 13.18: the agent starts when everything else
+                // of readiness passes. One that cannot be started ends
+                // a container that needs its tunnel, and is tried again
+                // for one that does not.
+
+                if !running.started() {
+                    let ready = health
+                        .as_ref()
+                        .is_some_and(|health| health.ready_but_for_tunnel());
+
+                    if !ready {
+                        continue;
+                    }
+
+                    match running.start().await {
+                        Ok(()) => {
+                            let message = "the tunnel's agent was started";
+                            muru_common::muru_println!("{message}");
+                            run_events.record("tunnel.started", &label, "info", message);
+                        }
+                        Err(refusal) if running.required() => {
+                            break Err(anyhow::anyhow!(
+                                "the required tunnel's agent could not be started: {}",
+                                refusal.unwrap_or_default()
+                            ));
+                        }
+                        Err(Some(refusal)) => {
+                            let message = format!(
+                                "the tunnel's agent could not be started: {refusal}; it is \
+                                 tried again"
+                            );
+                            muru_common::muru_println!("error: {message}");
+                            run_events.record("tunnel.failed", &label, "error", &message);
+                        }
+                        Err(None) => {}
+                    }
+
+                    continue;
+                }
+
+                for event in running.check().await {
+                    match event.level {
+                        "error" => muru_common::muru_println!("error: {}", event.message),
+                        "warning" => muru_common::muru_println!("warning: {}", event.message),
+                        _ => muru_common::muru_println!("{}", event.message),
+                    }
+
+                    run_events.record(event.kind, &label, event.level, &event.message);
+
+                    if event.kind == "tunnel.exited" {
+                        let lines = running.last_lines();
+
+                        for line in lines.iter().skip(lines.len().saturating_sub(5)) {
+                            muru_common::muru_println!("tunnel: {line}");
+                        }
+                    }
+                }
+
+                // A required tunnel is part of the container's health,
+                // and one whose agent keeps exiting ends the container,
+                // for whatever runs it to replace.
+
+                if running.required() {
+                    if let Some(health) = &health {
+                        health.tunnel(running.up());
+                    }
+
+                    if running.failed() {
+                        break Err(anyhow::anyhow!(
+                            "the required tunnel's agent keeps exiting, and is not started again"
+                        ));
                     }
                 }
             }
@@ -7926,6 +8060,40 @@ async fn run_with(
         holding.abort();
     }
 
+    // Section 13.18: a serve's named tunnel stops first, and readiness
+    // fails at the same moment. Its agent is waited for while the edge
+    // still accepts, so the requests it carries are answered and
+    // Cloudflare sends this replica no more; it has the delay and the
+    // drain's share of the budget, and what it takes of the delay is not
+    // waited again.
+
+    let stop_began = Instant::now();
+
+    if let Some(running) = serve_tunnel.take() {
+        if let Some(health) = &health {
+            health.stopping();
+        }
+
+        let budget = serve
+            .as_ref()
+            .map_or(muru_controller::shutdown::DEFAULT_BUDGET, |mode| {
+                mode.shutdown.budget
+            });
+        let kill_at = stop_began
+            + budget.saturating_sub(muru_controller::shutdown::drain_reserve(
+                timeouts.exit_grace,
+            ));
+
+        if running.stop(kill_at.into()).await {
+            let message = format!(
+                "the tunnel's agent stopped in {:.1} s, before the edge stops accepting",
+                stop_began.elapsed().as_secs_f64()
+            );
+            muru_common::muru_println!("{message}");
+            run_events.record("tunnel.stopped", &label, "info", &message);
+        }
+    }
+
     // Section 13.17: the tunnel stops first, its agent finishing the
     // requests it carries while the edge drains.
 
@@ -7988,13 +8156,14 @@ async fn run_with(
         // ends the delay. Then the drain and the host, inside the budget.
 
         let policy = &mode.shutdown;
-        let deadline = Instant::now() + policy.budget;
+        let deadline = stop_began + policy.budget;
+        let delay = policy.delay.saturating_sub(stop_began.elapsed());
 
-        if signalled && !policy.delay.is_zero() {
+        if signalled && !delay.is_zero() {
             drainer.announce();
 
             tokio::select! {
-                () = tokio::time::sleep(policy.delay) => {}
+                () = tokio::time::sleep(delay) => {}
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
@@ -8101,6 +8270,12 @@ async fn run_with(
 
         if let Some(file) = &mode.listen_socket {
             muru_controller::listen::remove(&file.path);
+        }
+
+        // And the tunnel's, with its directory.
+
+        if let Some(planned) = &mode.tunnel {
+            planned.remove();
         }
     }
 

@@ -27,9 +27,10 @@ These variables set how it behaves:
   `port`, the loopback port that stands in for the public address.
 
 - `FAKE_CLOUDFLARED_MODE` is `ready` (the default), `never-ready`, which
-  serves the metrics address but answers `/ready` with 503 for ever, or
-  `exit`, which writes the lines of a refused quick tunnel and exits with
-  status 1.
+  serves the metrics address but answers `/ready` with 503 for ever,
+  `ready-when-told`, which answers `/ready` with 503 until the state
+  directory has a file `ready`, or `exit`, which writes the lines of a
+  refused quick tunnel and exits with status 1.
 """
 
 from __future__ import annotations
@@ -105,10 +106,14 @@ def connect(origin: tuple[str, int] | str) -> http.client.HTTPConnection:
     return http.client.HTTPConnection(*origin, timeout=30)
 
 
-def metrics_handler(hostname: str, ready: bool, quick: bool) -> type[Quiet]:
+def metrics_handler(hostname: str, told: Path | None, quick: bool) -> type[Quiet]:
+    """The metrics server's answers. The tunnel is ready when no file is
+    waited for, or once the file `told` is there."""
+
     class Metrics(Quiet):
         def do_GET(self) -> None:
             json_type = [("Content-Type", "application/json")]
+            ready = told is None or told.exists()
 
             if self.path == "/ready":
                 status = 200 if ready else 503
@@ -252,10 +257,10 @@ def main() -> int:
         )
 
     print(f"INF starting tunnel {hostname}", flush=True)
-    ready = mode == "ready"
+    told = {"ready": None, "ready-when-told": state / "ready"}.get(mode, state / "never")
 
     metrics = ThreadingHTTPServer(
-        split_address(option(arguments, "--metrics")), metrics_handler(hostname, ready, not named)
+        split_address(option(arguments, "--metrics")), metrics_handler(hostname, told, not named)
     )
     public = ThreadingHTTPServer(("127.0.0.1", 0), public_handler(hostname, origin))
     (state / "port").write_text(str(public.server_address[1]))

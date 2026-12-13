@@ -310,6 +310,8 @@ pub struct RunState {
     pub served: Arc<Served>,
     /// The run's quick tunnel (section 13.17); none without one.
     pub tunnel: Option<crate::run_tunnel::Shared>,
+    /// A serve's named tunnel (section 13.18); none without one.
+    pub named_tunnel: Option<crate::serve_tunnel::Shared>,
     /// The commands running through the admin socket, which the run's
     /// shutdown stops and waits for.
     pub commands: muru_controller::commands::Underway,
@@ -1937,7 +1939,11 @@ impl Admin for Service {
         .map_err(|error| Status::internal(error.to_string()))?;
 
         Ok(Response::new(pb::Status {
-            tunnels: Vec::new(),
+            tunnels: state
+                .named_tunnel
+                .iter()
+                .map(|tunnel| tunnel.lock().expect("tunnel poisoned").clone())
+                .collect(),
             file_systems,
             tunnel: state.tunnel.as_ref().map(|tunnel| tunnel.status()),
             caps: state.caps.clone(),

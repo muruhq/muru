@@ -4910,6 +4910,10 @@ pub async fn show_status(
             println!("tunnel   {}", tunnel_line(tunnel));
         }
 
+        for tunnel in &status.tunnels {
+            println!("tunnel   {}", named_tunnel_line(tunnel));
+        }
+
         println!("socket   {}", status.socket);
 
         if !status.dashboard.is_empty() {

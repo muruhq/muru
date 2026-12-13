@@ -10199,6 +10199,10 @@ pub struct ServeSettings {
     /// table of the serve file alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RequestCaps>,
+    /// A named Cloudflare Tunnel whose agent runs beside the application
+    /// (section 13.18). A table of the serve file alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<ServeTunnel>,
     /// Requests a worker serves before it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_requests: Option<u64>,
@@ -11275,6 +11279,12 @@ pub fn parse_serve_file(text: &str) -> Result<ServeFile, String> {
     check_serve_timeout_names(&serve, "the [serve] table")
         .map_err(|error| format!("[serve] {error}"))?;
 
+    if let Some(tunnel) = &serve.tunnel {
+        tunnel
+            .check()
+            .map_err(|error| format!("[serve.tunnel] {error}"))?;
+    }
+
     let places = match document.get("places") {
         Some(places) => places
             .clone()
@@ -11378,6 +11388,15 @@ fn checked_app(table: ToolMuru) -> Result<ToolMuru, String> {
                  muructl serve --config names, with --max-body-size and --timeout, or with \
                  MURU_SERVE_MAX_BODY_SIZE and MURU_SERVE_TIMEOUT; the application asks in its \
                  own table and its requests rules"
+                    .to_owned(),
+            );
+        }
+
+        if serve.tunnel.is_some() {
+            return Err(
+                "tunnel is not a table of the project's serve table: a tunnel and its token \
+                 are one deployment's, set in [serve.tunnel] of muru.serve.toml or of the \
+                 file muructl serve --config names"
                     .to_owned(),
             );
         }

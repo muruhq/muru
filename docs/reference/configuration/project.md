@@ -586,8 +586,32 @@ The `[tool.muru.serve]` table (`[serve]` in muru.toml, and in the file `muructl 
 | `timeout` | array of strings |  | The workers' and the connections' timeouts as NAME=DURATION, as `--timeout` takes them. The four timeouts of a request (`queue`, `deadline`, `body_idle` and `response_idle`) are not set here: the application asks for them in its own table, and the operator caps them in `[serve.limits]`. |
 | `timestamps` | boolean | `false` | Whether every line carries the full UTC time. |
 | `trusted_proxy` | array of strings | loopback peers, for their forwarding headers alone | The proxies whose forwarding headers are applied: addresses, CIDR ranges, or loopback, private and unix. A proxy named here also gets a proxy's share of connections and keep-alive timeout. |
+| `tunnel` | table, {ref}`[tool.muru.serve.tunnel] <config-project-tool-muru-serve-tunnel>` |  | A named Cloudflare Tunnel whose agent runs beside the application. A table of the serve file alone. |
 | `uploads_dir` | string | `"uploads"` | The uploads part, never served, a relative one taken from the data directory. |
 | `vars` | table of strings |  | The values of the project's named values in the container, by name, each in place of the one `[tool.muru.vars]` declares: text in which `${place:NAME}` is a place's absolute path, `${var:NAME}` another named value, `${app:NAME}` the application, by `name`, `release`, `revision` or `deployment`, and `$$` a `$`. |
+
+(config-project-tool-muru-serve-tunnel)=
+## `[tool.muru.serve.tunnel]`
+
+The `[serve.tunnel]` table of the serve file and muru.serve.toml: a named Cloudflare Tunnel whose agent `muructl serve` runs beside the application, each replica its own on the same token.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `args` | array of strings |  | Further arguments for the agent, passed after Muru's own, such as `["--protocol", "http2"]`. Each is a flag or the value of the flag before it, and a flag Muru sets itself or keeps unset is refused. |
+| `command` | string | `"cloudflared"` | The agent's program: a name found on `PATH`, or a path, a relative one taken from the working directory. |
+| `provider` | string | `"cloudflared"` | The agent that makes the tunnel. |
+| `required` | boolean | `true` | Whether the container needs the tunnel: `/readyz` then waits for it, and an agent that keeps exiting ends the process so the container is replaced. With `false` the tunnel runs beside the listen address without holding readiness. |
+| `token` | table, {ref}`[tool.muru.serve.tunnel.token] <config-project-tool-muru-serve-tunnel-token>` | required | The tunnel's token: `{ env = "NAME" }`, the variable the platform gives it in, or `{ file = "PATH" }`, the file it is mounted as. The agent is given it in its environment, never on its command line. |
+
+(config-project-tool-muru-serve-tunnel-token)=
+## `[tool.muru.serve.tunnel.token]`
+
+Where a secret's value comes from under `muructl run` and `muructl serve`, an entry of `[secrets]` in muru.local.toml, muru.serve.toml or the serve file: another variable's value, or a file's contents.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | string |  | The environment variable whose value is the secret's. |
+| `file` | string |  | The file whose contents are the secret's. A relative path is taken from the directory of the file that names it. |
 
 (config-project-tool-muru-services-name)=
 ## `[tool.muru.services.NAME]`
