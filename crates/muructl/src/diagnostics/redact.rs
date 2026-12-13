@@ -444,7 +444,7 @@ impl Redactor {
     /// An address as it reads: the machine's own loopback and the
     /// unspecified address as written, any other as `<addressN>`.
     fn address(&mut self, address: IpAddr, written: &str) -> String {
-        if address.is_loopback() || address.is_unspecified() {
+        if address.to_canonical().is_loopback() || address.is_unspecified() {
             return written.to_owned();
         }
 

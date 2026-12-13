@@ -1110,7 +1110,10 @@ struct Bind {
 }
 
 fn parse_bind(text: &str) -> Result<Bind, String> {
-    if let Ok(address) = text.parse::<SocketAddr>() {
+    // Issue 1334: an IPv4-mapped address is the IPv4 address it carries,
+    // so a mapped loopback address is loopback to the check below.
+
+    if let Ok(address) = muru_config::listen::tcp(text) {
         return Ok(Bind {
             ip: address.ip(),
             port: Some(address.port()),
@@ -1118,7 +1121,10 @@ fn parse_bind(text: &str) -> Result<Bind, String> {
     }
 
     text.parse::<IpAddr>()
-        .map(|ip| Bind { ip, port: None })
+        .map(|ip| Bind {
+            ip: ip.to_canonical(),
+            port: None,
+        })
         .map_err(|_| format!("{text:?} is not an address such as 127.0.0.1 or 127.0.0.1:9000"))
 }
 
@@ -1231,7 +1237,7 @@ fn explain_dashboard_error(error: anyhow::Error, address: &str) -> anyhow::Error
         return error.context(format!("the dashboard cannot be served on {address}"));
     }
 
-    let parsed = address.parse::<SocketAddr>().ok();
+    let parsed = muru_config::listen::tcp(address).ok();
     let instead = "choose another address with --dashboard ADDRESS, or turn it off with \
                    --dashboard off";
 

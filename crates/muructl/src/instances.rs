@@ -48,11 +48,11 @@ pub struct CreateArgs {
 
     /// An address to serve plain HTTP on, as IP:PORT; give it once for
     /// each listener.
-    #[arg(long = "listen", value_name = "ADDRESS", required = true)]
+    #[arg(long = "listen", value_name = "ADDRESS", required = true, value_parser = muru_config::listen::tcp)]
     pub listen: Vec<std::net::SocketAddr>,
 
     /// The loopback address to serve the dashboard on.
-    #[arg(long, value_name = "ADDRESS")]
+    #[arg(long, value_name = "ADDRESS", value_parser = muru_config::listen::tcp)]
     pub dashboard: Option<std::net::SocketAddr>,
 
     /// What the instance is for, kept in its definition.

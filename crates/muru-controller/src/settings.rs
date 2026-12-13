@@ -244,7 +244,7 @@ impl NodeSettings {
         let document = &document;
 
         let listeners = match overrides.listen {
-            Some(listen) => vec![(listen, false)],
+            Some(listen) => vec![(muru_config::listen::canonical(listen), false)],
             None => listeners_from(document)?,
         };
 
@@ -477,9 +477,7 @@ fn listeners_from(document: &muru_config::Document) -> Result<Vec<(SocketAddr, b
     let mut listeners = Vec::new();
 
     for listener in &document.listener {
-        let address = listener
-            .address
-            .parse()
+        let address = muru_config::listen::tcp(&listener.address)
             .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
         listeners.push((address, listener.tls.on()));
     }
@@ -493,8 +491,8 @@ fn metrics_from(
     document: &muru_config::Document,
     flag: Option<SocketAddr>,
 ) -> Result<Option<SocketAddr>, String> {
-    if flag.is_some() {
-        return Ok(flag);
+    if let Some(flag) = flag {
+        return Ok(Some(muru_config::listen::canonical(flag)));
     }
 
     let listen = document
@@ -503,7 +501,7 @@ fn metrics_from(
         .and_then(|metrics| metrics.listen.as_deref());
 
     match listen {
-        Some(address) => Ok(Some(address.parse().map_err(|_| {
+        Some(address) => Ok(Some(muru_config::listen::tcp(address).map_err(|_| {
             format!("[metrics] listen = {address:?} is not an address such as 127.0.0.1:9464")
         })?)),
         None => Ok(None),
@@ -517,13 +515,13 @@ fn dashboard_from(
     flag: Option<SocketAddr>,
 ) -> Result<Option<SocketAddr>, String> {
     let address = match flag {
-        Some(address) => Some(address),
+        Some(address) => Some(muru_config::listen::canonical(address)),
         None => document
             .dashboard
             .as_ref()
             .and_then(|dashboard| dashboard.listen.as_deref())
             .map(|address| {
-                address.parse::<SocketAddr>().map_err(|_| {
+                muru_config::listen::tcp(address).map_err(|_| {
                     format!(
                         "[dashboard] listen = {address:?} is not an address such as 127.0.0.1:8090"
                     )
@@ -761,9 +759,7 @@ pub fn listener_certificates_from(
             .check()
             .map_err(|error| format!("listener {}: {error}", listener.address))?;
 
-        let address = listener
-            .address
-            .parse()
+        let address = muru_config::listen::tcp(&listener.address)
             .map_err(|_| format!("listener address {:?} is not IP:PORT", listener.address))?;
         all.push((address, certificate.clone()));
     }
@@ -1441,6 +1437,36 @@ mod tests {
         // The dashboard has no actions to switch on (issue 547).
 
         assert!(muru_config::Document::parse("[dashboard]\nactions = true\n").is_err());
+    }
+
+    #[test]
+    fn a_mapped_loopback_address_is_read_as_the_loopback_address() {
+        // Issue 1334: the dashboard's address is loopback and so allowed,
+        // and the listener is the IPv4 one every later test sees.
+
+        let settings = settings(
+            "[[listener]]\naddress = '[::ffff:127.0.0.1]:9080'\n\
+             [metrics]\nlisten = '[::ffff:127.0.0.1]:9464'\n\
+             [dashboard]\nlisten = '[::ffff:127.0.0.1]:8090'\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings.listeners,
+            vec![("127.0.0.1:9080".parse().unwrap(), false)]
+        );
+        assert_eq!(settings.metrics, Some("127.0.0.1:9464".parse().unwrap()));
+        assert_eq!(settings.dashboard, Some("127.0.0.1:8090".parse().unwrap()));
+
+        assert_eq!(
+            crate::local_names::listeners(crate::locations::Mode::User, true, &settings.listeners)
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::urls::address_name(settings.listeners[0].0),
+            "localhost"
+        );
     }
 
     #[test]

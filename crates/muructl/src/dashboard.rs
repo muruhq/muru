@@ -65,8 +65,7 @@ pub struct Inputs {
 
 /// Bind the dashboard's address, which must be on loopback.
 pub async fn bind(address: &str) -> anyhow::Result<tokio::net::TcpListener> {
-    let address: SocketAddr = address
-        .parse()
+    let address: SocketAddr = muru_config::listen::tcp(address)
         .map_err(|_| anyhow::anyhow!("{address:?} is not an address such as 127.0.0.1:8081"))?;
     anyhow::ensure!(
         address.ip().is_loopback(),

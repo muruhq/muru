@@ -1501,17 +1501,14 @@ fn prepare(
         _ => layered.text("entrypoint").map(str::to_owned),
     };
 
-    let listen: SocketAddr = layered
-        .text("listen")
-        .unwrap_or(DEFAULT_LISTEN)
-        .parse()
-        .with_context(|| "--listen takes IP:PORT")?;
+    let listen: SocketAddr =
+        muru_config::listen::tcp(layered.text("listen").unwrap_or(DEFAULT_LISTEN))
+            .with_context(|| "--listen takes IP:PORT")?;
 
     let admin_listen = match layered.text("admin_listen").unwrap_or(DEFAULT_ADMIN_LISTEN) {
         "off" => None,
         address => Some(
-            address
-                .parse::<SocketAddr>()
+            muru_config::listen::tcp(address)
                 .with_context(|| "--admin-listen takes IP:PORT or off")?,
         ),
     };

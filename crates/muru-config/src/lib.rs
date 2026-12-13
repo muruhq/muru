@@ -24,6 +24,8 @@ pub mod schema;
 pub mod templates;
 pub mod vars;
 
+pub use muru_common::listen;
+
 /// The interface an entrypoint speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
