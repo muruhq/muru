@@ -319,9 +319,10 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         "\n[[client_class]]\nname = 'local'\naddresses = ['loopback', '127.0.0.0/8']\n"
         "\n[[client_class]]\nname = 'socket'\naddresses = ['unix']\n"
     )
+    port = support.free_port()
     daemon = start_daemon(
         tmp_path,
-        listeners=[(support.free_port(), False)],
+        listeners=[(port, False)],
         config_extra=f"\n[[listener]]\naddress = 'unix:http.sock'\n\n{trusted}{classes}",
     )
     socket = daemon.run_dir / "l" / "http.sock"
@@ -349,6 +350,12 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         assert completed.returncode == 0, completed.stderr
         environ: dict[str, Any] = json.loads(completed.stdout)["environ"]
         return environ
+
+    def logged() -> set[str]:
+        """The listeners the access log's records name."""
+
+        lines = daemon.muructl("logs", "--access", "--json").stdout.splitlines()
+        return {json.loads(line)["listener"] for line in lines}
 
     try:
         deploy_echo(daemon)
@@ -378,6 +385,17 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         environ = environ_of(daemon, {"X-Forwarded-For": "203.0.113.5"})
         assert environ["REMOTE_ADDR"] == "127.0.0.1"
         assert environ["muru.client_class"] == "local"
+
+        # The access log's JSON says which listener each request came in
+        # on, the socket by its resolved path (issue 1338).
+
+        listeners = {name, f"127.0.0.1:{port}"}
+        deadline = time.monotonic() + 30
+
+        while logged() != listeners and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+        assert logged() == listeners
 
         # A restart of the daemon keeps the edge and its listeners: the
         # same socket file answers afterwards.

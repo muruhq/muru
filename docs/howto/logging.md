@@ -352,7 +352,8 @@ A JSON line has these fields:
 {"time": "2026-10-24T05:42:22.836Z", "request_id": "01M5P6WZBK740HFT2N80MAV4YV",
  "client": "127.0.0.1", "app": "shop", "release": "r1", "host": "shop.example.com",
  "virtual_host": "shop", "group": "default", "mount": "default", "method": "GET", "target": "/hello",
- "version": "HTTP/1.1", "status": 200, "reason": "", "bytes": 18, "worker": 0,
+ "version": "HTTP/1.1", "listener": "0.0.0.0:443", "status": 200, "reason": "", "bytes": 18,
+ "worker": 0,
  "retried": false, "queue_ms": 0.2, "app_ms": 0.3, "total_ms": 0.7, "snapshot": 3,
  "redirects": [],
  "client_class": "default", "websocket": null, "handoff": null,
@@ -372,6 +373,12 @@ configuration, empty when none took the request,
 `group` and `mount` are `default` or the named [worker
 group](worker-groups.md) and [mount](mounts.md), and `snapshot` is the
 version of the routing the edge used (0 in development mode).
+`listener` names the listener the request arrived on: its address, as
+`0.0.0.0:443`, `unix:` and the socket's path for a [Unix socket
+listener](behind-a-proxy.md#a-proxy-on-a-unix-socket), as
+`unix:/run/muru/l/http.sock`, or `tunnel` for a request that came
+through a run's [tunnel](tunnel.md). It is not on the compact line,
+which marks a tunnel's request with `tunnel=`.
 The fields from `edge_ms` to `body_ms` say where the request's time
 went, in milliseconds to the microsecond. They are the
 [phases the metrics count](metrics.md#where-a-requests-time-goes):

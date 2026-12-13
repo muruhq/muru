@@ -783,7 +783,8 @@ pub struct Record {
     pub target: String,
     /// The HTTP version, for example HTTP/1.1.
     pub version: String,
-    /// The address of the listener the request arrived on.
+    /// The name of the listener the request arrived on: its address,
+    /// `unix:` and the socket's path, or `tunnel`.
     pub listener: String,
     /// The response status.
     pub status: u16,
@@ -1983,13 +1984,16 @@ fn text_line(record: &Record) -> String {
     line
 }
 
-/// The structured form, one JSON object per line.
+/// The structured form, one JSON object per line. `listener` is the
+/// name of the listener the request arrived on (issue 1338): its
+/// address, `unix:` and the socket's path for a Unix socket listener,
+/// or `tunnel` for the listener of a run's tunnel.
 pub fn json_line(record: &Record) -> String {
     let (date, hours, minutes, seconds, millis) = civil(record.started);
     let mut line = String::with_capacity(320);
     let _ = write!(
         line,
-        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
+        "{{\"time\":\"{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z\",\"request_id\":{},\"client\":{},\"app\":{},\"release\":{},\"host\":{},\"virtual_host\":{},\"group\":{},\"mount\":{},\"method\":{},\"target\":{},\"version\":{},\"listener\":{},\"status\":{},\"reason\":{},\"bytes\":{},\"worker\":{},\"retried\":{},\"queue_ms\":{:.3},\"app_ms\":{:.3},\"total_ms\":{:.3},\"snapshot\":{},\"redirects\":[{}],\"client_class\":{},\"websocket\":{},\"handoff\":{},\"connection\":{},\"connection_requests\":{}}}",
         json_string(&record.request_id),
         json_string(&record.client.to_string()),
         json_string(&record.app),
@@ -2001,6 +2005,7 @@ pub fn json_line(record: &Record) -> String {
         json_string(&record.method),
         json_string(&record.target),
         json_string(&record.version),
+        json_string(&record.listener),
         record.status,
         json_string(&record.reason),
         record.bytes,
@@ -2322,6 +2327,30 @@ mod tests {
         let read = worker::RequestHead::decode(request.encode_to_vec().as_slice())
             .expect("the head decodes");
         assert_eq!(read.dispatched_mono_ns, 4_900_000);
+    }
+
+    #[test]
+    fn the_json_line_names_the_listener_the_request_arrived_on() {
+        // Issue 1338: the name the request's record has, between the
+        // version and the status, as `muructl debug request --json` has
+        // it.
+
+        let mut served = record("shop", 200, "/", Duration::from_millis(25));
+        let line = json_line(&served);
+        assert!(
+            line.contains(
+                ",\"version\":\"HTTP/1.1\",\"listener\":\"127.0.0.1:8080\",\"status\":200,"
+            ),
+            "{line}"
+        );
+
+        served.listener = "unix:/run/muru/l/http.sock".to_owned();
+        let line = json_line(&served);
+        let read: serde_json::Value = serde_json::from_str(&line).expect("a JSON line");
+        assert_eq!(read["listener"], "unix:/run/muru/l/http.sock");
+
+        served.listener = crate::tunnel::LISTENER.to_owned();
+        assert!(json_line(&served).contains(",\"listener\":\"tunnel\","));
     }
 
     #[test]
