@@ -19,22 +19,22 @@
 <text x="324.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">5</text>
 <text x="429.5" y="316.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">20</text>
 <text x="272.0" y="334.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">handler CPU, ms</text>
-<polyline points="114.5,128.7 219.5,163.1 324.5,215.7 429.5,251.1" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="114.5" cy="128.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<text x="114.5" y="118.7" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">37</text>
-<circle cx="219.5" cy="163.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<text x="219.5" y="153.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">11</text>
-<circle cx="324.5" cy="215.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<text x="324.5" y="233.7" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
-<circle cx="429.5" cy="251.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<text x="429.5" y="269.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.54</text>
-<polyline points="114.5,130.1 219.5,171.9 324.5,212.8 429.5,247.9" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="114.5" cy="130.1" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
-<text x="114.5" y="148.1" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">35</text>
-<circle cx="219.5" cy="171.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
-<text x="219.5" y="189.9" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">8.4</text>
-<circle cx="324.5" cy="212.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
-<text x="324.5" y="202.8" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
-<circle cx="429.5" cy="247.9" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
-<text x="429.5" y="237.9" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.60</text>
+<polyline points="114.5,140.8 219.5,179.3 324.5,229.0 429.5,255.7" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.5" cy="140.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="114.5" y="158.8" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">24</text>
+<circle cx="219.5" cy="179.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="219.5" y="169.3" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">6.5</text>
+<circle cx="324.5" cy="229.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="324.5" y="247.0" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">1.2</text>
+<circle cx="429.5" cy="255.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="429.5" y="245.7" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.46</text>
+<polyline points="114.5,136.8 219.5,179.6 324.5,228.0 429.5,265.3" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="114.5" cy="136.8" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="114.5" y="126.8" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">28</text>
+<circle cx="219.5" cy="179.6" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="219.5" y="197.6" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">6.4</text>
+<circle cx="324.5" cy="228.0" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="324.5" y="218.0" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">1.2</text>
+<circle cx="429.5" cy="265.3" r="4" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="429.5" y="283.3" font-size="11" fill="#191919" text-anchor="middle" font-weight="normal">0.33</text>
 </svg>

@@ -5,6 +5,10 @@
 Reads what run.py wrote. The charts are static SVG on a white card, each
 drawn beside a table of the same figures in the page; what is printed is
 what those tables are written from.
+
+Muru is drawn as the daemon runs it. The figures for muructl run and
+muructl serve are printed beside the daemon's, for the page's comparison
+of the three.
 """
 
 from __future__ import annotations
@@ -30,6 +34,20 @@ COLOR = {
     "granian-asgi": "#6a4ce2",
 }
 OWN = ("edge", "connect", "transit", "prepare", "return")
+MURU = "daemon"
+MODES = ("run", "serve", "daemon")
+
+# The nginx arrangements, in the order the page lists them, each with the
+# colour it has on the proxy charts.
+
+FRONTS = {
+    "": ("No proxy", "#257de0"),
+    "nginx-unix-keepalive": ("nginx, Unix socket, keepalive", "#f47230"),
+    "nginx-unix-close": ("nginx, Unix socket, connection per request", "#00b894"),
+    "nginx-tcp-keepalive": ("nginx, TCP, keepalive", "#f2a600"),
+    "nginx-tcp-close": ("nginx, TCP, connection per request", "#ee7fac"),
+}
+SERVERS = ["muru-wsgi", "gunicorn", "granian-wsgi", "muru-asgi", "uvicorn", "granian-asgi"]
 NOTE = "Linux VM, servers on 6 CPUs, load generator on 2."
 Cells = list[dict[str, Any]]
 
@@ -192,6 +210,27 @@ def bar_panel(
     return out
 
 
+def production(cells: Cells) -> Cells:
+    """The cells with Muru as the daemon runs it, under the names the charts give Muru."""
+
+    found = []
+
+    for cell in cells:
+        if cell["server"] == "muru":
+            if cell.get("mode", "run") != MURU:
+                continue
+
+            name = cell["variant"].split("@")[0].removesuffix(f"-{MURU}")
+            label = cell["label"].removesuffix(f" ({MURU})")
+            cell = {**cell, "variant": name, "label": label}
+        else:
+            cell = {**cell, "variant": cell["variant"].split("@")[0]}
+
+        found.append(cell)
+
+    return found
+
+
 def pick(cells: Cells, **axes: Any) -> dict[str, Any]:
     """The one cell with those values."""
 
@@ -225,6 +264,38 @@ def hello(cells: Cells) -> None:
             f"{key} | {b2b['mean_ms']:.3f}, {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
             f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | {mine}"
         )
+
+
+def modes(hello: Cells, share: Cells) -> None:
+    """Muru under muructl run, muructl serve and the daemon, side by side."""
+
+    print("MODES variant | b2b mean | idle mean | peak rps | cpu b2b, peak | own at 0 ms, 50%")
+
+    for interface in ("wsgi", "asgi"):
+        for mode in MODES:
+            key = f"muru-{interface}" + ("" if mode == "run" else f"-{mode}")
+            b2b, idle, peak = (
+                pick(hello, variant=key, load=load) for load in ("back to back", "idle", "peak")
+            )
+            empty = pick(share, variant=key, cpu_ms=0, utilisation=0.5)
+            print(
+                f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
+                f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | "
+                f"{own(empty):.3f} ({100 * own(empty) / empty['mean_ms']:.0f}%)"
+            )
+
+    print("MODES share interface cpu | run, serve, daemon: own ms at 50%")
+
+    for interface in ("wsgi", "asgi"):
+        for ms in (0, 1, 5, 20):
+            shown = []
+
+            for mode in MODES:
+                key = f"muru-{interface}" + ("" if mode == "run" else f"-{mode}")
+                cell = pick(share, variant=key, cpu_ms=ms, utilisation=0.5)
+                shown.append(f"{own(cell):.3f}")
+
+            print(interface, ms, ", ".join(shown))
 
 
 def share(cells: Cells, out: Path) -> None:
@@ -344,6 +415,65 @@ def pool(cells: Cells, out: Path) -> None:
     (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body))
 
 
+def proxy(hello: Cells, uneven: Cells, fronts: dict[str, Cells], out: Path) -> None:
+    """Every server with nothing in front and behind nginx: hello world and uneven costs."""
+
+    arranged = {"": hello + uneven, **fronts}
+    colors = [color for _, color in FRONTS.values()]
+    labels = {c["variant"]: c["label"] for c in hello}
+    groups = [labels[key] for key in SERVERS]
+
+    def cell(front: str, key: str, **axes: Any) -> dict[str, Any]:
+        return pick(arranged[front], variant=key, **axes)
+
+    for load, name, scale in (
+        ("back to back", "mean_ms", 1),
+        ("idle", "mean_ms", 1),
+        ("peak", "rps", 1),
+        ("peak", "cpu_ms_per_request", 1),
+    ):
+        print(f"PROXY hello {load} {name} | " + ", ".join(SERVERS))
+
+        for front, (title, _) in FRONTS.items():
+            row = [cell(front, key, load=load)[name] * scale for key in SERVERS]
+            print(f"{title} | " + " | ".join(f"{value:.3f}" for value in row))
+
+    for mix in ("even", "uneven"):
+        for load in (0.5, 0.75):
+            print(f"PROXY {mix} {load} p50/p90/p99 | " + ", ".join(SERVERS))
+
+            for front, (title, _) in FRONTS.items():
+                row = [cell(front, key, mix=mix, utilisation=load) for key in SERVERS]
+                shown = " | ".join(
+                    f"{c['p50_ms']:.1f}/{c['p90_ms']:.1f}/{c['p99_ms']:.1f}"
+                    + ("" if c["valid"] else " INVALID")
+                    for c in row
+                )
+                print(f"{title} | {shown}")
+
+    legend_names = [title for title, _ in FRONTS.values()]
+    body = legend(20, 70, legend_names[:3], colors[:3])
+    body += legend(20, 90, legend_names[3:], colors[3:])
+    values = [[cell(front, key, load="peak")["rps"] / 1000 for front in FRONTS] for key in SERVERS]
+    body += bar_panel(
+        62, 130, 860, 200, groups, colors, values, 300, "Thousands of requests a second"
+    )
+    title = "Peak requests a second for a 14 byte response, with and without nginx in front"
+    subtitle = f"64 connections; nginx counted on the servers' CPUs. {NOTE}"
+    (out / "proxy-peak.svg").write_text(document(960, 375, title, subtitle, body))
+
+    body = legend(20, 70, legend_names[:3], colors[:3])
+    body += legend(20, 90, legend_names[3:], colors[3:])
+    values = [
+        [cell(front, key, mix="uneven", utilisation=0.5)["p90_ms"] for front in FRONTS]
+        for key in SERVERS
+    ]
+    body += bar_panel(62, 130, 860, 200, groups, colors, values, 100, "Milliseconds")
+    title = "90th percentile response time when 2 requests in 100 are slow, with and without nginx"
+    subtitle = f"At 50% load; bars over 100 ms are cut off at the top and labelled. {NOTE}"
+    (out / "proxy-uneven-p90.svg").write_text(document(960, 375, title, subtitle, body))
+
+
 def main() -> int:
     """Draw every chart from one run's results and print the figures beside them."""
 
@@ -358,10 +488,13 @@ def main() -> int:
         cells: Cells = json.loads((source / f"{name}.json").read_text())
         return cells
 
-    hello(load("hello"))
-    share(load("share"), out)
-    uneven(load("uneven"), out)
-    pool(load("pool"), out)
+    modes(load("hello"), load("share"))
+    hello(production(load("hello")))
+    share(production(load("share")), out)
+    uneven(production(load("uneven")), out)
+    pool(production(load("pool")), out)
+    fronts = {front: production(load(f"proxy-{front}")) for front in FRONTS if front}
+    proxy(production(load("hello")), production(load("uneven")), fronts, out)
     return 0
 
 

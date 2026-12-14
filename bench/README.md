@@ -63,7 +63,11 @@ rate and error counts, and anything below 1.0 is not a valid measurement.
 pages of the documentation: the application (`pages_app.py`), the script
 that runs Muru, gunicorn, uvicorn and Granian through each scenario
 (`run.py`), and the script that draws the pages' charts and prints their
-tables from the results (`charts.py`). It runs on Linux only:
+tables from the results (`charts.py`). Muru runs under `muructl run`,
+`muructl serve` and the daemon in each scenario, and the `proxy` scenario
+runs every server behind nginx, over a Unix socket or TCP, with a pool of
+connections or one for each request. It runs on Linux only, with nginx
+installed for the `proxy` scenario:
 
     just vm-bench-pages --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/charts.py bench/results/pages-<time>
