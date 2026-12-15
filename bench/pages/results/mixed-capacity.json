@@ -1,0 +1,396 @@
+[
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 1000,
+  "every": 1.0,
+  "streams": {
+   "opened": 1000,
+   "ended": 1000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 20000,
+   "mean_ms": 1.27444095,
+   "p50_ms": 1.195,
+   "p90_ms": 2.088,
+   "p99_ms": 3.246,
+   "max_ms": 6.949000000000001
+  },
+  "idle": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.05859375,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.3203125,
+    "fds": 87
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.890625,
+    "fds": 22
+   }
+  },
+  "footprint": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.1953125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 149.046875,
+    "fds": 1080
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 86.9765625,
+    "fds": 2015
+   }
+  },
+  "cpu_share": 0.27896751268349407
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 5000,
+  "every": 1.0,
+  "streams": {
+   "opened": 5000,
+   "ended": 5000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 100000,
+   "mean_ms": 0.71952853,
+   "p50_ms": 0.709,
+   "p90_ms": 1.1540000000000001,
+   "p99_ms": 1.667,
+   "max_ms": 4.236
+  },
+  "idle": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.37890625,
+    "fds": 86
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.12890625,
+    "fds": 76
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.8359375,
+    "fds": 21
+   }
+  },
+  "footprint": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 269.83984375,
+    "fds": 5080
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.2734375,
+    "fds": 76
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 302.08984375,
+    "fds": 10015
+   }
+  },
+  "cpu_share": 0.3004988357767865
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 10000,
+  "every": 1.0,
+  "streams": {
+   "opened": 10000,
+   "ended": 10000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 200012,
+   "mean_ms": 0.7194823260604363,
+   "p50_ms": 0.7060000000000001,
+   "p90_ms": 1.176,
+   "p99_ms": 1.7229999999999999,
+   "max_ms": 4.579
+  },
+  "idle": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.3828125,
+    "fds": 94
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.015625,
+    "fds": 76
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.83203125,
+    "fds": 29
+   }
+  },
+  "footprint": {
+   "worker": {
+    "processes": 4,
+    "rss_mb": 429.4140625,
+    "fds": 10080
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.2109375,
+    "fds": 76
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 574.68359375,
+    "fds": 20015
+   }
+  },
+  "cpu_share": 0.477997526992241
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 20000,
+  "every": 1.0,
+  "streams": {
+   "opened": 20000,
+   "ended": 20000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 400037,
+   "mean_ms": 0.7526871389396481,
+   "p50_ms": 0.741,
+   "p90_ms": 1.229,
+   "p99_ms": 1.777,
+   "max_ms": 5.138
+  },
+  "idle": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.05078125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.21484375,
+    "fds": 92
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.76171875,
+    "fds": 27
+   }
+  },
+  "footprint": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.234375,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 753.78125,
+    "fds": 20080
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 1118.15234375,
+    "fds": 40015
+   }
+  },
+  "cpu_share": 0.7654963133274246
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 40000,
+  "every": 1.0,
+  "streams": {
+   "opened": 40000,
+   "ended": 40000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 799998,
+   "mean_ms": 0.8165729526823817,
+   "p50_ms": 0.7969999999999999,
+   "p90_ms": 1.3179999999999998,
+   "p99_ms": 1.9559999999999997,
+   "max_ms": 7.195
+  },
+  "idle": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.04296875,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.21875,
+    "fds": 86
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.3671875,
+    "fds": 21
+   }
+  },
+  "footprint": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.33203125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 1403.8125,
+    "fds": 40080
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 2201.72265625,
+    "fds": 80015
+   }
+  },
+  "cpu_share": 1.3309767397415582
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 40000,
+  "every": 10.0,
+  "streams": {
+   "opened": 40000,
+   "ended": 40000,
+   "cut": 0,
+   "statuses": {},
+   "errors": {}
+  },
+  "lateness": {
+   "events": 80000,
+   "mean_ms": 0.8792344624999999,
+   "p50_ms": 0.766,
+   "p90_ms": 1.221,
+   "p99_ms": 3.3310000000000004,
+   "max_ms": 17.259
+  },
+  "idle": {
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.44140625,
+    "fds": 24
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.01953125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.36328125,
+    "fds": 89
+   }
+  },
+  "footprint": {
+   "edge": {
+    "processes": 1,
+    "rss_mb": 2206.05859375,
+    "fds": 80015
+   },
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.30078125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 1332.21875,
+    "fds": 40080
+   }
+  },
+  "cpu_share": 0.2514966121772318
+ },
+ {
+  "variant": "muru-asgi-streams",
+  "part": "capacity",
+  "held": 80000,
+  "every": 10.0,
+  "streams": {
+   "opened": 65536,
+   "ended": 65536,
+   "cut": 0,
+   "statuses": {
+    "HTTP/1.1 503 Service Unavailable": 14464
+   },
+   "errors": {}
+  },
+  "lateness": {
+   "events": 131075,
+   "mean_ms": 0.7800072630173566,
+   "p50_ms": 0.761,
+   "p90_ms": 1.231,
+   "p99_ms": 1.954,
+   "max_ms": 9.116000000000001
+  },
+  "idle": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.0390625,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 118.35546875,
+    "fds": 94
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 27.7734375,
+    "fds": 29
+   }
+  },
+  "footprint": {
+   "other": {
+    "processes": 3,
+    "rss_mb": 81.3828125,
+    "fds": 76
+   },
+   "worker": {
+    "processes": 4,
+    "rss_mb": 2104.4296875,
+    "fds": 65616
+   },
+   "edge": {
+    "processes": 1,
+    "rss_mb": 3599.0234375,
+    "fds": 131087
+   }
+  },
+  "cpu_share": 0.5289976856452153
+ }
+]
