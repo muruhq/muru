@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 375" width="960" height="375" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="How late events reach 2,000 open streams, 99th percentile, as CPU views load the workers">
+<rect width="960" height="375" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">How late events reach 2,000 open streams, 99th percentile, as CPU views load the workers</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">One event a second on each stream; the middle of three starts. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru WSGI, streams handed to ASGI</text>
+<rect x="288" y="61" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="303.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru ASGI, CPU through to_thread</text>
+<rect x="549" y="61" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="564.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru ASGI, CPU handed to WSGI</text>
+<rect x="20" y="81" width="10" height="10" rx="2" fill="#6a4ce2"/>
+<text x="35.0" y="90.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Granian ASGI, CPU through to_thread</text>
+<rect x="302" y="81" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="317.0" y="90.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru WSGI, streams in a worker group</text>
+<text x="62.0" y="110.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Milliseconds</text>
+<line x1="62" x2="922" y1="330.0" y2="330.0" stroke="#e6e6e6"/>
+<text x="56.0" y="334.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="922" y1="280.0" y2="280.0" stroke="#e6e6e6"/>
+<text x="56.0" y="284.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<line x1="62" x2="922" y1="230.0" y2="230.0" stroke="#e6e6e6"/>
+<text x="56.0" y="234.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">200</text>
+<line x1="62" x2="922" y1="180.0" y2="180.0" stroke="#e6e6e6"/>
+<text x="56.0" y="184.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">300</text>
+<line x1="62" x2="922" y1="130.0" y2="130.0" stroke="#e6e6e6"/>
+<text x="56.0" y="134.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">400</text>
+<text x="169.5" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">No CPU load</text>
+<path d="M79.5,330.0 V330.0 Q79.5,328.9 80.6,328.9 H112.4 Q113.5,328.9 113.5,330.0 V330.0 Z" fill="#257de0"/>
+<text x="96.5" y="324.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.1</text>
+<path d="M115.5,330.0 V330.0 Q115.5,328.9 116.6,328.9 H148.4 Q149.5,328.9 149.5,330.0 V330.0 Z" fill="#f47230"/>
+<text x="132.5" y="324.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.1</text>
+<path d="M151.5,330.0 V330.0 Q151.5,328.9 152.6,328.9 H184.4 Q185.5,328.9 185.5,330.0 V330.0 Z" fill="#00b894"/>
+<text x="168.5" y="324.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.2</text>
+<path d="M187.5,330.0 V330.0 Q187.5,328.6 188.9,328.6 H220.1 Q221.5,328.6 221.5,330.0 V330.0 Z" fill="#6a4ce2"/>
+<text x="204.5" y="324.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.8</text>
+<path d="M223.5,330.0 V330.0 Q223.5,328.9 224.6,328.9 H256.4 Q257.5,328.9 257.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="240.5" y="324.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.2</text>
+<text x="384.5" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">50% CPU load</text>
+<path d="M294.5,330.0 V320.0 Q294.5,316.0 298.5,316.0 H324.5 Q328.5,316.0 328.5,320.0 V330.0 Z" fill="#257de0"/>
+<text x="311.5" y="312.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">28</text>
+<path d="M330.5,330.0 V329.2 Q330.5,325.2 334.5,325.2 H360.5 Q364.5,325.2 364.5,329.2 V330.0 Z" fill="#f47230"/>
+<text x="347.5" y="321.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">9.5</text>
+<path d="M366.5,330.0 V327.8 Q366.5,323.8 370.5,323.8 H396.5 Q400.5,323.8 400.5,327.8 V330.0 Z" fill="#00b894"/>
+<text x="383.5" y="319.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">12</text>
+<path d="M402.5,330.0 V319.2 Q402.5,315.2 406.5,315.2 H432.5 Q436.5,315.2 436.5,319.2 V330.0 Z" fill="#6a4ce2"/>
+<text x="419.5" y="311.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">30</text>
+<path d="M438.5,330.0 V330.0 Q438.5,329.3 439.2,329.3 H471.8 Q472.5,329.3 472.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="455.5" y="325.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<text x="599.5" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">75% CPU load</text>
+<path d="M509.5,330.0 V304.2 Q509.5,300.2 513.5,300.2 H539.5 Q543.5,300.2 543.5,304.2 V330.0 Z" fill="#257de0"/>
+<text x="526.5" y="296.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">60</text>
+<path d="M545.5,330.0 V320.4 Q545.5,316.4 549.5,316.4 H575.5 Q579.5,316.4 579.5,320.4 V330.0 Z" fill="#f47230"/>
+<text x="562.5" y="312.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">27</text>
+<path d="M581.5,330.0 V313.4 Q581.5,309.4 585.5,309.4 H611.5 Q615.5,309.4 615.5,313.4 V330.0 Z" fill="#00b894"/>
+<text x="598.5" y="305.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">41</text>
+<path d="M617.5,330.0 V255.7 Q617.5,251.7 621.5,251.7 H647.5 Q651.5,251.7 651.5,255.7 V330.0 Z" fill="#6a4ce2"/>
+<text x="634.5" y="247.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">157</text>
+<path d="M653.5,330.0 V330.0 Q653.5,328.8 654.7,328.8 H686.3 Q687.5,328.8 687.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="670.5" y="324.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.3</text>
+<text x="814.5" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">90% CPU load</text>
+<path d="M724.5,330.0 V283.1 Q724.5,279.1 728.5,279.1 H754.5 Q758.5,279.1 758.5,283.1 V330.0 Z" fill="#257de0"/>
+<text x="741.5" y="275.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">102</text>
+<path d="M760.5,330.0 V305.9 Q760.5,301.9 764.5,301.9 H790.5 Q794.5,301.9 794.5,305.9 V330.0 Z" fill="#f47230"/>
+<text x="777.5" y="297.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">56</text>
+<path d="M796.5,330.0 V297.3 Q796.5,293.3 800.5,293.3 H826.5 Q830.5,293.3 830.5,297.3 V330.0 Z" fill="#00b894"/>
+<text x="813.5" y="289.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">73</text>
+<path d="M832.5,330.0 V169.0 Q832.5,165.0 836.5,165.0 H862.5 Q866.5,165.0 866.5,169.0 V330.0 Z" fill="#6a4ce2"/>
+<text x="849.5" y="161.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">330</text>
+<path d="M868.5,330.0 V330.0 Q868.5,328.5 870.0,328.5 H901.0 Q902.5,328.5 902.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="885.5" y="324.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.9</text>
+</svg>

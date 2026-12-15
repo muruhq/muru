@@ -63,11 +63,34 @@ rate and error counts, and anything below 1.0 is not a valid measurement.
 pages of the documentation: the application (`pages_app.py`), the script
 that runs Muru, gunicorn, uvicorn and Granian through each scenario
 (`run.py`), and the script that draws the pages' charts and prints their
-tables from the results (`charts.py`). Muru runs under `muructl run`,
-`muructl serve` and the daemon in each scenario, and the `proxy` scenario
-runs every server behind nginx, over a Unix socket or TCP, with a pool of
-connections or one for each request. It runs on Linux only, with nginx
-installed for the `proxy` scenario:
+tables from the results (`charts.py`).
+
+`run.py`'s docstring describes each scenario. Between them they measure
+a hello world and Muru's share of a longer response, requests of uneven
+cost, a blocking handler on a pool of threads, gunicorn and uvicorn with
+their connections spread among their processes, every server behind nginx
+in four arrangements, TLS, idle connections, and CPU views beside
+long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
+and under `muructl run` and `muructl serve` as well where the pages
+compare the three.
+
+Most scenarios send their requests as visits: new connections at a steady
+rate, each sending two requests and closing. `oha` keeps its connections
+for a whole run, which no visitor does and which favours Muru over servers
+whose processes accept connections themselves, so it is used only where
+the cost of a request or a server's peak is what is measured. Two clients
+written in Rust are in `held/`: `visits` sends the visits, and `held`
+holds the event streams open.
+
+What a millisecond of Python is, in loop iterations, is measured once at
+the start of a run and shared by every server, so that each does the same
+work for a request. A cell printed as `DISTURBED` had another process in
+the machine take a tenth of a CPU or more while it was measured, and
+should be measured again.
+
+The measurements run on Linux only, with nginx installed for the
+scenarios that use it, and take several hours in all; name scenarios to run
+only those:
 
     just vm-bench-pages --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/charts.py bench/results/pages-<time>
@@ -76,7 +99,9 @@ The first leaves its results in the VM, under `~/muru/bench/results/`; copy
 the directory to the host before drawing the charts.
 
 The results the pages were written from are kept in `pages/results/`, with
-the versions and the machine in its `manifest.json`, so the charts and
-tables can be redrawn without a run:
+the versions and the machine in manifests beside them, so the charts and
+tables can be redrawn without a run. `manifest.json` goes with `hello` and
+`proxy`, `mixed-manifest.json` with the limit and capacity
+parts of `mixed`, and `visits-manifest.json` with the rest:
 
     uv run python bench/pages/charts.py bench/pages/results
