@@ -495,9 +495,17 @@ def unanswered(server: support.Server, least: float, most: float) -> None:
     timeout."""
 
     pid = None
+    slots = 'muru_slots_busy{app="plain-wsgi",release="r1",group="default",side="threads"}'
 
     try:
         assert server.get("/").status == 200
+
+        # The worker is stopped once that request has ended on the link
+        # and not only for the client (issue 1375): its slot is let go
+        # after its connection is back in the pool, so no slot busy means
+        # the connection is there for the first request below.
+
+        wait_for(lambda: f"{slots} 0\n" in run_metrics(server), timeout=10)
         pid = server.worker_pids()[0]
         os.kill(pid, signal.SIGSTOP)
 
@@ -509,8 +517,7 @@ def unanswered(server: support.Server, least: float, most: float) -> None:
         answers: list[int] = []
         first = threading.Thread(target=lambda: answers.append(server.get("/").status))
         first.start()
-        busy = 'muru_slots_busy{app="plain-wsgi",release="r1",group="default",side="threads"} 1\n'
-        wait_for(lambda: busy in run_metrics(server), timeout=10)
+        wait_for(lambda: f"{slots} 1\n" in run_metrics(server), timeout=10)
         started = time.monotonic()
         second = server.get("/", headers={"Accept": "application/json"})
         waited = time.monotonic() - started
