@@ -223,8 +223,7 @@ impl Pieces {
 /// not; and a payload longer than the buffer does not pass through it at
 /// all, being read straight into the memory it is kept in, so a small
 /// buffer costs a large body nothing. It was 32 KB, which measured 3 KB
-/// more resident memory for each new connection in the edge and up to 24
-/// KB for one that has carried enough to touch all of it.
+/// more resident memory in the edge for each open event stream.
 pub const READ_BUFFER: usize = 8 * 1024;
 
 /// Read one frame. Returns `None` on a clean end of stream at a frame boundary.
