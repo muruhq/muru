@@ -55,9 +55,7 @@ def post(port: int, body: bytes) -> support.Response:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
 
     try:
-        connection.request("POST", "/echo", body=body)
-        raw = connection.getresponse()
-        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.exchange(connection, "POST", "/echo", body)
     finally:
         connection.close()
 

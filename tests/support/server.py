@@ -17,7 +17,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -284,6 +284,40 @@ class Response:
         return [value for key, value in self.headers if key.lower() == name.lower()]
 
 
+def exchange(
+    connection: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    body: bytes | Iterable[bytes] | None = None,
+    headers: dict[str, str] | None = None,
+    encode_chunked: bool = False,
+) -> Response:
+    """Send one request on `connection` and read the whole response.
+
+    The edge answers a request whose declared body is over the limit
+    without reading the body, and closes the connection. `http.client`
+    sends the head and then the body, so the send can fail on a
+    connection that already holds the answer, and `http.client` raises
+    that without reading it (issue 1379). So the response is read after
+    a send that failed as well, as curl does, and the send's error is
+    raised only when there is no response to read.
+    """
+
+    try:
+        connection.request(
+            method, path, body=body, headers=headers or {}, encode_chunked=encode_chunked
+        )
+    except (BrokenPipeError, ConnectionResetError) as failed:
+        try:
+            raw = connection.getresponse()
+            return Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        except (OSError, http.client.HTTPException):
+            raise failed from None
+
+    raw = connection.getresponse()
+    return Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+
+
 @dataclass
 class Server:
     """A running `muructl run` serving one fixture application."""
@@ -338,9 +372,7 @@ class Server:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
 
         try:
-            connection.request(method, path, body=body, headers=headers or {})
-            raw = connection.getresponse()
-            return Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+            return exchange(connection, method, path, body, headers)
         finally:
             connection.close()
 
@@ -368,9 +400,7 @@ class Server:
         )
 
         try:
-            connection.request(method, path, body=body, headers=headers or {})
-            raw = connection.getresponse()
-            return Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+            return exchange(connection, method, path, body, headers)
         finally:
             connection.close()
 

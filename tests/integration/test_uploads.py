@@ -202,9 +202,7 @@ def post(
     connection = http.client.HTTPConnection("127.0.0.1", site.daemon.port, timeout=60)
 
     try:
-        connection.request("POST", path, body=body, headers=headers, encode_chunked=chunked)
-        raw = connection.getresponse()
-        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.exchange(connection, "POST", path, body, headers, encode_chunked=chunked)
     finally:
         connection.close()
 
