@@ -1129,7 +1129,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     }
 
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(32 * 1024, FdReader::new(read_half));
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
     let mut writer = write_half;
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),

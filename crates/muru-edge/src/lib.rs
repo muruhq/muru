@@ -2212,7 +2212,14 @@ async fn serve<I>(
         let connection = Arc::clone(&connection);
         let on = Arc::clone(&on);
         let _ = first_request.send_replace(true);
-        async move {
+
+        // Issue 1359: the future is boxed on its own, so that its
+        // memory, some 19 KB, goes back when the response head is made.
+        // hyper otherwise keeps the room for it in the connection's own
+        // state, for as long as the connection is open: under every
+        // streaming response and every idle keep-alive connection.
+
+        Box::pin(async move {
             // Section 11.7: the request's place on its connection, and in
             // a development run that keeps records, its headers as they
             // arrived, masked.
@@ -3566,7 +3573,7 @@ async fn serve<I>(
             }
 
             Ok::<_, Infallible>(response)
-        }
+        })
     });
 
     // With upgrades, so a 101 hands the connection over for WebSockets.
