@@ -1097,6 +1097,10 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Ok((run_args, mode, layered)) => {
             muru_common::log::json_lines(mode.json);
 
+            if let Some(raised) = crate::OPEN_FILES_RAISED.get() {
+                crate::open_files_raised(*raised);
+            }
+
             for line in &mode.start_lines {
                 muru_common::muru_println!("{line}");
             }

@@ -1424,6 +1424,7 @@ dependencies = [
  "jiff 0.2.43",
  "libc",
  "minijinja",
+ "rustix",
  "serde_json",
  "tempfile",
 ]

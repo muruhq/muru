@@ -188,6 +188,63 @@ fn permit(file: &SocketFile, (uid, gid): (Option<u32>, Option<u32>)) -> Result<(
         .map_err(|error| format!("the socket's mode could not be set: {error}"))
 }
 
+/// Take note of a failed accept on one of the listeners beside the edge's
+/// (the admin port, the metrics and webhook endpoints, a control socket),
+/// as the edge does on its own (section 4.18, issue 1356): a failure of
+/// the one connection or a shortage of descriptors or memory is logged,
+/// no more often than every ten seconds, and the loop goes on after a
+/// pause for a shortage. `what` names the listener in the log. The error
+/// comes back when it is the listening socket's own, which ends the loop.
+pub async fn accept_failed(
+    what: &str,
+    error: std::io::Error,
+    failures: &mut muru_common::accept::Failures,
+) -> std::io::Result<()> {
+    let Some(retry) = failures.failed(&error) else {
+        return Err(error);
+    };
+
+    if let Some(report) = retry.report {
+        tracing::warn!("a connection to {what} could not be accepted: {report}");
+    }
+
+    if let Some(pause) = retry.pause {
+        tokio::time::sleep(pause).await;
+    }
+
+    Ok(())
+}
+
+/// The connections of a listener as a stream that outlives a failed
+/// accept, for the servers that take one (issue 1356): a failure of the
+/// one connection or a shortage is dealt with as [`accept_failed`] does
+/// and never reaches the server, which would end at it. A failure of the
+/// listening socket itself is passed on.
+pub fn surviving<S, T>(
+    incoming: S,
+    what: &'static str,
+) -> impl futures::Stream<Item = std::io::Result<T>>
+where
+    S: futures::Stream<Item = std::io::Result<T>>,
+{
+    use futures::StreamExt as _;
+
+    let state = (Box::pin(incoming), muru_common::accept::Failures::new());
+
+    futures::stream::unfold(state, move |(mut incoming, mut failures)| async move {
+        loop {
+            match incoming.next().await? {
+                Ok(connection) => return Some((Ok(connection), (incoming, failures))),
+                Err(error) => {
+                    if let Err(error) = accept_failed(what, error, &mut failures).await {
+                        return Some((Err(error), (incoming, failures)));
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// The backlog of a listener's socket, as the standard library gives a
 /// TCP listener.
 const BACKLOG: i32 = 128;

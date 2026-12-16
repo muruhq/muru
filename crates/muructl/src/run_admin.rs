@@ -1663,7 +1663,10 @@ pub async fn serve(
     // run, the group as well under muructl serve (section 13.9).
 
     crate::serve::group_writable(&socket, 0o770);
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let incoming = muru_controller::listen::surviving(
+        tokio_stream::wrappers::UnixListenerStream::new(listener),
+        "the admin socket",
+    );
     let service = AdminServer::new(Service { state });
 
     Ok(async move {

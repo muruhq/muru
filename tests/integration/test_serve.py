@@ -392,8 +392,22 @@ def test_sigterm_fails_readiness_and_keeps_accepting_for_the_delay(tmp_path: Pat
         serve.stop()
 
 
+def with_a_low_limit_on_open_files(command: list[str]) -> list[str]:
+    """The command line that runs `command` with a soft limit on open
+    files of 1,024, below the hard limit, so that serve raises it."""
+
+    lower = (
+        "import os, resource, sys\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))\n"
+        "os.execv(sys.argv[1], sys.argv[1:])"
+    )
+
+    return [sys.executable, "-c", lower, *command]
+
+
 def test_everything_goes_to_standard_output_without_times(tmp_path: Path) -> None:
-    serve = start(tmp_path)
+    serve = start(tmp_path, wrap=with_a_low_limit_on_open_files)
 
     try:
         serve.get("/")
@@ -405,6 +419,9 @@ def test_everything_goes_to_standard_output_without_times(tmp_path: Path) -> Non
     assert serve.stderr == []
     assert any(line.startswith("muru.host[") for line in lines), lines
     assert any(line.startswith("muru: serving plain_wsgi:application") for line in lines), lines
+    assert any(
+        line.startswith("muru: the limit on open files was raised from 1024 to ") for line in lines
+    ), lines
 
     # The access line starts with the request's full UTC time, since
     # standard output is a pipe here; the other lines have none.

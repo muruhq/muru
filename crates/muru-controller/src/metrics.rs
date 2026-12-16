@@ -20,15 +20,24 @@ use crate::daemon::Command;
 /// The content type of the Prometheus text exposition.
 pub const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// Serve `/metrics` on the listener until accepting fails, asking the
+/// Serve `/metrics` on the listener until the listener itself fails, asking the
 /// daemon for the exposition on each request, and the probes.
 pub async fn serve(
     listener: TcpListener,
     commands: mpsc::Sender<Command>,
     probes: crate::probes::Probes,
 ) -> anyhow::Result<()> {
+    let mut failures = muru_common::accept::Failures::new();
+
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                crate::listen::accept_failed("the metrics endpoint", error, &mut failures).await?;
+                continue;
+            }
+        };
+
         let commands = commands.clone();
         let probes = probes.clone();
         tokio::spawn(async move {

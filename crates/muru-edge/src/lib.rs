@@ -1620,16 +1620,28 @@ async fn accept(
         listener,
         _token: Arc::clone(&shared.connections),
     };
+    let mut failures = muru_common::accept::Failures::new();
 
     loop {
         if *draining.borrow() == Phase::Draining {
             return Ok(());
         }
 
-        let (stream, peer) = tokio::select! {
-            accepted = accepting.listener.accept() => accepted?,
+        let accepted = tokio::select! {
+            accepted = accepting.listener.accept() => accepted,
             _ = draining.wait_for(|phase| *phase == Phase::Draining) => return Ok(()),
         };
+
+        // Issue 1356: a failed accept is not the end of the listener.
+
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                accept_failed(error, &mut failures, &on.listener, &shared, &mut draining).await?;
+                continue;
+            }
+        };
+
         let _ = stream.set_nodelay(true);
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
@@ -1767,6 +1779,44 @@ async fn accept(
     }
 }
 
+/// Take note of a failed accept on a listener (section 4.18, issue 1356).
+/// A failure of the one connection, or a shortage of descriptors or
+/// memory, is counted and logged, no more often than every ten seconds
+/// for a listener, and the loop goes on, so the connections the edge
+/// holds are served: after a shortage it waits a moment first, the
+/// connection it could not take being still in the backlog, and a drain
+/// ends that wait. Only a failure of the listening socket itself is an
+/// error, which ends the loop and the edge.
+async fn accept_failed(
+    error: std::io::Error,
+    failures: &mut muru_common::accept::Failures,
+    listener: &Address,
+    shared: &Shared,
+    draining: &mut tokio::sync::watch::Receiver<Phase>,
+) -> anyhow::Result<()> {
+    let Some(retry) = failures.failed(&error) else {
+        return Err(anyhow::Error::from(error).context(format!("accepting on {listener} failed")));
+    };
+
+    shared
+        .access_log
+        .metrics()
+        .count_accept_failure(&listener.to_string(), retry.failure.label());
+
+    if let Some(report) = retry.report {
+        tracing::warn!("a connection to {listener} could not be accepted: {report}");
+    }
+
+    if let Some(pause) = retry.pause {
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            _ = draining.wait_for(|phase| *phase == Phase::Draining) => {}
+        }
+    }
+
+    Ok(())
+}
+
 /// A listener as the connections it accepts know it.
 struct Local {
     /// What names the listener: its address, or `unix:` and its path.
@@ -1844,16 +1894,26 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
         listener: unix.listener,
         _token: Arc::clone(&shared.connections),
     };
+    let mut failures = muru_common::accept::Failures::new();
 
     loop {
         if *draining.borrow() == Phase::Draining {
             return Ok(());
         }
 
-        let stream = tokio::select! {
-            accepted = accepting.listener.accept() => accepted?.0,
+        let accepted = tokio::select! {
+            accepted = accepting.listener.accept() => accepted,
             _ = draining.wait_for(|phase| *phase == Phase::Draining) => return Ok(()),
         };
+
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                accept_failed(error, &mut failures, &on.listener, &shared, &mut draining).await?;
+                continue;
+            }
+        };
+
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
         let on = Arc::clone(&on);

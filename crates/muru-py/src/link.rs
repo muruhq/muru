@@ -236,12 +236,33 @@ pub fn serve(socket_path: &str, shared: Arc<Shared>, lifecycle: Lifecycle) -> Re
                 .spawn(move || gil_watch(timeout, &stop, report))?;
         }
 
+        // Issue 1356: a failed accept is not the end of the worker. One
+        // of the listening socket itself still is.
+
+        let mut failures = muru_common::accept::Failures::new();
+
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    tokio::spawn(serve_connection(stream, Arc::clone(&accepting)));
-                }
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        tokio::spawn(serve_connection(stream, Arc::clone(&accepting)));
+                    }
+                    Err(error) => {
+                        let Some(retry) = failures.failed(&error) else {
+                            return Err(error.into());
+                        };
+
+                        if let Some(report) = retry.report {
+                            eprintln!(
+                                "muru: a connection from the edge could not be accepted: {report}"
+                            );
+                        }
+
+                        if let Some(pause) = retry.pause {
+                            tokio::time::sleep(pause).await;
+                        }
+                    }
+                },
                 asked = signals.next() => match asked {
                     Asked::Stop => break,
                     Asked::ReopenLogs => Lifecycle::call(reopen_logs, "on_reopen_logs"),

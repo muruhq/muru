@@ -1880,7 +1880,26 @@ fn serve_control(
     let shared = Arc::clone(shared);
 
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        let mut failures = muru_common::accept::Failures::new();
+
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    let failed = crate::listen::accept_failed(
+                        "a relay's control socket",
+                        error,
+                        &mut failures,
+                    );
+
+                    if failed.await.is_err() {
+                        break;
+                    }
+
+                    continue;
+                }
+            };
+
             let status = shared.status.subscribe();
             let events = shared.events.subscribe();
             let reopens = shared.reopens.subscribe();

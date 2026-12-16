@@ -1406,6 +1406,39 @@ fn outlives_its_reader(command: &Command) -> bool {
     )
 }
 
+/// Whether a command serves connections, or starts and looks after the
+/// processes that do: the ones whose limit on open files is raised when
+/// they start (section 4.18, ADR 0144).
+fn serves(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Run(_)
+            | Command::Detour {
+                command: detour::DetourCommand::Run(_),
+            }
+            | Command::Serve(_)
+            | Command::ServeStatic(_)
+            | Command::Edge { .. }
+            | Command::Daemon {
+                command: admin::DaemonCommand::Run(_),
+            }
+    )
+}
+
+/// The change made to the limit on open files, kept for `muructl serve`
+/// to report.
+pub(crate) static OPEN_FILES_RAISED: std::sync::OnceLock<muru_common::open_files::Raised> =
+    std::sync::OnceLock::new();
+
+/// Say that the limit on open files was raised.
+pub(crate) fn open_files_raised(raised: muru_common::open_files::Raised) {
+    tracing::info!(
+        "the limit on open files was raised from {} to {}",
+        raised.from,
+        raised.to
+    );
+}
+
 fn main() -> anyhow::Result<()> {
     // Section 6.10: as a container's PID 1, muructl forks first and the
     // parent stays as the init; everything below is the child.
@@ -1477,6 +1510,24 @@ fn main() -> anyhow::Result<()> {
     // reaches and saying where a change went.
 
     admin::set_running(running(&cli.command));
+
+    // Section 4.18 (issue 1356, ADR 0144): a process that serves holds a
+    // descriptor or two for every connection, so its soft limit on open
+    // files goes up to the hard one before anything is started, and the
+    // hosts, the workers and the edge it starts inherit that.
+
+    if serves(&cli.command)
+        && let Some(raised) = muru_common::open_files::raise()
+    {
+        // muructl serve says so once its lines go where it sends them, in
+        // the format asked for (section 13.9).
+
+        if matches!(cli.command, Command::Serve(_)) {
+            let _ = OPEN_FILES_RAISED.set(raised);
+        } else {
+            open_files_raised(raised);
+        }
+    }
 
     // Section 13.9: nothing muructl serve runs installs or downloads.
 
