@@ -27,11 +27,26 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 rm -rf "$work/target/debug/incremental" "$work/target/release/incremental"
 
-# Builds and docker images need about 5 GB. When less is free, the dev
-# profile's build output in the copy goes (issue 991), at the cost of a
-# full rebuild; if that is not enough, the run stops.
+# What earlier runs left in the temporary directory goes first (issue
+# 1339): pytest keeps the directories of its last three runs there, and
+# the scenarios that run as root leave files in them that only root can
+# remove.
+sudo rm -rf "/tmp/pytest-of-$(id -un)"
 
-min_free_kb=$((5 * 1024 * 1024))
+# So does what uv's cache no longer needs: each run builds the extension
+# anew and installs it, and the cache keeps every one of them, which was
+# 7 GB when this was added.
+uv cache prune --quiet
+
+# A whole run of the test action was measured to take 13 GB of disk from
+# nothing built (issue 1339): the dev profile's build of the workspace
+# and of the extension, the free-threaded wheel and virtualenv, and the
+# temporary directories of two passes of the integration suite. When less
+# than that and a margin is free, the dev profile's build output in the
+# copy goes (issue 991), at the cost of a full rebuild; if that is not
+# enough, the run stops.
+
+min_free_kb=$((16 * 1024 * 1024))
 free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
 
 if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
@@ -41,7 +56,7 @@ if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
 fi
 
 if [ "$free_kb" -lt "$min_free_kb" ]; then
-    echo "error: the VM has $((free_kb / 1024))MB free, less than the 5GB builds and docker images need" >&2
+    echo "error: the VM has $((free_kb / 1024))MB free, less than the $((min_free_kb / 1024 / 1024))GB a run needs" >&2
     exit 1
 fi
 
@@ -63,8 +78,36 @@ rsync -a --delete \
     "$source/" "$work/"
 cd "$work"
 
-uv python install 3.15 3.15t
-uv sync --only-group dev --only-group fixtures --only-group grpc --python 3.15
+# The interpreters are brought to their newest patch release on each run
+# (issue 1349), as CI's runners have them, which install afresh: a test
+# can pass on one patch release and fail on the next. The releases uv can
+# install are a list inside uv itself, so uv is brought up to date first;
+# a uv that was not installed by its own installer says so and is left.
+uv self update || echo "uv was not updated; the interpreters are the newest this uv knows" >&2
+uv python install --upgrade 3.15 3.15t
+
+# The newest installed release of a minor version without the build
+# suffix a free-threaded one has, as 3.15.3.
+newest_python() {
+    uv python list "$1" --only-installed --managed-python 2>/dev/null |
+        sed -n 's/^cpython-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*/\1/p' |
+        sort -t. -k3,3n | tail -n 1
+}
+
+# uv sync keeps a virtualenv whose interpreter is still installed, so one
+# made with an older patch release is removed and made again.
+python=$(newest_python 3.15)
+
+if [ -x .venv/bin/python ]; then
+    venv_python=$(.venv/bin/python -c 'import platform; print(platform.python_version())' 2>/dev/null || echo broken)
+
+    if [ "$venv_python" != "$python" ]; then
+        echo "the virtualenv has Python $venv_python and the newest is $python; making it again" >&2
+        rm -rf .venv
+    fi
+fi
+
+uv sync --only-group dev --only-group fixtures --only-group grpc --python "$python"
 (cd packages/muru && uv run --project ../.. maturin develop)
 
 case "$action" in

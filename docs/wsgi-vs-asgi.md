@@ -520,11 +520,12 @@ What the measurement shows:
   streams, the edge held 65,536 and answered the rest 503.
 
 - **On many machines the open-file limit comes first.** A process
-  started from a login shell, or in a container, is often allowed only
-  1,024 open files. At two open files a stream, that is about 500
-  streams for the edge. The packaged [systemd units](howto/systemd.md)
-  set `LimitNOFILE=1048576`; a container, or a daemon started by hand,
-  needs its limit raised in the same way.
+  started from a login shell, or in a container, is often given a soft
+  limit of 1,024 open files, which at two open files a stream is about
+  500 streams for the edge. Muru raises its soft limit to the hard
+  limit when it starts, so it is the hard limit that counts (see
+  [open files](howto/connections.md#open-files)). The packaged
+  [systemd units](howto/systemd.md) set `LimitNOFILE=1048576`.
 
 So a worker that holds long-lived connections can take a `concurrency`
 in the thousands or tens of thousands. What to size it by is the

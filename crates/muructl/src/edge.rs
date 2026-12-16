@@ -225,7 +225,10 @@ pub async fn run(args: EdgeRunArgs) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&args.control);
     let control = tokio::net::UnixListener::bind(&args.control)
         .with_context(|| format!("binding the control socket {}", args.control.display()))?;
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(control);
+    let incoming = muru_controller::listen::surviving(
+        tokio_stream::wrappers::UnixListenerStream::new(control),
+        "the edge's control socket",
+    );
     let service = EdgeControlServer::new(Control {
         pools,
         resolver,
@@ -375,7 +378,33 @@ fn hand_back_listeners(
         .with_context(|| format!("binding the listener socket {}", path.display()))?;
 
     Ok(std::thread::spawn(move || {
-        for connection in socket.incoming().flatten() {
+        let mut failures = muru_common::accept::Failures::new();
+
+        loop {
+            // Issue 1356: a failed accept comes back at once for as long
+            // as its cause lasts, so a shortage is waited out.
+
+            let connection = match socket.accept() {
+                Ok((connection, _)) => connection,
+                Err(error) => {
+                    let Some(retry) = failures.failed(&error) else {
+                        break;
+                    };
+
+                    if let Some(report) = retry.report {
+                        tracing::warn!(
+                            "a connection to the listener socket could not be accepted: {report}"
+                        );
+                    }
+
+                    if let Some(pause) = retry.pause {
+                        std::thread::sleep(pause);
+                    }
+
+                    continue;
+                }
+            };
+
             for listener in &listeners {
                 if muru_controller::fdpass::send_fd(&connection, listener.as_raw_fd()).is_err() {
                     break;

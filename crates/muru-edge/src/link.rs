@@ -17,7 +17,7 @@
 //! is told to send a streamed body only once the worker's CONTINUE frame
 //! says the application is reading it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Seek as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -90,6 +90,104 @@ pub(crate) struct Conn {
     pub(crate) writer: Writer,
 }
 
+/// How long a connection stays idle in a worker's pool before it is
+/// closed (section 5.1, issue 1369). The pool hands out the connection
+/// used last, so one that has waited this long is one the last minute's
+/// requests never needed at once: a minute spans the gaps of ordinary
+/// traffic, so steady load opens nothing again, and is soon enough that
+/// a burst's descriptors and buffers, here and in the worker, are not
+/// held for as long as the worker lives.
+const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(60);
+
+/// How many of the connections idle in a worker's pool are kept however
+/// long they wait, beside those in use when the pool is looked through,
+/// so the first requests after a quiet time, and a little more load
+/// than there was, open none: a page and the few requests a browser
+/// makes beside it. Each costs a descriptor and a read buffer at both
+/// ends.
+const IDLE_KEPT: usize = 4;
+
+/// How often a worker's pool is looked through for connections to
+/// close. One look for each worker, not a timer for each connection: a
+/// connection is closed between `IDLE_CLOSE_AFTER` and this much later.
+const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// A connection idle in a worker's pool, and since when.
+struct Idle {
+    conn: Conn,
+    since: Instant,
+}
+
+/// The idle connections kept to one worker, as a stack: the one put
+/// back last is at the back and is taken first, so the ones the load
+/// does not need sink to the front, oldest first, where the sweep finds
+/// them. The order is also the order of `since`.
+#[derive(Default)]
+struct IdlePool {
+    idle: Mutex<VecDeque<Idle>>,
+}
+
+impl IdlePool {
+    /// The connection put back most recently.
+    fn take(&self) -> Option<Conn> {
+        let mut idle = self.idle.lock().expect("pool poisoned");
+        idle.pop_back().map(|idle| idle.conn)
+    }
+
+    /// Keep a connection for the next request.
+    fn put(&self, conn: Conn) {
+        self.put_at(conn, Instant::now());
+    }
+
+    /// [`IdlePool::put`] at a given time.
+    fn put_at(&self, conn: Conn, since: Instant) {
+        let mut idle = self.idle.lock().expect("pool poisoned");
+        idle.push_back(Idle { conn, since });
+    }
+
+    /// Close every connection, as for a worker that is stopping or
+    /// gone. They are taken under the lock and closed outside it.
+    fn clear(&self) {
+        let closing = std::mem::take(&mut *self.idle.lock().expect("pool poisoned"));
+        drop(closing);
+    }
+
+    /// Close the connections that have been idle for `IDLE_CLOSE_AFTER`
+    /// at `now`, all but the `IDLE_KEPT` put back last, and say how many
+    /// were closed. A request takes a connection under the same lock, so
+    /// it has either taken one before this sees it or finds it gone and
+    /// takes another or opens one: none is closed in a request's hands.
+    /// The closing itself, a system call for each, is done after the
+    /// lock is let go.
+    fn close_aged(&self, now: Instant) -> usize {
+        let closing: Vec<Idle> = {
+            let mut idle = self.idle.lock().expect("pool poisoned");
+            let spare = idle.len().saturating_sub(IDLE_KEPT);
+            let aged = idle
+                .iter()
+                .take(spare)
+                .take_while(|idle| now.saturating_duration_since(idle.since) >= IDLE_CLOSE_AFTER)
+                .count();
+            let closing = idle.drain(..aged).collect();
+
+            // A burst's worth of room is not kept for the few left.
+
+            if idle.capacity() > 64 && idle.len() * 4 < idle.capacity() {
+                idle.shrink_to_fit();
+            }
+
+            closing
+        };
+
+        closing.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.idle.lock().expect("pool poisoned").len()
+    }
+}
+
 struct WorkerSlots {
     path: PathBuf,
     /// Its index within its group, from HELLO: what the access log, the
@@ -118,7 +216,7 @@ struct WorkerSlots {
     mounts: HashMap<String, MountSlots>,
     /// The gRPC methods its mounts registered, from HELLO (section 6.13).
     grpc: Vec<pb::GrpcMethod>,
-    idle: Mutex<Vec<Conn>>,
+    idle: IdlePool,
 }
 
 /// One side of a worker (section 5.1): how many requests it takes at
@@ -185,7 +283,7 @@ impl WorkerSlots {
             })
             .collect();
 
-        Self {
+        let slots = Self {
             path,
             number: usize::try_from(hello.worker).unwrap_or(usize::MAX),
             default_async,
@@ -197,8 +295,10 @@ impl WorkerSlots {
             websocket_mounts: hello.websocket_mounts,
             mounts,
             grpc: hello.grpc_methods,
-            idle: Mutex::new(vec![conn]),
-        }
+            idle: IdlePool::default(),
+        };
+        slots.idle.put(conn);
+        slots
     }
 
     /// Whether a request to the mount runs on the event loop (sections
@@ -709,7 +809,9 @@ impl LinkPool {
                 }
             };
 
-            workers.push(Arc::new(WorkerSlots::new(path.clone(), hello, conn)));
+            let worker = Arc::new(WorkerSlots::new(path.clone(), hello, conn));
+            tokio::spawn(sweep_idle(Arc::downgrade(&worker)));
+            workers.push(worker);
         }
 
         // Every worker of a release registers the same methods.
@@ -938,7 +1040,7 @@ impl LinkPool {
 
             let idle = match avoid {
                 Some(_) => None,
-                None => worker.idle.lock().expect("pool poisoned").pop(),
+                None => worker.idle.take(),
             };
 
             // Section 4.8: a worker that cannot be connected to has seen
@@ -1014,19 +1116,35 @@ impl LinkPool {
     /// shown the worker to be stopping or gone, and the rest lead to the
     /// same process (issue 986).
     pub(crate) fn forget_idle(&self, worker: usize) {
-        self.workers[worker]
-            .idle
-            .lock()
-            .expect("pool poisoned")
-            .clear();
+        self.workers[worker].idle.clear();
     }
 
     fn put_back(&self, worker: usize, conn: Conn) {
-        self.workers[worker]
-            .idle
-            .lock()
-            .expect("pool poisoned")
-            .push(conn);
+        self.workers[worker].idle.put(conn);
+    }
+}
+
+/// Close the connections that stay idle in a worker's pool (section 5.1,
+/// issue 1369), for as long as some pool has the worker: a routing that
+/// keeps the worker keeps its connections and this with them, and when
+/// the last pool lets it go the connections close with it and this ends.
+async fn sweep_idle(worker: std::sync::Weak<WorkerSlots>) {
+    loop {
+        tokio::time::sleep(IDLE_SWEEP_EVERY).await;
+
+        let Some(worker) = worker.upgrade() else {
+            return;
+        };
+
+        let closed = worker.idle.close_aged(Instant::now());
+
+        if closed > 0 {
+            tracing::debug!(
+                worker = worker.number,
+                closed,
+                "closed idle connections to a worker"
+            );
+        }
     }
 }
 
@@ -1129,7 +1247,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     }
 
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(32 * 1024, FdReader::new(read_half));
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
     let mut writer = write_half;
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
@@ -4740,17 +4858,21 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use muru_proto::descriptors::FdReader;
     use muru_proto::frame::{self, kind};
     use muru_proto::worker::v1 as pb;
     use prost::Message;
     use tokio::io::BufReader;
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
 
     use tokio::sync::Semaphore;
 
-    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier, connect_within};
+    use super::{
+        Conn, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, REPLAY_LIMIT, Replay, Slot,
+        busier, connect_within,
+    };
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -5265,6 +5387,117 @@ mod tests {
         long.wrote(&bytes::Bytes::from_static(b"over"));
         long.stop(None, true);
         assert!(long.take().await.is_none());
+    }
+
+    /// A connection for an idle pool, with the worker's end of it.
+    fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
+        let (edge, worker) = UnixStream::pair().unwrap();
+        let (read_half, writer) = edge.into_split();
+        let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
+        (Conn { reader, writer }, worker.into_std().unwrap())
+    }
+
+    /// Whether the edge has closed the connection the worker's end is
+    /// of: a read that does not wait finds its end.
+    fn closed_by_the_edge(worker: &std::os::unix::net::UnixStream) -> bool {
+        use std::io::Read as _;
+
+        let mut byte = [0u8; 1];
+        let mut worker = worker;
+        matches!(worker.read(&mut byte), Ok(0))
+    }
+
+    #[tokio::test]
+    async fn connections_idle_for_a_minute_are_closed_and_a_few_are_kept() {
+        // Issue 1369: what a burst left, ten connections put back a
+        // second apart.
+
+        let pool = IdlePool::default();
+        let start = Instant::now();
+        let mut workers = Vec::new();
+
+        for second in 0..10 {
+            let (conn, worker) = idle_conn();
+            pool.put_at(conn, start + Duration::from_secs(second));
+            workers.push(worker);
+        }
+
+        // None has been idle for the time yet.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(59)), 0);
+        assert_eq!(pool.len(), 10);
+
+        // The three oldest have, and go; the others are not old enough.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(62)), 3);
+        assert_eq!(pool.len(), 7);
+
+        // Every one is old enough now: all but the few kept are closed,
+        // and the ones kept are those put back last, which the next
+        // request takes first.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(600)), 3);
+        assert_eq!(pool.len(), IDLE_KEPT);
+        assert_eq!(pool.close_aged(start + Duration::from_secs(6000)), 0);
+
+        let closed: Vec<bool> = workers.iter().map(closed_by_the_edge).collect();
+        assert_eq!(
+            closed,
+            [
+                true, true, true, true, true, true, false, false, false, false
+            ]
+        );
+
+        // A worker that is stopping has them all closed.
+
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+        assert!(workers.iter().all(closed_by_the_edge));
+    }
+
+    #[tokio::test]
+    async fn steady_load_opens_no_connection_again() {
+        // Issue 1369: a burst left 20 connections, and from then on six
+        // requests are in flight at a time, each for a second, with the
+        // pool swept every ten seconds, for ten minutes. The six the
+        // load uses are never idle for long, so they are never closed
+        // and no request finds the pool empty. Of the rest, the few
+        // kept stay beside them, as room for a little more load, and
+        // the others are closed.
+
+        let pool = IdlePool::default();
+        let start = Instant::now();
+        let mut workers = Vec::new();
+
+        for _ in 0..20 {
+            let (conn, worker) = idle_conn();
+            pool.put_at(conn, start);
+            workers.push(worker);
+        }
+
+        for second in 1..=600 {
+            let now = start + Duration::from_secs(second);
+            let taken: Vec<Conn> = (0..6)
+                .map(|_| pool.take().expect("a request found no idle connection"))
+                .collect();
+
+            if second % IDLE_SWEEP_EVERY.as_secs() == 0 {
+                pool.close_aged(now);
+            }
+
+            for conn in taken {
+                pool.put_at(conn, now);
+            }
+        }
+
+        assert_eq!(pool.len(), 6 + IDLE_KEPT);
+        let closed = workers.iter().filter(|worker| closed_by_the_edge(worker));
+        assert_eq!(closed.count(), 20 - 6 - IDLE_KEPT);
+
+        // When the load stops, the pool falls to the few it keeps.
+
+        pool.close_aged(start + Duration::from_secs(700));
+        assert_eq!(pool.len(), IDLE_KEPT);
     }
 
     #[tokio::test]

@@ -574,6 +574,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_accept_failures_total",
+        kind: Kind::Counter,
+        help: "Connections a listener could not accept, by reason: resources (the process or the system was out of open files, buffers or memory) or connection (the client had gone).",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_tls_handshakes_total",
         kind: Kind::Counter,
         help: "TLS handshakes a listener began, by result: completed, failed or timed_out.",
@@ -1061,6 +1067,7 @@ struct Inner {
     rate_limited: BTreeMap<(String, String, String), u64>,
     /// TLS handshakes by listener and result (section 4.3).
     tls_handshakes: BTreeMap<(String, &'static str), u64>,
+    accept_failures: BTreeMap<(String, &'static str), u64>,
     /// Requests that arrived through a tunnel, by application, the
     /// tunnel's listener and status class (sections 13.17 and 13.18).
     tunnel_requests: BTreeMap<(String, String, String), u64>,
@@ -1305,6 +1312,17 @@ impl Metrics {
             .or_default() += 1;
     }
 
+    /// Count a connection a listener could not accept (section 4.18,
+    /// issue 1356) by what the failure was about: `resources` or
+    /// `connection`.
+    pub fn count_accept_failure(&self, listener: &str, reason: &'static str) {
+        let mut inner = self.inner.lock().expect("metrics poisoned");
+        *inner
+            .accept_failures
+            .entry((listener.to_owned(), reason))
+            .or_default() += 1;
+    }
+
     /// Every sample of the request metrics.
     pub fn samples(&self) -> Vec<Sample> {
         let inner = self.inner.lock().expect("metrics poisoned");
@@ -1526,6 +1544,17 @@ impl Metrics {
                 labels: vec![
                     ("listener".to_owned(), listener.clone()),
                     ("result".to_owned(), (*result).to_owned()),
+                ],
+                value: *count as f64,
+            });
+        }
+
+        for ((listener, reason), count) in &inner.accept_failures {
+            samples.push(Sample {
+                name: "muru_accept_failures_total".to_owned(),
+                labels: vec![
+                    ("listener".to_owned(), listener.clone()),
+                    ("reason".to_owned(), (*reason).to_owned()),
                 ],
                 value: *count as f64,
             });

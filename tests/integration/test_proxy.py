@@ -293,6 +293,20 @@ def test_a_listener_has_proxy_settings_of_its_own(tmp_path: Path) -> None:
         daemon.stop()
 
 
+def somaxconn() -> int:
+    """The longest backlog the system gives a listening socket."""
+
+    import subprocess
+
+    if sys.platform == "linux":
+        return int(Path("/proc/sys/net/core/somaxconn").read_text())
+
+    listed = subprocess.run(
+        ["sysctl", "-n", "kern.ipc.somaxconn"], capture_output=True, text=True, check=True
+    )
+    return int(listed.stdout)
+
+
 def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Path) -> None:
     # Section 4.2: a listener on a Unix socket, named in the file by a
     # bare name, which is a socket in the directory `l` of the daemon's
@@ -301,6 +315,8 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
 
     import os
     import shutil
+    import signal
+    import socket as socket_module
     import stat
     import subprocess
 
@@ -437,6 +453,39 @@ def test_a_unix_socket_listener_is_served_kept_and_trusted_as_unix(tmp_path: Pat
         # class matches: the peer is `unix` to it, and no loopback client.
 
         assert environ["muru.client_class"] == "socket"
+
+        # Issue 1355: the socket's backlog is the system's largest, so
+        # the connections a proxy opens while the edge is not accepting
+        # wait for it and are not refused, as they are past a backlog
+        # of 128. The edge is stopped while they connect.
+
+        connections = min(somaxconn(), 300)
+        edge = int(
+            next(
+                line.split()[2]
+                for line in daemon.muructl("status").stdout.splitlines()
+                if line.startswith("edge")
+            )
+        )
+        waiting: list[socket_module.socket] = []
+        os.kill(edge, signal.SIGSTOP)
+
+        try:
+            for _ in range(connections):
+                client = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+                waiting.append(client)
+                client.setblocking(False)
+                client.connect(str(socket))
+                client.sendall(
+                    b"GET /info HTTP/1.1\r\nHost: echo.test\r\nConnection: close\r\n\r\n"
+                )
+        finally:
+            os.kill(edge, signal.SIGCONT)
+
+        for client in waiting:
+            client.settimeout(30)
+            assert client.recv(64).startswith(b"HTTP/1.1 200 "), "a connection that waited"
+            client.close()
 
         # A reload that removes the listener removes its file.
 

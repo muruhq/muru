@@ -214,6 +214,18 @@ impl Pieces {
     }
 }
 
+/// The size of the buffer a link connection is read through (section
+/// 5.2, issue 1359). Each connection has one for as long as it is open,
+/// in use or idle in a pool, so its size is paid for every request in
+/// flight and every event stream held. 8 KB takes a whole frame header
+/// and nearly every request and response head in one read, a head with
+/// large cookies or a long security policy included, where 4 KB would
+/// not; and a payload longer than the buffer does not pass through it at
+/// all, being read straight into the memory it is kept in, so a small
+/// buffer costs a large body nothing. It was 32 KB, which measured 3 KB
+/// more resident memory in the edge for each open event stream.
+pub const READ_BUFFER: usize = 8 * 1024;
+
 /// Read one frame. Returns `None` on a clean end of stream at a frame boundary.
 pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
     let Some(header) = read_header(reader).await? else {

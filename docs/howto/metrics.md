@@ -109,6 +109,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
+| `muru_accept_failures_total` | counter | listener, reason | connections a listener could not accept: `resources` (the process or the system was out of open files, socket buffers or memory) or `connection` (the client had gone before it was accepted), see the [connections guide](connections.md#open-files) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
 | `muru_tunnel_requests_total` | counter | app, listener, status | requests that arrived through a tunnel, by application, the tunnel's listener (`tunnel` for a [run's tunnel](tunnel.md), and `cloudflared` for a [named tunnel](named-tunnel.md) with no name of its own) and status class; a run's count includes the gate's own answers |
 | `muru_tunnel_gate_total` | counter | outcome | what the gate of a run's [tunnel](tunnel.md) answered itself: `refused` (no gate cookie), `entered` (an entry link used) or `entry_refused` (an entry link unknown, used or expired); under `muructl run --tunnel` |
@@ -429,10 +430,13 @@ to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
 
 Connections are opened when a worker starts, and after that when more
-requests are in a worker at once than it has had before. The rate at
-which they are opened is `rate(muru_link_connects_total[5m])`, which
-is near zero under a steady load, and rises after a deployment, when
-workers are replaced, and when a burst arrives after a quiet time. An
+requests are in a worker at once than it has connections for. The edge
+keeps a connection for the next request, and closes one that has been
+idle for a minute, keeping four idle to each worker, so the connections
+and open files of a burst are given back when it has passed. The rate
+at which connections are opened is `rate(muru_link_connects_total[5m])`,
+which is near zero under a steady load, and rises after a deployment,
+when workers are replaced, and when a burst arrives after a quiet time. An
 `outcome` of `timeout` is a worker that took the connection and did
 not answer for 5 seconds, or for what was left of the queue timeout of
 the request that opened it, which is a worker that is stopped or has

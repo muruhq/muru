@@ -392,8 +392,22 @@ def test_sigterm_fails_readiness_and_keeps_accepting_for_the_delay(tmp_path: Pat
         serve.stop()
 
 
+def with_a_low_limit_on_open_files(command: list[str]) -> list[str]:
+    """The command line that runs `command` with a soft limit on open
+    files of 1,024, below the hard limit, so that serve raises it."""
+
+    lower = (
+        "import os, resource, sys\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))\n"
+        "os.execv(sys.argv[1], sys.argv[1:])"
+    )
+
+    return [sys.executable, "-c", lower, *command]
+
+
 def test_everything_goes_to_standard_output_without_times(tmp_path: Path) -> None:
-    serve = start(tmp_path)
+    serve = start(tmp_path, wrap=with_a_low_limit_on_open_files)
 
     try:
         serve.get("/")
@@ -405,6 +419,9 @@ def test_everything_goes_to_standard_output_without_times(tmp_path: Path) -> Non
     assert serve.stderr == []
     assert any(line.startswith("muru.host[") for line in lines), lines
     assert any(line.startswith("muru: serving plain_wsgi:application") for line in lines), lines
+    assert any(
+        line.startswith("muru: the limit on open files was raised from 1024 to ") for line in lines
+    ), lines
 
     # The access line starts with the request's full UTC time, since
     # standard output is a pipe here; the other lines have none.
@@ -671,7 +688,11 @@ def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path
 
 def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:
     serve = start(
-        tmp_path, "--log-format", "json", env={"POD_NAME": "shop-1", "POD_NAMESPACE": "prod"}
+        tmp_path,
+        "--log-format",
+        "json",
+        env={"POD_NAME": "shop-1", "POD_NAMESPACE": "prod"},
+        wrap=with_a_low_limit_on_open_files,
     )
 
     try:
@@ -684,6 +705,15 @@ def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:
     records = [json.loads(line) for line in serve.output().splitlines()]
     kinds = {record["kind"] for record in records}
     assert {"muru", "app", "access", "serve.stopping", "serve.draining"} <= kinds, kinds
+
+    # A line of the instance's own logger is a record like the others
+    # (issue 1372).
+
+    assert any(
+        record.get("level") == "info"
+        and record["message"].startswith("the limit on open files was raised from 1024 to ")
+        for record in records
+    ), records
     assert all(record["time"].endswith("Z") for record in records)
     assert all((record["pod"], record["namespace"]) == ("shop-1", "prod") for record in records)
     host = next(record for record in records if record["kind"] == "app")

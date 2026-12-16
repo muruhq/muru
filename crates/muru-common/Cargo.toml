@@ -1,6 +1,6 @@
 [package]
 name = "muru-common"
-description = "Shared pieces of Muru: the writing of its own log lines and the times on them, process titles, files opened beneath a root directory, and error page templates."
+description = "Shared pieces of Muru: the writing of its own log lines and the times on them, process titles, files opened beneath a root directory, what a failed accept means, the limit on open files, and error page templates."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,7 @@ pages = ["dep:minijinja"]
 jiff = { workspace = true, optional = true }
 libc = { workspace = true }
 minijinja = { workspace = true, optional = true }
+rustix = { workspace = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]

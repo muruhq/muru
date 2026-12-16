@@ -27,6 +27,7 @@ hyper-util = { workspace = true }
 jiff = { workspace = true }
 libc = { workspace = true }
 muru-common = { workspace = true, features = ["pages"] }
+socket2 = { workspace = true }
 mime_guess = { workspace = true }
 minijinja = { workspace = true }
 multer = { workspace = true }

@@ -2766,7 +2766,7 @@ fn bind_listener(
     service: Option<crate::host::Identity>,
 ) -> Result<crate::edges::Listener, String> {
     let socket = match address {
-        Address::Tcp(tcp) => std::net::TcpListener::bind(tcp)
+        Address::Tcp(tcp) => muru_edge::bind_tcp(*tcp)
             .map(muru_edge::Socket::Tcp)
             .map_err(|error| bind_refused(error, *tcp, "listener").to_string()),
         Address::Unix(path) => {

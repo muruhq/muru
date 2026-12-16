@@ -90,7 +90,7 @@ struct Trigger {
     until: Option<String>,
 }
 
-/// Serve the endpoint on the listener until accepting fails.
+/// Serve the endpoint on the listener until the listener itself fails.
 pub async fn serve(
     listener: TcpListener,
     secret: Vec<u8>,
@@ -98,9 +98,17 @@ pub async fn serve(
     commands: mpsc::Sender<Command>,
 ) -> anyhow::Result<()> {
     let secret = Arc::new(secret);
+    let mut failures = muru_common::accept::Failures::new();
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                crate::listen::accept_failed("the overlay webhook", error, &mut failures).await?;
+                continue;
+            }
+        };
+
         let secret = Arc::clone(&secret);
         let store = Arc::clone(&store);
         let commands = commands.clone();

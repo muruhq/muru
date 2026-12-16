@@ -223,6 +223,11 @@ with `--fix`; the formatters keep what it inserts.
   fails, keep the feature branch, report the failure, and wait for
   instructions.
 
+- Once the branch is deleted, run `just mostlyclean`, which removes the dev
+  profile's build output from the checkout and from the Linux VM when it is
+  running. It grows to tens of gigabytes over a few branches. If the last
+  branch was not cleaned up after, do it before starting the next.
+
 - Feature branches are merged into `develop` with a merge commit (`gh pr
   merge --merge`), never squashed, so each commit on the branch survives
   with the issue it names, and the history shows one commit an issue. That
@@ -333,6 +338,7 @@ with `--fix`; the formatters keep what it inserts.
 | `just test-linux` | Linux suites inside the development container |
 | `just bench` | Performance scenarios against other servers (see bench/README.md; Linux for real numbers) |
 | `just docs` | Build the documentation from nothing, as CI does, with warnings as errors |
+| `just mostlyclean` | Remove the dev profile's build output from the checkout, and from the Linux VM when it is running |
 | `just changelog-draft` | Preview the changelog the fragments would produce |
 | `just changelog` | Build the changelog from the fragments, in the release pull request |
 | `just bump X.Y.Z` | Set the version in Cargo.toml, the only place it is stated |

@@ -546,6 +546,7 @@ def start(
     new_session: bool = False,
     reload: bool | None = False,
     cwd: Path | None = None,
+    open_files: tuple[int, int] | None = None,
 ) -> Server:
     """Start muructl for `module:callable`, skipping the test when it cannot run.
 
@@ -564,7 +565,9 @@ def start(
     `args` is left as given. The dashboard is on a free port, recorded as
     the server's `dashboard_port`, unless `args` set --dashboard or
     --public. `cwd` is the directory muructl is started in, for a
-    test of what a relative path means.
+    test of what a relative path means. `open_files` is the soft and the
+    hard limit on open files that muructl starts with, the test's own
+    being left as they are.
     """
 
     muructl = muructl_path()
@@ -588,9 +591,26 @@ def start(
         options += ["--reload" if reload else "--no-reload"]
     log = temporary_log("muru-test-")
 
+    # The limits are set by a small program that then becomes muructl,
+    # so the process the test watches is muructl itself.
+
+    limited: list[str] = []
+
+    if open_files is not None:
+        limited = [
+            sys.executable,
+            "-c",
+            "import os, resource, sys\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (int(sys.argv[1]), int(sys.argv[2])))\n"
+            "os.execv(sys.argv[3], sys.argv[3:])",
+            str(open_files[0]),
+            str(open_files[1]),
+        ]
+
     with log.open("wb") as handle:
         process = subprocess.Popen(
             [
+                *limited,
                 str(muructl),
                 "run",
                 *([app] if app is not None else []),
