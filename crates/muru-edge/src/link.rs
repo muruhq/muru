@@ -217,6 +217,62 @@ struct WorkerSlots {
     /// The gRPC methods its mounts registered, from HELLO (section 6.13).
     grpc: Vec<pb::GrpcMethod>,
     idle: IdlePool,
+    /// What its event loop holds, which a worker is chosen by.
+    load: Arc<LoopLoad>,
+}
+
+/// What a worker's event loop holds, as the choice of a worker reads it
+/// (section 4.5, issue 1362). A place of the loop's concurrency is taken
+/// alike by a request that computes and by an event stream or a
+/// WebSocket that stays open and idle, so the places taken do not say
+/// how much work the loop has. The two are counted apart here: a
+/// request goes to the worker with the fewest ordinary requests on its
+/// loop, and the connections that stay open decide only between workers
+/// level on those, so they spread as well.
+#[derive(Default)]
+struct LoopLoad {
+    /// Requests on the loop that are not known to stay open: every
+    /// request until its response says otherwise, a long poll among
+    /// them, which looks like any slow request until it ends.
+    requests: AtomicUsize,
+    /// Connections on the loop that stay open: an accepted WebSocket,
+    /// and a response with a `text/event-stream` head.
+    streams: AtomicUsize,
+}
+
+impl LoopLoad {
+    fn count(&self, held: Held) -> Option<&AtomicUsize> {
+        match held {
+            Held::Elsewhere => None,
+            Held::Request => Some(&self.requests),
+            Held::Stream => Some(&self.streams),
+        }
+    }
+}
+
+/// How a request counts in its worker's [`LoopLoad`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// On a thread, so not on the loop at all.
+    Elsewhere,
+    /// On the loop, as an ordinary request.
+    Request,
+    /// On the loop, as a connection that stays open.
+    Stream,
+}
+
+/// How good a worker is for a request, the lesser the better (section
+/// 4.5). A worker with no place free for the request is never preferred
+/// to one that has one. Then, for a request that runs on the event loop,
+/// the fewest ordinary requests on the loop and the fewest connections
+/// that stay open; and last the most places free, which is all that
+/// tells the workers apart for a request that runs on a thread.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Rank {
+    full: bool,
+    requests: usize,
+    streams: usize,
+    free: std::cmp::Reverse<usize>,
 }
 
 /// One side of a worker (section 5.1): how many requests it takes at
@@ -296,6 +352,7 @@ impl WorkerSlots {
             mounts,
             grpc: hello.grpc_methods,
             idle: IdlePool::default(),
+            load: Arc::default(),
         };
         slots.idle.put(conn);
         slots
@@ -391,19 +448,78 @@ impl WorkerSlots {
 
     /// Slots free for a request to the mount: its own and what it may
     /// borrow, or those of the side it runs on for a mount without slots
-    /// of its own.
-    fn free(&self, mount: &str) -> usize {
+    /// of its own. A WebSocket upgrade to a mount that bounds its open
+    /// sockets has none free while the mount holds as many as it may.
+    fn free(&self, mount: &str, upgrade: bool) -> usize {
         let shared = self.count(mount).available_permits();
 
-        let Some(own) = self.mounts.get(mount).and_then(|slots| slots.own.as_ref()) else {
+        let Some(slots) = self.mounts.get(mount) else {
+            return shared;
+        };
+
+        if upgrade
+            && slots
+                .connections
+                .as_ref()
+                .is_some_and(|connections| connections.available_permits() == 0)
+        {
+            return 0;
+        }
+
+        let Some(own) = slots.own.as_ref() else {
             return shared;
         };
 
         own.available_permits()
-            + self.mounts[mount]
+            + slots
                 .allowance
                 .as_ref()
                 .map_or(0, |allowance| allowance.available_permits().min(shared))
+    }
+
+    /// Whether a request to the mount is held against the event loop:
+    /// the mount runs there and the worker declared a loop.
+    fn held_on_loop(&self, mount: &str) -> bool {
+        self.on_loop(mount) && self.event_loop.is_some()
+    }
+
+    /// How good the worker is for a request to the mount (section 4.5).
+    fn rank(&self, mount: &str, upgrade: bool) -> Rank {
+        let free = self.free(mount, upgrade);
+
+        let (requests, streams) = if self.held_on_loop(mount) {
+            (
+                self.load.requests.load(Ordering::Relaxed),
+                self.load.streams.load(Ordering::Relaxed),
+            )
+        } else {
+            (0, 0)
+        };
+
+        Rank {
+            full: free == 0,
+            requests,
+            streams,
+            free: std::cmp::Reverse(free),
+        }
+    }
+
+    /// A request's hold on the worker, counted in what its loop holds
+    /// when the request's mount runs there.
+    fn slot(
+        &self,
+        mount: &str,
+        permit: OwnedSemaphorePermit,
+        allowance: Option<OwnedSemaphorePermit>,
+        connection: Option<OwnedSemaphorePermit>,
+    ) -> Slot {
+        let held = if self.held_on_loop(mount) {
+            Held::Request
+        } else {
+            Held::Elsewhere
+        };
+
+        Slot::new(permit, allowance, connection, Arc::clone(&self.load), held)
     }
 
     /// Take a slot for a request to the mount, waiting for one: one of
@@ -430,16 +546,16 @@ impl WorkerSlots {
 
         let Some(own) = slots.and_then(|slots| slots.own.as_ref()) else {
             let permit = Arc::clone(shared).acquire_owned().await.map_err(closed)?;
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         };
 
         if let Ok(permit) = Arc::clone(own).try_acquire_owned() {
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         }
 
         let Some(allowance) = self.mounts[mount].allowance.as_ref() else {
             let permit = Arc::clone(own).acquire_owned().await.map_err(closed)?;
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         };
 
         let borrowed = async {
@@ -451,11 +567,11 @@ impl WorkerSlots {
         tokio::select! {
             biased;
             permit = Arc::clone(own).acquire_owned() => {
-                Ok((Slot::new(permit.map_err(closed)?, None, connection), false))
+                Ok((self.slot(mount, permit.map_err(closed)?, None, connection), false))
             }
             slot = borrowed => {
                 let (permit, allowed) = slot.map_err(closed)?;
-                Ok((Slot::new(permit, Some(allowed), connection), true))
+                Ok((self.slot(mount, permit, Some(allowed), connection), true))
             }
         }
     }
@@ -514,6 +630,10 @@ pub(crate) struct Slot {
     /// there, ahead of requests not yet dispatched (section 6.14).
     moving: Option<tokio::task::JoinHandle<()>>,
     moved: Option<Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>>,
+    /// What the worker's event loop holds, and how this request counts
+    /// in it (section 4.5).
+    load: Arc<LoopLoad>,
+    held: Held,
 }
 
 impl Slot {
@@ -521,20 +641,53 @@ impl Slot {
         permit: OwnedSemaphorePermit,
         allowance: Option<OwnedSemaphorePermit>,
         connection: Option<OwnedSemaphorePermit>,
+        load: Arc<LoopLoad>,
+        held: Held,
     ) -> Self {
-        Self {
+        let mut slot = Self {
             permit: Some(permit),
             allowance,
             connection,
             moving: None,
             moved: None,
+            load,
+            held: Held::Elsewhere,
+        };
+        slot.hold(held);
+        slot
+    }
+
+    /// Count the request in what the worker's loop holds as `held`, and
+    /// no longer as it was counted.
+    fn hold(&mut self, held: Held) {
+        if let Some(count) = self.load.count(self.held) {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if let Some(count) = self.load.count(held) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.held = held;
+    }
+
+    /// The request is a connection that stays open (issue 1362): its
+    /// WebSocket was accepted, or its response is an event stream. On
+    /// the loop it no longer counts as an ordinary request. On a thread
+    /// it holds the thread as any request does, and nothing changes.
+    fn long_lived(&mut self) {
+        if self.held == Held::Request {
+            self.hold(Held::Stream);
         }
     }
 
     /// The WebSocket was accepted: a socket counted among the mount's
     /// open connections gives its request slot back for the life of the
-    /// socket; one on a mount without that bound keeps the slot.
+    /// socket; one on a mount without that bound keeps the slot. Either
+    /// is a connection that stays open from here.
     fn accepted(&mut self) {
+        self.long_lived();
+
         if self.connection.is_some() {
             self.permit = None;
             self.allowance = None;
@@ -547,7 +700,7 @@ impl Slot {
     /// `target` is full the request takes its place anyway, the count is
     /// over by one, and the place is taken as soon as one frees, before
     /// any request not yet dispatched gets it.
-    fn detach(&mut self, target: &Arc<Semaphore>) {
+    fn detach(&mut self, target: &Arc<Semaphore>, to_loop: bool) {
         if self
             .permit
             .as_ref()
@@ -555,6 +708,12 @@ impl Slot {
         {
             return;
         }
+
+        self.hold(if to_loop {
+            Held::Request
+        } else {
+            Held::Elsewhere
+        });
 
         self.permit = None;
         self.allowance = None;
@@ -588,6 +747,7 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.stop_moving();
+        self.hold(Held::Elsewhere);
     }
 }
 
@@ -984,8 +1144,7 @@ impl LinkPool {
 
         loop {
             let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-            let mut best: Option<usize> = None;
-            let mut best_free = 0;
+            let mut best: Option<(usize, Rank)> = None;
 
             for offset in 0..self.workers.len() {
                 let index = (start + offset) % self.workers.len();
@@ -994,15 +1153,14 @@ impl LinkPool {
                     continue;
                 }
 
-                let free = self.workers[index].free(mount);
+                let rank = self.workers[index].rank(mount, upgrade);
 
-                if best.is_none() || free > best_free {
-                    best = Some(index);
-                    best_free = free;
+                if best.is_none_or(|(_, least)| rank < least) {
+                    best = Some((index, rank));
                 }
             }
 
-            let chosen = best.expect("a pool with workers has one to choose");
+            let (chosen, _) = best.expect("a pool with workers has one to choose");
             self.waiting.fetch_add(1, Ordering::Relaxed);
             let waiting = Waiting(&self.waiting);
 
@@ -1271,6 +1429,19 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     Ok((Conn { reader, writer }, hello))
 }
 
+/// Whether a response head is an event stream's: a `Content-Type` of
+/// `text/event-stream`, whatever its parameters.
+fn is_event_stream(head: &pb::ResponseHead) -> bool {
+    head.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case(b"content-type")
+            && header
+                .value
+                .split(|byte| *byte == b';')
+                .next()
+                .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+    })
+}
+
 /// How long the edge waits after a response for the worker's part of
 /// its record (section 11.7). The worker sends it once the application
 /// has finished, which with a declared Content-Length can come after the
@@ -1470,7 +1641,18 @@ impl Return {
         let mut state = self.state.lock().expect("return state poisoned");
 
         if let Some(slot) = state.permit.as_mut() {
-            slot.detach(&target);
+            slot.detach(&target, to_loop);
+        }
+    }
+
+    /// The response is one that stays open, an event stream, so the
+    /// request no longer counts as an ordinary one when a worker is
+    /// chosen (section 4.5).
+    fn long_lived(&self) {
+        let mut state = self.state.lock().expect("return state poisoned");
+
+        if let Some(slot) = state.permit.as_mut() {
+            slot.long_lived();
         }
     }
 
@@ -3275,6 +3457,14 @@ async fn handle_inner(
         return response;
     }
 
+    // Section 4.5 (issue 1362): an event stream stays open and is idle
+    // between events, so from its head on it does not count as an
+    // ordinary request when a worker is chosen.
+
+    if is_event_stream(&head) {
+        back.long_lived();
+    }
+
     let mut builder = Response::builder().status(crate::status_code(head.status));
 
     if let Some(headers) = builder.headers_mut() {
@@ -4855,7 +5045,7 @@ async fn discard(mut body: crate::body::RequestBody) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -4870,8 +5060,8 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::{
-        Conn, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, REPLAY_LIMIT, Replay, Slot,
-        busier, connect_within,
+        Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad, REPLAY_LIMIT,
+        Replay, Slot, busier, connect_within, is_event_stream,
     };
 
     /// A worker that answers HELLO on every connection and counts them.
@@ -5157,33 +5347,198 @@ mod tests {
         let threads = Arc::new(Semaphore::new(1));
         let event_loop = Arc::new(Semaphore::new(1));
         let permit = Arc::clone(&threads).try_acquire_owned().unwrap();
-        let mut slot = Slot::new(permit, None, None);
+        let load = Arc::new(LoopLoad::default());
+        let mut slot = Slot::new(permit, None, None, Arc::clone(&load), Held::Elsewhere);
+        let requests = || load.requests.load(Ordering::Relaxed);
 
         // With room on the other side, the slot moves at once and the
-        // thread is given back.
+        // thread is given back. The loop holds one more request.
 
-        slot.detach(&event_loop);
+        slot.detach(&event_loop, true);
         assert_eq!(threads.available_permits(), 1);
         assert_eq!(event_loop.available_permits(), 0);
+        assert_eq!(requests(), 1);
 
         // Moving to the side it is on changes nothing.
 
-        slot.detach(&event_loop);
+        slot.detach(&event_loop, true);
         assert_eq!(event_loop.available_permits(), 0);
+        assert_eq!(requests(), 1);
 
         // With the other side full, the request goes over its bound and
         // takes the next place that frees there.
 
         let busy = Arc::clone(&threads).try_acquire_owned().unwrap();
-        slot.detach(&threads);
+        slot.detach(&threads, false);
         assert_eq!(event_loop.available_permits(), 1);
         assert_eq!(threads.available_permits(), 0);
+        assert_eq!(requests(), 0);
         drop(busy);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(threads.available_permits(), 0, "the moved request took it");
 
         drop(slot);
         assert_eq!(threads.available_permits(), 1);
+    }
+
+    /// A pool of `workers` ASGI workers, each with a loop of `concurrency`.
+    async fn asgi_pool(dir: &Path, workers: usize, concurrency: u32) -> LinkPool {
+        let hello = pb::Hello {
+            worker_type: "asgi".to_owned(),
+            async_slots: concurrency,
+            websockets: true,
+            ..Default::default()
+        };
+
+        let sockets: Vec<PathBuf> = (0..workers)
+            .map(|index| dir.join(format!("worker-{index}.sock")))
+            .collect();
+
+        for (index, path) in sockets.iter().enumerate() {
+            fake_worker_saying(
+                path,
+                pb::Hello {
+                    worker: u32::try_from(index).unwrap(),
+                    ..hello.clone()
+                },
+            );
+        }
+
+        LinkPool::connect(&sockets, &Kept::default()).await.unwrap()
+    }
+
+    /// The worker each of `count` requests is sent to, one after the
+    /// other, each ending before the next is sent.
+    async fn sent_to(pool: &LinkPool, count: usize) -> Vec<usize> {
+        let mut workers = Vec::new();
+
+        for _ in 0..count {
+            workers.push(pool.acquire("").await.unwrap().worker);
+        }
+
+        workers
+    }
+
+    #[tokio::test]
+    async fn idle_streams_do_not_count_as_load_when_a_worker_is_chosen() {
+        // Issue 1362: three workers, two of them holding ten open event
+        // streams each and the third none, as a worker that has just
+        // replaced another.
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = asgi_pool(dir.path(), 3, 1000).await;
+        let mut streams = Vec::new();
+        let mut others = Vec::new();
+
+        // The requests sent to the third worker meanwhile are held until
+        // the streams are in place, so the choice goes on round the
+        // three.
+
+        while streams.len() < 20 {
+            let mut lease = pool.acquire("").await.unwrap();
+
+            if lease.worker == 2 {
+                others.push(lease);
+                continue;
+            }
+
+            lease.permit.long_lived();
+            streams.push(lease);
+        }
+
+        drop(others);
+        let held = |worker: usize| pool.workers[worker].load.streams.load(Ordering::Relaxed);
+        assert_eq!((held(0), held(1), held(2)), (10, 10, 0));
+
+        // Thirty ordinary requests at once are spread ten to a worker,
+        // by the ordinary requests each holds. By places free, the first
+        // ten would all have gone to the worker without streams.
+
+        let mut counts = [0; 3];
+        let mut ordinary = Vec::new();
+
+        for _ in 0..30 {
+            let lease = pool.acquire("").await.unwrap();
+            counts[lease.worker] += 1;
+            ordinary.push(lease);
+        }
+
+        assert_eq!(counts, [10, 10, 10]);
+        drop(ordinary);
+
+        // Requests that come one at a time find the workers level, with
+        // no ordinary request each, and go to the one holding the fewest
+        // streams.
+
+        assert_eq!(sent_to(&pool, 3).await, [2, 2, 2]);
+
+        // New streams go to the worker holding the fewest, so they
+        // spread too: the next ten all go to the worker with none.
+
+        for _ in 0..10 {
+            let mut lease = pool
+                .acquire_avoiding("", None, true, &mut false)
+                .await
+                .unwrap();
+            assert_eq!(lease.worker, 2);
+            lease.permit.accepted();
+            streams.push(lease);
+        }
+
+        // They still take their places of the loop's concurrency.
+
+        assert_eq!(pool.workers[2].busy(true), 10);
+        drop(streams);
+        assert_eq!((held(0), held(1), held(2)), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_no_place_free_is_not_preferred_to_one_with_room() {
+        // Two workers with a loop of two places. Worker 0 holds two
+        // streams and so no ordinary request, and has no place free.
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = asgi_pool(dir.path(), 2, 2).await;
+        let first = pool.acquire("").await.unwrap();
+        let second = pool.acquire("").await.unwrap();
+        let third = pool.acquire("").await.unwrap();
+        let mut leases = vec![first, second, third];
+        leases.sort_by_key(|lease| lease.worker);
+        assert_eq!(leases[1].worker, 0, "two of three went to worker 0");
+        let mut held: Vec<_> = leases.drain(..2).collect();
+
+        for lease in &mut held {
+            lease.permit.long_lived();
+        }
+
+        drop(leases);
+        let busy = pool.acquire("").await.unwrap();
+        assert_eq!(busy.worker, 1);
+
+        // Worker 1 has an ordinary request and worker 0 none, and the
+        // next request still goes to worker 1, which has the place.
+
+        let next = tokio::time::timeout(Duration::from_secs(1), pool.acquire(""))
+            .await
+            .expect("a place is free")
+            .unwrap();
+        assert_eq!(next.worker, 1);
+    }
+
+    #[test]
+    fn an_event_stream_is_told_by_its_content_type() {
+        let head = |value: &[u8]| pb::ResponseHead {
+            headers: vec![pb::Header {
+                name: b"content-type".to_vec().into(),
+                value: value.to_vec().into(),
+            }],
+            ..Default::default()
+        };
+
+        assert!(is_event_stream(&head(b"text/event-stream")));
+        assert!(is_event_stream(&head(b"Text/Event-Stream; charset=utf-8")));
+        assert!(!is_event_stream(&head(b"text/plain")));
+        assert!(!is_event_stream(&pb::ResponseHead::default()));
     }
 
     /// A pool of two workers of one thread each, both of them busy, with

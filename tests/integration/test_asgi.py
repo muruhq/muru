@@ -11,6 +11,8 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
+import os
+import signal
 import socket
 import threading
 import time
@@ -328,3 +330,76 @@ def test_lifespan_shutdown_runs_on_stop() -> None:
         instance.stop()
 
     assert "lifespan shutdown complete" in instance.log()
+
+
+def test_idle_event_streams_do_not_draw_every_request_to_a_replaced_worker() -> None:
+    """Issue 1362: two workers hold event streams, one is replaced, and
+    requests made at once are shared between the two by the requests
+    each has, not all sent to the new worker until it holds as many
+    connections as the other."""
+
+    instance = support.start("plain_asgi:application", workers=2, threads=None)
+    streams: list[socket.socket] = []
+
+    def pid() -> int:
+        return int(json.loads(instance.get("/info").body)["pid"])
+
+    try:
+        for _ in range(16):
+            stream = socket.create_connection(("127.0.0.1", instance.port), timeout=10)
+            stream.sendall(b"GET /events?count=1000&delay=60 HTTP/1.1\r\nHost: t\r\n\r\n")
+            streams.append(stream)
+
+        for stream in streams:
+            head = b""
+
+            while b"data: 0" not in head:
+                head += stream.recv(4096)
+
+        # The worker killed is replaced, and the new one holds no stream.
+
+        (kept, kept_pid), (_, killed_pid) = sorted(instance.worker_pids().items())
+        os.kill(killed_pid, signal.SIGKILL)
+        deadline = time.monotonic() + 30
+        answered: int | None = None
+
+        while answered in (None, kept_pid, killed_pid):
+            assert time.monotonic() < deadline, instance.log()
+            time.sleep(0.05)
+
+            try:
+                answered = pid()
+            except OSError:
+                pass
+
+        # Eight clients at once, whose requests each take long enough
+        # for the eight to be in flight together.
+
+        instance.mark_log()
+
+        def client() -> None:
+            for _ in range(5):
+                assert instance.get("/sleep?seconds=0.05").status == 200
+
+        clients = [threading.Thread(target=client) for _ in range(8)]
+
+        for thread in clients:
+            thread.start()
+
+        for thread in clients:
+            thread.join()
+
+        def served() -> list[str]:
+            return [line for line in instance.log_since_mark().splitlines() if "/sleep" in line]
+
+        while len(served()) < 40:
+            assert time.monotonic() < deadline, instance.log_since_mark()
+            time.sleep(0.05)
+
+        by_kept = sum(f"worker={kept} " in f"{line} " for line in served())
+        assert 12 <= by_kept <= 28, (by_kept, served())
+    finally:
+        for stream in streams:
+            stream.close()
+
+        instance.stop()
