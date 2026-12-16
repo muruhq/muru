@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 375" width="960" height="375" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="90th percentile response time when 2 requests in 100 are slow, with and without nginx">
+<rect width="960" height="375" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">90th percentile response time when 2 requests in 100 are slow, with and without nginx</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">At 50% load; bars over 100 ms are cut off at the top and labelled. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">No proxy</text>
+<rect x="113" y="61" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="128.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">nginx, Unix socket, keepalive</text>
+<rect x="353" y="61" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="368.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">nginx, Unix socket, connection per request</text>
+<rect x="20" y="81" width="10" height="10" rx="2" fill="#f2a600"/>
+<text x="35.0" y="90.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">nginx, TCP, keepalive</text>
+<rect x="204" y="81" width="10" height="10" rx="2" fill="#ee7fac"/>
+<text x="219.0" y="90.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">nginx, TCP, connection per request</text>
+<text x="62.0" y="110.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Milliseconds</text>
+<line x1="62" x2="922" y1="330.0" y2="330.0" stroke="#e6e6e6"/>
+<text x="56.0" y="334.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="922" y1="280.0" y2="280.0" stroke="#e6e6e6"/>
+<text x="56.0" y="284.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">25</text>
+<line x1="62" x2="922" y1="230.0" y2="230.0" stroke="#e6e6e6"/>
+<text x="56.0" y="234.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">50</text>
+<line x1="62" x2="922" y1="180.0" y2="180.0" stroke="#e6e6e6"/>
+<text x="56.0" y="184.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">75</text>
+<line x1="62" x2="922" y1="130.0" y2="130.0" stroke="#e6e6e6"/>
+<text x="56.0" y="134.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<text x="133.7" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Muru WSGI</text>
+<path d="M74.0,330.0 V330.0 Q74.0,327.3 76.7,327.3 H93.2 Q95.9,327.3 95.9,330.0 V330.0 Z" fill="#257de0"/>
+<text x="84.9" y="323.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.3</text>
+<path d="M97.9,330.0 V330.0 Q97.9,327.3 100.6,327.3 H117.0 Q119.7,327.3 119.7,330.0 V330.0 Z" fill="#f47230"/>
+<text x="108.8" y="323.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.3</text>
+<path d="M121.7,330.0 V330.0 Q121.7,327.1 124.6,327.1 H140.7 Q143.6,327.1 143.6,330.0 V330.0 Z" fill="#00b894"/>
+<text x="132.7" y="323.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<path d="M145.6,330.0 V330.0 Q145.6,327.2 148.4,327.2 H164.7 Q167.5,327.2 167.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="156.5" y="323.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<path d="M169.5,330.0 V330.0 Q169.5,327.2 172.2,327.2 H188.6 Q191.3,327.2 191.3,330.0 V330.0 Z" fill="#ee7fac"/>
+<text x="180.4" y="323.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<text x="277.0" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">gunicorn</text>
+<path d="M217.3,330.0 V330.0 Q217.3,326.7 220.6,326.7 H235.9 Q239.2,326.7 239.2,330.0 V330.0 Z" fill="#257de0"/>
+<text x="228.3" y="322.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.6</text>
+<path d="M241.2,330.0 V330.0 Q241.2,327.3 243.9,327.3 H260.4 Q263.1,327.3 263.1,330.0 V330.0 Z" fill="#f47230"/>
+<text x="252.1" y="323.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.3</text>
+<path d="M265.1,330.0 V330.0 Q265.1,327.5 267.6,327.5 H284.4 Q286.9,327.5 286.9,330.0 V330.0 Z" fill="#00b894"/>
+<text x="276.0" y="323.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.3</text>
+<path d="M288.9,330.0 V329.3 Q288.9,325.3 292.9,325.3 H306.8 Q310.8,325.3 310.8,329.3 V330.0 Z" fill="#f2a600"/>
+<text x="299.9" y="321.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.4</text>
+<path d="M312.8,330.0 V330.0 Q312.8,327.3 315.5,327.3 H332.0 Q334.7,327.3 334.7,330.0 V330.0 Z" fill="#ee7fac"/>
+<text x="323.7" y="323.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<text x="420.3" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Granian WSGI</text>
+<path d="M360.7,330.0 V321.2 Q360.7,317.2 364.7,317.2 H378.5 Q382.5,317.2 382.5,321.2 V330.0 Z" fill="#257de0"/>
+<text x="371.6" y="313.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">6.4</text>
+<path d="M384.5,330.0 V305.4 Q384.5,301.4 388.5,301.4 H402.4 Q406.4,301.4 406.4,305.4 V330.0 Z" fill="#f47230"/>
+<text x="395.5" y="297.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">14</text>
+<path d="M408.4,330.0 V134.0 Q408.4,130.0 412.4,130.0 H426.3 Q430.3,130.0 430.3,134.0 V330.0 Z" fill="#00b894"/>
+<text x="419.3" y="126.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">585</text>
+<path d="M432.3,330.0 V324.2 Q432.3,320.2 436.3,320.2 H450.1 Q454.1,320.2 454.1,324.2 V330.0 Z" fill="#f2a600"/>
+<text x="443.2" y="316.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">4.9</text>
+<path d="M456.1,330.0 V321.1 Q456.1,317.1 460.1,317.1 H474.0 Q478.0,317.1 478.0,321.1 V330.0 Z" fill="#ee7fac"/>
+<text x="467.1" y="313.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">6.4</text>
+<text x="563.7" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Muru ASGI</text>
+<path d="M504.0,330.0 V330.0 Q504.0,327.2 506.8,327.2 H523.0 Q525.9,327.2 525.9,330.0 V330.0 Z" fill="#257de0"/>
+<text x="514.9" y="323.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.4</text>
+<path d="M527.9,330.0 V330.0 Q527.9,326.9 530.9,326.9 H546.7 Q549.7,326.9 549.7,330.0 V330.0 Z" fill="#f47230"/>
+<text x="538.8" y="322.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M551.7,330.0 V330.0 Q551.7,327.0 554.7,327.0 H570.6 Q573.6,327.0 573.6,330.0 V330.0 Z" fill="#00b894"/>
+<text x="562.7" y="323.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M575.6,330.0 V330.0 Q575.6,327.0 578.6,327.0 H594.5 Q597.5,327.0 597.5,330.0 V330.0 Z" fill="#f2a600"/>
+<text x="586.5" y="323.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.5</text>
+<path d="M599.5,330.0 V330.0 Q599.5,326.8 602.7,326.8 H618.1 Q621.3,326.8 621.3,330.0 V330.0 Z" fill="#ee7fac"/>
+<text x="610.4" y="322.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.6</text>
+<text x="707.0" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">uvicorn</text>
+<path d="M647.3,330.0 V330.0 Q647.3,326.4 650.9,326.4 H665.6 Q669.2,326.4 669.2,330.0 V330.0 Z" fill="#257de0"/>
+<text x="658.3" y="322.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
+<path d="M671.2,330.0 V319.9 Q671.2,315.9 675.2,315.9 H689.1 Q693.1,315.9 693.1,319.9 V330.0 Z" fill="#f47230"/>
+<text x="682.1" y="311.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">7.0</text>
+<path d="M695.1,330.0 V330.0 Q695.1,327.7 697.4,327.7 H714.6 Q716.9,327.7 716.9,330.0 V330.0 Z" fill="#00b894"/>
+<text x="706.0" y="323.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.2</text>
+<path d="M718.9,330.0 V319.8 Q718.9,315.8 722.9,315.8 H736.8 Q740.8,315.8 740.8,319.8 V330.0 Z" fill="#f2a600"/>
+<text x="729.9" y="311.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">7.1</text>
+<path d="M742.8,330.0 V330.0 Q742.8,326.2 746.6,326.2 H760.8 Q764.7,326.2 764.7,330.0 V330.0 Z" fill="#ee7fac"/>
+<text x="753.7" y="322.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.9</text>
+<text x="850.3" y="346.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Granian ASGI</text>
+<path d="M790.7,330.0 V231.0 Q790.7,227.0 794.7,227.0 H808.5 Q812.5,227.0 812.5,231.0 V330.0 Z" fill="#257de0"/>
+<text x="801.6" y="223.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">51</text>
+<path d="M814.5,330.0 V261.9 Q814.5,257.9 818.5,257.9 H832.4 Q836.4,257.9 836.4,261.9 V330.0 Z" fill="#f47230"/>
+<text x="825.5" y="253.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">36</text>
+<path d="M838.4,330.0 V134.0 Q838.4,130.0 842.4,130.0 H856.3 Q860.3,130.0 860.3,134.0 V330.0 Z" fill="#00b894"/>
+<text x="849.3" y="126.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">596</text>
+<path d="M862.3,330.0 V314.6 Q862.3,310.6 866.3,310.6 H880.1 Q884.1,310.6 884.1,314.6 V330.0 Z" fill="#f2a600"/>
+<text x="873.2" y="306.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">9.7</text>
+<path d="M886.1,330.0 V222.2 Q886.1,218.2 890.1,218.2 H904.0 Q908.0,218.2 908.0,222.2 V330.0 Z" fill="#ee7fac"/>
+<text x="897.1" y="214.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">56</text>
+</svg>

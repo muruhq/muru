@@ -131,6 +131,8 @@ case "$action" in
         # with the event loop and parser it is deployed with.
         cargo build --release -p muructl
         command -v oha >/dev/null || cargo install oha --locked
+        # The client that holds event streams open for the mixed scenario.
+        cargo build --release --manifest-path bench/pages/held/Cargo.toml
         uv sync --group bench --python 3.15
         (cd packages/muru && uv run --project ../.. maturin develop --release)
         uv pip install uvloop httptools

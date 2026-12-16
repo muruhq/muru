@@ -19,12 +19,19 @@ import random
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 
 HELLO = b"Hello, World!\n"
 BODY = b"x" * 1024
 POOL = int(os.environ.get("PAGES_POOL", "0"))
+
+# What run.py measured once for the whole run. A process that measured its
+# own would come out with more or less work for the same request, by as much
+# as a half between one start of a server and the next.
+
+PER_MS_FILE = Path("/tmp/muru-bench-iterations-per-ms")
 
 
 def _spin(iterations: int) -> int:
@@ -50,7 +57,16 @@ def _calibrate() -> float:
     return best
 
 
-PER_MS = _calibrate()
+def _per_ms() -> float:
+    """The iterations a millisecond takes, the same for every process where run.py says."""
+
+    try:
+        return float(PER_MS_FILE.read_text())
+    except OSError:
+        return _calibrate()
+
+
+PER_MS = _per_ms()
 _rng: tuple[int, random.Random] | None = None
 
 
