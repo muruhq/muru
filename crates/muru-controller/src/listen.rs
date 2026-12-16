@@ -245,9 +245,8 @@ where
     })
 }
 
-/// The backlog of a listener's socket, as the standard library gives a
-/// TCP listener.
-const BACKLOG: i32 = 128;
+/// The backlog of a listener's socket, the system's largest.
+const BACKLOG: i32 = muru_common::listen::BACKLOG;
 
 /// What to say of a socket something answers on: the instance of Muru's
 /// that holds it when one does, as a port in use names its holder (issue

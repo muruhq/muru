@@ -1167,15 +1167,36 @@ pub struct Edge {
     shared: Arc<Shared>,
 }
 
+/// Bind a TCP listener as the standard library does, its address
+/// reusable at once after a restart, with the system's largest backlog
+/// in place of the library's 128 (section 4.2, issue 1355).
+pub fn bind_tcp(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(muru_common::listen::BACKLOG)?;
+
+    Ok(socket.into())
+}
+
+/// [`bind_tcp`] for the runtime.
+fn bind_tcp_async(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let listener = bind_tcp(address)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 impl Edge {
     /// Bind the listeners and prepare the worker pools.
     pub async fn bind(config: Config) -> anyhow::Result<Self> {
-        let http = TcpListener::bind(config.listen)
-            .await
-            .map_err(|source| BindError {
-                address: config.listen,
-                source,
-            })?;
+        let http = bind_tcp_async(config.listen).map_err(|source| BindError {
+            address: config.listen,
+            source,
+        })?;
         Self::with_listener(config, http).await
     }
 
@@ -1260,12 +1281,10 @@ impl Edge {
         // client that finds one port open finds them all open.
 
         if let Some(secure) = config.https {
-            let listener = TcpListener::bind(secure.listen)
-                .await
-                .map_err(|source| BindError {
-                    address: secure.listen,
-                    source,
-                })?;
+            let listener = bind_tcp_async(secure.listen).map_err(|source| BindError {
+                address: secure.listen,
+                source,
+            })?;
 
             if secure.only {
                 redirect_to = Some(listener.local_addr()?);

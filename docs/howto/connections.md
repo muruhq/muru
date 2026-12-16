@@ -92,6 +92,13 @@ Each listener's open connections and what it refused are served on
 (answered `503`) and `paused` (closed beyond the reserve); the
 [metrics guide](metrics.md) lists them.
 
+## The backlog
+
+Connections that arrive faster than the edge accepts them wait in the
+listener's backlog. Muru asks the system for the longest backlog it
+allows, on TCP and Unix socket listeners alike: `net.core.somaxconn` on
+Linux, which is 4096 unless it has been set.
+
 ## Open files
 
 Every open connection takes an open file in the edge, and a request
