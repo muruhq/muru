@@ -157,6 +157,8 @@ class Variant:
     tls: bool = False
     worker_connections: int = 0
     own_sockets: bool = False
+    processes: int = WORKERS
+    python: str = sys.executable
 
     @property
     def target(self) -> str:
@@ -193,7 +195,7 @@ class Variant:
     def command(self) -> tuple[list[str], dict[str, str]]:
         """The command line that starts it, and what it adds to the environment."""
 
-        python = sys.executable
+        python = self.python
         environment: dict[str, str] = {}
 
         if self.server == "muru":
@@ -207,7 +209,7 @@ class Variant:
                 "--chdir",
                 str(HERE),
                 "--workers",
-                str(WORKERS),
+                str(self.processes),
                 "--worker-class",
                 "gthread",
                 "--threads",
@@ -236,7 +238,13 @@ class Variant:
 
             if self.own_sockets:
                 launcher = str(HERE / "uvicorn_sockets.py")
-                return [python, launcher, *bind[1::2], str(WORKERS), "pages_app:asgi"], environment
+                return [
+                    python,
+                    launcher,
+                    *bind[1::2],
+                    str(self.processes),
+                    "pages_app:asgi",
+                ], environment
 
             return [
                 python,
@@ -245,7 +253,7 @@ class Variant:
                 "--app-dir",
                 str(HERE),
                 "--workers",
-                str(WORKERS),
+                str(self.processes),
                 *bind,
                 *(
                     ["--ssl-certfile", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
@@ -265,7 +273,7 @@ class Variant:
             "--interface",
             self.interface,
             "--workers",
-            str(WORKERS),
+            str(self.processes),
             *bind,
             "--log-level",
             "warning",
@@ -334,7 +342,7 @@ class Variant:
                 "--label",
                 "pages",
                 "--processes",
-                str(WORKERS),
+                str(self.processes),
                 pool,
                 str(self.threads),
                 "--access-log",
@@ -362,7 +370,7 @@ class Variant:
                 "--label",
                 "pages",
                 "--processes",
-                str(WORKERS),
+                str(self.processes),
                 pool,
                 str(self.threads),
                 "--access-log",
@@ -422,8 +430,8 @@ class Variant:
             f"source = '{HERE}'",
             f"entrypoint = '{self.target}'",
             f"interface = '{self.interface}'",
-            f"python = '{sys.executable}'",
-            f"processes = {WORKERS}",
+            f"python = '{self.python}'",
+            f"processes = {self.processes}",
             f"{'threads' if threaded else 'sync_threads'} = {self.threads}",
         ]
 

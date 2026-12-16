@@ -45,7 +45,8 @@ describes how each runs.
 On a regular interpreter the threads of a worker take turns running
 Python, so computing in parallel takes more processes. On a
 free-threaded interpreter the threads of one worker compute in
-parallel.
+parallel, as far as the code they run lets them. [Free
+threading](free-threading.md) measures how far that is.
 
 ## What suits ASGI
 
@@ -775,7 +776,7 @@ a worker group of their own.
 | The application | Run it as | Start from |
 | --- | --- | --- |
 | Synchronous views against databases and services (most Django and Flask) | WSGI | `threads = 4`, and `processes` for the cores |
-| Views that compute | WSGI, a process for each request at a time | `threads = 1`, more `processes`; or a free-threaded interpreter with more threads |
+| Views that compute | WSGI, a process for each request at a time | `threads = 1`, more `processes`; or, for some code, a [free-threaded interpreter](free-threading.md) with more threads |
 | Mostly synchronous, with WebSockets, streaming or a few async views | WSGI with handoff to ASGI | `handoff = "asgi"` |
 | Views that compute, beside connections that must stay on time | WSGI with handoff to ASGI, the connections' paths in a worker group | `handoff = "asgi"` and a `[groups.NAME]` table for those paths |
 | A synchronous application and an async one side by side | Mounts | a `[mounts.NAME]` table for each |
