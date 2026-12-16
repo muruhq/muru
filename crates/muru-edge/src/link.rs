@@ -858,6 +858,9 @@ pub struct WorkerStatus {
     pub loop_slots: usize,
     /// Requests it holds on its event loop now.
     pub loop_busy: usize,
+    /// Of those, the connections that stay open: accepted WebSockets
+    /// and event streams (section 4.5).
+    pub loop_open: usize,
     /// The threads of its shared pool; 0 when nothing runs on them.
     pub shared_threads: usize,
     /// Its event loop's own concurrency; 0 without a loop.
@@ -1121,6 +1124,7 @@ impl LinkPool {
                 threads_busy: worker.busy(false),
                 loop_slots: worker.slots(true),
                 loop_busy: worker.busy(true),
+                loop_open: worker.load.streams.load(Ordering::Relaxed),
                 shared_threads: worker.side(false).map_or(0, |side| side.slots),
                 concurrency: worker.side(true).map_or(0, |side| side.slots),
             })

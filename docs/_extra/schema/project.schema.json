@@ -1730,10 +1730,6 @@
           "default": "static",
           "description": "How the group is scaled."
         },
-        "queue_wait_p95": {
-          "description": "Target mode: scale out while the p95 queue wait is over this, for example 100ms; off when absent.",
-          "type": "string"
-        },
         "reap_interval": {
           "default": "60s",
           "description": "At most one worker reaped per this interval.",
@@ -1754,6 +1750,10 @@
           "description": "Target mode: the share of slots to keep busy, between 0 and 1.",
           "format": "double",
           "type": "number"
+        },
+        "wait_p95": {
+          "description": "Spare and target modes: scale out while the p95 of the requests' waits is over this, for example 100ms, and do not scale in. The waits are those in the edge's queue for a worker, and those for a worker's event loop. Off when absent.",
+          "type": "string"
         }
       },
       "type": "object"

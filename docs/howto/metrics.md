@@ -66,6 +66,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_auth_requests_total` | counter | result | [authentication sub-requests](auth-subrequests.md) by result: `allowed`, `cached`, `denied` or `unavailable` |
 | `muru_queue_depth` | gauge | app, release, group | requests waiting for a slot |
 | `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
+| `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) does not count them as load |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
 | `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, sampled every second and averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |

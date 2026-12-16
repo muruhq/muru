@@ -38,10 +38,8 @@ what is missing, up to `max_step_up` (4) at a time and never past
 the signals cannot say how much more is wanted, so each step soon after
 the last doubles the previous one, still bounded by `max_step_up`.
 
-An ASGI worker's event loop offers 1000 slots, so one request in flight
-already leaves it short of a whole idle worker, and `min_spare = 1` adds
-a second worker at the first request. For event loop workers,
-`min_spare = 0` or [target mode](#target-mode) suits better.
+A worker with an event loop is counted differently, as [scaling an
+ASGI group](#scaling-an-asgi-group) describes.
 
 Scale-in is slow on purpose. One worker is drained when, over the whole
 `scale_in_window` (10 minutes), more than `max_spare` workers were idle at
@@ -62,16 +60,83 @@ mode = "target"
 min_workers = 1
 max_workers = 8
 slot_utilization = 0.6
-queue_wait_p95 = "100ms"
+wait_p95 = "100ms"
 ```
 
 The group grows when more than `slot_utilization` of its slots (70 percent
-by default) have been busy for `scale_out_window`, or when the 95th
-percentile of the time requests waited for a worker over that window is
-above `queue_wait_p95`, to the count that would carry the load at the
-target. It shrinks by one worker when the peak over `scale_in_window`
-could be carried by fewer workers at the target, under the same slow
-rules as spare mode.
+by default) have been busy for `scale_out_window`, or when its requests
+waited longer than `wait_p95` over that window, to the count that would
+carry the load at the target. It shrinks by one worker when the peak over
+`scale_in_window` could be carried by fewer workers at the target, under
+the same slow rules as spare mode.
+
+## The wait limit
+
+`wait_p95` is a limit on how long requests wait before they run, and
+works in spare mode and in target mode. It is off unless set. A request
+waits in two places:
+
+- in the edge's queue, for a worker with a free slot;
+
+- on a worker's event loop, for the loop to start it, behind requests
+  that are running Python there. A request handed from WSGI to ASGI
+  waits for the loop the same way.
+
+The limit covers both. Over each `scale_out_window`, Muru takes the 95th
+percentile of the waits in the queue and of the waits for a loop, and the
+group grows while either is above `wait_p95`. The decision says which:
+
+```
+scale out from 2 to 3 workers: wait p95 under 250 ms for the workers' event loops, over the limit of 100 ms for 5s
+```
+
+A group does not scale in while either wait was above the limit at any
+time in the `scale_in_window`, however few of its slots are busy.
+
+## Scaling an ASGI group
+
+An event loop offers 1000 slots by default, its `concurrency`, and runs
+Python on one core. Fifty requests that compute take 5 percent of a
+loop's slots and all of its core, and a thousand idle WebSockets take
+all of its slots and none of its core. So a group whose workers have an
+event loop is not scaled by its slots alone:
+
+- **Open connections are not load.** The slots held by accepted
+  WebSockets and by event streams (responses of type
+  `text/event-stream`) are left out of the busy slots in both modes. A
+  group that holds only idle connections does not grow. The connections
+  still hold their worker: a group does not drain its last worker while
+  one is open.
+
+- **Spare mode reads the CPU the workers use.** A worker is in use by
+  the share of its slots that requests hold or by the share of a core it
+  uses, whichever is larger. A worker whose loop computes without pause
+  uses a whole core and has nothing spare, whatever its free slots. The
+  group is short once its idle workers fall more than a tenth of a
+  worker under `min_spare`, so one request in flight that awaits does
+  not add a worker to a group of one.
+
+- **Target mode needs `wait_p95`.** Requests that compute on a loop
+  never fill its slots, so `slot_utilization` alone does not see them.
+  With `wait_p95` set, the group grows when requests wait for the loop.
+  Requests that await, such as calls to a database, do fill slots, and
+  `slot_utilization` covers those.
+
+```toml
+[tool.muru]
+entrypoint = "shop.asgi:application"
+processes = 2
+
+[tool.muru.scaling]
+mode = "target"
+min_workers = 2
+max_workers = 8
+wait_p95 = "50ms"
+```
+
+`muru_slots_held_open` in the [metrics](metrics.md) is the number of a
+group's loop slots that open connections hold, and `muructl scale
+status` shows the waits and the workers' CPU that the decisions read.
 
 ## The churn budget
 

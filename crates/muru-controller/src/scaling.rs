@@ -32,6 +32,12 @@ pub struct Signals {
     pub busy: f64,
     /// Slots across the workers the edge routes to.
     pub total: f64,
+    /// Of the busy slots, those of an event loop that a connection
+    /// which stays open holds: a WebSocket or an event stream. They may
+    /// do no work, so they are not counted as load (issue 1364).
+    pub held_open: f64,
+    /// Whether the group's workers hold requests on an event loop.
+    pub on_loop: bool,
     /// Requests waiting at the edge for a slot in the group.
     pub queue_depth: f64,
     /// Workers the edge routes to.
@@ -84,19 +90,26 @@ impl Signals {
         // and on their event loops, each side with slots of its own, so
         // the slots are sampled by side: the total, then the busy ones.
 
-        let mut sides: Vec<(String, f64, f64)> = Vec::new();
+        let mut sides: Vec<(String, [f64; 3])> = Vec::new();
         let mut side = |sample: &Sample| -> usize {
             let name = label(sample, "side").unwrap_or_default();
 
-            match sides.iter().position(|(side, _, _)| *side == name) {
+            match sides.iter().position(|(side, _)| *side == name) {
                 Some(index) => index,
                 None => {
-                    sides.push((name, 0.0, 0.0));
+                    sides.push((name, [0.0; 3]));
                     sides.len() - 1
                 }
             }
         };
-        let mut slots: Vec<(usize, bool, f64)> = Vec::new();
+
+        // Each is a side, which of its total, busy and held open slots
+        // it is, and the count.
+
+        const TOTAL: usize = 0;
+        const BUSY: usize = 1;
+        const HELD_OPEN: usize = 2;
+        let mut slots: Vec<(usize, usize, f64)> = Vec::new();
 
         // Section 9.13: a detour's requests never scale a release.
 
@@ -135,11 +148,15 @@ impl Signals {
 
             let buckets = match (sample.name.as_str(), phase.as_deref()) {
                 ("muru_slots_busy", _) => {
-                    slots.push((side(sample), true, sample.value));
+                    slots.push((side(sample), BUSY, sample.value));
                     continue;
                 }
                 ("muru_slots_total", _) => {
-                    slots.push((side(sample), false, sample.value));
+                    slots.push((side(sample), TOTAL, sample.value));
+                    continue;
+                }
+                ("muru_slots_held_open", _) => {
+                    slots.push((side(sample), HELD_OPEN, sample.value));
                     continue;
                 }
                 ("muru_queue_depth", _) => {
@@ -163,28 +180,38 @@ impl Signals {
             entry.1 += sample.value;
         }
 
-        for (index, busy, value) in slots {
-            if busy {
-                sides[index].2 += value;
-            } else {
-                sides[index].1 += value;
-            }
+        for (index, which, value) in slots {
+            sides[index].1[which] += value;
         }
 
         // Section 7.4: the group is as busy as its busier side, the one
         // with the larger share of its slots in use, which is the one
-        // that runs out first; the first of two that are level.
+        // that runs out first; the first of two that are level. The
+        // slots a connection holds open are not in use for this.
 
-        for (_, total, busy) in sides {
-            let busier = signals.total <= 0.0 || busy * signals.total > signals.busy * total;
+        for (name, [total, busy, held_open]) in sides {
+            let working = (busy - held_open).max(0.0);
+            let busier =
+                signals.total <= 0.0 || working * signals.total > signals.working() * total;
+
+            if total > 0.0 && name == "loop" {
+                signals.on_loop = true;
+            }
 
             if total > 0.0 && busier {
                 signals.total = total;
                 signals.busy = busy;
+                signals.held_open = held_open.min(busy);
             }
         }
 
         signals
+    }
+
+    /// The busy slots that count as load: all but those a connection
+    /// holds open.
+    pub fn working(&self) -> f64 {
+        (self.busy - self.held_open).max(0.0)
     }
 }
 
@@ -420,6 +447,10 @@ const GC_CYCLES_FREED: f64 = 100.0;
 /// 1 to 2 ms up to three quarters of capacity, over 10 ms from nine
 /// tenths.
 pub const LOOP_BACKLOG_MS: f64 = 10.0;
+
+/// How far under `min_spare` the idle workers of a group with an event
+/// loop may fall before it is short: a tenth of a worker (issue 1364).
+pub const LOOP_SPARE_SLACK: f64 = 0.1;
 
 /// The edge's loop lag p95, in milliseconds, from which the edge is
 /// taken to be behind: the bucket above the 50 ms one, so a heartbeat
@@ -685,7 +716,12 @@ pub struct Capacity {
 struct Point {
     at: Instant,
     idle: f64,
+    /// Every busy slot, the ones a connection holds open among them.
     busy: f64,
+    /// The busy slots that count as load.
+    working: f64,
+    /// Whether the requests' waits were over the group's limit.
+    waiting: bool,
 }
 
 /// The autoscaler of one worker group.
@@ -1052,6 +1088,8 @@ impl Scaler {
             at: now,
             idle,
             busy: self.signals.busy,
+            working: self.signals.working(),
+            waiting: self.over_wait().is_some(),
         });
 
         // Observations are kept a little past the longest window, so the
@@ -1248,6 +1286,12 @@ impl Scaler {
     /// worker offers, plus the workers still starting, which are
     /// capacity on the way. Requests waiting at the edge count as wanted
     /// slots, so a saturated group reads as short by that many.
+    ///
+    /// Issue 1364: an event loop offers far more slots than it has
+    /// capacity to compute, and runs on one core, so the free slots of
+    /// a group with one say little. Its workers are also as much in use
+    /// as the share of a core each uses, when that is the larger share,
+    /// and the slots a connection holds open are not in use at all.
     fn idle(&self, signals: &Signals) -> f64 {
         let per_worker = self.slots_per_worker(signals);
         let pending = self.desired.saturating_sub(signals.ready) as f64;
@@ -1256,7 +1300,48 @@ impl Scaler {
             return pending;
         }
 
-        (signals.total - signals.busy - signals.queue_depth) / per_worker + pending
+        let mut wanted = signals.working();
+
+        if signals.on_loop
+            && let Some(cores) = self.workers.cores
+        {
+            wanted = wanted.max(cores.clamp(0.0, 1.0) * signals.total);
+        }
+
+        (signals.total - wanted - signals.queue_depth) / per_worker + pending
+    }
+
+    /// How far under `min_spare` a group's idle workers may fall before
+    /// it is short. Only a group with an event loop has any: its idle
+    /// workers are read from the CPU its workers use, which is never
+    /// quite none while a request is in flight, so without it one
+    /// request would add a worker to a group of one.
+    fn spare_slack(&self) -> f64 {
+        if self.signals.on_loop {
+            LOOP_SPARE_SLACK
+        } else {
+            0.0
+        }
+    }
+
+    /// The wait that is over the group's `wait_p95`, when one is: its
+    /// p95 in milliseconds and where the requests waited.
+    fn over_wait(&self) -> Option<(f64, &'static str)> {
+        let limit = self.spec.wait_p95_ms? as f64;
+
+        let queued = self
+            .queue_wait_p95_ms
+            .map(|p95| (p95, "in the edge's queue"));
+
+        let on_loop = self
+            .loop_wait_p95_ms
+            .map(|p95| (p95, "for the workers' event loops"));
+
+        [queued, on_loop]
+            .into_iter()
+            .flatten()
+            .filter(|(p95, _)| *p95 > limit)
+            .max_by(|left, right| left.0.total_cmp(&right.0))
     }
 
     fn slots_per_worker(&self, signals: &Signals) -> f64 {
@@ -1297,10 +1382,20 @@ impl Scaler {
         let capacity = self.signals.total + pending * per_worker;
 
         let utilization = if capacity > 0.0 {
-            self.signals.busy / capacity
+            self.signals.working() / capacity
         } else {
             0.0
         };
+
+        let over_wait = self.over_wait();
+
+        let waiting = over_wait.map(|(p95, place)| {
+            format!(
+                "wait p95 {} {place}, over the limit of {} ms",
+                describe_p95(p95, QUEUE_LARGEST_MS),
+                self.spec.wait_p95_ms.unwrap_or(0)
+            )
+        });
 
         // A group scaled to zero stays there until a request wakes it.
 
@@ -1310,24 +1405,26 @@ impl Scaler {
         }
 
         let (short, why) = match self.spec.mode {
-            ScalingMode::Spare => (
-                idle < self.spec.min_spare as f64,
-                if idle < 0.0 {
-                    format!("short by {:.2} workers", -idle)
-                } else {
-                    format!(
-                        "{idle:.2} idle workers, under min_spare {}",
-                        self.spec.min_spare
+            ScalingMode::Spare => {
+                if idle < self.spec.min_spare as f64 - self.spare_slack() {
+                    (
+                        true,
+                        if idle < 0.0 {
+                            format!("short by {:.2} workers", -idle)
+                        } else {
+                            format!(
+                                "{idle:.2} idle workers, under min_spare {}",
+                                self.spec.min_spare
+                            )
+                        },
                     )
-                },
-            ),
+                } else if let Some(waiting) = waiting {
+                    (true, waiting)
+                } else {
+                    (false, String::new())
+                }
+            }
             ScalingMode::Target => {
-                let over_queue = self
-                    .spec
-                    .queue_wait_p95_ms
-                    .zip(self.queue_wait_p95_ms)
-                    .is_some_and(|(limit, p95)| p95 > limit as f64);
-
                 if utilization > self.target() {
                     (
                         true,
@@ -1337,15 +1434,8 @@ impl Scaler {
                             self.spec.slot_utilization_percent
                         ),
                     )
-                } else if over_queue {
-                    (
-                        true,
-                        format!(
-                            "queue wait p95 {}, over the target of {} ms",
-                            describe_p95(self.queue_wait_p95_ms.unwrap_or(0.0), QUEUE_LARGEST_MS),
-                            self.spec.queue_wait_p95_ms.unwrap_or(0)
-                        ),
-                    )
+                } else if let Some(waiting) = waiting {
+                    (true, waiting)
                 } else {
                     (false, String::new())
                 }
@@ -1375,16 +1465,16 @@ impl Scaler {
         }
 
         // The step covers what the signals say is missing; while requests
-        // wait at the edge the group is saturated and the signals cannot
-        // say how much more is wanted, so each step soon after the last
-        // doubles it (section 7.2).
+        // wait at the edge, or too long for it or for an event loop, the
+        // group is saturated and the signals cannot say how much more is
+        // wanted, so each step soon after the last doubles it (section
+        // 7.2).
 
         let hold = Duration::from_millis(self.spec.hold_after_growth_ms);
+        let saturated = self.signals.queue_depth > 0.0 || over_wait.is_some();
 
         let doubling = match self.last_out {
-            Some(last)
-                if self.signals.queue_depth > 0.0 && now.saturating_duration_since(last) < hold =>
-            {
+            Some(last) if saturated && now.saturating_duration_since(last) < hold => {
                 self.last_step * 2
             }
             _ => 1,
@@ -1393,7 +1483,10 @@ impl Scaler {
         let shortfall = match self.spec.mode {
             ScalingMode::Spare => (self.spec.min_spare as f64 - idle).ceil().max(0.0) as u32,
             _ => self
-                .workers_for(self.signals.busy + self.signals.queue_depth, per_worker)
+                .workers_for(
+                    self.signals.working() + self.signals.queue_depth,
+                    per_worker,
+                )
                 .saturating_sub(self.desired),
         };
 
@@ -1455,6 +1548,19 @@ impl Scaler {
         }
 
         let window = self.scale_in_window();
+
+        // Issue 1364: a group whose requests waited longer than its
+        // limit at any time in the window is short of workers, however
+        // few of its slots are busy.
+
+        if self
+            .points
+            .iter()
+            .any(|point| point.waiting && now.saturating_duration_since(point.at) <= window)
+        {
+            return None;
+        }
+
         let idle_after = Duration::from_millis(self.spec.idle_reap_after_ms);
         let covered = |window: Duration| -> Option<Vec<Point>> {
             let oldest = self.points.front()?;
@@ -1502,12 +1608,14 @@ impl Scaler {
             }
             ScalingMode::Target => {
                 let points = covered(window)?;
-                let peak = points.iter().map(|point| point.busy).fold(0.0, f64::max);
+                let peak = points.iter().map(|point| point.working).fold(0.0, f64::max);
+                let held = points.iter().any(|point| point.busy > 0.0);
 
                 // The last worker goes only when the floor allows it and
-                // nothing was busy over the window.
+                // nothing was busy over the window, a connection held
+                // open included.
 
-                let least = u32::from(self.floor() > 0 || peak > 0.0);
+                let least = u32::from(self.floor() > 0 || held);
                 let needed = self.workers_for(peak, per_worker).max(least);
 
                 if needed >= self.desired {
@@ -2677,7 +2785,7 @@ mod tests {
             min_workers: 1,
             max_workers: 8,
             slot_utilization_percent: 90,
-            queue_wait_p95_ms: Some(100),
+            wait_p95_ms: Some(100),
             ..ScalingSpec::default()
         };
         let mut scaler = Scaler::new(spec, 2);
@@ -2694,10 +2802,232 @@ mod tests {
 
         match decision {
             Some(Decision::ScaleOut { to: 3, reason }) => {
-                assert!(reason.contains("queue wait p95 under 250 ms"), "{reason}");
+                assert!(
+                    reason.contains("wait p95 under 250 ms in the edge's queue"),
+                    "{reason}"
+                );
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// An ASGI group's signals: `requests` of its busy slots hold
+    /// requests and `open` hold connections that stay open, of 1000
+    /// slots a worker, with `waits` requests so far having waited half
+    /// a second for an event loop.
+    fn on_loops(ready: u32, requests: f64, open: f64, waits: f64) -> Signals {
+        let bounds = [(0.001, 0.0), (0.5, waits), (f64::INFINITY, waits)];
+
+        Signals {
+            busy: requests + open,
+            held_open: open,
+            total: 1000.0 * ready as f64,
+            on_loop: true,
+            ready,
+            slots_per_worker: 1000.0,
+            loop_buckets: bounds
+                .into_iter()
+                .map(|(bound, count)| (f64::to_bits(bound), (bound, count)))
+                .collect(),
+            ..Signals::default()
+        }
+    }
+
+    fn using(cores: f64) -> WorkerSignals {
+        WorkerSignals {
+            worker_cpu: Some(cores),
+            cores: Some(cores),
+            ..WorkerSignals::default()
+        }
+    }
+
+    #[test]
+    fn waits_for_an_event_loop_over_the_limit_scale_out_and_hold_scale_in() {
+        // Issue 1364: forty requests on two loops are 2 percent of
+        // their slots, and none waits at the edge, yet they wait half a
+        // second for a loop. The limit on the wait covers that.
+
+        let spec = ScalingSpec {
+            mode: ScalingMode::Target,
+            min_workers: 1,
+            max_workers: 3,
+            wait_p95_ms: Some(100),
+            scale_in_window_ms: 20_000,
+            hold_after_growth_ms: 0,
+            reap_interval_ms: 1_000,
+            min_lifetime_ms: Some(0),
+            ..ScalingSpec::default()
+        };
+        let mut scaler = Scaler::new(spec.clone(), 2);
+        let start = Instant::now();
+        let mut out = None;
+
+        for second in 0..10u32 {
+            let signals = on_loops(2, 40.0, 0.0, 100.0 * second as f64);
+            out = scaler.observe(start + SECOND * second, signals).or(out);
+        }
+
+        match out {
+            Some(Decision::ScaleOut { to: 3, reason }) => assert!(
+                reason.contains("wait p95 under 500 ms for the workers' event loops"),
+                "{reason}"
+            ),
+            other => panic!("{other:?}"),
+        }
+
+        // Without the limit the same group never grows.
+
+        let unlimited = ScalingSpec {
+            wait_p95_ms: None,
+            ..spec.clone()
+        };
+        let mut scaler = Scaler::new(unlimited, 2);
+
+        for second in 0..10u32 {
+            let signals = on_loops(2, 40.0, 0.0, 100.0 * second as f64);
+            assert_eq!(scaler.observe(start + SECOND * second, signals), None);
+        }
+
+        // At its ceiling, a group whose requests still wait keeps its
+        // workers, however few of its slots are busy. It scales in once
+        // the waits have been under the limit for the scale-in window.
+
+        let mut scaler = Scaler::new(spec, 3);
+        let mut waits = 0.0;
+
+        for second in 0..60u32 {
+            waits += 100.0;
+            let decision = scaler.observe(start + SECOND * second, on_loops(3, 40.0, 0.0, waits));
+            assert_eq!(decision, None, "at {second} s");
+        }
+
+        let mut ins = Vec::new();
+
+        for second in 60..90u32 {
+            let decision = scaler.observe(start + SECOND * second, on_loops(3, 40.0, 0.0, waits));
+
+            if let Some(Decision::ScaleIn { to, .. }) = decision {
+                ins.push((second, to));
+            }
+        }
+
+        // The waits were last over the limit at 63 seconds, when the
+        // last of them left the scale-out window, and the scale-in
+        // window of 20 seconds keeps that in view until 83.
+
+        assert_eq!(ins.first(), Some(&(84, 2)), "{ins:?}");
+    }
+
+    #[test]
+    fn a_loop_in_spare_mode_is_as_busy_as_the_core_it_uses() {
+        let start = Instant::now();
+
+        let decided = |signals: Signals, cores: f64| {
+            let mut scaler = Scaler::new(spare(), signals.ready);
+            scaler.set_workers(using(cores), false);
+            let mut decision = None;
+
+            for second in 0..10u32 {
+                decision = scaler
+                    .observe(start + SECOND * second, signals.clone())
+                    .or(decision);
+            }
+
+            decision
+        };
+
+        // One request in flight on one worker, which uses next to no
+        // CPU, does not add a second worker.
+
+        assert_eq!(decided(on_loops(1, 1.0, 0.0, 0.0), 0.02), None);
+
+        // Forty requests that compute take 4 percent of the slots and
+        // all of the core, so nothing is spare.
+
+        match decided(on_loops(1, 40.0, 0.0, 0.0), 0.97) {
+            Some(Decision::ScaleOut { to: 2, reason }) => {
+                assert!(reason.contains("0.03 idle workers"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Requests that await take slots and little CPU, and the slots
+        // are then the larger share.
+
+        assert!(matches!(
+            decided(on_loops(1, 600.0, 0.0, 0.0), 0.2),
+            Some(Decision::ScaleOut { to: 2, .. })
+        ));
+
+        // Idle event streams and WebSockets take slots and are not
+        // load, in either mode.
+
+        assert_eq!(decided(on_loops(1, 0.0, 900.0, 0.0), 0.01), None);
+
+        let target = ScalingSpec {
+            mode: ScalingMode::Target,
+            min_workers: 1,
+            max_workers: 8,
+            ..ScalingSpec::default()
+        };
+        let mut scaler = Scaler::new(target, 1);
+
+        for second in 0..10u32 {
+            let signals = on_loops(1, 0.0, 900.0, 0.0);
+            assert_eq!(scaler.observe(start + SECOND * second, signals), None);
+        }
+
+        // They still hold the last worker of a group that may scale to
+        // zero.
+
+        let to_zero = ScalingSpec {
+            mode: ScalingMode::Target,
+            min_workers: 0,
+            max_workers: 8,
+            scale_in_window_ms: 5_000,
+            hold_after_growth_ms: 0,
+            reap_interval_ms: 1_000,
+            min_lifetime_ms: Some(0),
+            ..ScalingSpec::default()
+        };
+        let mut scaler = Scaler::new(to_zero, 1);
+
+        for second in 0..30u32 {
+            let signals = on_loops(1, 0.0, 5.0, 0.0);
+            assert_eq!(scaler.observe(start + SECOND * second, signals), None);
+        }
+    }
+
+    #[test]
+    fn the_slots_a_connection_holds_open_are_sampled_apart() {
+        let sample = |name: &str, side: &str, value: f64| {
+            let labels = [
+                ("app", "shop"),
+                ("release", "r1"),
+                ("group", "default"),
+                ("side", side),
+            ];
+            Sample::new(name, &labels, value)
+        };
+
+        // The loop has 900 of its 1000 slots taken, 880 of them by
+        // connections that stay open, so the threads, with half of
+        // theirs taken, are the busier side.
+
+        let samples = [
+            sample("muru_slots_total", "threads", 4.0),
+            sample("muru_slots_busy", "threads", 2.0),
+            sample("muru_slots_total", "loop", 1000.0),
+            sample("muru_slots_busy", "loop", 900.0),
+            sample("muru_slots_held_open", "loop", 880.0),
+        ];
+        let signals = Signals::from_samples(&samples, "shop", "r1", "default", 1, 4.0, None);
+        assert_eq!((signals.busy, signals.total), (2.0, 4.0));
+        assert!(signals.on_loop);
+
+        let signals = Signals::from_samples(&samples[2..], "shop", "r1", "default", 1, 4.0, None);
+        assert_eq!((signals.busy, signals.held_open), (900.0, 880.0));
+        assert_eq!(signals.working(), 20.0);
     }
 
     fn worker(

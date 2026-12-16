@@ -316,6 +316,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_slots_held_open",
+        kind: Kind::Gauge,
+        help: "Busy slots of the event loop held by a connection that stays open: a WebSocket or an event stream.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_slots_total",
         kind: Kind::Gauge,
         help: "Worker slots across the workers, by side: threads, or the event loop's concurrency.",
@@ -1980,6 +1986,15 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
                 ];
                 samples.push(Sample::new("muru_slots_busy", &labels, busy as f64));
                 samples.push(Sample::new("muru_slots_total", &labels, slots as f64));
+
+                // Issue 1364: the connections that stay open take slots
+                // and may do no work, so they are sampled apart for what
+                // reads the slots as load.
+
+                if side == crate::link::SIDE_LOOP {
+                    let open: usize = workers.iter().map(|worker| worker.loop_open).sum();
+                    samples.push(Sample::new("muru_slots_held_open", &labels, open as f64));
+                }
             }
         }
     }
