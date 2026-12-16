@@ -37,8 +37,13 @@ pub struct Timing {
     /// When the application was called, or for ASGI its task scheduled
     /// on the event loop.
     called: AtomicU64,
-    /// ASGI only: when the task first ran on the event loop.
+    /// When the task first ran on the event loop: an ASGI request's, or
+    /// that of a request handed from WSGI to ASGI.
     running: AtomicU64,
+    /// When a request handed from WSGI to ASGI was scheduled on the
+    /// event loop (section 6.14, issue 1377): its wait for the loop runs
+    /// from here, since its `called` mark is its WSGI application's.
+    rescheduled: AtomicU64,
     /// When the application produced the response head.
     head: AtomicU64,
     /// The request was handed between WSGI and ASGI (section 6.14): the
@@ -81,6 +86,7 @@ impl Timing {
             held: AtomicU64::new(0),
             called: AtomicU64::new(0),
             running: AtomicU64::new(0),
+            rescheduled: AtomicU64::new(0),
             head: AtomicU64::new(0),
             handed: AtomicBool::new(false),
             gil_wait: AtomicU64::new(0),
@@ -126,8 +132,10 @@ impl Timing {
     }
 
     /// The request's task runs on the event loop for the first time.
+    /// The task of a request handed from WSGI takes the mark too: it is
+    /// the one mark of the ASGI side such a request has.
     pub fn running(&self) {
-        if self.open() {
+        if self.open() || self.rescheduled.load(Ordering::Relaxed) != 0 {
             Self::mark(&self.running, monotonic_ns());
         }
     }
@@ -172,13 +180,19 @@ impl Timing {
         // A request that ran on the event loop waited for it as it
         // started, which is its `loop` phase too, and at each wake since.
 
-        let called = self.called.load(Ordering::Relaxed);
+        let rescheduled = self.rescheduled.load(Ordering::Relaxed);
         let running = self.running.load(Ordering::Relaxed);
         let woken = self.loop_wait.load(Ordering::Relaxed);
 
+        let scheduled = if rescheduled != 0 {
+            rescheduled
+        } else {
+            self.called.load(Ordering::Relaxed)
+        };
+
         if running != 0 || woken != 0 {
-            let first = if running != 0 && called != 0 {
-                running.saturating_sub(called)
+            let first = if running != 0 && scheduled != 0 {
+                running.saturating_sub(scheduled)
             } else {
                 0
             };
@@ -191,6 +205,14 @@ impl Timing {
         self.handed.store(true, Ordering::Relaxed);
     }
 
+    /// A request handed from WSGI to ASGI is about to be scheduled on
+    /// the event loop, where it waits for its task to start as any ASGI
+    /// request does (issue 1377).
+    pub fn handed_to_loop(&self) {
+        self.hand_off();
+        Self::mark(&self.rescheduled, monotonic_ns());
+    }
+
     /// Fill in the stretches of a response head that is about to be
     /// written. A stretch whose marks were not both taken is left out.
     pub fn fill(&self, head: &mut pb::ResponseHead) {
@@ -200,6 +222,7 @@ impl Timing {
         let picked = read(&self.picked);
         let held = read(&self.held);
         let called = read(&self.called);
+        let rescheduled = read(&self.rescheduled);
         let running = read(&self.running);
         let produced = read(&self.head);
 
@@ -209,13 +232,33 @@ impl Timing {
         head.pickup_us = picked.map(|picked| micros(self.decoded, picked));
         head.gil_us = picked.zip(held).map(|(picked, held)| micros(picked, held));
         head.prepare_us = held.zip(called).map(|(held, called)| micros(held, called));
-        head.loop_us = called
+
+        // A request handed from WSGI to ASGI waited for the loop from
+        // the handoff, in the middle of its application's time: the
+        // handler is the WSGI view before the wait and the ASGI
+        // application after it, so the stretches still add up.
+
+        let waited = rescheduled
             .zip(running)
-            .map(|(called, running)| micros(called, running));
-        head.handler_us = running
-            .or(called)
-            .zip(produced)
-            .map(|(began, produced)| micros(began, produced));
+            .map(|(rescheduled, running)| micros(rescheduled, running));
+
+        head.loop_us = match rescheduled {
+            Some(_) => waited,
+            None => called
+                .zip(running)
+                .map(|(called, running)| micros(called, running)),
+        };
+
+        head.handler_us = match rescheduled {
+            Some(_) => called
+                .zip(produced)
+                .map(|(called, produced)| micros(called, produced))
+                .map(|whole| whole.saturating_sub(waited.unwrap_or(0))),
+            None => running
+                .or(called)
+                .zip(produced)
+                .map(|(began, produced)| micros(began, produced)),
+        };
         head.head_sent_mono_ns = produced.unwrap_or(0);
     }
 }
@@ -290,6 +333,32 @@ mod tests {
         assert_eq!(head.pickup_us, Some(1));
         assert_eq!(head.loop_us, None);
         assert!(head.handler_us.is_some());
+    }
+
+    #[test]
+    fn a_request_handed_to_the_loop_waits_for_it_within_its_handler() {
+        let timing = Timing::decoded_at(0, 1_000);
+        timing.started(2_000, Duration::ZERO);
+        Timing::mark(&timing.called, 1_000_000);
+
+        // The view ran for 2 ms, the request waited 5 ms for the loop
+        // and the ASGI application took 1 ms to produce the head.
+
+        timing.hand_off();
+        Timing::mark(&timing.rescheduled, 3_000_000);
+        timing.running();
+        timing.running.store(8_000_000, Ordering::Relaxed);
+        Timing::mark(&timing.head, 9_000_000);
+
+        let head = filled(&timing);
+
+        assert_eq!(head.prepare_us, Some(998));
+        assert_eq!(head.loop_us, Some(5_000));
+        assert_eq!(head.handler_us, Some(3_000));
+
+        let mut end = pb::End::default();
+        timing.fill_totals_with(&mut end, false, timing.gc_before);
+        assert_eq!(end.loop_held_us, Some(5_000));
     }
 
     #[test]

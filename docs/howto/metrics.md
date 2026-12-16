@@ -213,7 +213,7 @@ sequenceDiagram
 | `pickup` | the worker having the request head | a thread of the worker starting the request | waiting |
 | `gil` | that thread starting | the thread holding the GIL | waiting |
 | `prepare` | holding the GIL | the application being called (WSGI) or its task being scheduled on the event loop (ASGI) | Muru |
-| `loop` | the task being scheduled | the task running on the event loop; ASGI only | waiting |
+| `loop` | the task being scheduled | the task running on the event loop; ASGI, and a request a WSGI view [handed to ASGI](handoff.md), from the handoff | waiting |
 | `handler` | the application being called | the application producing the response head | the application |
 | `return` | the response head being produced | the edge having decoded it | Muru |
 | `body` | the edge having the response head | the edge having read the last of the response body from the worker | the application, and the client |
@@ -268,9 +268,11 @@ routing tables, has none. A request that fails before any response
 head, as one whose application raises an exception, has `edge` only. A
 WebSocket's handshake is timed until the application accepts it, and
 has no `body`. A request [handed](handoff.md) between WSGI and ASGI is
-one request: `pickup`, `gil`, `prepare` and `loop` are those of the
-interface it started on, and `handler` runs until the response head,
-whichever side produced it.
+one request: `pickup`, `gil` and `prepare` are those of the interface
+it started on, and `handler` runs until the response head, whichever
+side produced it. A request handed to ASGI waits for the event loop
+from the handoff, which is its `loop` phase, and `handler` is the view
+before that wait and the ASGI application after it.
 
 The edge and the worker time `transit` and `return` between them, each
 reading the machine's monotonic clock. Where the two cannot be

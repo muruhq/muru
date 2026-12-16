@@ -125,6 +125,33 @@ def test_a_mount_without_the_setting_raises_and_takes_no_websocket(
     assert refused.value.response.status_code == 409
 
 
+def test_a_handed_request_that_waits_for_the_event_loop_says_so(server: support.Server) -> None:
+    """Issue 1377: two requests handed to an application that holds the
+    loop run one after the other, and the second's wait is its loop
+    stretch, not its application's time."""
+
+    responses: list[support.Response] = []
+    clients = [
+        threading.Thread(target=lambda: responses.append(server.get("/spin"))) for _ in range(2)
+    ]
+
+    for client in clients:
+        client.start()
+
+    for client in clients:
+        client.join()
+
+    waits = []
+
+    for response in responses:
+        assert response.status == 200, response.body
+        found = re.search(r"\bloop;dur=([0-9.]+)", response.header("server-timing") or "")
+        waits.append(float(found.group(1)) if found else 0.0)
+
+    assert max(waits) >= 150, waits
+    assert min(waits) < 100, waits
+
+
 def test_the_wsgi_response_after_a_handoff_is_ignored(server: support.Server) -> None:
     discarded = server.get("/discarded")
     assert discarded.status == 200
