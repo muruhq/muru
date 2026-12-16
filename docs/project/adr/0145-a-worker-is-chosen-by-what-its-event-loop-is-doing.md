@@ -83,6 +83,21 @@ answers the choice without changing what `concurrency` bounds.
   places free. A stream held on a thread holds the thread, so there it
   is load like any other.
 
+- A mount on threads with `handoff = "asgi"` hands requests to the
+  event loop, and those are not held to the loop's `concurrency`: the
+  view's thread is free once it has handed the request over, and the
+  next request can follow it (issue 1376, section 6.14). The edge
+  cannot tell before it sends a request that it will be handed over,
+  so it holds no request back for the loop's sake, which would hold the
+  mount's plain WSGI requests as well. It does two smaller things. A
+  side's busy count includes the requests over its bound, so the
+  metrics and the status say what a loop holds and not only that it is
+  full. And among the workers with a thread free for such a mount, one
+  whose loop has a place free comes before one whose loop is full. HELLO
+  already says which mounts on threads take websocket scopes, which is
+  exactly those with `handoff = "asgi"`, so the edge needs nothing new
+  from the worker to know them.
+
 Taking open connections out of `concurrency` would have changed what
 the setting means and how many connections a worker takes, which issue
 1358 is to decide with the default itself.

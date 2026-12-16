@@ -263,13 +263,17 @@ enum Held {
 
 /// How good a worker is for a request, the lesser the better (section
 /// 4.5). A worker with no place free for the request is never preferred
-/// to one that has one. Then, for a request that runs on the event loop,
-/// the fewest ordinary requests on the loop and the fewest connections
-/// that stay open; and last the most places free, which is all that
-/// tells the workers apart for a request that runs on a thread.
+/// to one that has one. Then, for a request to a mount whose views may
+/// hand it to the event loop, a worker whose loop has room before one
+/// whose loop is full (issue 1376). Then, for a request that runs on
+/// the event loop, the fewest ordinary requests on the loop and the
+/// fewest connections that stay open; and last the most places free,
+/// which is all that tells the workers apart for a request that runs on
+/// a thread.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Rank {
     full: bool,
+    loop_full: bool,
     requests: usize,
     streams: usize,
     free: std::cmp::Reverse<usize>,
@@ -280,6 +284,9 @@ struct Rank {
 struct Side {
     slots: usize,
     semaphore: Arc<Semaphore>,
+    /// Requests handed across to the side while it was full (section
+    /// 6.14), which are there over its bound until a place frees.
+    over: Arc<AtomicUsize>,
 }
 
 impl Side {
@@ -287,15 +294,45 @@ impl Side {
         (slots > 0).then(|| Self {
             slots,
             semaphore: Arc::new(Semaphore::new(slots)),
+            over: Arc::default(),
         })
     }
 
-    /// Requests holding a place. One handed across to a full side is
-    /// over the count and is not seen until it takes a place.
+    /// Requests the side holds: those with a place, and those handed
+    /// across to it while it was full, which have none yet. So the
+    /// count is the true one, and passes the side's slots while requests
+    /// are over its bound (issue 1376).
     fn busy(&self) -> usize {
         self.slots
             .saturating_sub(self.semaphore.available_permits())
+            + self.over.load(Ordering::Relaxed)
     }
+
+    /// Where a request handed to the side is counted.
+    fn target(&self) -> Target {
+        Target {
+            semaphore: Arc::clone(&self.semaphore),
+            over: Arc::clone(&self.over),
+        }
+    }
+}
+
+/// The count a request handed across moves to (section 6.14): the
+/// side's places, and its count of the requests over them.
+struct Target {
+    semaphore: Arc<Semaphore>,
+    over: Arc<AtomicUsize>,
+}
+
+/// A request handed to a side that was full, on its way to a place
+/// there.
+enum Moving {
+    /// Waiting for a place, and counted as over the side's bound.
+    Waiting,
+    /// It has its place, kept for as long as the request is there.
+    Placed { _place: OwnedSemaphorePermit },
+    /// The request ended, or moved again, before a place freed.
+    Left,
 }
 
 /// A named mount on one worker (section 6.7): the side it runs on and,
@@ -395,17 +432,17 @@ impl WorkerSlots {
     /// event loop or to the threads (section 6.14): the mount's own
     /// handoff threads, else the worker's side; none when the worker
     /// declared nothing there.
-    fn handed_to(&self, to_loop: bool, mount: &str) -> Option<Arc<Semaphore>> {
+    fn handed_to(&self, to_loop: bool, mount: &str) -> Option<Target> {
         if !to_loop
             && let Some(handoff) = self
                 .mounts
                 .get(mount)
                 .and_then(|slots| slots.handoff.as_ref())
         {
-            return Some(Arc::clone(&handoff.semaphore));
+            return Some(handoff.target());
         }
 
-        self.side(to_loop).map(|side| Arc::clone(&side.semaphore))
+        self.side(to_loop).map(Side::target)
     }
 
     /// Whether a request to the mount takes a WebSocket upgrade as a
@@ -483,6 +520,23 @@ impl WorkerSlots {
         self.on_loop(mount) && self.event_loop.is_some()
     }
 
+    /// Whether a request to the mount may be handed from a thread to the
+    /// event loop (section 6.14): the mount runs on threads and has
+    /// `handoff = "asgi"`, which is what lets a mount on threads take
+    /// websocket scopes, so HELLO says it by naming the mount among
+    /// those that do.
+    fn hands_to_loop(&self, mount: &str) -> bool {
+        !self.on_loop(mount) && self.event_loop.is_some() && self.accepts_websockets(mount)
+    }
+
+    /// Whether the event loop's own places are all taken, by requests
+    /// sent to it or handed to it.
+    fn loop_is_full(&self) -> bool {
+        self.event_loop
+            .as_ref()
+            .is_some_and(|side| side.semaphore.available_permits() == 0)
+    }
+
     /// How good the worker is for a request to the mount (section 4.5).
     fn rank(&self, mount: &str, upgrade: bool) -> Rank {
         let free = self.free(mount, upgrade);
@@ -498,6 +552,7 @@ impl WorkerSlots {
 
         Rank {
             full: free == 0,
+            loop_full: self.hands_to_loop(mount) && self.loop_is_full(),
             requests,
             streams,
             free: std::cmp::Reverse(free),
@@ -629,7 +684,7 @@ pub(crate) struct Slot {
     /// A request handed to a side that was full waits for its place
     /// there, ahead of requests not yet dispatched (section 6.14).
     moving: Option<tokio::task::JoinHandle<()>>,
-    moved: Option<Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>>,
+    moved: Option<(Arc<std::sync::Mutex<Moving>>, Arc<AtomicUsize>)>,
     /// What the worker's event loop holds, and how this request counts
     /// in it (section 4.5).
     load: Arc<LoopLoad>,
@@ -697,14 +752,14 @@ impl Slot {
 
     /// Section 6.14: the request was handed across, so it counts against
     /// `target` now. A request already running is never held back: when
-    /// `target` is full the request takes its place anyway, the count is
-    /// over by one, and the place is taken as soon as one frees, before
-    /// any request not yet dispatched gets it.
-    fn detach(&mut self, target: &Arc<Semaphore>, to_loop: bool) {
+    /// `target` is full the request takes its place anyway, the side
+    /// counts it as over its bound, and the place is taken as soon as
+    /// one frees, before any request not yet dispatched gets it.
+    fn detach(&mut self, target: &Target, to_loop: bool) {
         if self
             .permit
             .as_ref()
-            .is_some_and(|permit| Arc::ptr_eq(permit.semaphore(), target))
+            .is_some_and(|permit| Arc::ptr_eq(permit.semaphore(), &target.semaphore))
         {
             return;
         }
@@ -719,28 +774,52 @@ impl Slot {
         self.allowance = None;
         self.stop_moving();
 
-        match Arc::clone(target).try_acquire_owned() {
+        match Arc::clone(&target.semaphore).try_acquire_owned() {
             Ok(permit) => self.permit = Some(permit),
             Err(_) => {
-                let moved = Arc::new(std::sync::Mutex::new(None));
+                let moved = Arc::new(std::sync::Mutex::new(Moving::Waiting));
                 let into = Arc::clone(&moved);
-                let target = Arc::clone(target);
+                let semaphore = Arc::clone(&target.semaphore);
+                let over = Arc::clone(&target.over);
+                over.fetch_add(1, Ordering::Relaxed);
+
                 self.moving = Some(tokio::spawn(async move {
-                    if let Ok(permit) = target.acquire_owned().await {
-                        *into.lock().expect("slot poisoned") = Some(permit);
+                    let Ok(permit) = semaphore.acquire_owned().await else {
+                        return;
+                    };
+
+                    // The place and the count over the bound change
+                    // together under the lock, with the request's end.
+
+                    let mut moved = into.lock().expect("slot poisoned");
+
+                    if matches!(*moved, Moving::Waiting) {
+                        *moved = Moving::Placed { _place: permit };
+                        over.fetch_sub(1, Ordering::Relaxed);
                     }
                 }));
-                self.moved = Some(moved);
+                self.moved = Some((moved, Arc::clone(&target.over)));
             }
         }
     }
 
+    /// The request no longer waits for a place on the side it was
+    /// handed to: one it was given goes back, and one it had yet to get
+    /// is no longer counted as over the side's bound.
     fn stop_moving(&mut self) {
         if let Some(moving) = self.moving.take() {
             moving.abort();
         }
 
-        self.moved = None;
+        if let Some((moved, over)) = self.moved.take() {
+            let mut moved = moved.lock().expect("slot poisoned");
+
+            if matches!(*moved, Moving::Waiting) {
+                over.fetch_sub(1, Ordering::Relaxed);
+            }
+
+            *moved = Moving::Left;
+        }
     }
 }
 
@@ -5057,11 +5136,9 @@ mod tests {
     use tokio::io::BufReader;
     use tokio::net::{UnixListener, UnixStream};
 
-    use tokio::sync::Semaphore;
-
     use super::{
         Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad, REPLAY_LIMIT,
-        Replay, Slot, busier, connect_within, is_event_stream,
+        Replay, Side, Slot, busier, connect_within, is_event_stream,
     };
 
     /// A worker that answers HELLO on every connection and counts them.
@@ -5344,9 +5421,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_handed_across_moves_its_slot() {
-        let threads = Arc::new(Semaphore::new(1));
-        let event_loop = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&threads).try_acquire_owned().unwrap();
+        let threads = Side::new(1).unwrap();
+        let event_loop = Side::new(1).unwrap();
+        let free = |side: &Side| side.semaphore.available_permits();
+        let permit = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
         let load = Arc::new(LoopLoad::default());
         let mut slot = Slot::new(permit, None, None, Arc::clone(&load), Held::Elsewhere);
         let requests = || load.requests.load(Ordering::Relaxed);
@@ -5354,31 +5432,106 @@ mod tests {
         // With room on the other side, the slot moves at once and the
         // thread is given back. The loop holds one more request.
 
-        slot.detach(&event_loop, true);
-        assert_eq!(threads.available_permits(), 1);
-        assert_eq!(event_loop.available_permits(), 0);
+        slot.detach(&event_loop.target(), true);
+        assert_eq!((free(&threads), free(&event_loop)), (1, 0));
         assert_eq!(requests(), 1);
 
         // Moving to the side it is on changes nothing.
 
-        slot.detach(&event_loop, true);
-        assert_eq!(event_loop.available_permits(), 0);
+        slot.detach(&event_loop.target(), true);
+        assert_eq!(free(&event_loop), 0);
         assert_eq!(requests(), 1);
 
-        // With the other side full, the request goes over its bound and
-        // takes the next place that frees there.
+        // With the other side full, the request goes over its bound,
+        // where the side counts it (issue 1376), and takes the next
+        // place that frees there.
 
-        let busy = Arc::clone(&threads).try_acquire_owned().unwrap();
-        slot.detach(&threads, false);
-        assert_eq!(event_loop.available_permits(), 1);
-        assert_eq!(threads.available_permits(), 0);
+        let busy = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
+        slot.detach(&threads.target(), false);
+        assert_eq!((free(&threads), free(&event_loop)), (0, 1));
         assert_eq!(requests(), 0);
+        assert_eq!(threads.busy(), 2, "one with a place and one over the bound");
         drop(busy);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(threads.available_permits(), 0, "the moved request took it");
+        assert_eq!(free(&threads), 0, "the moved request took it");
+        assert_eq!(threads.busy(), 1);
 
         drop(slot);
-        assert_eq!(threads.available_permits(), 1);
+        assert_eq!(free(&threads), 1);
+        assert_eq!(threads.busy(), 0);
+
+        // A request that ends while it is over the bound is no longer
+        // counted there.
+
+        let busy = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
+        let permit = Arc::clone(&event_loop.semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let mut slot = Slot::new(permit, None, None, Arc::clone(&load), Held::Request);
+        slot.detach(&threads.target(), false);
+        assert_eq!(threads.busy(), 2);
+        drop(slot);
+        assert_eq!(threads.busy(), 1);
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_loop_has_room_is_preferred_for_a_mount_that_hands_to_it() {
+        // Issue 1376: two workers of a WSGI application with handoff =
+        // "asgi", each with two threads and a loop of one place.
+
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            worker_type: "wsgi".to_owned(),
+            slots: 2,
+            async_slots: 1,
+            websockets: true,
+            ..Default::default()
+        };
+
+        let sockets = [dir.path().join("0.sock"), dir.path().join("1.sock")];
+
+        for path in &sockets {
+            fake_worker_saying(path, hello.clone());
+        }
+
+        let pool = LinkPool::connect(&sockets, &Kept::default()).await.unwrap();
+
+        // A request is handed to one worker's loop: its thread is free
+        // again and its loop is full. The next two go to the other
+        // worker, and only with that one's threads taken does a request
+        // come here, to be handed over the loop's bound.
+
+        let mut first = pool.acquire("").await.unwrap();
+        let full = first.worker;
+        let target = pool.workers[full].handed_to(true, "").unwrap();
+        first.permit.detach(&target, true);
+
+        let others = (
+            pool.acquire("").await.unwrap(),
+            pool.acquire("").await.unwrap(),
+        );
+        assert_eq!((others.0.worker, others.1.worker), (1 - full, 1 - full));
+        let mut second = pool.acquire("").await.unwrap();
+        assert_eq!(second.worker, full);
+        second.permit.detach(&target, true);
+        drop(others);
+
+        let status = &pool.workers()[full];
+        assert_eq!((status.loop_busy, status.loop_slots), (2, 1));
+        assert_eq!(status.threads_busy, 0);
+
+        // Both workers have two threads free, and every request goes to
+        // the one whose loop has room.
+
+        assert_eq!(sent_to(&pool, 4).await, [1 - full; 4]);
+
+        // The handed requests end: the loop holds none, once the task
+        // that waited for the second one's place has been dropped.
+
+        drop((first, second));
+        tokio::task::yield_now().await;
+        assert_eq!(pool.workers()[full].loop_busy, 0);
     }
 
     /// A pool of `workers` ASGI workers, each with a loop of `concurrency`.
