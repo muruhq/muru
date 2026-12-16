@@ -794,35 +794,69 @@ def test_a_request_woken_behind_a_busy_event_loop_counts_the_wait() -> None:
     try:
         assert server.get("/").status == 200
 
-        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as client:
+        # Issue 1367: nothing here is timed by a sleep. The spin starts
+        # once the application has the first part of the other request's
+        # body and waits for the rest, and says so with the start of its
+        # response, which is when the rest is sent.
+
+        spin = 1.5
+
+        with (
+            socket.create_connection(("127.0.0.1", server.port), timeout=10) as client,
+            socket.create_connection(("127.0.0.1", server.port), timeout=10) as spinning,
+        ):
             client.sendall(
                 b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n"
                 b"Connection: close\r\n\r\nfirst"
             )
-            time.sleep(0.2)
-            spinning = threading.Thread(target=lambda: server.get("/spin?seconds=0.4"))
-            spinning.start()
-            time.sleep(0.1)
+            asked = time.monotonic()
+            spinning.sendall(
+                f"GET /spin?seconds={spin}&behind=1 HTTP/1.1\r\nHost: localhost\r\n"
+                "Connection: close\r\n\r\n".encode()
+            )
+            spun = b""
+
+            while b"spinning\n" not in spun:
+                piece = spinning.recv(65536)
+                assert piece, spun
+                spun += piece
+
+            before_rest = time.monotonic()
             client.sendall(b" rest")
+            sent = time.monotonic()
             answer = b""
 
             while piece := client.recv(65536):
                 answer += piece
 
-            spinning.join()
+            answered = time.monotonic()
+
+            while piece := spinning.recv(65536):
+                spun += piece
 
         assert answer.startswith(b"HTTP/1.1 200"), answer
         assert answer.endswith(b"first rest"), answer
+        assert spun.startswith(b"HTTP/1.1 200") and b"spun\n" in spun, spun
 
         text = run_metrics(server)
         _buckets, at_start, started = phase(text, "plain-asgi", "loop")
         buckets, held, count = waits(text, "plain-asgi", "loop_held")
         assert count == started == 3, text
 
-        # About 300 ms of the other request's Python were still to run
-        # when the rest of the body arrived.
+        # The request waited behind the loop from when the rest of its
+        # body reached the worker until the spin ended. The spin ended
+        # no sooner than its time after it was asked for, and the rest
+        # reached the worker some time after it was sent, here allowed
+        # half a second. So the wait is at least the first less the
+        # second, about a second, and less by however long the machine
+        # kept the client from sending; and it is no more than the time
+        # from sending the rest to having the answer.
 
-        assert held - at_start >= 0.1, (held, at_start)
+        least = asked + spin - sent - 0.5
+        assert least > 0.1, (asked, sent, "the client was kept from sending for a second")
+        assert held - at_start >= least, (held, at_start, least)
+        most = answered - before_rest + 0.05
+        assert held - at_start <= most, (held, at_start, most)
 
         # What the requests waited in all takes the waits at each wake
         # in, not the loop phase alone.
