@@ -7,6 +7,7 @@
 #   vm-run.sh SOURCE test [pytest args]
 #   vm-run.sh SOURCE bench [--baseline REV] [bench args]
 #   vm-run.sh SOURCE pages [bench/pages/run.py args]
+#   vm-run.sh SOURCE free-threading [bench/pages/free.py args]
 #
 # Invoked by `just vm-test` and `just vm-bench`; SOURCE is the repository
 # path on the host, which Lima mounts at the same path.
@@ -125,18 +126,35 @@ case "$action" in
 
         uv run --group bench python bench/run.py "$@"
         ;;
-    pages)
-        # The measurements behind the documentation's Performance and WSGI
-        # vs ASGI pages: Muru and the extension built optimised, uvicorn
-        # with the event loop and parser it is deployed with.
+    pages | free-threading)
+        # The measurements behind the documentation's Performance, WSGI vs
+        # ASGI and Free threading pages: Muru and the extension built
+        # optimised, uvicorn with the event loop and parser it is deployed
+        # with.
         cargo build --release -p muructl
         command -v oha >/dev/null || cargo install oha --locked
         # The client that holds event streams open for the mixed scenario.
         cargo build --release --manifest-path bench/pages/held/Cargo.toml
         uv sync --group bench --python 3.15
         (cd packages/muru && uv run --project ../.. maturin develop --release)
-        uv pip install uvloop httptools
-        uv run --group bench --no-sync python bench/pages/run.py "$@"
+        uv pip install uvloop httptools django
+
+        if [ "$action" = pages ]; then
+            uv run --group bench --no-sync python bench/pages/run.py "$@"
+            exit
+        fi
+
+        # The same packages on the newest free-threaded build, at the
+        # versions the environment of the build with the GIL has.
+        uv python upgrade 3.15t
+        free=$HOME/muru-free-venv
+        rm -rf "$free" scratch/wheels-free
+        uv venv -q -p 3.15t "$free"
+        (cd packages/muru && uvx --from 'maturin>=1.8,<2' maturin build --release -i "$free/bin/python" --out ../../scratch/wheels-free)
+        uv pip freeze | grep -E '^(granian|uvloop|django|asgiref|sqlparse|click)==' >scratch/requirements-free.txt
+        uv pip install -q --python "$free/bin/python" -r scratch/requirements-free.txt scratch/wheels-free/muru-*cp315t*.whl
+        export PAGES_FREE_PYTHON=$free/bin/python
+        uv run --group bench --no-sync python bench/pages/free.py "$@"
         ;;
     *)
         echo "unknown action: $action" >&2

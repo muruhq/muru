@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 345" width="960" height="345" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="What one free-threaded process serves as it is given more threads">
+<rect width="960" height="345" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">What one free-threaded process serves as it is given more threads</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">The middle of three starts. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#a9cbf4"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">1 thread</text>
+<rect x="113" y="61" width="10" height="10" rx="2" fill="#6ba6ec"/>
+<text x="128.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">2 threads</text>
+<rect x="213" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="228.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">4 threads</text>
+<rect x="313" y="61" width="10" height="10" rx="2" fill="#124d94"/>
+<text x="328.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">6 threads</text>
+<text x="62.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">Times what one thread serves</text>
+<line x1="62" x2="922" y1="302.0" y2="302.0" stroke="#e6e6e6"/>
+<text x="56.0" y="306.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="922" y1="254.5" y2="254.5" stroke="#e6e6e6"/>
+<text x="56.0" y="258.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">1</text>
+<line x1="62" x2="922" y1="207.0" y2="207.0" stroke="#e6e6e6"/>
+<text x="56.0" y="211.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">2</text>
+<line x1="62" x2="922" y1="159.5" y2="159.5" stroke="#e6e6e6"/>
+<text x="56.0" y="163.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">3</text>
+<line x1="62" x2="922" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
+<text x="56.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">4</text>
+<text x="148.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A loop</text>
+<path d="M76.0,302.0 V258.5 Q76.0,254.5 80.0,254.5 H106.0 Q110.0,254.5 110.0,258.5 V302.0 Z" fill="#a9cbf4"/>
+<text x="93.0" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
+<path d="M112.0,302.0 V212.1 Q112.0,208.1 116.0,208.1 H142.0 Q146.0,208.1 146.0,212.1 V302.0 Z" fill="#6ba6ec"/>
+<text x="129.0" y="204.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.0</text>
+<path d="M148.0,302.0 V141.6 Q148.0,137.6 152.0,137.6 H178.0 Q182.0,137.6 182.0,141.6 V302.0 Z" fill="#257de0"/>
+<text x="165.0" y="133.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.5</text>
+<path d="M184.0,302.0 V145.9 Q184.0,141.9 188.0,141.9 H214.0 Q218.0,141.9 218.0,145.9 V302.0 Z" fill="#124d94"/>
+<text x="201.0" y="137.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.4</text>
+<text x="320.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Objects of its own</text>
+<path d="M248.0,302.0 V258.5 Q248.0,254.5 252.0,254.5 H278.0 Q282.0,254.5 282.0,258.5 V302.0 Z" fill="#a9cbf4"/>
+<text x="265.0" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
+<path d="M284.0,302.0 V215.3 Q284.0,211.3 288.0,211.3 H314.0 Q318.0,211.3 318.0,215.3 V302.0 Z" fill="#6ba6ec"/>
+<text x="301.0" y="207.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.9</text>
+<path d="M320.0,302.0 V149.9 Q320.0,145.9 324.0,145.9 H350.0 Q354.0,145.9 354.0,149.9 V302.0 Z" fill="#257de0"/>
+<text x="337.0" y="141.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.3</text>
+<path d="M356.0,302.0 V140.1 Q356.0,136.1 360.0,136.1 H386.0 Q390.0,136.1 390.0,140.1 V302.0 Z" fill="#124d94"/>
+<text x="373.0" y="132.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.5</text>
+<text x="492.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">Shared objects</text>
+<path d="M420.0,302.0 V258.5 Q420.0,254.5 424.0,254.5 H450.0 Q454.0,254.5 454.0,258.5 V302.0 Z" fill="#a9cbf4"/>
+<text x="437.0" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
+<path d="M456.0,302.0 V219.1 Q456.0,215.1 460.0,215.1 H486.0 Q490.0,215.1 490.0,219.1 V302.0 Z" fill="#6ba6ec"/>
+<text x="473.0" y="211.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
+<path d="M492.0,302.0 V158.4 Q492.0,154.4 496.0,154.4 H522.0 Q526.0,154.4 526.0,158.4 V302.0 Z" fill="#257de0"/>
+<text x="509.0" y="150.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.1</text>
+<path d="M528.0,302.0 V158.5 Q528.0,154.5 532.0,154.5 H558.0 Q562.0,154.5 562.0,158.5 V302.0 Z" fill="#124d94"/>
+<text x="545.0" y="150.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.1</text>
+<text x="664.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A shared lock</text>
+<path d="M592.0,302.0 V258.5 Q592.0,254.5 596.0,254.5 H622.0 Q626.0,254.5 626.0,258.5 V302.0 Z" fill="#a9cbf4"/>
+<text x="609.0" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
+<path d="M628.0,302.0 V221.3 Q628.0,217.3 632.0,217.3 H658.0 Q662.0,217.3 662.0,221.3 V302.0 Z" fill="#6ba6ec"/>
+<text x="645.0" y="213.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.8</text>
+<path d="M664.0,302.0 V156.3 Q664.0,152.3 668.0,152.3 H694.0 Q698.0,152.3 698.0,156.3 V302.0 Z" fill="#257de0"/>
+<text x="681.0" y="148.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.2</text>
+<path d="M700.0,302.0 V161.9 Q700.0,157.9 704.0,157.9 H730.0 Q734.0,157.9 734.0,161.9 V302.0 Z" fill="#124d94"/>
+<text x="717.0" y="153.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">3.0</text>
+<text x="836.0" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">A Django page</text>
+<path d="M764.0,302.0 V258.5 Q764.0,254.5 768.0,254.5 H794.0 Q798.0,254.5 798.0,258.5 V302.0 Z" fill="#a9cbf4"/>
+<text x="781.0" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.0</text>
+<path d="M800.0,302.0 V228.1 Q800.0,224.1 804.0,224.1 H830.0 Q834.0,224.1 834.0,228.1 V302.0 Z" fill="#6ba6ec"/>
+<text x="817.0" y="220.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.6</text>
+<path d="M836.0,302.0 V191.4 Q836.0,187.4 840.0,187.4 H866.0 Q870.0,187.4 870.0,191.4 V302.0 Z" fill="#257de0"/>
+<text x="853.0" y="183.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">2.4</text>
+<path d="M872.0,302.0 V226.9 Q872.0,222.9 876.0,222.9 H902.0 Q906.0,222.9 906.0,226.9 V302.0 Z" fill="#124d94"/>
+<text x="889.0" y="218.9" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1.7</text>
+</svg>

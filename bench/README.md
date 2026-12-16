@@ -59,11 +59,11 @@ rate and error counts, and anything below 1.0 is not a valid measurement.
 
 ## The documentation's figures
 
-`pages/` holds the measurements behind the Performance and WSGI vs ASGI
-pages of the documentation: the application (`pages_app.py`), the script
-that runs Muru, gunicorn, uvicorn and Granian through each scenario
-(`run.py`), and the script that draws the pages' charts and prints their
-tables from the results (`charts.py`).
+`pages/` holds the measurements behind the Performance, WSGI vs ASGI and
+Free threading pages of the documentation. For the first two it has the
+application (`pages_app.py`), the script that runs Muru, gunicorn, uvicorn
+and Granian through each scenario (`run.py`), and the script that draws
+the pages' charts and prints their tables from the results (`charts.py`).
 
 `run.py`'s docstring describes each scenario. Between them they measure
 a hello world and Muru's share of a longer response, requests of uneven
@@ -105,3 +105,17 @@ tables can be redrawn without a run. `manifest.json` goes with `hello` and
 parts of `mixed`, and `visits-manifest.json` with the rest:
 
     uv run python bench/pages/charts.py bench/pages/results
+
+The Free threading page has scripts of its own, which use the others'.
+`free.py` runs each scenario on a Python with the GIL and on a
+free-threaded one, with three starts of each server, and its docstring
+describes them. The handlers are in `free_app.py` and a Django page in
+`django_app.py`, and `free_charts.py` draws the charts and prints the
+tables. The VM recipe installs the free-threaded Python, and builds Muru
+for it. The whole run takes just under three hours:
+
+    just vm-bench-free-threading --server-cpus 0-5 --load-cpus 6-7
+    uv run python bench/pages/free_charts.py bench/pages/results
+
+Its results are the `free-*.json` files in `pages/results/`, with
+`free-manifest.json` beside them.

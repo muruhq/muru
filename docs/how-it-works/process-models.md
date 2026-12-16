@@ -83,7 +83,8 @@ loop's lag, and a loop stalled for 10 seconds gets its worker
 ## Choosing processes and threads
 
 The table is a summary. [WSGI vs ASGI](../wsgi-vs-asgi.md) goes through
-which model suits which application, and how the wrong fit shows.
+which model suits which application, and how the wrong fit shows. [Free
+threading](../free-threading.md) covers the last row.
 
 | Model | Settings | Suits |
 | --- | --- | --- |
@@ -91,7 +92,7 @@ which model suits which application, and how the wrong fit shows.
 | Process per request | many processes, `threads = 1` | Code that is not thread-safe, and CPU-bound views |
 | Async ASGI | several processes | ASGI applications, many idle connections, WebSockets |
 | ASGI with synchronous views | several processes, `sync_threads` for the views | ASGI frameworks running `def` views |
-| Free-threaded WSGI | few processes, many threads | WSGI on a free-threaded interpreter |
+| Free-threaded WSGI | fewer processes, more threads | Views that compute on data of their own, on a free-threaded interpreter |
 
 Processes keep failures apart: a crash, a leak or a stuck request takes
 down one worker, and the host replaces it. Threads are cheaper and share

@@ -156,6 +156,10 @@ vm-bench *args:
 vm-bench-pages *args:
     limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' pages {{args}}"
 
+# The same for the Free threading page, with a free-threaded Python beside the usual one.
+vm-bench-free-threading *args:
+    limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' free-threading {{args}}"
+
 vm-shell:
     limactl shell muru
 
