@@ -430,10 +430,13 @@ to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
 
 Connections are opened when a worker starts, and after that when more
-requests are in a worker at once than it has had before. The rate at
-which they are opened is `rate(muru_link_connects_total[5m])`, which
-is near zero under a steady load, and rises after a deployment, when
-workers are replaced, and when a burst arrives after a quiet time. An
+requests are in a worker at once than it has connections for. The edge
+keeps a connection for the next request, and closes one that has been
+idle for a minute, keeping four idle to each worker, so the connections
+and open files of a burst are given back when it has passed. The rate
+at which connections are opened is `rate(muru_link_connects_total[5m])`,
+which is near zero under a steady load, and rises after a deployment,
+when workers are replaced, and when a burst arrives after a quiet time. An
 `outcome` of `timeout` is a worker that took the connection and did
 not answer for 5 seconds, or for what was left of the queue timeout of
 the request that opened it, which is a worker that is stopped or has
