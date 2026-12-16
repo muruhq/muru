@@ -204,9 +204,16 @@ clean:
     cargo clean
     rm -rf docs/_build .nox .pytest_cache .mypy_cache .ruff_cache
 
-# Remove the dev profile's build output only, which is where builds pile up.
+# Remove the dev profile's build output only, which is where builds pile up: here, and in the Linux VM's copy when the VM is running.
 mostlyclean:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo clean --profile dev
+
+    # The VM is not started for this, and need not exist.
+    if command -v limactl >/dev/null 2>&1 && [ "$(limactl list --format '{{{{.Status}}' muru 2>/dev/null)" = Running ]; then
+        limactl shell muru -- bash -lc 'if [ -f ~/muru/Cargo.toml ]; then cd ~/muru && cargo clean --profile dev; fi'
+    fi
 
 # Install a cargo tool with cargo-binstall when available, otherwise from source.
 _cargo-tool +tools:

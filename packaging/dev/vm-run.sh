@@ -27,11 +27,26 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 rm -rf "$work/target/debug/incremental" "$work/target/release/incremental"
 
-# Builds and docker images need about 5 GB. When less is free, the dev
-# profile's build output in the copy goes (issue 991), at the cost of a
-# full rebuild; if that is not enough, the run stops.
+# What earlier runs left in the temporary directory goes first (issue
+# 1339): pytest keeps the directories of its last three runs there, and
+# the scenarios that run as root leave files in them that only root can
+# remove.
+sudo rm -rf "/tmp/pytest-of-$(id -un)"
 
-min_free_kb=$((5 * 1024 * 1024))
+# So does what uv's cache no longer needs: each run builds the extension
+# anew and installs it, and the cache keeps every one of them, which was
+# 7 GB when this was added.
+uv cache prune --quiet
+
+# A whole run of the test action was measured to take 13 GB of disk from
+# nothing built (issue 1339): the dev profile's build of the workspace
+# and of the extension, the free-threaded wheel and virtualenv, and the
+# temporary directories of two passes of the integration suite. When less
+# than that and a margin is free, the dev profile's build output in the
+# copy goes (issue 991), at the cost of a full rebuild; if that is not
+# enough, the run stops.
+
+min_free_kb=$((16 * 1024 * 1024))
 free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
 
 if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
@@ -41,7 +56,7 @@ if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
 fi
 
 if [ "$free_kb" -lt "$min_free_kb" ]; then
-    echo "error: the VM has $((free_kb / 1024))MB free, less than the 5GB builds and docker images need" >&2
+    echo "error: the VM has $((free_kb / 1024))MB free, less than the $((min_free_kb / 1024 / 1024))GB a run needs" >&2
     exit 1
 fi
 
