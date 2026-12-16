@@ -21,6 +21,7 @@ bootstrap:
     just _cargo-tool cargo-nextest cargo-llvm-cov cargo-deny cargo-audit
     uv python install 3.11 3.12 3.13 3.14 3.14t 3.15 3.15t
     uv sync
+    @sh scripts/doctor.sh | grep '^venv  *warn' || true
     uv run pre-commit install
     uv run pre-commit install --hook-type commit-msg
     just dev
