@@ -688,7 +688,11 @@ def test_the_file_config_names_is_read_over_the_projects_settings(tmp_path: Path
 
 def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:
     serve = start(
-        tmp_path, "--log-format", "json", env={"POD_NAME": "shop-1", "POD_NAMESPACE": "prod"}
+        tmp_path,
+        "--log-format",
+        "json",
+        env={"POD_NAME": "shop-1", "POD_NAMESPACE": "prod"},
+        wrap=with_a_low_limit_on_open_files,
     )
 
     try:
@@ -701,6 +705,15 @@ def test_json_lines_carry_their_kind_time_and_pod(tmp_path: Path) -> None:
     records = [json.loads(line) for line in serve.output().splitlines()]
     kinds = {record["kind"] for record in records}
     assert {"muru", "app", "access", "serve.stopping", "serve.draining"} <= kinds, kinds
+
+    # A line of the instance's own logger is a record like the others
+    # (issue 1372).
+
+    assert any(
+        record.get("level") == "info"
+        and record["message"].startswith("the limit on open files was raised from 1024 to ")
+        for record in records
+    ), records
     assert all(record["time"].endswith("Z") for record in records)
     assert all((record["pod"], record["namespace"]) == ("shop-1", "prod") for record in records)
     host = next(record for record in records if record["kind"] == "app")

@@ -6,7 +6,7 @@
 use std::fmt;
 use std::time::SystemTime;
 
-use muru_common::log::{Stream, full, json, json_string, stamped};
+use muru_common::log::{Stream, full, identity, json, json_string, stamped};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
@@ -28,10 +28,6 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        if stamped(Stream::Stderr) {
-            write!(writer, "{} ", full(SystemTime::now()))?;
-        }
-
         let level = match *event.metadata().level() {
             Level::ERROR => "error: ",
             Level::WARN => "warning: ",
@@ -43,27 +39,20 @@ where
         let mut fields = Fields::default();
         event.record(&mut fields);
 
+        // A JSON line is the record alone, with the time inside it and
+        // the pod's fields at its end as every JSON line has (issue 1372).
+
         if json() {
-            let name = match *event.metadata().level() {
-                Level::ERROR => "error",
-                Level::WARN => "warning",
-                Level::INFO => "info",
-                Level::DEBUG => "debug",
-                Level::TRACE => "trace",
-            };
+            return writer.write_str(&record(
+                event.metadata().level(),
+                &fields,
+                SystemTime::now(),
+                identity(),
+            ));
+        }
 
-            write!(
-                writer,
-                "{{\"time\":\"{}\",\"kind\":\"muru\",\"level\":\"{name}\",\"message\":{}",
-                full(SystemTime::now()),
-                json_string(&fields.message)
-            )?;
-
-            for (field, value) in &fields.pairs {
-                write!(writer, ",{}:{}", json_string(field), json_string(value))?;
-            }
-
-            return writeln!(writer, "}}");
+        if stamped(Stream::Stderr) {
+            write!(writer, "{} ", full(SystemTime::now()))?;
         }
 
         write!(writer, "muru: {level}{}", fields.message)?;
@@ -74,6 +63,33 @@ where
 
         writeln!(writer)
     }
+}
+
+/// An event as one JSON record on a line: the time, the kind every line
+/// of Muru's own has, the level, the message, the event's fields, and
+/// `identity`, the pod's fields ready to append.
+fn record(level: &Level, fields: &Fields, time: SystemTime, identity: &str) -> String {
+    let name = match *level {
+        Level::ERROR => "error",
+        Level::WARN => "warning",
+        Level::INFO => "info",
+        Level::DEBUG => "debug",
+        Level::TRACE => "trace",
+    };
+
+    let mut record = format!(
+        "{{\"time\":\"{}\",\"kind\":\"muru\",\"level\":\"{name}\",\"message\":{}",
+        full(time),
+        json_string(&fields.message)
+    );
+
+    for (field, value) in &fields.pairs {
+        record.push_str(&format!(",{}:{}", json_string(field), json_string(value)));
+    }
+
+    record.push_str(identity);
+    record.push_str("}\n");
+    record
 }
 
 /// An event's message and its other fields, as `name=value` and as pairs.
@@ -148,6 +164,27 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    #[test]
+    fn a_json_record_ends_with_the_pods_fields() {
+        let fields = Fields {
+            message: "the release is \"draining\"".to_owned(),
+            rest: vec!["subject=shop@r2".to_owned()],
+            pairs: vec![("subject".to_owned(), "shop@r2".to_owned())],
+        };
+
+        assert_eq!(
+            record(
+                &Level::WARN,
+                &fields,
+                SystemTime::UNIX_EPOCH,
+                ",\"pod\":\"shop-1\""
+            ),
+            "{\"time\":\"1970-01-01T00:00:00.000Z\",\"kind\":\"muru\",\"level\":\"warning\",\
+             \"message\":\"the release is \\\"draining\\\"\",\"subject\":\"shop@r2\",\
+             \"pod\":\"shop-1\"}\n"
+        );
     }
 
     #[test]
