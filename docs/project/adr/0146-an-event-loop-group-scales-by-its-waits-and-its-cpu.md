@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded in part by ADR 0147
 date: 2026-12-17
 ---
 

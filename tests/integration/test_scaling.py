@@ -301,6 +301,58 @@ scale_out_window = '1s'
             stream.close()
 
 
+def test_a_group_grows_before_idle_streams_take_every_slot(daemon: Daemon, tmp_path: Path) -> None:
+    # Issue 1384: open connections are not load, but a loop has only so
+    # many slots for them. The worker takes 20 requests, and 10 streams
+    # leave the group as it is.
+
+    source = tmp_path / "loops"
+    source.mkdir()
+    (source / "app.py").write_text(LOOPS)
+    (source / "pyproject.toml").write_text(
+        "[project]\nname = 'loops'\nversion = '1.0.0'\n\n"
+        "[tool.muru]\nentrypoint = 'app:application'\ninterface = 'asgi'\nconcurrency = 20\n"
+    )
+    config = tmp_path / "loops.toml"
+    config.write_text(
+        f"""[app.shop.release.r1]
+source = '{source}'
+python = '{sys.executable}'
+processes = 1
+
+[app.shop.release.r1.scaling]
+mode = 'spare'
+min_spare = 1
+max_spare = 3
+min_workers = 1
+max_workers = 3
+scale_out_window = '1s'
+"""
+    )
+    assert daemon.muructl("apply", "-f", str(config)).returncode == 0
+    assert ready_workers(daemon) == 1
+    streams = []
+
+    def hold(count: int) -> None:
+        while len(streams) < count:
+            stream = socket.create_connection(("127.0.0.1", daemon.port), timeout=30)
+            stream.sendall(b"GET /events HTTP/1.1\r\nHost: shop\r\n\r\n")
+            assert b"text/event-stream" in stream.recv(4096)
+            streams.append(stream)
+
+    try:
+        hold(10)
+        time.sleep(5)
+        assert ready_workers(daemon) == 1, "\n".join(event_lines(daemon))
+        hold(19)
+        assert wait_for_workers(daemon, lambda count: count >= 2) == 2
+        grown = [line for line in event_lines(daemon) if "scale out" in line]
+        assert "95% of the event loops' slots taken" in grown[0], grown
+    finally:
+        for stream in streams:
+            stream.close()
+
+
 def test_a_pin_overrides_the_autoscaler_and_survives_a_restart(tmp_path: Path) -> None:
     daemon = start_daemon(tmp_path)
 

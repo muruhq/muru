@@ -38,6 +38,12 @@ pub struct Signals {
     pub held_open: f64,
     /// Whether the group's workers hold requests on an event loop.
     pub on_loop: bool,
+    /// The share of the event loops' slots taken, whatever holds them.
+    /// A connection that stays open is not load, but its slot is taken
+    /// all the same, and a loop has only so many (issue 1384).
+    pub loop_taken: f64,
+    /// Whether connections that stay open hold some of those.
+    pub loop_held_open: bool,
     /// Requests waiting at the edge for a slot in the group.
     pub queue_depth: f64,
     /// Workers the edge routes to.
@@ -196,6 +202,8 @@ impl Signals {
 
             if total > 0.0 && name == "loop" {
                 signals.on_loop = true;
+                signals.loop_taken = busy / total;
+                signals.loop_held_open = held_open > 0.0;
             }
 
             if total > 0.0 && busier {
@@ -451,6 +459,10 @@ pub const LOOP_BACKLOG_MS: f64 = 10.0;
 /// How far under `min_spare` the idle workers of a group with an event
 /// loop may fall before it is short: a tenth of a worker (issue 1364).
 pub const LOOP_SPARE_SLACK: f64 = 0.1;
+
+/// The share of the event loops' slots taken at which a spare group that
+/// holds connections open is short (issue 1384).
+pub const LOOP_SLOTS_FULL: f64 = 0.9;
 
 /// The edge's loop lag p95, in milliseconds, from which the edge is
 /// taken to be behind: the bucket above the 50 ms one, so a heartbeat
@@ -720,6 +732,9 @@ struct Point {
     busy: f64,
     /// How much of the group was in use, in slots.
     in_use: f64,
+    /// The workers whose slots a group that holds connections open had
+    /// taken, whatever held them; none for any other.
+    full: f64,
     /// The waits in the edge's queue so far, and those for the workers'
     /// event loops.
     waits: [Waits; 2],
@@ -1128,6 +1143,11 @@ impl Scaler {
             idle,
             busy: self.signals.busy,
             in_use: self.in_use(&self.signals),
+            full: if self.signals.loop_held_open {
+                self.signals.loop_taken * self.signals.ready as f64
+            } else {
+                0.0
+            },
             waits: [&self.signals.queue_buckets, &self.signals.loop_buckets]
                 .map(|buckets| Waits::read(buckets, self.spec.wait_p95_ms)),
         });
@@ -1328,14 +1348,26 @@ impl Scaler {
     /// Issue 1364: an event loop offers far more slots than it has
     /// capacity to compute, and runs on one core, so the free slots of
     /// a group with one say little. Its workers are also as much in use
-    /// as the share of a core each uses, when that is the larger share,
-    /// and the slots a connection holds open are not in use at all.
+    /// as the share of a core each uses, when that is the larger share.
+    ///
+    /// The slots a connection holds open do no work, and one of them must
+    /// not cost a spare group a worker, so spare mode leaves them out.
+    /// They do run out, so target mode keeps the share of them taken
+    /// under its target as well (issue 1384).
     fn in_use(&self, signals: &Signals) -> f64 {
-        let working = signals.working();
+        let taken = match self.spec.mode {
+            ScalingMode::Target => signals.loop_taken * signals.total,
+            _ => 0.0,
+        };
 
+        signals.working().max(taken).max(self.computing(signals))
+    }
+
+    /// The cores the workers of a group with an event loop use, in slots.
+    fn computing(&self, signals: &Signals) -> f64 {
         match self.workers.cores {
-            Some(cores) if signals.on_loop => working.max(cores.clamp(0.0, 1.0) * signals.total),
-            _ => working,
+            Some(cores) if signals.on_loop => cores.clamp(0.0, 1.0) * signals.total,
+            _ => 0.0,
         }
     }
 
@@ -1434,6 +1466,15 @@ impl Scaler {
             0.0
         };
 
+        // The share of the loops' slots taken, with those of the workers on
+        // their way.
+
+        let taken = if self.signals.loop_held_open && capacity > 0.0 {
+            self.signals.loop_taken * self.signals.total / capacity
+        } else {
+            0.0
+        };
+
         let over_wait = self.over_wait();
 
         let waiting = over_wait.map(|(p95, place)| {
@@ -1465,6 +1506,14 @@ impl Scaler {
                             )
                         },
                     )
+                } else if taken >= LOOP_SLOTS_FULL {
+                    (
+                        true,
+                        format!(
+                            "{:.0}% of the event loops' slots taken, by connections held open among others",
+                            taken * 100.0
+                        ),
+                    )
                 } else if let Some(waiting) = waiting {
                     (true, waiting)
                 } else {
@@ -1478,7 +1527,7 @@ impl Scaler {
                         format!(
                             "{:.0}% of {}, over the target of {}%",
                             utilization * 100.0,
-                            if in_use > self.signals.working() {
+                            if self.signals.on_loop && self.computing(&self.signals) >= in_use {
                                 "the workers' event loops in use, by the core each uses"
                             } else {
                                 "slots busy"
@@ -1639,6 +1688,20 @@ impl Scaler {
 
         let reason = match self.spec.mode {
             ScalingMode::Spare => {
+                // Issue 1384: the workers left must have the slots for
+                // the connections held open.
+
+                let full = self
+                    .points
+                    .iter()
+                    .filter(|point| now.saturating_duration_since(point.at) <= window)
+                    .map(|point| point.full)
+                    .fold(0.0, f64::max);
+
+                if full > LOOP_SLOTS_FULL * (self.desired - 1) as f64 {
+                    return None;
+                }
+
                 let least_idle = covered(window).map(|points| {
                     points
                         .iter()
@@ -2891,6 +2954,8 @@ mod tests {
             held_open: open,
             total: 1000.0 * ready as f64,
             on_loop: true,
+            loop_taken: (requests + open) / (1000.0 * ready as f64),
+            loop_held_open: open > 0.0,
             ready,
             slots_per_worker: 1000.0,
             loop_buckets: bounds
@@ -3030,7 +3095,7 @@ mod tests {
         // Idle event streams and WebSockets take slots and are not
         // load, in either mode.
 
-        assert_eq!(decided(on_loops(1, 0.0, 900.0, 0.0), 0.01), None);
+        assert_eq!(decided(on_loops(1, 0.0, 600.0, 0.0), 0.01), None);
 
         let target = ScalingSpec {
             mode: ScalingMode::Target,
@@ -3041,7 +3106,7 @@ mod tests {
         let mut scaler = Scaler::new(target, 1);
 
         for second in 0..10u32 {
-            let signals = on_loops(1, 0.0, 900.0, 0.0);
+            let signals = on_loops(1, 0.0, 600.0, 0.0);
             assert_eq!(scaler.observe(start + SECOND * second, signals), None);
         }
 
@@ -3151,6 +3216,97 @@ mod tests {
             "{counts:?}"
         );
         assert!(counts[0].0 >= 60 + 20, "{counts:?}");
+    }
+
+    #[test]
+    fn a_group_grows_before_open_connections_take_every_slot() {
+        // Issue 1384: they are not load, and their slots run out.
+
+        let start = Instant::now();
+
+        let decided = |spec: ScalingSpec, signals: Signals| {
+            let mut scaler = Scaler::new(spec, signals.ready);
+            scaler.set_workers(using(0.02), false);
+            (0..10u32).find_map(|second| scaler.observe(start + SECOND * second, signals.clone()))
+        };
+
+        // A spare group with no request in flight, at nine tenths of its
+        // slots, and one in which requests wait for a slot already.
+
+        match decided(spare(), on_loops(1, 0.0, 900.0, 0.0)) {
+            Some(Decision::ScaleOut { to: 2, reason }) => {
+                assert!(
+                    reason.contains("90% of the event loops' slots taken"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let full = Signals {
+            queue_depth: 50.0,
+            ..on_loops(1, 0.0, 1000.0, 0.0)
+        };
+        assert!(decided(spare(), full).is_some());
+
+        // A target group at its target, whatever holds the slots.
+
+        match decided(target(1), on_loops(1, 100.0, 650.0, 0.0)) {
+            Some(Decision::ScaleOut { to: 2, reason }) => {
+                assert!(reason.contains("75% of slots busy"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Workers on their way count: the second is not asked for twice.
+
+        let mut scaler = Scaler::new(spare(), 1);
+        let mut asked = 0;
+
+        for second in 0..60u32 {
+            if scaler
+                .observe(start + SECOND * second, on_loops(1, 0.0, 950.0, 0.0))
+                .is_some()
+            {
+                asked += 1;
+            }
+        }
+
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn workers_stay_while_the_rest_have_no_slots_for_the_open_connections() {
+        let start = Instant::now();
+
+        let counts = |spec: ScalingSpec, open: f64| {
+            let mut scaler = Scaler::new(spec, 6);
+            scaler.set_workers(using(0.02), false);
+
+            for second in 0..300u32 {
+                let signals = on_loops(scaler.desired(), 0.0, open, 0.0);
+                scaler.observe(start + SECOND * second, signals);
+            }
+
+            scaler.desired()
+        };
+
+        // Six idle workers holding 3,000 connections, of 1000 slots each.
+        // A spare group goes down to the four it may keep idle, and one
+        // holding 4,800 keeps the six that have the slots for them.
+
+        let quick = ScalingSpec {
+            mode: ScalingMode::Spare,
+            min_spare: 1,
+            max_spare: 3,
+            ..target(1)
+        };
+        assert_eq!(counts(quick.clone(), 3_000.0), 4);
+        assert_eq!(counts(quick, 4_800.0), 6);
+
+        // A target group keeps those that carry them at 70 percent.
+
+        assert_eq!(counts(target(1), 3_000.0), 5);
     }
 
     #[test]

@@ -66,11 +66,13 @@ the loop to start the request.
 
 A worker with an event loop offers up to 1000 slots and runs Python on
 one core, so its slots say little about its load. The slots that open
-WebSockets and event streams hold are not counted as busy. Such a worker
-is in use by the share of its slots that requests hold or by the share of
-a core it uses, whichever is larger. `target` mode holds that share to
-`slot_utilization`. In `spare` mode the group is short once its idle
-workers fall more than a tenth of a worker under `min_spare`.
+WebSockets and event streams hold are not load, though they do run out.
+Such a worker is in use by the share of its slots that requests hold or by
+the share of a core it uses, whichever is larger. `target` mode holds that
+share to `slot_utilization`, with the slots of open connections counted.
+In `spare` mode the group is short once its idle workers fall more than a
+tenth of a worker under `min_spare`, or once open connections and requests
+have taken 90% of its event loops' slots.
 
 A group grows once it has been short for the whole `scale_out_window`,
 5 seconds by default, and no sooner than a window after its last

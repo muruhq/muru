@@ -108,12 +108,15 @@ loop's slots and all of its core, and a thousand idle WebSockets take
 all of its slots and none of its core. So a group whose workers have an
 event loop is not scaled by its slots alone:
 
-- **Open connections are not load.** The slots held by accepted
-  WebSockets and by event streams (responses of type
-  `text/event-stream`) are left out of the busy slots in both modes. A
-  group that holds only idle connections does not grow. The connections
-  still hold their worker: a group does not drain its last worker while
-  one is open.
+- **Open connections are not load, but their slots run out.** An accepted
+  WebSocket or an event stream (a response of type `text/event-stream`)
+  may do no work, and holds one of its worker's slots until it closes.
+  Target mode counts every slot taken, so a group grows when connections
+  and requests together pass `slot_utilization`. Spare mode leaves the
+  connections out of its count of busy workers, so that a few of them do
+  not add a worker, until 90 percent of the event loops' slots are taken.
+  The group is then short. Neither mode drains a worker when the others
+  would not have the slots for the connections held.
 
 - **Both modes read the CPU the workers use.** A worker is in use by
   the share of its slots that requests hold or by the share of a core it
@@ -123,10 +126,10 @@ event loop is not scaled by its slots alone:
   the slots cover those.
 
 - **In target mode, `slot_utilization` is the target for that larger
-  share.** At the default of 0.7, the group grows when its workers hold
-  requests in more than 70 percent of their slots, or use more than 70
-  percent of a core each. It does not shrink below the workers that carry
-  the CPU in use at that share.
+  share.** At the default of 0.7, the group grows when more than 70 percent
+  of its slots are taken, or its workers use more than 70 percent of a core
+  each. It does not shrink below the workers that carry the CPU in use at
+  that share.
 
 - **In spare mode, the idle workers are what is left of each core.** The
   group is short once they fall more than a tenth of a worker under
@@ -139,6 +142,12 @@ percent in use at most, and a group of 10 about 90 percent, where a
 request that computes holds up many others. For a large group, raise
 `min_spare` with the size, set `wait_p95`, or use target mode, which keeps
 the same share free at any size.
+
+A group that holds thousands of idle connections may not need more
+workers, only more slots: raise `concurrency` for it. [Long-lived
+connections and their
+places](../wsgi-vs-asgi.md#long-lived-connections-and-their-places) says
+what each costs.
 
 The CPU is that of the whole worker process. On a free-threaded
 interpreter, a worker whose threads compute beside its loop can use
