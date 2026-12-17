@@ -562,24 +562,24 @@ of the edge and of the workers:
 
 | Streams held | 1,000 | 5,000 | 10,000 | 20,000 | 40,000 |
 | --- | --- | --- | --- | --- | --- |
-| How late events arrived, median, ms | 1.2 | 0.7 | 0.7 | 0.7 | 0.8 |
-| How late events arrived, 99th percentile, ms | 3.2 | 1.7 | 1.7 | 1.8 | 2.0 |
-| CPU of the edge and the workers, cores | 0.28 | 0.30 | 0.48 | 0.77 | 1.33 |
-| Edge's memory | 87 MB | 302 MB | 575 MB | 1,118 MB | 2,202 MB |
-| Memory of the 4 workers | 149 MB | 270 MB | 429 MB | 754 MB | 1,404 MB |
+| How late events arrived, median, ms | 0.8 | 0.7 | 0.7 | 0.7 | 0.8 |
+| How late events arrived, 99th percentile, ms | 2.2 | 2.0 | 1.6 | 1.9 | 2.1 |
+| CPU of the edge and the workers, cores | 0.08 | 0.29 | 0.53 | 0.82 | 1.36 |
+| Edge's memory | 66 MB | 210 MB | 393 MB | 755 MB | 1,473 MB |
+| Memory of the 4 workers | 149 MB | 268 MB | 428 MB | 752 MB | 1,400 MB |
 | Edge's open files | 2,015 | 10,015 | 20,015 | 40,015 | 80,015 |
 | Open files of the 4 workers | 1,080 | 5,080 | 10,080 | 20,080 | 40,080 |
 
 What the measurement shows:
 
-- **Each stream cost about 56 KB of memory in the edge and 32 KB in
+- **Each stream cost about 37 KB of memory in the edge and 32 KB in
   its worker.** It also took two open files in the edge, one for the
   connection from the client and one for the link to the worker, and
   one in the worker.
 
 - **The event loops were never the limit.** At 40,000 streams, 10,000
-  on each worker, 99 events in 100 arrived within 2 ms of when they
-  were due. With an event every 10 seconds instead of every second, the
+  on each worker, 99 events in 100 arrived within about 2 ms of when
+  they were due. With an event every 10 seconds instead of every second, the
   same 40,000 streams used a quarter of a core.
 
 - **The first limit Muru itself sets is the edge's
@@ -597,7 +597,7 @@ What the measurement shows:
 
 So a worker that holds long-lived connections can take a `concurrency`
 in the thousands or tens of thousands. What to size it by is the
-machine's memory, at about 90 KB a connection across the edge and the
+machine's memory, at about 70 KB a connection across the edge and the
 worker.
 
 ## The middle ground
