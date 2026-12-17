@@ -32,6 +32,13 @@ repos:
         language: system
         files: ^docs/.*\.md$
 
+      - id: us-spelling
+        stages: [pre-commit]
+        name: names and text use US English spelling
+        entry: uv run python scripts/check-us-spelling.py
+        language: system
+        types: [text]
+
       - id: commit-message
         name: commit message has no agent attribution
         entry: sh scripts/check-commit-message.sh

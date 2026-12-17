@@ -11,7 +11,7 @@ ADR 0085 records the decisions for a canary whose capacity follows
 traffic (issue 321, decisions 8 to 13): the total is the baseline's
 worker count with the budget as a cap, every group is sized by the
 release's share of traffic, each side with a share keeps one worker,
-small totals round in the baseline's favour, a step waits for the
+small totals round in the baseline's favor, a step waits for the
 baseline's drain and a rollback does not, and managed HTTP server
 releases are refused. Section 9.16 states them. Building it needed a
 number of calls those decisions leave open: the option's name, the

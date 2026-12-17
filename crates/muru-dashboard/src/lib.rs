@@ -312,7 +312,7 @@ pub struct RequestRow {
     pub time: String,
     /// The status code.
     pub status: u16,
-    /// The first digit of the status, for colouring.
+    /// The first digit of the status, for coloring.
     pub status_class: u16,
     /// The edge's reason, when it generated the response.
     pub reason: String,
@@ -338,7 +338,7 @@ pub struct RequestRow {
 /// Produces the data for one rendering.
 pub type Source = Arc<dyn Fn() -> Data + Send + Sync>;
 
-/// One request's record, with its panels drawn and sanitised (section
+/// One request's record, with its panels drawn and sanitized (section
 /// 11.7), for the request page and its JSON.
 #[derive(Debug, Clone)]
 pub struct RequestView {
@@ -356,14 +356,14 @@ pub struct RequestView {
     pub stylesheet: &'static str,
 }
 
-/// One panel of a request page, already drawn and sanitised.
+/// One panel of a request page, already drawn and sanitized.
 #[derive(Debug, Clone)]
 pub struct PanelView {
     /// The panel's name, for its element's id.
     pub name: String,
     /// The panel's title.
     pub title: String,
-    /// The panel's HTML, which the sanitiser has passed.
+    /// The panel's HTML, which the sanitizer has passed.
     pub html: String,
 }
 
@@ -688,7 +688,7 @@ pub struct NodeRequestRow {
     pub time: String,
     /// The status code.
     pub status: u16,
-    /// The first digit of the status, for colouring.
+    /// The first digit of the status, for coloring.
     pub status_class: u16,
     /// The edge's reason, when it generated the response.
     pub reason: String,
@@ -898,6 +898,31 @@ struct WorkersMemoryFragment<'a> {
     error: &'a str,
 }
 
+/// Take note of a failed accept on the dashboard's listener, as every
+/// listener of Muru's does (design specification section 4.18, issue
+/// 1356): a failure of the one connection or a shortage of descriptors
+/// or memory is logged, no more often than every ten seconds, and
+/// accepting goes on, after a pause for a shortage. The error comes back
+/// when it is the listening socket's own.
+async fn accept_failed(
+    error: std::io::Error,
+    failures: &mut muru_common::accept::Failures,
+) -> std::io::Result<()> {
+    let Some(retry) = failures.failed(&error) else {
+        return Err(error);
+    };
+
+    if let Some(report) = retry.report {
+        tracing::warn!("a connection to the dashboard could not be accepted: {report}");
+    }
+
+    if let Some(pause) = retry.pause {
+        tokio::time::sleep(pause).await;
+    }
+
+    Ok(())
+}
+
 /// Serve the dashboard on a bound listener until the task is dropped.
 /// `history` holds the points the charts draw.
 pub async fn serve(
@@ -909,8 +934,17 @@ pub async fn serve(
     processes: ProcessesSource,
     requests: RequestSource,
 ) -> anyhow::Result<()> {
+    let mut failures = muru_common::accept::Failures::new();
+
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                accept_failed(error, &mut failures).await?;
+                continue;
+            }
+        };
+
         let source = Arc::clone(&source);
         let metrics = Arc::clone(&metrics);
         let history = Arc::clone(&history);
@@ -1194,8 +1228,17 @@ pub async fn serve_node(
     debug: DebugSource,
     processes: ProcessesSource,
 ) -> anyhow::Result<()> {
+    let mut failures = muru_common::accept::Failures::new();
+
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                accept_failed(error, &mut failures).await?;
+                continue;
+            }
+        };
+
         let source = Arc::clone(&source);
         let metrics = Arc::clone(&metrics);
         let history = Arc::clone(&history);

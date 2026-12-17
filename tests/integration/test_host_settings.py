@@ -64,10 +64,7 @@ def post(daemon: Daemon, path: str, host: str, size: int) -> int:
     connection = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30)
 
     try:
-        connection.request("POST", path, body=b"x" * size, headers={"Host": host})
-        response = connection.getresponse()
-        response.read()
-        return response.status
+        return support.exchange(connection, "POST", path, b"x" * size, {"Host": host}).status
     finally:
         connection.close()
 
@@ -542,7 +539,7 @@ app = "echo"
     assert applied.returncode == 0, applied.stdout + applied.stderr
     daemon.wait_for_routing("echo")
     logs = tmp_path / "logs"
-    agent = {"User-Agent": "analyser/1.0", "Referer": "http://ref.test/from"}
+    agent = {"User-Agent": "analyzer/1.0", "Referer": "http://ref.test/from"}
 
     assert daemon.request("/text?in-shop", host="shop.test", headers=agent).status == 200
     assert daemon.request("/text?in-blog", host="blog.test").status == 200
@@ -564,7 +561,7 @@ app = "echo"
     assert len(shop) == 1
     assert shop[0].startswith("127.0.0.1 - - [")
     assert shop[0].endswith(
-        '"GET /text?in-shop HTTP/1.1" 200 4096 "http://ref.test/from" "analyser/1.0"'
+        '"GET /text?in-shop HTTP/1.1" 200 4096 "http://ref.test/from" "analyzer/1.0"'
     ), shop[0]
     blog = [json.loads(line) for line in (logs / "blog.log").read_text().splitlines()]
     assert [(record["virtual_host"], record["target"]) for record in blog] == [

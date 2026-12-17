@@ -179,9 +179,9 @@ with the same keys:
 ```toml
 [[route]]
 host = "shop"
-path = "/catalogue"
+path = "/catalog"
 app = "shop"
-rewrite = { from = "/catalogue/{rest...}", to = "/products/{rest...}" }
+rewrite = { from = "/catalog/{rest...}", to = "/products/{rest...}" }
 
 [[route]]
 host = "shop"

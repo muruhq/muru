@@ -49,7 +49,7 @@ pub fn measure() -> Option<Memory> {
 pub fn measure() -> Option<Memory> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
 
-    // SAFETY: proc_pid_rusage fills a buffer of the size the flavour
+    // SAFETY: proc_pid_rusage fills a buffer of the size the flavor
     // implies, which this frame owns; the pid is this process's own.
 
     let result = unsafe {

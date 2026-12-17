@@ -28,7 +28,7 @@ pub struct MuruProcess {
     pub parent: u32,
     /// The user it runs as, where it can be read.
     pub uid: Option<u32>,
-    /// When it started, Unix milliseconds, so a pid is never signalled
+    /// When it started, Unix milliseconds, so a pid is never signaled
     /// once another process has it.
     pub started_unix_ms: Option<u64>,
     /// Its role, from its title, or [`UNTITLED`].
@@ -133,7 +133,7 @@ pub fn parse_title(title: &str) -> Option<(String, Option<String>)> {
 
 /// Whether the process `pid` still is the one found, by its start time:
 /// a pid the operating system has given to another process since is
-/// never signalled.
+/// never signaled.
 pub fn still_the_same(pid: u32, started_unix_ms: Option<u64>) -> bool {
     let Some(found) = crate::processes::read(pid) else {
         return false;

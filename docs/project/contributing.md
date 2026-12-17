@@ -8,7 +8,7 @@ crediting the person who raised it and asking them to test it.
 1. Search the existing issues and discussions first.
 
 2. Open a feature request describing the problem, the use case and the
-   desired behaviour. A clearly stated requirement is more useful than a
+   desired behavior. A clearly stated requirement is more useful than a
    patch.
 
 3. The maintainer discusses it in the issue and decides whether and how it

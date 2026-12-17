@@ -137,7 +137,7 @@ event with a start, a duration or segments of its own, or for segments
 out of order or outside their span.
 
 The toolbar draws each span as a row with a bar on the request's
-timeline, coloured by its category, with those beneath it indented
+timeline, colored by its category, with those beneath it indented
 under it:
 
 - An event is a diamond at its moment, with its name in italics, its
@@ -149,7 +149,7 @@ under it:
   single segment is drawn as an ordinary bar at that segment's start
   and duration.
 
-- A failed span keeps its category's colour, with a red outline on its
+- A failed span keeps its category's color, with a red outline on its
   bar, a ✕ beside its name and "failed" in its tooltip.
 
 Pointing at a bar, a segment or an event, giving it keyboard focus with

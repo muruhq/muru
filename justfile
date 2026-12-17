@@ -21,6 +21,7 @@ bootstrap:
     just _cargo-tool cargo-nextest cargo-llvm-cov cargo-deny cargo-audit
     uv python install 3.11 3.12 3.13 3.14 3.14t 3.15 3.15t
     uv sync
+    @sh scripts/doctor.sh | grep '^venv  *warn' || true
     uv run pre-commit install
     uv run pre-commit install --hook-type commit-msg
     just dev
@@ -44,6 +45,7 @@ lint-text:
     sh scripts/check-no-em-dashes.sh
     uv run python scripts/check-user-text.py
     uv run python scripts/check-user-docs.py
+    uv run python scripts/check-us-spelling.py
     uv run python scripts/check-layout.py $(git ls-files --cached --others --exclude-standard '*.py' '*.rs')
 
 lint-rust:
@@ -156,6 +158,10 @@ vm-bench *args:
 vm-bench-pages *args:
     limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' pages {{args}}"
 
+# The same for the Free threading page, with a free-threaded Python beside the usual one.
+vm-bench-free-threading *args:
+    limactl shell muru -- bash -lc "bash '{{justfile_directory()}}/packaging/dev/vm-run.sh' '{{justfile_directory()}}' free-threading {{args}}"
+
 vm-shell:
     limactl shell muru
 
@@ -199,9 +205,16 @@ clean:
     cargo clean
     rm -rf docs/_build .nox .pytest_cache .mypy_cache .ruff_cache
 
-# Remove the dev profile's build output only, which is where builds pile up.
+# Remove the dev profile's build output only, which is where builds pile up: here, and in the Linux VM's copy when the VM is running.
 mostlyclean:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo clean --profile dev
+
+    # The VM is not started for this, and need not exist.
+    if command -v limactl >/dev/null 2>&1 && [ "$(limactl list --format '{{{{.Status}}' muru 2>/dev/null)" = Running ]; then
+        limactl shell muru -- bash -lc 'if [ -f ~/muru/Cargo.toml ]; then cd ~/muru && cargo clean --profile dev; fi'
+    fi
 
 # Install a cargo tool with cargo-binstall when available, otherwise from source.
 _cargo-tool +tools:

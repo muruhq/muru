@@ -1,0 +1,18 @@
+[package]
+name = "held"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Clients for the performance pages: event streams held open, and visits of a few requests each"
+
+# A workspace of its own: the benchmark's client is not part of Muru.
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1.47", features = ["rt-multi-thread", "net", "time", "macros", "io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[profile.release]
+debug = false

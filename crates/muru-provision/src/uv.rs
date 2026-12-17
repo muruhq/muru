@@ -191,7 +191,7 @@ impl Uv {
         self.run(&["python", "install", request], isolation)
     }
 
-    /// A command for uv with the isolation applied, quiet and uncoloured
+    /// A command for uv with the isolation applied, quiet and uncolored
     /// because its output goes to a log or a prefixed terminal.
     pub fn command(&self, isolation: &Isolation) -> Command {
         let mut command = Command::new(&self.path);

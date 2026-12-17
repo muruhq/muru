@@ -1,4 +1,4 @@
-//! The catalogue of named instances (design specification section 13.8,
+//! The catalog of named instances (design specification section 13.8,
 //! issue 810, ADR 0070): the instances a user knows by name, defined in
 //! the configuration area, apart from the registry, which records only
 //! what runs.
@@ -29,7 +29,7 @@ pub struct DefinitionFile {
     pub description: Option<String>,
 }
 
-/// One named instance in the catalogue.
+/// One named instance in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
     /// Its name.

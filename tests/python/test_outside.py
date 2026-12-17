@@ -18,7 +18,7 @@ REPORT = textwrap.dedent(
         return range(months)
 
 
-    def summarise(rows):
+    def summarize(rows):
         total = 0
 
         for row in rows:
@@ -28,7 +28,7 @@ REPORT = textwrap.dedent(
 
 
     def build_report(months):
-        return summarise(fetch_rows(months))
+        return summarize(fetch_rows(months))
     """
 )
 
@@ -120,29 +120,29 @@ def fake_proc(tmp_path: Path, pid: int, process: bytes, threads: dict[int, bytes
     return str(proc)
 
 
-def busy_in_summarise(tmp_path: Path) -> Any:
-    """A thread in summarise's loop, called from build_report, innermost first."""
+def busy_in_summarize(tmp_path: Path) -> Any:
+    """A thread in summarize's loop, called from build_report, innermost first."""
 
     report = tmp_path / "report.py"
     report.write_text(REPORT)
-    return [(7, [(str(report), 9, "summarise"), (str(report), 15, "build_report")])]
+    return [(7, [(str(report), 9, "summarize"), (str(report), 15, "build_report")])]
 
 
 def test_a_profile_samples_on_after_a_failed_read(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, clock: Clock
 ) -> None:
     failure = RuntimeError("Failed to parse initial frame in chain")
-    trace = busy_in_summarise(tmp_path)
+    trace = busy_in_summarize(tmp_path)
     monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([failure, failure], trace))
 
     reader = _outside.Reader(str(tmp_path / "proc"))
     results = reader.profile([1], 0.25, 0.0625, {1: {"7": "muru-app-0"}})
 
-    # Each function is labelled by the line it starts on, as inside.
+    # Each function is labeled by the line it starts on, as inside.
 
     assert results[1]["ok"]
     stacks = results[1]["result"]["stacks"]
-    assert list(stacks) == ["muru-app-0;build_report (report.py:14);summarise (report.py:5)"]
+    assert list(stacks) == ["muru-app-0;build_report (report.py:14);summarize (report.py:5)"]
 
 
 def test_a_profile_reports_a_worker_no_read_reached(
@@ -163,7 +163,7 @@ def test_stacks_are_read_again_after_a_failed_read(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     failure = RuntimeError("Failed to parse initial frame in chain")
-    trace = busy_in_summarise(tmp_path)
+    trace = busy_in_summarize(tmp_path)
     monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([failure], trace))
     reader = _outside.Reader(str(tmp_path / "proc"))
 
@@ -172,7 +172,7 @@ def test_stacks_are_read_again_after_a_failed_read(
     # Stacks keep the line each frame is running.
 
     assert threads[0][0] == 7
-    assert threads[0][1][-1] == {"file": trace[0][1][0][0], "line": 9, "function": "summarise"}
+    assert threads[0][1][-1] == {"file": trace[0][1][0][0], "line": 9, "function": "summarize"}
     assert reader.unreadable is None
 
 
@@ -199,7 +199,7 @@ def test_a_function_is_found_where_it_starts(
 
 
 def test_a_file_that_cannot_be_read_gives_the_running_line(tmp_path: Path) -> None:
-    assert _outside.first_line(str(tmp_path / "gone.py"), 9, "summarise") == 9
+    assert _outside.first_line(str(tmp_path / "gone.py"), 9, "summarize") == 9
 
 
 def test_threads_read_from_outside_are_named_and_given_their_requests() -> None:
@@ -279,7 +279,7 @@ def test_stacks_carry_the_names_linux_holds(
 ) -> None:
     report = tmp_path / "report.py"
     report.write_text(REPORT)
-    frame = (str(report), 9, "summarise")
+    frame = (str(report), 9, "summarize")
     trace = [(40, [frame]), (41, [frame]), (42, [frame])]
     monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([], trace))
     proc = fake_proc(tmp_path, 40, b"python3.15", {41: b"muru-loop"})
@@ -298,7 +298,7 @@ def test_a_profile_names_threads_as_linux_does_asking_once_each(
 ) -> None:
     report = tmp_path / "report.py"
     report.write_text(REPORT)
-    frames = [(str(report), 9, "summarise")]
+    frames = [(str(report), 9, "summarize")]
     trace = [(40, frames), (41, frames), (42, frames)]
     monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([], trace))
     proc = fake_proc(tmp_path, 40, b"python3.15", {41: b"muru-loop", 42: b"muru-app-0"})
@@ -360,7 +360,7 @@ def paused_profile(
 ) -> tuple[_outside.Profile, list[float], list[dict[int, dict[str, Any]]]]:
     """A profile of ten seconds by a clock the test moves, sampling on a thread."""
 
-    trace = busy_in_summarise(tmp_path)
+    trace = busy_in_summarize(tmp_path)
     monkeypatch.setattr(_outside, "_unwinder", lambda pid: Unwinder([], trace))
     now = [0.0]
     done: list[dict[int, dict[str, Any]]] = []

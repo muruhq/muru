@@ -2202,8 +2202,8 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         for declared in &host.names {
-            let normalised = muru_edge::routing::normalise(declared);
-            let label = normalised.strip_prefix("*.").unwrap_or(&normalised);
+            let normalized = muru_edge::routing::normalize(declared);
+            let label = normalized.strip_prefix("*.").unwrap_or(&normalized);
 
             if label.is_empty() || label.contains('*') || label.contains('/') {
                 plan.errors
@@ -2212,11 +2212,11 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
                 continue;
             }
 
-            if let Some(other) = seen_names.insert(normalised.clone(), name.clone())
+            if let Some(other) = seen_names.insert(normalized.clone(), name.clone())
                 && other != *name
             {
                 plan.errors.push(format!(
-                    "host {name}: {normalised} is also a name of host {other}"
+                    "host {name}: {normalized} is also a name of host {other}"
                 ));
                 valid = false;
             }
@@ -2243,9 +2243,9 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         if let Some(canonical) = &host.canonical {
-            let normalised = muru_edge::routing::normalise(canonical);
+            let normalized = muru_edge::routing::normalize(canonical);
 
-            if normalised.is_empty() || normalised.contains('*') || normalised.contains('/') {
+            if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
                 plan.errors.push(format!(
                     "host {name}: canonical: {canonical:?} is not a host name"
                 ));
@@ -4443,7 +4443,7 @@ pub struct Tables<'a> {
 pub struct GroupMatchSpec {
     /// The client classes it takes, every class when empty.
     pub client_class: Vec<String>,
-    /// The hosts it takes, normalised, every host when empty.
+    /// The hosts it takes, normalized, every host when empty.
     pub host: Vec<String>,
     /// The methods it takes, in upper case, every method when empty.
     pub method: Vec<String>,
@@ -4463,15 +4463,15 @@ pub fn group_match(name: &str, group: &muru_config::Group) -> Result<GroupMatchS
     let mut host = Vec::new();
 
     for given in &matches.host {
-        let normalised = muru_edge::routing::normalise(given);
+        let normalized = muru_edge::routing::normalize(given);
 
-        if normalised.is_empty() || normalised.contains('*') || normalised.contains('/') {
+        if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
             return Err(format!(
                 "worker group {name}: match.host {given:?} is not a host name"
             ));
         }
 
-        host.push(normalised);
+        host.push(normalized);
     }
 
     let mut method = Vec::new();
@@ -7788,8 +7788,8 @@ fn resolve_scaling(
         min_spare: min_spare as u32,
         max_spare: max_spare as u32,
         slot_utilization_percent: (slot_utilization * 100.0).round() as u32,
-        queue_wait_p95_ms: match &table.queue_wait_p95 {
-            Some(text) => Some(duration("queue_wait_p95", Some(text), 0)?),
+        wait_p95_ms: match &table.wait_p95 {
+            Some(text) => Some(duration("wait_p95", Some(text), 0)?),
             None => None,
         },
         scale_out_window_ms: duration(
@@ -7856,7 +7856,7 @@ fn scaling_table(spec: &ScalingSpec) -> Option<muru_config::Scaling> {
         max_spare: (spec.mode == ScalingMode::Spare).then_some(spec.max_spare as usize),
         slot_utilization: (spec.mode == ScalingMode::Target)
             .then_some(spec.slot_utilization_percent as f64 / 100.0),
-        queue_wait_p95: spec.queue_wait_p95_ms.and_then(duration),
+        wait_p95: spec.wait_p95_ms.and_then(duration),
         scale_out_window: duration(spec.scale_out_window_ms),
         scale_in_window: duration(spec.scale_in_window_ms),
         hold_after_growth: duration(spec.hold_after_growth_ms),
@@ -11666,12 +11666,12 @@ latch = true
                 muru_config::Scaling {
                     mode: Some(ScalingMode::Target),
                     max_workers: Some(4),
-                    queue_wait_p95: Some("soon".to_owned()),
+                    wait_p95: Some("soon".to_owned()),
                     ..muru_config::Scaling::default()
                 },
                 1
             )
-            .contains("queue_wait_p95")
+            .contains("wait_p95")
         );
 
         // Section 7.4: a group may scale to zero, and only one that does

@@ -6,7 +6,7 @@ Muru is a routing edge, control plane and Python runtime for serving WSGI and AS
 
 - This copy is the source of truth for intended design. It changes through pull requests like code, and its history is the git history.
 
-- Each page carries a banner saying that it describes intended design for contributors. The user documentation (tutorials, how-to guides and reference) is authoritative for released behaviour.
+- Each page carries a banner saying that it describes intended design for contributors. The user documentation (tutorials, how-to guides and reference) is authoritative for released behavior.
 
 - When implementation shows that the specification needs to change, the change is made in the same pull request as a new [architecture decision record](../adr/index.md) explaining why. Nobody deviates from the specification silently.
 

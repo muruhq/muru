@@ -38,10 +38,8 @@ what is missing, up to `max_step_up` (4) at a time and never past
 the signals cannot say how much more is wanted, so each step soon after
 the last doubles the previous one, still bounded by `max_step_up`.
 
-An ASGI worker's event loop offers 1000 slots, so one request in flight
-already leaves it short of a whole idle worker, and `min_spare = 1` adds
-a second worker at the first request. For event loop workers,
-`min_spare = 0` or [target mode](#target-mode) suits better.
+A worker with an event loop is counted differently, as [scaling an
+ASGI group](#scaling-an-asgi-group) describes.
 
 Scale-in is slow on purpose. One worker is drained when, over the whole
 `scale_in_window` (10 minutes), more than `max_spare` workers were idle at
@@ -54,7 +52,8 @@ measured time to ready, whichever is longer). `max_spare` must be at least
 
 ## Target mode
 
-Target mode tracks how busy the group's slots are:
+Target mode tracks how busy the group's slots are, and for a group with
+an event loop [the CPU its workers use](#scaling-an-asgi-group) as well:
 
 ```toml
 [tool.muru.scaling]
@@ -62,16 +61,113 @@ mode = "target"
 min_workers = 1
 max_workers = 8
 slot_utilization = 0.6
-queue_wait_p95 = "100ms"
+wait_p95 = "100ms"
 ```
 
 The group grows when more than `slot_utilization` of its slots (70 percent
-by default) have been busy for `scale_out_window`, or when the 95th
-percentile of the time requests waited for a worker over that window is
-above `queue_wait_p95`, to the count that would carry the load at the
-target. It shrinks by one worker when the peak over `scale_in_window`
-could be carried by fewer workers at the target, under the same slow
-rules as spare mode.
+by default) have been busy for `scale_out_window`, or when its requests
+waited longer than `wait_p95` over that window, to the count that would
+carry the load at the target. It shrinks by one worker when the peak over
+`scale_in_window` could be carried by fewer workers at the target, under
+the same slow rules as spare mode.
+
+## The wait limit
+
+`wait_p95` is a limit on how long requests wait before they run, and
+works in spare mode and in target mode. It is off unless set. A request
+waits in two places:
+
+- in the edge's queue, for a worker with a free slot;
+
+- on a worker's event loop, for the loop to start it, behind requests
+  that are running Python there. A request handed from WSGI to ASGI
+  waits for the loop the same way.
+
+The limit covers both. Over each `scale_out_window`, Muru takes the 95th
+percentile of the waits in the queue and of the waits for a loop, and the
+group grows while either is above `wait_p95`. The decision says which:
+
+```
+scale out from 2 to 3 workers: wait p95 under 250 ms for the workers' event loops, over the limit of 100 ms for 5s
+```
+
+A group does not scale in while the 95th percentile of either wait, over
+the whole `scale_in_window`, is above the limit, however few of its slots
+are busy. A rare slow wait does not hold the workers of a quiet group.
+
+Set the limit to a wait that more workers can bring about. They make it
+rarer for a request to land behind one that computes for a long time, and
+do not shorten the wait of a request that does. A group whose limit is
+out of reach grows to `max_workers` and stays there.
+
+## Scaling an ASGI group
+
+An event loop offers 1000 slots by default, its `concurrency`, and runs
+Python on one core. Fifty requests that compute take 5 percent of a
+loop's slots and all of its core, and a thousand idle WebSockets take
+all of its slots and none of its core. So a group whose workers have an
+event loop is not scaled by its slots alone:
+
+- **Open connections are not load, but their slots run out.** An accepted
+  WebSocket or an event stream (a response of type `text/event-stream`)
+  may do no work, and holds one of its worker's slots until it closes.
+  Target mode counts every slot taken, so a group grows when connections
+  and requests together pass `slot_utilization`. Spare mode leaves the
+  connections out of its count of busy workers, so that a few of them do
+  not add a worker, until 90 percent of the event loops' slots are taken.
+  The group is then short. Neither mode drains a worker when the others
+  would not have the slots for the connections held.
+
+- **Both modes read the CPU the workers use.** A worker is in use by
+  the share of its slots that requests hold or by the share of a core it
+  uses, whichever is larger. A worker whose loop computes without pause
+  uses a whole core and is fully in use, whatever its free slots.
+  Requests that await, such as calls to a database, use little CPU, and
+  the slots cover those.
+
+- **In target mode, `slot_utilization` is the target for that larger
+  share.** At the default of 0.7, the group grows when more than 70 percent
+  of its slots are taken, or its workers use more than 70 percent of a core
+  each. It does not shrink below the workers that carry the CPU in use at
+  that share.
+
+- **In spare mode, the idle workers are what is left of each core.** The
+  group is short once they fall more than a tenth of a worker under
+  `min_spare`, so one request in flight that awaits does not add a worker
+  to a group of one.
+
+`min_spare` is a number of workers, so it leaves a smaller share idle as
+the group grows. With `min_spare = 1`, a group of 4 is kept about 75
+percent in use at most, and a group of 10 about 90 percent, where a
+request that computes holds up many others. For a large group, raise
+`min_spare` with the size, set `wait_p95`, or use target mode, which keeps
+the same share free at any size.
+
+A group that holds thousands of idle connections may not need more
+workers, only more slots: raise `concurrency` for it. [Long-lived
+connections and their
+places](../wsgi-vs-asgi.md#long-lived-connections-and-their-places) says
+what each costs.
+
+The CPU is that of the whole worker process. On a free-threaded
+interpreter, a worker whose threads compute beside its loop can use
+several cores, and reads as fully in use once it uses one.
+
+```toml
+[tool.muru]
+entrypoint = "shop.asgi:application"
+processes = 2
+
+[tool.muru.scaling]
+mode = "target"
+min_workers = 2
+max_workers = 8
+wait_p95 = "50ms"
+```
+
+`muru_slots_held_open` in the [metrics](metrics.md) is the number of a
+group's loop slots that open connections hold, and `muructl scale
+status` shows the waits and the workers' CPU that the decisions read.
 
 ## The churn budget
 
@@ -288,7 +384,7 @@ the edge, where the queue timeout and the error pages answer them:
 
 ```toml
 [condition.db-struggling]
-when = "latency{app='shop',phase='application',quantile='0.95'} > 2 and capacity_utilisation{app='shop'} > 0.9"
+when = "latency{app='shop',phase='application',quantile='0.95'} > 2 and capacity_utilization{app='shop'} > 0.9"
 for = "2m"
 clear_when = "latency{app='shop',phase='application',quantile='0.95'} < 0.5"
 clear_for = "5m"
@@ -619,7 +715,7 @@ in the next release:
 | throttled by the cgroup's CPU quota | the CPU quota of the cgroup the workers run in stopped it in 5% or more of the last minute's periods, and the group has work | a higher [CPU quota](containers.md#a-cpu-quota-that-stops-the-container); more workers under the same quota are throttled more |
 | paused by garbage collection of short-lived reference cycles | 10% or more of the workers' time spent collecting, with each young collection freeing 100 objects or more on average | break the cycles, or use `weakref` for the references back |
 | paused by garbage collection | 10% or more of the workers' time spent collecting, freeing fewer | fewer long-lived objects created after the fork, or `gc.freeze()` once the worker has warmed up (see [debugging](debugging.md)) |
-| CPU bound on the event loop, with requests waiting on it | loop wait p95 of 10 ms or more, queue wait p95 of 1 ms or less, and each worker using 80% of a core or more | a lower `concurrency`, so requests wait at the edge for a worker that is free, or more processes (see [requests waiting on the event loop](#requests-waiting-on-the-event-loop)) |
+| CPU bound on the event loop, with requests waiting on it | loop wait p95 of 10 ms or more, queue wait p95 of 1 ms or less, and each worker using 80% of a core or more | more processes, or the requests that compute moved off the event loop, to WSGI or to a worker group of their own (see [requests waiting on the event loop](#requests-waiting-on-the-event-loop)) |
 | event loop held by blocking code | loop lag p95 of 100 ms or more | await blocking calls, or run them in a thread |
 | GIL bound | GIL wait p95 of 10 ms or more | more processes with fewer threads each |
 | CPU bound | CPU at 80% or more of what a worker can use | more processes, up to the node's cores |
@@ -656,9 +752,16 @@ reached.
 A request that runs Python without awaiting keeps the loop for as long
 as it runs. The requests the worker already holds wait behind it on the
 loop, each for the ones ahead of it. The edge has handed them over, so
-its queue is empty, `QUEUE-P95` stays in its lowest bucket and no rule
-about the queue scales the group out. The wait is in the `loop` phase,
-and the `loop wait p95` of the `workers` line rises with it.
+its queue is empty and `QUEUE-P95` stays in its lowest bucket. The wait
+is in the `loop` phase, and the `loop wait p95` of the `workers` line
+rises with it. The autoscaler grows such a group by the CPU its workers
+use, and by `wait_p95` when that is set, as [scaling an ASGI
+group](#scaling-an-asgi-group) describes.
+
+More processes make the waits rarer. To end them, keep the requests that
+compute off the event loop that serves the rest: [ASGI with handlers that
+compute](../wsgi-vs-asgi.md#asgi-with-handlers-that-compute) gives the
+ways to do that.
 
 Each worker counts the requests it has scheduled on its loop whose
 tasks have not started. `muru_worker_loop_waiting` is the count as of
@@ -671,16 +774,16 @@ shows the latter in brackets beside the worker's loop lag.
 
 | `concurrency` | Where requests wait | What follows |
 | --- | --- | --- |
-| high, as the default is | on the event loop of the worker they were sent to | a request stays behind its worker's backlog while another worker is free; the queue signals see nothing |
-| near what a worker runs at once | at the edge, in the group's queue | a request goes to the first worker with a free slot; `QUEUE-P95` and the queue depth show the wait, and the autoscaler acts on it |
+| high, as the default is | on the event loop of the worker they were sent to | a request stays behind its worker's backlog while another worker is free; `loop wait p95` shows the wait, and the autoscaler acts on it through `wait_p95` and the workers' CPU |
+| near what a worker runs at once | at the edge, in the group's queue | a request goes to the first worker with a free slot; `QUEUE-P95` and the queue depth show the wait, and the autoscaler acts on them |
 
 An application whose requests mostly await I/O needs the high value: a
-low one leaves the loop idle while requests queue at the edge. An
-application whose requests mostly compute is served best by a
-`concurrency` of a few requests per worker and more `processes`. One
-that does both can give the computing paths a
-[mount](mounts.md) or a [worker group](#groups-and-the-declared-release)
-of their own, with its own `concurrency`.
+low one leaves the loop idle while requests queue at the edge. A low
+value suits only a group in which every request computes, such as a
+[worker group](#groups-and-the-declared-release) for the computing paths
+alone. Where some requests compute and others await, it shortens the
+waits at some loads, lengthens them at others, and limits every request
+that awaits.
 
 A pin overrides the autoscaler:
 

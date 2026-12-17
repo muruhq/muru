@@ -13,7 +13,7 @@ one: its run directory is removed when the release stops, and it may not
 be allowed to write to the state directory. Its advice also cannot take
 account of what only Muru knows, such as the fork, the import check's
 findings and the entry point being loaded. Issue 741 asks where the
-report is made, analysed and kept, and how it is read (section 6.18).
+report is made, analyzed and kept, and how it is read (section 6.18).
 
 ## Decision drivers
 

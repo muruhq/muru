@@ -613,7 +613,7 @@ fn now_unix() -> u64 {
 }
 
 /// Where mkcert keeps its authority, when one is installed: CAROOT from the
-/// environment (which mkcert itself honours exclusively), else what
+/// environment (which mkcert itself honors exclusively), else what
 /// `mkcert -CAROOT` prints, else mkcert's default location.
 pub fn mkcert_root() -> Option<PathBuf> {
     if let Some(root) = env_path("CAROOT") {

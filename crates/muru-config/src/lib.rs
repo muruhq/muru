@@ -561,7 +561,7 @@ pub struct Mount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub sendfile_roots: Option<Vec<String>>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such as
+    /// A second response header honored as `X-Muru-Sendfile` is, such as
     /// `X-Sendfile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
@@ -1820,7 +1820,7 @@ pub struct Release {
     /// part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
@@ -2041,14 +2041,18 @@ pub struct Scaling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the larger of 3 and a quarter of `max_workers`"))]
     pub max_spare: Option<usize>,
-    /// Target mode: the share of slots to keep busy, between 0 and 1.
+    /// Target mode: the share of slots to keep busy, between 0 and 1. For
+    /// a group with an event loop, also the share of a core each worker is
+    /// to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0.7))]
     pub slot_utilization: Option<f64>,
-    /// Target mode: scale out while the p95 queue wait is over this,
-    /// for example 100ms; off when absent.
+    /// Spare and target modes: scale out while the p95 of the requests'
+    /// waits is over this, for example 100ms, and do not scale in. The
+    /// waits are those in the edge's queue for a worker, and those for a
+    /// worker's event loop. Off when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_wait_p95: Option<String>,
+    pub wait_p95: Option<String>,
     /// How long a scale-out condition must hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]
@@ -3630,7 +3634,7 @@ impl Listener {
     /// of a socket's file, of TLS, of cleartext HTTP/2 or of trusted
     /// proxies, since its socket, its one peer and what is trusted of
     /// that peer are Muru's. None for a listener with an address.
-    pub fn tunnelled(&self) -> Result<Option<&ListenerTunnel>, String> {
+    pub fn tunneled(&self) -> Result<Option<&ListenerTunnel>, String> {
         let Some(tunnel) = &self.tunnel else {
             return Ok(None);
         };
@@ -4519,7 +4523,7 @@ pub struct Route {
     /// (section 4.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_override: Option<ErrorOverride>,
-    /// An authorisation decision the edge asks an application for before
+    /// An authorization decision the edge asks an application for before
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
@@ -7603,7 +7607,7 @@ pub struct Upstream {
     /// Active health checks and passive ejection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<UpstreamHealth>,
-    /// Honour X-Muru-Redirect from the upstream, as from an application: its
+    /// Honor X-Muru-Redirect from the upstream, as from an application: its
     /// X-Muru-* response headers are otherwise removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
@@ -7614,7 +7618,7 @@ pub struct Upstream {
     /// file's directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
@@ -7990,7 +7994,7 @@ fn check_sendfile_from(
 
         if header.to_ascii_lowercase().starts_with("x-muru-") {
             return Err(
-                "sendfile_header: X-Muru-Sendfile is always honoured; name the other header"
+                "sendfile_header: X-Muru-Sendfile is always honored; name the other header"
                     .to_owned(),
             );
         }
@@ -9142,7 +9146,7 @@ impl RunPort {
 /// The `[tool.muru.build]` table (section 8.2): when and how the
 /// release's environment is built from the lock. `when` is read by
 /// `muructl run` and the daemon alike; the rest describes the deployment
-/// flavour, which development ignores.
+/// flavor, which development ignores.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -10604,7 +10608,7 @@ pub struct ToolMuru {
     /// `media:SUBDIR` from the media part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
@@ -13084,14 +13088,14 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let named = listener(&format!(
             "[tunnel]\nname = 'office'\n{token}\nargs = ['--protocol', 'http2']\n"
         ));
-        let tunnel = named.tunnelled().unwrap().unwrap();
+        let tunnel = named.tunneled().unwrap().unwrap();
         assert_eq!(tunnel.name(), "office");
         assert_eq!(named.label(), "tunnel office");
 
         let plain = listener(&format!("tunnel = {{ {token} }}\n"));
-        assert_eq!(plain.tunnelled().unwrap().unwrap().name(), TUNNEL_NAME);
+        assert_eq!(plain.tunneled().unwrap().unwrap().name(), TUNNEL_NAME);
         assert_eq!(
-            listener("address = '0.0.0.0:80'\n").tunnelled().unwrap(),
+            listener("address = '0.0.0.0:80'\n").tunneled().unwrap(),
             None
         );
 
@@ -13101,7 +13105,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(!written.contains("address"), "{written}");
         assert_eq!(listener(&written), plain);
 
-        let refused = |text: &str| listener(text).tunnelled().unwrap_err();
+        let refused = |text: &str| listener(text).tunneled().unwrap_err();
 
         assert!(
             refused(&format!("address = '0.0.0.0:80'\ntunnel = {{ {token} }}\n"))

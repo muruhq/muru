@@ -1,6 +1,6 @@
 """The measurements behind the documentation's Performance and WSGI vs ASGI pages.
 
-Four scenarios, each run against Muru and against gunicorn, uvicorn and
+Ten scenarios, each run against Muru and against gunicorn, uvicorn and
 Granian where the comparison applies:
 
     hello    a 14 byte response: back to back on one connection, at 300
@@ -8,14 +8,57 @@ Granian where the comparison applies:
     share    Muru alone: a handler burning 0, 1, 5 or 20 ms of Python at
              50, 75 and 90 percent of its capacity, with the request phases
     uneven   1 ms of Python a request, and the same with 2 requests in 100
-             burning 50 ms more, at 50 and 75 percent of capacity
+             burning 50 ms more, at 50 and 75 percent of capacity, as
+             visits; the second again at 75 percent as visits of 1 and of
+             6, and over connections kept open
     pool     a handler that blocks, run on a pool of 8 threads in each
-             process, at 50, 75 and 90 percent of capacity
+             process, at 50, 75 and 90 percent of capacity, as visits
+    accept   the pool loads on gunicorn and uvicorn again, as they come and
+             with their connections spread: gunicorn with a limit on the
+             connections a process holds, uvicorn with a listening socket
+             for each process (uvicorn_sockets.py); after pool
+    proxy    hello again, each server behind nginx, over TCP and over a Unix
+             socket, with and without a pool of upstream connections that
+             nginx keeps open
+    proxy-visits
+             the uneven loads behind nginx in each arrangement as visits,
+             after uneven
+    tls      the peak and the uneven visits with TLS, each server
+             terminating it itself and behind nginx terminating it, with a
+             self-signed ECDSA certificate; and the peak with a connection
+             for each request, with TLS and without; after uneven
+    idle     the uneven visits at half load, each leaving its connection
+             open for 5 seconds after its last request; after uneven
+    mixed    CPU views beside long-lived event streams (mixed_app.py): a
+             WSGI application handing the streams to ASGI, an ASGI one
+             running its CPU views through asyncio.to_thread or handing
+             them to WSGI, Granian ASGI, and the streams in a worker group;
+             each run on a start of the server of its own; with the
+             streams' places limited; a view that awaits I/O at
+             each concurrency from 8 to 1000; and how many streams 4
+             workers hold. The streams are held by the Rust client in
+             held/, built with `cargo build --release` there
+
+A visit is a connection that carries a page view's requests for the
+application and closes: two requests, one after another, unless a scenario
+says otherwise. Visits arrive at a steady rate from the Rust client in
+held/ (visits.rs), which resumes TLS sessions as a returning browser does.
+Connections a load generator keeps for a whole run stay with the worker
+process that accepted them, which no browser's do, and make a server whose
+processes accept connections themselves queue requests behind a busy
+process; only hello, proxy and the peaks use them.
+
+Muru is measured three ways: under `muructl run`, the development command,
+under `muructl serve`, the command a container runs, and under the daemon
+(`muructl daemon run` with the application applied), the arrangement on a
+machine; the scenarios that send visits run it under the daemon alone.
+In the proxy scenario it runs under the command --proxy-muru names.
 
 Run it on Linux (`just vm-bench-pages`): macOS shares connections unevenly
 among processes that accept on one socket, which distorts every server
-whose workers do. The server is kept to some CPUs and the load generator
-to others with taskset, when --server-cpus and --load-cpus are given.
+whose workers do. The server, and nginx in front of it, are kept to some
+CPUs and the load generator to others with taskset, when --server-cpus and
+--load-cpus are given.
 
 Results go to bench/results/pages-<time>/ as one JSON file a scenario and
 a manifest. charts.py draws the pages' charts and prints their tables from
@@ -29,27 +72,70 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import signal
+import socket
+import ssl
 import statistics
 import subprocess
 import sys
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MURUCTL = Path(os.environ.get("MURUCTL", ROOT / "target" / "release" / "muructl"))
 PORT = 18080
 DASHBOARD = 18081
+BACKEND = 18082
 WORKERS = 4
-BASE = f"http://127.0.0.1:{PORT}"
 
-OPTIONS: dict[str, str] = {"server_cpus": "", "load_cpus": "", "quick": ""}
+# Where a server behind nginx listens when the two speak over a Unix
+# socket, and where the daemon and nginx keep their files. Each is made
+# afresh for every server started.
+
+WORK = Path("/tmp/muru-bench-pages")
+SOCKET = WORK / "app.sock"
+DAEMON = WORK / "daemon"
+NGINX = WORK / "nginx"
+NGINX_WORKERS = 6
+
+# A self-signed certificate for the servers and nginx that terminate TLS:
+# ECDSA P-256, as certificate authorities issue by default, made once and
+# kept apart from WORK, which each server start empties.
+
+PER_MS_FILE = Path("/tmp/muru-bench-iterations-per-ms")
+TLS = Path("/tmp/muru-bench-tls")
+CERTIFICATE = TLS / "cert.pem"
+KEY = TLS / "key.pem"
+
+# The readiness check trusts that certificate as the load generator does,
+# without verifying it.
+
+UNVERIFIED = ssl.create_default_context()
+UNVERIFIED.check_hostname = False
+UNVERIFIED.verify_mode = ssl.CERT_NONE
+
+# nginx in front of a server: over loopback TCP or a Unix socket, and
+# either a new connection to the server for each request (nginx's default,
+# and what gunicorn's and uvicorn's examples configure) or a pool of
+# connections it keeps open.
+
+FRONTS = ("nginx-unix-keepalive", "nginx-unix-close", "nginx-tcp-keepalive", "nginx-tcp-close")
+
+OPTIONS: dict[str, str] = {
+    "server_cpus": "",
+    "load_cpus": "",
+    "quick": "",
+    "proxy_muru": "daemon",
+    "fronts": ",".join(FRONTS),
+    "mixed_parts": "load,limit,concurrency,capacity",
+}
 
 
 @dataclass(frozen=True)
@@ -62,48 +148,58 @@ class Variant:
     interface: str
     threads: int = 4
     concurrency: int = 0
+    mode: str = ""
+    front: str = ""
+    entry: str = ""
+    handoff: str = ""
+    streams_group: int = 0
+    backpressure: int = 0
+    tls: bool = False
+    worker_connections: int = 0
+    own_sockets: bool = False
+    processes: int = WORKERS
+    python: str = sys.executable
+
+    @property
+    def target(self) -> str:
+        """The application the server loads, as module:callable."""
+
+        return self.entry or f"pages_app:{self.interface}"
+
+    @property
+    def base(self) -> str:
+        """Where the load generator sends requests: the server, or nginx in front."""
+
+        return f"{'https' if self.tls else 'http'}://127.0.0.1:{PORT}"
+
+    @property
+    def edge_tls(self) -> bool:
+        """Whether the server itself terminates TLS, with nothing in front of it."""
+
+        return self.tls and not self.front
+
+    @property
+    def unix(self) -> bool:
+        """Whether the server listens on a Unix socket, for nginx."""
+
+        return self.front.startswith("nginx-unix")
+
+    def address(self) -> str:
+        """Where the server listens: the public port, or nginx's upstream."""
+
+        if not self.front:
+            return f"127.0.0.1:{PORT}"
+
+        return f"unix:{SOCKET}" if self.unix else f"127.0.0.1:{BACKEND}"
 
     def command(self) -> tuple[list[str], dict[str, str]]:
         """The command line that starts it, and what it adds to the environment."""
 
-        python = sys.executable
+        python = self.python
         environment: dict[str, str] = {}
 
         if self.server == "muru":
-            command = [
-                str(MURUCTL),
-                "run",
-                f"pages_app:{self.interface}",
-                "--python",
-                python,
-                "--chdir",
-                str(HERE),
-                "--bind",
-                f"127.0.0.1:{PORT}",
-                "--dashboard",
-                f"127.0.0.1:{DASHBOARD}",
-                "--label",
-                "pages",
-                "--processes",
-                str(WORKERS),
-                "--access-log",
-                "off",
-                "--no-reload",
-                "--no-toolbar",
-                "--no-tracing",
-                "--no-import-report",
-                "--no-https",
-            ]
-
-            if self.interface == "wsgi":
-                command += ["--threads", str(self.threads)]
-            else:
-                command += ["--sync-threads", str(self.threads)]
-
-            if self.concurrency:
-                command += ["--concurrency", str(self.concurrency)]
-
-            return command, environment
+            return self.muru(python), environment
 
         if self.server == "gunicorn":
             return [
@@ -113,20 +209,43 @@ class Variant:
                 "--chdir",
                 str(HERE),
                 "--workers",
-                str(WORKERS),
+                str(self.processes),
                 "--worker-class",
                 "gthread",
                 "--threads",
                 str(self.threads),
                 "--bind",
-                f"127.0.0.1:{PORT}",
+                self.address(),
+                *(["--certfile", str(CERTIFICATE), "--keyfile", str(KEY)] if self.edge_tls else []),
+                *(
+                    ["--worker-connections", str(self.worker_connections)]
+                    if self.worker_connections
+                    else []
+                ),
                 "--log-level",
                 "warning",
                 "pages_app:wsgi",
             ], environment
 
+        if self.unix:
+            bind = ["--uds", str(SOCKET)]
+        else:
+            host, port = self.address().rsplit(":", 1)
+            bind = ["--host", host, "--port", port]
+
         if self.server == "uvicorn":
             environment["PAGES_POOL"] = str(self.threads)
+
+            if self.own_sockets:
+                launcher = str(HERE / "uvicorn_sockets.py")
+                return [
+                    python,
+                    launcher,
+                    *bind[1::2],
+                    str(self.processes),
+                    "pages_app:asgi",
+                ], environment
+
             return [
                 python,
                 "-m",
@@ -134,11 +253,13 @@ class Variant:
                 "--app-dir",
                 str(HERE),
                 "--workers",
-                str(WORKERS),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(PORT),
+                str(self.processes),
+                *bind,
+                *(
+                    ["--ssl-certfile", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+                    if self.edge_tls
+                    else []
+                ),
                 "--no-access-log",
                 "--log-level",
                 "warning",
@@ -152,11 +273,8 @@ class Variant:
             "--interface",
             self.interface,
             "--workers",
-            str(WORKERS),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(PORT),
+            str(self.processes),
+            *bind,
             "--log-level",
             "warning",
         ]
@@ -166,21 +284,231 @@ class Variant:
         else:
             environment["PAGES_POOL"] = str(self.threads)
 
+        if self.backpressure:
+            command += ["--backpressure", str(self.backpressure)]
+
+        if self.edge_tls:
+            command += ["--ssl-certificate", str(CERTIFICATE), "--ssl-keyfile", str(KEY)]
+
         environment["PYTHONPATH"] = str(HERE)
-        return [*command, f"pages_app:{self.interface}"], environment
+        return [*command, self.target], environment
+
+    def muru(self, python: str) -> list[str]:
+        """The muructl command line for the mode the variant names."""
+
+        pool = "--threads" if self.interface == "wsgi" else "--sync-threads"
+
+        if self.edge_tls and self.mode != "daemon":
+            raise ValueError("Muru terminates TLS here under the daemon alone")
+
+        if self.mode == "daemon":
+            return [
+                str(MURUCTL),
+                "daemon",
+                "run",
+                "--config",
+                str(DAEMON / "daemon.toml"),
+                "--run-dir",
+                str(DAEMON / "run"),
+                "--state-dir",
+                str(DAEMON / "state"),
+                "--log-dir",
+                str(DAEMON / "log"),
+                "--cache-dir",
+                str(DAEMON / "cache"),
+                "--label",
+                "pages",
+                "--apply",
+                str(DAEMON / "pages.toml"),
+            ]
+
+        if self.mode == "serve":
+            command = [
+                str(MURUCTL),
+                "serve",
+                self.target,
+                "--interface",
+                self.interface,
+                "--python",
+                python,
+                "--chdir",
+                str(HERE),
+                "--listen",
+                self.address(),
+                "--admin-listen",
+                f"127.0.0.1:{DASHBOARD}",
+                "--run-dir",
+                str(WORK / "serve"),
+                "--label",
+                "pages",
+                "--processes",
+                str(self.processes),
+                pool,
+                str(self.threads),
+                "--access-log",
+                "off",
+                "--no-compression",
+                "--max-connections-per-client",
+                "0",
+            ]
+        else:
+            if self.unix:
+                raise ValueError("muructl run listens on TCP alone")
+
+            command = [
+                str(MURUCTL),
+                "run",
+                self.target,
+                "--python",
+                python,
+                "--chdir",
+                str(HERE),
+                "--bind",
+                self.address(),
+                "--dashboard",
+                f"127.0.0.1:{DASHBOARD}",
+                "--label",
+                "pages",
+                "--processes",
+                str(self.processes),
+                pool,
+                str(self.threads),
+                "--access-log",
+                "off",
+                "--no-reload",
+                "--no-toolbar",
+                "--no-tracing",
+                "--no-import-report",
+                "--no-https",
+            ]
+
+        if self.concurrency:
+            command += ["--concurrency", str(self.concurrency)]
+
+        return command
+
+    def daemon_files(self) -> None:
+        """Write the daemon's configuration and the file it applies at start."""
+
+        listener = self.address()
+        (DAEMON / "daemon.toml").write_text(
+            "\n".join(
+                [
+                    "[[listener]]",
+                    f'address = "{listener}"',
+                    *(
+                        [f'tls = {{ certificate = "{CERTIFICATE}", key = "{KEY}" }}']
+                        if self.edge_tls
+                        else []
+                    ),
+                    "",
+                    "[metrics]",
+                    f'listen = "127.0.0.1:{DASHBOARD}"',
+                    "",
+                    "[compression]",
+                    "enabled = false",
+                    "",
+                    "[limits]",
+                    "max_connections_per_client = 0",
+                    "",
+                    "[logs]",
+                    'access_log = "off"',
+                    "",
+                ]
+            )
+        )
+
+        # An ASGI application that hands requests to WSGI runs them on the
+        # release's threads; one that does not runs its synchronous code on
+        # the event loop's pool.
+
+        threaded = self.interface == "wsgi" or self.handoff == "wsgi"
+        release = [
+            "deployment = 'pages'",
+            "",
+            "[app.pages.release.r1]",
+            f"source = '{HERE}'",
+            f"entrypoint = '{self.target}'",
+            f"interface = '{self.interface}'",
+            f"python = '{self.python}'",
+            f"processes = {self.processes}",
+            f"{'threads' if threaded else 'sync_threads'} = {self.threads}",
+        ]
+
+        if self.concurrency:
+            release.append(f"concurrency = {self.concurrency}")
+
+        if self.handoff:
+            release.append(f"handoff = '{self.handoff}'")
+
+        # The event streams in processes of their own: a WSGI view hands each
+        # to its worker's loop at once, so one thread a process does.
+
+        if self.streams_group:
+            release += [
+                "",
+                "[app.pages.release.r1.groups.streams]",
+                "paths = ['/events']",
+                f"processes = {self.streams_group}",
+                "threads = 1",
+            ]
+
+        release += [
+            "",
+            "[host.pages]",
+            "default = true",
+            "",
+            "[[route]]",
+            "host = 'pages'",
+            "path = '/'",
+            "app = 'pages'",
+            "",
+        ]
+        (DAEMON / "pages.toml").write_text("\n".join(release))
 
 
 def variants(threads: int) -> list[Variant]:
     """The six servers every comparison runs, with that many threads where they have them."""
 
     return [
-        Variant("muru-wsgi", "Muru WSGI", "muru", "wsgi", threads),
+        Variant("muru-wsgi", "Muru WSGI", "muru", "wsgi", threads, mode="run"),
         Variant("gunicorn", "gunicorn", "gunicorn", "wsgi", threads),
         Variant("granian-wsgi", "Granian WSGI", "granian", "wsgi", threads),
-        Variant("muru-asgi", "Muru ASGI", "muru", "asgi", threads),
+        Variant("muru-asgi", "Muru ASGI", "muru", "asgi", threads, mode="run"),
         Variant("uvicorn", "uvicorn", "uvicorn", "asgi", threads),
         Variant("granian-asgi", "Granian ASGI", "granian", "asgi", threads),
     ]
+
+
+def as_mode(variant: Variant, mode: str) -> Variant:
+    """The same Muru variant under another command; other servers are returned as they are."""
+
+    if variant.server != "muru" or mode == variant.mode:
+        return variant
+
+    return replace(
+        variant, key=f"{variant.key}-{mode}", label=f"{variant.label} ({mode})", mode=mode
+    )
+
+
+def with_modes(tested: list[Variant]) -> list[Variant]:
+    """The servers, with each Muru variant under serve and the daemon as well as run."""
+
+    found = []
+
+    for variant in tested:
+        found.append(variant)
+
+        if variant.server == "muru":
+            found += [as_mode(variant, "serve"), as_mode(variant, "daemon")]
+
+    return found
+
+
+def behind(variant: Variant, front: str) -> Variant:
+    """The variant behind nginx, arranged as front names."""
+
+    return replace(variant, key=f"{variant.key}@{front}", front=front)
 
 
 def pinned(cpus: str, command: list[str]) -> list[str]:
@@ -192,14 +520,215 @@ def pinned(cpus: str, command: list[str]) -> list[str]:
     return command
 
 
+NGINX_CONF = """\
+worker_processes {workers};
+pid {dir}/nginx.pid;
+error_log {dir}/error.log warn;
+daemon off;
+events {{ worker_connections 8192; }}
+http {{
+    access_log off;
+    client_body_temp_path {dir}/body;
+    proxy_temp_path {dir}/proxy;
+    fastcgi_temp_path {dir}/fastcgi;
+    uwsgi_temp_path {dir}/uwsgi;
+    scgi_temp_path {dir}/scgi;
+    upstream app {{
+        server {upstream};
+        {keepalive}
+    }}
+    server {{
+        listen 127.0.0.1:{port}{ssl};
+        {tls}
+        location / {{
+            proxy_pass http://app;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            {http}
+        }}
+    }}
+}}
+"""
+
+
+# nginx terminating TLS as Mozilla's intermediate configuration has it:
+# TLS 1.2 and 1.3, and a shared cache of sessions to resume without
+# session tickets.
+
+NGINX_TLS = f"""\
+ssl_certificate {CERTIFICATE};
+        ssl_certificate_key {KEY};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_session_cache shared:MozSSL:10m;
+        ssl_session_timeout 1d;
+        ssl_session_tickets off;"""
+
+
+def certificate() -> None:
+    """Make the self-signed certificate the servers and nginx serve, once."""
+
+    if CERTIFICATE.exists() and KEY.exists():
+        return
+
+    TLS.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "30",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout",
+            str(KEY),
+            "-out",
+            str(CERTIFICATE),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def answering(port: int) -> bool:
+    """Whether something accepts connections on that loopback port."""
+
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+class Process(NamedTuple):
+    """One process as /proc shows it."""
+
+    name: str
+    parent: int
+    seconds: float
+
+
+def processes() -> dict[int, Process]:
+    """Every process there is, with the CPU seconds it has used so far."""
+
+    table: dict[int, Process] = {}
+    tick = os.sysconf("SC_CLK_TCK")
+
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+
+        try:
+            start, rest = (entry / "stat").read_text().rsplit(")", 1)
+        except OSError:
+            continue
+
+        fields = rest.split()
+        used = (int(fields[11]) + int(fields[12])) / tick
+        table[int(entry.name)] = Process(start.split("(", 1)[1], int(fields[1]), used)
+
+    return table
+
+
+def below(table: dict[int, Process], roots: set[int]) -> set[int]:
+    """The processes in `roots` and all that descend from them."""
+
+    found = set(roots)
+    grew = True
+
+    while grew:
+        more = {pid for pid, process in table.items() if process.parent in found} - found
+        grew = bool(more)
+        found |= more
+
+    return found & set(table)
+
+
+def disturbances(
+    before: dict[int, Process], after: dict[int, Process], ours: set[int], elapsed: float
+) -> dict[str, float]:
+    """Processes outside the measurement that took CPU from it, in CPUs used.
+
+    The servers and the load generator descend from this process or are in
+    `ours`. Kernel threads, which do the servers' network work, descend from
+    process 2. Anything else that used a tenth of a CPU or more is named.
+    """
+
+    expected = below(after, ours | {os.getpid(), 2})
+    found: dict[str, float] = {}
+
+    for pid, process in after.items():
+        if pid in expected:
+            continue
+
+        used = process.seconds - (before[pid].seconds if pid in before else 0.0)
+
+        if used / elapsed >= 0.1:
+            found[process.name] = round(found.get(process.name, 0.0) + used / elapsed, 2)
+
+    return found
+
+
 class Running:
-    """A started server, stopped when the block ends."""
+    """A started server, and nginx when the variant has it in front, stopped when the block ends."""
 
     def __init__(self, variant: Variant, logs: Path) -> None:
         self.variant = variant
+        self.nginx: subprocess.Popen[bytes] | None = None
+        shutil.rmtree(WORK, ignore_errors=True)
+        WORK.mkdir(parents=True)
+
+        # A server left from an earlier run would answer in this one's
+        # place, and its figures would be taken for this server's.
+
+        for port in (PORT, DASHBOARD, BACKEND):
+            if answering(port):
+                raise RuntimeError(f"something already listens on port {port}; stop it first")
+
+        if variant.tls:
+            certificate()
+
+        if variant.mode == "daemon":
+            DAEMON.mkdir()
+            variant.daemon_files()
+
         command, environment = variant.command()
         self.log = (logs / f"{variant.key}.log").open("a")
-        self.process = subprocess.Popen(
+        self.process = self.start(command, environment)
+
+        if variant.front:
+            NGINX.mkdir()
+            keepalive = variant.front.endswith("keepalive")
+            (NGINX / "nginx.conf").write_text(
+                NGINX_CONF.format(
+                    workers=NGINX_WORKERS,
+                    dir=NGINX,
+                    upstream=variant.address(),
+                    port=PORT,
+                    keepalive="keepalive 64;" if keepalive else "",
+                    http='proxy_http_version 1.1; proxy_set_header Connection "";'
+                    if keepalive
+                    else "",
+                    ssl=" ssl" if variant.tls else "",
+                    tls=NGINX_TLS if variant.tls else "",
+                )
+            )
+            self.nginx = self.start(
+                ["nginx", "-p", str(NGINX), "-c", str(NGINX / "nginx.conf")], {}
+            )
+
+    def start(self, command: list[str], environment: dict[str, str]) -> subprocess.Popen[bytes]:
+        """Start a process of the server's, kept to the server's CPUs."""
+
+        return subprocess.Popen(
             pinned(OPTIONS["server_cpus"], command),
             env={**os.environ, **environment},
             stdout=self.log,
@@ -208,9 +737,22 @@ class Running:
         )
 
     def __enter__(self) -> Running:
-        for _ in range(120):
+        try:
+            self.wait_until_serving()
+        except BaseException:
+            self.__exit__()
+            raise
+
+        return self
+
+    def wait_until_serving(self) -> None:
+        """Wait for the server to answer, then warm every worker up."""
+
+        for _ in range(240):
             try:
-                urllib.request.urlopen(f"{BASE}/hello", timeout=2).read()
+                urllib.request.urlopen(
+                    f"{self.variant.base}/hello", timeout=2, context=UNVERIFIED
+                ).read()
                 break
             except OSError:
                 time.sleep(0.25)
@@ -220,49 +762,39 @@ class Running:
         # Every worker has imported the application and calibrated its loop
         # before anything is measured.
 
-        oha("/hello", 16, 0, 3)
-        return self
+        oha(self.variant, "/hello", 16, 0, 3)
 
     def __exit__(self, *exc: object) -> None:
-        os.killpg(self.process.pid, signal.SIGINT)
+        if self.nginx:
+            stop(self.nginx, signal.SIGQUIT)
 
-        try:
-            self.process.wait(15)
-        except subprocess.TimeoutExpired:
-            os.killpg(self.process.pid, signal.SIGKILL)
-            self.process.wait()
+        # A daemon stopped by a signal leaves its edge and hosts serving
+        # for the next daemon to take over; told to shut down, it stops
+        # them too.
 
+        if self.variant.mode == "daemon":
+            subprocess.run(
+                [str(MURUCTL), "daemon", "stop", "--shutdown", "--run-dir", str(DAEMON / "run")],
+                stdout=self.log,
+                stderr=subprocess.STDOUT,
+                timeout=60,
+                check=False,
+            )
+
+        stop(self.process, signal.SIGINT)
         self.log.close()
         time.sleep(2)
 
     def descendants(self) -> dict[int, float]:
-        """CPU seconds used so far by each process below the one started."""
+        """CPU seconds used so far by each process below the server and nginx."""
 
-        parents: dict[int, int] = {}
-        seconds: dict[int, float] = {}
-        tick = os.sysconf("SC_CLK_TCK")
+        table = processes()
+        roots = {self.process.pid}
 
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
+        if self.nginx:
+            roots.add(self.nginx.pid)
 
-            try:
-                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
-            except OSError:
-                continue
-
-            parents[int(entry.name)] = int(fields[1])
-            seconds[int(entry.name)] = (int(fields[11]) + int(fields[12])) / tick
-
-        found = {self.process.pid}
-        grew = True
-
-        while grew:
-            more = {pid for pid, parent in parents.items() if parent in found} - found
-            grew = bool(more)
-            found |= more
-
-        return {pid: seconds[pid] for pid in found if pid in seconds}
+        return {pid: table[pid].seconds for pid in below(table, roots)}
 
     def connections(self) -> list[int]:
         """Established connections on the port held by each process, most first."""
@@ -284,8 +816,34 @@ class Running:
         return sorted(counts.values(), reverse=True)
 
 
-def oha_command(path: str, connections: int, rate: float, seconds: int) -> list[str]:
-    """The load generator's command line for that load."""
+def stop(process: subprocess.Popen[bytes], how: signal.Signals) -> None:
+    """Stop a process group started for a server, killing it if it lingers."""
+
+    try:
+        os.killpg(process.pid, how)
+    except ProcessLookupError:
+        pass
+
+    try:
+        process.wait(15)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def oha_command(
+    variant: Variant,
+    path: str,
+    connections: int,
+    rate: float,
+    seconds: int,
+    reuse: bool = True,
+) -> list[str]:
+    """The load generator's command line for that load.
+
+    With `reuse` false, each request is sent on a connection of its own, so
+    that over TLS every request pays for a handshake.
+    """
 
     command = ["oha", "-z", f"{seconds}s", "-c", str(connections), "--no-tui"]
     command += ["--output-format", "json"]
@@ -293,14 +851,23 @@ def oha_command(path: str, connections: int, rate: float, seconds: int) -> list[
     if rate:
         command += ["-q", str(max(1, round(rate)))]
 
-    return pinned(OPTIONS["load_cpus"], [*command, BASE + path])
+    if variant.tls:
+        command.append("--insecure")
+
+    if not reuse:
+        command.append("--disable-keepalive")
+
+    return pinned(OPTIONS["load_cpus"], [*command, variant.base + path])
 
 
-def oha(path: str, connections: int, rate: float, seconds: int) -> dict[str, Any]:
+def oha(variant: Variant, path: str, connections: int, rate: float, seconds: int) -> dict[str, Any]:
     """Load the path and return oha's report."""
 
     completed = subprocess.run(
-        oha_command(path, connections, rate, seconds), capture_output=True, text=True, check=True
+        oha_command(variant, path, connections, rate, seconds),
+        capture_output=True,
+        text=True,
+        check=True,
     )
     report: dict[str, Any] = json.loads(completed.stdout)
     return report
@@ -331,7 +898,7 @@ def scrape() -> Histograms:
     return found
 
 
-def summarise(before: Histograms, after: Histograms) -> dict[str, dict[str, float]]:
+def summarize(before: Histograms, after: Histograms) -> dict[str, dict[str, float]]:
     """Each histogram's growth between two scrapes: its count, mean and quantiles in ms."""
 
     summary: dict[str, dict[str, float]] = {}
@@ -377,6 +944,26 @@ def interpolate(buckets: list[tuple[float, float]], rank: float) -> float:
     return lower
 
 
+def waiting_to_be_accepted() -> int:
+    """Connections in the listening sockets' queues that no process has accepted."""
+
+    listing = subprocess.run(
+        ["ss", "-Hltn", "sport", "=", f":{PORT}"], capture_output=True, text=True, check=False
+    ).stdout
+    return sum(int(line.split()[1]) for line in listing.splitlines() if len(line.split()) > 1)
+
+
+def client_cpu(before: resource.struct_rusage) -> float:
+    """CPU seconds of the load generator that has ended since `before`.
+
+    Only children waited for are counted, so the servers, which still run,
+    are not: what is left is the client's.
+    """
+
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+
+
 def cell(
     server: Running,
     path: str,
@@ -384,9 +971,19 @@ def cell(
     rate: float,
     seconds: int,
     repeats: int,
+    reuse: bool = True,
+    visit: int = 0,
+    idle: float = 0.0,
     **axes: Any,
 ) -> dict[str, Any]:
-    """Measure one load on a running server, repeated, and say what was seen."""
+    """Measure one load on a running server, repeated, and say what was seen.
+
+    With `reuse` false the load generator opens a connection for each request.
+    With `visit` the load comes as visits of that many requests each, from
+    the visits client, and `connections` is not used; with `idle` as well,
+    a visit leaves its connection open that many seconds after its last
+    request.
+    """
 
     variant = server.variant
 
@@ -395,21 +992,47 @@ def cell(
 
     phases_before = scrape() if variant.server == "muru" else {}
     cpu_before = server.descendants()
+    processes_before, started = processes(), time.monotonic()
     runs: list[dict[str, Any]] = []
     spread: list[int] = []
+    holding: dict[str, Any] = {}
 
     for index in range(repeats):
         if index:
             time.sleep(1)
 
-        load = subprocess.Popen(
-            oha_command(path, connections, rate, seconds), stdout=subprocess.PIPE, text=True
+        command = (
+            visits_command(variant, path, rate, seconds, visit, idle)
+            if visit
+            else oha_command(variant, path, connections, rate, seconds, reuse)
         )
+        client_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        load = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+
+        if visit:
+            # What the server holds while visits sit idle, seen once, near
+            # the end of the first run: later, the client has closed them.
+
+            if idle and index == 0:
+                time.sleep(seconds * 0.8)
+                holding = {
+                    "footprint": footprint(server),
+                    "connections_per_process": server.connections(),
+                    "waiting_to_be_accepted": waiting_to_be_accepted(),
+                }
+            elif index == 0 and variant.server != "muru" and not variant.front:
+                time.sleep(seconds * 0.8)
+                spread = server.connections()
+
+            runs.append(visits_run(json.loads(load.communicate()[0])))
+            runs[-1]["client_cpu_s"] = client_cpu(client_before)
+            continue
 
         # How the connections are shared among the server's processes, seen
-        # once, part of the way through.
+        # once, part of the way through. Behind nginx the client's
+        # connections are nginx's.
 
-        if index == 0 and variant.server != "muru" and connections > 1:
+        if index == 0 and variant.server != "muru" and not variant.front and connections > 1:
             time.sleep(seconds * 0.6)
             spread = server.connections()
 
@@ -417,21 +1040,34 @@ def cell(
         latency = report["latencyPercentiles"]
         summary = report["summary"]
         responses = report.get("statusCodeDistribution", {})
+
+        # A load that no response came back for has no times: oha gives
+        # null for each, and so does the cell.
+
+        def ms(seconds: float | None) -> float | None:
+            return None if seconds is None else seconds * 1000
+
         runs.append(
             {
                 "rps": summary["requestsPerSec"],
-                "mean_ms": summary["average"] * 1000,
-                "p50_ms": latency["p50"] * 1000,
-                "p90_ms": latency["p90"] * 1000,
-                "p95_ms": latency["p95"] * 1000,
-                "p99_ms": latency["p99"] * 1000,
+                "mean_ms": ms(summary["average"]),
+                "p50_ms": ms(latency["p50"]),
+                "p90_ms": ms(latency["p90"]),
+                "p95_ms": ms(latency["p95"]),
+                "p99_ms": ms(latency["p99"]),
                 "success": summary["successRate"],
                 "ok": responses.get("200", 0),
                 "responses": sum(responses.values()),
+                "statuses": responses,
+                "errors": report.get("errorDistribution", {}),
+                "client_cpu_s": client_cpu(client_before),
             }
         )
 
     cpu_after = server.descendants()
+    disturbed = disturbances(
+        processes_before, processes(), set(cpu_after), time.monotonic() - started
+    )
     cpu = sum(cpu_after.get(pid, 0.0) - used for pid, used in cpu_before.items())
     cpu += sum(used for pid, used in cpu_after.items() if pid not in cpu_before)
     served = sum(run["responses"] for run in runs)
@@ -442,6 +1078,12 @@ def cell(
         "interface": variant.interface,
         "threads": variant.threads,
         "concurrency": variant.concurrency,
+        "mode": variant.mode,
+        "front": variant.front,
+        "tls": variant.tls,
+        "reuse": reuse,
+        "visit": visit,
+        "idle": idle,
         "path": path,
         "connections": connections,
         "rate": rate,
@@ -449,37 +1091,64 @@ def cell(
         "runs": runs,
         "cpu_ms_per_request": cpu / served * 1000 if served else None,
         "valid": all(run["ok"] == run["responses"] and run["responses"] for run in runs),
+        "disturbed": disturbed,
         **axes,
     }
 
     for name in ("rps", "mean_ms", "p50_ms", "p90_ms", "p95_ms", "p99_ms"):
-        result[name] = statistics.median(run[name] for run in runs)
+        seen = [run[name] for run in runs if run[name] is not None]
+        result[name] = statistics.median(seen) if seen else None
+
+    # A visit's first request, which holds the connection and any
+    # handshake, and the connection and handshake alone.
+
+    for part in ("first", "connect"):
+        for name in ("p50", "p90", "p99"):
+            seen = [run[part][name] for run in runs if run.get(part)]
+
+            if seen:
+                result[f"{part}_{name}_ms"] = statistics.median(seen)
 
     if spread:
         result["connections_per_process"] = spread
 
-    if variant.server == "muru":
-        result["muru"] = summarise(phases_before, scrape())
+    if holding:
+        result["while_idle"] = holding
 
-    shown = " ".join(f"{name[:-3]} {result[name]:.2f}" for name in ("p50_ms", "p90_ms", "p99_ms"))
+    if variant.server == "muru":
+        result["muru"] = summarize(phases_before, scrape())
+
+    shown = " ".join(
+        f"{name[:-3]} {result[name]:.2f}" if result[name] is not None else f"{name[:-3]} -"
+        for name in ("p50_ms", "p90_ms", "p99_ms")
+    )
     print(
-        f"  {variant.key:<14} {path:<34} c={connections:<3} rate={rate:<7.0f}"
-        f" rps {result['rps']:>8.0f}  {shown}  {'' if result['valid'] else 'INVALID'}",
+        f"  {variant.key:<34} {path:<34} c={connections:<3} rate={rate:<7.0f}"
+        f" rps {result['rps']:>8.0f}  {shown}  {'' if result['valid'] else 'INVALID'}"
+        f"{f'  DISTURBED {disturbed}' if disturbed else ''}",
         flush=True,
     )
     return result
 
 
+def hello_loads(server: Running) -> list[dict[str, Any]]:
+    """The 14 byte response back to back, at an idle rate, and at the server's most."""
+
+    return [
+        cell(server, "/hello", 1, 0, 10, 3, load="back to back"),
+        cell(server, "/hello", 8, 300, 10, 3, load="idle"),
+        cell(server, "/hello", 64, 0, 10, 3, load="peak"),
+    ]
+
+
 def hello(logs: Path) -> list[dict[str, Any]]:
-    """The 14 byte response: back to back, at an idle rate, and at the server's most."""
+    """The 14 byte response from every server, and from Muru under each command."""
 
     results = []
 
-    for variant in variants(4):
+    for variant in with_modes(variants(4)):
         with Running(variant, logs) as server:
-            results.append(cell(server, "/hello", 1, 0, 10, 3, load="back to back"))
-            results.append(cell(server, "/hello", 8, 300, 10, 3, load="idle"))
-            results.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
+            results += hello_loads(server)
 
     return results
 
@@ -489,78 +1158,842 @@ def share(logs: Path) -> list[dict[str, Any]]:
 
     results = []
 
-    for variant in (v for v in variants(4) if v.server == "muru"):
+    for variant in with_modes([v for v in variants(4) if v.server == "muru"]):
         with Running(variant, logs) as server:
             for ms in (0, 1, 5, 20):
                 path = f"/cpu?ms={ms}"
-                capacity = cell(server, path, 32, 0, 10, 2, cpu_ms=ms, utilisation=1.0)
+                capacity = cell(server, path, 32, 0, 10, 2, cpu_ms=ms, utilization=1.0)
                 results.append(capacity)
 
-                for utilisation in (0.5, 0.75, 0.9):
-                    rate = capacity["rps"] * utilisation
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity["rps"] * utilization
                     results.append(
-                        cell(server, path, 256, rate, 10, 3, cpu_ms=ms, utilisation=utilisation)
+                        cell(server, path, 256, rate, 10, 3, cpu_ms=ms, utilization=utilization)
                     )
 
     return results
 
 
-def uneven(logs: Path) -> list[dict[str, Any]]:
-    """Even and uneven request costs, every server of an interface at the same rates."""
+MIXES = {"even": "/cpu?ms=1", "uneven": "/cpu?ms=1&slow=0.02&slowms=50"}
 
-    mixes = {"even": "/cpu?ms=1", "uneven": "/cpu?ms=1&slow=0.02&slowms=50"}
+
+# A visit is a connection that carries a page view's requests for the
+# application and then closes: the HTML page and a call or two from it,
+# with static files served elsewhere. Two is the figure the pages give.
+
+VISIT = 2
+
+
+def visit_loads(
+    server: Running,
+    rates: dict[tuple[str, str], float],
+    mixes: tuple[str, ...] = ("uneven",),
+    others: tuple[int, ...] = (),
+) -> list[dict[str, Any]]:
+    """Each mix as visits at half and three quarters of capacity.
+
+    The uneven mix at three quarters is sent again as visits of each
+    number of requests in `others`, to show how much the number matters.
+    """
+
+    results = []
+
+    for mix in mixes:
+        for utilization in (0.5, 0.75):
+            rate = rates[server.variant.interface, mix] * utilization
+            results.append(
+                cell(
+                    server,
+                    MIXES[mix],
+                    0,
+                    rate,
+                    15,
+                    3,
+                    visit=VISIT,
+                    mix=mix,
+                    utilization=utilization,
+                )
+            )
+
+    for visit in others:
+        rate = rates[server.variant.interface, "uneven"] * 0.75
+        results.append(
+            cell(
+                server,
+                MIXES["uneven"],
+                0,
+                rate,
+                15,
+                3,
+                visit=visit,
+                mix="uneven",
+                utilization=0.75,
+            )
+        )
+
+    return results
+
+
+def deployed(tested: list[Variant]) -> list[Variant]:
+    """The servers, with Muru under the daemon."""
+
+    return [as_mode(variant, "daemon") for variant in tested]
+
+
+def uneven(logs: Path) -> list[dict[str, Any]]:
+    """Even and uneven request costs as visits, every server of an interface at the same rates."""
+
+    tested = deployed(variants(4))
     results = []
     capacity: dict[tuple[str, str], float] = {}
 
-    for variant in variants(4):
+    for variant in tested:
         with Running(variant, logs) as server:
-            for mix, path in mixes.items():
-                measured = cell(server, path, 32, 0, 10, 2, mix=mix, utilisation=1.0)
+            for mix, path in MIXES.items():
+                measured = cell(server, path, 32, 0, 10, 2, mix=mix, utilization=1.0)
                 capacity[variant.interface, mix] = min(
                     measured["rps"], capacity.get((variant.interface, mix), float("inf"))
                 )
                 results.append(measured)
 
-    for variant in variants(4):
+    for variant in tested:
         with Running(variant, logs) as server:
-            for mix, path in mixes.items():
-                for utilisation in (0.5, 0.75):
-                    rate = capacity[variant.interface, mix] * utilisation
-                    results.append(
-                        cell(server, path, 256, rate, 15, 3, mix=mix, utilisation=utilisation)
-                    )
+            results += visit_loads(server, capacity, tuple(MIXES), (1, 6))
+
+            # The same load over connections kept open for the whole run, as
+            # load generators send it unless told otherwise.
+
+            rate = capacity[variant.interface, "uneven"] * 0.75
+            results.append(
+                cell(server, MIXES["uneven"], 256, rate, 15, 3, mix="uneven", utilization=0.75)
+            )
 
     return results
+
+
+POOL_MIXES = {"even": "/block?ms=20", "uneven": "/block?mix=uneven"}
 
 
 def pool(logs: Path) -> list[dict[str, Any]]:
     """A blocking handler on 8 threads a process, every server at the same rates."""
 
-    mixes = {"even": "/block?ms=20", "uneven": "/block?mix=uneven"}
-    tested = [
-        *variants(8),
-        Variant("muru-asgi-c8", "Muru ASGI, concurrency 8", "muru", "asgi", 8, 8),
-    ]
+    tested = deployed(
+        [
+            *variants(8),
+            Variant("muru-asgi-c8", "Muru ASGI, concurrency 8", "muru", "asgi", 8, 8, "run"),
+        ]
+    )
     results = []
 
     with Running(tested[0], logs) as server:
-        measured = cell(server, mixes["even"], 64, 0, 10, 2, mix="even", utilisation=1.0)
+        measured = cell(server, POOL_MIXES["even"], 64, 0, 10, 2, mix="even", utilization=1.0)
         results.append(measured)
         capacity = measured["rps"]
 
     for variant in tested:
         with Running(variant, logs) as server:
-            for mix, path in mixes.items():
-                for utilisation in (0.5, 0.75, 0.9):
-                    rate = capacity * utilisation
+            for mix, path in POOL_MIXES.items():
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity * utilization
                     results.append(
-                        cell(server, path, 256, rate, 20, 2, mix=mix, utilisation=utilisation)
+                        cell(
+                            server,
+                            path,
+                            0,
+                            rate,
+                            20,
+                            2,
+                            visit=VISIT,
+                            mix=mix,
+                            utilization=utilization,
+                        )
                     )
 
     return results
 
 
-SCENARIOS = {"hello": hello, "share": share, "uneven": uneven, "pool": pool}
+def accept(logs: Path) -> list[dict[str, Any]]:
+    """The pool loads on gunicorn and uvicorn, as they come and with connections spread.
+
+    Their processes share one listening socket, and with a handler that
+    waits one process accepts nearly every connection. gunicorn is run
+    again with a limit on the connections a process holds, and uvicorn with
+    a listening socket for each process. The rates are those the pool
+    scenario measured, so its results must be in the same directory.
+    """
+
+    measured = json.loads((logs / "pool.json").read_text())
+    capacity = next(c["rps"] for c in measured if c["utilization"] == 1.0)
+    plain = {variant.key: variant for variant in variants(8)}
+    gunicorn, uvicorn = plain["gunicorn"], plain["uvicorn"]
+    tested = [gunicorn]
+
+    for limit in (16, 32):
+        tested.append(
+            replace(
+                gunicorn,
+                key=f"gunicorn-wc{limit}",
+                label=f"gunicorn, --worker-connections {limit}",
+                worker_connections=limit,
+            )
+        )
+
+    tested += [
+        uvicorn,
+        replace(
+            uvicorn, key="uvicorn-sockets", label="uvicorn, a socket a process", own_sockets=True
+        ),
+    ]
+    results = []
+
+    for variant in tested:
+        with Running(variant, logs) as server:
+            for mix, path in POOL_MIXES.items():
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity * utilization
+                    results.append(
+                        cell(
+                            server,
+                            path,
+                            0,
+                            rate,
+                            20,
+                            2,
+                            visit=VISIT,
+                            mix=mix,
+                            utilization=utilization,
+                        )
+                    )
+
+    return results
+
+
+def proxy(logs: Path) -> list[dict[str, Any]]:
+    """The hello loads with every server behind nginx."""
+
+    results = []
+
+    # Each arrangement is written as it finishes, so that a run of some of
+    # them leaves the others' results from an earlier run in place.
+
+    for front in OPTIONS["fronts"].split(","):
+        measured = []
+
+        for variant in variants(4):
+            placed = behind(as_mode(variant, OPTIONS["proxy_muru"]), front)
+
+            with Running(placed, logs) as server:
+                measured += hello_loads(server)
+
+        (logs / f"proxy-{front}.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    return results
+
+
+def rates_measured(logs: Path) -> dict[tuple[str, str], float]:
+    """The capacity the uneven scenario found for each interface and mix."""
+
+    measured = json.loads((logs / "uneven.json").read_text())
+    rates: dict[tuple[str, str], float] = {}
+
+    for result in measured:
+        if result["utilization"] == 1.0:
+            key = (result["interface"], result["mix"])
+            rates[key] = min(result["rps"], rates.get(key, float("inf")))
+
+    return rates
+
+
+def proxy_visits(logs: Path) -> list[dict[str, Any]]:
+    """Uneven request costs as visits, every server behind nginx in each arrangement."""
+
+    rates = rates_measured(logs)
+    results = []
+
+    for front in OPTIONS["fronts"].split(","):
+        measured = []
+
+        for variant in deployed(variants(4)):
+            with Running(behind(variant, front), logs) as server:
+                measured += visit_loads(server, rates)
+
+        (logs / f"proxy-visits-{front}.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    return results
+
+
+def tls(logs: Path) -> list[dict[str, Any]]:
+    """Every server with TLS: terminating it itself, and behind nginx terminating it.
+
+    How nginx reaches the server does not change how it terminates TLS, so
+    one arrangement stands for the others. The same loads without TLS are
+    in hello, uneven and proxy-visits, except the peak with a connection
+    for each request, which is measured here both ways.
+    """
+
+    rates = rates_measured(logs)
+    results = []
+
+    for front in ("", "nginx-unix-keepalive"):
+        measured = []
+
+        for variant in deployed(variants(4)):
+            placed = behind(variant, front) if front else variant
+
+            with Running(placed, logs) as server:
+                measured.append(
+                    cell(server, "/hello", 64, 0, 10, 3, reuse=False, load="peak, new connections")
+                )
+
+            secured = replace(placed, key=f"{placed.key}+tls", tls=True)
+
+            with Running(secured, logs) as server:
+                measured.append(cell(server, "/hello", 64, 0, 10, 3, load="peak"))
+                measured.append(
+                    cell(server, "/hello", 64, 0, 10, 3, reuse=False, load="peak, new connections")
+                )
+                measured += visit_loads(server, rates, others=() if front else (1, 6))
+
+        (logs / f"tls-{front or 'none'}.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    return results
+
+
+def idle(logs: Path) -> list[dict[str, Any]]:
+    """Visits that leave their connections open for 5 seconds after their last request.
+
+    At half load that is about 2,000 idle connections at any moment, more
+    than Granian's processes accept unless told to take more.
+    """
+
+    rates = rates_measured(logs)
+    results = []
+
+    for variant in deployed(variants(4)):
+        for held in (0.0, 5.0):
+            with Running(variant, logs) as server:
+                result = cell(
+                    server,
+                    MIXES["uneven"],
+                    0,
+                    rates[variant.interface, "uneven"] * 0.5,
+                    15,
+                    3,
+                    visit=VISIT,
+                    idle=held,
+                    mix="uneven",
+                    utilization=0.5,
+                )
+                results.append(result)
+
+    return results
+
+
+HELD = HERE / "held" / "target" / "release" / "held"
+VISITS = HERE / "held" / "target" / "release" / "visits"
+
+
+def visits_command(
+    variant: Variant, path: str, rate: float, seconds: int, visit: int, idle: float = 0.0
+) -> list[str]:
+    """The visits client's command line: visits of `visit` requests at `rate` a second."""
+
+    command = [str(VISITS), "--port", str(PORT), "--path", path, "--rate", f"{rate:.2f}"]
+    command += ["--per-visit", str(visit), "--seconds", str(seconds)]
+
+    if idle:
+        command += ["--idle", f"{idle:g}"]
+
+    if variant.tls:
+        command.append("--tls")
+
+    return pinned(OPTIONS["load_cpus"], command)
+
+
+def visits_run(report: dict[str, Any]) -> dict[str, Any]:
+    """One run of the visits client, in the form a run of oha takes."""
+
+    statuses: dict[str, int] = {}
+
+    for line, count in report["statuses"].items():
+        code = line.split()[1] if len(line.split()) > 1 else line
+        statuses[code] = statuses.get(code, 0) + count
+
+    every = report["all"] or {}
+    return {
+        "rps": report["rps"],
+        "mean_ms": every.get("mean"),
+        "p50_ms": every.get("p50"),
+        "p90_ms": every.get("p90"),
+        "p95_ms": every.get("p95"),
+        "p99_ms": every.get("p99"),
+        "success": sum(statuses.values())
+        / max(1, sum(statuses.values()) + sum(report["errors"].values())),
+        "ok": statuses.get("200", 0),
+        "responses": sum(statuses.values()),
+        "statuses": statuses,
+        "errors": report["errors"],
+        "visits": report["visits"],
+        "resumed": report["resumed"],
+        "first": report["first"],
+        "rest": report["rest"],
+        "connect": report["connect"],
+    }
+
+
+class Held:
+    """Event streams the held client keeps open while loads run beside them."""
+
+    def __init__(self, logs: Path, count: int, seconds: float, every: float = 1.0) -> None:
+        self.out = logs / "held.txt"
+        self.out.unlink(missing_ok=True)
+        self.count = count
+        self.seconds = seconds
+
+        # Tens of thousands of streams come from several loopback
+        # addresses, as many clients would, so that no one address runs
+        # out of local ports.
+
+        sources = max(1, min(250, count // 10000 + 1))
+        ramp = max(2.0, count / 2000)
+        self.ramp = ramp
+        self.process = subprocess.Popen(
+            pinned(
+                OPTIONS["load_cpus"],
+                [
+                    str(HELD),
+                    "--port",
+                    str(PORT),
+                    "--count",
+                    str(count),
+                    "--path",
+                    f"/events?s={seconds:.0f}&every={every:g}",
+                    "--ramp",
+                    f"{ramp:g}",
+                    "--sources",
+                    str(sources),
+                    "--out",
+                    str(self.out),
+                ],
+            )
+        )
+        self.summary: dict[str, Any] = {}
+        self.events: list[tuple[float, float]] = []
+
+    def finish(self) -> None:
+        """Wait for the streams to end and read what the client saw."""
+
+        self.process.wait(self.seconds + self.ramp + 120)
+
+        with self.out.open() as lines:
+            self.summary = json.loads(next(lines))
+
+            for line in lines:
+                arrived, late = line.split()
+                self.events.append((float(arrived), float(late)))
+
+    def lateness(self, start: float, end: float) -> dict[str, float]:
+        """How late the events that arrived between those times were, in ms."""
+
+        late = sorted(late * 1000 for arrived, late in self.events if start <= arrived < end)
+
+        if not late:
+            return {"events": 0}
+
+        def at(share: float) -> float:
+            return late[min(len(late) - 1, int(share * len(late)))]
+
+        return {
+            "events": len(late),
+            "mean_ms": statistics.fmean(late),
+            "p50_ms": at(0.5),
+            "p90_ms": at(0.9),
+            "p99_ms": at(0.99),
+            "max_ms": late[-1],
+        }
+
+
+def footprint(server: Running) -> dict[str, dict[str, float]]:
+    """Resident memory and open descriptors of the server's processes, by role."""
+
+    roles: dict[str, dict[str, float]] = {}
+
+    for pid in server.descendants():
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+            status = Path(f"/proc/{pid}/status").read_text()
+            descriptors = len(os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            continue
+
+        if "muru edge" in command:
+            role = "edge"
+        elif "muru worker" in command or server.variant.server != "muru":
+            role = "worker"
+        else:
+            role = "other"
+
+        resident = re.search(r"VmRSS:\s+(\d+)", status)
+        entry = roles.setdefault(role, {"processes": 0, "rss_mb": 0.0, "fds": 0})
+        entry["processes"] += 1
+        entry["rss_mb"] += int(resident.group(1)) / 1024 if resident else 0.0
+        entry["fds"] += descriptors
+
+    return roles
+
+
+def handoff_variants() -> list[Variant]:
+    """The ways an application serves CPU views beside long-lived streams."""
+
+    return [
+        Variant(
+            "muru-wsgi-handoff",
+            "Muru WSGI, streams handed to ASGI",
+            "muru",
+            "wsgi",
+            mode="daemon",
+            entry="mixed_app:wsgi",
+            handoff="asgi",
+        ),
+        Variant(
+            "muru-asgi-thread",
+            "Muru ASGI, CPU through to_thread",
+            "muru",
+            "asgi",
+            mode="daemon",
+            entry="mixed_app:asgi_thread",
+        ),
+        Variant(
+            "muru-asgi-handoff",
+            "Muru ASGI, CPU handed to WSGI",
+            "muru",
+            "asgi",
+            mode="daemon",
+            entry="mixed_app:asgi_handoff",
+            handoff="wsgi",
+        ),
+        Variant(
+            "granian-asgi-thread",
+            "Granian ASGI, CPU through to_thread",
+            "granian",
+            "asgi",
+            entry="mixed_app:asgi_thread",
+        ),
+    ]
+
+
+def streams_beside(
+    server: Running, held: int, loads: list[float], capacity: float, repeats: int
+) -> list[dict[str, Any]]:
+    """The uneven CPU mix at each load with streams open, and how late their events ran."""
+
+    seconds = 15
+    length = 10 + len(loads) * (repeats * (seconds + 2) + 6) + 10
+    streams = Held(server_logs(server), held, length) if held else None
+    results = []
+    windows = []
+
+    if streams:
+        time.sleep(streams.ramp + 5)
+
+    for load in loads:
+        start = time.time()
+
+        if load:
+            result = cell(
+                server,
+                MIXES["uneven"],
+                0,
+                capacity * load,
+                seconds,
+                repeats,
+                visit=VISIT,
+                part="load",
+                held=held,
+                utilization=load,
+            )
+        else:
+            time.sleep(seconds)
+            result = {
+                "variant": server.variant.key,
+                "label": server.variant.label,
+                "server": server.variant.server,
+                "concurrency": server.variant.concurrency,
+                "part": "load",
+                "held": held,
+                "utilization": 0.0,
+                "valid": True,
+            }
+
+        windows.append((start, time.time()))
+        result["footprint"] = footprint(server)
+        results.append(result)
+
+    if streams:
+        streams.finish()
+
+        for result, (start, end) in zip(results, windows, strict=True):
+            result["streams"] = streams.summary
+            result["lateness"] = streams.lateness(start, end)
+            late = result["lateness"]
+            print(
+                f"    {held} streams at {result['utilization']:.0%}: {late.get('events')} events,"
+                f" p50 {late.get('p50_ms', 0):.1f} p99 {late.get('p99_ms', 0):.1f} ms;"
+                f" {streams.summary}",
+                flush=True,
+            )
+
+    return results
+
+
+def across_starts(cells: list[dict[str, Any]]) -> dict[str, Any]:
+    """One load measured on several starts of a server, as one cell.
+
+    The runs are put together and each figure is the median of the starts',
+    the lateness of the streams' events included. `starts` keeps what each
+    start gave.
+    """
+
+    joined = dict(cells[0])
+    joined["runs"] = [run for cell in cells for run in cell.get("runs", [])]
+    joined["valid"] = all(cell["valid"] for cell in cells)
+    joined["disturbed"] = [cell["disturbed"] for cell in cells if cell.get("disturbed")]
+
+    for name, value in cells[0].items():
+        if name.endswith(("_ms", "_ms_per_request")) or name == "rps":
+            seen = [cell[name] for cell in cells if cell[name] is not None]
+            joined[name] = statistics.median(seen) if seen else value
+
+    if "lateness" in joined:
+        joined["lateness"] = {
+            name: statistics.median(cell["lateness"][name] for cell in cells)
+            for name in joined["lateness"]
+        }
+
+    joined["starts"] = [
+        {name: cell.get(name) for name in ("p90_ms", "cpu_ms_per_request", "lateness", "muru")}
+        for cell in cells
+    ]
+    return joined
+
+
+def server_logs(server: Running) -> Path:
+    """The directory the server's log is in, for the client's output beside it."""
+
+    return Path(server.log.name).parent
+
+
+def mixed(logs: Path) -> list[dict[str, Any]]:
+    """CPU views beside long-lived streams, and how many streams and requests a worker takes."""
+
+    parts = OPTIONS["mixed_parts"].split(",")
+    results: list[dict[str, Any]] = []
+
+    # The CPU traffic is the uneven mix, at shares of what Muru's WSGI
+    # workers serve of it with nothing else open.
+
+    tested = handoff_variants()
+
+    if {"load", "limit"} & set(parts):
+        with Running(tested[0], logs) as server:
+            found = cell(server, MIXES["uneven"], 32, 0, 10, 2, part="capacity", utilization=1.0)
+            capacity = found["rps"]
+            results.append(found)
+
+    if "load" in parts:
+        measured: list[dict[str, Any]] = []
+
+        # The streams in a worker group of their own, beside the four the
+        # CPU views keep; Granian's backpressure raised past the streams.
+
+        arranged = [
+            replace(tested[3], backpressure=1024) if variant.server == "granian" else variant
+            for variant in tested
+        ]
+        arranged.append(
+            replace(
+                tested[0],
+                key="muru-wsgi-handoff-group",
+                label="Muru WSGI, streams handed to ASGI in a worker group",
+                streams_group=1,
+            )
+        )
+
+        for variant in arranged:
+            for held in (0, 2000):
+                loads = [0.0, 0.5, 0.75, 0.9] if held else [0.5, 0.75, 0.9]
+
+                # A start of its own for each run: one start can run the
+                # same Python at half the speed of the next, as the host
+                # places the virtual machine on faster or slower cores.
+
+                starts = []
+
+                for _ in range(1 if OPTIONS["quick"] else 3):
+                    with Running(variant, logs) as server:
+                        starts.append(streams_beside(server, held, loads, capacity, 1))
+
+                measured += [across_starts(list(cells)) for cells in zip(*starts, strict=True)]
+
+        (logs / "mixed-load.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    if "limit" in parts:
+        measured = []
+
+        # Muru's concurrency at Granian's default backpressure, 256 requests
+        # a process, with streams below, near and past the 1,024 places;
+        # then at 8 a worker, as a pool of 8 threads would suggest.
+
+        limited = [
+            replace(variant, concurrency=256) if variant.server == "muru" else variant
+            for variant in tested
+        ]
+
+        for variant in limited:
+            for held in (500, 950, 1200):
+                with Running(variant, logs) as server:
+                    measured += streams_beside(server, held, [0.5], capacity, 2)
+
+        for variant in tested[:3]:
+            with Running(replace(variant, key=f"{variant.key}-c8", concurrency=8), logs) as server:
+                measured += streams_beside(server, 200, [0.5], capacity, 2)
+
+        (logs / "mixed-limit.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    if "concurrency" in parts:
+        measured = []
+        paths = {"even": "/io?ms=50&cpu=1", "uneven": "/io?ms=50&cpu=1&slow=0.02&slowms=50"}
+        base = tested[1]
+        rates: dict[str, float] = {}
+
+        # What the event loop serves of a view that awaits 50 ms and then
+        # computes for 1 ms, with nothing holding it back, then the same at
+        # each concurrency from far too few places to the default.
+
+        with Running(replace(base, concurrency=1000), logs) as server:
+            for mix, path in paths.items():
+                found = cell(
+                    server, path, 1024, 0, 10, 2, part="concurrency", mix=mix, utilization=1.0
+                )
+                rates[mix] = found["rps"]
+                measured.append(found)
+
+        for concurrency in (8, 16, 32, 64, 128, 256, 1000):
+            variant = replace(base, key=f"muru-asgi-io-c{concurrency}", concurrency=concurrency)
+
+            with Running(variant, logs) as server:
+                for mix, path in paths.items():
+                    for load in (0.5, 0.9, 1.2):
+                        measured.append(
+                            cell(
+                                server,
+                                path,
+                                2048,
+                                rates[mix] * load,
+                                15,
+                                2,
+                                part="concurrency",
+                                mix=mix,
+                                utilization=load,
+                            )
+                        )
+
+        (logs / "mixed-concurrency.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    if "capacity" in parts:
+        measured = []
+
+        # How many streams 4 workers hold, an event a second on each, and
+        # then an event every 10 seconds, with concurrency out of the way:
+        # what each costs in memory, descriptors and CPU, and how late
+        # events run once the event loops are busy.
+
+        unlimited = replace(tested[1], key="muru-asgi-streams", concurrency=1_000_000)
+        points = [(count, 1.0) for count in (1000, 5000, 10000, 20000, 40000)]
+        points += [(count, 10.0) for count in (40000, 80000)]
+
+        for count, every in points:
+            with Running(unlimited, logs) as server:
+                idle = footprint(server)
+                streams = Held(logs, count, count / 2000 + 40, every)
+                time.sleep(streams.ramp + 8)
+                cpu_before = server.descendants()
+                start = time.time()
+                time.sleep(20)
+                end = time.time()
+                cpu_after = server.descendants()
+                holding = footprint(server)
+                streams.finish()
+                used = sum(cpu_after.get(pid, 0.0) - spent for pid, spent in cpu_before.items())
+                result = {
+                    "variant": unlimited.key,
+                    "part": "capacity",
+                    "held": count,
+                    "every": every,
+                    "streams": streams.summary,
+                    "lateness": streams.lateness(start, end),
+                    "idle": idle,
+                    "footprint": holding,
+                    "cpu_share": used / (end - start),
+                }
+                print(
+                    f"  {count} streams, an event every {every:g} s: {streams.summary}"
+                    f" late {result['lateness']} cpu {result['cpu_share']:.2f} footprint {holding}",
+                    flush=True,
+                )
+                measured.append(result)
+
+        (logs / "mixed-capacity.json").write_text(json.dumps(measured, indent=1) + "\n")
+        results += measured
+
+    return results
+
+
+SCENARIOS = {
+    "hello": hello,
+    "share": share,
+    "uneven": uneven,
+    "pool": pool,
+    "accept": accept,
+    "proxy": proxy,
+    "proxy-visits": proxy_visits,
+    "tls": tls,
+    "idle": idle,
+    "mixed": mixed,
+}
+
+
+def calibrate() -> float:
+    """Measure how much work a millisecond of Python is, once for every server.
+
+    The test application reads it from a file, so that a request costs the
+    same in every process of every server. The most of ten measurements is
+    kept, each in a process of its own on the servers' CPUs.
+    """
+
+    PER_MS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PER_MS_FILE.unlink(missing_ok=True)
+    command = [sys.executable, "-c", "import pages_app; print(pages_app.PER_MS)"]
+    found = []
+
+    for _ in range(10):
+        measured = subprocess.run(
+            pinned(OPTIONS["server_cpus"], command),
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=HERE,
+        )
+        found.append(float(measured.stdout))
+
+    PER_MS_FILE.write_text(f"{max(found)}\n")
+    return max(found)
 
 
 def manifest() -> dict[str, Any]:
@@ -569,7 +2002,7 @@ def manifest() -> dict[str, Any]:
     version = subprocess.run(
         [str(MURUCTL), "--version"], capture_output=True, text=True, check=False
     ).stdout.strip()
-    packages = {}
+    packages: dict[str, str | None] = {}
 
     for name in ("muru", "gunicorn", "uvicorn", "granian", "uvloop", "httptools"):
         try:
@@ -577,10 +2010,16 @@ def manifest() -> dict[str, Any]:
         except metadata.PackageNotFoundError:
             packages[name] = None
 
-    tested = [
-        *variants(4),
-        Variant("muru-asgi-c8", "Muru ASGI, concurrency 8", "muru", "asgi", 8, 8),
+    tested = with_modes(
+        [
+            *variants(4),
+            Variant("muru-asgi-c8", "Muru ASGI, concurrency 8", "muru", "asgi", 8, 8, "run"),
+        ]
+    )
+    tested += [
+        behind(as_mode(v, OPTIONS["proxy_muru"]), front) for front in FRONTS for v in variants(4)
     ]
+    nginx = shutil.which("nginx")
     return {
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "platform": platform.platform(),
@@ -592,8 +2031,16 @@ def manifest() -> dict[str, Any]:
         "oha": subprocess.run(
             ["oha", "--version"], capture_output=True, text=True, check=False
         ).stdout.strip(),
+        "nginx": subprocess.run(
+            [nginx, "-v"], capture_output=True, text=True, check=False
+        ).stderr.strip()
+        if nginx
+        else None,
+        "nginx_workers": NGINX_WORKERS,
         "server_cpus": OPTIONS["server_cpus"],
         "load_cpus": OPTIONS["load_cpus"],
+        "proxy_muru": OPTIONS["proxy_muru"],
+        "iterations_per_ms": calibrate(),
         "commands": {
             variant.key: " ".join(variant.command()[0]).replace(str(ROOT) + "/", "")
             for variant in tested
@@ -605,21 +2052,49 @@ def main() -> int:
     """Run the scenarios named, or all of them, and write their results."""
 
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("scenarios", nargs="*", help="hello, share, uneven or pool; all by default")
+    parser.add_argument(
+        "scenarios",
+        nargs="*",
+        help=f"{', '.join(SCENARIOS)}; all by default",
+    )
     parser.add_argument(
         "--server-cpus", default="", help="CPUs for the server, as taskset -c takes"
     )
     parser.add_argument("--load-cpus", default="", help="CPUs for the load generator")
     parser.add_argument("--quick", action="store_true", help="3 seconds a cell, once: a trial")
+    parser.add_argument(
+        "--proxy-muru",
+        default="daemon",
+        choices=("run", "serve", "daemon"),
+        help="the command Muru runs under behind nginx",
+    )
+    parser.add_argument(
+        "--fronts", default=",".join(FRONTS), help="the nginx arrangements proxy measures"
+    )
+    parser.add_argument(
+        "--mixed-parts",
+        default=OPTIONS["mixed_parts"],
+        help="the parts of mixed to run: load, limit, concurrency, capacity",
+    )
     parser.add_argument("--out", type=Path, help="the directory to write results to")
     args = parser.parse_args()
     OPTIONS["server_cpus"], OPTIONS["load_cpus"] = args.server_cpus, args.load_cpus
     OPTIONS["quick"] = "yes" if args.quick else ""
+    OPTIONS["proxy_muru"], OPTIONS["fronts"] = args.proxy_muru, args.fronts
+    OPTIONS["mixed_parts"] = args.mixed_parts
+
+    # Servers holding thousands of connections need more descriptors than
+    # a login shell's 1024; the packaged systemd units give the daemon
+    # 1048576, and the servers started here inherit the hard limit.
+
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
     unknown = [name for name in args.scenarios if name not in SCENARIOS]
+    unknown += [front for front in args.fronts.split(",") if front not in FRONTS]
 
     if unknown:
-        parser.error(f"unknown scenario: {', '.join(unknown)}")
+        parser.error(f"unknown scenario or front: {', '.join(unknown)}")
 
     if not Path("/proc/self/stat").exists():
         print("these measurements run on Linux: see the module's docstring", file=sys.stderr)

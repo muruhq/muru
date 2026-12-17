@@ -238,7 +238,7 @@ cache = { max_age = '1y', immutable = true, except = ['index.html'] }
 
 Hidden files and directories (names starting with a dot) are never
 served and fall through to the fallback. A path is percent-decoded and
-normalised before the file is looked up, and `..` never climbs out. The
+normalized before the file is looked up, and `..` never climbs out. The
 file is opened beneath the directory, one name at a time from the
 directory's own open descriptor, and what is sent is read from that
 open file, never from a path looked up again. A symbolic link inside

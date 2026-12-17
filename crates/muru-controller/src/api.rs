@@ -42,7 +42,10 @@ pub async fn serve(
             socket.display()
         )
     })?;
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let incoming = crate::listen::surviving(
+        tokio_stream::wrappers::UnixListenerStream::new(listener),
+        "the admin socket",
+    );
     let service = Service {
         handle,
         applying: Arc::default(),

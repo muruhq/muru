@@ -65,9 +65,10 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_handoffs_total` | counter | app, release, group, to | requests the worker [handed](handoff.md) from WSGI to ASGI (`to` is `asgi`) or from ASGI to WSGI (`wsgi`); such a request is marked `handoff` in the [access log](logging.md) |
 | `muru_auth_requests_total` | counter | result | [authentication sub-requests](auth-subrequests.md) by result: `allowed`, `cached`, `denied` or `unavailable` |
 | `muru_queue_depth` | gauge | app, release, group | requests waiting for a slot |
-| `muru_slots_busy` | gauge | app, release, group, side | slots handling a request or holding an open WebSocket, on the workers' `threads` or their event `loop` |
+| `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
+| `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) in spare mode leaves them out until the slots are nearly all taken |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
-| `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, sampled every second and averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
+| `muru_capacity_utilization` | gauge | app, release, group | busy slots over slots, or the share of a core each worker with an event loop uses when that is larger, averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
@@ -109,6 +110,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_service_start_time_seconds` | gauge | service, instance | when the process of the instance was started, in seconds since the epoch |
 | `muru_connections_open` | gauge | listener | connections open on a listener |
 | `muru_connections_refused_total` | counter | listener, reason | connections a listener refused: `client_limit`, `overloaded` (answered 503) or `paused` (closed), see the [connections guide](connections.md) |
+| `muru_accept_failures_total` | counter | listener, reason | connections a listener could not accept: `resources` (the process or the system was out of open files, socket buffers or memory) or `connection` (the client had gone before it was accepted), see the [connections guide](connections.md#open-files) |
 | `muru_tls_handshakes_total` | counter | listener, result | [TLS](https.md) handshakes a listener began: `completed`, `failed` (the client refused the certificate, or offered nothing the listener speaks) or `timed_out` (the client never finished within the header read timeout) |
 | `muru_tunnel_requests_total` | counter | app, listener, status | requests that arrived through a tunnel, by application, the tunnel's listener (`tunnel` for a [run's tunnel](tunnel.md), and `cloudflared` for a [named tunnel](named-tunnel.md) with no name of its own) and status class; a run's count includes the gate's own answers |
 | `muru_tunnel_gate_total` | counter | outcome | what the gate of a run's [tunnel](tunnel.md) answered itself: `refused` (no gate cookie), `entered` (an entry link used) or `entry_refused` (an entry link unknown, used or expired); under `muructl run --tunnel` |
@@ -212,7 +214,7 @@ sequenceDiagram
 | `pickup` | the worker having the request head | a thread of the worker starting the request | waiting |
 | `gil` | that thread starting | the thread holding the GIL | waiting |
 | `prepare` | holding the GIL | the application being called (WSGI) or its task being scheduled on the event loop (ASGI) | Muru |
-| `loop` | the task being scheduled | the task running on the event loop; ASGI only | waiting |
+| `loop` | the task being scheduled | the task running on the event loop; ASGI, and a request a WSGI view [handed to ASGI](handoff.md), from the handoff | waiting |
 | `handler` | the application being called | the application producing the response head | the application |
 | `return` | the response head being produced | the edge having decoded it | Muru |
 | `body` | the edge having the response head | the edge having read the last of the response body from the worker | the application, and the client |
@@ -267,9 +269,11 @@ routing tables, has none. A request that fails before any response
 head, as one whose application raises an exception, has `edge` only. A
 WebSocket's handshake is timed until the application accepts it, and
 has no `body`. A request [handed](handoff.md) between WSGI and ASGI is
-one request: `pickup`, `gil`, `prepare` and `loop` are those of the
-interface it started on, and `handler` runs until the response head,
-whichever side produced it.
+one request: `pickup`, `gil` and `prepare` are those of the interface
+it started on, and `handler` runs until the response head, whichever
+side produced it. A request handed to ASGI waits for the event loop
+from the handoff, which is its `loop` phase, and `handler` is the view
+before that wait and the ASGI application after it.
 
 The edge and the worker time `transit` and `return` between them, each
 reading the machine's monotonic clock. Where the two cannot be
@@ -429,10 +433,13 @@ to the edge, where it is the `queue` phase, shared across the workers
 and what the [autoscaler](scaling.md) reads; more processes shorten it.
 
 Connections are opened when a worker starts, and after that when more
-requests are in a worker at once than it has had before. The rate at
-which they are opened is `rate(muru_link_connects_total[5m])`, which
-is near zero under a steady load, and rises after a deployment, when
-workers are replaced, and when a burst arrives after a quiet time. An
+requests are in a worker at once than it has connections for. The edge
+keeps a connection for the next request, and closes one that has been
+idle for a minute, keeping four idle to each worker, so the connections
+and open files of a burst are given back when it has passed. The rate
+at which connections are opened is `rate(muru_link_connects_total[5m])`,
+which is near zero under a steady load, and rises after a deployment,
+when workers are replaced, and when a burst arrives after a quiet time. An
 `outcome` of `timeout` is a worker that took the connection and did
 not answer for 5 seconds, or for what was left of the queue timeout of
 the request that opened it, which is a worker that is stopped or has
@@ -470,15 +477,28 @@ More workers under the same quota use it up sooner.
 
 CPU is a poor signal to scale a Python web application on: one whose
 threads all wait on its database uses little CPU while requests queue.
-How many slots are busy, and how long requests wait for one, say more:
+How full the workers are, and how long requests wait, say more:
 
-- `muru_capacity_utilisation` is the share of a group's slots in use,
-  averaged over the last 30 seconds, from 0 to 1. A sustained value near
-  1 means requests are starting to queue. For a group whose workers have
-  threads and an event loop it is the busier side's share.
-- The `queue` phase of `muru_request_duration_seconds` is how long
-  requests waited for a slot:
-  `histogram_quantile(0.95, sum by (le) (rate(muru_request_duration_seconds_bucket{phase="queue"}[2m])))`.
+- `muru_capacity_utilization` is the share of a group in use, averaged
+  over the last 30 seconds. A sustained value near 1 means requests are
+  starting to wait.
+
+  - For workers with threads, it is the share of their slots that are
+    busy.
+  - For workers with an event loop, it is the share of their slots taken,
+    open WebSockets and event streams among them, or the share of a core
+    each worker uses, whichever is larger. A loop that computes without
+    pause is full with few of its slots taken.
+  - For workers with both, it is the larger of the two.
+
+  It is what Muru's own [target mode](scaling.md#scaling-an-asgi-group)
+  scales on.
+
+- The `queue` phase of `muru_request_phase_seconds` is how long requests
+  waited at the edge for a slot, and its `loop` phase how long they waited
+  for their worker's event loop. An ASGI application's requests wait in the
+  second. The 95th percentile of each is
+  `histogram_quantile(0.95, sum by (le, phase) (rate(muru_request_phase_seconds_bucket{phase=~"queue|loop"}[2m])))`.
 
 A Kubernetes HorizontalPodAutoscaler reads the first as a pods metric
 through the Prometheus adapter, with a target average such as `0.7`; a

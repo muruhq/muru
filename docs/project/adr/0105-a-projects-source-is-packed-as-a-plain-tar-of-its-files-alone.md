@@ -20,7 +20,7 @@ of it? Section 8.8, issue 1147.
 ## Decision drivers
 
 - The same tree must give the same bytes, on any machine, so that the
-  archive's digest names the source and a repeated upload is recognised.
+  archive's digest names the source and a repeated upload is recognized.
 
 - Uncommitted work must be packable, and a project need not be a git
   checkout.

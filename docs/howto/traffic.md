@@ -77,7 +77,7 @@ sticky_grace = "10m"
 ```
 
 With `sticky = true` the edge sets a `muru_release` cookie naming the
-release a client was given, and honours it on later requests as long as
+release a client was given, and honors it on later requests as long as
 that release serves the route: it is the serving release, or one the
 policy names in `split` or `classes`. The cookie is ignored once the
 release stops, and a cookie naming anything else is ignored too, a
@@ -153,7 +153,7 @@ is first recorded, and keeps it for as long as the release exists,
 across restarts and applies. Knowing the release's ID is not enough to
 see it: `Muru-Preview: r2` previews nothing.
 
-A preview that is not honoured, because the secret is wrong or missing
+A preview that is not honored, because the secret is wrong or missing
 or the route has no such release, is answered in one way whatever was
 wrong with it: the request is routed as usual, the response carries the
 header `muru-preview: ignored`, and a `muru_preview` cookie that is no

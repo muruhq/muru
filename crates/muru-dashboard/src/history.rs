@@ -72,7 +72,7 @@ pub struct Point {
     pub gc_pause_p95_ms: f64,
     /// The busiest group's share of slots in use, 0 to 1, at the end of
     /// the period.
-    pub utilisation: f64,
+    pub utilization: f64,
     /// 95th percentile of how late the edge's heartbeat woke,
     /// milliseconds.
     pub edge_lag_p95_ms: f64,
@@ -98,7 +98,7 @@ impl Point {
     /// always had, and after them (issue 1296) the mean total time, the
     /// mean time in each of `PHASES`, the p95 of the GIL wait, of the
     /// event loop wait and of the collector's pauses per request, the
-    /// utilisation, the edge's loop lag p95 and its CPU share. Times are
+    /// utilization, the edge's loop lag p95 and its CPU share. Times are
     /// milliseconds, the new ones to the microsecond.
     pub fn to_json(&self) -> serde_json::Value {
         let mut values = vec![
@@ -118,7 +118,7 @@ impl Point {
                 self.gil_wait_p95_ms,
                 self.loop_held_p95_ms,
                 self.gc_pause_p95_ms,
-                self.utilisation,
+                self.utilization,
                 self.edge_lag_p95_ms,
                 self.edge_cpu,
             ]
@@ -167,7 +167,7 @@ pub struct Reading {
     /// Likewise the collector's pauses while they were in flight.
     pub gc_pause_buckets: Vec<(f64, f64)>,
     /// The busiest group's share of slots in use now, 0 to 1.
-    pub utilisation: f64,
+    pub utilization: f64,
     /// The cumulative buckets of how late the edge's heartbeat woke.
     pub edge_lag_buckets: Vec<(f64, f64)>,
     /// CPU seconds the process the edge runs in has used, in all.
@@ -238,7 +238,7 @@ impl Sampler {
             gil_wait_p95_ms: p95_ms(&reading.gil_wait_buckets, &previous.gil_wait_buckets),
             loop_held_p95_ms: p95_ms(&reading.loop_held_buckets, &previous.loop_held_buckets),
             gc_pause_p95_ms: p95_ms(&reading.gc_pause_buckets, &previous.gc_pause_buckets),
-            utilisation: reading.utilisation,
+            utilization: reading.utilization,
             edge_lag_p95_ms: p95_ms(&reading.edge_lag_buckets, &previous.edge_lag_buckets),
             edge_cpu: (reading.edge_cpu_seconds - previous.edge_cpu_seconds).max(0.0) / elapsed,
         })
@@ -479,7 +479,7 @@ fn fold(points: &[Point]) -> Option<Point> {
         gil_wait_p95_ms: worst(&|p| p.gil_wait_p95_ms),
         loop_held_p95_ms: worst(&|p| p.loop_held_p95_ms),
         gc_pause_p95_ms: worst(&|p| p.gc_pause_p95_ms),
-        utilisation: points.iter().map(|p| p.utilisation).sum::<f64>() / count,
+        utilization: points.iter().map(|p| p.utilization).sum::<f64>() / count,
         edge_lag_p95_ms: worst(&|p| p.edge_lag_p95_ms),
         edge_cpu: points.iter().map(|p| p.edge_cpu).sum::<f64>() / count,
     })
@@ -523,7 +523,7 @@ mod tests {
         after.phase_sums[phase("queue")] = 0.01;
         after.phase_sums[phase("edge")] = 0.0004;
         after.gil_wait_buckets = vec![(0.001, 4.0), (0.01, 24.0), (f64::INFINITY, 24.0)];
-        after.utilisation = 0.75;
+        after.utilization = 0.75;
         after.edge_cpu_seconds = 3.5;
 
         let mut sampler = Sampler::default();
@@ -547,7 +547,7 @@ mod tests {
             point.gil_wait_p95_ms
         );
         assert_eq!(point.loop_held_p95_ms, 0.0);
-        assert_eq!(point.utilisation, 0.75);
+        assert_eq!(point.utilization, 0.75);
         assert!(near(point.edge_cpu, 0.25), "{}", point.edge_cpu);
 
         // The last minute's breakdown weighs each second by its
@@ -583,7 +583,7 @@ mod tests {
             workers: 4,
             websockets: 1,
             total_ms: 4.25,
-            utilisation: 0.5,
+            utilization: 0.5,
             ..Point::default()
         };
         point.phases_ms[0] = 0.0114;

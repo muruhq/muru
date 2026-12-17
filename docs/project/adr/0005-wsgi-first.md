@@ -13,7 +13,7 @@ and 14.5).
 
 ## Decision drivers
 
-- Validate the worker protocol, fork model and GIL behaviour with the
+- Validate the worker protocol, fork model and GIL behavior with the
   simplest bridge first.
 
 - Free-threaded Python support is designed in from the start, and the WSGI

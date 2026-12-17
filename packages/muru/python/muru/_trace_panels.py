@@ -5,7 +5,7 @@ wrapture records in a worker and turns each request's tree into panels of
 the request's record (``muru.panels``), drawn by the toolbar after the built-in
 panels:
 
-- **Trace:** the request's tree as spans on the record's clock, coloured
+- **Trace:** the request's tree as spans on the record's clock, colored
   by wrapture's category. A request reads as its method and path, and a
   query as its statement where the instrumentation records one. A span
   is marked failed when an exception escaped its operation or was noted
@@ -13,7 +13,7 @@ panels:
 
 - **SQL:** the queries, from events whose category is ``database`` other
   than a connection's open, commit or rollback, in two tables: grouped by
-  normalised statement, the most run first, so an N+1 pattern shows as
+  normalized statement, the most run first, so an N+1 pattern shows as
   one statement run many times; and each query in order.
 
 - **Outbound:** the calls to other services, from events whose category
@@ -189,7 +189,7 @@ def _add(root: _Node, handles: _Handles) -> None:
     grouped: dict[str, list[float]] = {}
 
     for _, took, statement in queries:
-        grouped.setdefault(_normalised(statement), []).append(took)
+        grouped.setdefault(_normalized(statement), []).append(took)
 
     by_statement = handles.sql.table("By statement")
 
@@ -394,7 +394,7 @@ def _cut(text: str) -> str:
     return text if len(text) <= NAME_LIMIT else f"{text[: NAME_LIMIT - 1]}…"
 
 
-# Literals in a statement, which normalising replaces with a placeholder:
+# Literals in a statement, which normalizing replaces with a placeholder:
 # quoted strings, numbers, and the lists an IN takes.
 
 _STRING = re.compile(r"'(?:[^']|'')*'")
@@ -403,7 +403,7 @@ _LIST = re.compile(r"\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)", re.IGNORECASE)
 _SPACE = re.compile(r"\s+")
 
 
-def _normalised(statement: str) -> str:
+def _normalized(statement: str) -> str:
     """Return a statement with its literals as placeholders and its spacing collapsed.
 
     So queries that differ only in the values they were written with group

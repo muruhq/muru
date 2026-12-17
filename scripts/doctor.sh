@@ -104,6 +104,24 @@ if command -v uv >/dev/null 2>&1; then
     done
 fi
 
+# The development virtualenv's interpreter against the newest patch release
+# of it that uv can install, which is what CI's runners have (issue 1349).
+# The releases uv knows are a list inside uv, so an old uv knows old ones.
+if command -v uv >/dev/null 2>&1 && [ -x .venv/bin/python ]; then
+    have=$(.venv/bin/python -c 'import platform; print(platform.python_version())' 2>/dev/null)
+    minor=${have%.*}
+    newest=$(uv python list "$minor" 2>/dev/null |
+        sed -n 's/^cpython-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*/\1/p' |
+        sort -t. -k3,3n | tail -n 1)
+
+    if [ -n "$have" ] && [ -n "$newest" ] && [ "$have" != "$newest" ]; then
+        emit venv warn false "python $have" "uv python install --upgrade $minor" \
+            "uv has $newest: uv python install --upgrade $minor, rm -rf .venv, uv sync, just dev"
+    else
+        emit venv found false "python ${have:-unknown}" "" ""
+    fi
+fi
+
 # Descriptor limit: macOS often defaults to 256, which is too low for many connections.
 nofile=$(ulimit -n 2>/dev/null || echo unknown)
 if [ "$nofile" != unknown ] && [ "$nofile" != unlimited ] && [ "$nofile" -lt 4096 ]; then

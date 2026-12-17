@@ -91,3 +91,46 @@ Each listener's open connections and what it refused are served on
 `muru_connections_refused_total` by reason: `client_limit`, `overloaded`
 (answered `503`) and `paused` (closed beyond the reserve); the
 [metrics guide](metrics.md) lists them.
+
+## The backlog
+
+Connections that arrive faster than the edge accepts them wait in the
+listener's backlog. Muru asks the system for the longest backlog it
+allows, on TCP and Unix socket listeners alike: `net.core.somaxconn` on
+Linux, which is 4096 unless it has been set.
+
+## Open files
+
+Every open connection takes an open file in the edge, and a request
+being served takes a second one there, for the edge's connection to the
+worker, and one in the worker. The limit the system puts on a process's
+open files therefore bounds the connections Muru can hold, and a login
+shell or a container often gives a soft limit of only 1024.
+
+`muructl daemon run`, `muructl serve` and `muructl run` raise their soft
+limit on open files to the hard limit when they start, to at most
+1,048,576, and say so in their log when that changed it:
+
+```text
+muru: the limit on open files was raised from 1024 to 1048576
+```
+
+The edge, the workers, services and everything else Muru starts take the
+raised limit. Where the hard limit is itself too low, raise it where the
+process is started: `LimitNOFILE=` in a systemd unit, which the packaged
+[units](systemd.md) set to 1048576, `--ulimit nofile=` for a container,
+or `ulimit -Hn` in a shell.
+
+When a process does reach its limit, a listener cannot accept new
+connections until some are closed. The edge logs a warning, at most
+every 10 seconds for a listener, and goes on serving the connections it
+holds:
+
+```text
+muru: warning: a connection to 0.0.0.0:8080 could not be accepted: Too many open files (os error 24); accepting goes on after a pause
+```
+
+`muru_accept_failures_total` counts the connections a listener could not
+accept, by listener and by reason: `resources` when the process or the
+system was out of open files, socket buffers or memory, and `connection`
+when the client had gone before it was accepted.

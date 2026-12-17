@@ -97,7 +97,7 @@ tracing_middleware = true
 ```
 
 `tracing_middleware = true` in `[tool.muru]` wraps the entrypoint, and in a
-mount's table wraps that mount. The request event is labelled with the
+mount's table wraps that mount. The request event is labeled with the
 entry point as the table names it, `feed.asgi:app` here. Where a framework's
 instrumentation records the request too, the middleware's boundary is the
 outer one and records it, and the framework's passes through, so a
@@ -110,7 +110,7 @@ to each developer.
 
 With tracing on, each call to a [gRPC](grpc.md) entry point or mount is
 recorded as the root of its tree, with no `tracing_middleware` needed. The
-event is a `server` block labelled with the method's path,
+event is a `server` block labeled with the method's path,
 `package.Service/Method`, with the keys wrapture's gRPC server
 instrumentation records: `system` (`grpc`), `service`, `operation`,
 `client`, and `code`, the status the call ended with. A `traceparent` in

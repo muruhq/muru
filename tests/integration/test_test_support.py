@@ -14,7 +14,7 @@ from support import instances
 from support import server as support
 
 
-def test_a_labelled_leftover_is_found_and_stopped() -> None:
+def test_a_labeled_leftover_is_found_and_stopped() -> None:
     # A process carrying the ID of an instance that is gone and a label of
     # its own stands for what a failed test leaves behind.
 
@@ -53,7 +53,7 @@ def test_an_entry_left_by_a_killed_run_is_found_and_removed() -> None:
     )
 
     try:
-        made = instances.labelled_ids(label)
+        made = instances.labeled_ids(label)
         assert len(made) == 1, made
 
         run.process.send_signal(signal.SIGKILL)
@@ -66,7 +66,7 @@ def test_an_entry_left_by_a_killed_run_is_found_and_removed() -> None:
         assert "(stale, pid " in instances.describe(rows, orphans)
 
         instances.end(rows, label)
-        assert instances.labelled_ids(label) == set()
+        assert instances.labeled_ids(label) == set()
         assert instances.leftovers(label, made, allow_detached=False) == ([], [])
     finally:
         run.stop()

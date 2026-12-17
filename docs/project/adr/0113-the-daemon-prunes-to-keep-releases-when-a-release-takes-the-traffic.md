@@ -69,7 +69,7 @@ set a number has already said how much history to keep.
 ### Consequences
 
 - Good: a node or a project states the number once, and every way a
-  release comes to serve honours it.
+  release comes to serve honors it.
 
 - Good: the rules and the events of a prune are the same by hand and
   by policy.

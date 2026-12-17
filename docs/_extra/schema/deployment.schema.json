@@ -377,7 +377,7 @@
     },
     "Build": {
       "additionalProperties": false,
-      "description": "The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavour, which development ignores.",
+      "description": "The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavor, which development ignores.",
       "properties": {
         "compile_bytecode": {
           "default": true,
@@ -1650,7 +1650,7 @@
           "type": "string"
         },
         "sendfile_header": {
-          "description": "A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
+          "description": "A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
           "type": "string",
           "x-default": "the release's"
         },
@@ -2260,7 +2260,7 @@
           "description": "How the default group is scaled; static when absent."
         },
         "sendfile_header": {
-          "description": "A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one.",
+          "description": "A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one.",
           "type": "string"
         },
         "sendfile_roots": {
@@ -2683,7 +2683,7 @@
         },
         "auth": {
           "$ref": "#/$defs/Auth",
-          "description": "An authorisation decision the edge asks an application for before it serves the route."
+          "description": "An authorization decision the edge asks an application for before it serves the route."
         },
         "cache": {
           "$ref": "#/$defs/CacheTable",
@@ -3017,10 +3017,6 @@
           "default": "static",
           "description": "How the group is scaled."
         },
-        "queue_wait_p95": {
-          "description": "Target mode: scale out while the p95 queue wait is over this, for example 100ms; off when absent.",
-          "type": "string"
-        },
         "reap_interval": {
           "default": "60s",
           "description": "At most one worker reaped per this interval.",
@@ -3038,9 +3034,13 @@
         },
         "slot_utilization": {
           "default": 0.7,
-          "description": "Target mode: the share of slots to keep busy, between 0 and 1.",
+          "description": "Target mode: the share of slots to keep busy, between 0 and 1. For a group with an event loop, also the share of a core each worker is to use.",
           "format": "double",
           "type": "number"
+        },
+        "wait_p95": {
+          "description": "Spare and target modes: scale out while the p95 of the requests' waits is over this, for example 100ms, and do not scale in. The waits are those in the edge's queue for a worker, and those for a worker's event loop. Off when absent.",
+          "type": "string"
         }
       },
       "type": "object"
@@ -3669,7 +3669,7 @@
           "type": "string"
         },
         "sendfile_header": {
-          "description": "A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
+          "description": "A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
           "type": "string"
         },
         "sendfile_roots": {
@@ -3685,7 +3685,7 @@
         },
         "trust_muru_headers": {
           "default": false,
-          "description": "Honour X-Muru-Redirect from the upstream, as from an application: its X-Muru-* response headers are otherwise removed.",
+          "description": "Honor X-Muru-Redirect from the upstream, as from an application: its X-Muru-* response headers are otherwise removed.",
           "type": "boolean"
         }
       },

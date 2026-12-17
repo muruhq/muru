@@ -5,7 +5,7 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
@@ -21,7 +21,7 @@ Two distributions are published to PyPI from one tag, with the same version numb
 | Standalone binaries (GitHub Releases, later) | muructl tarballs per platform, SHA-256 checksums, SBOM (CycloneDX) | Linux and macOS |
 | Documentation | Built by Read the Docs for each tag |  |
 
-The source repository is github.com/muruhq/muru, and any image Muru publishes goes to the GitHub Container Registry under the same organisation (registry paths are lowercase). None is published now: an image gets muructl from the wheels with uv tool install, and there are no base images, no muructl image and no bundle of runtime libraries (ADR 0046). The PyPI names muru and muructl are registered, with the 0.1.0 pre-releases. The runtime library has no Python dependencies, which is what allows the daemon to install it by unpacking a wheel (section 8.3).
+The source repository is github.com/muruhq/muru, and any image Muru publishes goes to the GitHub Container Registry under the same organization (registry paths are lowercase). None is published now: an image gets muructl from the wheels with uv tool install, and there are no base images, no muructl image and no bundle of runtime libraries (ADR 0046). The PyPI names muru and muructl are registered, with the 0.1.0 pre-releases. The runtime library has no Python dependencies, which is what allows the daemon to install it by unpacking a wheel (section 8.3).
 
 ## 17.2 Versioning
 

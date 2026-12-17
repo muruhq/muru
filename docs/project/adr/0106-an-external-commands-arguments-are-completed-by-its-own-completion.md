@@ -49,7 +49,7 @@ the shell has registered for that executable; with none, the shell
 completes file names.
 
 A protocol was rejected for now because it is a contract every tool
-would have to honour for muructl alone, in each shell's terms or in a
+would have to honor for muructl alone, in each shell's terms or in a
 form muructl would have to translate, and it would be run on each press
 of the tab key. A tool that already ships completion for its own
 executable, as most generators of command line parsers make easy, gets

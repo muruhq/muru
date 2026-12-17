@@ -77,10 +77,10 @@ async fn connect_unix(socket: &Path) -> anyhow::Result<AdminClient<Channel>> {
     // opens the Unix socket whatever it says.
 
     let endpoint = tonic::transport::Endpoint::try_from("http://muru.invalid")?;
-    let dialled = socket.clone();
+    let dialed = socket.clone();
     let channel = endpoint
         .connect_with_connector(tower::service_fn(move |_: Uri| {
-            let socket = dialled.clone();
+            let socket = dialed.clone();
             async move {
                 let stream = tokio::net::UnixStream::connect(socket).await?;
                 Ok::<_, std::io::Error>(TokioIo::new(stream))

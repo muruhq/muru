@@ -414,7 +414,7 @@ that keep loading code, can be graphed and alerted on. The
 
 ### What it costs
 
-Recording costs the load time, and analysing the report when the load is
+Recording costs the load time, and analyzing the report when the load is
 done costs more. Measured on Python 3.15 on macOS, the median of 21 fresh
 processes loading Django with its admin and contrib applications and
 FastAPI, 801 modules and 4,061 import calls recorded: the load took 152

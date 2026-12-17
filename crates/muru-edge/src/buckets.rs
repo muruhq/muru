@@ -282,7 +282,7 @@ fn alive(pid: u32) -> bool {
     };
 
     // SAFETY: signal 0 sends nothing; it only asks whether the process
-    // exists and may be signalled.
+    // exists and may be signaled.
 
     let answered = unsafe { libc::kill(pid, 0) };
     answered == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_neighbourhood_gives_up_its_least_recent_bucket() {
+    fn a_full_neighborhood_gives_up_its_least_recent_bucket() {
         let directory = tempfile::tempdir().unwrap();
         let table = Table::open(&directory.path().join("buckets")).unwrap();
         let take = |_: f64| true;

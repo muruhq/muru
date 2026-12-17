@@ -44,7 +44,7 @@ and who turns it into HTML (sections 10.7 and 11.7).
   with another mechanism for panels added later.
 
 - Panels as data in the record, drawn by the edge from minijinja
-  templates whose output is sanitised, the built-in panels the same way,
+  templates whose output is sanitized, the built-in panels the same way,
   with no panel JavaScript.
 
 ## Decision outcome
@@ -63,7 +63,7 @@ record small.
   built-in panels (Timing, Where, Response and Connection first) are
   templates embedded in the binary.
 
-- **The output is sanitised,** the built-in panels' included, with
+- **The output is sanitized,** the built-in panels' included, with
   ammonia and an allowlist: text, tables, lists, `code`, `pre`,
   `details`, `summary`, `meter`, `progress`, `time` and `abbr`; the
   `class` attribute, with `title`, `datetime`, `value`, `min` and `max`
@@ -83,7 +83,7 @@ record small.
 - Good: a panel added later is a template and data, and is drawn in
   the toolbar and on the dashboard with nothing more.
 
-- Good: the sanitiser is exercised by Muru's own panels before anyone
+- Good: the sanitizer is exercised by Muru's own panels before anyone
   else depends on its allowlist.
 
 - Good: the record holds data alone, bounded by the recorder, and
@@ -101,7 +101,7 @@ record small.
 Issue 737 added two kinds of span to the panel data, keeping the
 decision: an event, a moment given by `at_ms` rather than a start and a
 duration, and a period made of `segments`, each with a start, a
-duration, a label and a detail. The sanitiser's allowlist gained
+duration, a label and a detail. The sanitizer's allowlist gained
 `data-tip` and `tabindex` on `span` and `aria-label` on `td`, so a span's
 tooltip text travels as data, and the toolbar's script, and a script of
 the dashboard's request page, show it in one floating element; panels

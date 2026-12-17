@@ -330,8 +330,25 @@ pub async fn listen(address: SocketAddr, health: Arc<Health>) -> anyhow::Result<
     let bound = listener.local_addr()?;
 
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(connection(TokioIo::new(stream), Arc::clone(&health)));
+        let mut failures = muru_common::accept::Failures::new();
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    tokio::spawn(connection(TokioIo::new(stream), Arc::clone(&health)));
+                }
+                Err(error) => {
+                    let failed = muru_controller::listen::accept_failed(
+                        "the admin port",
+                        error,
+                        &mut failures,
+                    );
+
+                    if failed.await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     });
 
@@ -349,8 +366,25 @@ pub fn listen_unix(path: &Path, health: Arc<Health>) -> anyhow::Result<()> {
     crate::serve::group_writable(path, 0o770);
 
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(connection(TokioIo::new(stream), Arc::clone(&health)));
+        let mut failures = muru_common::accept::Failures::new();
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    tokio::spawn(connection(TokioIo::new(stream), Arc::clone(&health)));
+                }
+                Err(error) => {
+                    let failed = muru_controller::listen::accept_failed(
+                        "the probe socket",
+                        error,
+                        &mut failures,
+                    );
+
+                    if failed.await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     });
 

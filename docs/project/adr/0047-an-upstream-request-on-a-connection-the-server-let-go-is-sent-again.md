@@ -25,14 +25,14 @@ whether the same rule holds for upstreams.
 
 ## Decision drivers
 
-- A server letting a kept connection go is ordinary HTTP/1.1 behaviour,
+- A server letting a kept connection go is ordinary HTTP/1.1 behavior,
   not a fault, and a client cannot see it coming: RFC 9112 section 9.3.1
   lets a client retry an idempotent request when the connection closes
   before any response, and RFC 9110 section 9.2.2 forbids it only for
   non-idempotent methods. nginx retries in this case by default.
 
 - The failure is frequent with common servers and cannot be configured
-  away on the edge's side: honouring the server's `Keep-Alive: timeout`
+  away on the edge's side: honoring the server's `Keep-Alive: timeout`
   removes the timeout case only.
 
 - ADR 0032's other driver, a request that crashes a worker crashing the
@@ -50,7 +50,7 @@ whether the same rule holds for upstreams.
 
 - The same, only when an upstream or profile turns it on.
 
-- Never send it again; honour `Keep-Alive: timeout` only.
+- Never send it again; honor `Keep-Alive: timeout` only.
 
 ## Decision outcome
 

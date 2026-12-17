@@ -271,7 +271,7 @@ pub async fn rebuild(
     Ok(false)
 }
 
-/// Build the project's environment in the development flavour, with
+/// Build the project's environment in the development flavor, with
 /// the developer's own uv, streaming uv's lines to the terminal. Without
 /// uv nothing is built and the message says what to install.
 async fn build_environment(
@@ -363,11 +363,11 @@ pub struct BuildArgs {
     #[arg(long, value_name = "PATH or VERSION")]
     python: Option<String>,
 
-    /// An extra to install, deployment flavour; repeatable.
+    /// An extra to install, deployment flavor; repeatable.
     #[arg(long, value_name = "NAME")]
     extra: Vec<String>,
 
-    /// A dependency group to install, deployment flavour; repeatable.
+    /// A dependency group to install, deployment flavor; repeatable.
     #[arg(long, value_name = "NAME")]
     group: Vec<String>,
 

@@ -3,7 +3,7 @@
 //! conditional requests, single ranges, precompressed variants next to
 //! the file, index files for directories, a redirect to the slash form of
 //! a directory, cache headers, and a fallback file for single-page
-//! applications. Hidden files are never served, paths are normalised and
+//! applications. Hidden files are never served, paths are normalized and
 //! checked against the name on disk, and every file is opened beneath its
 //! directory's held descriptor (`muru_common::beneath`), so a symbolic link
 //! is followed only where it stays inside and nothing is opened again by
@@ -50,7 +50,7 @@ pub struct StaticRoute {
     /// redirected to the slash form.
     pub redirect_slash: bool,
     /// Whether a path may differ from the file's name on disk in case
-    /// and Unicode normalisation.
+    /// and Unicode normalization.
     pub case_insensitive: bool,
 }
 
@@ -356,7 +356,7 @@ fn locate(candidate: &Path, roots: &[Arc<Root>]) -> Result<Found, Located> {
 
 /// Section 4.9: serve the file an application's X-Muru-Sendfile header
 /// names, with the status and headers of the application's response
-/// around it. A 200 gets the static behaviour of conditional and range
+/// around it. A 200 gets the static behavior of conditional and range
 /// requests; any other status sends the whole file as it is. `strip`
 /// names the hint headers, which never reach the client.
 pub async fn serve_hint(
@@ -480,7 +480,7 @@ pub(crate) fn missing() -> crate::errors::Problem {
 }
 
 /// The path's components below the route, percent-decoded and
-/// normalised, or none when it tries to climb out or names a hidden
+/// normalized, or none when it tries to climb out or names a hidden
 /// file.
 fn request_components(within: &str) -> Option<Vec<String>> {
     let decoded = percent_encoding::percent_decode_str(within)
@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_normalised_and_hidden_or_climbing_ones_refused() {
+    fn paths_are_normalized_and_hidden_or_climbing_ones_refused() {
         assert_eq!(
             request_components("a/b/c.txt").unwrap(),
             vec!["a", "b", "c.txt"]

@@ -77,12 +77,12 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
     line = deploy_server(daemon, "legacy", "--readiness", "/healthz")
     assert line == "muru: release legacy@r1 is ready and serving"
 
-    # The request reaches the server re-serialised, with the forwarding
+    # The request reaches the server re-serialized, with the forwarding
     # headers of section 4.13, in the directory and environment given.
 
-    seen = report(daemon, "/catalogue?page=2")
+    seen = report(daemon, "/catalog?page=2")
     assert seen["server"] == "legacy"
-    assert seen["path"] == "/catalogue?page=2"
+    assert seen["path"] == "/catalog?page=2"
     assert seen["headers"]["x-forwarded-for"] == "127.0.0.1"
     assert seen["headers"]["x-forwarded-proto"] == "http"
     assert "x-request-id" in seen["headers"]
@@ -114,17 +114,17 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
         daemon.muructl("metrics").stdout,
     )
 
-    # The server's X-Muru-Redirect is honoured, as an application's is.
+    # The server's X-Muru-Redirect is honored, as an application's is.
 
     assert report(daemon, "/redirect")["path"] == "/info"
 
     # The access log names the release and its instance.
 
-    wait_for(lambda: "/catalogue" in daemon.muructl("logs", "--access").stdout)
+    wait_for(lambda: "/catalog" in daemon.muructl("logs", "--access").stdout)
     record = next(
         json.loads(line)
         for line in daemon.muructl("logs", "--access", "--json").stdout.splitlines()
-        if '"/catalogue?page=2"' in line
+        if '"/catalog?page=2"' in line
     )
     assert (record["release"], record["group"]) == ("r1", "http")
     assert record["mount"].startswith("unix:")
@@ -1252,7 +1252,7 @@ def test_a_recorded_pid_that_another_process_has_is_not_adopted(tmp_path: Path) 
             second = start_daemon(tmp_path, run_dir=first.run_dir, port=first.port)
 
         # The shutdown stops what the daemon runs, and the bystander was
-        # never signalled: it is still running.
+        # never signaled: it is still running.
 
         second.stop(shutdown=True)
 

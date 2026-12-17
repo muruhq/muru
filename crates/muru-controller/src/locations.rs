@@ -633,7 +633,7 @@ fn xdg(variable: &str, home: Option<&std::path::Path>, fallback: &str) -> PathBu
 }
 
 /// The configuration area of the mode: where the default daemon's file
-/// is, and the catalogue of named instances under `instances`.
+/// is, and the catalog of named instances under `instances`.
 pub fn config_area(mode: Mode, home: Option<&std::path::Path>) -> PathBuf {
     default_config(mode, home)
         .parent()

@@ -9,7 +9,9 @@ release is declared.
 
 from __future__ import annotations
 
+import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -172,6 +174,207 @@ min_lifetime = '1s'
     assert "muru_worker_cpu_seconds_total" in metrics
 
 
+LOOPS = """
+import asyncio
+import time
+
+
+async def application(scope, receive, send):
+    if scope["type"] != "http":
+        return
+
+    kind = b"text/event-stream" if scope["path"] == "/events" else b"text/plain"
+    headers = [(b"content-type", kind)]
+    await send({"type": "http.response.start", "status": 200, "headers": headers})
+
+    if scope["path"] == "/events":
+        await send({"type": "http.response.body", "body": b": open\\n\\n", "more_body": True})
+
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+        return
+
+    if scope["path"] == "/spin":
+        until = time.monotonic() + 0.2
+
+        while time.monotonic() < until:
+            pass
+    else:
+        await asyncio.sleep(0.3)
+
+    await send({"type": "http.response.body", "body": b"done\\n"})
+"""
+
+
+def test_an_event_loop_group_grows_for_requests_that_compute_and_not_for_idle_streams(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    # Issue 1364: an event loop offers 1000 slots, so neither the few
+    # that requests computing take nor the many that idle event streams
+    # take say how much of the loop is in use. The scaling policy is the
+    # one in MURU_TEST_LOOP_SCALING when that is set, for a run by hand.
+
+    scaling = os.environ.get(
+        "MURU_TEST_LOOP_SCALING", "mode = 'spare'\nmin_spare = 1\nmax_spare = 3"
+    )
+    source = tmp_path / "loops"
+    source.mkdir()
+    (source / "app.py").write_text(LOOPS)
+    (source / "pyproject.toml").write_text(
+        "[project]\nname = 'loops'\nversion = '1.0.0'\n\n"
+        "[tool.muru]\nentrypoint = 'app:application'\ninterface = 'asgi'\n"
+    )
+    config = tmp_path / "loops.toml"
+    config.write_text(
+        f"""[app.shop.release.r1]
+source = '{source}'
+python = '{sys.executable}'
+processes = 1
+
+[app.shop.release.r1.scaling]
+{scaling}
+min_workers = 1
+max_workers = 3
+scale_out_window = '1s'
+"""
+    )
+    assert daemon.muructl("apply", "-f", str(config)).returncode == 0
+    assert ready_workers(daemon) == 1
+
+    def shown() -> str:
+        return daemon.muructl("scale", "status", "shop").stdout
+
+    deadline = time.monotonic() + 20
+
+    while not re.search(r"workers: cpu \d+%", shown()) and time.monotonic() < deadline:
+        time.sleep(0.5)
+
+    assert re.search(r"workers: cpu \d+%", shown()), shown()
+
+    # Forty idle event streams, and a request in flight at every moment
+    # that awaits: the worker's loop does next to nothing, so the group
+    # keeps its one worker.
+
+    streams = []
+    stopping = threading.Event()
+
+    def one_at_a_time(path: str) -> None:
+        while not stopping.is_set():
+            try:
+                daemon.get(path)
+            except OSError:
+                time.sleep(0.1)
+
+    try:
+        for _ in range(40):
+            stream = socket.create_connection(("127.0.0.1", daemon.port), timeout=30)
+            stream.sendall(b"GET /events HTTP/1.1\r\nHost: shop\r\n\r\n")
+            assert b"text/event-stream" in stream.recv(4096)
+            streams.append(stream)
+
+        awaiting = threading.Thread(target=one_at_a_time, args=("/sleep",), daemon=True)
+        awaiting.start()
+        time.sleep(8)
+        metrics = daemon.muructl("metrics").stdout
+        held = 'muru_slots_held_open{app="shop",release="r1",group="default",side="loop"} 40'
+        assert held in metrics, metrics
+        assert ready_workers(daemon) == 1, shown()
+        assert not [line for line in event_lines(daemon) if "scale out" in line]
+
+        # Four clients whose requests each compute for 200 ms take four
+        # slots of the thousand and all of the loop: the group grows.
+
+        computing = [
+            threading.Thread(target=one_at_a_time, args=("/spin",), daemon=True) for _ in range(4)
+        ]
+
+        for thread in computing:
+            thread.start()
+
+        grown = wait_for_workers(daemon, lambda count: count >= 2)
+        assert grown >= 2, shown() + daemon.log()[-3000:]
+
+        # Issue 1381: an autoscaler outside Muru reads the same from the
+        # group's utilization, which counts the core as well as the slots:
+        # the 45 of them held are under a twentieth. Both are averaged over
+        # 30 seconds, and the group may grow on the first reading of the
+        # computing, so the average is given that long to catch up (issue
+        # 1387).
+
+        def utilization() -> str:
+            metrics = daemon.muructl("metrics").stdout
+            gauge = re.search(r"^muru_capacity_utilization\{.*\} (\S+)$", metrics, re.MULTILINE)
+            assert gauge is not None, metrics
+            return gauge[0]
+
+        deadline = time.monotonic() + 40
+        gauge = utilization()
+
+        while float(gauge.split()[-1]) <= 0.1 and time.monotonic() < deadline:
+            time.sleep(1)
+            gauge = utilization()
+
+        assert float(gauge.split()[-1]) > 0.1, gauge
+    finally:
+        stopping.set()
+
+        for stream in streams:
+            stream.close()
+
+
+def test_a_group_grows_before_idle_streams_take_every_slot(daemon: Daemon, tmp_path: Path) -> None:
+    # Issue 1384: open connections are not load, but a loop has only so
+    # many slots for them. The worker takes 20 requests, and 10 streams
+    # leave the group as it is.
+
+    source = tmp_path / "loops"
+    source.mkdir()
+    (source / "app.py").write_text(LOOPS)
+    (source / "pyproject.toml").write_text(
+        "[project]\nname = 'loops'\nversion = '1.0.0'\n\n"
+        "[tool.muru]\nentrypoint = 'app:application'\ninterface = 'asgi'\nconcurrency = 20\n"
+    )
+    config = tmp_path / "loops.toml"
+    config.write_text(
+        f"""[app.shop.release.r1]
+source = '{source}'
+python = '{sys.executable}'
+processes = 1
+
+[app.shop.release.r1.scaling]
+mode = 'spare'
+min_spare = 1
+max_spare = 3
+min_workers = 1
+max_workers = 3
+scale_out_window = '1s'
+"""
+    )
+    assert daemon.muructl("apply", "-f", str(config)).returncode == 0
+    assert ready_workers(daemon) == 1
+    streams = []
+
+    def hold(count: int) -> None:
+        while len(streams) < count:
+            stream = socket.create_connection(("127.0.0.1", daemon.port), timeout=30)
+            stream.sendall(b"GET /events HTTP/1.1\r\nHost: shop\r\n\r\n")
+            assert b"text/event-stream" in stream.recv(4096)
+            streams.append(stream)
+
+    try:
+        hold(10)
+        time.sleep(5)
+        assert ready_workers(daemon) == 1, "\n".join(event_lines(daemon))
+        hold(19)
+        assert wait_for_workers(daemon, lambda count: count >= 2) == 2
+        grown = [line for line in event_lines(daemon) if "scale out" in line]
+        assert "95% of the event loops' slots taken" in grown[0], grown
+    finally:
+        for stream in streams:
+            stream.close()
+
+
 def test_a_pin_overrides_the_autoscaler_and_survives_a_restart(tmp_path: Path) -> None:
     daemon = start_daemon(tmp_path)
 
@@ -268,12 +471,12 @@ def test_a_policy_is_validated_when_declared(daemon: Daemon, tmp_path: Path) -> 
 
     config = scaled_release(
         tmp_path,
-        "mode = 'target'\nmax_workers = 6\nslot_utilization = 0.8\nqueue_wait_p95 = '50ms'",
+        "mode = 'target'\nmax_workers = 6\nslot_utilization = 0.8\nwait_p95 = '50ms'",
     )
     assert daemon.muructl("apply", "-f", str(config)).returncode == 0
     exported = daemon.muructl("deployment", "export").stdout
     assert "[app.shop.release.r1.scaling]" in exported, exported
     assert 'mode = "target"' in exported and "slot_utilization = 0.8" in exported, exported
-    assert 'queue_wait_p95 = "50ms"' in exported, exported
+    assert 'wait_p95 = "50ms"' in exported, exported
     plan = daemon.muructl("apply", "-f", str(config), "--dry-run").stdout
     assert "no changes" in plan, plan

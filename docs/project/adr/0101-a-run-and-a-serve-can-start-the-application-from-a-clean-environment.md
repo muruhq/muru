@@ -49,7 +49,7 @@ does, and how does a project say what it lets through? Sections 8.7,
 ## Decision outcome
 
 Chosen option: a setting, off by default, with a list of what is let
-through, because it lets a project opt in to the daemon's behaviour
+through, because it lets a project opt in to the daemon's behavior
 without breaking a run that depends on the shell today, and the
 documentation can recommend it.
 

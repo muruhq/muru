@@ -1298,7 +1298,7 @@ async fn read_loop(args: RelayArgs, shared: Arc<Shared>) -> anyhow::Result<bool>
 /// instead, which in this mode it never does.
 ///
 /// The process is never reaped before its end is recorded, and never
-/// signalled once it has been reaped: until then its pid, which is also
+/// signaled once it has been reaped: until then its pid, which is also
 /// its group's id, is its own. SIGTERM sends it the stop signal and
 /// SIGUSR2 kills its group, every time either comes; SIGINT and SIGHUP
 /// are ignored, so the relay outlives whatever sent them to a group it
@@ -1880,7 +1880,26 @@ fn serve_control(
     let shared = Arc::clone(shared);
 
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
+        let mut failures = muru_common::accept::Failures::new();
+
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    let failed = crate::listen::accept_failed(
+                        "a relay's control socket",
+                        error,
+                        &mut failures,
+                    );
+
+                    if failed.await.is_err() {
+                        break;
+                    }
+
+                    continue;
+                }
+            };
+
             let status = shared.status.subscribe();
             let events = shared.events.subscribe();
             let reopens = shared.reopens.subscribe();

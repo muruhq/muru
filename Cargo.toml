@@ -19,7 +19,7 @@ default-members = [
 
 [workspace.package]
 # The only place the project version is stated. Change it with `just bump`.
-version = "0.1.0-alpha.47"
+version = "0.1.0-alpha.48"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -73,6 +73,7 @@ regex = "1"
 ring = "0.17"
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-io"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 schemars = "1.2"

@@ -3,17 +3,17 @@ status: superseded by ADR 0045
 date: 2026-10-23
 ---
 
-# ADR 0016: Apache-2.0 licence, GitHub repository and GitHub Container Registry
+# ADR 0016: Apache-2.0 license, GitHub repository and GitHub Container Registry
 
 ## Context and problem statement
 
-The project needs a licence, a home for the source and a registry for base
+The project needs a license, a home for the source and a registry for base
 images before the first public release (specification sections 17.1 and
 19.1).
 
 ## Decision drivers
 
-- A permissive licence with an explicit patent grant, familiar to companies
+- A permissive license with an explicit patent grant, familiar to companies
   deploying Python applications.
 
 - One account for source, issues, discussions, security advisories, CI and
@@ -25,7 +25,7 @@ images before the first public release (specification sections 17.1 and
 
 - Apache-2.0.
 
-- A separate organisation for the repository and images.
+- A separate organization for the repository and images.
 
 ## Decision outcome
 
@@ -36,10 +36,10 @@ before the first public announcement.
 
 ### Consequences
 
-- Good: a well understood licence; one place for everything the project
+- Good: a well understood license; one place for everything the project
   publishes; trusted publishing and signed images fit the platform.
 
-- Bad: moving to an organisation later would change image and documentation
+- Bad: moving to an organization later would change image and documentation
   URLs.
 
 ## More information
@@ -47,5 +47,5 @@ before the first public announcement.
 Specification sections 17.1, 18.4 and 19.1.
 
 Superseded by [ADR 0045](0045-repositories-and-images-under-the-muruhq-organisation.md),
-which moves the repository and images to the muruhq organisation. The
-licence decision stands.
+which moves the repository and images to the muruhq organization. The
+license decision stands.

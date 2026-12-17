@@ -106,7 +106,7 @@ pub struct Channel {
     resolver: Py<PyAny>,
     /// One permit per queued body chunk; `receive()` gives it back.
     permits: Arc<tokio::sync::Semaphore>,
-    /// Signalled once the response is over, so the link stops holding chunks.
+    /// Signaled once the response is over, so the link stops holding chunks.
     complete: tokio::sync::Notify,
     completed: AtomicBool,
     /// The client is waiting for 100 Continue until the application reads.
@@ -160,6 +160,15 @@ impl Channel {
     fn off_the_loop(&self) {
         if self.waiting.swap(false, Ordering::Relaxed) {
             crate::signals::LOOP_WAITING.started();
+        }
+    }
+
+    /// The request is about to be scheduled on the event loop: the
+    /// worker counts it as waiting for the loop until its task starts
+    /// (section 7.3).
+    pub(crate) fn on_the_loop(&self) {
+        if !self.waiting.swap(true, Ordering::Relaxed) {
+            crate::signals::LOOP_WAITING.scheduled();
         }
     }
 
@@ -1802,11 +1811,7 @@ pub fn start(
             timing.called();
         }
 
-        // Section 7.3: the worker counts it as waiting for the loop until
-        // its task starts.
-
-        channel.get().waiting.store(true, Ordering::Relaxed);
-        crate::signals::LOOP_WAITING.scheduled();
+        channel.get().on_the_loop();
 
         asgi.event_loop
             .bind(py)

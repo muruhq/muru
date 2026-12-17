@@ -71,7 +71,7 @@ def test_logs_commands_through_a_daemon_and_without_one(tmp_path: Path) -> None:
         )
 
         for _ in range(30):
-            assert daemon.get("/catalogue").status == 200
+            assert daemon.get("/catalog").status == 200
 
         # A log whose release no longer exists, with an archive, and a
         # file that is no log at all.
@@ -154,13 +154,13 @@ def test_logs_commands_through_a_daemon_and_without_one(tmp_path: Path) -> None:
         )
         assert answer["logs"][0]["kept"] == 0
         assert release_log.stat().st_size == 0
-        assert daemon.get("/catalogue").status == 200
+        assert daemon.get("/catalog").status == 200
         wait_for(lambda: release_log.stat().st_size > 0, "the host to write on")
 
         # logs rotate rotates through the daemon's policy, here zstd and
         # 14 archives by default: the edge moves to a fresh file.
 
-        assert daemon.get("/catalogue").status == 200
+        assert daemon.get("/catalog").status == 200
         wait_for(lambda: access.stat().st_size > 0, "a line in the access log")
         answer = json.loads(daemon.muructl("logs", "rotate", "--access", "--json").stdout)
         assert answer["logs"][0]["name"] == "access.log"

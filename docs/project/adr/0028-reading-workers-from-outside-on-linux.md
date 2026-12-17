@@ -90,7 +90,7 @@ thread serves and what the runtime's threads are called.
   runtime for its whole life, and the readers leave threads waiting there
   out.
 
-- Bad: a frame read from outside is labelled by the line it was running,
+- Bad: a frame read from outside is labeled by the line it was running,
   where the in-process profile labels a function by its first line, so a
   profile from outside splits a function by its lines.
 

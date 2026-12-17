@@ -16,7 +16,7 @@ issues and discussions, and this is how it is expected to go.
 - Accept decisions. Design choices are explained in the specification and the
   decision records. If you disagree, say why once, in the relevant issue.
 
-## Unacceptable behaviour
+## Unacceptable behavior
 
 Harassment, personal attacks, discriminatory language, publishing someone's
 private information, and sustained disruption of discussions are not

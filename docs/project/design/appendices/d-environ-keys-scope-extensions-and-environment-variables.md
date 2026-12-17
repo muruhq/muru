@@ -5,7 +5,7 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
@@ -17,7 +17,7 @@ specification is maintained.
 | CONTENT_TYPE, CONTENT_LENGTH | from headers; CONTENT_LENGTH also set for buffered chunked bodies |
 | SERVER_NAME, SERVER_PORT, SERVER_PROTOCOL | matched or canonical host name, resolved port, client protocol (HTTP/1.1, HTTP/2, HTTP/3) |
 | REMOTE_ADDR, REMOTE_PORT | resolved client; REMOTE_PORT only when known |
-| HTTP_* | request headers, after stripping and normalisation |
+| HTTP_* | request headers, after stripping and normalization |
 | HTTPS | on for https |
 | REQUEST_ID | the request id, also in the access log |
 | wsgi.version, wsgi.url_scheme, wsgi.input, wsgi.errors | as PEP 3333; wsgi.errors writes to the worker's stderr stream |
@@ -76,7 +76,7 @@ The interface, process count and thread count are not variables (issue 852). Int
 | MURU_UV | path to uv; a relative path is taken from the directory the command runs in, and a name with no directory in it is looked up on PATH |
 | MURU_LOG | muructl's own log filter (tracing syntax); `info,rmcp=warn` when unset |
 | MURU_NO_INIT | set to 1, muructl as a container's PID 1 runs the command itself instead of forking the built-in init (section 6.10), for images that bring tini or use `docker run --init` |
-| NO_COLOR | disable coloured output |
+| NO_COLOR | disable colored output |
 | MURU_STATE_DIR, MURU_RUN_DIR, MURU_LOG_DIR, MURU_CACHE_DIR | override file locations (section 13.8); MURU_STATE_DIR is also the user state location a development run keeps its places under. A relative value, of these and of MURU_DAEMON_CONFIG, is taken from the directory the command runs in, and muructl sets it back as the absolute path as it starts, so the processes it starts see that path |
 | MURU_SERVE_CONFIG, MURU_SERVE_* | the operator's serve file, which muructl serve, and a command run for the project that takes serve's way, read over the project's and over muru.serve.toml in the project directory settings (section 13.9, ADR 0108), and one variable per setting of serve's, the flag's name in upper snake case (sections 13.9 and 9.12); a command run for the project on its own reads the places and clean environment settings among them, with the serve table's, only when it takes serve's way (section 13.8, issue 1105). MURU_SERVE_PLACE_NAME binds the named place NAME (section 13.8), and MURU_SERVE_VAR_NAME sets the var NAME (sections 8.7.3 and 13.8), its value read as a declared var's is. MURU_SERVE_METADATA_COMMIT is the commit the image was built from, which `${app:revision}` stands for in the project's templates (section 8.7.5), under `--metadata commit=COMMIT`. MURU_SERVE_CLEAN_ENV, true or false, starts the application's processes from a clean environment, and MURU_SERVE_PASS_ENV, names and `PREFIX*` patterns separated by commas, says what is let through to it (section 8.7.4) |
 | MURU_COMMAND_AS | `run` or `serve`: the way a project's command run on its own takes, its places and clean environment settings `muructl run`'s or `muructl serve`'s, over what the environment's build record chooses, and under `--as` (sections 9.12 and 13.8, issue 1105) |

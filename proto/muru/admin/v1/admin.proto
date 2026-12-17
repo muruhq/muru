@@ -1110,7 +1110,7 @@ message DeployRequest {
   optional uint64 readiness_timeout_ms = 39; // how long the instances get to be ready; 60 s when absent
   string stop_signal = 40;                  // the signal that stops an instance gracefully; the profile's when empty
   repeated string sendfile_roots = 41;      // directories an X-Muru-Sendfile path must lie in; the table's when empty
-  optional string sendfile_header = 42;     // a second header honoured as X-Muru-Sendfile is; the table's when absent
+  optional string sendfile_header = 42;     // a second header honored as X-Muru-Sendfile is; the table's when absent
   bool override_freeze = 43;                // deploy although an overlay freezes the application's deploys
   optional bool reflection = 44;            // serve gRPC server reflection; the table's when absent
   optional uint64 loop_stall_timeout_ms = 45; // how long an ASGI worker's loop may stall before it is replaced

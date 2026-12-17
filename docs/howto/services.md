@@ -101,7 +101,7 @@ sent to the daemon's process group or terminal does not reach it.
 
 The program must stay in the foreground. One that puts itself in the
 background exits at once and leaves its real process behind, which is
-reported as a `service.daemonised` error: the processes it left are
+reported as a `service.daemonized` error: the processes it left are
 stopped and the service is `failed`. Most servers have an option for
 it, such as `--daemonize no` for Redis.
 
@@ -654,7 +654,7 @@ The subject of each event is the service's name.
 | `service.memory_stopped` | warning | an instance went over a memory limit, or held the most memory while the container was short, and is stopped |
 | `service.crash_looping` | error | the third quick exit in a row |
 | `service.gave_up` | error | `give_up_after` was reached, and the instance is `failed` |
-| `service.daemonised` | error | the program put itself in the background |
+| `service.daemonized` | error | the program put itself in the background |
 | `service.stopped` | info | an instance asked to stop has stopped |
 | `service.restart_stopped` | error | a restart one at a time ended early, an instance not having come back |
 | `service.killed` | warning | an instance did not stop within its timeout and was killed, or was killed with `--kill` |

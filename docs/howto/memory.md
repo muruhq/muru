@@ -102,5 +102,5 @@ most, a worker or an instance.
 
 Under the daemon each worker's last report is served on `/metrics`:
 `muru_worker_memory_bytes` by measure, `muru_worker_requests_total` and
-`muru_worker_requests_in_flight`, labelled with the application, release,
+`muru_worker_requests_in_flight`, labeled with the application, release,
 group and worker index; the [metrics guide](metrics.md) lists them.

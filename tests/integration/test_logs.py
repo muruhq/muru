@@ -100,14 +100,14 @@ def test_release_output_is_shown_and_followed(daemon: Daemon) -> None:
 
 def test_access_log_names_the_release(daemon: Daemon) -> None:
     daemon.deploy("shop", SHOP)
-    assert daemon.request("/catalogue?page=2").status == 200
-    wait_for(lambda: "/catalogue" in daemon.muructl("logs", "--access").stdout)
+    assert daemon.request("/catalog?page=2").status == 200
+    wait_for(lambda: "/catalog" in daemon.muructl("logs", "--access").stdout)
 
     records = [
         json.loads(line)
         for line in daemon.muructl("logs", "--access", "--json").stdout.splitlines()
     ]
-    record = next(record for record in records if record["target"] == "/catalogue?page=2")
+    record = next(record for record in records if record["target"] == "/catalog?page=2")
     assert (record["app"], record["release"], record["group"], record["mount"]) == (
         "shop",
         "r1",
@@ -118,7 +118,7 @@ def test_access_log_names_the_release(daemon: Daemon) -> None:
     assert record["worker"] in (0, 1)
 
     compact = daemon.muructl("logs", "--access", "--lines", "1").stdout.strip()
-    assert " 200 GET /catalogue?page=2 " in compact and " release=shop@r1 " in compact, compact
+    assert " 200 GET /catalog?page=2 " in compact and " release=shop@r1 " in compact, compact
     assert compact.endswith(f" id={record['request_id']}")
 
     # The release's log and the access log are what the log directory holds.

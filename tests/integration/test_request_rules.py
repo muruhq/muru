@@ -215,9 +215,7 @@ def request(
     sent = iter([body]) if chunked else body or None
 
     try:
-        connection.request(method, path, body=sent, headers=headers or {}, encode_chunked=chunked)
-        raw = connection.getresponse()
-        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.exchange(connection, method, path, sent, headers, encode_chunked=chunked)
     finally:
         connection.close()
 

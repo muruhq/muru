@@ -17,7 +17,7 @@
 //! is told to send a streamed body only once the worker's CONTINUE frame
 //! says the application is reading it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Seek as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -90,6 +90,104 @@ pub(crate) struct Conn {
     pub(crate) writer: Writer,
 }
 
+/// How long a connection stays idle in a worker's pool before it is
+/// closed (section 5.1, issue 1369). The pool hands out the connection
+/// used last, so one that has waited this long is one the last minute's
+/// requests never needed at once: a minute spans the gaps of ordinary
+/// traffic, so steady load opens nothing again, and is soon enough that
+/// a burst's descriptors and buffers, here and in the worker, are not
+/// held for as long as the worker lives.
+const IDLE_CLOSE_AFTER: Duration = Duration::from_secs(60);
+
+/// How many of the connections idle in a worker's pool are kept however
+/// long they wait, beside those in use when the pool is looked through,
+/// so the first requests after a quiet time, and a little more load
+/// than there was, open none: a page and the few requests a browser
+/// makes beside it. Each costs a descriptor and a read buffer at both
+/// ends.
+const IDLE_KEPT: usize = 4;
+
+/// How often a worker's pool is looked through for connections to
+/// close. One look for each worker, not a timer for each connection: a
+/// connection is closed between `IDLE_CLOSE_AFTER` and this much later.
+const IDLE_SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// A connection idle in a worker's pool, and since when.
+struct Idle {
+    conn: Conn,
+    since: Instant,
+}
+
+/// The idle connections kept to one worker, as a stack: the one put
+/// back last is at the back and is taken first, so the ones the load
+/// does not need sink to the front, oldest first, where the sweep finds
+/// them. The order is also the order of `since`.
+#[derive(Default)]
+struct IdlePool {
+    idle: Mutex<VecDeque<Idle>>,
+}
+
+impl IdlePool {
+    /// The connection put back most recently.
+    fn take(&self) -> Option<Conn> {
+        let mut idle = self.idle.lock().expect("pool poisoned");
+        idle.pop_back().map(|idle| idle.conn)
+    }
+
+    /// Keep a connection for the next request.
+    fn put(&self, conn: Conn) {
+        self.put_at(conn, Instant::now());
+    }
+
+    /// [`IdlePool::put`] at a given time.
+    fn put_at(&self, conn: Conn, since: Instant) {
+        let mut idle = self.idle.lock().expect("pool poisoned");
+        idle.push_back(Idle { conn, since });
+    }
+
+    /// Close every connection, as for a worker that is stopping or
+    /// gone. They are taken under the lock and closed outside it.
+    fn clear(&self) {
+        let closing = std::mem::take(&mut *self.idle.lock().expect("pool poisoned"));
+        drop(closing);
+    }
+
+    /// Close the connections that have been idle for `IDLE_CLOSE_AFTER`
+    /// at `now`, all but the `IDLE_KEPT` put back last, and say how many
+    /// were closed. A request takes a connection under the same lock, so
+    /// it has either taken one before this sees it or finds it gone and
+    /// takes another or opens one: none is closed in a request's hands.
+    /// The closing itself, a system call for each, is done after the
+    /// lock is let go.
+    fn close_aged(&self, now: Instant) -> usize {
+        let closing: Vec<Idle> = {
+            let mut idle = self.idle.lock().expect("pool poisoned");
+            let spare = idle.len().saturating_sub(IDLE_KEPT);
+            let aged = idle
+                .iter()
+                .take(spare)
+                .take_while(|idle| now.saturating_duration_since(idle.since) >= IDLE_CLOSE_AFTER)
+                .count();
+            let closing = idle.drain(..aged).collect();
+
+            // A burst's worth of room is not kept for the few left.
+
+            if idle.capacity() > 64 && idle.len() * 4 < idle.capacity() {
+                idle.shrink_to_fit();
+            }
+
+            closing
+        };
+
+        closing.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.idle.lock().expect("pool poisoned").len()
+    }
+}
+
 struct WorkerSlots {
     path: PathBuf,
     /// Its index within its group, from HELLO: what the access log, the
@@ -118,7 +216,67 @@ struct WorkerSlots {
     mounts: HashMap<String, MountSlots>,
     /// The gRPC methods its mounts registered, from HELLO (section 6.13).
     grpc: Vec<pb::GrpcMethod>,
-    idle: Mutex<Vec<Conn>>,
+    idle: IdlePool,
+    /// What its event loop holds, which a worker is chosen by.
+    load: Arc<LoopLoad>,
+}
+
+/// What a worker's event loop holds, as the choice of a worker reads it
+/// (section 4.5, issue 1362). A place of the loop's concurrency is taken
+/// alike by a request that computes and by an event stream or a
+/// WebSocket that stays open and idle, so the places taken do not say
+/// how much work the loop has. The two are counted apart here: a
+/// request goes to the worker with the fewest ordinary requests on its
+/// loop, and the connections that stay open decide only between workers
+/// level on those, so they spread as well.
+#[derive(Default)]
+struct LoopLoad {
+    /// Requests on the loop that are not known to stay open: every
+    /// request until its response says otherwise, a long poll among
+    /// them, which looks like any slow request until it ends.
+    requests: AtomicUsize,
+    /// Connections on the loop that stay open: an accepted WebSocket,
+    /// and a response with a `text/event-stream` head.
+    streams: AtomicUsize,
+}
+
+impl LoopLoad {
+    fn count(&self, held: Held) -> Option<&AtomicUsize> {
+        match held {
+            Held::Elsewhere => None,
+            Held::Request => Some(&self.requests),
+            Held::Stream => Some(&self.streams),
+        }
+    }
+}
+
+/// How a request counts in its worker's [`LoopLoad`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// On a thread, so not on the loop at all.
+    Elsewhere,
+    /// On the loop, as an ordinary request.
+    Request,
+    /// On the loop, as a connection that stays open.
+    Stream,
+}
+
+/// How good a worker is for a request, the lesser the better (section
+/// 4.5). A worker with no place free for the request is never preferred
+/// to one that has one. Then, for a request to a mount whose views may
+/// hand it to the event loop, a worker whose loop has room before one
+/// whose loop is full (issue 1376). Then, for a request that runs on
+/// the event loop, the fewest ordinary requests on the loop and the
+/// fewest connections that stay open; and last the most places free,
+/// which is all that tells the workers apart for a request that runs on
+/// a thread.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Rank {
+    full: bool,
+    loop_full: bool,
+    requests: usize,
+    streams: usize,
+    free: std::cmp::Reverse<usize>,
 }
 
 /// One side of a worker (section 5.1): how many requests it takes at
@@ -126,6 +284,9 @@ struct WorkerSlots {
 struct Side {
     slots: usize,
     semaphore: Arc<Semaphore>,
+    /// Requests handed across to the side while it was full (section
+    /// 6.14), which are there over its bound until a place frees.
+    over: Arc<AtomicUsize>,
 }
 
 impl Side {
@@ -133,15 +294,45 @@ impl Side {
         (slots > 0).then(|| Self {
             slots,
             semaphore: Arc::new(Semaphore::new(slots)),
+            over: Arc::default(),
         })
     }
 
-    /// Requests holding a place. One handed across to a full side is
-    /// over the count and is not seen until it takes a place.
+    /// Requests the side holds: those with a place, and those handed
+    /// across to it while it was full, which have none yet. So the
+    /// count is the true one, and passes the side's slots while requests
+    /// are over its bound (issue 1376).
     fn busy(&self) -> usize {
         self.slots
             .saturating_sub(self.semaphore.available_permits())
+            + self.over.load(Ordering::Relaxed)
     }
+
+    /// Where a request handed to the side is counted.
+    fn target(&self) -> Target {
+        Target {
+            semaphore: Arc::clone(&self.semaphore),
+            over: Arc::clone(&self.over),
+        }
+    }
+}
+
+/// The count a request handed across moves to (section 6.14): the
+/// side's places, and its count of the requests over them.
+struct Target {
+    semaphore: Arc<Semaphore>,
+    over: Arc<AtomicUsize>,
+}
+
+/// A request handed to a side that was full, on its way to a place
+/// there.
+enum Moving {
+    /// Waiting for a place, and counted as over the side's bound.
+    Waiting,
+    /// It has its place, kept for as long as the request is there.
+    Placed { _place: OwnedSemaphorePermit },
+    /// The request ended, or moved again, before a place freed.
+    Left,
 }
 
 /// A named mount on one worker (section 6.7): the side it runs on and,
@@ -185,7 +376,7 @@ impl WorkerSlots {
             })
             .collect();
 
-        Self {
+        let slots = Self {
             path,
             number: usize::try_from(hello.worker).unwrap_or(usize::MAX),
             default_async,
@@ -197,8 +388,11 @@ impl WorkerSlots {
             websocket_mounts: hello.websocket_mounts,
             mounts,
             grpc: hello.grpc_methods,
-            idle: Mutex::new(vec![conn]),
-        }
+            idle: IdlePool::default(),
+            load: Arc::default(),
+        };
+        slots.idle.put(conn);
+        slots
     }
 
     /// Whether a request to the mount runs on the event loop (sections
@@ -238,17 +432,17 @@ impl WorkerSlots {
     /// event loop or to the threads (section 6.14): the mount's own
     /// handoff threads, else the worker's side; none when the worker
     /// declared nothing there.
-    fn handed_to(&self, to_loop: bool, mount: &str) -> Option<Arc<Semaphore>> {
+    fn handed_to(&self, to_loop: bool, mount: &str) -> Option<Target> {
         if !to_loop
             && let Some(handoff) = self
                 .mounts
                 .get(mount)
                 .and_then(|slots| slots.handoff.as_ref())
         {
-            return Some(Arc::clone(&handoff.semaphore));
+            return Some(handoff.target());
         }
 
-        self.side(to_loop).map(|side| Arc::clone(&side.semaphore))
+        self.side(to_loop).map(Side::target)
     }
 
     /// Whether a request to the mount takes a WebSocket upgrade as a
@@ -291,19 +485,96 @@ impl WorkerSlots {
 
     /// Slots free for a request to the mount: its own and what it may
     /// borrow, or those of the side it runs on for a mount without slots
-    /// of its own.
-    fn free(&self, mount: &str) -> usize {
+    /// of its own. A WebSocket upgrade to a mount that bounds its open
+    /// sockets has none free while the mount holds as many as it may.
+    fn free(&self, mount: &str, upgrade: bool) -> usize {
         let shared = self.count(mount).available_permits();
 
-        let Some(own) = self.mounts.get(mount).and_then(|slots| slots.own.as_ref()) else {
+        let Some(slots) = self.mounts.get(mount) else {
+            return shared;
+        };
+
+        if upgrade
+            && slots
+                .connections
+                .as_ref()
+                .is_some_and(|connections| connections.available_permits() == 0)
+        {
+            return 0;
+        }
+
+        let Some(own) = slots.own.as_ref() else {
             return shared;
         };
 
         own.available_permits()
-            + self.mounts[mount]
+            + slots
                 .allowance
                 .as_ref()
                 .map_or(0, |allowance| allowance.available_permits().min(shared))
+    }
+
+    /// Whether a request to the mount is held against the event loop:
+    /// the mount runs there and the worker declared a loop.
+    fn held_on_loop(&self, mount: &str) -> bool {
+        self.on_loop(mount) && self.event_loop.is_some()
+    }
+
+    /// Whether a request to the mount may be handed from a thread to the
+    /// event loop (section 6.14): the mount runs on threads and has
+    /// `handoff = "asgi"`, which is what lets a mount on threads take
+    /// websocket scopes, so HELLO says it by naming the mount among
+    /// those that do.
+    fn hands_to_loop(&self, mount: &str) -> bool {
+        !self.on_loop(mount) && self.event_loop.is_some() && self.accepts_websockets(mount)
+    }
+
+    /// Whether the event loop's own places are all taken, by requests
+    /// sent to it or handed to it.
+    fn loop_is_full(&self) -> bool {
+        self.event_loop
+            .as_ref()
+            .is_some_and(|side| side.semaphore.available_permits() == 0)
+    }
+
+    /// How good the worker is for a request to the mount (section 4.5).
+    fn rank(&self, mount: &str, upgrade: bool) -> Rank {
+        let free = self.free(mount, upgrade);
+
+        let (requests, streams) = if self.held_on_loop(mount) {
+            (
+                self.load.requests.load(Ordering::Relaxed),
+                self.load.streams.load(Ordering::Relaxed),
+            )
+        } else {
+            (0, 0)
+        };
+
+        Rank {
+            full: free == 0,
+            loop_full: self.hands_to_loop(mount) && self.loop_is_full(),
+            requests,
+            streams,
+            free: std::cmp::Reverse(free),
+        }
+    }
+
+    /// A request's hold on the worker, counted in what its loop holds
+    /// when the request's mount runs there.
+    fn slot(
+        &self,
+        mount: &str,
+        permit: OwnedSemaphorePermit,
+        allowance: Option<OwnedSemaphorePermit>,
+        connection: Option<OwnedSemaphorePermit>,
+    ) -> Slot {
+        let held = if self.held_on_loop(mount) {
+            Held::Request
+        } else {
+            Held::Elsewhere
+        };
+
+        Slot::new(permit, allowance, connection, Arc::clone(&self.load), held)
     }
 
     /// Take a slot for a request to the mount, waiting for one: one of
@@ -330,16 +601,16 @@ impl WorkerSlots {
 
         let Some(own) = slots.and_then(|slots| slots.own.as_ref()) else {
             let permit = Arc::clone(shared).acquire_owned().await.map_err(closed)?;
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         };
 
         if let Ok(permit) = Arc::clone(own).try_acquire_owned() {
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         }
 
         let Some(allowance) = self.mounts[mount].allowance.as_ref() else {
             let permit = Arc::clone(own).acquire_owned().await.map_err(closed)?;
-            return Ok((Slot::new(permit, None, connection), false));
+            return Ok((self.slot(mount, permit, None, connection), false));
         };
 
         let borrowed = async {
@@ -351,11 +622,11 @@ impl WorkerSlots {
         tokio::select! {
             biased;
             permit = Arc::clone(own).acquire_owned() => {
-                Ok((Slot::new(permit.map_err(closed)?, None, connection), false))
+                Ok((self.slot(mount, permit.map_err(closed)?, None, connection), false))
             }
             slot = borrowed => {
                 let (permit, allowed) = slot.map_err(closed)?;
-                Ok((Slot::new(permit, Some(allowed), connection), true))
+                Ok((self.slot(mount, permit, Some(allowed), connection), true))
             }
         }
     }
@@ -413,7 +684,11 @@ pub(crate) struct Slot {
     /// A request handed to a side that was full waits for its place
     /// there, ahead of requests not yet dispatched (section 6.14).
     moving: Option<tokio::task::JoinHandle<()>>,
-    moved: Option<Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>>,
+    moved: Option<(Arc<std::sync::Mutex<Moving>>, Arc<AtomicUsize>)>,
+    /// What the worker's event loop holds, and how this request counts
+    /// in it (section 4.5).
+    load: Arc<LoopLoad>,
+    held: Held,
 }
 
 impl Slot {
@@ -421,20 +696,53 @@ impl Slot {
         permit: OwnedSemaphorePermit,
         allowance: Option<OwnedSemaphorePermit>,
         connection: Option<OwnedSemaphorePermit>,
+        load: Arc<LoopLoad>,
+        held: Held,
     ) -> Self {
-        Self {
+        let mut slot = Self {
             permit: Some(permit),
             allowance,
             connection,
             moving: None,
             moved: None,
+            load,
+            held: Held::Elsewhere,
+        };
+        slot.hold(held);
+        slot
+    }
+
+    /// Count the request in what the worker's loop holds as `held`, and
+    /// no longer as it was counted.
+    fn hold(&mut self, held: Held) {
+        if let Some(count) = self.load.count(self.held) {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if let Some(count) = self.load.count(held) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        self.held = held;
+    }
+
+    /// The request is a connection that stays open (issue 1362): its
+    /// WebSocket was accepted, or its response is an event stream. On
+    /// the loop it no longer counts as an ordinary request. On a thread
+    /// it holds the thread as any request does, and nothing changes.
+    fn long_lived(&mut self) {
+        if self.held == Held::Request {
+            self.hold(Held::Stream);
         }
     }
 
     /// The WebSocket was accepted: a socket counted among the mount's
     /// open connections gives its request slot back for the life of the
-    /// socket; one on a mount without that bound keeps the slot.
+    /// socket; one on a mount without that bound keeps the slot. Either
+    /// is a connection that stays open from here.
     fn accepted(&mut self) {
+        self.long_lived();
+
         if self.connection.is_some() {
             self.permit = None;
             self.allowance = None;
@@ -444,50 +752,81 @@ impl Slot {
 
     /// Section 6.14: the request was handed across, so it counts against
     /// `target` now. A request already running is never held back: when
-    /// `target` is full the request takes its place anyway, the count is
-    /// over by one, and the place is taken as soon as one frees, before
-    /// any request not yet dispatched gets it.
-    fn detach(&mut self, target: &Arc<Semaphore>) {
+    /// `target` is full the request takes its place anyway, the side
+    /// counts it as over its bound, and the place is taken as soon as
+    /// one frees, before any request not yet dispatched gets it.
+    fn detach(&mut self, target: &Target, to_loop: bool) {
         if self
             .permit
             .as_ref()
-            .is_some_and(|permit| Arc::ptr_eq(permit.semaphore(), target))
+            .is_some_and(|permit| Arc::ptr_eq(permit.semaphore(), &target.semaphore))
         {
             return;
         }
+
+        self.hold(if to_loop {
+            Held::Request
+        } else {
+            Held::Elsewhere
+        });
 
         self.permit = None;
         self.allowance = None;
         self.stop_moving();
 
-        match Arc::clone(target).try_acquire_owned() {
+        match Arc::clone(&target.semaphore).try_acquire_owned() {
             Ok(permit) => self.permit = Some(permit),
             Err(_) => {
-                let moved = Arc::new(std::sync::Mutex::new(None));
+                let moved = Arc::new(std::sync::Mutex::new(Moving::Waiting));
                 let into = Arc::clone(&moved);
-                let target = Arc::clone(target);
+                let semaphore = Arc::clone(&target.semaphore);
+                let over = Arc::clone(&target.over);
+                over.fetch_add(1, Ordering::Relaxed);
+
                 self.moving = Some(tokio::spawn(async move {
-                    if let Ok(permit) = target.acquire_owned().await {
-                        *into.lock().expect("slot poisoned") = Some(permit);
+                    let Ok(permit) = semaphore.acquire_owned().await else {
+                        return;
+                    };
+
+                    // The place and the count over the bound change
+                    // together under the lock, with the request's end.
+
+                    let mut moved = into.lock().expect("slot poisoned");
+
+                    if matches!(*moved, Moving::Waiting) {
+                        *moved = Moving::Placed { _place: permit };
+                        over.fetch_sub(1, Ordering::Relaxed);
                     }
                 }));
-                self.moved = Some(moved);
+                self.moved = Some((moved, Arc::clone(&target.over)));
             }
         }
     }
 
+    /// The request no longer waits for a place on the side it was
+    /// handed to: one it was given goes back, and one it had yet to get
+    /// is no longer counted as over the side's bound.
     fn stop_moving(&mut self) {
         if let Some(moving) = self.moving.take() {
             moving.abort();
         }
 
-        self.moved = None;
+        if let Some((moved, over)) = self.moved.take() {
+            let mut moved = moved.lock().expect("slot poisoned");
+
+            if matches!(*moved, Moving::Waiting) {
+                over.fetch_sub(1, Ordering::Relaxed);
+            }
+
+            *moved = Moving::Left;
+        }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         self.stop_moving();
+        self.hold(Held::Elsewhere);
     }
 }
 
@@ -519,6 +858,9 @@ pub struct WorkerStatus {
     pub loop_slots: usize,
     /// Requests it holds on its event loop now.
     pub loop_busy: usize,
+    /// Of those, the connections that stay open: accepted WebSockets
+    /// and event streams (section 4.5).
+    pub loop_open: usize,
     /// The threads of its shared pool; 0 when nothing runs on them.
     pub shared_threads: usize,
     /// Its event loop's own concurrency; 0 without a loop.
@@ -709,7 +1051,9 @@ impl LinkPool {
                 }
             };
 
-            workers.push(Arc::new(WorkerSlots::new(path.clone(), hello, conn)));
+            let worker = Arc::new(WorkerSlots::new(path.clone(), hello, conn));
+            tokio::spawn(sweep_idle(Arc::downgrade(&worker)));
+            workers.push(worker);
         }
 
         // Every worker of a release registers the same methods.
@@ -780,6 +1124,7 @@ impl LinkPool {
                 threads_busy: worker.busy(false),
                 loop_slots: worker.slots(true),
                 loop_busy: worker.busy(true),
+                loop_open: worker.load.streams.load(Ordering::Relaxed),
                 shared_threads: worker.side(false).map_or(0, |side| side.slots),
                 concurrency: worker.side(true).map_or(0, |side| side.slots),
             })
@@ -882,8 +1227,7 @@ impl LinkPool {
 
         loop {
             let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-            let mut best: Option<usize> = None;
-            let mut best_free = 0;
+            let mut best: Option<(usize, Rank)> = None;
 
             for offset in 0..self.workers.len() {
                 let index = (start + offset) % self.workers.len();
@@ -892,15 +1236,14 @@ impl LinkPool {
                     continue;
                 }
 
-                let free = self.workers[index].free(mount);
+                let rank = self.workers[index].rank(mount, upgrade);
 
-                if best.is_none() || free > best_free {
-                    best = Some(index);
-                    best_free = free;
+                if best.is_none_or(|(_, least)| rank < least) {
+                    best = Some((index, rank));
                 }
             }
 
-            let chosen = best.expect("a pool with workers has one to choose");
+            let (chosen, _) = best.expect("a pool with workers has one to choose");
             self.waiting.fetch_add(1, Ordering::Relaxed);
             let waiting = Waiting(&self.waiting);
 
@@ -938,7 +1281,7 @@ impl LinkPool {
 
             let idle = match avoid {
                 Some(_) => None,
-                None => worker.idle.lock().expect("pool poisoned").pop(),
+                None => worker.idle.take(),
             };
 
             // Section 4.8: a worker that cannot be connected to has seen
@@ -1014,19 +1357,35 @@ impl LinkPool {
     /// shown the worker to be stopping or gone, and the rest lead to the
     /// same process (issue 986).
     pub(crate) fn forget_idle(&self, worker: usize) {
-        self.workers[worker]
-            .idle
-            .lock()
-            .expect("pool poisoned")
-            .clear();
+        self.workers[worker].idle.clear();
     }
 
     fn put_back(&self, worker: usize, conn: Conn) {
-        self.workers[worker]
-            .idle
-            .lock()
-            .expect("pool poisoned")
-            .push(conn);
+        self.workers[worker].idle.put(conn);
+    }
+}
+
+/// Close the connections that stay idle in a worker's pool (section 5.1,
+/// issue 1369), for as long as some pool has the worker: a routing that
+/// keeps the worker keeps its connections and this with them, and when
+/// the last pool lets it go the connections close with it and this ends.
+async fn sweep_idle(worker: std::sync::Weak<WorkerSlots>) {
+    loop {
+        tokio::time::sleep(IDLE_SWEEP_EVERY).await;
+
+        let Some(worker) = worker.upgrade() else {
+            return;
+        };
+
+        let closed = worker.idle.close_aged(Instant::now());
+
+        if closed > 0 {
+            tracing::debug!(
+                worker = worker.number,
+                closed,
+                "closed idle connections to a worker"
+            );
+        }
     }
 }
 
@@ -1129,7 +1488,7 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     }
 
     let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::with_capacity(32 * 1024, FdReader::new(read_half));
+    let mut reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
     let mut writer = write_half;
     let hello = pb::Hello {
         protocol_version: pb::PROTOCOL_VERSION.to_owned(),
@@ -1151,6 +1510,19 @@ async fn handshake(path: &PathBuf, reached: &mut bool) -> io::Result<(Conn, pb::
     };
 
     Ok((Conn { reader, writer }, hello))
+}
+
+/// Whether a response head is an event stream's: a `Content-Type` of
+/// `text/event-stream`, whatever its parameters.
+fn is_event_stream(head: &pb::ResponseHead) -> bool {
+    head.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case(b"content-type")
+            && header
+                .value
+                .split(|byte| *byte == b';')
+                .next()
+                .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+    })
 }
 
 /// How long the edge waits after a response for the worker's part of
@@ -1191,10 +1563,10 @@ pub(crate) struct Return {
     pool: Arc<LinkPool>,
     worker: usize,
     state: Mutex<ReturnState>,
-    /// Signalled when the request direction should stop: the response has
+    /// Signaled when the request direction should stop: the response has
     /// ended, or failed.
     pub(crate) abort: Notify,
-    /// Signalled when the worker has sent CONTINUE: the application is
+    /// Signaled when the worker has sent CONTINUE: the application is
     /// reading the body, so a waiting client may be told to send it.
     proceed: Notify,
     proceeded: AtomicBool,
@@ -1352,7 +1724,18 @@ impl Return {
         let mut state = self.state.lock().expect("return state poisoned");
 
         if let Some(slot) = state.permit.as_mut() {
-            slot.detach(&target);
+            slot.detach(&target, to_loop);
+        }
+    }
+
+    /// The response is one that stays open, an event stream, so the
+    /// request no longer counts as an ordinary one when a worker is
+    /// chosen (section 4.5).
+    fn long_lived(&self) {
+        let mut state = self.state.lock().expect("return state poisoned");
+
+        if let Some(slot) = state.permit.as_mut() {
+            slot.long_lived();
         }
     }
 
@@ -1527,7 +1910,7 @@ pub struct Context<'a> {
     /// The error pages and override in force (section 4.12).
     pub errors: errors::Chain,
     /// This hop is a sub-request the edge makes for itself: for an error
-    /// page (section 4.12) or an authorisation decision (section 4.16).
+    /// page (section 4.12) or an authorization decision (section 4.16).
     /// The value is the handler's budget, queueing included; its own
     /// errors are never replaced, and it is logged as a hop of the
     /// request it serves.
@@ -2386,7 +2769,7 @@ async fn handle_inner(
     }
 
     // Sections 4.12 and 4.16: an application asked for an error page or
-    // an authorisation decision gets the handler's budget out of what is
+    // an authorization decision gets the handler's budget out of what is
     // left of the deadline, queueing included.
 
     let (mut deadline, queue_timeout) = if let Some(budget) = context.handler {
@@ -3077,7 +3460,7 @@ async fn handle_inner(
     // response, opened the file beneath its mount's roots and says how
     // that went. An opened file's descriptors follow the head, and the
     // edge serves the file in place of the response's body, with
-    // static-file behaviour.
+    // static-file behavior.
 
     if upgrade.is_none()
         && let Some(hint) = head.path_hint.clone()
@@ -3155,6 +3538,14 @@ async fn handle_inner(
             limits: Arc::clone(&context.limits),
         }));
         return response;
+    }
+
+    // Section 4.5 (issue 1362): an event stream stays open and is idle
+    // between events, so from its head on it does not count as an
+    // ordinary request when a worker is chosen.
+
+    if is_event_stream(&head) {
+        back.long_lived();
     }
 
     let mut builder = Response::builder().status(crate::status_code(head.status));
@@ -3750,7 +4141,7 @@ impl Failing<'_> {
         let description = if end.error.is_empty() {
             "The worker failed before producing a response.".to_owned()
         } else {
-            capitalise(&end.error)
+            capitalize(&end.error)
         };
 
         // Section 7.6: a request the worker's soft timeout interrupted
@@ -3852,7 +4243,7 @@ pub(crate) fn override_from(
 }
 
 /// Start a sentence with a capital letter and end it with a full stop.
-fn capitalise(sentence: &str) -> String {
+fn capitalize(sentence: &str) -> String {
     let mut out: String = sentence
         .chars()
         .take(1)
@@ -4737,20 +5128,22 @@ async fn discard(mut body: crate::body::RequestBody) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use muru_proto::descriptors::FdReader;
     use muru_proto::frame::{self, kind};
     use muru_proto::worker::v1 as pb;
     use prost::Message;
     use tokio::io::BufReader;
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
 
-    use tokio::sync::Semaphore;
-
-    use super::{Kept, LinkPool, REPLAY_LIMIT, Replay, Slot, busier, connect_within};
+    use super::{
+        Conn, Held, IDLE_KEPT, IDLE_SWEEP_EVERY, IdlePool, Kept, LinkPool, LoopLoad, REPLAY_LIMIT,
+        Replay, Side, Slot, busier, connect_within, is_event_stream,
+    };
 
     /// A worker that answers HELLO on every connection and counts them.
     fn fake_worker(path: &Path) -> Arc<AtomicUsize> {
@@ -5032,36 +5425,277 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_handed_across_moves_its_slot() {
-        let threads = Arc::new(Semaphore::new(1));
-        let event_loop = Arc::new(Semaphore::new(1));
-        let permit = Arc::clone(&threads).try_acquire_owned().unwrap();
-        let mut slot = Slot::new(permit, None, None);
+        let threads = Side::new(1).unwrap();
+        let event_loop = Side::new(1).unwrap();
+        let free = |side: &Side| side.semaphore.available_permits();
+        let permit = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
+        let load = Arc::new(LoopLoad::default());
+        let mut slot = Slot::new(permit, None, None, Arc::clone(&load), Held::Elsewhere);
+        let requests = || load.requests.load(Ordering::Relaxed);
 
         // With room on the other side, the slot moves at once and the
-        // thread is given back.
+        // thread is given back. The loop holds one more request.
 
-        slot.detach(&event_loop);
-        assert_eq!(threads.available_permits(), 1);
-        assert_eq!(event_loop.available_permits(), 0);
+        slot.detach(&event_loop.target(), true);
+        assert_eq!((free(&threads), free(&event_loop)), (1, 0));
+        assert_eq!(requests(), 1);
 
         // Moving to the side it is on changes nothing.
 
-        slot.detach(&event_loop);
-        assert_eq!(event_loop.available_permits(), 0);
+        slot.detach(&event_loop.target(), true);
+        assert_eq!(free(&event_loop), 0);
+        assert_eq!(requests(), 1);
 
-        // With the other side full, the request goes over its bound and
-        // takes the next place that frees there.
+        // With the other side full, the request goes over its bound,
+        // where the side counts it (issue 1376), and takes the next
+        // place that frees there.
 
-        let busy = Arc::clone(&threads).try_acquire_owned().unwrap();
-        slot.detach(&threads);
-        assert_eq!(event_loop.available_permits(), 1);
-        assert_eq!(threads.available_permits(), 0);
+        let busy = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
+        slot.detach(&threads.target(), false);
+        assert_eq!((free(&threads), free(&event_loop)), (0, 1));
+        assert_eq!(requests(), 0);
+        assert_eq!(threads.busy(), 2, "one with a place and one over the bound");
         drop(busy);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(threads.available_permits(), 0, "the moved request took it");
+        assert_eq!(free(&threads), 0, "the moved request took it");
+        assert_eq!(threads.busy(), 1);
 
         drop(slot);
-        assert_eq!(threads.available_permits(), 1);
+        assert_eq!(free(&threads), 1);
+        assert_eq!(threads.busy(), 0);
+
+        // A request that ends while it is over the bound is no longer
+        // counted there.
+
+        let busy = Arc::clone(&threads.semaphore).try_acquire_owned().unwrap();
+        let permit = Arc::clone(&event_loop.semaphore)
+            .try_acquire_owned()
+            .unwrap();
+        let mut slot = Slot::new(permit, None, None, Arc::clone(&load), Held::Request);
+        slot.detach(&threads.target(), false);
+        assert_eq!(threads.busy(), 2);
+        drop(slot);
+        assert_eq!(threads.busy(), 1);
+        drop(busy);
+    }
+
+    #[tokio::test]
+    async fn a_worker_whose_loop_has_room_is_preferred_for_a_mount_that_hands_to_it() {
+        // Issue 1376: two workers of a WSGI application with handoff =
+        // "asgi", each with two threads and a loop of one place.
+
+        let dir = tempfile::tempdir().unwrap();
+        let hello = pb::Hello {
+            worker_type: "wsgi".to_owned(),
+            slots: 2,
+            async_slots: 1,
+            websockets: true,
+            ..Default::default()
+        };
+
+        let sockets = [dir.path().join("0.sock"), dir.path().join("1.sock")];
+
+        for path in &sockets {
+            fake_worker_saying(path, hello.clone());
+        }
+
+        let pool = LinkPool::connect(&sockets, &Kept::default()).await.unwrap();
+
+        // A request is handed to one worker's loop: its thread is free
+        // again and its loop is full. The next two go to the other
+        // worker, and only with that one's threads taken does a request
+        // come here, to be handed over the loop's bound.
+
+        let mut first = pool.acquire("").await.unwrap();
+        let full = first.worker;
+        let target = pool.workers[full].handed_to(true, "").unwrap();
+        first.permit.detach(&target, true);
+
+        let others = (
+            pool.acquire("").await.unwrap(),
+            pool.acquire("").await.unwrap(),
+        );
+        assert_eq!((others.0.worker, others.1.worker), (1 - full, 1 - full));
+        let mut second = pool.acquire("").await.unwrap();
+        assert_eq!(second.worker, full);
+        second.permit.detach(&target, true);
+        drop(others);
+
+        let status = &pool.workers()[full];
+        assert_eq!((status.loop_busy, status.loop_slots), (2, 1));
+        assert_eq!(status.threads_busy, 0);
+
+        // Both workers have two threads free, and every request goes to
+        // the one whose loop has room.
+
+        assert_eq!(sent_to(&pool, 4).await, [1 - full; 4]);
+
+        // The handed requests end: the loop holds none, once the task
+        // that waited for the second one's place has been dropped.
+
+        drop((first, second));
+        tokio::task::yield_now().await;
+        assert_eq!(pool.workers()[full].loop_busy, 0);
+    }
+
+    /// A pool of `workers` ASGI workers, each with a loop of `concurrency`.
+    async fn asgi_pool(dir: &Path, workers: usize, concurrency: u32) -> LinkPool {
+        let hello = pb::Hello {
+            worker_type: "asgi".to_owned(),
+            async_slots: concurrency,
+            websockets: true,
+            ..Default::default()
+        };
+
+        let sockets: Vec<PathBuf> = (0..workers)
+            .map(|index| dir.join(format!("worker-{index}.sock")))
+            .collect();
+
+        for (index, path) in sockets.iter().enumerate() {
+            fake_worker_saying(
+                path,
+                pb::Hello {
+                    worker: u32::try_from(index).unwrap(),
+                    ..hello.clone()
+                },
+            );
+        }
+
+        LinkPool::connect(&sockets, &Kept::default()).await.unwrap()
+    }
+
+    /// The worker each of `count` requests is sent to, one after the
+    /// other, each ending before the next is sent.
+    async fn sent_to(pool: &LinkPool, count: usize) -> Vec<usize> {
+        let mut workers = Vec::new();
+
+        for _ in 0..count {
+            workers.push(pool.acquire("").await.unwrap().worker);
+        }
+
+        workers
+    }
+
+    #[tokio::test]
+    async fn idle_streams_do_not_count_as_load_when_a_worker_is_chosen() {
+        // Issue 1362: three workers, two of them holding ten open event
+        // streams each and the third none, as a worker that has just
+        // replaced another.
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = asgi_pool(dir.path(), 3, 1000).await;
+        let mut streams = Vec::new();
+        let mut others = Vec::new();
+
+        // The requests sent to the third worker meanwhile are held until
+        // the streams are in place, so the choice goes on round the
+        // three.
+
+        while streams.len() < 20 {
+            let mut lease = pool.acquire("").await.unwrap();
+
+            if lease.worker == 2 {
+                others.push(lease);
+                continue;
+            }
+
+            lease.permit.long_lived();
+            streams.push(lease);
+        }
+
+        drop(others);
+        let held = |worker: usize| pool.workers[worker].load.streams.load(Ordering::Relaxed);
+        assert_eq!((held(0), held(1), held(2)), (10, 10, 0));
+
+        // Thirty ordinary requests at once are spread ten to a worker,
+        // by the ordinary requests each holds. By places free, the first
+        // ten would all have gone to the worker without streams.
+
+        let mut counts = [0; 3];
+        let mut ordinary = Vec::new();
+
+        for _ in 0..30 {
+            let lease = pool.acquire("").await.unwrap();
+            counts[lease.worker] += 1;
+            ordinary.push(lease);
+        }
+
+        assert_eq!(counts, [10, 10, 10]);
+        drop(ordinary);
+
+        // Requests that come one at a time find the workers level, with
+        // no ordinary request each, and go to the one holding the fewest
+        // streams.
+
+        assert_eq!(sent_to(&pool, 3).await, [2, 2, 2]);
+
+        // New streams go to the worker holding the fewest, so they
+        // spread too: the next ten all go to the worker with none.
+
+        for _ in 0..10 {
+            let mut lease = pool
+                .acquire_avoiding("", None, true, &mut false)
+                .await
+                .unwrap();
+            assert_eq!(lease.worker, 2);
+            lease.permit.accepted();
+            streams.push(lease);
+        }
+
+        // They still take their places of the loop's concurrency.
+
+        assert_eq!(pool.workers[2].busy(true), 10);
+        drop(streams);
+        assert_eq!((held(0), held(1), held(2)), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_worker_with_no_place_free_is_not_preferred_to_one_with_room() {
+        // Two workers with a loop of two places. Worker 0 holds two
+        // streams and so no ordinary request, and has no place free.
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = asgi_pool(dir.path(), 2, 2).await;
+        let first = pool.acquire("").await.unwrap();
+        let second = pool.acquire("").await.unwrap();
+        let third = pool.acquire("").await.unwrap();
+        let mut leases = vec![first, second, third];
+        leases.sort_by_key(|lease| lease.worker);
+        assert_eq!(leases[1].worker, 0, "two of three went to worker 0");
+        let mut held: Vec<_> = leases.drain(..2).collect();
+
+        for lease in &mut held {
+            lease.permit.long_lived();
+        }
+
+        drop(leases);
+        let busy = pool.acquire("").await.unwrap();
+        assert_eq!(busy.worker, 1);
+
+        // Worker 1 has an ordinary request and worker 0 none, and the
+        // next request still goes to worker 1, which has the place.
+
+        let next = tokio::time::timeout(Duration::from_secs(1), pool.acquire(""))
+            .await
+            .expect("a place is free")
+            .unwrap();
+        assert_eq!(next.worker, 1);
+    }
+
+    #[test]
+    fn an_event_stream_is_told_by_its_content_type() {
+        let head = |value: &[u8]| pb::ResponseHead {
+            headers: vec![pb::Header {
+                name: b"content-type".to_vec().into(),
+                value: value.to_vec().into(),
+            }],
+            ..Default::default()
+        };
+
+        assert!(is_event_stream(&head(b"text/event-stream")));
+        assert!(is_event_stream(&head(b"Text/Event-Stream; charset=utf-8")));
+        assert!(!is_event_stream(&head(b"text/plain")));
+        assert!(!is_event_stream(&pb::ResponseHead::default()));
     }
 
     /// A pool of two workers of one thread each, both of them busy, with
@@ -5265,6 +5899,117 @@ mod tests {
         long.wrote(&bytes::Bytes::from_static(b"over"));
         long.stop(None, true);
         assert!(long.take().await.is_none());
+    }
+
+    /// A connection for an idle pool, with the worker's end of it.
+    fn idle_conn() -> (Conn, std::os::unix::net::UnixStream) {
+        let (edge, worker) = UnixStream::pair().unwrap();
+        let (read_half, writer) = edge.into_split();
+        let reader = BufReader::with_capacity(frame::READ_BUFFER, FdReader::new(read_half));
+        (Conn { reader, writer }, worker.into_std().unwrap())
+    }
+
+    /// Whether the edge has closed the connection the worker's end is
+    /// of: a read that does not wait finds its end.
+    fn closed_by_the_edge(worker: &std::os::unix::net::UnixStream) -> bool {
+        use std::io::Read as _;
+
+        let mut byte = [0u8; 1];
+        let mut worker = worker;
+        matches!(worker.read(&mut byte), Ok(0))
+    }
+
+    #[tokio::test]
+    async fn connections_idle_for_a_minute_are_closed_and_a_few_are_kept() {
+        // Issue 1369: what a burst left, ten connections put back a
+        // second apart.
+
+        let pool = IdlePool::default();
+        let start = Instant::now();
+        let mut workers = Vec::new();
+
+        for second in 0..10 {
+            let (conn, worker) = idle_conn();
+            pool.put_at(conn, start + Duration::from_secs(second));
+            workers.push(worker);
+        }
+
+        // None has been idle for the time yet.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(59)), 0);
+        assert_eq!(pool.len(), 10);
+
+        // The three oldest have, and go; the others are not old enough.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(62)), 3);
+        assert_eq!(pool.len(), 7);
+
+        // Every one is old enough now: all but the few kept are closed,
+        // and the ones kept are those put back last, which the next
+        // request takes first.
+
+        assert_eq!(pool.close_aged(start + Duration::from_secs(600)), 3);
+        assert_eq!(pool.len(), IDLE_KEPT);
+        assert_eq!(pool.close_aged(start + Duration::from_secs(6000)), 0);
+
+        let closed: Vec<bool> = workers.iter().map(closed_by_the_edge).collect();
+        assert_eq!(
+            closed,
+            [
+                true, true, true, true, true, true, false, false, false, false
+            ]
+        );
+
+        // A worker that is stopping has them all closed.
+
+        pool.clear();
+        assert_eq!(pool.len(), 0);
+        assert!(workers.iter().all(closed_by_the_edge));
+    }
+
+    #[tokio::test]
+    async fn steady_load_opens_no_connection_again() {
+        // Issue 1369: a burst left 20 connections, and from then on six
+        // requests are in flight at a time, each for a second, with the
+        // pool swept every ten seconds, for ten minutes. The six the
+        // load uses are never idle for long, so they are never closed
+        // and no request finds the pool empty. Of the rest, the few
+        // kept stay beside them, as room for a little more load, and
+        // the others are closed.
+
+        let pool = IdlePool::default();
+        let start = Instant::now();
+        let mut workers = Vec::new();
+
+        for _ in 0..20 {
+            let (conn, worker) = idle_conn();
+            pool.put_at(conn, start);
+            workers.push(worker);
+        }
+
+        for second in 1..=600 {
+            let now = start + Duration::from_secs(second);
+            let taken: Vec<Conn> = (0..6)
+                .map(|_| pool.take().expect("a request found no idle connection"))
+                .collect();
+
+            if second % IDLE_SWEEP_EVERY.as_secs() == 0 {
+                pool.close_aged(now);
+            }
+
+            for conn in taken {
+                pool.put_at(conn, now);
+            }
+        }
+
+        assert_eq!(pool.len(), 6 + IDLE_KEPT);
+        let closed = workers.iter().filter(|worker| closed_by_the_edge(worker));
+        assert_eq!(closed.count(), 20 - 6 - IDLE_KEPT);
+
+        // When the load stops, the pool falls to the few it keeps.
+
+        pool.close_aged(start + Duration::from_secs(700));
+        assert_eq!(pool.len(), IDLE_KEPT);
     }
 
     #[tokio::test]

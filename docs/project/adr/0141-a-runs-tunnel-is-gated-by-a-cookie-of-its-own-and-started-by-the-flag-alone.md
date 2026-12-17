@@ -67,7 +67,7 @@ For a tunnel that does not start:
 
 Chosen option for the gate: "a cookie of the gate's own", because the
 other three each fail a driver. The preview cookie means "send me to
-this release", is honoured on every listener, and belongs to a daemon's
+this release", is honored on every listener, and belongs to a daemon's
 routing: a run sets no `previews` in its snapshot, a detour's run
 already receives preview cookies from the daemon's edge, and one cookie
 with two meanings would have a tunnel visitor's cookie read as a preview

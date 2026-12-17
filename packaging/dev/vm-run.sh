@@ -7,6 +7,7 @@
 #   vm-run.sh SOURCE test [pytest args]
 #   vm-run.sh SOURCE bench [--baseline REV] [bench args]
 #   vm-run.sh SOURCE pages [bench/pages/run.py args]
+#   vm-run.sh SOURCE free-threading [bench/pages/free.py args]
 #
 # Invoked by `just vm-test` and `just vm-bench`; SOURCE is the repository
 # path on the host, which Lima mounts at the same path.
@@ -26,11 +27,26 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 rm -rf "$work/target/debug/incremental" "$work/target/release/incremental"
 
-# Builds and docker images need about 5 GB. When less is free, the dev
-# profile's build output in the copy goes (issue 991), at the cost of a
-# full rebuild; if that is not enough, the run stops.
+# What earlier runs left in the temporary directory goes first (issue
+# 1339): pytest keeps the directories of its last three runs there, and
+# the scenarios that run as root leave files in them that only root can
+# remove.
+sudo rm -rf "/tmp/pytest-of-$(id -un)"
 
-min_free_kb=$((5 * 1024 * 1024))
+# So does what uv's cache no longer needs: each run builds the extension
+# anew and installs it, and the cache keeps every one of them, which was
+# 7 GB when this was added.
+uv cache prune --quiet
+
+# A whole run of the test action was measured to take 13 GB of disk from
+# nothing built (issue 1339): the dev profile's build of the workspace
+# and of the extension, the free-threaded wheel and virtualenv, and the
+# temporary directories of two passes of the integration suite. When less
+# than that and a margin is free, the dev profile's build output in the
+# copy goes (issue 991), at the cost of a full rebuild; if that is not
+# enough, the run stops.
+
+min_free_kb=$((16 * 1024 * 1024))
 free_kb=$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')
 
 if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
@@ -40,7 +56,7 @@ if [ "$free_kb" -lt "$min_free_kb" ] && [ -f "$work/Cargo.toml" ]; then
 fi
 
 if [ "$free_kb" -lt "$min_free_kb" ]; then
-    echo "error: the VM has $((free_kb / 1024))MB free, less than the 5GB builds and docker images need" >&2
+    echo "error: the VM has $((free_kb / 1024))MB free, less than the $((min_free_kb / 1024 / 1024))GB a run needs" >&2
     exit 1
 fi
 
@@ -62,8 +78,36 @@ rsync -a --delete \
     "$source/" "$work/"
 cd "$work"
 
-uv python install 3.15 3.15t
-uv sync --only-group dev --only-group fixtures --only-group grpc --python 3.15
+# The interpreters are brought to their newest patch release on each run
+# (issue 1349), as CI's runners have them, which install afresh: a test
+# can pass on one patch release and fail on the next. The releases uv can
+# install are a list inside uv itself, so uv is brought up to date first;
+# a uv that was not installed by its own installer says so and is left.
+uv self update || echo "uv was not updated; the interpreters are the newest this uv knows" >&2
+uv python install --upgrade 3.15 3.15t
+
+# The newest installed release of a minor version without the build
+# suffix a free-threaded one has, as 3.15.3.
+newest_python() {
+    uv python list "$1" --only-installed --managed-python 2>/dev/null |
+        sed -n 's/^cpython-\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)-.*/\1/p' |
+        sort -t. -k3,3n | tail -n 1
+}
+
+# uv sync keeps a virtualenv whose interpreter is still installed, so one
+# made with an older patch release is removed and made again.
+python=$(newest_python 3.15)
+
+if [ -x .venv/bin/python ]; then
+    venv_python=$(.venv/bin/python -c 'import platform; print(platform.python_version())' 2>/dev/null || echo broken)
+
+    if [ "$venv_python" != "$python" ]; then
+        echo "the virtualenv has Python $venv_python and the newest is $python; making it again" >&2
+        rm -rf .venv
+    fi
+fi
+
+uv sync --only-group dev --only-group fixtures --only-group grpc --python "$python"
 (cd packages/muru && uv run --project ../.. maturin develop)
 
 case "$action" in
@@ -95,7 +139,7 @@ case "$action" in
         uv run pytest -m requires_root tests/integration
         ;;
     bench)
-        # The extension is built optimised, as a wheel is. With
+        # The extension is built optimized, as a wheel is. With
         # --baseline REV, that revision is built the same way beside this
         # one and measured as muru-baseline.
 
@@ -125,16 +169,35 @@ case "$action" in
 
         uv run --group bench python bench/run.py "$@"
         ;;
-    pages)
-        # The measurements behind the documentation's Performance and WSGI
-        # vs ASGI pages: Muru and the extension built optimised, uvicorn
-        # with the event loop and parser it is deployed with.
+    pages | free-threading)
+        # The measurements behind the documentation's Performance, WSGI vs
+        # ASGI and Free threading pages: Muru and the extension built
+        # optimized, uvicorn with the event loop and parser it is deployed
+        # with.
         cargo build --release -p muructl
         command -v oha >/dev/null || cargo install oha --locked
+        # The client that holds event streams open for the mixed scenario.
+        cargo build --release --manifest-path bench/pages/held/Cargo.toml
         uv sync --group bench --python 3.15
         (cd packages/muru && uv run --project ../.. maturin develop --release)
-        uv pip install uvloop httptools
-        uv run --group bench --no-sync python bench/pages/run.py "$@"
+        uv pip install uvloop httptools django
+
+        if [ "$action" = pages ]; then
+            uv run --group bench --no-sync python bench/pages/run.py "$@"
+            exit
+        fi
+
+        # The same packages on the newest free-threaded build, at the
+        # versions the environment of the build with the GIL has.
+        uv python upgrade 3.15t
+        free=$HOME/muru-free-venv
+        rm -rf "$free" scratch/wheels-free
+        uv venv -q -p 3.15t "$free"
+        (cd packages/muru && uvx --from 'maturin>=1.8,<2' maturin build --release -i "$free/bin/python" --out ../../scratch/wheels-free)
+        uv pip freeze | grep -E '^(granian|uvloop|django|asgiref|sqlparse|click)==' >scratch/requirements-free.txt
+        uv pip install -q --python "$free/bin/python" -r scratch/requirements-free.txt scratch/wheels-free/muru-*cp315t*.whl
+        export PAGES_FREE_PYTHON=$free/bin/python
+        uv run --group bench --no-sync python bench/pages/free.py "$@"
         ;;
     *)
         echo "unknown action: $action" >&2

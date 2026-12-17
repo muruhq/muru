@@ -45,6 +45,11 @@ def info() -> dict[str, Any]:
     }
 
 
+# The requests that have read part of their body and wait for the rest.
+
+PARTIAL_BODIES: set[int] = set()
+
+
 async def read_body(receive: Receive) -> tuple[bytes, int]:
     """Read the whole request body, returning it and the number of messages."""
 
@@ -60,6 +65,12 @@ async def read_body(receive: Receive) -> tuple[bytes, int]:
         if not message.get("more_body", False):
             break
 
+        # The request has part of its body and waits for the rest,
+        # which a /spin told to run behind such a request looks for.
+
+        PARTIAL_BODIES.add(id(receive))
+
+    PARTIAL_BODIES.discard(id(receive))
     return b"".join(chunks), messages
 
 
@@ -362,12 +373,29 @@ async def application(scope: Scope, receive: Receive, send: Send) -> None:
         # a handler that computes does: every other request of the
         # worker waits for the loop meanwhile.
 
+        # With `behind`, it starts once another request waits for the
+        # rest of its body, and sends the start of its response first,
+        # so its client knows when the loop became busy without timing
+        # anything.
+
+        behind = "behind" in query
+
+        if behind:
+            while not PARTIAL_BODIES:
+                await asyncio.sleep(0.005)
+
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"spinning\n", "more_body": True})
+
         until = time.monotonic() + float(query.get("seconds", "0.1"))
 
         while time.monotonic() < until:
             pass
 
-        await respond(send, 200, b"spun\n")
+        if behind:
+            await send({"type": "http.response.body", "body": b"spun\n"})
+        else:
+            await respond(send, 200, b"spun\n")
     elif path == "/block":
         # Section 7.6: hold the event loop, as code that never awaits does,
         # after loading a module on first use (issue 738).

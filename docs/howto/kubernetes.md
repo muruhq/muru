@@ -165,15 +165,17 @@ the Deployment, which rolls out new pods.
 
 A VerticalPodAutoscaler in its `Recreate` mode evicts the pod and
 creates another with the new resources. A HorizontalPodAutoscaler on
-`muru_capacity_utilisation`, below, and a VerticalPodAutoscaler on CPU
+`muru_capacity_utilization`, below, and a VerticalPodAutoscaler on CPU
 and memory can run together, since they act on different figures.
 
 ## Autoscaling
 
-A HorizontalPodAutoscaler scales on `muru_capacity_utilisation`, the
-share of the worker slots in use averaged over 30 seconds, rather than
-on CPU, which stays low while an application waits on its database with
-every slot busy. Prometheus scrapes the admin port:
+A HorizontalPodAutoscaler scales on `muru_capacity_utilization`, how full
+the workers are, averaged over 30 seconds, rather than on CPU, which stays
+low while an application waits on its database with every slot busy. For
+an ASGI application the metric also counts the CPU its workers use, so the
+same rule serves a WSGI and an ASGI application. Prometheus scrapes the
+admin port:
 
 ```yaml
 template:
@@ -187,7 +189,7 @@ The Prometheus adapter makes the metric a pods metric:
 
 ```yaml
 rules:
-  - seriesQuery: 'muru_capacity_utilisation{namespace!="",pod!=""}'
+  - seriesQuery: 'muru_capacity_utilization{namespace!="",pod!=""}'
     resources:
       overrides:
         namespace: {resource: namespace}
@@ -209,12 +211,14 @@ spec:
   metrics:
     - type: Pods
       pods:
-        metric: {name: muru_capacity_utilisation}
+        metric: {name: muru_capacity_utilization}
         target: {type: AverageValue, averageValue: 700m}
 ```
 
-KEDA can scale on the same figure, or on how long requests wait for a
-slot, with a Prometheus trigger:
+KEDA can scale on the same figure, or on how long requests wait, with a
+Prometheus trigger. This one takes the longer of the wait at the edge for a
+slot and the wait for a worker's event loop, which is where an ASGI
+application's requests wait:
 
 ```yaml
 apiVersion: keda.sh/v1alpha1
@@ -230,13 +234,13 @@ spec:
       metadata:
         serverAddress: http://prometheus.monitoring:9090
         query: >-
-          histogram_quantile(0.95, sum by (le)
-          (rate(muru_request_duration_seconds_bucket{app="shop",phase="queue"}[2m])))
+          max(histogram_quantile(0.95, sum by (le, phase)
+          (rate(muru_request_phase_seconds_bucket{app="shop",phase=~"queue|loop"}[2m]))))
         threshold: "0.1"
 ```
 
 [Saturation for an autoscaler](metrics.md#saturation-for-an-autoscaler)
-describes both figures.
+describes these figures.
 
 ## Keeping data
 

@@ -106,7 +106,7 @@ checked as the serve table is until what that file is for is settled
 - Good: a table committed with the project names no machine's path,
   the serve table as the run table.
 
-- Bad: `--place reports=../shared`, for data in a neighbouring
+- Bad: `--place reports=../shared`, for data in a neighboring
   directory, becomes an absolute path.
 
 - Bad: a serve table that bound a volume by its absolute path binds it

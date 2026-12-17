@@ -8,6 +8,17 @@ use std::net::{AddrParseError, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+/// The backlog of a listener's socket (section 4.2, issue 1355): the
+/// most the system allows, which a negative number asks for on Linux
+/// (`net.core.somaxconn`, 4096 unless set) and on macOS
+/// (`kern.ipc.somaxconn`, 128 unless set). The 128 the standard library
+/// and tokio give a TCP listener is what a burst of new connections
+/// fills while the edge is busy for a moment. A TCP client's kernel
+/// then sends its SYN again a second later; a connect to a Unix socket
+/// whose backlog is full fails at once, so a proxy that opens a
+/// connection for each request turns that moment into failed requests.
+pub const BACKLOG: i32 = -1;
+
 /// An address as everything after the parse knows it: an IPv4-mapped
 /// IPv6 address as the IPv4 address it carries, so `[::ffff:127.0.0.1]`
 /// is the loopback address `127.0.0.1` to every test made of it (issue

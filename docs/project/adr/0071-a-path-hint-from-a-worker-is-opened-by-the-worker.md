@@ -25,7 +25,7 @@ file?
 - The edge should need no access to an application's files, whatever
   user each runs as.
 
-- A path hint keeps full static-file behaviour: Range, conditional
+- A path hint keeps full static-file behavior: Range, conditional
   requests, ETag and Last-Modified, HEAD, the content type and
   precompressed variants, which a descriptor hint leaves to the
   application.
@@ -45,7 +45,7 @@ file?
 
 - Open in the worker and send the descriptor with the head's
   outcome and a FILE frame flagged as a path hint's, the edge applying
-  static-file behaviour to it.
+  static-file behavior to it.
 
 - Open in the worker and drop `sendfile_roots` there, since a worker's
   code can open any file it can read anyway.
@@ -54,7 +54,7 @@ file?
 
 Chosen option: "Open in the worker", because only it lets the edge read
 nothing of an application's files while keeping the static-file
-behaviour and the one rule for what a hint may name. A shared group or
+behavior and the one rule for what a hint may name. A shared group or
 an ACL is defeated by any library that creates a file `0600`, since the
 ACL is capped by the mode the file is created with. Dropping the roots
 in the worker would lose the protection against a traversal bug and
@@ -86,7 +86,7 @@ resolution.
   edge's own hints never had.
 
 - Good: under `muructl run` and `muructl serve`, where the edge and the
-  application are one user, the behaviour is the same, through one code
+  application are one user, the behavior is the same, through one code
   path.
 
 - Bad: the request head grows by the list of encodings for GET and

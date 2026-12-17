@@ -94,9 +94,9 @@ builds of 3.14 and 3.15.
   and goes on to processes, preload, configuration, releases, scaling
   and the worker protocol.
 
-- [Performance](performance.md) and
-  [WSGI vs ASGI](wsgi-vs-asgi.md) help with two early choices: which
-  server, and which interface.
+- [Performance](performance.md), [WSGI vs ASGI](wsgi-vs-asgi.md) and
+  [Free threading](free-threading.md) help with three early choices:
+  which server, which interface, and which build of Python.
 
 - The [tutorials](tutorials/index.md) start from your first application
   and go on to the daemon, canaries, scaling and debugging.
@@ -128,6 +128,7 @@ learning-path
 how-it-works/index
 performance
 wsgi-vs-asgi
+free-threading
 tutorials/index
 howto/index
 reference/index

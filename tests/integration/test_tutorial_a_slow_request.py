@@ -39,7 +39,7 @@ def test_the_slow_request_tutorial(tmp_path: Path) -> None:
         # The interruption lands on the loop's line or its body's.
 
         assert re.search(
-            r"ran past the soft timeout of 3 s at report\.py line 1[34] in summarise", events
+            r"ran past the soft timeout of 3 s at report\.py line 1[34] in summarize", events
         )
         assert "muru.RequestTimeout" in daemon.muructl("logs", "reports").stdout
 
@@ -77,8 +77,8 @@ def test_the_slow_request_tutorial(tmp_path: Path) -> None:
             stop.set()
             runner.join()
 
-        assert "summarise (report.py:10)" in profile.stderr
+        assert "summarize (report.py:10)" in profile.stderr
         assert "fetch_rows (report.py:5)" in profile.stderr
-        assert "build_report (report.py:19);summarise (report.py:10)" in folded.read_text()
+        assert "build_report (report.py:19);summarize (report.py:10)" in folded.read_text()
     finally:
         daemon.stop()

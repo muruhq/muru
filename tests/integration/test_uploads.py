@@ -5,7 +5,7 @@ each file: a multipart form reaches the application with its file fields
 replaced by text fields that describe them, a raw upload with an empty
 body, and the files themselves through `muru.uploads`. The limits,
 quotas and the precheck answer at the edge. One daemon serves every test
-here, with routes applied for each behaviour.
+here, with routes applied for each behavior.
 """
 
 from __future__ import annotations
@@ -202,9 +202,7 @@ def post(
     connection = http.client.HTTPConnection("127.0.0.1", site.daemon.port, timeout=60)
 
     try:
-        connection.request("POST", path, body=body, headers=headers, encode_chunked=chunked)
-        raw = connection.getresponse()
-        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.exchange(connection, "POST", path, body, headers, encode_chunked=chunked)
     finally:
         connection.close()
 

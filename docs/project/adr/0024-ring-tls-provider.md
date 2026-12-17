@@ -28,7 +28,7 @@ certificates, and later to rustls-acme.
   cryptography and force every rustls configuration to name its provider
   explicitly, because rustls refuses to guess between them.
 
-- Licences within the allow list of deny.toml. Both qualify: ring under
+- Licenses within the allow list of deny.toml. Both qualify: ring under
   Apache-2.0 and ISC with BSD-style terms for the BoringSSL parts, aws-lc-rs
   under ISC or Apache-2.0.
 

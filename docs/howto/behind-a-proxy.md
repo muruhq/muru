@@ -192,13 +192,48 @@ serving  unix:/run/muru/l/http.sock
 For nginx:
 
 ```nginx
-location / {
-    proxy_pass http://unix:/run/muru/l/http.sock:;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      "";
+}
+
+upstream muru {
+    server unix:/run/muru/l/http.sock;
+    keepalive 64;
+}
+
+server {
+    listen 80;
+
+    location / {
+        proxy_pass http://muru;
+        proxy_http_version 1.1;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
 }
 ```
+
+The `upstream` block with `keepalive` has each nginx worker process keep
+up to 64 idle connections to the socket open and send requests on them.
+Connections are kept only with `proxy_http_version 1.1` and a
+`Connection` header that is empty, which the `map` gives every request
+but a WebSocket's: that one is passed its `Upgrade` and `Connection:
+upgrade` headers. Without the `upstream` block nginx opens a connection
+to the socket for every request and closes it after the response.
+
+The proxy has to close an idle connection before Muru does, so that it
+never sends a request on a connection Muru is closing. Muru keeps an
+idle connection on a Unix socket listener, or from a peer in `trusted`,
+for [`keep_alive_timeout_proxy`](connections.md), 75 seconds unless
+set. nginx keeps an idle connection to an upstream for its
+`keepalive_timeout`, 60 seconds unless set in the `upstream` block, so
+the two defaults fit. When either is changed, keep nginx's the shorter.
+A proxy that reaches Muru over TCP and is not in `trusted` has its idle
+connections closed after `keep_alive_timeout`, 20 seconds.
 
 **Trust.** `unix` in `trusted` is every connection that arrives on a
 Unix socket listener. `loopback`, `private`, an address and a range are

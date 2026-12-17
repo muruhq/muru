@@ -342,7 +342,7 @@ class Reader:
         """Sample the workers' stacks for `duration` seconds, on this thread.
 
         They are reported as the in-process profile reports them:
-        collapsed stacks under each thread's name, a frame labelled
+        collapsed stacks under each thread's name, a frame labeled
         `function (file:line)` by the line its function starts on.
         """
 

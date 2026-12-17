@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-10
 ---
 
-# ADR 0139: A request's waits are totalled by the worker and sent ahead of the frame that ends the response
+# ADR 0139: A request's waits are totaled by the worker and sent ahead of the frame that ends the response
 
 ## Context and problem statement
 
@@ -92,7 +92,7 @@ For the accounting: always on, a release setting, or one request in N.
   would be another figure under another name, and is not added here.
 
 - **One figure for all a request waited.**
-  `muru_request_wait_seconds`, labelled app, release and group, is
+  `muru_request_wait_seconds`, labeled app, release and group, is
   the request's queue time, its `pickup` phase, its GIL total and its
   loop total, the `gil` and `loop` phases standing in where the worker
   sent no totals. It is observed for every request a worker served,

@@ -36,7 +36,7 @@ def test_non_file_objects_are_iterated(server: Server) -> None:
     assert response.body == b"file_wrapper iterable fallback: SUCCESS"
 
 
-def test_block_size_is_honoured_by_iteration(server: Server) -> None:
+def test_block_size_is_honored_by_iteration(server: Server) -> None:
     assert server.get(f"{AREA}/small-blocks").body == b"0123456789" * 10
 
 

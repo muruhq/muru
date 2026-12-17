@@ -219,7 +219,7 @@ def test_the_development_dashboard_serves_the_history(
 
     # Issue 1296: after the eight values a point has always had come the
     # mean total time, the mean time in each phase, the waits' p95, the
-    # utilisation and the edge's own figures.
+    # utilization and the edge's own figures.
 
     points = json.loads(fetch(port, "/v1/history?range=1h")[2])["points"]
     assert all(len(point) == 25 for point in points), points[-1]

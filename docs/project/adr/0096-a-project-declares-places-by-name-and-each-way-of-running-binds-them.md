@@ -29,7 +29,7 @@ where they are? Sections 4.9, 8.7 and 13.8; issue 1030.
   needs it refers to that name.
 
 - A place that must be supplied is refused at start when it is not,
-  with a message that says how to supply it, and a misspelt name is
+  with a message that says how to supply it, and a misspelled name is
   caught rather than read as a path.
 
 - Naming a directory never widens what is served: only media is served

@@ -82,7 +82,7 @@ def load(context: Context, outcome: str, modules: tuple[str, ...] = ()) -> None:
     _lazy_imports.load_finished(context, outcome)
 
 
-def test_the_hosts_load_is_labelled_by_target_and_the_advice_is_configuration(
+def test_the_hosts_load_is_labeled_by_target_and_the_advice_is_configuration(
     project: Path,
 ) -> None:
     _lazy_imports.configure({"defer": False, "report": True, "workers": 3})
@@ -349,7 +349,7 @@ def test_the_table_marks_the_rows_to_act_on_and_keeps_extension_modules_imports_
     # eager import takes is shown; an extension module's import is a row
     # nothing can defer, never shown by default nor advised.
 
-    payload = _import_report.analyse(
+    payload = _import_report.analyze(
         report(
             edge(1, "shop_app", "heavy", 20.0),
             edge(2, "heavy", "heavy_part", 10.0, parent_id=1),

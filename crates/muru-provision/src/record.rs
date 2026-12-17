@@ -1,7 +1,7 @@
 //! The build record (design specification section 8.2, issue 1105):
 //! `muru.build.toml` at the top of an environment, beside `pyvenv.cfg`,
 //! which `muructl build` and the daemon's release builds write last. It
-//! holds facts about the build and never a setting: the flavour, the
+//! holds facts about the build and never a setting: the flavor, the
 //! muructl that built it, the lock it was built from and where the
 //! runtime library was put. muructl reads it for a command run on its
 //! own, which takes `muructl serve`'s way in a deployment build, and for
@@ -15,7 +15,7 @@ pub const FILE: &str = "muru.build.toml";
 /// The line the record starts with, saying what it is.
 const HEADER: &str = "# Written by muructl build; read by muructl. Not a settings file.\n";
 
-/// A build's flavour.
+/// A build's flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -28,7 +28,7 @@ pub enum Kind {
 /// What a build records of itself.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
-    /// The flavour.
+    /// The flavor.
     pub kind: Kind,
     /// The muructl that built it, as PyPI spells its version.
     pub muructl: String,
@@ -112,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_record_is_written_and_read_in_both_flavours() {
+    fn a_record_is_written_and_read_in_both_flavors() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("uv.lock"), "version = 1\n").unwrap();
         let environment = tempfile::tempdir().unwrap();

@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.client
 import os
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -190,9 +191,9 @@ def test_counts_reach_the_metrics_and_a_trusted_proxy_waits_longer(tmp_path: Pat
             "muru: release shop@r1 is ready and serving"
         )
         sock = connect(daemon.port)
-        assert b"200 OK" in exchange(sock, "/catalogue")
+        assert b"200 OK" in exchange(sock, "/catalog")
         time.sleep(2.0)
-        assert b"200 OK" in exchange(sock, "/catalogue"), "a trusted proxy keeps its connection"
+        assert b"200 OK" in exchange(sock, "/catalog"), "a trusted proxy keeps its connection"
         sock.close()
 
         text = daemon.muructl("metrics").stdout
@@ -214,7 +215,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
     def many_headers(port: int) -> bytes:
         sock = connect(port)
         extra = "".join(f"X-Extra-{index}: 1\r\n" for index in range(8))
-        sock.sendall(f"GET /catalogue HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n".encode())
+        sock.sendall(f"GET /catalog HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n".encode())
         answer = sock.recv(65536)
         sock.close()
         return answer.split(b"\r\n", 1)[0]
@@ -229,13 +230,13 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
         # the first listener has the node's limits.
 
         sock = connect(second)
-        assert b"connection: close" not in exchange(sock, "/catalogue").lower()
-        assert b"connection: close" in exchange(sock, "/catalogue").lower()
+        assert b"connection: close" not in exchange(sock, "/catalog").lower()
+        assert b"connection: close" in exchange(sock, "/catalog").lower()
         sock.close()
         sock = connect(first)
 
         for _ in range(3):
-            assert b"connection: close" not in exchange(sock, "/catalogue").lower()
+            assert b"connection: close" not in exchange(sock, "/catalog").lower()
 
         sock.close()
         assert b"431" in many_headers(second)
@@ -255,7 +256,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
         sock = connect(second)
         deadline = time.monotonic() + 10
 
-        while b"connection: close" not in exchange(sock, "/catalogue").lower():
+        while b"connection: close" not in exchange(sock, "/catalog").lower():
             assert time.monotonic() < deadline, "the reloaded limit never took effect"
             sock.close()
             time.sleep(0.1)
@@ -263,7 +264,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
 
         sock.close()
         sock = connect(first)
-        assert b"connection: close" not in exchange(sock, "/catalogue").lower()
+        assert b"connection: close" not in exchange(sock, "/catalog").lower()
         sock.close()
 
         # Issue 837: a listener a reload adds on an address another
@@ -289,6 +290,100 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
         assert f"(pid {os.getpid()}); choose another listener, or stop it" in output, output
     finally:
         daemon.stop()
+
+
+def test_running_out_of_open_files_does_not_end_the_edge() -> None:
+    """Issue 1356: the edge raises its soft limit on open files to the
+    hard one when it starts, and at that limit it logs that it cannot
+    accept, keeps serving the connections it holds, and accepts again
+    once some are closed."""
+
+    server = settled(
+        support.start(
+            "plain_wsgi:application",
+            workers=1,
+            threads=2,
+            args=["--max-connections-per-client", "0"],
+            open_files=(96, 192),
+        )
+    )
+    held: list[socket.socket] = []
+    failed = "could not be accepted: Too many open files"
+
+    try:
+        assert "the limit on open files was raised from 96 to 192" in server.log(), server.log()
+
+        # The first connection's request leaves a connection to the
+        # worker idle in the edge, so its next request needs no new
+        # descriptor.
+
+        first = connect(server.port)
+        assert b"200 OK" in exchange(first)
+
+        # Connections are opened until the edge cannot take one: more
+        # than the soft limit it was started with, and fewer than the
+        # hard one, since it has other files open.
+
+        deadline = time.monotonic() + 30
+
+        while failed not in server.log():
+            assert time.monotonic() < deadline, server.log()
+            assert len(held) < 192, "the edge never ran out of open files"
+            held.extend(connect(server.port) for _ in range(8))
+            time.sleep(0.05)
+
+        assert len(held) > 96, len(held)
+        waiting = connect(server.port)
+
+        # The edge is still there and serves what it holds, and the
+        # failures that go on while it is full are not each logged.
+
+        time.sleep(1.0)
+        assert server.process.poll() is None, server.log()
+        assert b"200 OK" in exchange(first)
+        assert server.log().count(failed) == 1, server.log()
+
+        # With descriptors free again the edge accepts again. On Linux
+        # the connection that waited in the backlog is accepted and
+        # answered too; macOS takes a connection off the backlog and
+        # closes it with each accept that fails.
+
+        for sock in held:
+            sock.close()
+
+        held.clear()
+        time.sleep(0.5)
+        later = connect(server.port)
+        assert b"200 OK" in exchange(later)
+
+        if sys.platform == "linux":
+            assert b"200 OK" in exchange(waiting)
+
+        for sock in (later, waiting, first):
+            sock.close()
+
+        assert server.dashboard_port is not None
+        metrics = http.client.HTTPConnection("127.0.0.1", server.dashboard_port, timeout=10)
+
+        try:
+            metrics.request("GET", "/metrics")
+            text = metrics.getresponse().read().decode()
+        finally:
+            metrics.close()
+
+        counted = [
+            line
+            for line in text.splitlines()
+            if line.startswith("muru_accept_failures_total{")
+            and f'listener="127.0.0.1:{server.port}"' in line
+            and 'reason="resources"' in line
+        ]
+        assert len(counted) == 1 and float(counted[0].rsplit(" ", 1)[1]) >= 2, text
+    finally:
+        for sock in held:
+            sock.close()
+
+        server.stop()
 
 
 def test_metrics_in_development_count_connections() -> None:

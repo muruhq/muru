@@ -14,7 +14,7 @@
 
   // The phases in the order a request goes through them, which is the
   // order a point carries them in from its tenth value, each with the
-  // group its colour comes from: Muru's own, queued for a worker,
+  // group its color comes from: Muru's own, queued for a worker,
   // delayed inside it, the application.
 
   var phases = [
@@ -34,14 +34,14 @@
 
   var places = {
     ts: 0, rps: 1, errors: 2, p50: 3, p95: 4, inflight: 5, websockets: 7, total: 8,
-    gilwait: 19, loopheld: 20, gcpause: 21, utilisation: 22, edgelag: 23, edgecpu: 24,
+    gilwait: 19, loopheld: 20, gcpause: 21, utilization: 22, edgelag: 23, edgecpu: 24,
   };
 
   phases.forEach(function (phase, index) { places[phase.key] = 9 + index; });
 
   // Shares are drawn as percentages.
 
-  var percentages = { utilisation: true, edgecpu: true };
+  var percentages = { utilization: true, edgecpu: true };
   var series = {};
   var charts = [];
 
@@ -78,7 +78,7 @@
     return [series.ts].concat(sums.reverse());
   }
 
-  function colours() {
+  function colors() {
     var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
     return {
       axis: dark ? "#9fb3c8" : "#627d98",
@@ -132,7 +132,7 @@
       return;
     }
 
-    var c = colours();
+    var c = colors();
     var all = keys.concat(right ? right.keys : []);
     var options = {
       title: title,
@@ -183,13 +183,13 @@
       return;
     }
 
-    var c = colours();
+    var c = colors();
     var used = { muru: 0, queued: 0, delayed: 0, app: 0 };
-    var coloured = phases.map(function (phase) {
+    var colored = phases.map(function (phase) {
       var shades = c[phase.group];
-      var colour = shades[used[phase.group] % shades.length];
+      var color = shades[used[phase.group] % shades.length];
       used[phase.group] += 1;
-      return colour;
+      return color;
     });
     var keys = phases.map(function (phase) { return phase.key; });
 
@@ -215,8 +215,8 @@
       series: [{}].concat(order.map(function (index) {
         return {
           label: phases[index].label,
-          stroke: coloured[index],
-          fill: coloured[index],
+          stroke: colored[index],
+          fill: colored[index],
           width: 1,
           points: { show: false },
           value: function (u, v, seriesIndex, at) { return own(phases[index].key, at); },
@@ -263,7 +263,7 @@
         chart(
           document.getElementById("chart-waits"), "What requests waited for, p95",
           ["gilwait", "loopheld", "gcpause"], ["GIL", "event loop", "garbage collection"], " ms",
-          { keys: ["utilisation"], labels: ["slots busy"], unit: "%", scale: "share", range: [0, 100] }
+          { keys: ["utilization"], labels: ["capacity in use"], unit: "%", scale: "share", range: [0, 100] }
         );
         chart(
           document.getElementById("chart-edge"), "The edge: loop lag p95 and CPU",

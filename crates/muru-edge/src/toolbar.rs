@@ -1128,7 +1128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_batch_path_summarises_each_record_named_in_one_answer() {
+    async fn the_batch_path_summarizes_each_record_named_in_one_answer() {
         let recorder = Recorder::default();
 
         let slot = recorder.open(admin::RequestRecord {

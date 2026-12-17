@@ -206,7 +206,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 | `restart` | table, {ref}`[service.NAME.restart] <config-deployment-service-name-restart>` |  | What happens when an `http` release's instance exits. |
 | `rewrite` | array of tables, {ref}`[route.rewrite] <config-deployment-route-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `scaling` | table, {ref}`[app.NAME.release.ID.scaling] <config-deployment-app-name-release-id-scaling>` |  | How the default group is scaled; static when absent. |
-| `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
+| `sendfile_header` | string |  | A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the release's `source`, and `media:SUBDIR` from the media part. |
 | `services` | table of tables, {ref}`[service.NAME] <config-deployment-service-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves, in place of the source's own. |
 | `source` | string or table, {ref}`[app.NAME.release.ID.source] <config-deployment-app-name-release-id-source>` |  | The source: a directory, where a relative path is taken from the file's directory, or `{ stored = "sha256:..." }`, a source the daemon holds for the application, by its digest. Required by `muructl apply` for a `workers` release. |
@@ -220,7 +220,7 @@ A release definition, the `[app.NAME.release.ID]` table: the keys a deploy takes
 (config-deployment-app-name-release-id-build)=
 ## `[app.NAME.release.ID.build]`
 
-The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavour, which development ignores.
+The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavor, which development ignores.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -373,7 +373,7 @@ A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` ta
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for its path is answered 404. |
 | `max_connections` | integer |  | Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent. |
 | `path` | string |  | The path prefix; the longest wins, on segment boundaries. A gRPC mount has none: its calls are matched by service name. |
-| `sendfile_header` | string | the release's | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
+| `sendfile_header` | string | the release's | A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
 | `sendfile_roots` | array of strings | the release's | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served; the release's when absent, and an empty list refuses every hint. `source:SUBDIR`, or a relative path, is taken from the release's source directory, and `media:SUBDIR` from the media part. |
 | `threads` | integer or table, {ref}`[app.NAME.release.ID.mounts.NAME.threads] <config-deployment-app-name-release-id-mounts-name-threads>` |  | Threads of the mount's own, for a WSGI or gRPC mount; it shares the worker's pool when absent. |
 | `tracing_middleware` | boolean | `false` | Wrap the mount's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
@@ -454,11 +454,11 @@ The same keys apply at `[app.NAME.release.ID.groups.NAME.scaling]`.
 | `min_spare` | integer | `1` | Spare mode: scale out when fewer idle workers than this remain. |
 | `min_workers` | integer | `1` | The fewest workers. |
 | `mode` | string | `"static"` | How the group is scaled. `static`: A fixed worker count, the default. `spare`: Keep between min_spare and max_spare idle workers, Apache-style. `target`: Track a slot utilization and a queue wait target. |
-| `queue_wait_p95` | string |  | Target mode: scale out while the p95 queue wait is over this, for example 100ms; off when absent. |
 | `reap_interval` | string | `"60s"` | At most one worker reaped per this interval. |
 | `scale_in_window` | string | `"10m"` | How long every scale-in condition must hold. |
 | `scale_out_window` | string | `"5s"` | How long a scale-out condition must hold. |
-| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. |
+| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. For a group with an event loop, also the share of a core each worker is to use. |
+| `wait_p95` | string |  | Spare and target modes: scale out while the p95 of the requests' waits is over this, for example 100ms, and do not scale in. The waits are those in the edge's queue for a worker, and those for a worker's event loop. Off when absent. |
 
 (config-deployment-app-name-release-id-source)=
 ## `[app.NAME.release.ID.source]`
@@ -885,7 +885,7 @@ A route, one of the `[[route]]` entries: a path prefix of a virtual host to an a
 | --- | --- | --- | --- |
 | `accept_redirects_from` | array of strings |  | Applications other than the route's own (or a static route's fallback) whose internal redirects may reach the route. A static route with no fallback needs it for any redirect to reach it. |
 | `app` | string |  | The application whose serving release takes the requests; empty for a static or upstream route. |
-| `auth` | table, {ref}`[route.auth] <config-deployment-route-auth>` |  | An authorisation decision the edge asks an application for before it serves the route. |
+| `auth` | table, {ref}`[route.auth] <config-deployment-route-auth>` |  | An authorization decision the edge asks an application for before it serves the route. |
 | `cache` | table, {ref}`[route.cache] <config-deployment-route-cache>` |  | The cache headers files are sent with. |
 | `case` | string | `"strict"` | `strict` (the default), which matches names as they are on disk, or `insensitive`. |
 | `chunked_body` | string | `"reject"` | What becomes of a request body sent without a length, a chunked one, in place of what the application's rules say: `reject` answers 411, and `stream` passes it to the application as it arrives, with no `CONTENT_LENGTH`. For a route to an application, and not with `upload`. |
@@ -1104,10 +1104,10 @@ An HTTP upstream, one of the `[upstream.NAME]` tables: an unmanaged HTTP server 
 | `connect_timeout` | string | `"5s"` | How long a connection may take to open, for example 5s. |
 | `health` | table, {ref}`[upstream.NAME.health] <config-deployment-upstream-name-health>` |  | Active health checks and passive ejection. |
 | `protocol` | string | `"http1"` | `http1` (the default), `h2c` (HTTP/2 in the clear, by prior knowledge) or `h2` (HTTP/2 over TLS). |
-| `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
+| `sendfile_header` | string |  | A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
 | `sendfile_roots` | array of strings |  | Directories a path in a trusted `X-Muru-Sendfile` response header must lie in for the edge to serve the file; with none every hint is refused. A relative path is taken from the file's directory. |
 | `tls` | table, {ref}`[upstream.NAME.tls] <config-deployment-upstream-name-tls>` |  | Connect with TLS; `h2` implies it. |
-| `trust_muru_headers` | boolean | `false` | Honour X-Muru-Redirect from the upstream, as from an application: its X-Muru-* response headers are otherwise removed. |
+| `trust_muru_headers` | boolean | `false` | Honor X-Muru-Redirect from the upstream, as from an application: its X-Muru-* response headers are otherwise removed. |
 
 (config-deployment-upstream-name-health)=
 ## `[upstream.NAME.health]`

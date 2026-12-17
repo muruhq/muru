@@ -68,7 +68,7 @@ const EVENTS: EventNames = EventNames {
     gave_up: "tunnel.gave_up",
     stopped: "tunnel.stopped",
     killed: "tunnel.killed",
-    daemonised: "tunnel.daemonised",
+    daemonized: "tunnel.daemonized",
 };
 
 /// The event of a tunnel that is ready, with its address when it has one.

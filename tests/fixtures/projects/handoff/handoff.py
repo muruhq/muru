@@ -109,6 +109,16 @@ async def with_lifespan(
     await send({"type": "http.response.body", "body": json.dumps(details).encode()})
 
 
+async def spin(
+    scope: dict[str, Any], receive: Callable[..., Any], send: Callable[..., Any]
+) -> None:
+    """Hold the event loop for 0.3 s without a pause, then answer."""
+
+    time.sleep(0.3)
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"spun\n"})
+
+
 speaker: contextvars.ContextVar[str] = contextvars.ContextVar("speaker", default="nobody")
 
 
@@ -187,6 +197,9 @@ def application(environ: dict[str, Any], start_response: Callable[..., Any]) -> 
         bridge.scope["state"]["first"] = first.decode()
         request_value.set("set in wsgi")
         return bridge.handoff(report)
+
+    if path == "/spin":
+        return bridge.handoff(spin)
 
     if path == "/discarded":
         # The response a framework view returns after a handoff is ignored.

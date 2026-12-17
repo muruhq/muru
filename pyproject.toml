@@ -12,6 +12,8 @@ dependencies = []
 [dependency-groups]
 dev = [
     "brotli>=1.2.1",
+    # The en-GB to en-US word list that scripts/check-us-spelling.py reads.
+    "codespell>=2.4",
     "h2>=4.1",
     "maturin>=1.8,<2",
     "mypy>=1.14",

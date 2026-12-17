@@ -83,7 +83,7 @@ counted.
 | `error_rate` | `app`, `release`, `group`, `reason` | 5xx responses, or those with `reason`, over all the requests counted, 0 to 1 |
 | `latency` | `app`, `release`, `group`, `quantile` (`'0.99'` by default), `phase` (`'total'` by default, `'queue'` or `'application'`) | seconds; the wait for a worker is `latency{phase='queue'}` |
 | `queue_depth` | `app`, `release`, `group` | requests waiting for a worker, summed over the groups counted |
-| `capacity_utilisation` | `app`, `release`, `group` | busy worker slots over all, 0 to 1, of the busiest group counted, itself a 30-second average |
+| `capacity_utilization` | `app`, `release`, `group` | how full the workers of the busiest group counted are, from 0: busy slots over slots, or for workers with an event loop the share of a core each uses when that is larger; itself a 30-second average |
 | `scaling_at_max` | `app`, `group` | 1 while a group is at its most workers and its signals ask for more, else 0 |
 | `scaling_denied` | `app`, `group` | 1 while the node's budget refuses a scale-out a group wants, else 0 |
 | `node_memory_available` | none | bytes left under the node's memory limit less its headroom |

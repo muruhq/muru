@@ -185,7 +185,7 @@ is.
 
 ## More information
 
-Section 4.12 has the behaviour, the error pages guide and the error
+Section 4.12 has the behavior, the error pages guide and the error
 reference what a user writes. ADR 0063 is the other use of MiniJinja,
 the toolbar's panels, whose templates are Muru's own and use its whole
 defaults. Issue 1043; the follow-ups are issues 1044, 1045 and 1046.

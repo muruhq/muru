@@ -178,13 +178,13 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
             "DATABASE_URL=postgres://shop:s3cret@db.example/shop",
         )
         assert deployed == "muru: release shop@r1 is ready and serving"
-        assert daemon.get("/catalogue?page=2").status == 200
+        assert daemon.get("/catalog?page=2").status == 200
 
         # The edge writes the record from a thread of its own.
 
         deadline = time.monotonic() + 20
 
-        while b"/catalogue?page=2" not in (tmp_path / "logs" / "access.log").read_bytes():
+        while b"/catalog?page=2" not in (tmp_path / "logs" / "access.log").read_bytes():
             assert time.monotonic() < deadline, "the access record was never written"
             time.sleep(0.05)
 
@@ -305,7 +305,7 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
         # The logs of the window, by their names in the log directory.
 
         (served,) = records_of(found["logs/access.log"])
-        assert served["target"] == "/catalogue?page=2" and served["client"] == "127.0.0.1"
+        assert served["target"] == "/catalog?page=2" and served["client"] == "127.0.0.1"
         assert b"muru.host[" in found["logs/apps/shop/r1.log"]
         assert b"edge serving" in found["logs/edge.log"]
         noted = {part["path"]: part.get("note") for part in manifest["parts"]}
@@ -427,7 +427,7 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
             "path": str(tmp_path / "logs"),
             "rule": "daemon",
         }
-        assert b"/catalogue?page=2" in found["logs/access.log"]
+        assert b"/catalog?page=2" in found["logs/access.log"]
         assert manifest["options"] == {"scrub": False, "memory": True, "profile_s": 1.0}
         assert (
             "a diagnostic bundle of shop@r1 was made, reaching back 10m, with memory, profile"
@@ -536,7 +536,7 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
     )
     assert "config/releases/shop@r1.json" in found and "events.jsonl" in found
     targets = [entry["target"] for entry in records_of(found["logs/access.log"])]
-    assert targets == ["/catalogue?page=2", "/other?id=1", "/orders?id=7&token=abc"]
+    assert targets == ["/catalog?page=2", "/other?id=1", "/orders?id=7&token=abc"]
     assert "logs/access.log.20250101-000000" not in found
     packed = records_of(gzip.decompress(found["logs/access.log.20260101-000000.gz"]))
     assert [entry["target"] for entry in packed] == ["/archived?page=1", "/archived"]
@@ -562,7 +562,7 @@ def test_bundle_of_a_daemon_running_and_stopped(tmp_path: Path) -> None:
 
     kept = records_of(found["logs/access.log"])
     assert [(entry["client"], entry["target"]) for entry in kept] == [
-        ("127.0.0.1", "/catalogue?..."),
+        ("127.0.0.1", "/catalog?..."),
         ("<address2>", "/orders?..."),
     ]
     assert records_of(found["logs/access.log.20260101-000000"]) == [

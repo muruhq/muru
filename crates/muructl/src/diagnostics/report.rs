@@ -439,7 +439,7 @@ impl Report {
         let events = collected
             .events
             .ok()
-            .map(|events| summarise(&events, collected.now_unix_ms, &mut redactor));
+            .map(|events| summarize(&events, collected.now_unix_ms, &mut redactor));
 
         Self {
             muru: env!("CARGO_PKG_VERSION").to_owned(),
@@ -962,7 +962,7 @@ fn flatten(key: &str, value: &toml::Value, redactor: &mut Redactor, out: &mut Ve
 
 /// The events of the window by type and level, and the most recent
 /// warnings and errors of all that are kept.
-fn summarise(events: &[pb::Event], now_unix_ms: u64, redactor: &mut Redactor) -> Events {
+fn summarize(events: &[pb::Event], now_unix_ms: u64, redactor: &mut Redactor) -> Events {
     let since = now_unix_ms.saturating_sub(EVENT_WINDOW_HOURS * 3_600_000);
     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
 

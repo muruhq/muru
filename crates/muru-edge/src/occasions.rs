@@ -1,7 +1,7 @@
 //! Seasonal themes for the development traceback page.
 //!
 //! Around certain dates of the year the built-in HTML error page that
-//! carries a traceback is re-themed: colours change and a small
+//! carries a traceback is re-themed: colors change and a small
 //! decoration, usually animated, sits in a corner. Nothing here is
 //! documented on purpose; reading this file is the intended way to find
 //! it. The themes apply only in development mode, only to the built-in

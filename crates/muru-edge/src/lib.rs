@@ -5,7 +5,7 @@
 //! pool of workers over the worker link (design specification section 5),
 //! to an upstream, or to static files. To a worker the request head is
 //! sent as a typed frame, the body streams behind it, and the response
-//! streams back; no HTTP is re-serialised between the edge and the
+//! streams back; no HTTP is re-serialized between the edge and the
 //! application.
 
 use std::convert::Infallible;
@@ -105,7 +105,7 @@ pub struct Config {
     /// What the release asks for a request of its own (section 4.6):
     /// its table's `max_body_size` and request timeouts.
     pub asked: RequestLimits,
-    /// The default mount honours X-Accel-Redirect (section 4.10).
+    /// The default mount honors X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
     /// as an internal redirect (section 4.10).
@@ -1167,15 +1167,36 @@ pub struct Edge {
     shared: Arc<Shared>,
 }
 
+/// Bind a TCP listener as the standard library does, its address
+/// reusable at once after a restart, with the system's largest backlog
+/// in place of the library's 128 (section 4.2, issue 1355).
+pub fn bind_tcp(address: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(muru_common::listen::BACKLOG)?;
+
+    Ok(socket.into())
+}
+
+/// [`bind_tcp`] for the runtime.
+fn bind_tcp_async(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let listener = bind_tcp(address)?;
+    listener.set_nonblocking(true)?;
+    TcpListener::from_std(listener)
+}
+
 impl Edge {
     /// Bind the listeners and prepare the worker pools.
     pub async fn bind(config: Config) -> anyhow::Result<Self> {
-        let http = TcpListener::bind(config.listen)
-            .await
-            .map_err(|source| BindError {
-                address: config.listen,
-                source,
-            })?;
+        let http = bind_tcp_async(config.listen).map_err(|source| BindError {
+            address: config.listen,
+            source,
+        })?;
         Self::with_listener(config, http).await
     }
 
@@ -1260,12 +1281,10 @@ impl Edge {
         // client that finds one port open finds them all open.
 
         if let Some(secure) = config.https {
-            let listener = TcpListener::bind(secure.listen)
-                .await
-                .map_err(|source| BindError {
-                    address: secure.listen,
-                    source,
-                })?;
+            let listener = bind_tcp_async(secure.listen).map_err(|source| BindError {
+                address: secure.listen,
+                source,
+            })?;
 
             if secure.only {
                 redirect_to = Some(listener.local_addr()?);
@@ -1535,7 +1554,7 @@ impl Edge {
     /// Accept connections on every listener until one fails or the edge
     /// is drained.
     pub async fn run(self) -> anyhow::Result<()> {
-        // Section 11.1: the pools' utilisation is sampled every second, for
+        // Section 11.1: the pools' utilization is sampled every second, for
         // its average over the last half minute.
 
         let pools = Arc::clone(&self.shared.pools);
@@ -1544,7 +1563,7 @@ impl Edge {
 
             loop {
                 every.tick().await;
-                metrics::UTILISATION.sample(&pools.current());
+                metrics::UTILIZATION.sample(&pools.current());
             }
         });
 
@@ -1620,16 +1639,28 @@ async fn accept(
         listener,
         _token: Arc::clone(&shared.connections),
     };
+    let mut failures = muru_common::accept::Failures::new();
 
     loop {
         if *draining.borrow() == Phase::Draining {
             return Ok(());
         }
 
-        let (stream, peer) = tokio::select! {
-            accepted = accepting.listener.accept() => accepted?,
+        let accepted = tokio::select! {
+            accepted = accepting.listener.accept() => accepted,
             _ = draining.wait_for(|phase| *phase == Phase::Draining) => return Ok(()),
         };
+
+        // Issue 1356: a failed accept is not the end of the listener.
+
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                accept_failed(error, &mut failures, &on.listener, &shared, &mut draining).await?;
+                continue;
+            }
+        };
+
         let _ = stream.set_nodelay(true);
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
@@ -1767,6 +1798,44 @@ async fn accept(
     }
 }
 
+/// Take note of a failed accept on a listener (section 4.18, issue 1356).
+/// A failure of the one connection, or a shortage of descriptors or
+/// memory, is counted and logged, no more often than every ten seconds
+/// for a listener, and the loop goes on, so the connections the edge
+/// holds are served: after a shortage it waits a moment first, the
+/// connection it could not take being still in the backlog, and a drain
+/// ends that wait. Only a failure of the listening socket itself is an
+/// error, which ends the loop and the edge.
+async fn accept_failed(
+    error: std::io::Error,
+    failures: &mut muru_common::accept::Failures,
+    listener: &Address,
+    shared: &Shared,
+    draining: &mut tokio::sync::watch::Receiver<Phase>,
+) -> anyhow::Result<()> {
+    let Some(retry) = failures.failed(&error) else {
+        return Err(anyhow::Error::from(error).context(format!("accepting on {listener} failed")));
+    };
+
+    shared
+        .access_log
+        .metrics()
+        .count_accept_failure(&listener.to_string(), retry.failure.label());
+
+    if let Some(report) = retry.report {
+        tracing::warn!("a connection to {listener} could not be accepted: {report}");
+    }
+
+    if let Some(pause) = retry.pause {
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            _ = draining.wait_for(|phase| *phase == Phase::Draining) => {}
+        }
+    }
+
+    Ok(())
+}
+
 /// A listener as the connections it accepts know it.
 struct Local {
     /// What names the listener: its address, or `unix:` and its path.
@@ -1844,16 +1913,26 @@ async fn accept_unix(unix: UnixBound, shared: Arc<Shared>, index: usize) -> anyh
         listener: unix.listener,
         _token: Arc::clone(&shared.connections),
     };
+    let mut failures = muru_common::accept::Failures::new();
 
     loop {
         if *draining.borrow() == Phase::Draining {
             return Ok(());
         }
 
-        let stream = tokio::select! {
-            accepted = accepting.listener.accept() => accepted?.0,
+        let accepted = tokio::select! {
+            accepted = accepting.listener.accept() => accepted,
             _ = draining.wait_for(|phase| *phase == Phase::Draining) => return Ok(()),
         };
+
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                accept_failed(error, &mut failures, &on.listener, &shared, &mut draining).await?;
+                continue;
+            }
+        };
+
         let accepted = Instant::now();
         let shared = Arc::clone(&shared);
         let on = Arc::clone(&on);
@@ -2133,7 +2212,14 @@ async fn serve<I>(
         let connection = Arc::clone(&connection);
         let on = Arc::clone(&on);
         let _ = first_request.send_replace(true);
-        async move {
+
+        // Issue 1359: the future is boxed on its own, so that its
+        // memory, some 19 KB, goes back when the response head is made.
+        // hyper otherwise keeps the room for it in the connection's own
+        // state, for as long as the connection is open: under every
+        // streaming response and every idle keep-alive connection.
+
+        Box::pin(async move {
             // Section 11.7: the request's place on its connection, and in
             // a development run that keeps records, its headers as they
             // arrived, masked.
@@ -3442,7 +3528,7 @@ async fn serve<I>(
                 }
             }
 
-            // Section 9.4: a preview the route could not honour is not
+            // Section 9.4: a preview the route could not honor is not
             // silently routed as usual.
 
             if preview_ignored {
@@ -3487,7 +3573,7 @@ async fn serve<I>(
             }
 
             Ok::<_, Infallible>(response)
-        }
+        })
     });
 
     // With upgrades, so a 101 hands the connection over for WebSockets.

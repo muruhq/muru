@@ -55,7 +55,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 | `rewrite` | array of tables, {ref}`[[tool.muru.rewrite]] <config-project-tool-muru-rewrite>` |  | Rewrite rules: paths of the application served as other paths of it, or redirected, tried in the order written against the path the release sees. |
 | `run` | table, {ref}`[tool.muru.run] <config-project-tool-muru-run>` |  | How `muructl run` serves the project, which the daemon ignores. |
 | `scaling` | table, {ref}`[tool.muru.scaling] <config-project-tool-muru-scaling>` |  | How the default group is scaled; static when absent. |
-| `sendfile_header` | string |  | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
+| `sendfile_header` | string |  | A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one. |
 | `sendfile_roots` | array of strings |  | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served, for the default mount and any mount that does not say otherwise; with none every hint is refused. `source:SUBDIR`, or a relative path, is taken from the project's directory, the release's source, and `media:SUBDIR` from the media part. |
 | `serve` | table, {ref}`[tool.muru.serve] <config-project-tool-muru-serve>` |  | How `muructl serve` runs the project in a container, which the daemon and `muructl run` ignore. |
 | `services` | table of tables, {ref}`[tool.muru.services.NAME] <config-project-tool-muru-services-name>` |  | Services the application declares, by name: commands kept running beside the release while it serves. |
@@ -71,7 +71,7 @@ The JSON Schema of the same keys, for an editor that checks TOML against one, is
 (config-project-tool-muru-build)=
 ## `[tool.muru.build]`
 
-The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavour, which development ignores.
+The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavor, which development ignores.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -337,7 +337,7 @@ A mount, the `[app.NAME.release.ID.mounts.NAME]` or `[tool.muru.mounts.NAME]` ta
 | `internal` | boolean | `false` | Reachable only through internal redirects: a client's request for its path is answered 404. |
 | `max_connections` | integer |  | Open WebSockets an ASGI mount holds at once on each worker, apart from the requests it runs; each holds a request slot when absent. |
 | `path` | string |  | The path prefix; the longest wins, on segment boundaries. A gRPC mount has none: its calls are matched by service name. |
-| `sendfile_header` | string | the release's | A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
+| `sendfile_header` | string | the release's | A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`. |
 | `sendfile_roots` | array of strings | the release's | Directories a path in an `X-Muru-Sendfile` response header must lie in for the file to be served; the release's when absent, and an empty list refuses every hint. `source:SUBDIR`, or a relative path, is taken from the release's source directory, and `media:SUBDIR` from the media part. |
 | `threads` | integer or table, {ref}`[tool.muru.mounts.NAME.threads] <config-project-tool-muru-mounts-name-threads>` |  | Threads of the mount's own, for a WSGI or gRPC mount; it shares the worker's pool when absent. |
 | `tracing_middleware` | boolean | `false` | Wrap the mount's application in wrapture's request middleware when tracing is on, so each request records as one tree. For an application no framework instrumentation records requests for. |
@@ -530,11 +530,11 @@ The same keys apply at `[tool.muru.groups.NAME.scaling]`.
 | `min_spare` | integer | `1` | Spare mode: scale out when fewer idle workers than this remain. |
 | `min_workers` | integer | `1` | The fewest workers. |
 | `mode` | string | `"static"` | How the group is scaled. `static`: A fixed worker count, the default. `spare`: Keep between min_spare and max_spare idle workers, Apache-style. `target`: Track a slot utilization and a queue wait target. |
-| `queue_wait_p95` | string |  | Target mode: scale out while the p95 queue wait is over this, for example 100ms; off when absent. |
 | `reap_interval` | string | `"60s"` | At most one worker reaped per this interval. |
 | `scale_in_window` | string | `"10m"` | How long every scale-in condition must hold. |
 | `scale_out_window` | string | `"5s"` | How long a scale-out condition must hold. |
-| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. |
+| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. For a group with an event loop, also the share of a core each worker is to use. |
+| `wait_p95` | string |  | Spare and target modes: scale out while the p95 of the requests' waits is over this, for example 100ms, and do not scale in. The waits are those in the edge's queue for a worker, and those for a worker's event loop. Off when absent. |
 
 (config-project-tool-muru-serve)=
 ## `[tool.muru.serve]`

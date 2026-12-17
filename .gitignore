@@ -31,6 +31,7 @@ build/
 /fuzz/artifacts/
 /fuzz/corpus/
 /bench/results/
+/bench/pages/held/target/
 
 # Local tooling
 /.env

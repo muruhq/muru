@@ -316,6 +316,12 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
+        name: "muru_slots_held_open",
+        kind: Kind::Gauge,
+        help: "Busy slots of the event loop held by a connection that stays open: a WebSocket or an event stream.",
+        modes: Modes::All,
+    },
+    Family {
         name: "muru_slots_total",
         kind: Kind::Gauge,
         help: "Worker slots across the workers, by side: threads, or the event loop's concurrency.",
@@ -334,9 +340,9 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
-        name: "muru_capacity_utilisation",
+        name: "muru_capacity_utilization",
         kind: Kind::Gauge,
-        help: "Busy worker slots over the slots, of the busier side, averaged over the last 30 seconds.",
+        help: "The share of a group in use: its busy slots over its slots, of the busier side, or the share of a core each worker with an event loop uses, whichever is larger, averaged over the last 30 seconds.",
         modes: Modes::All,
     },
     Family {
@@ -571,6 +577,12 @@ pub const FAMILIES: &[Family] = &[
         name: "muru_connections_refused_total",
         kind: Kind::Counter,
         help: "Connections a listener refused, by reason: client_limit, overloaded (answered 503) or paused (closed).",
+        modes: Modes::All,
+    },
+    Family {
+        name: "muru_accept_failures_total",
+        kind: Kind::Counter,
+        help: "Connections a listener could not accept, by reason: resources (the process or the system was out of open files, buffers or memory) or connection (the client had gone).",
         modes: Modes::All,
     },
     Family {
@@ -1061,6 +1073,7 @@ struct Inner {
     rate_limited: BTreeMap<(String, String, String), u64>,
     /// TLS handshakes by listener and result (section 4.3).
     tls_handshakes: BTreeMap<(String, &'static str), u64>,
+    accept_failures: BTreeMap<(String, &'static str), u64>,
     /// Requests that arrived through a tunnel, by application, the
     /// tunnel's listener and status class (sections 13.17 and 13.18).
     tunnel_requests: BTreeMap<(String, String, String), u64>,
@@ -1305,6 +1318,17 @@ impl Metrics {
             .or_default() += 1;
     }
 
+    /// Count a connection a listener could not accept (section 4.18,
+    /// issue 1356) by what the failure was about: `resources` or
+    /// `connection`.
+    pub fn count_accept_failure(&self, listener: &str, reason: &'static str) {
+        let mut inner = self.inner.lock().expect("metrics poisoned");
+        *inner
+            .accept_failures
+            .entry((listener.to_owned(), reason))
+            .or_default() += 1;
+    }
+
     /// Every sample of the request metrics.
     pub fn samples(&self) -> Vec<Sample> {
         let inner = self.inner.lock().expect("metrics poisoned");
@@ -1526,6 +1550,17 @@ impl Metrics {
                 labels: vec![
                     ("listener".to_owned(), listener.clone()),
                     ("result".to_owned(), (*result).to_owned()),
+                ],
+                value: *count as f64,
+            });
+        }
+
+        for ((listener, reason), count) in &inner.accept_failures {
+            samples.push(Sample {
+                name: "muru_accept_failures_total".to_owned(),
+                labels: vec![
+                    ("listener".to_owned(), listener.clone()),
+                    ("reason".to_owned(), (*reason).to_owned()),
                 ],
                 value: *count as f64,
             });
@@ -1767,24 +1802,24 @@ impl Connects {
     }
 }
 
-/// How many seconds of samples `muru_capacity_utilisation` averages.
-const UTILISATION_WINDOW: usize = 30;
+/// How many seconds of samples `muru_capacity_utilization` averages.
+const UTILIZATION_WINDOW: usize = 30;
 
 /// Section 11.1: each group's busy slots over its slots, sampled every
-/// second and averaged over the last `UTILISATION_WINDOW`, a saturation
+/// second and averaged over the last `UTILIZATION_WINDOW`, a saturation
 /// signal for an autoscaler that the moment of a scrape cannot give: an
 /// I/O-bound application waiting on its database shows little CPU while
 /// its slots are full. A group whose workers have threads and an event
 /// loop is sampled on each side and reported as its busier side, the
 /// one that runs out first. One edge runs in a process, so one record
 /// serves.
-pub static UTILISATION: Utilisation = Utilisation {
+pub static UTILIZATION: Utilization = Utilization {
     windows: Mutex::new(BTreeMap::new()),
 };
 
 /// The recent busy and total slots of each group, on its threads and on
 /// its event loop.
-pub struct Utilisation {
+pub struct Utilization {
     windows: Mutex<BTreeMap<GroupKey, Vec<Sides>>>,
 }
 
@@ -1795,11 +1830,11 @@ type Sides = [(usize, usize); 2];
 /// A group by its application, release and name.
 type GroupKey = (String, String, String);
 
-impl Utilisation {
+impl Utilization {
     /// Take one second's sample of every group the routing has, and
     /// forget the groups it no longer has.
     pub fn sample(&self, routing: &Routing) {
-        let mut windows = self.windows.lock().expect("utilisation poisoned");
+        let mut windows = self.windows.lock().expect("utilization poisoned");
         let mut seen = BTreeMap::new();
 
         for pools in routing.app_pools() {
@@ -1822,7 +1857,7 @@ impl Utilisation {
                 let key = (app.to_owned(), release.to_owned(), group.clone());
                 let mut window = windows.remove(&key).unwrap_or_default();
 
-                if window.len() == UTILISATION_WINDOW {
+                if window.len() == UTILIZATION_WINDOW {
                     window.remove(0);
                 }
 
@@ -1834,9 +1869,9 @@ impl Utilisation {
         *windows = seen;
     }
 
-    /// `muru_capacity_utilisation` for every group sampled.
+    /// `muru_capacity_utilization` for every group sampled.
     pub fn samples(&self) -> Vec<Sample> {
-        let windows = self.windows.lock().expect("utilisation poisoned");
+        let windows = self.windows.lock().expect("utilization poisoned");
 
         windows
             .iter()
@@ -1855,7 +1890,7 @@ impl Utilisation {
                 };
 
                 Sample::new(
-                    "muru_capacity_utilisation",
+                    "muru_capacity_utilization",
                     &[
                         ("app", app.as_str()),
                         ("release", release.as_str()),
@@ -1871,7 +1906,7 @@ impl Utilisation {
 /// Gauges from the worker pools of the routing tables in force: slots
 /// and queue depth per group, and the snapshot version.
 pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
-    let mut samples = UTILISATION.samples();
+    let mut samples = UTILIZATION.samples();
     samples.extend(crate::health::HEALTH.samples());
     samples.extend(CONNECTS.samples());
 
@@ -1951,6 +1986,15 @@ pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
                 ];
                 samples.push(Sample::new("muru_slots_busy", &labels, busy as f64));
                 samples.push(Sample::new("muru_slots_total", &labels, slots as f64));
+
+                // Issue 1364: the connections that stay open take slots
+                // and may do no work, so they are sampled apart for what
+                // reads the slots as load.
+
+                if side == crate::link::SIDE_LOOP {
+                    let open: usize = workers.iter().map(|worker| worker.loop_open).sum();
+                    samples.push(Sample::new("muru_slots_held_open", &labels, open as f64));
+                }
             }
         }
     }
@@ -2551,7 +2595,7 @@ mod tests {
     }
 
     /// What a request waited in all: for a worker, for a thread, and
-    /// for the GIL and the event loop as its worker totalled them where
+    /// for the GIL and the event loop as its worker totaled them where
     /// it said, the phases of those names otherwise. A request that
     /// waited for nothing is observed as zero, and one the edge
     /// answered is not observed.

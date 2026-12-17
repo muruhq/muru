@@ -129,12 +129,12 @@ pub struct Opening {
     pub directory: String,
     /// What it takes.
     pub traffic: Traffic,
-    /// The client URL paths it takes requests under, normalised; every
+    /// The client URL paths it takes requests under, normalized; every
     /// path when empty (issue 909).
     pub paths: Vec<String>,
 }
 
-/// A detour's scope as given (issue 909), checked and normalised: each
+/// A detour's scope as given (issue 909), checked and normalized: each
 /// path starts with `/` and loses a trailing slash, duplicates go, and
 /// the list is sorted. `/` alone is every path, which is no scope, so it
 /// is refused for leaving `--path` out.

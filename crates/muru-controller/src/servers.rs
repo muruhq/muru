@@ -47,7 +47,7 @@ const EVENTS: EventNames = EventNames {
     gave_up: "server.gave_up",
     stopped: "server.stopped",
     killed: "server.killed",
-    daemonised: "server.daemonised",
+    daemonized: "server.daemonized",
 };
 
 /// Where one instance listens.
@@ -2052,7 +2052,7 @@ mod tests {
             servers.release();
         }
 
-        // Neither adoption signalled the process.
+        // Neither adoption signaled the process.
 
         assert_eq!(bystander.try_wait().unwrap(), None);
         bystander.kill().unwrap();

@@ -33,9 +33,9 @@ just vm-bench --baseline a1e7a67 --connections 32 --repeat 3
 ```
 
 Muru is run from `target/release/muructl` (`cargo build --release -p muructl`,
-or set `MURUCTL`), with the runtime library built optimised into the
+or set `MURUCTL`), with the runtime library built optimized into the
 interpreter running the harness (`cd packages/muru && uv run --project ../..
-maturin develop --release`; `just dev` builds it unoptimised, which is not
+maturin develop --release`; `just dev` builds it unoptimized, which is not
 what a wheel ships). `just vm-bench --baseline REV` builds REV the same way
 beside the working tree, in the VM, and runs it as `muru-baseline`, so that
 the cost added to a request since then is measured on the same machine in
@@ -59,11 +59,38 @@ rate and error counts, and anything below 1.0 is not a valid measurement.
 
 ## The documentation's figures
 
-`pages/` holds the measurements behind the Performance and WSGI vs ASGI
-pages of the documentation: the application (`pages_app.py`), the script
-that runs Muru, gunicorn, uvicorn and Granian through each scenario
-(`run.py`), and the script that draws the pages' charts and prints their
-tables from the results (`charts.py`). It runs on Linux only:
+`pages/` holds the measurements behind the Performance, WSGI vs ASGI and
+Free threading pages of the documentation. For the first two it has the
+application (`pages_app.py`), the script that runs Muru, gunicorn, uvicorn
+and Granian through each scenario (`run.py`), and the script that draws
+the pages' charts and prints their tables from the results (`charts.py`).
+
+`run.py`'s docstring describes each scenario. Between them they measure
+a hello world and Muru's share of a longer response, requests of uneven
+cost, a blocking handler on a pool of threads, gunicorn and uvicorn with
+their connections spread among their processes, every server behind nginx
+in four arrangements, TLS, idle connections, and CPU views beside
+long-lived event streams (`mixed_app.py`). Muru runs under the daemon,
+and under `muructl run` and `muructl serve` as well where the pages
+compare the three.
+
+Most scenarios send their requests as visits: new connections at a steady
+rate, each sending two requests and closing. `oha` keeps its connections
+for a whole run, which no visitor does and which favors Muru over servers
+whose processes accept connections themselves, so it is used only where
+the cost of a request or a server's peak is what is measured. Two clients
+written in Rust are in `held/`: `visits` sends the visits, and `held`
+holds the event streams open.
+
+What a millisecond of Python is, in loop iterations, is measured once at
+the start of a run and shared by every server, so that each does the same
+work for a request. A cell printed as `DISTURBED` had another process in
+the machine take a tenth of a CPU or more while it was measured, and
+should be measured again.
+
+The measurements run on Linux only, with nginx installed for the
+scenarios that use it, and take several hours in all; name scenarios to run
+only those:
 
     just vm-bench-pages --server-cpus 0-5 --load-cpus 6-7
     uv run python bench/pages/charts.py bench/results/pages-<time>
@@ -72,7 +99,23 @@ The first leaves its results in the VM, under `~/muru/bench/results/`; copy
 the directory to the host before drawing the charts.
 
 The results the pages were written from are kept in `pages/results/`, with
-the versions and the machine in its `manifest.json`, so the charts and
-tables can be redrawn without a run:
+the versions and the machine in manifests beside them, so the charts and
+tables can be redrawn without a run. `manifest.json` goes with `hello` and
+`proxy`, `mixed-manifest.json` with the limit and capacity
+parts of `mixed`, and `visits-manifest.json` with the rest:
 
     uv run python bench/pages/charts.py bench/pages/results
+
+The Free threading page has scripts of its own, which use the others'.
+`free.py` runs each scenario on a Python with the GIL and on a
+free-threaded one, with three starts of each server, and its docstring
+describes them. The handlers are in `free_app.py` and a Django page in
+`django_app.py`, and `free_charts.py` draws the charts and prints the
+tables. The VM recipe installs the free-threaded Python, and builds Muru
+for it. The whole run takes just under three hours:
+
+    just vm-bench-free-threading --server-cpus 0-5 --load-cpus 6-7
+    uv run python bench/pages/free_charts.py bench/pages/results
+
+Its results are the `free-*.json` files in `pages/results/`, with
+`free-manifest.json` beside them.

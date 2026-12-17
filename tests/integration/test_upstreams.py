@@ -3,7 +3,7 @@
 An `[upstream.NAME]` table names an unmanaged HTTP server that routes,
 static fallbacks, traffic shares and authentication sub-requests can
 target, over HTTP/1.1, h2c or h2 with TLS, by TCP or Unix socket. The
-edge re-serialises the request after strict normalisation, spreads
+edge re-serializes the request after strict normalization, spreads
 requests over the addresses, ejects one whose requests fail and probes a
 configured path; X-Muru headers from the upstream mean nothing unless it
 is trusted.

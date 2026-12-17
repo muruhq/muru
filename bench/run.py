@@ -343,7 +343,7 @@ def tail(path: Path, lines: int = 20) -> str:
         return ""
 
 
-def summarise(report: dict[str, Any]) -> dict[str, Any]:
+def summarize(report: dict[str, Any]) -> dict[str, Any]:
     summary = report.get("summary", {})
     percentiles = report.get("latencyPercentiles", {})
     return {
@@ -455,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop(process)
                 time.sleep(args.pause)
 
-            run = {"scenario": scenario, "server": server.name, **summarise(report)}
+            run = {"scenario": scenario, "server": server.name, **summarize(report)}
             results["runs"].append(run)
             print(
                 f"{run['requests_per_second']:10.0f} req/s  p50 {run['p50_ms']:.2f} ms  "

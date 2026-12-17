@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 345" width="960" height="345" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Requests a second, peak, by how 16 threads are split into processes x threads">
+<rect width="960" height="345" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
+<text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">Requests a second, peak, by how 16 threads are split into processes x threads</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">The middle of three starts. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">With the GIL</text>
+<rect x="141" y="61" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="156.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Free-threaded</text>
+<text x="62.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">2 ms of Python</text>
+<line x1="62" x2="322" y1="302.0" y2="302.0" stroke="#e6e6e6"/>
+<text x="56.0" y="306.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="62" x2="322" y1="254.5" y2="254.5" stroke="#e6e6e6"/>
+<text x="56.0" y="258.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">500</text>
+<line x1="62" x2="322" y1="207.0" y2="207.0" stroke="#e6e6e6"/>
+<text x="56.0" y="211.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">1000</text>
+<line x1="62" x2="322" y1="159.5" y2="159.5" stroke="#e6e6e6"/>
+<text x="56.0" y="163.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">1500</text>
+<line x1="62" x2="322" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
+<text x="56.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">2000</text>
+<text x="94.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1 x 16</text>
+<path d="M74.0,302.0 V258.5 Q74.0,254.5 78.0,254.5 H88.5 Q92.5,254.5 92.5,258.5 V302.0 Z" fill="#257de0"/>
+<text x="83.2" y="250.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">500</text>
+<path d="M94.5,302.0 V132.3 Q94.5,128.3 98.5,128.3 H109.0 Q113.0,128.3 113.0,132.3 V302.0 Z" fill="#f47230"/>
+<text x="103.8" y="124.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1829</text>
+<text x="159.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2 x 8</text>
+<path d="M139.0,302.0 V220.2 Q139.0,216.2 143.0,216.2 H153.5 Q157.5,216.2 157.5,220.2 V302.0 Z" fill="#257de0"/>
+<text x="148.2" y="212.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">904</text>
+<path d="M159.5,302.0 V139.7 Q159.5,135.7 163.5,135.7 H174.0 Q178.0,135.7 178.0,139.7 V302.0 Z" fill="#f47230"/>
+<text x="168.8" y="131.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1751</text>
+<text x="224.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4 x 4</text>
+<path d="M204.0,302.0 V159.3 Q204.0,155.3 208.0,155.3 H218.5 Q222.5,155.3 222.5,159.3 V302.0 Z" fill="#257de0"/>
+<text x="213.2" y="151.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1544</text>
+<path d="M224.5,302.0 V145.5 Q224.5,141.5 228.5,141.5 H239.0 Q243.0,141.5 243.0,145.5 V302.0 Z" fill="#f47230"/>
+<text x="233.8" y="137.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1690</text>
+<text x="289.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">8 x 2</text>
+<path d="M269.0,302.0 V135.7 Q269.0,131.7 273.0,131.7 H283.5 Q287.5,131.7 287.5,135.7 V302.0 Z" fill="#257de0"/>
+<text x="278.2" y="127.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1792</text>
+<path d="M289.5,302.0 V125.7 Q289.5,121.7 293.5,121.7 H304.0 Q308.0,121.7 308.0,125.7 V302.0 Z" fill="#f47230"/>
+<text x="298.8" y="117.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">1898</text>
+<text x="372.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">2 ms of Python, 20 ms wait</text>
+<line x1="372" x2="632" y1="302.0" y2="302.0" stroke="#e6e6e6"/>
+<text x="366.0" y="306.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="372" x2="632" y1="254.5" y2="254.5" stroke="#e6e6e6"/>
+<text x="366.0" y="258.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">200</text>
+<line x1="372" x2="632" y1="207.0" y2="207.0" stroke="#e6e6e6"/>
+<text x="366.0" y="211.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">400</text>
+<line x1="372" x2="632" y1="159.5" y2="159.5" stroke="#e6e6e6"/>
+<text x="366.0" y="163.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">600</text>
+<line x1="372" x2="632" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
+<text x="366.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">800</text>
+<text x="404.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1 x 16</text>
+<path d="M384.0,302.0 V187.8 Q384.0,183.8 388.0,183.8 H398.5 Q402.5,183.8 402.5,187.8 V302.0 Z" fill="#257de0"/>
+<text x="393.2" y="179.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">498</text>
+<path d="M404.5,302.0 V140.0 Q404.5,136.0 408.5,136.0 H419.0 Q423.0,136.0 423.0,140.0 V302.0 Z" fill="#f47230"/>
+<text x="413.8" y="132.0" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">699</text>
+<text x="469.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2 x 8</text>
+<path d="M449.0,302.0 V140.7 Q449.0,136.7 453.0,136.7 H463.5 Q467.5,136.7 467.5,140.7 V302.0 Z" fill="#257de0"/>
+<text x="458.2" y="132.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">696</text>
+<path d="M469.5,302.0 V140.5 Q469.5,136.5 473.5,136.5 H484.0 Q488.0,136.5 488.0,140.5 V302.0 Z" fill="#f47230"/>
+<text x="478.8" y="132.5" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">697</text>
+<text x="534.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4 x 4</text>
+<path d="M514.0,302.0 V140.8 Q514.0,136.8 518.0,136.8 H528.5 Q532.5,136.8 532.5,140.8 V302.0 Z" fill="#257de0"/>
+<text x="523.2" y="132.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">696</text>
+<path d="M534.5,302.0 V141.6 Q534.5,137.6 538.5,137.6 H549.0 Q553.0,137.6 553.0,141.6 V302.0 Z" fill="#f47230"/>
+<text x="543.8" y="133.6" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">692</text>
+<text x="599.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">8 x 2</text>
+<path d="M579.0,302.0 V141.2 Q579.0,137.2 583.0,137.2 H593.5 Q597.5,137.2 597.5,141.2 V302.0 Z" fill="#257de0"/>
+<text x="588.2" y="133.2" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">694</text>
+<path d="M599.5,302.0 V140.4 Q599.5,136.4 603.5,136.4 H614.0 Q618.0,136.4 618.0,140.4 V302.0 Z" fill="#f47230"/>
+<text x="608.8" y="132.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">697</text>
+<text x="682.0" y="92.0" font-size="12" fill="#191919" text-anchor="start" font-weight="600">10 ms of Python, 20 ms wait</text>
+<line x1="682" x2="942" y1="302.0" y2="302.0" stroke="#e6e6e6"/>
+<text x="676.0" y="306.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">0</text>
+<line x1="682" x2="942" y1="254.5" y2="254.5" stroke="#e6e6e6"/>
+<text x="676.0" y="258.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">100</text>
+<line x1="682" x2="942" y1="207.0" y2="207.0" stroke="#e6e6e6"/>
+<text x="676.0" y="211.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">200</text>
+<line x1="682" x2="942" y1="159.5" y2="159.5" stroke="#e6e6e6"/>
+<text x="676.0" y="163.5" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">300</text>
+<line x1="682" x2="942" y1="112.0" y2="112.0" stroke="#e6e6e6"/>
+<text x="676.0" y="116.0" font-size="11" fill="#666666" text-anchor="end" font-weight="normal">400</text>
+<text x="714.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">1 x 16</text>
+<path d="M694.0,302.0 V259.7 Q694.0,255.7 698.0,255.7 H708.5 Q712.5,255.7 712.5,259.7 V302.0 Z" fill="#257de0"/>
+<text x="703.2" y="251.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">98</text>
+<path d="M714.5,302.0 V143.7 Q714.5,139.7 718.5,139.7 H729.0 Q733.0,139.7 733.0,143.7 V302.0 Z" fill="#f47230"/>
+<text x="723.8" y="135.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">342</text>
+<text x="779.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">2 x 8</text>
+<path d="M759.0,302.0 V222.3 Q759.0,218.3 763.0,218.3 H773.5 Q777.5,218.3 777.5,222.3 V302.0 Z" fill="#257de0"/>
+<text x="768.2" y="214.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">176</text>
+<path d="M779.5,302.0 V151.7 Q779.5,147.7 783.5,147.7 H794.0 Q798.0,147.7 798.0,151.7 V302.0 Z" fill="#f47230"/>
+<text x="788.8" y="143.7" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">325</text>
+<text x="844.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">4 x 4</text>
+<path d="M824.0,302.0 V166.4 Q824.0,162.4 828.0,162.4 H838.5 Q842.5,162.4 842.5,166.4 V302.0 Z" fill="#257de0"/>
+<text x="833.2" y="158.4" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">294</text>
+<path d="M844.5,302.0 V158.8 Q844.5,154.8 848.5,154.8 H859.0 Q863.0,154.8 863.0,158.8 V302.0 Z" fill="#f47230"/>
+<text x="853.8" y="150.8" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">310</text>
+<text x="909.5" y="318.0" font-size="11" fill="#666666" text-anchor="middle" font-weight="normal">8 x 2</text>
+<path d="M889.0,302.0 V137.3 Q889.0,133.3 893.0,133.3 H903.5 Q907.5,133.3 907.5,137.3 V302.0 Z" fill="#257de0"/>
+<text x="898.2" y="129.3" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">355</text>
+<path d="M909.5,302.0 V137.1 Q909.5,133.1 913.5,133.1 H924.0 Q928.0,133.1 928.0,137.1 V302.0 Z" fill="#f47230"/>
+<text x="918.8" y="129.1" font-size="10" fill="#191919" text-anchor="middle" font-weight="normal">356</text>
+</svg>

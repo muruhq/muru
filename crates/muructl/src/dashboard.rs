@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 use muru_dashboard::{Data, History, MetricsSource, RequestRow, Sampler, Source, Summary, Worker};
 use muru_edge::Pools;
 use muru_edge::access::{AccessLog, RING_CAPACITY, Record, format_bytes, format_duration};
-use muru_edge::metrics::edge_samples;
 
 use muru_controller::logs::Logs;
 
@@ -112,6 +111,7 @@ pub async fn start(
     let sampled_pools = Arc::clone(&inputs.pools);
     let sampled_log = Arc::clone(&inputs.access_log);
     let sampled_connections = inputs.connections.clone();
+    let sampled_processes = Arc::clone(&inputs.processes);
     tokio::spawn(async move {
         let mut sampler = Sampler::default();
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
@@ -119,7 +119,8 @@ pub async fn start(
         loop {
             ticks.tick().await;
             let routing = sampled_pools.current();
-            let samples = edge_samples(sampled_log.metrics(), &routing, &sampled_connections);
+            let samples =
+                sampled_processes.edge_samples(&sampled_log, &routing, &sampled_connections);
             let workers = routing.default_pool().workers().len() as u64;
             let reading = muru_controller::dashboard::reading(&samples, workers);
             let now = SystemTime::now()
@@ -140,8 +141,8 @@ pub async fn start(
         })
     });
     let requests = request_source(inputs.recorder.clone(), &inputs.app, bound);
-    let summarised = Arc::clone(&history);
-    let source: Source = Arc::new(move || collect(&inputs, &summarised));
+    let summarized = Arc::clone(&history);
+    let source: Source = Arc::new(move || collect(&inputs, &summarized));
     tokio::spawn(async move {
         if let Err(error) = muru_dashboard::serve(
             listener, source, metrics, history, debug, processes, requests,
@@ -155,7 +156,7 @@ pub async fn start(
 }
 
 /// Section 10.7: a request's record for its page, its panels drawn from
-/// their templates and sanitised as the toolbar draws them.
+/// their templates and sanitized as the toolbar draws them.
 fn request_source(
     recorder: Option<Arc<muru_edge::recorder::Recorder>>,
     app: &str,

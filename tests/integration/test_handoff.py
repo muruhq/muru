@@ -14,6 +14,7 @@ import contextlib
 import http.client
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -123,6 +124,89 @@ def test_a_mount_without_the_setting_raises_and_takes_no_websocket(
         connect(f"ws://127.0.0.1:{server.port}/plain/ws", open_timeout=10)
 
     assert refused.value.response.status_code == 409
+
+
+def test_a_handed_request_that_waits_for_the_event_loop_says_so(server: support.Server) -> None:
+    """Issue 1377: two requests handed to an application that holds the
+    loop run one after the other, and the second's wait is its loop
+    stretch, not its application's time."""
+
+    responses: list[support.Response] = []
+    clients = [
+        threading.Thread(target=lambda: responses.append(server.get("/spin"))) for _ in range(2)
+    ]
+
+    for client in clients:
+        client.start()
+
+    for client in clients:
+        client.join()
+
+    waits = []
+
+    for response in responses:
+        assert response.status == 200, response.body
+        found = re.search(r"\bloop;dur=([0-9.]+)", response.header("server-timing") or "")
+        waits.append(float(found.group(1)) if found else 0.0)
+
+    assert max(waits) >= 150, waits
+    assert min(waits) < 100, waits
+
+
+def test_handoffs_over_the_loops_concurrency_are_counted(tmp_path: Path) -> None:
+    """Issue 1376: a view's thread is free once it has handed its request
+    to the event loop, so handoffs are not held to the loop's
+    `concurrency`. The loop's busy slots say how many it holds, over its
+    slots, and not that it is merely full."""
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "app.py").write_text(
+        "import asyncio\n\n"
+        "async def stream(scope, receive, send):\n"
+        "    headers = [(b'content-type', b'text/event-stream')]\n"
+        "    await send({'type': 'http.response.start', 'status': 200, 'headers': headers})\n"
+        "    await send({'type': 'http.response.body', 'body': b'data: 0\\n\\n',"
+        " 'more_body': True})\n"
+        "    await asyncio.sleep(600)\n\n"
+        "def application(environ, start_response):\n"
+        "    return environ['muru.wsgi_to_asgi'].handoff(stream)\n"
+    )
+    (project / "muru.toml").write_text(
+        'entrypoint = "app:application"\nhandoff = "asgi"\nthreads = 2\nconcurrency = 3\n'
+    )
+    instance = support.start(str(project), workers=1, threads=None, chdir=None)
+    streams: list[socket.socket] = []
+
+    try:
+        for _ in range(8):
+            stream = socket.create_connection(("127.0.0.1", instance.port), timeout=10)
+            stream.sendall(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n")
+            streams.append(stream)
+
+        for stream in streams:
+            head = b""
+
+            while b"data: 0" not in head:
+                head += stream.recv(4096)
+
+        assert instance.dashboard_port is not None
+        connection = http.client.HTTPConnection("127.0.0.1", instance.dashboard_port, timeout=10)
+        connection.request("GET", "/metrics")
+        metrics = connection.getresponse().read().decode()
+        connection.close()
+        on_loop = {
+            name: float(value)
+            for name, value in re.findall(
+                r'^(muru_slots_(?:busy|total))\{[^}]*side="loop"[^}]*\} (\S+)$', metrics, re.M
+            )
+        }
+        assert on_loop == {"muru_slots_busy": 8.0, "muru_slots_total": 3.0}, on_loop
+    finally:
+        for stream in streams:
+            stream.close()
+
+        instance.stop()
 
 
 def test_the_wsgi_response_after_a_handoff_is_ignored(server: support.Server) -> None:

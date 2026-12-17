@@ -317,7 +317,7 @@ writes it to no file.
   address.
 
 - The [metrics](metrics.md) count the requests in
-  `muru_tunnel_requests_total`, labelled with the application, the
+  `muru_tunnel_requests_total`, labeled with the application, the
   listener's name and the status class.
 
 - `muructl events` shows `tunnel.started`, `tunnel.adopted`,

@@ -1,6 +1,6 @@
 """Starlette, FastAPI and Django's ASGI handler through muructl run.
 
-Each framework's own behaviour over HTTP, as the WSGI framework tests
+Each framework's own behavior over HTTP, as the WSGI framework tests
 check for Flask and Django, plus WebSockets and the lifespan state for the
 two frameworks that have them.
 """

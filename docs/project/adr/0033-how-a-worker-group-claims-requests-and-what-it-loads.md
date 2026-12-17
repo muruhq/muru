@@ -60,7 +60,7 @@ For the `mounts` subset:
   the group's own after the fork.
 
 - Import every mount in the host as now, and have a group's workers
-  realise, start and serve only the listed ones, with the default mount
+  realize, start and serve only the listed ones, with the default mount
   always among them.
 
 ## Decision outcome
@@ -96,7 +96,7 @@ group's `mounts` lists the named mounts its workers serve; the default
 mount, which is the release's entrypoint and carries its hooks, is
 always served. The host imports every mount before the fork as now, so
 a broken entrypoint still fails the release early and the preload stays
-shared; a worker of the group realises, starts the lifespan of, and
+shared; a worker of the group realizes, starts the lifespan of, and
 declares in HELLO only its own mounts. With per-worker imports, a
 worker imports only its own. A group's paths must lie within mounts it
 serves: for each path of the group and each named mount it leaves out,

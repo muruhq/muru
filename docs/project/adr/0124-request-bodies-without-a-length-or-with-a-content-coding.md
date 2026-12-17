@@ -102,7 +102,7 @@ asks.
 - Good: `max_body_size` bounds what the application is given, decoded
   or not, so a decompression bomb stops at the limit.
 
-- Bad: behaviour changes. Clients that sent chunked or compressed
+- Bad: behavior changes. Clients that sent chunked or compressed
   bodies to an application that never asked for them are refused until
   it does.
 
