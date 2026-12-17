@@ -66,9 +66,9 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_auth_requests_total` | counter | result | [authentication sub-requests](auth-subrequests.md) by result: `allowed`, `cached`, `denied` or `unavailable` |
 | `muru_queue_depth` | gauge | app, release, group | requests waiting for a slot |
 | `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
-| `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) does not count them as load |
+| `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) in spare mode leaves them out until the slots are nearly all taken |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
-| `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, sampled every second and averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
+| `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, or the share of a core each worker with an event loop uses when that is larger, averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
@@ -477,15 +477,28 @@ More workers under the same quota use it up sooner.
 
 CPU is a poor signal to scale a Python web application on: one whose
 threads all wait on its database uses little CPU while requests queue.
-How many slots are busy, and how long requests wait for one, say more:
+How full the workers are, and how long requests wait, say more:
 
-- `muru_capacity_utilisation` is the share of a group's slots in use,
-  averaged over the last 30 seconds, from 0 to 1. A sustained value near
-  1 means requests are starting to queue. For a group whose workers have
-  threads and an event loop it is the busier side's share.
-- The `queue` phase of `muru_request_duration_seconds` is how long
-  requests waited for a slot:
-  `histogram_quantile(0.95, sum by (le) (rate(muru_request_duration_seconds_bucket{phase="queue"}[2m])))`.
+- `muru_capacity_utilisation` is the share of a group in use, averaged
+  over the last 30 seconds. A sustained value near 1 means requests are
+  starting to wait.
+
+  - For workers with threads, it is the share of their slots that are
+    busy.
+  - For workers with an event loop, it is the share of their slots taken,
+    open WebSockets and event streams among them, or the share of a core
+    each worker uses, whichever is larger. A loop that computes without
+    pause is full with few of its slots taken.
+  - For workers with both, it is the larger of the two.
+
+  It is what Muru's own [target mode](scaling.md#scaling-an-asgi-group)
+  scales on.
+
+- The `queue` phase of `muru_request_phase_seconds` is how long requests
+  waited at the edge for a slot, and its `loop` phase how long they waited
+  for their worker's event loop. An ASGI application's requests wait in the
+  second. The 95th percentile of each is
+  `histogram_quantile(0.95, sum by (le, phase) (rate(muru_request_phase_seconds_bucket{phase=~"queue|loop"}[2m])))`.
 
 A Kubernetes HorizontalPodAutoscaler reads the first as a pods metric
 through the Prometheus adapter, with a target average such as `0.7`; a

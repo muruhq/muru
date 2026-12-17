@@ -40,8 +40,8 @@ The upgrade runs the application on fewer workers than it has at its
 peak: partway through, each release has half of them. Pick a time when
 the application needs no more than that. `muructl scale status shop`
 shows how many of the release's slots are busy, and
-`muru_capacity_utilisation` in the [metrics](metrics.md) shows it over
-time.
+`muru_capacity_utilisation` in the [metrics](metrics.md) shows how full
+its workers are over time.
 
 ## Start the new release held, with one worker
 

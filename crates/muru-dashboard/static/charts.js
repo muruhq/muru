@@ -263,7 +263,7 @@
         chart(
           document.getElementById("chart-waits"), "What requests waited for, p95",
           ["gilwait", "loopheld", "gcpause"], ["GIL", "event loop", "garbage collection"], " ms",
-          { keys: ["utilisation"], labels: ["slots busy"], unit: "%", scale: "share", range: [0, 100] }
+          { keys: ["utilisation"], labels: ["capacity in use"], unit: "%", scale: "share", range: [0, 100] }
         );
         chart(
           document.getElementById("chart-edge"), "The edge: loop lag p95 and CPU",

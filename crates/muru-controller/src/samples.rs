@@ -230,6 +230,41 @@ pub fn scaler_samples(app: &str, release: &str, group: &GroupScaling, now: Insta
     samples
 }
 
+/// Raise a release's `muru_capacity_utilisation` to the share of a core
+/// its workers use, where that is the larger (issue 1381). The edge
+/// counts slots, and an event loop has so many that requests which
+/// compute fill its core long before them; how much CPU the workers use
+/// is known to their controller alone. It is the larger share that
+/// target mode scales on, so an autoscaler outside Muru reads the same.
+pub fn count_cores(samples: &mut [Sample], app: &str, release: &str, groups: &[GroupScaling]) {
+    for sample in samples {
+        if sample.name != "muru_capacity_utilisation" {
+            continue;
+        }
+
+        let label = |name: &str| {
+            sample
+                .labels
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        if label("app") != Some(app) || label("release") != Some(release) {
+            continue;
+        }
+
+        let in_use = groups
+            .iter()
+            .find(|group| label("group") == Some(group.name.as_str()))
+            .and_then(|group| group.scaler.loop_in_use());
+
+        if let Some(in_use) = in_use {
+            sample.value = sample.value.max(in_use);
+        }
+    }
+}
+
 /// A release as its controller knows it, for its samples.
 #[derive(Debug, Clone, Copy)]
 pub struct Release<'a> {
@@ -477,6 +512,69 @@ mod tests {
             names(&release_samples(&without, Instant::now())),
             BTreeSet::from(["muru_workers_ready"])
         );
+    }
+
+    #[test]
+    fn a_loop_that_computes_is_in_use_by_the_core_it_uses() {
+        // Issue 1381: four requests that compute are 0.4 percent of a
+        // loop's slots and all of its core.
+
+        let gauge = |release: &str, group: &str, value: f64| {
+            Sample::new(
+                "muru_capacity_utilisation",
+                &[("app", "shop"), ("release", release), ("group", group)],
+                value,
+            )
+        };
+
+        let group = |name: &str, loop_slots: f64, cores: f64| {
+            let mut group = GroupScaling::new(name, crate::model::ScalingSpec::default(), 1, None);
+            let side = if loop_slots > 0.0 { "loop" } else { "threads" };
+            let labels = [
+                ("app", "shop"),
+                ("release", "r1"),
+                ("group", name),
+                ("side", side),
+            ];
+            let edge = [
+                Sample::new("muru_slots_total", &labels, loop_slots.max(4.0)),
+                Sample::new("muru_slots_busy", &labels, 1.0),
+            ];
+            group.observe(Instant::now(), &edge, "shop", "r1", 1, None, None);
+
+            for _ in 0..3 {
+                group.scaler.set_workers(
+                    crate::scaling::WorkerSignals {
+                        cores: Some(cores),
+                        ..Default::default()
+                    },
+                    false,
+                );
+            }
+
+            group
+        };
+
+        let groups = [
+            group("default", 1000.0, 0.95),
+            group("streams", 1000.0, 0.1),
+            group("pages", 0.0, 0.95),
+        ];
+        let mut samples = [
+            gauge("r1", "default", 0.004),
+            gauge("r1", "streams", 0.9),
+            gauge("r1", "pages", 0.25),
+            gauge("r2", "default", 0.004),
+        ];
+        count_cores(&mut samples, "shop", "r1", &groups);
+        let values: Vec<f64> = samples.iter().map(|sample| sample.value).collect();
+
+        // The slots are the larger share for the group holding streams,
+        // a group of threads is read by its slots alone, and another
+        // release is left as it was.
+
+        assert!((values[0] - 0.95).abs() < 1e-9, "{values:?}");
+        assert_eq!(values[1..], [0.9, 0.25, 0.004]);
     }
 
     #[test]

@@ -520,6 +520,25 @@ impl RunProcesses {
         format!("r{}", self.release.load(Ordering::Relaxed))
     }
 
+    /// The edge's samples, with the CPU the workers use counted in the
+    /// groups' utilisation, as the daemon gives them.
+    pub fn edge_samples(
+        &self,
+        access_log: &AccessLog,
+        routing: &muru_edge::routing::Routing,
+        connections: &muru_edge::ConnectionCounts,
+    ) -> Vec<muru_edge::metrics::Sample> {
+        let mut samples = edge_samples(access_log.metrics(), routing, connections);
+
+        if let Some(groups) = self.diagnosing.get() {
+            let groups = groups.lock().expect("scaling poisoned");
+            let ((app, release), scalers) = groups.scaled();
+            muru_controller::samples::count_cores(&mut samples, app, release, scalers);
+        }
+
+        samples
+    }
+
     /// What the workers last reported.
     pub fn status(&self, status: Vec<muru_controller::host::WorkerStatus>) {
         self.seen.lock().expect("run processes poisoned").status = status;
@@ -1197,7 +1216,8 @@ pub async fn metrics_text(
         )
     };
 
-    let samples = edge_samples(access_log.metrics(), &routing, connections)
+    let samples = processes
+        .edge_samples(access_log, &routing, connections)
         .into_iter()
         .chain(releases)
         .chain(system);

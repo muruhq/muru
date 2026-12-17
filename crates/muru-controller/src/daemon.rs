@@ -3719,7 +3719,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 daemon.remove_old_events();
                 daemon.expire_access_overrides().await;
 
-                let samples = match daemon.edge.metrics().await {
+                let samples = match daemon.edge_samples().await {
                     Ok(samples) => Some(samples),
                     Err(error) => {
                         tracing::debug!(%error, "the edge's metrics could not be read");
@@ -7333,10 +7333,22 @@ impl Daemon {
         }
     }
 
+    /// The edge's samples, with what only the daemon knows of its workers
+    /// counted in the groups' utilisation.
+    async fn edge_samples(&self) -> anyhow::Result<Vec<muru_edge::metrics::Sample>> {
+        let mut samples = self.edge.metrics().await?;
+
+        for ((app, id), running) in &self.running {
+            crate::samples::count_cores(&mut samples, app, id, &running.scalers);
+        }
+
+        Ok(samples)
+    }
+
     /// The node's metrics: the edge's samples with the daemon's own
     /// gauges added, as the Prometheus text exposition.
     async fn metrics(&self) -> String {
-        let mut samples = match self.edge.metrics().await {
+        let mut samples = match self.edge_samples().await {
             Ok(samples) => samples,
             Err(error) => {
                 tracing::warn!(%error, "the edge's metrics could not be read");
