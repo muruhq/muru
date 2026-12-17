@@ -4141,7 +4141,7 @@ impl Failing<'_> {
         let description = if end.error.is_empty() {
             "The worker failed before producing a response.".to_owned()
         } else {
-            capitalise(&end.error)
+            capitalize(&end.error)
         };
 
         // Section 7.6: a request the worker's soft timeout interrupted
@@ -4243,7 +4243,7 @@ pub(crate) fn override_from(
 }
 
 /// Start a sentence with a capital letter and end it with a full stop.
-fn capitalise(sentence: &str) -> String {
+fn capitalize(sentence: &str) -> String {
     let mut out: String = sentence
         .chars()
         .take(1)

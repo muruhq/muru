@@ -67,7 +67,7 @@ def test_a_public_address_is_refused_without_public() -> None:
     assert "daemon" in text
 
 
-def test_public_turns_development_behaviours_off() -> None:
+def test_public_turns_development_behaviors_off() -> None:
     process, log = start_raw("--bind", "0.0.0.0", "--port", "auto", "--public")
 
     try:
@@ -85,7 +85,7 @@ def test_public_turns_development_behaviours_off() -> None:
         # The --public line comes after the serving line and the
         # run's places (issue 1142), so the log is read once it is there.
 
-        while "muru: --public: development behaviours are off" not in log.read_text():
+        while "muru: --public: development behaviors are off" not in log.read_text():
             assert time.monotonic() < deadline, log.read_text()
             assert process.poll() is None, log.read_text()
             time.sleep(0.05)

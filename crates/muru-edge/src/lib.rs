@@ -1563,7 +1563,7 @@ impl Edge {
 
             loop {
                 every.tick().await;
-                metrics::UTILISATION.sample(&pools.current());
+                metrics::UTILIZATION.sample(&pools.current());
             }
         });
 

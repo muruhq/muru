@@ -88,7 +88,7 @@ muructl events
 ```
 
 ```
-    16 10:31:31 warning  request.soft_timeout reports@r1               worker 0 (pid 41057): request 01M611161EVA1Y37K66FTQF77W GET /report?months=12 ran past the soft timeout of 3 s at report.py line 14 in summarise, called from report.py line 21 in build_report, called from report.py line 29 in application
+    16 10:31:31 warning  request.soft_timeout reports@r1               worker 0 (pid 41057): request 01M611161EVA1Y37K66FTQF77W GET /report?months=12 ran past the soft timeout of 3 s at report.py line 14 in summarize, called from report.py line 21 in build_report, called from report.py line 29 in application
 ```
 
 and the release's log has the whole traceback, ending in the exception
@@ -99,7 +99,7 @@ muructl logs reports
 ```
 
 ```
-2026-11-02T10:31:31.284Z muru.worker[0]:   File "/Users/you/reports/report.py", line 14, in summarise
+2026-11-02T10:31:31.284Z muru.worker[0]:   File "/Users/you/reports/report.py", line 14, in summarize
 2026-11-02T10:31:31.284Z muru.worker[0]:     total += row * row % 7
 2026-11-02T10:31:31.284Z muru.worker[0]:     ^^^^^
 2026-11-02T10:31:31.284Z muru.worker[0]: muru.RequestTimeout
@@ -133,8 +133,8 @@ muru-app-2 in worker 0:
   File "/Users/you/reports/report.py", line 29, in application
     body = build_report(months)
   File "/Users/you/reports/report.py", line 21, in build_report
-    return f"{months} months: {summarise(rows)}\n"
-  File "/Users/you/reports/report.py", line 14, in summarise
+    return f"{months} months: {summarize(rows)}\n"
+  File "/Users/you/reports/report.py", line 14, in summarize
     total += row * row % 7
 ```
 
@@ -159,7 +159,7 @@ muructl debug profile reports --for 10s --output report.folded
 
 ```
 630 samples of running Python code in 651 rounds across 1 worker
-   64.8%  summarise (report.py:10)
+   64.8%  summarize (report.py:10)
    35.2%  fetch_rows (report.py:5)
 muru: collapsed stacks written to report.folded
 ```

@@ -30,7 +30,7 @@ const EVENTS: EventNames = EventNames {
     gave_up: "service.gave_up",
     stopped: "service.stopped",
     killed: "service.killed",
-    daemonised: "service.daemonised",
+    daemonized: "service.daemonized",
 };
 
 /// The event of an instance that failed its liveness check.

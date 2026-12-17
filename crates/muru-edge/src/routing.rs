@@ -1397,7 +1397,7 @@ impl AppPools {
             ..*client
         };
         let client = &classed;
-        let carried = client.host.map(normalise);
+        let carried = client.host.map(normalize);
         let rules = self.rules.apply(path, client, carried.as_deref());
 
         if let Some(server) = &self.server {
@@ -2200,7 +2200,7 @@ impl Routing {
             .map_err(|error| anyhow::anyhow!("host {}: {error}", host.name))?;
 
             for name in &host.names {
-                let name = normalise(name);
+                let name = normalize(name);
 
                 match name.strip_prefix("*.") {
                     Some(suffix) => routing.wildcards.push((format!(".{suffix}"), index)),
@@ -2239,7 +2239,7 @@ impl Routing {
                     .map_err(|error| anyhow::anyhow!("host {}: compression: {error}", host.name))?
                     .map(Arc::new),
                 canonical: (host.canonical_redirect && !host.canonical.is_empty())
-                    .then(|| normalise(&host.canonical)),
+                    .then(|| normalize(&host.canonical)),
                 maintenance: host
                     .maintenance
                     .as_ref()
@@ -2874,7 +2874,7 @@ impl Routing {
             let canonical = host
                 .canonical
                 .as_ref()
-                .filter(|canonical| name.map(normalise).as_ref() != Some(*canonical))
+                .filter(|canonical| name.map(normalize).as_ref() != Some(*canonical))
                 .cloned();
 
             if https || canonical.is_some() {
@@ -2989,7 +2989,7 @@ impl Routing {
                 prefix: route.path.clone(),
                 fallback,
                 server_name: Some(if host.server_name.is_empty() {
-                    name.map(normalise).unwrap_or_default()
+                    name.map(normalize).unwrap_or_default()
                 } else {
                     host.server_name.clone()
                 }),
@@ -3046,7 +3046,7 @@ impl Routing {
         // canonical name when the host says so (section 4.3).
 
         let server_name = if host.server_name.is_empty() {
-            name.map(normalise)
+            name.map(normalize)
         } else {
             Some(host.server_name.clone())
         };
@@ -3241,7 +3241,7 @@ impl Routing {
             let host = &self.hosts[*index];
             host.listeners.is_empty() || host.listeners.iter().any(|address| address == listener)
         };
-        let name = host.map(normalise);
+        let name = host.map(normalize);
 
         if let Some(name) = &name {
             if let Some(index) = self.exact.get(name).filter(|index| answers(index)) {
@@ -3315,7 +3315,7 @@ fn groups_of(app: &pb::AppWorkers) -> Vec<GroupSockets> {
 }
 
 /// A host name as the tables hold it: lower case, no port, no trailing dot.
-pub fn normalise(host: &str) -> String {
+pub fn normalize(host: &str) -> String {
     let mut name = host_only(host).to_ascii_lowercase();
 
     while name.ends_with('.') {
@@ -4707,6 +4707,6 @@ mod tests {
         assert_eq!(host_only("[::1]:8080"), "[::1]");
         assert_eq!(host_only("[::1]"), "[::1]");
         assert_eq!(host_only("127.0.0.1:8080 "), "127.0.0.1");
-        assert_eq!(normalise("Shop.Example.COM."), "shop.example.com");
+        assert_eq!(normalize("Shop.Example.COM."), "shop.example.com");
     }
 }

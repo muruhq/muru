@@ -47,7 +47,7 @@ const EVENTS: EventNames = EventNames {
     gave_up: "server.gave_up",
     stopped: "server.stopped",
     killed: "server.killed",
-    daemonised: "server.daemonised",
+    daemonized: "server.daemonized",
 };
 
 /// Where one instance listens.

@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_total_is_shared_by_the_candidates_share_rounded_in_the_baselines_favour() {
+    fn a_total_is_shared_by_the_candidates_share_rounded_in_the_baselines_favor() {
         // A total of four at steps that are whole workers.
 
         assert_eq!(sizes(4, 25), (3, 1));

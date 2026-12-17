@@ -189,7 +189,7 @@ def _add(root: _Node, handles: _Handles) -> None:
     grouped: dict[str, list[float]] = {}
 
     for _, took, statement in queries:
-        grouped.setdefault(_normalised(statement), []).append(took)
+        grouped.setdefault(_normalized(statement), []).append(took)
 
     by_statement = handles.sql.table("By statement")
 
@@ -403,7 +403,7 @@ _LIST = re.compile(r"\bIN\s*\(\s*\?(?:\s*,\s*\?)+\s*\)", re.IGNORECASE)
 _SPACE = re.compile(r"\s+")
 
 
-def _normalised(statement: str) -> str:
+def _normalized(statement: str) -> str:
     """Return a statement with its literals as placeholders and its spacing collapsed.
 
     So queries that differ only in the values they were written with group

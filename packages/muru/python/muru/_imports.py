@@ -260,7 +260,7 @@ def _timed_module_lock(original: type[Any]) -> type[Any]:
             return original.acquire(self)
 
         before = sys.modules.get(name)
-        unloaded = before is None or _initialising(before)
+        unloaded = before is None or _initializing(before)
         started = time.perf_counter()
         result = original.acquire(self)
         ended = time.perf_counter()
@@ -276,7 +276,7 @@ def _timed_module_lock(original: type[Any]) -> type[Any]:
     return type(original.__name__, (original,), {"acquire": acquire, "__module__": __name__})
 
 
-def _initialising(module: object) -> bool:
+def _initializing(module: object) -> bool:
     return bool(getattr(getattr(module, "__spec__", None), "_initializing", False))
 
 

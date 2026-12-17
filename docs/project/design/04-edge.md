@@ -171,7 +171,7 @@ The controller compiles desired state into a complete, versioned, immutable snap
 trusted = ['10.0.0.0/8', 'loopback']      # addresses, CIDR, loopback, private, unix
 headers = ['x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host']
 recursive = true
-forwarded_headers = 'keep'                # keep normalised, or consume
+forwarded_headers = 'keep'                # keep normalized, or consume
 ```
 
 - Nothing is trusted by default. Settings can be overridden per listener; a virtual host has none, since the forwarded host is what selects it (ADR 0049). A `[[listener]]` entry's `proxy` table, with the keys of `[proxy]`, replaces the node's table whole for the connections the listener accepts, a key it leaves out taking its default and an empty table trusting nothing. It travels in the snapshot by the listener's address, the edge resolves a request's forwarding headers and decides a connection's share and keep-alive timeout by the table of the listener it arrived on, and `muructl daemon reload` sends a changed one as it does `[proxy]`. Supported types: Forwarded, X-Forwarded-For, -Proto, -Host, -Port, -Prefix, X-Real-IP, CF-Connecting-IP, True-Client-IP and client certificate headers. The last three address types each carry the client's address alone, as the network in front set it (issue 1322): they are general types, named in `headers` like any other, removed from untrusted peers and as equivalents like any other, and in none of the defaults. The PROXY protocol is not accepted (ADR 0029, section 20.12).

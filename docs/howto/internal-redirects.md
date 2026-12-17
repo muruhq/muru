@@ -34,7 +34,7 @@ The application answers with `X-Muru-Redirect` instead of the file:
 
 ```python
 def download(environ, start_response):
-    name = authorised_file(environ)   # or a 403
+    name = authorized_file(environ)   # or a 403
 
     start_response("200 OK", [
         ("X-Muru-Redirect", f"/protected/{name}"),

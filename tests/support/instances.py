@@ -31,7 +31,7 @@ def label() -> str:
 MADE_BY: dict[str, str] = {}
 
 
-def labelled_records(wanted: str) -> dict[str, dict[str, Any]]:
+def labeled_records(wanted: str) -> dict[str, dict[str, Any]]:
     """The registry records with the label, by ID: a directory listing
     and a small read for each entry, so the check after every test costs
     next to nothing when nothing was started."""
@@ -58,10 +58,10 @@ def labelled_records(wanted: str) -> dict[str, dict[str, Any]]:
     return found
 
 
-def labelled_ids(wanted: str) -> set[str]:
+def labeled_ids(wanted: str) -> set[str]:
     """The IDs of the registry entries with the label."""
 
-    return set(labelled_records(wanted))
+    return set(labeled_records(wanted))
 
 
 def muructl(*arguments: str) -> dict[str, Any] | None:
@@ -173,7 +173,7 @@ def sweep(wanted: str) -> tuple[dict[str, Any] | None, list[str]]:
     if not wanted or server.muructl_path() is None:
         return None, []
 
-    records = labelled_records(wanted)
+    records = labeled_records(wanted)
     answer = muructl("prune", "--label", wanted, "--detached", "--yes", "--grace", "2s")
     lines = []
 

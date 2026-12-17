@@ -64,7 +64,7 @@ pub struct EventNames {
     /// An instance asked to stop did not, and was killed.
     pub killed: &'static str,
     /// An instance put itself in the background.
-    pub daemonised: &'static str,
+    pub daemonized: &'static str,
 }
 
 /// The quick exits in a row at which an instance is reported as crash
@@ -2108,7 +2108,7 @@ impl Supervisor {
             });
 
             return vec![Report {
-                kind: self.spec.events.daemonised,
+                kind: self.spec.events.daemonized,
                 level: "error",
                 message: format!(
                     "instance {index} put itself in the background: it {exit} at once and \
@@ -2594,7 +2594,7 @@ mod tests {
         gave_up: "thing.gave_up",
         stopped: "thing.stopped",
         killed: "thing.killed",
-        daemonised: "thing.daemonised",
+        daemonized: "thing.daemonized",
     };
 
     /// A specification whose instances run in `dir`.
@@ -3510,7 +3510,7 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(
             said[0].starts_with(
-                "thing.daemonised error: instance 0 put itself in the background: it exited \
+                "thing.daemonized error: instance 0 put itself in the background: it exited \
                  with exit status: 0 at once and left processes running"
             ),
             "{said:?}"
@@ -4149,7 +4149,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pid_that_another_process_has_is_not_adopted_and_never_signalled() {
+    async fn a_pid_that_another_process_has_is_not_adopted_and_never_signaled() {
         // The record names a process that is running, a child of the
         // test, with a start time that is not that process's: the pid
         // has passed to it since the record was written.

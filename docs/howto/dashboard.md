@@ -194,7 +194,7 @@ Three charts:
   collections. The GIL line is a sign of contention and not the time
   lost to it, which is inside the handler phase. The dashed line, on the right
   axis, is how much of the busiest worker group is in use, its
-  [`muru_capacity_utilisation`](metrics.md#saturation-for-an-autoscaler),
+  [`muru_capacity_utilization`](metrics.md#saturation-for-an-autoscaler),
   so the waits are seen to rise with load.
 - **The edge**, on the node's page, draws the 95th percentile of how
   late the edge's own runtime woke and the CPU the edge process used,
@@ -341,7 +341,7 @@ A point of `/v1/history` is an array of 25 values, read by position:
 | 8 | mean total time, in milliseconds |
 | 9 to 18 | mean time per request in each phase, in milliseconds: `edge`, `queue`, `transit`, `pickup`, `gil`, `prepare`, `loop`, `handler`, `return`, `body` |
 | 19, 20, 21 | 95th percentile of what the workers measured a request waiting for, in milliseconds: for the GIL, for the event loop, and through garbage collections |
-| 22 | how much of the busiest worker group is in use, as `muru_capacity_utilisation` gives it |
+| 22 | how much of the busiest worker group is in use, as `muru_capacity_utilization` gives it |
 | 23 | 95th percentile of how late the edge's runtime woke, in milliseconds |
 | 24 | CPU the edge process used per second, as a share of one core |
 

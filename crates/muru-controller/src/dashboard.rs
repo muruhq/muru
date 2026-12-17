@@ -255,8 +255,8 @@ pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading 
                 reading.websockets += sample.value.max(0.0) as u64;
                 continue;
             }
-            "muru_capacity_utilisation" => {
-                reading.utilisation = reading.utilisation.max(sample.value);
+            "muru_capacity_utilization" => {
+                reading.utilization = reading.utilization.max(sample.value);
                 continue;
             }
             "muru_edge_cpu_seconds_total" => {

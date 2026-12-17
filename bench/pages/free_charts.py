@@ -168,7 +168,7 @@ def cost(cells: Cells, out: Path) -> None:
     print("COST load rate | " + ", ".join(shown))
 
     for load in loads:
-        row = [pick(cells, variant=key, utilisation=load) for key in shown]
+        row = [pick(cells, variant=key, utilization=load) for key in shown]
         print(
             f"{load:.0%} {row[0]['rate']:.0f}/s | "
             + " | ".join(
@@ -185,7 +185,7 @@ def cost(cells: Cells, out: Path) -> None:
     drawn = list(shown)[:3]
     colors = [shown[key][1] for key in drawn]
     values = [
-        [pick(cells, variant=key, utilisation=load)["p90_ms"] for key in drawn] for load in loads
+        [pick(cells, variant=key, utilization=load)["p90_ms"] for key in drawn] for load in loads
     ]
     body = legend(20, 70, [shown[key][0] for key in drawn], colors)
     body += bar_panel(
@@ -237,7 +237,7 @@ def streams(cells: Cells, out: Path) -> None:
         values = []
 
         for load in loads:
-            row = [pick(cells, variant=f"{key}-{build}", utilisation=load) for key in arranged]
+            row = [pick(cells, variant=f"{key}-{build}", utilization=load) for key in arranged]
             values.append([c["lateness"]["p99_ms"] for c in row])
             print(
                 f"{build} {load:.0%} | "
@@ -276,7 +276,7 @@ def servers(cells: Cells, out: Path) -> None:
         for key in shown:
             variant = f"{key}-{build}"
             most = pick(cells, variant=variant, load="peak")
-            row = [pick(cells, variant=variant, utilisation=load) for load in loads]
+            row = [pick(cells, variant=variant, utilization=load) for load in loads]
             held = row[-1]["memory"]
             print(
                 f"{variant} | {most['rps']:.0f} | "
@@ -295,7 +295,7 @@ def servers(cells: Cells, out: Path) -> None:
     for position, (build, (heading, _)) in enumerate(BUILDS.items()):
         keys = [key for key in shown if build == "free" or key != "muru-wsgi-one"]
         values = [
-            [pick(cells, variant=f"{key}-{build}", utilisation=load)["p90_ms"] for key in keys]
+            [pick(cells, variant=f"{key}-{build}", utilization=load)["p90_ms"] for key in keys]
             for load in loads
         ]
         body += bar_panel(

@@ -259,7 +259,7 @@ pub struct Row {
     /// Its state, worked out for its kind.
     pub state: State,
     /// Its definition, for a named instance.
-    pub definition: Option<muru_controller::catalogue::Definition>,
+    pub definition: Option<muru_controller::catalog::Definition>,
 }
 
 impl Row {
@@ -377,9 +377,8 @@ pub fn rows(registries: &[PathBuf], processes: &[MuruProcess]) -> Vec<Row> {
     // entry; a definition and an entry of the same name are one row.
 
     for system in [false, true] {
-        let (definitions, warnings) = muru_controller::catalogue::read(
-            &muru_controller::locations::caller_config_area(system),
-        );
+        let (definitions, warnings) =
+            muru_controller::catalog::read(&muru_controller::locations::caller_config_area(system));
 
         for warning in warnings {
             muru_common::muru_eprintln!("warning: {warning}");
@@ -451,7 +450,7 @@ pub fn configured(locations: &muru_controller::locations::Locations) -> Vec<regi
 
 /// The row of a named instance that is defined and has no entry, with
 /// what its file configures.
-fn stopped_row(definition: muru_controller::catalogue::Definition, system: bool) -> Row {
+fn stopped_row(definition: muru_controller::catalog::Definition, system: bool) -> Row {
     let locations = named_locations(&definition.name, system);
     let id = registry::InstanceId::read_from(
         &locations
@@ -1042,7 +1041,7 @@ fn print_rows(rows: &[Row], reachable: &[Record]) {
         return;
     }
 
-    let labelled = rows.iter().any(|row| row.record.label.is_some());
+    let labeled = rows.iter().any(|row| row.record.label.is_some());
     let mut table = vec![
         [
             "NAME",
@@ -1058,7 +1057,7 @@ fn print_rows(rows: &[Row], reachable: &[Record]) {
         .to_vec(),
     ];
 
-    if labelled {
+    if labeled {
         table[0].push("LABEL".to_owned());
     }
 
@@ -1086,7 +1085,7 @@ fn print_rows(rows: &[Row], reachable: &[Record]) {
             where_column(row),
         ];
 
-        if labelled {
+        if labeled {
             cells.push(row.record.label.clone().unwrap_or_else(|| "-".to_owned()));
         }
 
@@ -1607,7 +1606,7 @@ pub fn create(args: CreateArgs) -> anyhow::Result<()> {
     }
 
     let definition =
-        muru_controller::catalogue::create(&area, &args.name, args.description.as_deref(), &config)
+        muru_controller::catalog::create(&area, &args.name, args.description.as_deref(), &config)
             .map_err(|error| anyhow::anyhow!("defining instance {}: {error}", args.name))?;
 
     println!(
@@ -1623,8 +1622,8 @@ pub fn create(args: CreateArgs) -> anyhow::Result<()> {
 /// run and log directories, after asking; refused while the instance runs.
 pub fn remove_instance(args: RemoveArgs) -> anyhow::Result<()> {
     let area = muru_controller::locations::caller_config_area(args.system);
-    let Some(definition) = muru_controller::catalogue::find(&area, &args.name) else {
-        let (defined, _) = muru_controller::catalogue::read(&area);
+    let Some(definition) = muru_controller::catalog::find(&area, &args.name) else {
+        let (defined, _) = muru_controller::catalog::read(&area);
 
         anyhow::bail!(
             "no instance {} is defined{}",
@@ -1658,7 +1657,7 @@ pub fn remove_instance(args: RemoveArgs) -> anyhow::Result<()> {
     let mut removed: Vec<PathBuf> = vec![
         definition
             .directory
-            .join(muru_controller::catalogue::DEFINITION_FILE),
+            .join(muru_controller::catalog::DEFINITION_FILE),
         definition.config(),
     ];
 
@@ -1804,7 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pid_with_another_start_time_is_never_signalled() {
+    fn a_pid_with_another_start_time_is_never_signaled() {
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .spawn()

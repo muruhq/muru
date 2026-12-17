@@ -114,7 +114,7 @@ pub const TOOLBAR_PREFIX: &str = crate::toolbar::TOOLBAR;
 /// Draws panels from their templates and sanitises what they produce.
 pub struct Renderer {
     templates: Environment<'static>,
-    sanitiser: ammonia::Builder<'static>,
+    sanitizer: ammonia::Builder<'static>,
     markdown: ammonia::Builder<'static>,
 }
 
@@ -138,8 +138,8 @@ impl Renderer {
 
         Self {
             templates,
-            sanitiser: sanitiser(dashboard, false),
-            markdown: sanitiser(dashboard, true),
+            sanitizer: sanitizer(dashboard, false),
+            markdown: sanitizer(dashboard, true),
         }
     }
 
@@ -170,13 +170,13 @@ impl Renderer {
         };
 
         let mut drawn = self.text(panel);
-        drawn.push_str(&self.sanitise(&html));
+        drawn.push_str(&self.sanitize(&html));
         drawn
     }
 
     /// HTML as the sanitiser leaves it.
-    pub fn sanitise(&self, html: &str) -> String {
-        self.sanitiser.clean(html).to_string()
+    pub fn sanitize(&self, html: &str) -> String {
+        self.sanitizer.clean(html).to_string()
     }
 
     /// A text panel's text (issue 680): plain text with its line breaks
@@ -191,7 +191,7 @@ impl Renderer {
             return self.markdown.clean(&markdown(&panel.text)).to_string();
         }
 
-        self.sanitise(&format!(
+        self.sanitize(&format!(
             "<div class=\"text\">{}</div>",
             escape(&panel.text)
         ))
@@ -202,9 +202,9 @@ impl Renderer {
 /// prefix or the dashboard (section 11.7), except in markdown, whose
 /// links may also go to outside `http` and `https` addresses and open in
 /// a new tab, telling the page opened nothing of the one it came from.
-fn sanitiser(dashboard: Option<&str>, markdown: bool) -> ammonia::Builder<'static> {
-    let mut sanitiser = ammonia::Builder::empty();
-    sanitiser
+fn sanitizer(dashboard: Option<&str>, markdown: bool) -> ammonia::Builder<'static> {
+    let mut sanitizer = ammonia::Builder::empty();
+    sanitizer
         .tags(TAGS.iter().copied().collect())
         .generic_attributes(HashSet::from(["class"]))
         .tag_attributes(
@@ -218,15 +218,15 @@ fn sanitiser(dashboard: Option<&str>, markdown: bool) -> ammonia::Builder<'stati
         .strip_comments(true);
 
     if markdown {
-        sanitiser
+        sanitizer
             .link_rel(Some("noopener noreferrer"))
             .set_tag_attribute_value("a", "target", "_blank");
     } else {
-        sanitiser.link_rel(Some("noopener"));
+        sanitizer.link_rel(Some("noopener"));
     }
 
     let dashboard = dashboard.map(str::to_owned);
-    sanitiser.attribute_filter(move |element, attribute, value| {
+    sanitizer.attribute_filter(move |element, attribute, value| {
         if element == "a" && attribute == "href" {
             let allowed = value.starts_with(TOOLBAR_PREFIX)
                 || dashboard
@@ -239,7 +239,7 @@ fn sanitiser(dashboard: Option<&str>, markdown: bool) -> ammonia::Builder<'stati
         Some(value.into())
     });
 
-    sanitiser
+    sanitizer
 }
 
 /// Markdown as HTML, before it is sanitised: CommonMark with tables and
@@ -2206,9 +2206,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sanitiser_keeps_the_allowlist_and_drops_the_rest() {
+    fn the_sanitizer_keeps_the_allowlist_and_drops_the_rest() {
         let renderer = Renderer::new(Some("http://127.0.0.1:8081/"));
-        let html = renderer.sanitise(
+        let html = renderer.sanitize(
             "<table onclick=\"x()\" class=\"values\"><tr><td style=\"color:red\">a</td></tr></table>\
              <script>alert(1)</script><img src=\"x\"><abbr title=\"t\">ab</abbr>\
              <meter value=\"1\" min=\"0\" max=\"2\"></meter><iframe></iframe>\
@@ -2461,7 +2461,7 @@ mod tests {
 
         // Outside markdown, an outside link is not kept.
 
-        let elsewhere = renderer.sanitise("<a href=\"https://example.com/guide\">guide</a>");
+        let elsewhere = renderer.sanitize("<a href=\"https://example.com/guide\">guide</a>");
         assert_eq!(elsewhere, "<a rel=\"noopener\">guide</a>");
     }
 

@@ -191,9 +191,9 @@ def test_counts_reach_the_metrics_and_a_trusted_proxy_waits_longer(tmp_path: Pat
             "muru: release shop@r1 is ready and serving"
         )
         sock = connect(daemon.port)
-        assert b"200 OK" in exchange(sock, "/catalogue")
+        assert b"200 OK" in exchange(sock, "/catalog")
         time.sleep(2.0)
-        assert b"200 OK" in exchange(sock, "/catalogue"), "a trusted proxy keeps its connection"
+        assert b"200 OK" in exchange(sock, "/catalog"), "a trusted proxy keeps its connection"
         sock.close()
 
         text = daemon.muructl("metrics").stdout
@@ -215,7 +215,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
     def many_headers(port: int) -> bytes:
         sock = connect(port)
         extra = "".join(f"X-Extra-{index}: 1\r\n" for index in range(8))
-        sock.sendall(f"GET /catalogue HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n".encode())
+        sock.sendall(f"GET /catalog HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n".encode())
         answer = sock.recv(65536)
         sock.close()
         return answer.split(b"\r\n", 1)[0]
@@ -230,13 +230,13 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
         # the first listener has the node's limits.
 
         sock = connect(second)
-        assert b"connection: close" not in exchange(sock, "/catalogue").lower()
-        assert b"connection: close" in exchange(sock, "/catalogue").lower()
+        assert b"connection: close" not in exchange(sock, "/catalog").lower()
+        assert b"connection: close" in exchange(sock, "/catalog").lower()
         sock.close()
         sock = connect(first)
 
         for _ in range(3):
-            assert b"connection: close" not in exchange(sock, "/catalogue").lower()
+            assert b"connection: close" not in exchange(sock, "/catalog").lower()
 
         sock.close()
         assert b"431" in many_headers(second)
@@ -256,7 +256,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
         sock = connect(second)
         deadline = time.monotonic() + 10
 
-        while b"connection: close" not in exchange(sock, "/catalogue").lower():
+        while b"connection: close" not in exchange(sock, "/catalog").lower():
             assert time.monotonic() < deadline, "the reloaded limit never took effect"
             sock.close()
             time.sleep(0.1)
@@ -264,7 +264,7 @@ def test_a_listener_has_limits_of_its_own_and_a_reload_changes_them(tmp_path: Pa
 
         sock.close()
         sock = connect(first)
-        assert b"connection: close" not in exchange(sock, "/catalogue").lower()
+        assert b"connection: close" not in exchange(sock, "/catalog").lower()
         sock.close()
 
         # Issue 837: a listener a reload adds on an address another

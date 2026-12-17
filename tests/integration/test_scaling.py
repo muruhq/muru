@@ -300,7 +300,7 @@ scale_out_window = '1s'
         # the 45 of them held are under a twentieth.
 
         metrics = daemon.muructl("metrics").stdout
-        gauge = re.search(r"^muru_capacity_utilisation\{.*\} (\S+)$", metrics, re.MULTILINE)
+        gauge = re.search(r"^muru_capacity_utilization\{.*\} (\S+)$", metrics, re.MULTILINE)
         assert gauge is not None, metrics
         assert float(gauge[1]) > 0.1, gauge[0]
     finally:

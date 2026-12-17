@@ -2069,7 +2069,7 @@ def test_a_factory_that_raises_in_a_worker_is_named() -> None:
     release.target = create
 
     with pytest.raises(host.FactoryFailed) as excinfo:
-        release.realise()
+        release.realize()
 
     assert host.start_failure(excinfo.value) == (
         "the factory shop.app:create failed: RuntimeError: no database",

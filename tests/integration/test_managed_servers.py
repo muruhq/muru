@@ -80,9 +80,9 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
     # The request reaches the server re-serialised, with the forwarding
     # headers of section 4.13, in the directory and environment given.
 
-    seen = report(daemon, "/catalogue?page=2")
+    seen = report(daemon, "/catalog?page=2")
     assert seen["server"] == "legacy"
-    assert seen["path"] == "/catalogue?page=2"
+    assert seen["path"] == "/catalog?page=2"
     assert seen["headers"]["x-forwarded-for"] == "127.0.0.1"
     assert seen["headers"]["x-forwarded-proto"] == "http"
     assert "x-request-id" in seen["headers"]
@@ -120,11 +120,11 @@ def test_a_generic_server_is_started_probed_and_served(daemon: Daemon) -> None:
 
     # The access log names the release and its instance.
 
-    wait_for(lambda: "/catalogue" in daemon.muructl("logs", "--access").stdout)
+    wait_for(lambda: "/catalog" in daemon.muructl("logs", "--access").stdout)
     record = next(
         json.loads(line)
         for line in daemon.muructl("logs", "--access", "--json").stdout.splitlines()
-        if '"/catalogue?page=2"' in line
+        if '"/catalog?page=2"' in line
     )
     assert (record["release"], record["group"]) == ("r1", "http")
     assert record["mount"].startswith("unix:")

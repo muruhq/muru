@@ -102,7 +102,7 @@ pub const SIGNALS: &[Signal] = &[
         ratio: false,
     },
     Signal {
-        name: "capacity_utilisation",
+        name: "capacity_utilization",
         kind: Kind::Gauge,
         labels: &["app", "release", "group"],
         ratio: true,

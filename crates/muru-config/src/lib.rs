@@ -3634,7 +3634,7 @@ impl Listener {
     /// of a socket's file, of TLS, of cleartext HTTP/2 or of trusted
     /// proxies, since its socket, its one peer and what is trusted of
     /// that peer are Muru's. None for a listener with an address.
-    pub fn tunnelled(&self) -> Result<Option<&ListenerTunnel>, String> {
+    pub fn tunneled(&self) -> Result<Option<&ListenerTunnel>, String> {
         let Some(tunnel) = &self.tunnel else {
             return Ok(None);
         };
@@ -7994,7 +7994,7 @@ fn check_sendfile_from(
 
         if header.to_ascii_lowercase().starts_with("x-muru-") {
             return Err(
-                "sendfile_header: X-Muru-Sendfile is always honoured; name the other header"
+                "sendfile_header: X-Muru-Sendfile is always honored; name the other header"
                     .to_owned(),
             );
         }
@@ -13088,14 +13088,14 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         let named = listener(&format!(
             "[tunnel]\nname = 'office'\n{token}\nargs = ['--protocol', 'http2']\n"
         ));
-        let tunnel = named.tunnelled().unwrap().unwrap();
+        let tunnel = named.tunneled().unwrap().unwrap();
         assert_eq!(tunnel.name(), "office");
         assert_eq!(named.label(), "tunnel office");
 
         let plain = listener(&format!("tunnel = {{ {token} }}\n"));
-        assert_eq!(plain.tunnelled().unwrap().unwrap().name(), TUNNEL_NAME);
+        assert_eq!(plain.tunneled().unwrap().unwrap().name(), TUNNEL_NAME);
         assert_eq!(
-            listener("address = '0.0.0.0:80'\n").tunnelled().unwrap(),
+            listener("address = '0.0.0.0:80'\n").tunneled().unwrap(),
             None
         );
 
@@ -13105,7 +13105,7 @@ traffic = { classes = { ai-crawler = 'r1' } }"
         assert!(!written.contains("address"), "{written}");
         assert_eq!(listener(&written), plain);
 
-        let refused = |text: &str| listener(text).tunnelled().unwrap_err();
+        let refused = |text: &str| listener(text).tunneled().unwrap_err();
 
         assert!(
             refused(&format!("address = '0.0.0.0:80'\ntunnel = {{ {token} }}\n"))

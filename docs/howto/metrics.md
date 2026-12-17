@@ -68,7 +68,7 @@ Names start with `muru_`. Where they apply, labels name the application
 | `muru_slots_busy` | gauge | app, release, group, side | requests and open WebSockets held on the workers' `threads` or their event `loop`; above `muru_slots_total` while requests [handed across](handoff.md#how-handoffs-are-counted) are over the side's bound |
 | `muru_slots_held_open` | gauge | app, release, group, side | of the busy slots of the event `loop`, those held by connections that stay open: accepted WebSockets and event streams; the [autoscaler](scaling.md#scaling-an-asgi-group) in spare mode leaves them out until the slots are nearly all taken |
 | `muru_slots_total` | gauge | app, release, group, side | slots across the workers: `threads`, or the event `loop`'s concurrency |
-| `muru_capacity_utilisation` | gauge | app, release, group | busy slots over slots, or the share of a core each worker with an event loop uses when that is larger, averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
+| `muru_capacity_utilization` | gauge | app, release, group | busy slots over slots, or the share of a core each worker with an event loop uses when that is larger, averaged over the last 30 seconds: how saturated the group is, the signal to [autoscale](#saturation-for-an-autoscaler) on |
 | `muru_edge_loop_lag_seconds` | histogram | | how much later than due a task on the edge's runtime woke, measured ten times a second, in buckets from 100 microseconds: whether the edge keeps up |
 | `muru_edge_cpu_seconds_total` | counter | | the CPU time, user and system, of the process the edge runs in |
 | `muru_upstream_health` | gauge | upstream, address | 1 for an [upstream](upstreams.md) address in service, 0 for one its probes found unhealthy or that was ejected after failed requests |
@@ -479,7 +479,7 @@ CPU is a poor signal to scale a Python web application on: one whose
 threads all wait on its database uses little CPU while requests queue.
 How full the workers are, and how long requests wait, say more:
 
-- `muru_capacity_utilisation` is the share of a group in use, averaged
+- `muru_capacity_utilization` is the share of a group in use, averaged
   over the last 30 seconds. A sustained value near 1 means requests are
   starting to wait.
 

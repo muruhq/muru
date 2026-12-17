@@ -164,11 +164,11 @@ def nothing_left_running(request: pytest.FixtureRequest) -> Iterator[None]:
     """
 
     label = instances.label()
-    before = instances.labelled_ids(label)
+    before = instances.labeled_ids(label)
     known = {id(started) for started in [*daemons.STARTED, *server.STARTED]}
     yield
 
-    new = instances.labelled_ids(label) - before
+    new = instances.labeled_ids(label) - before
 
     for entry in new:
         instances.MADE_BY.setdefault(entry, request.node.nodeid)

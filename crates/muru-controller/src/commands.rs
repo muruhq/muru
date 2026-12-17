@@ -2292,9 +2292,9 @@ mod tests {
                 .contains("\"Bob1\" does not match")
         );
         assert!(
-            input_values(&command, &given(&[("username", "bob"), ("colour", "red")]))
+            input_values(&command, &given(&[("username", "bob"), ("color", "red")]))
                 .unwrap_err()
-                .contains("no input named colour; it takes username, role, password, note")
+                .contains("no input named color; it takes username, role, password, note")
         );
 
         // A secret's value is never repeated, in an error or an event.

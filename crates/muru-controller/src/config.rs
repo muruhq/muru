@@ -2202,8 +2202,8 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         for declared in &host.names {
-            let normalised = muru_edge::routing::normalise(declared);
-            let label = normalised.strip_prefix("*.").unwrap_or(&normalised);
+            let normalized = muru_edge::routing::normalize(declared);
+            let label = normalized.strip_prefix("*.").unwrap_or(&normalized);
 
             if label.is_empty() || label.contains('*') || label.contains('/') {
                 plan.errors
@@ -2212,11 +2212,11 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
                 continue;
             }
 
-            if let Some(other) = seen_names.insert(normalised.clone(), name.clone())
+            if let Some(other) = seen_names.insert(normalized.clone(), name.clone())
                 && other != *name
             {
                 plan.errors.push(format!(
-                    "host {name}: {normalised} is also a name of host {other}"
+                    "host {name}: {normalized} is also a name of host {other}"
                 ));
                 valid = false;
             }
@@ -2243,9 +2243,9 @@ fn plan_hosts(store: &Store, document: &Document, defined: &Defined, plan: &mut 
         }
 
         if let Some(canonical) = &host.canonical {
-            let normalised = muru_edge::routing::normalise(canonical);
+            let normalized = muru_edge::routing::normalize(canonical);
 
-            if normalised.is_empty() || normalised.contains('*') || normalised.contains('/') {
+            if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
                 plan.errors.push(format!(
                     "host {name}: canonical: {canonical:?} is not a host name"
                 ));
@@ -4463,15 +4463,15 @@ pub fn group_match(name: &str, group: &muru_config::Group) -> Result<GroupMatchS
     let mut host = Vec::new();
 
     for given in &matches.host {
-        let normalised = muru_edge::routing::normalise(given);
+        let normalized = muru_edge::routing::normalize(given);
 
-        if normalised.is_empty() || normalised.contains('*') || normalised.contains('/') {
+        if normalized.is_empty() || normalized.contains('*') || normalized.contains('/') {
             return Err(format!(
                 "worker group {name}: match.host {given:?} is not a host name"
             ));
         }
 
-        host.push(normalised);
+        host.push(normalized);
     }
 
     let mut method = Vec::new();

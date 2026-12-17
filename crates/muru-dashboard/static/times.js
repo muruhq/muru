@@ -10,7 +10,7 @@
     return String(number).padStart(width, "0");
   }
 
-  function localise(root) {
+  function localize(root) {
     root.querySelectorAll("time[datetime]:not([data-local])").forEach(function (element) {
       var when = new Date(element.getAttribute("datetime"));
 
@@ -25,7 +25,7 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", function () { localise(document); });
-  document.addEventListener("htmx:afterSwap", function (event) { localise(event.target); });
-  document.addEventListener("htmx:sseMessage", function () { localise(document); });
+  document.addEventListener("DOMContentLoaded", function () { localize(document); });
+  document.addEventListener("htmx:afterSwap", function (event) { localize(event.target); });
+  document.addEventListener("htmx:sseMessage", function () { localize(document); });
 })();

@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_are_normalised_and_hidden_or_climbing_ones_refused() {
+    fn paths_are_normalized_and_hidden_or_climbing_ones_refused() {
         assert_eq!(
             request_components("a/b/c.txt").unwrap(),
             vec!["a", "b", "c.txt"]

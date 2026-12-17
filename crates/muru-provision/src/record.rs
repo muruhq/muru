@@ -112,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_record_is_written_and_read_in_both_flavours() {
+    fn a_record_is_written_and_read_in_both_flavors() {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join("uv.lock"), "version = 1\n").unwrap();
         let environment = tempfile::tempdir().unwrap();

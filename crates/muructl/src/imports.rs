@@ -976,7 +976,7 @@ fn notes(row: &Value) -> String {
 }
 
 /// Text with its first letter a capital.
-fn capitalised(text: &str) -> String {
+fn capitalized(text: &str) -> String {
     let mut characters = text.chars();
 
     match characters.next() {
@@ -1059,7 +1059,7 @@ fn render_workers(out: &mut String, workers: &Value) {
         let _ = writeln!(
             out,
             "\n{} {have} loaded no module for the first time since the fork.",
-            capitalised(&answered)
+            capitalized(&answered)
         );
         return;
     }

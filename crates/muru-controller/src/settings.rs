@@ -545,7 +545,7 @@ pub fn resolved_listeners(
     let mut resolved: Vec<Address> = Vec::new();
 
     for listener in &document.listener {
-        if let Some(tunnel) = listener.tunnelled()? {
+        if let Some(tunnel) = listener.tunneled()? {
             let address = Address::Unix(tunnel_socket(run_dir, tunnel.name()));
 
             // The socket of the agent's log relay is the longer path of

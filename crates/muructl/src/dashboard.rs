@@ -141,8 +141,8 @@ pub async fn start(
         })
     });
     let requests = request_source(inputs.recorder.clone(), &inputs.app, bound);
-    let summarised = Arc::clone(&history);
-    let source: Source = Arc::new(move || collect(&inputs, &summarised));
+    let summarized = Arc::clone(&history);
+    let source: Source = Arc::new(move || collect(&inputs, &summarized));
     tokio::spawn(async move {
         if let Err(error) = muru_dashboard::serve(
             listener, source, metrics, history, debug, processes, requests,

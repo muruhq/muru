@@ -154,17 +154,17 @@ def test_a_tree_past_its_limit_is_cut_and_says_so(
 
 
 def test_statements_group_by_their_shape() -> None:
-    normalised = _trace_panels._normalised
+    normalized = _trace_panels._normalized
 
-    assert normalised("SELECT * FROM t WHERE id = 42") == "SELECT * FROM t WHERE id = ?"
-    assert normalised("SELECT * FROM t WHERE name = 'o''brien'") == normalised(
+    assert normalized("SELECT * FROM t WHERE id = 42") == "SELECT * FROM t WHERE id = ?"
+    assert normalized("SELECT * FROM t WHERE name = 'o''brien'") == normalized(
         "SELECT * FROM t  WHERE name = 'x'"
     )
     assert (
-        normalised("SELECT * FROM t WHERE id IN (?, ?, ?)") == "SELECT * FROM t WHERE id IN (?...)"
+        normalized("SELECT * FROM t WHERE id IN (?, ?, ?)") == "SELECT * FROM t WHERE id IN (?...)"
     )
-    assert normalised("INSERT INTO t VALUES (?, ?)") == "INSERT INTO t VALUES (?, ?)"
-    assert normalised("SELECT col2 FROM t2") == "SELECT col2 FROM t2"
+    assert normalized("INSERT INTO t VALUES (?, ?)") == "INSERT INTO t VALUES (?, ?)"
+    assert normalized("SELECT col2 FROM t2") == "SELECT col2 FROM t2"
 
 
 def test_a_requests_calls_to_other_services_are_its_outbound_panel(recorded: str) -> None:

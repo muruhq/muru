@@ -883,15 +883,15 @@ fn secret_parameter(raw: &str) -> bool {
         name = &inner[open + 1..];
     }
 
-    let normalised: String = name
+    let normalized: String = name
         .chars()
         .filter(|character| !matches!(character, '-' | '_' | '.'))
         .collect();
 
-    SECRET_PARAMETERS.contains(&normalised.as_str())
+    SECRET_PARAMETERS.contains(&normalized.as_str())
         || SECRET_PARAMETER_ENDINGS
             .iter()
-            .any(|ending| normalised.ends_with(ending))
+            .any(|ending| normalized.ends_with(ending))
 }
 
 /// A URL with its password masked, or the text as it was when it is not
@@ -1154,7 +1154,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_parameter_name_is_normalised_before_it_is_matched() {
+    fn a_parameter_name_is_normalized_before_it_is_matched() {
         for name in [
             "access_token",
             "accessToken",

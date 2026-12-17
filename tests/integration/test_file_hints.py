@@ -337,7 +337,7 @@ def test_paths_outside_the_roots_are_refused_and_missing_files_are_404(
     assert development.get(f"/sendfile-path?path={files / 'nested'}").status == 404, "a directory"
 
 
-def test_a_second_header_is_honoured_only_where_the_mount_names_it(
+def test_a_second_header_is_honored_only_where_the_mount_names_it(
     development: support.Server,
 ) -> None:
     served = development.get("/compat/small.txt")

@@ -3615,11 +3615,11 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
                 }
             }
             _ = terminate.recv() => {
-                drain_on_exit = daemon.signalled("SIGTERM");
+                drain_on_exit = daemon.signaled("SIGTERM");
                 break Ok(());
             }
             _ = interrupt.recv() => {
-                drain_on_exit = daemon.signalled("SIGINT");
+                drain_on_exit = daemon.signaled("SIGINT");
                 break Ok(());
             }
             command = inbox.recv() => match command {
@@ -6753,11 +6753,11 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|trigger| trigger.schedule.is_some())
             });
-        let event = clock_event(clock_synchronised(), warned, scheduled);
+        let event = clock_event(clock_synchronized(), warned, scheduled);
         self.clock = (Some(Instant::now()), warned);
 
         if let Some((kind, level, message)) = event {
-            self.clock.1 = kind == "clock.unsynchronised";
+            self.clock.1 = kind == "clock.unsynchronized";
             self.events.emit(kind, "daemon", level, message);
         }
     }
@@ -17378,7 +17378,7 @@ impl Daemon {
 
     /// Section 13.3: what a stop signal means to this daemon, said in the
     /// log; whether it shuts everything down.
-    fn signalled(&self, signal: &str) -> bool {
+    fn signaled(&self, signal: &str) -> bool {
         if self.shutdown.shuts_down() {
             tracing::info!("{signal}: shutting down ({})", self.shutdown.describe());
         } else {
@@ -18603,7 +18603,7 @@ const CLOCK_CHECK: Duration = Duration::from_secs(600);
 
 /// Whether the system clock is synchronised, as the kernel's NTP state
 /// says, or none where that cannot be told.
-fn clock_synchronised() -> Option<bool> {
+fn clock_synchronized() -> Option<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         // SAFETY: timex is plain data for which all zeroes is a valid
@@ -18634,20 +18634,20 @@ fn clock_synchronised() -> Option<bool> {
 /// synchronised while schedules depend on it, once, and a notice when it
 /// is synchronised again after one.
 fn clock_event(
-    synchronised: Option<bool>,
+    synchronized: Option<bool>,
     warned: bool,
     scheduled: bool,
 ) -> Option<(&'static str, &'static str, &'static str)> {
-    match synchronised {
+    match synchronized {
         Some(false) if scheduled && !warned => Some((
-            "clock.unsynchronised",
+            "clock.unsynchronized",
             "warning",
-            "the system clock is not synchronised; overlay schedules and scheduled capacity follow it",
+            "the system clock is not synchronized; overlay schedules and scheduled capacity follow it",
         )),
         Some(true) if warned => Some((
-            "clock.synchronised",
+            "clock.synchronized",
             "notice",
-            "the system clock is synchronised again",
+            "the system clock is synchronized again",
         )),
         _ => None,
     }
@@ -19046,13 +19046,13 @@ mod tests {
     fn the_clock_warning_is_raised_once_and_only_for_schedules() {
         assert_eq!(
             clock_event(Some(false), false, true).map(|(kind, ..)| kind),
-            Some("clock.unsynchronised")
+            Some("clock.unsynchronized")
         );
         assert_eq!(clock_event(Some(false), true, true), None);
         assert_eq!(clock_event(Some(false), false, false), None);
         assert_eq!(
             clock_event(Some(true), true, true).map(|(kind, ..)| kind),
-            Some("clock.synchronised")
+            Some("clock.synchronized")
         );
         assert_eq!(clock_event(Some(true), false, true), None);
         assert_eq!(clock_event(None, false, true), None);
@@ -19060,7 +19060,7 @@ mod tests {
 
     #[test]
     fn the_clock_state_can_be_read_here() {
-        assert!(clock_synchronised().is_some());
+        assert!(clock_synchronized().is_some());
     }
 
     #[test]

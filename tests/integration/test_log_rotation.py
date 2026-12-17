@@ -63,7 +63,7 @@ def test_a_period_passed_while_the_daemon_was_stopped_rotates_the_log_once(
         )
 
         for _ in range(5):
-            assert daemon.get("/catalogue").status == 200
+            assert daemon.get("/catalog").status == 200
 
         # The first daemon has checked every file once, so each has a
         # period recorded; stopping it leaves the edge and the host
@@ -84,11 +84,11 @@ def test_a_period_passed_while_the_daemon_was_stopped_rotates_the_log_once(
         # The record is updated, so a later check and a further restart
         # leave the file alone.
 
-        assert daemon.get("/catalogue").status == 200
+        assert daemon.get("/catalog").status == 200
         time.sleep(2.5)
         daemon.stop(shutdown=False)
         daemon = start_daemon(tmp_path, run_dir=daemon.run_dir, listeners=daemon.listeners)
-        assert daemon.get("/catalogue").status == 200
+        assert daemon.get("/catalog").status == 200
         time.sleep(2.5)
         assert len(archives(logs, "access.log")) == 1, listing(logs)
     finally:
@@ -105,7 +105,7 @@ def test_a_rotation_policy_added_by_reload_takes_effect(tmp_path: Path) -> None:
         )
 
         for _ in range(60):
-            assert daemon.get("/catalogue").status == 200
+            assert daemon.get("/catalog").status == 200
 
         time.sleep(1.5)
         assert archives(logs, "access.log") == []
@@ -143,7 +143,7 @@ def test_logs_are_rotated_by_size_compressed_and_pruned(tmp_path: Path) -> None:
         def rotated(directory: Path, name: str) -> Callable[[], bool]:
             def check() -> bool:
                 for _ in range(60):
-                    assert daemon.get("/catalogue").status == 200
+                    assert daemon.get("/catalog").status == 200
 
                 return len(archives(directory, name)) >= 1
 
@@ -164,13 +164,13 @@ def test_logs_are_rotated_by_size_compressed_and_pruned(tmp_path: Path) -> None:
 
         # The writers went on into fresh files, which the CLI follows.
 
-        assert daemon.get("/catalogue").status == 200
+        assert daemon.get("/catalog").status == 200
         wait_for(
             lambda: (logs / "access.log").exists() and (logs / "access.log").stat().st_size > 0,
             "a fresh access log",
             describe=state,
         )
-        assert "/catalogue" in daemon.muructl("logs", "--access", "--lines", "5").stdout
+        assert "/catalog" in daemon.muructl("logs", "--access", "--lines", "5").stdout
 
         # A release log line is shorter than an access log line, so the
         # release log can still be under the size when the access log
@@ -194,7 +194,7 @@ def test_logs_are_rotated_by_size_compressed_and_pruned(tmp_path: Path) -> None:
 
         def pruned() -> bool:
             for _ in range(60):
-                daemon.get("/catalogue")
+                daemon.get("/catalog")
 
             return bool(said())
 
@@ -262,7 +262,7 @@ def test_the_edge_reopens_its_own_log_after_it_is_rotated(tmp_path: Path) -> Non
 
     def traffic() -> None:
         for _ in range(30):
-            assert daemon.get("/catalogue").status == 200
+            assert daemon.get("/catalog").status == 200
 
     def rotated() -> bool:
         traffic()
@@ -311,7 +311,7 @@ def test_external_rotation_leaves_the_files_alone_and_a_rename_is_reopened(
         )
 
         for _ in range(40):
-            assert daemon.get("/catalogue").status == 200
+            assert daemon.get("/catalog").status == 200
 
         time.sleep(2.5)
         assert archives(logs, "access.log") == []

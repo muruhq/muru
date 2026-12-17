@@ -4051,7 +4051,7 @@ fn group_sockets_from(
                     matches
                         .host
                         .iter()
-                        .map(|host| muru_edge::routing::normalise(host))
+                        .map(|host| muru_edge::routing::normalize(host))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -4156,7 +4156,7 @@ fn group_serves(group: &muru_config::Group) -> String {
             &matches
                 .host
                 .iter()
-                .map(|host| muru_edge::routing::normalise(host))
+                .map(|host| muru_edge::routing::normalize(host))
                 .collect::<Vec<_>>(),
             &matches
                 .method
@@ -4332,9 +4332,9 @@ pub(crate) fn project_name(project: &Path) -> Option<String> {
     let text = std::fs::read_to_string(project.join("pyproject.toml")).ok()?;
     let file: toml::Table = text.parse().ok()?;
     let name = file.get("project")?.get("name")?.as_str()?;
-    let normalised = name.to_ascii_lowercase().replace(['_', '.'], "-");
+    let normalized = name.to_ascii_lowercase().replace(['_', '.'], "-");
 
-    muru_config::valid_name(&normalised).then_some(normalised)
+    muru_config::valid_name(&normalized).then_some(normalized)
 }
 
 /// Section 9.17: make the run's services those the project declares now,
@@ -5623,7 +5623,7 @@ async fn run_with(
         anyhow::bail!(
             "muructl run serves loopback addresses only, because it is development mode: error \
              pages show tracebacks and no releases are kept. --public serves {} with those \
-             behaviours off, but production is the daemon's job (muructl daemon start)",
+             behaviors off, but production is the daemon's job (muructl daemon start)",
             args.bind.ip
         );
     }
@@ -6820,7 +6820,7 @@ async fn run_with(
         );
     } else {
         muru_common::muru_println!(
-            "--public: development behaviours are off, but muructl run is not the \
+            "--public: development behaviors are off, but muructl run is not the \
              supported way to run in production; that is the daemon (muructl daemon start)"
         );
     }
@@ -7439,7 +7439,7 @@ async fn run_with(
     // Ctrl-C and SIGTERM both stop the run in order: the host is told to
     // stop and its workers finish what they are serving.
 
-    let mut signalled = false;
+    let mut signaled = false;
 
     // Issue 982: the last event recorded from the host, by its number.
 
@@ -7451,11 +7451,11 @@ async fn run_with(
                 break served.map_err(anyhow::Error::from).and_then(|result| result);
             }
             _ = interrupt.recv() => {
-                signalled = true;
+                signaled = true;
                 break Ok(());
             }
             _ = terminate.recv() => {
-                signalled = true;
+                signaled = true;
                 break Ok(());
             }
             status = current.exited() => {
@@ -8172,7 +8172,7 @@ async fn run_with(
     }
 
     if let Some(mode) = &serve
-        && signalled
+        && signaled
     {
         stopping_line(&mode.shutdown);
     }
@@ -8222,7 +8222,7 @@ async fn run_with(
         let deadline = stop_began + policy.budget;
         let delay = policy.delay.saturating_sub(stop_began.elapsed());
 
-        if signalled && !delay.is_zero() {
+        if signaled && !delay.is_zero() {
             drainer.announce();
 
             tokio::select! {
@@ -8238,7 +8238,7 @@ async fn run_with(
                 timeouts.exit_grace,
             ));
 
-        if signalled {
+        if signaled {
             muru_common::log::line_of_kind(
                 muru_common::log::Stream::Stdout,
                 "serve.draining",

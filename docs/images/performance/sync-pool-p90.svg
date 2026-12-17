@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="90th percentile response time for a blocking handler on a pool of threads, ms">
 <rect width="960" height="580" rx="8" fill="#ffffff" stroke="#e6e6e6"/>
 <text x="20.0" y="28.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">90th percentile response time for a blocking handler on a pool of threads, ms</text>
-<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">4 processes of 8 threads each, every server at the same request rates; bars over 200 ms are cut off and labelled. Linux VM, servers on 6 CPUs, load generator on 2.</text>
+<text x="20.0" y="46.0" font-size="12" fill="#666666" text-anchor="start" font-weight="normal">4 processes of 8 threads each, every server at the same request rates; bars over 200 ms are cut off and labeled. Linux VM, servers on 6 CPUs, load generator on 2.</text>
 <rect x="20" y="61" width="10" height="10" rx="2" fill="#257de0"/>
 <text x="35.0" y="70.0" font-size="12" fill="#191919" text-anchor="start" font-weight="normal">Muru WSGI</text>
 <rect x="120" y="61" width="10" height="10" rx="2" fill="#f47230"/>

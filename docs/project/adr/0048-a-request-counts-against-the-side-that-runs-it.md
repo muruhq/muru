@@ -96,7 +96,7 @@ of the user.
 - A group whose workers have both sides is as busy as its busier side:
   the one with the larger share of its slots in use, which runs out
   first. The scaling rules, the diagnosis and
-  `muru_capacity_utilisation` read that side. `muru_slots_busy` and
+  `muru_capacity_utilization` read that side. `muru_slots_busy` and
   `muru_slots_total` carry a `side` label, `threads` or `loop`, and
   `muru_async_slots_busy` is gone, being the `loop` series.
 

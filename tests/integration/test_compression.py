@@ -127,7 +127,7 @@ def test_the_daemons_compression_table_applies_and_reloads(tmp_path: Path) -> No
         assert daemon.deploy("shop", SHOP, "--processes", "1") == (
             "muru: release shop@r1 is ready and serving"
         )
-        response = daemon.request("/catalogue", headers={"Accept-Encoding": "br, gzip"})
+        response = daemon.request("/catalog", headers={"Accept-Encoding": "br, gzip"})
         assert response.status == 200
         assert response.header("Content-Encoding") is None, "a small JSON body"
 
@@ -135,7 +135,7 @@ def test_the_daemons_compression_table_applies_and_reloads(tmp_path: Path) -> No
         text = config.read_text().replace("min_size = '100KB'", "min_size = '10'")
         config.write_text(text)
         assert "changed" in daemon.muructl("daemon", "reload").stdout
-        response = daemon.request("/catalogue", headers={"Accept-Encoding": "br, gzip"})
+        response = daemon.request("/catalog", headers={"Accept-Encoding": "br, gzip"})
         assert response.header("Content-Encoding") == "gzip", "gzip is the only encoding offered"
         assert json.loads(gzip.decompress(response.body))["app"] == "shop"
 

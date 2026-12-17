@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn the_two_flavours_spell_their_uv_commands() {
+    fn the_two_flavors_spell_their_uv_commands() {
         let development = Build {
             project: PathBuf::from("/srv/shop"),
             python: Some("3.13".to_owned()),
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(
             development.describe(),
             "uv sync --frozen --python 3.13",
-            "the development flavour is what the developer would type"
+            "the development flavor is what the developer would type"
         );
 
         let deployment = Build {

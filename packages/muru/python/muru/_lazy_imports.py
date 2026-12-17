@@ -299,7 +299,7 @@ def _record(context: Any, outcome: str) -> None:
         )
 
     report.labels.update(labels)
-    _payload = _import_report.analyse(
+    _payload = _import_report.analyze(
         report,
         outcome=outcome,
         workers=_workers,

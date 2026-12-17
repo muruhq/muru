@@ -279,8 +279,8 @@ def test_static_routes_under_the_daemon_with_cache_headers_and_an_app_fallback(
         assert css.status == 200
         assert css.header("Cache-Control") == "public, max-age=31536000, immutable"
         assert daemon.request("/", host="site.test").header("Cache-Control") == "no-cache"
-        catalogue = daemon.request("/catalogue", host="site.test")
-        assert catalogue.status == 200 and b'"app": "shop"' in catalogue.body
+        catalog = daemon.request("/catalog", host="site.test")
+        assert catalog.status == 200 and b'"app": "shop"' in catalog.body
         assert daemon.request("/app/anything", host="site.test").status == 200
         posted = request("POST", daemon.port, "/fox.txt", {"Host": "site.test"})
         assert posted.status == 200, "a POST goes to the application even where a file exists"

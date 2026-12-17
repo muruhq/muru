@@ -432,7 +432,7 @@ fn gauge(term: &Comparison, samples: &[Sample], figures: &Figures) -> Option<f64
         }
 
         // The busiest of the groups in scope.
-        "capacity_utilisation" => series("muru_capacity_utilisation")
+        "capacity_utilization" => series("muru_capacity_utilization")
             .into_iter()
             .reduce(f64::max),
 

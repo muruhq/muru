@@ -2734,7 +2734,7 @@ mod tests {
     }
 
     #[test]
-    fn the_combined_format_is_the_one_log_analysers_read() {
+    fn the_combined_format_is_the_one_log_analyzers_read() {
         let request = Record {
             started: UNIX_EPOCH + Duration::from_secs(971_186_136),
             client: "203.0.113.9".parse().expect("address"),

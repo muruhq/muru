@@ -436,11 +436,11 @@ impl Runs {
             answers.push(answer);
 
             tokio::spawn(async move {
-                let mut signalled = false;
+                let mut signaled = false;
 
                 let reports = crate::relay::watch_reports(&control, |report| match report {
-                    crate::relay::Report::Status(_) if !signalled => {
-                        signalled = true;
+                    crate::relay::Report::Status(_) if !signaled => {
+                        signaled = true;
 
                         if still_running(pid, start) {
                             signal_process(pid, libc::SIGUSR1);
