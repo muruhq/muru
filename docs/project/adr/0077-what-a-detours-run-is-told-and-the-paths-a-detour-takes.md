@@ -27,7 +27,7 @@ it.
 
 - A previewed page and every request its toolbar makes must reach the
   same run whatever the traffic shares are; a preview does, since the
-  edge honours it ahead of classes, stickiness and the split.
+  edge honors it ahead of classes, stickiness and the split.
 
 - What the run is told must not be something a client can send.
 
@@ -99,7 +99,7 @@ every route (ADR 0075). A developer working on one part of an
 application, its API under `/app/api` say, often wants only that part
 from the checkout. Considered: routes derived in the overlay, a copy of
 each route at the scope's path, which covers the overlay's choices but
-not preview, which the edge honours on every route, and whose copies
+not preview, which the edge honors on every route, and whose copies
 would count as routes of their own for rate-limit buckets, route names
 and sticky salts; and a check in the edge after the release choice,
 chosen.

@@ -60,7 +60,7 @@ const SECRET_WORDS: &[&str] = &[
     "AUTH",
 ];
 
-/// Query parameters whose values are secrets, by normalised name (see
+/// Query parameters whose values are secrets, by normalized name (see
 /// [`secret_parameter`]), aligned with what wrapture masks in the query
 /// it records for the same request.
 const SECRET_PARAMETERS: &[&str] = &[
@@ -92,7 +92,7 @@ const SECRET_PARAMETERS: &[&str] = &[
     "xgoogsignature",
 ];
 
-/// Endings of a normalised parameter name that make its value a secret:
+/// Endings of a normalized parameter name that make its value a secret:
 /// `csrf_token`, `github_token`, `new_password`.
 const SECRET_PARAMETER_ENDINGS: &[&str] = &["token", "secret", "password", "passwd"];
 

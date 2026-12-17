@@ -18,7 +18,7 @@ session that steps from before the head into the body, had its response
 cut when no body frame came for `response_idle_timeout`, 60 seconds by
 default, and the client saw a truncated body while the worker waited on
 (issue 1283). The idle timeout is the same kind of clock as the
-deadline, the edge's judgement that the application has gone quiet, and
+deadline, the edge's judgment that the application has gone quiet, and
 a person at a debugger is not that.
 
 ## Decision drivers

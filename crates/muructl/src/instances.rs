@@ -1141,7 +1141,7 @@ pub struct Stopping {
     pub instance: Option<String>,
     /// Why it is stopped.
     pub why: String,
-    /// When it started, so a reused pid is never signalled.
+    /// When it started, so a reused pid is never signaled.
     #[serde(skip)]
     started_unix_ms: Option<u64>,
     /// Its parent, so a worker goes with its host.

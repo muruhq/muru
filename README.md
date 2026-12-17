@@ -5,7 +5,7 @@
 [![PyPI muructl](https://img.shields.io/pypi/v/muructl?label=muructl)](https://pypi.org/project/muructl/)
 [![PyPI muru](https://img.shields.io/pypi/v/muru?label=muru)](https://pypi.org/project/muru/)
 [![Python versions](https://img.shields.io/pypi/pyversions/muru)](https://pypi.org/project/muru/)
-[![Licence](https://img.shields.io/github/license/muruhq/muru)](https://github.com/muruhq/muru/blob/main/LICENSE)
+[![License](https://img.shields.io/github/license/muruhq/muru)](https://github.com/muruhq/muru/blob/main/LICENSE)
 
 Muru is a routing edge, control plane and Python runtime for serving WSGI and
 ASGI applications, with zero-downtime releases, traffic management and
@@ -55,7 +55,7 @@ are also a quick way to see what it does.
 ## Contributing
 
 Muru takes contributions as requirements, not as code: open an issue
-describing the problem and the desired behaviour, and the maintainer
+describing the problem and the desired behavior, and the maintainer
 implements accepted work. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 process and the development setup (`just doctor`, `just bootstrap`).
 
@@ -63,6 +63,6 @@ Muru is developed with extensive use of AI coding agents;
 [About](https://docs.muruhq.dev/en/latest/project/about.html) says how,
 and who is behind it.
 
-## Licence
+## License
 
 Apache-2.0. See [LICENSE](LICENSE).

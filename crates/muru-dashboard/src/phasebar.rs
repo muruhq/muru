@@ -1,6 +1,6 @@
 //! The bar a recent request's row draws of where its time went (design
 //! specification section 10.7): its phases side by side, each as wide as
-//! its share of the request's total, in the colours of the phase chart.
+//! its share of the request's total, in the colors of the phase chart.
 
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ pub struct Times {
 }
 
 /// The phases of a bar, in the order a request goes through them, each
-/// with the group its colour comes from.
+/// with the group its color comes from.
 pub const PHASES: [(&str, &str); 10] = [
     ("edge", "muru"),
     ("queue", "queued"),
@@ -232,7 +232,7 @@ mod tests {
         }));
 
         // The delay inside the worker is apart from the queue. The waits
-        // the worker totalled count, and take in the phase of the same
+        // the worker totaled count, and take in the phase of the same
         // name instead of adding to it.
 
         assert!(delayed(Times {

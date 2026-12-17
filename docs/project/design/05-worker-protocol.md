@@ -5,11 +5,11 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
-The edge talks to each worker over a private link: a Unix socket the worker listens on and the edge connects to, carrying a small framed protocol whose structured payloads are protobuf messages. The edge parses HTTP once and sends typed frames, so no HTTP is re-serialised between edge and application, which removes request smuggling and desync risks on this hop. The protocol is internal (package muru.worker.v1) and versioned so that the daemon and runtime library can be upgraded independently within a compatibility window. The control plane between daemon and worker is separate and uses gRPC (section 5.9).
+The edge talks to each worker over a private link: a Unix socket the worker listens on and the edge connects to, carrying a small framed protocol whose structured payloads are protobuf messages. The edge parses HTTP once and sends typed frames, so no HTTP is re-serialized between edge and application, which removes request smuggling and desync risks on this hop. The protocol is internal (package muru.worker.v1) and versioned so that the daemon and runtime library can be upgraded independently within a compatibility window. The control plane between daemon and worker is separate and uses gRPC (section 5.9).
 
 [ADR 0021](../adr/0021-framed-worker-link.md) records the choice of this link over gRPC, with the phase 0 measurements.
 
@@ -160,7 +160,7 @@ A connection is idle again when both directions have ended: the request directio
 
 ## 5.4 Streaming and flush policy
 
-Each yielded WSGI block or ASGI body message becomes a BODY frame unless it is coalesced. There is no per-chunk acknowledgement; the socket buffer is the only credit. Each side asks for a 256 KiB send buffer on the link, the worker on its listening socket, whose accepted connections take it, and the edge on the socket it connects; on a Unix stream socket only the sender's send buffer limits what is written before the writer waits, and macOS starts it at 8 KiB. Small chunks are coalesced in the worker before framing, because per-frame CPU and syscalls dominate for tiny yields:
+Each yielded WSGI block or ASGI body message becomes a BODY frame unless it is coalesced. There is no per-chunk acknowledgment; the socket buffer is the only credit. Each side asks for a 256 KiB send buffer on the link, the worker on its listening socket, whose accepted connections take it, and the edge on the socket it connects; on a Unix stream socket only the sender's send buffer limits what is written before the writer waits, and macOS starts it at 8 KiB. Small chunks are coalesced in the worker before framing, because per-frame CPU and syscalls dominate for tiny yields:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -209,7 +209,7 @@ File descriptors travel on the link itself, attached with SCM_RIGHTS to the fram
 
 - **Worker to edge:** FILE frames for wsgi.file_wrapper and the ASGI pathsend and zerocopysend extensions (sections 4.9 and 6.5). The worker sends a duplicate of the open descriptor with an offset and length, closes its own copy, and the application thread is free. The edge sends the range to the client itself.
 
-- **Path hints opened by the worker** (section 4.9, ADR 0071): a response head whose path_hint says the hinted file was opened is followed by a FILE frame with the PATH_HINT flag (0x04) whose descriptor is the file, offset and length 0, and, when the worker found a precompressed variant, a second such frame whose FileHint names the variant's encoding (br, zstd or gzip); the last carries END. The edge serves the file with static-file behaviour rather than a range the application chose. A hint that was refused or found nothing is a head with END and no FILE frame. The request head's precompressed field lists, for GET and HEAD, the encodings the edge would serve a variant in, in its order.
+- **Path hints opened by the worker** (section 4.9, ADR 0071): a response head whose path_hint says the hinted file was opened is followed by a FILE frame with the PATH_HINT flag (0x04) whose descriptor is the file, offset and length 0, and, when the worker found a precompressed variant, a second such frame whose FileHint names the variant's encoding (br, zstd or gzip); the last carries END. The edge serves the file with static-file behavior rather than a range the application chose. A hint that was refused or found nothing is a head with END and no FILE frame. The request head's precompressed field lists, for GET and HEAD, the encodings the edge would serve a variant in, in its order.
 
 - **Edge to worker:** offloaded upload files (section 4.11) attached to the REQUEST frame, matched to the upload references in the head by order. Each UploadRef carries the ref, the form field (empty for a raw upload), the client's file name and content type, the size, the digests by algorithm and, where the spool file has a name, its path. One message carries at most 64 descriptors, so a request with more spreads them over its first bytes, one message each.
 

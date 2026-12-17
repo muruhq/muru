@@ -494,7 +494,7 @@ fn is_remote(name: Option<&str>) -> bool {
 }
 
 /// The endpoint of the instance `name` names: the default daemons by
-/// their locations, a named instance from the catalogue of definitions
+/// their locations, a named instance from the catalog of definitions
 /// and then its live registry entry. A remote definition would give its
 /// endpoint here, with nothing else changing.
 pub fn resolve_name(name: &str, system: bool) -> anyhow::Result<client::Endpoint> {
@@ -5455,7 +5455,7 @@ pub struct ReleaseArgs {
     #[arg(long = "sendfile-root", value_name = "DIR")]
     pub(crate) sendfile_roots: Vec<String>,
 
-    /// A second response header honoured as X-Muru-Sendfile is, such as
+    /// A second response header honored as X-Muru-Sendfile is, such as
     /// X-Sendfile.
     #[arg(long, value_name = "NAME")]
     pub(crate) sendfile_header: Option<String>,

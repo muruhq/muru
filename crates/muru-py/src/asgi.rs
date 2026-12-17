@@ -106,7 +106,7 @@ pub struct Channel {
     resolver: Py<PyAny>,
     /// One permit per queued body chunk; `receive()` gives it back.
     permits: Arc<tokio::sync::Semaphore>,
-    /// Signalled once the response is over, so the link stops holding chunks.
+    /// Signaled once the response is over, so the link stops holding chunks.
     complete: tokio::sync::Notify,
     completed: AtomicBool,
     /// The client is waiting for 100 Continue until the application reads.

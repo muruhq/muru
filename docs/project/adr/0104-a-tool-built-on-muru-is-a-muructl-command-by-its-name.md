@@ -10,7 +10,7 @@ date: 2026-12-03
 A tool that extends the workflow around a Muru project, such as a client
 of a hosting control plane, had no way to be part of `muructl`:
 `muructl hosting` was an unrecognized subcommand, so the tool was a
-second command, found and learnt apart, although its user is working on
+second command, found and learned apart, although its user is working on
 the same project with the same settings. Such a tool also needs
 settings of its own for a project, and a project's settings refuse a
 table Muru does not know: `[tool.muru.hosting]` is an unknown field. A

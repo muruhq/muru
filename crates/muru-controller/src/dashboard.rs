@@ -205,7 +205,7 @@ pub fn websockets_view(report: pb::WebSockets) -> WebSocketsView {
 /// the edge reports: requests and 5xx responses completed, the total
 /// time histogram, requests in flight and WebSockets open, and (issue
 /// 1296) the sums of the total time and of each phase, the histograms
-/// of what requests waited for, the busiest group's utilisation and the
+/// of what requests waited for, the busiest group's utilization and the
 /// edge's own loop lag and CPU time.
 pub fn reading(samples: &[muru_edge::metrics::Sample], workers: u64) -> Reading {
     type Buckets = std::collections::BTreeMap<u64, (f64, f64)>;

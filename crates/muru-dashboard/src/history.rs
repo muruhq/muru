@@ -98,7 +98,7 @@ impl Point {
     /// always had, and after them (issue 1296) the mean total time, the
     /// mean time in each of `PHASES`, the p95 of the GIL wait, of the
     /// event loop wait and of the collector's pauses per request, the
-    /// utilisation, the edge's loop lag p95 and its CPU share. Times are
+    /// utilization, the edge's loop lag p95 and its CPU share. Times are
     /// milliseconds, the new ones to the microsecond.
     pub fn to_json(&self) -> serde_json::Value {
         let mut values = vec![

@@ -399,7 +399,7 @@ go give the server a fresh chance to place each one.
 
 Muru does not tie requests to a process in this way, because its edge
 chooses a worker for each request, not for each connection. **So a benchmark over connections
-kept open favours Muru, and makes the other servers look worse than
+kept open favors Muru, and makes the other servers look worse than
 they are.** The same is true of any server or proxy that hands out
 single requests.
 
@@ -433,7 +433,7 @@ next table, and in both of those each request arrives on its own, not
 straight after another. gunicorn and uvicorn were several times slower
 over kept-open connections than with visits of any length.
 
-Two requests to a visit is a judgement. A browser opens several
+Two requests to a visit is a judgment. A browser opens several
 connections to a site and spreads a page's requests across them, and a
 site usually serves its static files from elsewhere, so the application
 itself sees few requests on each connection. To show how much the number
@@ -884,7 +884,7 @@ any published figure, this page's included.
 
 3. **Send requests the way your clients do.** Do not run the whole
    benchmark over connections the load generator keeps open, which is
-   what most load generators do unless told otherwise. It favours
+   what most load generators do unless told otherwise. It favors
    servers such as Muru that choose a worker for each request, and
    counts against servers where a connection stays with the process that
    accepted it: gunicorn, uvicorn and Granian. It also leaves out the
@@ -969,7 +969,7 @@ in bursts.
 Every request of every measurement in the tables was answered 200.
 
 A virtual machine on one desktop computer is not a server in a data
-centre. The figures compare the servers with each other on that
+center. The figures compare the servers with each other on that
 machine, and the differences between them are what to read, not the
 absolute numbers. Waking a sleeping process costs more inside a virtual
 machine than outside one, which weighs on Muru's idle and back to back

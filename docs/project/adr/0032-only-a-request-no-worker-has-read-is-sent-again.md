@@ -77,6 +77,6 @@ on it, and the default must stay that a request runs at most once.
 
 ## More information
 
-Section 4.8 of the design specification. The edge's behaviour on a stop
+Section 4.8 of the design specification. The edge's behavior on a stop
 (section 13.4) is what makes the first case rare under the daemon: a
 release leaves the snapshot before its host is told to stop.

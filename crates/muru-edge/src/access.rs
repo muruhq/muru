@@ -66,7 +66,7 @@ pub enum Format {
     /// One JSON object a line, which Muru's own tools read.
     #[default]
     Json,
-    /// The combined log format of Apache and nginx, for log analysers.
+    /// The combined log format of Apache and nginx, for log analyzers.
     Combined,
 }
 
@@ -1178,7 +1178,7 @@ struct Live {
     progress: Mutex<Progress>,
 }
 
-/// What the edge has learnt of a request in flight since it arrived.
+/// What the edge has learned of a request in flight since it arrived.
 #[derive(Clone, Copy, Default)]
 struct Progress {
     /// A worker or a managed server has it; until then it is queued.
@@ -1370,7 +1370,7 @@ impl AccessLog {
     }
 
     /// Count a request as in flight for the application and release its
-    /// record is labelled with, and list it (section 11.7), until the
+    /// record is labeled with, and list it (section 11.7), until the
     /// returned guard is dropped.
     pub fn begin(self: &Arc<Self>, record: &Record) -> InFlight {
         self.metrics.begin(&record.app, &record.release);

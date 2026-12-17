@@ -1,4 +1,4 @@
-# cargo-deny configuration: licences, advisories and duplicate versions.
+# cargo-deny configuration: licenses, advisories and duplicate versions.
 
 [graph]
 all-features = true

@@ -107,4 +107,4 @@ are missing.
   one; issues 545 and 321, later users.
 
 - Prometheus alerting rules, the Kubernetes HorizontalPodAutoscaler's
-  stabilisation and KEDA's activation thresholds, compared in issue 123.
+  stabilization and KEDA's activation thresholds, compared in issue 123.

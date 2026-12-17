@@ -244,7 +244,7 @@ pub struct Origin {
 /// 4.10), beyond X-Muru-Redirect, which always is one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RedirectFlags {
-    /// X-Accel-Redirect is honoured.
+    /// X-Accel-Redirect is honored.
     pub accel_redirect: bool,
     /// A 200 with a Location starting with `/` and no body is a redirect.
     pub cgi_local_redirect: bool,
@@ -258,7 +258,7 @@ pub struct Sendfile {
     /// hinted file opened beneath its root; with none every path hint is
     /// refused.
     pub roots: Vec<Arc<muru_common::beneath::Root>>,
-    /// A second response header honoured as X-Muru-Sendfile is, in lower
+    /// A second response header honored as X-Muru-Sendfile is, in lower
     /// case: `x-sendfile` for the frameworks that send that one.
     pub header: Option<String>,
 }
@@ -477,7 +477,7 @@ pub const ID_COOKIE: &str = "muru_id";
 pub const STICKY_COOKIE: &str = "muru_release";
 
 /// The value of the preview header on a response when the request
-/// carried a preview that was not honoured: whatever was wrong with it,
+/// carried a preview that was not honored: whatever was wrong with it,
 /// the answer is this one (section 4.22).
 pub const PREVIEW_IGNORED: &str = "ignored";
 
@@ -712,7 +712,7 @@ fn upstream_selection(upstream: &Arc<Upstream>) -> Selection {
 }
 
 /// The preview a request carries, in its preview header or else its
-/// preview cookie: `RELEASE.SECRET` when it is one the edge may honour.
+/// preview cookie: `RELEASE.SECRET` when it is one the edge may honor.
 fn named_preview(headers: &HeaderMap) -> Option<String> {
     headers
         .get(PREVIEW_HEADER)

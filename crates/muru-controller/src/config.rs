@@ -4443,7 +4443,7 @@ pub struct Tables<'a> {
 pub struct GroupMatchSpec {
     /// The client classes it takes, every class when empty.
     pub client_class: Vec<String>,
-    /// The hosts it takes, normalised, every host when empty.
+    /// The hosts it takes, normalized, every host when empty.
     pub host: Vec<String>,
     /// The methods it takes, in upper case, every method when empty.
     pub method: Vec<String>,

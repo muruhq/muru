@@ -1850,7 +1850,7 @@ def test_a_replacement_nobody_acknowledges_takes_the_path_the_edge_has(
         assert replacement.terminate_at is not None
         assert reached(first, new) and reached(second, new)
 
-        # An acknowledgement that comes after all takes the second name
+        # An acknowledgment that comes after all takes the second name
         # away: the edge has the socket's own.
 
         acknowledge(instance, supervisor)

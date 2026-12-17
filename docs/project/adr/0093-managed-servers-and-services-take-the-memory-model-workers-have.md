@@ -67,7 +67,7 @@ setting a worker does not have.
   because a server's own workers are in it; the proportional size, not
   the unique one a worker is measured by, because pages a server's
   workers share with each other would be left out of every unique size.
-  On macOS the resident size stands in, labelled `rss`.
+  On macOS the resident size stands in, labeled `rss`.
 
 - **Limits.** `soft_limit`, `soft_for` and `hard_limit`, the keys of a
   worker's table, on a managed server release and in a service's

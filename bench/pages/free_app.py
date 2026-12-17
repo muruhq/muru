@@ -83,7 +83,7 @@ def read(products: dict[int, Product]) -> int:
 
 
 def own() -> int:
-    """Read a catalogue that this thread made and no other uses."""
+    """Read a catalog that this thread made and no other uses."""
 
     if not hasattr(LOCAL, "products"):
         LOCAL.products = catalog()

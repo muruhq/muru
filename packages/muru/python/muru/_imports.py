@@ -214,7 +214,7 @@ def uninstall() -> None:
 def _wrap_module_lock() -> None:
     # _get_module_lock creates each module's lock from _ModuleLock, looked
     # up by name in importlib._bootstrap, and a lock is only taken for a
-    # module not yet in sys.modules or still being initialised, so the
+    # module not yet in sys.modules or still being initialized, so the
     # common path pays nothing. Every route takes it through acquire: the
     # lock managers _find_and_load enters on Python 3.11 to 3.15.1, the
     # lock it takes itself from 3.15.2, and _lock_unlock_module, which the

@@ -205,7 +205,7 @@ Three charts:
 
 Each recent request has its total time and, under Phases, a bar of
 where that time went: the request's phases side by side, each as wide
-as its share of the total, in the colours of the chart above. Hovering
+as its share of the total, in the colors of the chart above. Hovering
 over the bar lists each phase in milliseconds, and after them what the
 worker measured the request waiting for where it waited: for the GIL,
 for the event loop, and through garbage collections. A request no

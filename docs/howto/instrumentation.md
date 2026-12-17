@@ -348,7 +348,7 @@ later one's import.
   then installs them.
 
 - **Keep credentials out of the settings.** Settings are configuration
-  that exports and dry runs show. A licence key or a token goes in
+  that exports and dry runs show. A license key or a token goes in
   `[tool.muru.env]` as a [secret the project
   names](secrets.md#naming-a-secret), and the module reads it from the
   environment.

@@ -87,7 +87,7 @@ pub mod flag {
     pub const TEXT: u8 = 0x02;
     /// Set on a FILE frame whose descriptor the worker opened for a path
     /// hint (section 4.9): the edge serves the file with static-file
-    /// behaviour rather than sending a range the application chose.
+    /// behavior rather than sending a range the application chose.
     pub const PATH_HINT: u8 = 0x04;
     /// Set on a MESSAGE frame of a WebSocket that is a piece of a
     /// message and not its last: the frames that follow, up to the

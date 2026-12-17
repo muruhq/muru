@@ -14,7 +14,7 @@
 
   // The phases in the order a request goes through them, which is the
   // order a point carries them in from its tenth value, each with the
-  // group its colour comes from: Muru's own, queued for a worker,
+  // group its color comes from: Muru's own, queued for a worker,
   // delayed inside it, the application.
 
   var phases = [

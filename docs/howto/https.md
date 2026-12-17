@@ -31,7 +31,7 @@ system may trust it, and no `muructl cache` command removes it.
 It covers `localhost`, `127.0.0.1` and `::1`, and for each application
 that is run its own name and every name one label under it:
 `shop.localhost` and `*.shop.localhost` for an application named
-`shop`. The application's name is the one the run is labelled with:
+`shop`. The application's name is the one the run is labeled with:
 `app` in the project's `[tool.muru]` table, else the project's name,
 else the entrypoint's top-level module.
 

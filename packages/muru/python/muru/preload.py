@@ -655,7 +655,7 @@ class _Recorded:
     def create_module(self, spec: ModuleSpec) -> ModuleType | None:
         """Take the baseline, and have the real loader create the module."""
 
-        # An extension module runs its initialisation as it is created,
+        # An extension module runs its initialization as it is created,
         # so the baseline comes first; a creation that fails ends the
         # load, and what it left is the module's still.
 

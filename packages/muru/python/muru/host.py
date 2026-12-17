@@ -949,7 +949,7 @@ class HeldPipe:
 class Mount:
     """A named mount (section 6.7): a path served by another entrypoint.
 
-    The mount's application is loaded and realised like the release's own,
+    The mount's application is loaded and realized like the release's own,
     without hooks of its own, and shares the worker's loop. It shares the
     worker's threads too, unless it has threads of its own: the threads
     it reserves and the most requests it runs at once. An ASGI mount may
@@ -1084,7 +1084,7 @@ def parse_sendfile(text: str) -> list[tuple[str, list[str], str | None, dict[str
     The argument is a JSON object by mount name, each with `roots`,
     absolute directories, `owned`, the roots Muru provides that must be
     owned by a user, by path with the uid, and `header`, a second header
-    honoured as X-Muru-Sendfile or null.
+    honored as X-Muru-Sendfile or null.
     """
 
     try:
@@ -2254,7 +2254,7 @@ class Host:
                     f"serves {release.spec} as {interface_name(release.resolved)}"
                 )
 
-            # Section 6.7: each mount's application is realised like the
+            # Section 6.7: each mount's application is realized like the
             # release's own; section 6.6: one event loop per worker when
             # any of them is ASGI, started after the fork, with lifespan
             # startup for each ASGI application before the worker is ready.
@@ -3087,7 +3087,7 @@ class Host:
             self.relay.close()
 
     def read_supervisor(self) -> None:
-        """Read the supervisor's acknowledgements and requests."""
+        """Read the supervisor's acknowledgments and requests."""
 
         assert self.supervisor is not None
 

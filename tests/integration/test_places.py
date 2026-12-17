@@ -281,7 +281,7 @@ def test_the_daemon_binds_an_applications_places_from_applied_files(tmp_path: Pa
         return done.returncode, done.stdout + done.stderr
 
     try:
-        # A place with no default must be bound, a misspelt binding is
+        # A place with no default must be bound, a misspelled binding is
         # refused with the name it is closest to, and nothing is applied.
 
         code, said = apply("")

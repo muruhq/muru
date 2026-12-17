@@ -67,7 +67,7 @@ pub struct Signals {
 
 impl Signals {
     /// The group's signals in a set of edge samples: the slot gauges and
-    /// the queue histogram labelled with the application, release and
+    /// the queue histogram labeled with the application, release and
     /// group.
     pub fn from_samples(
         samples: &[Sample],

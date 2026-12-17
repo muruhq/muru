@@ -10,7 +10,7 @@ date: 2026-11-28
 The instances of a managed HTTP server release (section 9.9, ADR 0014)
 are run by a supervisor in the controller that knows nothing of HTTP,
 written to be shared with the services the daemon will run beside the
-applications. It had one fixed behaviour and no policy: an instance that
+applications. It had one fixed behavior and no policy: an instance that
 exited was started again for ever after a wait doubling to 30 s, a clean
 exit was treated as a crash, nothing marked a crash loop, a release that
 failed to start when the daemon came up stayed down, and `muructl
@@ -93,7 +93,7 @@ after a reboot. It is what Kubernetes does. The parts:
 - Good: services inherit a policy that is already in use, with its
   table, states and events, and the supervisor needs no second design.
 
-- Good: `give_up_after` gives supervisord's and systemd's behaviour to
+- Good: `give_up_after` gives supervisord's and systemd's behavior to
   those who want it, as a required service under `muructl serve` will,
   so that its container can be replaced.
 

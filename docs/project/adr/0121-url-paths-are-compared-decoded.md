@@ -43,12 +43,12 @@ the configuration, and what becomes of an encoded slash.
 - Compare decoded bytes, with configuration paths written as text, as
   Apache does.
 
-- Keep configuration paths encoded as on the wire, and normalise both
+- Keep configuration paths encoded as on the wire, and normalize both
   sides (hex case, unreserved characters) before comparing. Non-ASCII
   paths must then be encoded by hand, and `/café` needs refusing.
 
 - Allow ASCII only in configuration paths. Sites could not route
-  localised paths.
+  localized paths.
 
 - For an encoded slash: decode it before routing, which makes the
   decoded path's segments differ from the raw path's, so every split of
@@ -73,7 +73,7 @@ the path stays a split after whole segments.
   A `%` in one is refused where the configuration is checked, with the
   decoded text to write instead, and so is a backslash.
 
-- There is no Unicode normalisation: paths compare byte for byte, as in
+- There is no Unicode normalization: paths compare byte for byte, as in
   Apache, so NFC and NFD forms of a character differ. Browsers send NFC.
 
 - A request path with `%2F`, a backslash (as itself or `%5C`), `%00` or

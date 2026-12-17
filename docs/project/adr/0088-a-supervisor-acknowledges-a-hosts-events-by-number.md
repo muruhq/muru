@@ -36,14 +36,14 @@ being recorded twice?
 - The daemon drains on detach: it shuts down its write half first and
   keeps taking host messages until each host has closed its end.
 
-- An acknowledgement for each event, by an id.
+- An acknowledgment for each event, by an id.
 
-- A cumulative acknowledgement: the host numbers its events and the
+- A cumulative acknowledgment: the host numbers its events and the
   supervisor says the number up to which it has recorded them.
 
 ## Decision outcome
 
-Chosen option: "A cumulative acknowledgement", because it closes the
+Chosen option: "A cumulative acknowledgment", because it closes the
 loss whatever way the supervisor goes, and costs the host one counter
 and the queue it already had.
 
@@ -59,7 +59,7 @@ and the queue it already had.
   number of the last one recorded from that release's host in one
   transaction of the state store (table `host_events`, schema version
   24), so a daemon that is killed between recording and acknowledging,
-  or whose acknowledgement the host never read, is sent the event again
+  or whose acknowledgment the host never read, is sent the event again
   and does not record or count it again; it acknowledges it again. A
   run or a serve keeps its events in memory and dies with them, so it
   keeps the last number in memory.
@@ -75,7 +75,7 @@ and the queue it already had.
 
 The drain on detach was not chosen because it covers a daemon that
 stops in order and nothing else, and needs each host to act on the end
-of the daemon's stream within a bound. An acknowledgement for each
+of the daemon's stream within a bound. An acknowledgment for each
 event by id needs the host to keep a set where a number does, and gives
 nothing a number does not, since events are recorded in the order they
 are sent.
@@ -100,7 +100,7 @@ are sent.
   supervisor under an older host sees events with no number and records
   each as it arrives, as it did.
 
-- Bad: if an acknowledgement of the `host.events_dropped` warning is
+- Bad: if an acknowledgment of the `host.events_dropped` warning is
   lost and more events are dropped before the next supervisor connects,
   the warning recorded then counts the earlier ones again.
 
@@ -108,5 +108,5 @@ are sent.
 
 ## More information
 
-Section 11.5 of the specification states the behaviour. Issues 965 (the
+Section 11.5 of the specification states the behavior. Issues 965 (the
 held events), 982 (this loss) and 983 and 988 (connections made again).

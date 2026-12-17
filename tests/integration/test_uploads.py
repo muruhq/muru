@@ -5,7 +5,7 @@ each file: a multipart form reaches the application with its file fields
 replaced by text fields that describe them, a raw upload with an empty
 body, and the files themselves through `muru.uploads`. The limits,
 quotas and the precheck answer at the edge. One daemon serves every test
-here, with routes applied for each behaviour.
+here, with routes applied for each behavior.
 """
 
 from __future__ import annotations

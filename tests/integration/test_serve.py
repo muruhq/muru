@@ -1,6 +1,6 @@
 """muructl serve as a plain process (section 13.9 of the specification).
 
-The behaviour a container sees, the settings in layers, the admin port's
+The behavior a container sees, the settings in layers, the admin port's
 probes and metrics, one output stream, the run directory and the runtime
 library found and never fetched, is tested here without a container
 runtime; running as a container's process 1 is in test_containers.py.
@@ -330,7 +330,7 @@ def test_serves_with_probes_and_metrics_on_the_admin_port(tmp_path: Path) -> Non
         assert "\nmuru_filesystem_size_bytes{" in metrics, metrics
 
         # A request holding one of the worker's four slots shows in the
-        # utilisation, sampled every second.
+        # utilization, sampled every second.
 
         sleeper = threading.Thread(target=serve.get, args=("/sleep?seconds=2.5",))
         sleeper.start()

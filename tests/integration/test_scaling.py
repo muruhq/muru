@@ -296,7 +296,7 @@ scale_out_window = '1s'
         assert grown >= 2, shown() + daemon.log()[-3000:]
 
         # Issue 1381: an autoscaler outside Muru reads the same from the
-        # group's utilisation, which counts the core as well as the slots:
+        # group's utilization, which counts the core as well as the slots:
         # the 45 of them held are under a twentieth.
 
         metrics = daemon.muructl("metrics").stdout

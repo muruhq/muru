@@ -246,7 +246,7 @@ logger, because it disabled the logger, set a level above `ERROR` on
 it or on the root logger, or gave it only handlers that take no
 `ERROR`, the traceback is written to standard error instead, after a
 `muru:` line saying what raised it. A filter that drops the record is
-honoured.
+honored.
 
 A hook that fails a worker's start, `post_fork` or `on_ready` (and
 `on_load`, `pre_fork` or a factory when each worker imports the
@@ -600,7 +600,7 @@ the new choice.
 ### The format, and a file for a host
 
 The daemon's access log is JSON lines, which `muructl logs --access` and
-the dashboard read. A log analyser that reads the combined log format of
+the dashboard read. A log analyzer that reads the combined log format of
 Apache and nginx is given it with `access_log_format`, for the node or
 for one virtual host, and a virtual host's records go to a file of their
 own with `access_log_file`:

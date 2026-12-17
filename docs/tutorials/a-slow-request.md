@@ -33,7 +33,7 @@ Save this as `report.py`:
 ```
 
 A report for some number of months fetches its rows, which waits on a
-pretend database for a tenth of a second a month, and then summarises
+pretend database for a tenth of a second a month, and then summarizes
 them, which is pure Python arithmetic over eight million rows a month.
 One month takes under half a second. Twelve take several seconds.
 
@@ -164,7 +164,7 @@ muructl debug profile reports --for 10s --output report.folded
 muru: collapsed stacks written to report.folded
 ```
 
-Two thirds of the time serving reports goes on summarising and a third
+Two thirds of the time serving reports goes on summarizing and a third
 on waiting for the rows, so a faster summary is worth more than a faster
 query. `report.folded` has each stack with its count, in the collapsed
 format that flame graph tools read: `flamegraph.pl` draws it as an SVG,

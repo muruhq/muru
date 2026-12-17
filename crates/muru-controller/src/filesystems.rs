@@ -392,7 +392,7 @@ fn inodes_note(system: &pb::FileSystem) -> String {
 }
 
 /// The file systems as metrics (section 11.1): one series a file
-/// system, labelled with its device and what of Muru's is on it, so a
+/// system, labeled with its device and what of Muru's is on it, so a
 /// sum over the series counts none twice. The inode series are absent
 /// for a file system that counts none.
 pub fn samples(systems: &[pb::FileSystem]) -> Vec<muru_edge::metrics::Sample> {

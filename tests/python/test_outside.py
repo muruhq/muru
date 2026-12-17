@@ -121,7 +121,7 @@ def fake_proc(tmp_path: Path, pid: int, process: bytes, threads: dict[int, bytes
 
 
 def busy_in_summarize(tmp_path: Path) -> Any:
-    """A thread in summarise's loop, called from build_report, innermost first."""
+    """A thread in summarize's loop, called from build_report, innermost first."""
 
     report = tmp_path / "report.py"
     report.write_text(REPORT)
@@ -138,7 +138,7 @@ def test_a_profile_samples_on_after_a_failed_read(
     reader = _outside.Reader(str(tmp_path / "proc"))
     results = reader.profile([1], 0.25, 0.0625, {1: {"7": "muru-app-0"}})
 
-    # Each function is labelled by the line it starts on, as inside.
+    # Each function is labeled by the line it starts on, as inside.
 
     assert results[1]["ok"]
     stacks = results[1]["result"]["stacks"]

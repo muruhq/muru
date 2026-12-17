@@ -23,7 +23,7 @@ opens, and a browser gets the cookie from a one-time entry link under
 
 The question is what a client must hold to see a release that takes no
 public traffic, and what a response may say about a preview that was not
-honoured.
+honored.
 
 ## Decision drivers
 
@@ -73,7 +73,7 @@ those who want it, as a client class given the release in a policy.
   daemon opens it. A detour keeps its secret in memory as before.
 
 - **The value** is `RELEASE.SECRET` for every release, the serving one
-  included, split at the last dot. A bare ID is honoured for nothing.
+  included, split at the last dot. A bare ID is honored for nothing.
   The secret is compared in constant time, and against a fixed value
   when the route has no such release.
 

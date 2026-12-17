@@ -287,7 +287,7 @@ pub struct MountSpec {
     /// (section 4.9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second header honoured as X-Muru-Sendfile is.
+    /// A second header honored as X-Muru-Sendfile is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
     /// Threads of the mount's own; the worker's shared pool when absent.
@@ -714,7 +714,7 @@ pub struct ReleaseSpec {
     /// How the default group is scaled (sections 7.2 and 7.4).
     #[serde(default)]
     pub scaling: ScalingSpec,
-    /// The default mount honours X-Accel-Redirect (section 4.10).
+    /// The default mount honors X-Accel-Redirect (section 4.10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
@@ -725,7 +725,7 @@ pub struct ReleaseSpec {
     /// (section 4.9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second header honoured as X-Muru-Sendfile is.
+    /// A second header honored as X-Muru-Sendfile is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
     /// Where each secret the release names is kept (ADR 0123), by the

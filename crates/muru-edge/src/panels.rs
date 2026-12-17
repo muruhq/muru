@@ -2,7 +2,7 @@
 //! section 11.7, ADR 0063). A panel is data in the record, made of spans
 //! on the request's clock, values and tables. The edge draws each panel
 //! from a minijinja template when it is asked for, and passes the output
-//! through the ammonia sanitiser, whose allowlist the built-in panels
+//! through the ammonia sanitizer, whose allowlist the built-in panels
 //! (Timing, Where, Response and Connection, embedded here) meet as any
 //! other panel must. A text panel's text is drawn here too, markdown
 //! included (issue 680). No panel carries script.
@@ -111,7 +111,7 @@ const ATTRIBUTES: &[(&str, &[&str])] = &[
 /// development run (section 4.20), which a panel's links may name.
 pub const TOOLBAR_PREFIX: &str = crate::toolbar::TOOLBAR;
 
-/// Draws panels from their templates and sanitises what they produce.
+/// Draws panels from their templates and sanitizes what they produce.
 pub struct Renderer {
     templates: Environment<'static>,
     sanitizer: ammonia::Builder<'static>,
@@ -143,7 +143,7 @@ impl Renderer {
         }
     }
 
-    /// Draw a panel, sanitised: by its own template, else the generic
+    /// Draw a panel, sanitized: by its own template, else the generic
     /// one, with a text panel's text first. A panel whose template fails
     /// is drawn as a sentence saying so.
     pub fn render(&self, panel: &admin::Panel) -> String {
@@ -174,13 +174,13 @@ impl Renderer {
         drawn
     }
 
-    /// HTML as the sanitiser leaves it.
+    /// HTML as the sanitizer leaves it.
     pub fn sanitize(&self, html: &str) -> String {
         self.sanitizer.clean(html).to_string()
     }
 
     /// A text panel's text (issue 680): plain text with its line breaks
-    /// kept, or markdown drawn as HTML and sanitised on its own, the one
+    /// kept, or markdown drawn as HTML and sanitized on its own, the one
     /// place a panel may link outside Muru.
     fn text(&self, panel: &admin::Panel) -> String {
         if panel.text.is_empty() {
@@ -198,7 +198,7 @@ impl Renderer {
     }
 }
 
-/// The sanitiser for what panels draw. Links go only to the reserved
+/// The sanitizer for what panels draw. Links go only to the reserved
 /// prefix or the dashboard (section 11.7), except in markdown, whose
 /// links may also go to outside `http` and `https` addresses and open in
 /// a new tab, telling the page opened nothing of the one it came from.
@@ -242,7 +242,7 @@ fn sanitizer(dashboard: Option<&str>, markdown: bool) -> ammonia::Builder<'stati
     sanitizer
 }
 
-/// Markdown as HTML, before it is sanitised: CommonMark with tables and
+/// Markdown as HTML, before it is sanitized: CommonMark with tables and
 /// strikethrough, headings moved to the levels panels use, a table
 /// column's alignment as a class, and HTML written into the markdown
 /// shown as the text it is.
@@ -280,7 +280,7 @@ fn markdown(text: &str) -> String {
     drawn.push_str("</div>");
 
     // pulldown-cmark aligns a column with a style attribute, which the
-    // sanitiser removes. Only it can write these exact tags, since text,
+    // sanitizer removes. Only it can write these exact tags, since text,
     // code and HTML in the markdown come out escaped.
 
     for cell in ["th", "td"] {
@@ -816,7 +816,7 @@ fn phases(record: &admin::RequestRecord) -> admin::PanelTable {
 }
 
 /// What the request waited for at the points its worker measures a
-/// wait, totalled (section 5.3): a row for each wait the worker counts.
+/// wait, totaled (section 5.3): a row for each wait the worker counts.
 fn waited(record: &admin::RequestRecord) -> admin::PanelTable {
     let mut rows = Vec::new();
     let mut row = |what: &str, took: String| {

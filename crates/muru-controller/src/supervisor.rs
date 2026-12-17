@@ -760,7 +760,7 @@ impl Process {
     /// The pid to signal the process itself by. There is none for a
     /// child that has been reaped, nor for an adopted process that is no
     /// longer the one with its pid: the pid may be another process's by
-    /// now, which must never be signalled.
+    /// now, which must never be signaled.
     fn own_pid(&self) -> Option<u32> {
         match self {
             Self::Child { child, .. } => child.id(),
@@ -825,7 +825,7 @@ impl Process {
             Self::Adopted { pid, start_time } => {
                 // A process this daemon did not start is looked at once
                 // more, and checked to lead its group, before anything
-                // is signalled.
+                // is signaled.
 
                 if !still_running(*pid, *start_time) {
                     return;
@@ -849,7 +849,7 @@ impl Process {
     /// Kill the process and everything in its group without waiting
     /// for it to go: the next look at it sees the exit. An adopted
     /// process is looked at once more, and checked to lead its group,
-    /// before anything is signalled, and a relayed one is killed by its
+    /// before anything is signaled, and a relayed one is killed by its
     /// relay.
     fn force(&self) {
         match self {
@@ -1451,7 +1451,7 @@ impl Supervisor {
     /// start time is the recorded one. A pid whose process started at
     /// another time, or whose start time cannot be read, has passed to
     /// another process: the instance is not there, and that process is
-    /// never signalled. A record with no start time for an instance has
+    /// never signaled. A record with no start time for an instance has
     /// only the pid to go by, so its user should have other grounds for
     /// believing it, and clear the pid of one it does not believe.
     pub fn adopt(
@@ -1857,7 +1857,7 @@ impl Supervisor {
                     signal_group(group, self.spec.stop_signal);
                 }
 
-                // An exit that was asked for is no judgement on the
+                // An exit that was asked for is no judgment on the
                 // program: it counts as no quick exit and the policy is
                 // not asked, unless the stop was itself for a failure.
 
@@ -3933,7 +3933,7 @@ mod tests {
     async fn the_stop_signal_goes_to_the_group_when_asked() {
         // The shell lives through TERM, which only interrupts its first
         // wait, and then waits for its child. Only the child's exit lets
-        // it go, and the child is signalled only when the group is.
+        // it go, and the child is signaled only when the group is.
         //
         // The child puts TERM back to its default before it says it is
         // ready: a forked child runs the shell's trap until it execs, so
@@ -4215,7 +4215,7 @@ mod tests {
         supervisor.stop_until(Instant::now()).await;
         assert_eq!(bystander.try_wait().unwrap(), None);
 
-        // Nor is it signalled when the stop comes before the check has
+        // Nor is it signaled when the stop comes before the check has
         // seen that the instance is gone.
 
         let mut supervisor = Supervisor::adopt(

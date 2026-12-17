@@ -814,7 +814,7 @@ pub enum Command {
     Shutdown {
         /// Drain and stop every release and the edge before exiting.
         drain: bool,
-        /// Where the acknowledgement goes, before the daemon exits.
+        /// Where the acknowledgment goes, before the daemon exits.
         done: oneshot::Sender<()>,
     },
     /// Re-execute the daemon from the installed binary and replace the
@@ -837,7 +837,7 @@ pub enum Command {
         app: String,
         /// The release.
         id: String,
-        /// The connection, for acknowledgements.
+        /// The connection, for acknowledgments.
         control: HostControl,
     },
     /// A host's control connection ended (issue 983). Answered with
@@ -2549,8 +2549,8 @@ struct Daemon {
     /// Section 9.10: the overlays in the warm-up lead before a window,
     /// with the release each keeps running meanwhile.
     warm_ups: BTreeMap<String, Option<(String, String)>>,
-    /// Section 9.10: when the clock's synchronisation was last checked,
-    /// and whether the daemon has warned that it is not synchronised.
+    /// Section 9.10: when the clock's synchronization was last checked,
+    /// and whether the daemon has warned that it is not synchronized.
     clock: (Option<Instant>, bool),
     /// The secret stores releases may refer to (section 10.8).
     secrets: Vec<crate::secrets::Store>,
@@ -6733,7 +6733,7 @@ impl Daemon {
     }
 
     /// Section 9.10: warn, every ten minutes while schedules are declared,
-    /// when the system clock is not synchronised, as their windows follow
+    /// when the system clock is not synchronized, as their windows follow
     /// it, and say so once it is again.
     fn check_clock(&mut self) {
         let (checked, warned) = self.clock;
@@ -7334,7 +7334,7 @@ impl Daemon {
     }
 
     /// The edge's samples, with what only the daemon knows of its workers
-    /// counted in the groups' utilisation.
+    /// counted in the groups' utilization.
     async fn edge_samples(&self) -> anyhow::Result<Vec<muru_edge::metrics::Sample>> {
         let mut samples = self.edge.metrics().await?;
 
@@ -18231,7 +18231,7 @@ impl Daemon {
 
     /// Reopen the log files as `reopen_logs` does, for `muructl logs
     /// reopen`, and answer once every writer has: the edge, asked over its
-    /// control socket rather than signalled, and each relay, by its
+    /// control socket rather than signaled, and each relay, by its
     /// report, so a logrotate postrotate that runs the command knows the
     /// renamed files are complete when it returns (issue 609). A writer
     /// that does not answer within `REOPEN_WAIT` does not hold the answer
@@ -18598,10 +18598,10 @@ fn scalers_for(
 /// is checked against the node's budget.
 const BUDGET_LEAD: Duration = Duration::from_secs(15 * 60);
 
-/// How often the clock's synchronisation is checked.
+/// How often the clock's synchronization is checked.
 const CLOCK_CHECK: Duration = Duration::from_secs(600);
 
-/// Whether the system clock is synchronised, as the kernel's NTP state
+/// Whether the system clock is synchronized, as the kernel's NTP state
 /// says, or none where that cannot be told.
 fn clock_synchronized() -> Option<bool> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -18631,8 +18631,8 @@ fn clock_synchronized() -> Option<bool> {
 }
 
 /// The event a clock check raises: a warning when the clock is not
-/// synchronised while schedules depend on it, once, and a notice when it
-/// is synchronised again after one.
+/// synchronized while schedules depend on it, once, and a notice when it
+/// is synchronized again after one.
 fn clock_event(
     synchronized: Option<bool>,
     warned: bool,

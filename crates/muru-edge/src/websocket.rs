@@ -1,6 +1,6 @@
 //! WebSockets at the edge (design specification sections 4.18 and 5.6).
 //!
-//! The edge owns the wire protocol: it recognises the upgrade, completes
+//! The edge owns the wire protocol: it recognizes the upgrade, completes
 //! the handshake once the worker has accepted with a 101, and then relays
 //! whole messages between the client's socket and the link, where each
 //! message is one MESSAGE frame and each end of the socket one CLOSE frame.
@@ -75,7 +75,7 @@ pub(crate) fn http1_handshake(headers: &mut http::HeaderMap) -> String {
     tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes())
 }
 
-/// Recognise a WebSocket upgrade: the HTTP/1.1 Upgrade dance, or the
+/// Recognize a WebSocket upgrade: the HTTP/1.1 Upgrade dance, or the
 /// extended CONNECT of RFC 8441 over HTTP/2. Takes the upgrade handle out
 /// of the request so the relay can use it.
 pub(crate) fn detect(parts: &mut http::request::Parts) -> Option<Upgrade> {

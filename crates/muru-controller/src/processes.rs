@@ -295,7 +295,7 @@ pub fn group_memory(groups: &[u32]) -> HashMap<u32, u64> {
     sizes
 }
 
-/// One flavour of a process's information from proc_pidinfo.
+/// One flavor of a process's information from proc_pidinfo.
 #[cfg(target_os = "macos")]
 fn pid_info<T>(pid: u32, flavor: libc::c_int) -> Option<T> {
     let size = std::mem::size_of::<T>() as libc::c_int;

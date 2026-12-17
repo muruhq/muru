@@ -4,7 +4,7 @@
 //! as the application's user beneath one of the mount's `sendfile_roots`,
 //! with the resolution the edge uses (`muru_common::beneath`), and its
 //! descriptor sent to the edge on a FILE frame flagged as a path hint's,
-//! which the edge serves with static-file behaviour. A precompressed
+//! which the edge serves with static-file behavior. A precompressed
 //! variant beside the file, in the first of the encodings the edge said it
 //! would serve one in, goes on a second frame.
 //!
@@ -26,7 +26,7 @@ pub struct Hints {
     /// The directories a hinted file must lie beneath, absolute, held
     /// open once used; with none every hint is refused.
     pub roots: Vec<Arc<Root>>,
-    /// A second header honoured as `X-Muru-Sendfile` is, lower case.
+    /// A second header honored as `X-Muru-Sendfile` is, lower case.
     pub header: Option<String>,
 }
 

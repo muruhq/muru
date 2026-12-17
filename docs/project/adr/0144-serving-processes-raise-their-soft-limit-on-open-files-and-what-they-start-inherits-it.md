@@ -34,7 +34,7 @@ the one Muru was started with.
   a table by the limit. Application code runs in the workers, and
   starts programs of its own.
 
-- The same behaviour under the daemon, `muructl serve` and `muructl
+- The same behavior under the daemon, `muructl serve` and `muructl
   run`, in which the edge is a process of its own in the first and a
   part of the process that starts the hosts in the other two.
 

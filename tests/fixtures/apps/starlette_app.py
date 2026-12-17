@@ -1,4 +1,4 @@
-"""A small Starlette application, for running Starlette's behaviour through Muru."""
+"""A small Starlette application, for running Starlette's behavior through Muru."""
 
 from __future__ import annotations
 

@@ -516,7 +516,7 @@ instance when `shutdown_timeout` ends is killed as a group:
   a second after the signal if less than that was left.
 
 A process that has moved itself out of the instance's process group, by
-starting a session of its own as a daemonising server does, is not found
+starting a session of its own as a daemonizing server does, is not found
 and is left running.
 
 A superseded release is kept warm as a workers release is, with its
@@ -542,7 +542,7 @@ cwd = '/srv/legacy'
 
 ## Requests, logs and the daemon
 
-Requests reach the server re-serialised as they reach an
+Requests reach the server re-serialized as they reach an
 [upstream](upstreams.md): the client's headers less hop-by-hop ones, with
 `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`
 and `X-Request-ID` added, bodies re-framed with a `Content-Length`, and
@@ -600,7 +600,7 @@ The record holds the pid of each instance and of its relay, each
 together with the time the kernel gives for when that process started.
 A process counts as still running only when the process that has its
 pid now started at the recorded time. A pid that has passed to another
-process since is not taken over, and that process is never signalled.
+process since is not taken over, and that process is never signaled.
 
 `muructl release list` shows a
 managed server as its instance count and profile in the workers column.

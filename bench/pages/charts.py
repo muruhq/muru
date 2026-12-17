@@ -22,7 +22,7 @@ from typing import Any
 INK, MUTED, GRID, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
 FONT = 'font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif"'
 
-# A server keeps its colour on every chart.
+# A server keeps its color on every chart.
 
 COLOR = {
     "muru-wsgi": "#257de0",
@@ -38,7 +38,7 @@ MURU = "daemon"
 MODES = ("run", "serve", "daemon")
 
 # The nginx arrangements, in the order the page lists them, each with the
-# colour it has on the proxy charts.
+# color it has on the proxy charts.
 
 FRONTS = {
     "": ("No proxy", "#257de0"),
@@ -115,7 +115,7 @@ def line_panel(
     high: float,
     xlabel: str,
 ) -> list[str]:
-    """Lines over categories on a log scale, every point labelled: (colour, values) each."""
+    """Lines over categories on a log scale, every point labeled: (color, values) each."""
 
     def sy(value: float) -> float:
         span = math.log10(high) - math.log10(low)
@@ -174,7 +174,7 @@ def bar_panel(
     high: float,
     heading: str,
 ) -> list[str]:
-    """Grouped bars from zero, a bar a colour in each group, every bar labelled."""
+    """Grouped bars from zero, a bar a color in each group, every bar labeled."""
 
     def sy(value: float) -> float:
         return y0 + height - value / high * height
@@ -654,7 +654,7 @@ def idle(cells: Cells) -> None:
 
 
 # The ways of serving CPU views beside long-lived streams, each with the
-# colour it has on the mixed charts.
+# color it has on the mixed charts.
 
 ARRANGED = {
     "muru-wsgi-handoff": ("Muru WSGI, streams handed to ASGI", "#257de0"),

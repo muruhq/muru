@@ -1298,7 +1298,7 @@ async fn read_loop(args: RelayArgs, shared: Arc<Shared>) -> anyhow::Result<bool>
 /// instead, which in this mode it never does.
 ///
 /// The process is never reaped before its end is recorded, and never
-/// signalled once it has been reaped: until then its pid, which is also
+/// signaled once it has been reaped: until then its pid, which is also
 /// its group's id, is its own. SIGTERM sends it the stop signal and
 /// SIGUSR2 kills its group, every time either comes; SIGINT and SIGHUP
 /// are ignored, so the relay outlives whatever sent them to a group it

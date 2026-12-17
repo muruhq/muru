@@ -848,7 +848,7 @@ impl Default for RequestIds {
 }
 
 impl RequestIds {
-    /// Seed the random part from the process's own hash randomisation.
+    /// Seed the random part from the process's own hash randomization.
     pub fn new() -> Self {
         let mut random = 0u128;
 

@@ -53,7 +53,7 @@ Chosen option: a second family, because the first changes what every
 reader of the older one measures and the third leaves production
 without the figures.
 
-- **The family.** `muru_request_phase_seconds`, labelled app, release,
+- **The family.** `muru_request_phase_seconds`, labeled app, release,
   group and phase, with the phases `edge`, `transit`, `pickup`, `gil`,
   `prepare`, `loop`, `handler`, `return` and `body` of section 5.3, in
   buckets of 1, 5, 10, 25, 50, 100, 250 and 500 µs and then the older

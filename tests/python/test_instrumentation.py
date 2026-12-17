@@ -83,7 +83,7 @@ def test_a_failing_callback_is_logged_and_the_rest_carry_on(
     modules: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     (modules / "broken_tool.py").write_text(
-        "def configure(settings):\n    raise RuntimeError('no licence key')\n"
+        "def configure(settings):\n    raise RuntimeError('no license key')\n"
     )
     (modules / "odd_tool.py").write_text("configure = 3\n")
     (modules / "second_tool.py").write_text(RECORDING)
@@ -98,7 +98,7 @@ def test_a_failing_callback_is_logged_and_the_rest_carry_on(
     }
     error = caplog.text
     assert "the configure callback of instrumentation module broken_tool failed" in error
-    assert "RuntimeError: no licence key" in error
+    assert "RuntimeError: no license key" in error
     assert "odd_tool: configure is not callable" in error
 
 

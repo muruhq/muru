@@ -255,7 +255,7 @@ muru: removed 1 entry and stopped 1 process
   what remains. Hosts are stopped before their log relays, and workers end
   with their host. Before each signal the process's start time is checked
   against the one it was found with, so a pid the system has since given
-  to another process is never signalled.
+  to another process is never signaled.
 
 - **A detached instance's processes**, such as the edge and hosts a
   daemon leaves serving when it detaches for the next daemon to take

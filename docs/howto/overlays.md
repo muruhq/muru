@@ -148,7 +148,7 @@ The daemon works out which overlays should be active from the time and
 what it has recorded, every second, so one restarted in the middle of a
 window carries on with it. Schedules follow the system clock, so while
 any are declared the daemon checks every ten minutes that the clock is
-synchronised, and raises a `clock.unsynchronized` warning when it is not
+synchronized, and raises a `clock.unsynchronized` warning when it is not
 (and `clock.synchronized` once it is again).
 
 ## By a condition

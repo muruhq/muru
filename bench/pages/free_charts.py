@@ -14,7 +14,7 @@ from pathlib import Path
 
 from charts import NOTE, Cells, bar_panel, document, legend, pick
 
-# Each build, with the colour it has on the charts that compare the two.
+# Each build, with the color it has on the charts that compare the two.
 
 BUILDS = {"gil": ("With the GIL", "#257de0"), "free": ("Free-threaded", "#f47230")}
 SPLITS = (1, 2, 4, 8)

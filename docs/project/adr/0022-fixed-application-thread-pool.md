@@ -8,7 +8,7 @@ date: 2026-10-24
 ## Context and problem statement
 
 The phase 0 spike ran WSGI requests on the tokio blocking pool, attaching to
-the interpreter for each request. Measured behaviour: the same operating
+the interpreter for each request. Measured behavior: the same operating
 system thread served every request, but each request got a new Python
 thread state, so a value kept in threading.local never survived from one
 request to the next. The cause is PyGILState_Ensure creating a thread state
@@ -30,7 +30,7 @@ section 6.5 needs to say what a request runs on.
 - The thread count is also the slot count the edge enforces, so it must be
   fixed and known.
 
-- Free-threaded builds must get the same behaviour from the same code.
+- Free-threaded builds must get the same behavior from the same code.
 
 ## Considered options
 

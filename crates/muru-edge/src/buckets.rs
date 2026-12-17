@@ -282,7 +282,7 @@ fn alive(pid: u32) -> bool {
     };
 
     // SAFETY: signal 0 sends nothing; it only asks whether the process
-    // exists and may be signalled.
+    // exists and may be signaled.
 
     let answered = unsafe { libc::kill(pid, 0) };
     answered == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)

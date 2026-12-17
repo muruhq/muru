@@ -1,6 +1,6 @@
 //! `muructl service`: the services the daemon keeps running (design
 //! specification section 9.17), listed, shown, started, stopped,
-//! restarted and signalled, and their logs.
+//! restarted and signaled, and their logs.
 
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -209,7 +209,7 @@ impl ServiceCommand {
             Self::Start { named: of, .. } => Some(format!("starting {}", named(of))),
             Self::Stop { named: of, .. } => Some(format!("stopping {}", named(of))),
             Self::Restart { named: of, .. } => Some(format!("restarting {}", named(of))),
-            Self::Signal { name, .. } => Some(format!("signalling {name}")),
+            Self::Signal { name, .. } => Some(format!("signaling {name}")),
         }
     }
 }

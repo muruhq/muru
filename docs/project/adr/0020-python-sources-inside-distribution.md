@@ -22,7 +22,7 @@ and the problem only showed in the wheel smoke test.
 - Wheels must contain the Python sources, and the release pipeline must
   catch it if they do not.
 
-- Avoid depending on a maturin behaviour that may or may not change.
+- Avoid depending on a maturin behavior that may or may not change.
 
 ## Considered options
 

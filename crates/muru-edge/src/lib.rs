@@ -5,7 +5,7 @@
 //! pool of workers over the worker link (design specification section 5),
 //! to an upstream, or to static files. To a worker the request head is
 //! sent as a typed frame, the body streams behind it, and the response
-//! streams back; no HTTP is re-serialised between the edge and the
+//! streams back; no HTTP is re-serialized between the edge and the
 //! application.
 
 use std::convert::Infallible;
@@ -105,7 +105,7 @@ pub struct Config {
     /// What the release asks for a request of its own (section 4.6):
     /// its table's `max_body_size` and request timeouts.
     pub asked: RequestLimits,
-    /// The default mount honours X-Accel-Redirect (section 4.10).
+    /// The default mount honors X-Accel-Redirect (section 4.10).
     pub accel_redirect: bool,
     /// The default mount treats a 200 with a local Location and no body
     /// as an internal redirect (section 4.10).
@@ -1554,7 +1554,7 @@ impl Edge {
     /// Accept connections on every listener until one fails or the edge
     /// is drained.
     pub async fn run(self) -> anyhow::Result<()> {
-        // Section 11.1: the pools' utilisation is sampled every second, for
+        // Section 11.1: the pools' utilization is sampled every second, for
         // its average over the last half minute.
 
         let pools = Arc::clone(&self.shared.pools);
@@ -3528,7 +3528,7 @@ async fn serve<I>(
                 }
             }
 
-            // Section 9.4: a preview the route could not honour is not
+            // Section 9.4: a preview the route could not honor is not
             // silently routed as usual.
 
             if preview_ignored {

@@ -891,7 +891,7 @@ struct RunArgs {
     #[arg(long)]
     no_import_report: bool,
 
-    /// Serve an address other than loopback. Development behaviours are
+    /// Serve an address other than loopback. Development behaviors are
     /// then off (no tracebacks in error pages, the 10MB body limit, no
     /// dashboard unless asked for), but this is still not the supported
     /// way to run in production, which is the daemon's job.
@@ -4319,7 +4319,7 @@ pub(crate) fn app_name(project: &Path, entrypoint: &str) -> String {
 
 /// The application the project names (issue 1121): `app` in its
 /// settings, muru.toml's or pyproject.toml's `[tool.muru]`, else
-/// `[project] name` from its pyproject.toml, normalised as Python package
+/// `[project] name` from its pyproject.toml, normalized as Python package
 /// names are, when it makes a valid application name. Every command that
 /// takes the project's application when none is named starts here.
 pub(crate) fn project_name(project: &Path) -> Option<String> {
@@ -5599,7 +5599,7 @@ fn is_settings_file(paths: &[PathBuf], files: &[PathBuf]) -> bool {
 }
 
 /// Serve as `muructl run` does, or as `muructl serve` with `serve`
-/// (section 13.9): production behaviours, one run directory, no
+/// (section 13.9): production behaviors, one run directory, no
 /// installs, the admin port, and every line on standard output.
 /// `serve_settings` is what serve's own layers set, for the settings the
 /// admin socket answers with.
@@ -8571,7 +8571,7 @@ mod tests {
             "shop-site"
         );
 
-        // The project's name wins, normalised as a package name is.
+        // The project's name wins, normalized as a package name is.
 
         std::fs::write(
             project.join("pyproject.toml"),

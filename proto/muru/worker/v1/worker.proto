@@ -177,7 +177,7 @@ message UploadRef {
 // piece of it, is `length` bytes of the file whose descriptor is attached
 // to the frame, from `offset`. The END flag ends the body with it. With
 // the PATH_HINT flag the descriptor is a file the worker opened for a
-// path hint (section 4.9), served by the edge with static-file behaviour,
+// path hint (section 4.9), served by the edge with static-file behavior,
 // and offset and length are 0: the first such frame is the file, and a
 // second, when there is one, its precompressed variant.
 message FileHint {

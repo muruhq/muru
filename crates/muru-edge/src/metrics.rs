@@ -2595,7 +2595,7 @@ mod tests {
     }
 
     /// What a request waited in all: for a worker, for a thread, and
-    /// for the GIL and the event loop as its worker totalled them where
+    /// for the GIL and the event loop as its worker totaled them where
     /// it said, the phases of those names otherwise. A request that
     /// waited for nothing is observed as zero, and one the edge
     /// answered is not observed.

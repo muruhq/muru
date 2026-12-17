@@ -2052,7 +2052,7 @@ mod tests {
             servers.release();
         }
 
-        // Neither adoption signalled the process.
+        // Neither adoption signaled the process.
 
         assert_eq!(bystander.try_wait().unwrap(), None);
         bystander.kill().unwrap();

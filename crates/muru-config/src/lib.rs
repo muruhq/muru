@@ -561,7 +561,7 @@ pub struct Mount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
     pub sendfile_roots: Option<Vec<String>>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such as
+    /// A second response header honored as `X-Muru-Sendfile` is, such as
     /// `X-Sendfile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the release's"))]
@@ -1820,7 +1820,7 @@ pub struct Release {
     /// part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
@@ -4523,7 +4523,7 @@ pub struct Route {
     /// (section 4.12).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_override: Option<ErrorOverride>,
-    /// An authorisation decision the edge asks an application for before
+    /// An authorization decision the edge asks an application for before
     /// it serves the route (section 4.16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<Auth>,
@@ -7607,7 +7607,7 @@ pub struct Upstream {
     /// Active health checks and passive ejection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<UpstreamHealth>,
-    /// Honour X-Muru-Redirect from the upstream, as from an application: its
+    /// Honor X-Muru-Redirect from the upstream, as from an application: its
     /// X-Muru-* response headers are otherwise removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[schemars(extend("default" = false))]
@@ -7618,7 +7618,7 @@ pub struct Upstream {
     /// file's directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,
@@ -9146,7 +9146,7 @@ impl RunPort {
 /// The `[tool.muru.build]` table (section 8.2): when and how the
 /// release's environment is built from the lock. `when` is read by
 /// `muructl run` and the daemon alike; the rest describes the deployment
-/// flavour, which development ignores.
+/// flavor, which development ignores.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Build {
@@ -10608,7 +10608,7 @@ pub struct ToolMuru {
     /// `media:SUBDIR` from the media part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sendfile_roots: Vec<String>,
-    /// A second response header honoured as `X-Muru-Sendfile` is, such
+    /// A second response header honored as `X-Muru-Sendfile` is, such
     /// as `X-Sendfile` for the frameworks that send that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendfile_header: Option<String>,

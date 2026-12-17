@@ -170,7 +170,7 @@ makes a relay write what it already holds and exit, within two seconds.
 **Its destination.** Under the daemon the relay opens the release log
 itself with `O_APPEND`, and SIGUSR1 opens it again by name, so rotation,
 `muructl logs reopen` and `reopen_on_rename` signal the relay where they
-signalled the host. Under `muructl run` and `muructl serve` it writes to
+signaled the host. Under `muructl run` and `muructl serve` it writes to
 its standard error, a pipe to muructl, whose relay and writer thread
 (issue 573) keep writing muructl's own streams. The relay puts the full
 UTC time in front of every line, whatever the destination, and muructl
@@ -242,7 +242,7 @@ treats that as the instance exiting.
 
 - ADR 0060, which settles the two points this record left to issue
   492: one relay for each instance of a managed server, and the daemon
-  signalling an instance through its relay.
+  signaling an instance through its relay.
 
 - Issue 167, which builds the relay for Python hosts; issue 492, which
   extends it to managed servers and services; issue 572, the host's

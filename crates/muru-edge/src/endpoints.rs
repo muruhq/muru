@@ -1,7 +1,7 @@
 //! Open WebSockets counted by endpoint, for the dashboard and the CLI.
 //!
 //! Paths often carry identifiers (`/ws/chat/8c1f2a…`), so counting by
-//! path would give one row per socket. A path is first normalised, with
+//! path would give one row per socket. A path is first normalized, with
 //! segments that look like identifiers (numbers, UUIDs, ULIDs, long hex
 //! or long tokens of letters and digits) named `{id}`, and the paths are
 //! then put in a tree of segments where a segment with more distinct

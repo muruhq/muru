@@ -36,7 +36,7 @@ not. Sections 5.5 and 7.6; issue 1276.
 - The worker tells the edge a request is held and let go, and the edge
   stops the deadline's clock meanwhile.
 
-- The same, honoured only in development mode.
+- The same, honored only in development mode.
 
 - Cap the breakpoint's wait at what is left of the deadline, and say
   so.

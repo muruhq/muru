@@ -156,7 +156,7 @@ pub async fn start(
 }
 
 /// Section 10.7: a request's record for its page, its panels drawn from
-/// their templates and sanitised as the toolbar draws them.
+/// their templates and sanitized as the toolbar draws them.
 fn request_source(
     recorder: Option<Arc<muru_edge::recorder::Recorder>>,
     app: &str,

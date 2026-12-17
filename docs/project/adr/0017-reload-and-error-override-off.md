@@ -9,7 +9,7 @@ date: 2026-10-23
 
 Two conveniences are common in other servers: reloading on file changes, and
 replacing an application's own error responses with server-generated pages.
-Both change behaviour in ways that surprise production operators
+Both change behavior in ways that surprise production operators
 (specification sections 4.12 and 9.8).
 
 ## Decision drivers

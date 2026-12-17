@@ -42,8 +42,8 @@ Instance autoscaling and more profiles remain future ideas.
 - Good: a cutover demonstration becomes a phase 3 exit criterion; existing
   deployments can adopt Muru's traffic management first.
 
-- Bad: requests on this path are re-serialised as HTTP with strict
-  normalisation; two process managers coexist inside each instance.
+- Bad: requests on this path are re-serialized as HTTP with strict
+  normalization; two process managers coexist inside each instance.
 
 ## More information
 

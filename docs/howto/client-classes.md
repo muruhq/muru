@@ -3,7 +3,7 @@
 The edge gives every request a client class, which the access log,
 metrics, rate limits and the application see. Classification is for
 protecting capacity and routing, not a web application firewall: a
-deployment that needs serious bot defence puts a CDN or WAF in front and
+deployment that needs serious bot defense puts a CDN or WAF in front and
 feeds its verdict in as a header.
 
 ## Classes

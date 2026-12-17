@@ -77,7 +77,7 @@ core as the measure of a loop in both modes.
   than their work needs. A higher `concurrency` answers that, since the
   connections cost memory and few other resources.
 
-- Bad: nine tenths is a judgement. Connections that arrive faster than the
+- Bad: nine tenths is a judgment. Connections that arrive faster than the
   last tenth lasts while a worker starts still wait at the edge.
 
 - Bad: as in ADR 0146, the CPU is the whole process's, so a free-threaded

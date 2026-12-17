@@ -100,7 +100,7 @@ applications' when its `accept_redirects_from` names them.
 
 ## The other redirect forms
 
-Two conventions from other servers are honoured when a release or a mount
+Two conventions from other servers are honored when a release or a mount
 opts in:
 
 ```toml
@@ -115,7 +115,7 @@ accel_redirect = false       # this mount's own choice
 ```
 
 Without the setting the headers pass through to the client like any
-other. `X-Muru-Redirect` is always honoured, and no response header
+other. `X-Muru-Redirect` is always honored, and no response header
 starting with `X-Muru-` reaches a client.
 
 ## Limits

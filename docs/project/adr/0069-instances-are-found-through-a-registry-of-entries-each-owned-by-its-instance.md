@@ -53,7 +53,7 @@ never takes a half-made entry for a stale one.
   tmpfs or local disk, which `flock` needs.
 
 - It records presence alone. Durable definitions of named instances are a
-  separate catalogue in the configuration directory, and `muructl instance
+  separate catalog in the configuration directory, and `muructl instance
   list` merges the two. A remote instance would be a definition with no
   presence entry.
 

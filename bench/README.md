@@ -33,9 +33,9 @@ just vm-bench --baseline a1e7a67 --connections 32 --repeat 3
 ```
 
 Muru is run from `target/release/muructl` (`cargo build --release -p muructl`,
-or set `MURUCTL`), with the runtime library built optimised into the
+or set `MURUCTL`), with the runtime library built optimized into the
 interpreter running the harness (`cd packages/muru && uv run --project ../..
-maturin develop --release`; `just dev` builds it unoptimised, which is not
+maturin develop --release`; `just dev` builds it unoptimized, which is not
 what a wheel ships). `just vm-bench --baseline REV` builds REV the same way
 beside the working tree, in the VM, and runs it as `muru-baseline`, so that
 the cost added to a request since then is measured on the same machine in
@@ -76,7 +76,7 @@ compare the three.
 
 Most scenarios send their requests as visits: new connections at a steady
 rate, each sending two requests and closing. `oha` keeps its connections
-for a whole run, which no visitor does and which favours Muru over servers
+for a whole run, which no visitor does and which favors Muru over servers
 whose processes accept connections themselves, so it is used only where
 the cost of a request or a server's peak is what is measured. Two clients
 written in Rust are in `held/`: `visits` sends the visits, and `held`

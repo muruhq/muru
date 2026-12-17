@@ -88,5 +88,5 @@ the same place.
 
 Section 13.8 ("Named instances") and 13.3 of the specification, issue
 810 and the tracking issue 813. ADR 0069 records the registry this
-catalogue sits beside, and issue 814 the remote instances it leaves room
+catalog sits beside, and issue 814 the remote instances it leaves room
 for.

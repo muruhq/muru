@@ -8,7 +8,7 @@ date: 2026-10-23
 ## Context and problem statement
 
 Two capabilities were first listed as future ideas: serving application gRPC
-services from Muru workers, and letting an application authorise requests to
+services from Muru workers, and letting an application authorize requests to
 targets that cannot decide for themselves, such as static directories,
 upstreams and WebSocket upgrades (specification sections 4.16 and 6.13).
 

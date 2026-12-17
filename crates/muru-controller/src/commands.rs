@@ -289,7 +289,7 @@ pub fn passed_from_daemon(
 /// The variables of the daemon's own environment that a release's host
 /// and commands do not inherit, though the release's own environment may
 /// still set them (section 8.2). Under `redirect` and `source` that is
-/// PYTHONDONTWRITEBYTECODE, which Python honours over the cache prefix,
+/// PYTHONDONTWRITEBYTECODE, which Python honors over the cache prefix,
 /// so the shell the daemon was started from would otherwise turn the
 /// release's bytecode off.
 pub fn not_inherited(bytecode: Option<Bytecode>) -> Vec<String> {
@@ -1337,12 +1337,12 @@ async fn supervise(
     // The command's own process is reaped only once its streams have
     // closed or it is being stopped. Until then its pid, which is also
     // the session's process group id, cannot be given to another process,
-    // so signalling the group reaches the command's session and nothing
+    // so signaling the group reaches the command's session and nothing
     // else. Once it has been reaped, the group id stays the session's for
     // as long as anything is left in the session (POSIX does not reuse a
     // pid while a process group of that id exists). The session is then
     // checked every SESSION_CHECK and again just before SIGKILL, and
-    // never signalled once found empty, so a signal could reach a
+    // never signaled once found empty, so a signal could reach a
     // stranger only if the system handed out every other pid between the
     // session's last process ending and that check.
 
@@ -1594,7 +1594,7 @@ fn signal_session(pid: u32, child: &mut tokio::process::Child, signal: i32) {
 }
 
 /// Whether anything is left in the command's session that could be
-/// signalled.
+/// signaled.
 fn session_left(pid: u32) -> bool {
     pid != 0 && crate::host::signal_group(pid, 0)
 }

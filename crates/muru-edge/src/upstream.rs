@@ -1,7 +1,7 @@
 //! HTTP upstreams (design specification section 4.13): unmanaged HTTP
 //! servers that routes, static fallbacks, traffic shares and
 //! authentication sub-requests can target. A request to an upstream is
-//! re-serialised as HTTP/1.1 or HTTP/2 after strict normalisation, with
+//! re-serialized as HTTP/1.1 or HTTP/2 after strict normalization, with
 //! its body re-framed by the edge. The addresses take requests in turn;
 //! one whose requests fail is ejected for a while and then tried again
 //! gradually, and probes of a configured path mark each address healthy
@@ -699,7 +699,7 @@ impl Upstream {
         &self.shared.name
     }
 
-    /// Whether X-Muru-Redirect from the upstream is honoured.
+    /// Whether X-Muru-Redirect from the upstream is honored.
     pub fn trusts_muru_headers(&self) -> bool {
         self.shared.trust_muru_headers
     }
@@ -1212,7 +1212,7 @@ pub async fn handle(
     let recording = Recording::new(context, parts);
     let failing = link::failing(context, parts, Some(recording));
 
-    // Section 4.13: strict normalisation. The message is re-serialised,
+    // Section 4.13: strict normalization. The message is re-serialized,
     // so a request whose framing is ambiguous never reaches the upstream.
 
     if parts.headers.contains_key(CONTENT_LENGTH) && parts.headers.contains_key(TRANSFER_ENCODING) {
