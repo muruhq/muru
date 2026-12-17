@@ -438,7 +438,7 @@ fn contended(hints: &mut Vec<Hint>, record: &admin::RequestRecord) {
 
     if looped >= WAIT_MS && looped >= record.total_ms * LOOP_WAIT_SHARE {
         hints.push(Hint {
-            text: "the request waited for its worker's event loop, which was busy running other requests' Python; lower concurrency (--concurrency), so requests wait at the edge for a worker that is free, or raise processes (--processes)".to_owned(),
+            text: "the request waited for its worker's event loop, which was busy running other requests' Python; raise processes (--processes), or move the requests that compute off the event loop, to WSGI or to a worker group of their own".to_owned(),
             panel: "Timing",
             figure: format!("{} waiting for the event loop", millis(looped)),
         });
@@ -845,7 +845,7 @@ mod tests {
         let found = hints(&|found| found.loop_ms = Some(WAIT_MS));
         assert_eq!(found.len(), 1);
         assert!(found[0][0].contains("waited for its worker's event loop"));
-        assert!(found[0][0].contains("lower concurrency (--concurrency)"));
+        assert!(found[0][0].contains("raise processes (--processes)"));
         assert_eq!(found[0][2], "100ms waiting for the event loop");
         assert_eq!(hints(&|found| found.loop_held_ms = Some(150.0)).len(), 1);
         assert!(
