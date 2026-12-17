@@ -9,6 +9,46 @@ breaking changes, which are listed under each release.
 
 <!-- towncrier release notes start -->
 
+## 0.1.0a48 (2026-12-17)
+
+### Changed
+
+- The edge holds less memory for each connection: about 37 KB for an open event stream or other streaming response, where it held 57 KB, and about 26 KB for an idle keep-alive connection, where it held 39 KB. ([#1359](https://github.com/muruhq/muru/issues/1359))
+- The scaling setting `queue_wait_p95` became `wait_p95`, and works in spare mode as well as target mode. It limits how long requests wait in the edge's queue and how long they wait for a worker's event loop, and a group where more than 5 percent of the requests over the scale-in window waited longer does not scale in. ([#1364](https://github.com/muruhq/muru/issues/1364))
+- The edge closes a connection to a worker that has been idle for a minute, keeping four idle to each worker, so the open files and buffers a burst of requests or event streams took, in the edge and in the workers, are given back when it has passed. They were kept for as long as the worker lived. ([#1369](https://github.com/muruhq/muru/issues/1369))
+- The advice for requests held up behind computing on an ASGI event loop, in `muructl scale status`, scaling decisions and the toolbar, became more processes, or moving the requests that compute off the loop. It no longer suggested a lower `concurrency` first, which measured better at some loads and worse at others. ([#1378](https://github.com/muruhq/muru/issues/1378))
+- `muru_capacity_utilization` counted the share of a core the workers of a group with an event loop use as well as their slots, so that an external autoscaler grows an ASGI application whose requests compute. ([#1381](https://github.com/muruhq/muru/issues/1381))
+- Names that had UK spellings now have US ones, with no alias for the old name: the metric `muru_capacity_utilisation` became `muru_capacity_utilization`, the value `capacity_utilisation` that a `when` condition reads became `capacity_utilization`, and the events `service.daemonised`, `server.daemonised`, `tunnel.daemonised`, `clock.synchronised` and `clock.unsynchronised` became `service.daemonized`, `server.daemonized`, `tunnel.daemonized`, `clock.synchronized` and `clock.unsynchronized`. A dashboard, alert, autoscaler or condition that names one of them has to be changed to the new name. ([#1385](https://github.com/muruhq/muru/issues/1385))
+
+### Fixed
+
+- A listener's backlog is now the longest the system allows (`net.core.somaxconn` on Linux) in place of 128, on TCP and Unix socket listeners. A proxy that opened a connection to a Unix socket listener for each request could have connections refused at once when 128 were waiting. ([#1355](https://github.com/muruhq/muru/issues/1355))
+- The edge no longer exits when it cannot accept a connection, which running out of open files caused, dropping every connection it held: it logs a warning, counts the failure in `muru_accept_failures_total` and goes on serving, as every other listener of Muru's now does. `muructl daemon run`, `muructl serve` and `muructl run` raise their soft limit on open files to the hard limit when they start, to at most 1,048,576, so a login shell's or a container's 1024 no longer caps the connections served. ([#1356](https://github.com/muruhq/muru/issues/1356))
+- Idle event streams and WebSockets no longer count as load when the edge chooses an ASGI worker: a request goes to the worker with the fewest other requests on its event loop, and of workers level on those to the one holding the fewest open connections. A worker that replaced another among workers holding many streams was sent every new request until it held as many. ([#1362](https://github.com/muruhq/muru/issues/1362))
+- The autoscaler grew an ASGI group whose requests compute on its event loops: in spare and target mode from the CPU its workers use, and from `wait_p95` when it is set. One request in flight no longer added a second worker in spare mode, and idle WebSockets and event streams, counted in the new `muru_slots_held_open` metric, no longer counted as load. ([#1364](https://github.com/muruhq/muru/issues/1364))
+- Under `muructl serve --log-format json`, a line from the instance's own logger carries the pod's fields as every other line does, and has no time in front of the JSON object when standard output is a file. ([#1372](https://github.com/muruhq/muru/issues/1372))
+- `muru_slots_busy` for the `loop` side and the slots the dashboard shows now count the requests a WSGI view handed to an event loop that was already full, so a loop holding 8 with a `concurrency` of 3 reads 8 of 3 and no longer 3 of 3. Handoffs are still not held to `concurrency`, which the handoff guide now says, and for an application with `handoff = "asgi"` the edge prefers a worker whose event loop has room. ([#1376](https://github.com/muruhq/muru/issues/1376))
+- A request a WSGI view handed to an ASGI application now has its wait for the event loop measured: it is the request's `loop` phase and `loop_ms`, and the worker counts the request in `muru_worker_loop_waiting` until its task starts. The wait was counted as the application's own time, so the loop wait and the diagnosis of requests waiting on the event loop did not see handed requests. ([#1377](https://github.com/muruhq/muru/issues/1377))
+- The autoscaler grew a group with an event loop before WebSockets and event streams took all of its slots, in spare and target mode, and kept the workers those connections needed. ([#1384](https://github.com/muruhq/muru/issues/1384))
+
+### Documentation
+
+- Rewrote the Performance page with every server given the same work and sent
+  requests as short visits, not over connections kept open for the whole run.
+  Added sections on not benchmarking `muructl run`, on how clients connect, on
+  idle connections, on each server behind nginx and on TLS. ([#1353](https://github.com/muruhq/muru/issues/1353))
+- The nginx example in the guide to running behind a proxy keeps connections to the Unix socket open, with an `upstream` block and `keepalive`, passes WebSocket upgrades, and says how nginx's idle timeout for an upstream and Muru's `keep_alive_timeout_proxy` must relate. ([#1354](https://github.com/muruhq/muru/issues/1354))
+- Added measurements to the WSGI vs ASGI page of CPU views beside long-lived
+  event streams, served five ways, of how many requests an ASGI worker takes
+  at each `concurrency`, and of how many streams a worker holds and what each
+  costs. The page's comparison of servers running a blocking handler on a
+  pool of threads was measured again with short visits. ([#1357](https://github.com/muruhq/muru/issues/1357))
+- Added a Free threading page, which measures what the free-threaded build of
+  Python changes for web applications and says when to use it and how to set
+  `processes` and `threads` on it. ([#1365](https://github.com/muruhq/muru/issues/1365))
+- Measured again what an open event stream costs, for the WSGI vs ASGI page: about 37 KB of memory in the edge, which was 56 KB before its connections to the workers took smaller buffers, and 32 KB in its worker. ([#1371](https://github.com/muruhq/muru/issues/1371))
+
+
 ## 0.1.0a47 (2026-12-13)
 
 ### Added
