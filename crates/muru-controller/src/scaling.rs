@@ -464,6 +464,11 @@ pub const LOOP_SPARE_SLACK: f64 = 0.1;
 /// holds connections open is short (issue 1384).
 pub const LOOP_SLOTS_FULL: f64 = 0.9;
 
+/// How many readings of the cores the workers use are averaged for
+/// [`Scaler::loop_in_use`]. One is taken every four seconds or so, so
+/// they cover the 30 seconds the edge averages the slots over.
+const CORES_KEPT: usize = 7;
+
 /// The edge's loop lag p95, in milliseconds, from which the edge is
 /// taken to be behind: the bucket above the 50 ms one, so a heartbeat
 /// in twenty woke more than 50 ms late, as an event loop is taken to
@@ -809,6 +814,8 @@ pub struct Scaler {
     edge_lag_p95_ms: Option<f64>,
     decisions: (u64, u64),
     workers: WorkerSignals,
+    /// The last readings of the cores a worker uses.
+    cores: VecDeque<f64>,
     memory_near_limit: bool,
 }
 
@@ -889,6 +896,7 @@ impl Scaler {
             edge_lag_p95_ms: None,
             decisions: (0, 0),
             workers: WorkerSignals::default(),
+            cores: VecDeque::new(),
             memory_near_limit: false,
         }
     }
@@ -1038,8 +1046,29 @@ impl Scaler {
     /// Section 7.3: take what the group's workers last said about
     /// themselves, and whether they are near their memory limit.
     pub fn set_workers(&mut self, workers: WorkerSignals, memory_near_limit: bool) {
+        match workers.cores {
+            Some(cores) => self.cores.push_back(cores),
+            None => self.cores.clear(),
+        }
+
+        if self.cores.len() > CORES_KEPT {
+            self.cores.pop_front();
+        }
+
         self.workers = workers;
         self.memory_near_limit = memory_near_limit;
+    }
+
+    /// How much of its workers' event loops a group uses, as the share of
+    /// a core each uses over the last half a minute; none for a group
+    /// without a loop, and before its workers have said (issue 1381).
+    pub fn loop_in_use(&self) -> Option<f64> {
+        if !self.signals.on_loop || self.cores.is_empty() {
+            return None;
+        }
+
+        let mean = self.cores.iter().sum::<f64>() / self.cores.len() as f64;
+        Some(mean.clamp(0.0, 1.0))
     }
 
     /// What the group's workers last said about themselves.

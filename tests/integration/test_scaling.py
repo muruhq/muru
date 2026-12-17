@@ -294,6 +294,15 @@ scale_out_window = '1s'
 
         grown = wait_for_workers(daemon, lambda count: count >= 2)
         assert grown >= 2, shown() + daemon.log()[-3000:]
+
+        # Issue 1381: an autoscaler outside Muru reads the same from the
+        # group's utilisation, which counts the core as well as the slots:
+        # the 45 of them held are under a twentieth.
+
+        metrics = daemon.muructl("metrics").stdout
+        gauge = re.search(r"^muru_capacity_utilisation\{.*\} (\S+)$", metrics, re.MULTILINE)
+        assert gauge is not None, metrics
+        assert float(gauge[1]) > 0.1, gauge[0]
     finally:
         stopping.set()
 

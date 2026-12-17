@@ -342,7 +342,7 @@ pub const FAMILIES: &[Family] = &[
     Family {
         name: "muru_capacity_utilisation",
         kind: Kind::Gauge,
-        help: "Busy worker slots over the slots, of the busier side, averaged over the last 30 seconds.",
+        help: "The share of a group in use: its busy slots over its slots, of the busier side, or the share of a core each worker with an event loop uses, whichever is larger, averaged over the last 30 seconds.",
         modes: Modes::All,
     },
     Family {
