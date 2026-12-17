@@ -31,6 +31,14 @@ and are repeated here so that an agent needs nothing else to start work.
   or separate sentences. CI rejects the em dash character (U+2014) in tracked
   text files.
 
+- Use US English spelling, in names and in text: metrics, events, settings,
+  identifiers, file names, comments, messages and documentation alike. The
+  one exception is "cancelled" and "cancelling", which keep the spelling of
+  Python's `CancelledError` and gRPC's `CANCELLED`. A name another project
+  defines keeps that project's spelling. `scripts/check-us-spelling.py`
+  checks every file, splitting names into their words first, and runs from
+  `just lint`, the pre-commit hook and CI.
+
 - In bulleted lists where items run to more than one line, put a blank line
   between the bullets, in docstrings, Markdown files, code comments and any
   other prose. This is about the raw file being readable. Be consistent

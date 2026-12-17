@@ -126,6 +126,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 **Writing style, for every file in the repository**
 
 - Do not use em dashes in any file. Rephrase with commas, parentheses, colons or separate sentences.
+- Use US English spelling, in names and in text: metrics, events, settings, identifiers, file names, comments, messages and documentation alike. The one exception is "cancelled" and "cancelling", which keep the spelling of Python's `CancelledError` and gRPC's `CANCELLED`. A name another project defines keeps that project's spelling.
 - In bulleted lists where items run to more than one line, put a blank line between the bullets, in docstrings, Markdown files, code comments and any other prose. This is about the raw file being readable. Be consistent within a list: if one item needs the spacing, space every item in it.
 
 **Python code** (the muru package, tests, fixtures, scripts)
@@ -154,7 +155,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 - Add a changelog fragment for user-visible changes, and keep generated references (CLI, configuration, API) up to date by running their generators.
 - Use scratch/ for temporary working files, such as reference material given to an agent or plans an agent is asked to write. It exists in the repository but its contents are not part of it: scratch/.gitignore ignores everything except itself. Its contents come and go, so never reference scratch/ files by name from code or documentation that will be committed.
 
-**Enforcement.** The rules that can be checked mechanically are checked in CI and in a pre-commit configuration: a lint step rejects em dash characters (U+2014) in tracked text files, ruff and mypy enforce Python typing and docstring rules for the public API, clippy's missing_docs and undocumented_unsafe_blocks lints cover Rust, and a commit message check rejects co-authored-by and similar attribution trailers. Layout rules such as code paragraphs and bullet spacing are left to review.
+**Enforcement.** The rules that can be checked mechanically are checked in CI and in a pre-commit configuration: a lint step rejects em dash characters (U+2014) in tracked text files, another rejects UK spellings in names and text (the word list is codespell's, and names are split into their words first), ruff and mypy enforce Python typing and docstring rules for the public API, clippy's missing_docs and undocumented_unsafe_blocks lints cover Rust, and a commit message check rejects co-authored-by and similar attribution trailers. Layout rules such as code paragraphs and bullet spacing are left to review.
 
 ## 14.5 Phases
 

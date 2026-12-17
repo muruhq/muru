@@ -45,6 +45,7 @@ lint-text:
     sh scripts/check-no-em-dashes.sh
     uv run python scripts/check-user-text.py
     uv run python scripts/check-user-docs.py
+    uv run python scripts/check-us-spelling.py
     uv run python scripts/check-layout.py $(git ls-files --cached --others --exclude-standard '*.py' '*.rs')
 
 lint-rust:
