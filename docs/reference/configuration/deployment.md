@@ -457,7 +457,7 @@ The same keys apply at `[app.NAME.release.ID.groups.NAME.scaling]`.
 | `reap_interval` | string | `"60s"` | At most one worker reaped per this interval. |
 | `scale_in_window` | string | `"10m"` | How long every scale-in condition must hold. |
 | `scale_out_window` | string | `"5s"` | How long a scale-out condition must hold. |
-| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. |
+| `slot_utilization` | number | `0.7` | Target mode: the share of slots to keep busy, between 0 and 1. For a group with an event loop, also the share of a core each worker is to use. |
 | `wait_p95` | string |  | Spare and target modes: scale out while the p95 of the requests' waits is over this, for example 100ms, and do not scale in. The waits are those in the edge's queue for a worker, and those for a worker's event loop. Off when absent. |
 
 (config-deployment-app-name-release-id-source)=

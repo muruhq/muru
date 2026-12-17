@@ -3034,7 +3034,7 @@
         },
         "slot_utilization": {
           "default": 0.7,
-          "description": "Target mode: the share of slots to keep busy, between 0 and 1.",
+          "description": "Target mode: the share of slots to keep busy, between 0 and 1. For a group with an event loop, also the share of a core each worker is to use.",
           "format": "double",
           "type": "number"
         },

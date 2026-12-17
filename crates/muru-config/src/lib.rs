@@ -2041,7 +2041,9 @@ pub struct Scaling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the larger of 3 and a quarter of `max_workers`"))]
     pub max_spare: Option<usize>,
-    /// Target mode: the share of slots to keep busy, between 0 and 1.
+    /// Target mode: the share of slots to keep busy, between 0 and 1. For
+    /// a group with an event loop, also the share of a core each worker is
+    /// to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0.7))]
     pub slot_utilization: Option<f64>,

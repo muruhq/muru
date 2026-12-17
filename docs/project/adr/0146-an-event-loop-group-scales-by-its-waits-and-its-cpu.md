@@ -51,12 +51,16 @@ directions (issue 1364):
 - For spare mode: read the CPU a worker uses as how much of its loop is
   taken, or leave spare mode as it was and document `min_spare = 0`.
 
-- For target mode: also read the CPU, as a second kind of utilization.
+- For target mode: also read the CPU, or leave it to `wait_p95`.
+
+- For scale-in: hold the workers while the wait was over the limit at any
+  observation in the window, or while the 95th percentile over the whole
+  window is.
 
 ## Decision outcome
 
-Chosen option: "One limit on both waits", with the CPU read in spare
-mode and open connections left out of the busy slots.
+Chosen option: "One limit on both waits", with the CPU read in spare and
+target mode and open connections left out of the busy slots.
 
 - **`wait_p95`** replaces `queue_wait_p95` and works in spare and
   target mode. It limits the 95th percentile, over the scale-out
@@ -66,9 +70,12 @@ mode and open connections left out of the busy slots.
   it. The setting is renamed because it no longer names the queue
   alone, and there is no compatibility to keep in alpha.
 
-- **No scale-in while requests wait.** A worker is not drained while
-  either wait was over the limit at any observation in the scale-in
-  window.
+- **No scale-in while requests wait.** A worker is not drained while the
+  95th percentile of either wait, over the whole scale-in window, is over
+  the limit. Holding it for any observation in the window was built first
+  and kept a quiet group from ever shrinking: an observation covers five
+  seconds, and in the few requests of those the 95th percentile is the one
+  longest wait.
 
 - **Open connections are not load.** The edge already counts accepted
   WebSockets and event streams apart for the choice of a worker (ADR
@@ -76,21 +83,24 @@ mode and open connections left out of the busy slots.
   scaler takes it out of the busy slots. The connections still keep a
   group from being read as wholly idle.
 
-- **Spare mode reads the cores a worker uses.** For a group with a loop
+- **Both modes read the cores a worker uses.** For a group with a loop
   side, a worker is in use by the larger of the share of its slots that
   requests hold and the share of a core it uses. A loop that computes
-  without pause has nothing spare. The group is short once its idle
-  workers are more than a tenth of a worker under `min_spare`.
+  without pause has nothing spare.
 
-- **Target mode does not read the cores.** `slot_utilization` stays a
-  share of slots. A target group whose requests compute on a loop needs
-  `wait_p95`.
+  - **Spare mode** counts its idle workers from that. The group is short
+    once they are more than a tenth of a worker under `min_spare`.
+
+  - **Target mode** holds that share to `slot_utilization`, both to grow
+    and to shrink. Left to the slots, a group whose loops computed without
+    pause never grew without `wait_p95`, and was drained for holding few
+    slots. The CPU of a worker that held nothing over the window does not
+    keep a group from scaling to zero.
 
 ### Consequences
 
-- Good: a group whose requests compute on event loops grows in spare
-  mode with no setting, and in target mode with `wait_p95`, and does
-  not shrink while they wait.
+- Good: a group whose requests compute on event loops grows in both
+  modes with no setting, and does not shrink while they compute or wait.
 
 - Good: requests handed from WSGI to ASGI count, since their wait for
   the loop is in the loop phase (issue 1377).
@@ -105,6 +115,14 @@ mode and open connections left out of the busy slots.
   the group between two reports a second or more apart. A worker that
   also runs threads reads as more in use than its loop alone is, and a
   worker that just started may add the CPU of its start for one report.
+
+- Bad: without a GIL a worker can use several cores, and reads as fully
+  in use once it uses one, whether the loop or the threads beside it use
+  it. Such a group grows sooner than it needs to.
+
+- Bad: a new worker has no CPU figure until its second report, and the
+  others are read as they were before it took any of the load, so a group
+  that grows fast can go a worker over, and drains it later.
 
 - Bad: the tenth of a worker of slack is a judgement, not a
   measurement. A group of one whose loop uses over a tenth of a core
