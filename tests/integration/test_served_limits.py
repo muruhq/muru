@@ -47,9 +47,8 @@ def post(port: int, path: str, size: int, host: str | None = None) -> tuple[int,
 
     try:
         headers = {"Host": host} if host else {}
-        connection.request("POST", path, body=b"x" * size, headers=headers)
-        response = connection.getresponse()
-        return response.status, response.read().decode(errors="replace")
+        response = support.exchange(connection, "POST", path, b"x" * size, headers)
+        return response.status, response.body.decode(errors="replace")
     finally:
         connection.close()
 

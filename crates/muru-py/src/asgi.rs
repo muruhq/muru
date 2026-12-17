@@ -163,6 +163,15 @@ impl Channel {
         }
     }
 
+    /// The request is about to be scheduled on the event loop: the
+    /// worker counts it as waiting for the loop until its task starts
+    /// (section 7.3).
+    pub(crate) fn on_the_loop(&self) {
+        if !self.waiting.swap(true, Ordering::Relaxed) {
+            crate::signals::LOOP_WAITING.scheduled();
+        }
+    }
+
     /// The channel of one request, whose output goes to `tx` and whose
     /// waits run on `runtime`, the link's.
     pub(crate) fn new(
@@ -1802,11 +1811,7 @@ pub fn start(
             timing.called();
         }
 
-        // Section 7.3: the worker counts it as waiting for the loop until
-        // its task starts.
-
-        channel.get().waiting.store(true, Ordering::Relaxed);
-        crate::signals::LOOP_WAITING.scheduled();
+        channel.get().on_the_loop();
 
         asgi.event_loop
             .bind(py)

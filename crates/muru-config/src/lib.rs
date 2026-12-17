@@ -2041,14 +2041,18 @@ pub struct Scaling {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-default" = "the larger of 3 and a quarter of `max_workers`"))]
     pub max_spare: Option<usize>,
-    /// Target mode: the share of slots to keep busy, between 0 and 1.
+    /// Target mode: the share of slots to keep busy, between 0 and 1. For
+    /// a group with an event loop, also the share of a core each worker is
+    /// to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = 0.7))]
     pub slot_utilization: Option<f64>,
-    /// Target mode: scale out while the p95 queue wait is over this,
-    /// for example 100ms; off when absent.
+    /// Spare and target modes: scale out while the p95 of the requests'
+    /// waits is over this, for example 100ms, and do not scale in. The
+    /// waits are those in the edge's queue for a worker, and those for a
+    /// worker's event loop. Off when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_wait_p95: Option<String>,
+    pub wait_p95: Option<String>,
     /// How long a scale-out condition must hold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("default" = "5s"))]

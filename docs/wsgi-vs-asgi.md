@@ -84,8 +84,72 @@ It shows as the `loop` phase and the loop's lag rising while `queue`
 stays near zero. `muructl scale status` names it as "CPU bound on the
 event loop, with requests waiting on it".
 [Requests waiting on the event loop](howto/scaling.md#requests-waiting-on-the-event-loop)
-covers what to change: a lower `concurrency`, so that requests wait at
-the edge for a worker that is free, and more processes.
+describes the signals.
+
+If some requests compute for more than a few milliseconds, do not run
+them on the event loop that serves the rest. There are several ways to
+keep them off it:
+
+- **Write the application as WSGI, and hand only the streams, the
+  WebSockets and the async views to ASGI.** This is the best default for
+  an application that really does mix the two. The views that compute
+  run on threads, and they wait in the edge's queue for whichever worker
+  is free first. See [handoff](#handoff-in-code-for-each-view).
+
+- **Give the heavy requests a worker group of their own,** where the
+  path, the host, the method or the client class says which they are.
+  They then hold up only each other. It does not help when the same URL
+  is sometimes cheap and sometimes slow, since nothing tells the two
+  apart before they run. A group like this has not been measured for
+  computing paths under ASGI, so this page gives no figure for it. See
+  [worker groups](#worker-groups-processes-of-their-own).
+
+- **Use a free-threaded interpreter, with the computing on threads.**
+  Without the GIL, a call through `asyncio.to_thread` computes beside the
+  event loop instead of taking turns with it. See
+  [free-threaded Python](free-threading.md#synchronous-code-on-threads).
+
+- **Run more processes, at about half of what they can serve.** The
+  slow requests still hold a loop, but a new request usually finds
+  another worker free.
+
+- **Move really long work out of the request,** to a background job that
+  the request only starts.
+
+Threads solve a different problem, and it helps to keep the two apart:
+
+- **A call that blocks without computing,** such as a synchronous
+  database driver, holds the loop while it waits for an answer. Moving
+  it to a thread frees the loop, through a `def` view or
+  `asyncio.to_thread`.
+
+- **Computing in Python** is not helped by a thread on a regular
+  interpreter, because the thread and the event loop share one GIL. With
+  2 requests in 100 computing for 50 ms more than the rest, on 4 workers
+  at three quarters load, the 90th percentile was 17 ms with the
+  computing on the event loop and 29 ms with it moved to `to_thread`. On
+  the free-threaded interpreter it was 7.1 ms through `to_thread`.
+
+Holding up the loop is a property of ASGI on any server, and several
+worker processes make it better, not worse. The same kind of traffic was
+sent to three servers of 4 processes each, and the 90th percentile shows
+how long fast requests were held up behind the slow ones:
+
+| 90th percentile, 2 in 100 slow | Muru WSGI | Muru ASGI | uvicorn (ASGI) |
+| --- | --- | --- | --- |
+| 50% load | 1.3 ms | 1.4 ms | 1.8 ms |
+| 75% load | 6.4 ms | 14 ms | 13 ms |
+
+At half load, all three answered nine requests in ten within 2 ms. At
+three quarters load, both ASGI servers took about twice as long as Muru's
+WSGI workers. [Requests of uneven
+cost](performance.md#requests-of-uneven-cost) has the full measurement.
+
+A low `concurrency` is not a general answer. It makes requests wait at
+the edge for a worker that is free, which helps at some loads and not at
+others, and it severely limits requests that await, as [the measurement
+below](#enough-places-for-the-requests-in-flight) shows. It suits only a
+worker group in which every request computes.
 
 ### WSGI holding connections open
 
@@ -306,11 +370,15 @@ What the measurement shows:
 
 Where a request waits matters for running the application. The edge's
 queue is shared by all the workers, so a request waiting there goes to
-whichever worker is free first, and the edge's queue is what the
-[autoscaler](howto/scaling.md) reads to decide when to add processes. A
-request waiting on a worker's loop stays with that worker, however soon
-another is free, and the autoscaler does not read it. So the WSGI wait
-is the one that can be seen and acted on from outside the workers.
+whichever worker is free first. A request waiting on a worker's loop
+stays with that worker, however soon another is free.
+
+The [autoscaler](howto/scaling.md#scaling-an-asgi-group) sees both. It
+counts an ASGI worker as in use by the share of a core it uses as well as
+by the requests it holds, and its `wait_p95` limit covers the wait on the
+loop as well as the wait in the edge's queue. Adding processes makes it
+rarer for a request to land behind a slow one. It does not shorten the
+wait of a request that does.
 
 ## Is ASGI faster?
 
@@ -455,9 +523,9 @@ What the measurement shows:
   queue onto the workers' loops.** At 1000 the edge's queue stayed
   empty, because every request was given to a worker at once, and the
   whole wait was on the loops. A request waiting there is not moved to
-  another worker that frees up first, and it is not in the queue the
-  [autoscaler](howto/scaling.md) reads. At 128 and 256, most of the wait
-  was in the edge's queue.
+  another worker that frees up first. At 128 and 256, most of the wait
+  was in the edge's queue. The
+  [autoscaler](howto/scaling.md#the-wait-limit) reads both waits.
 
 So a `concurrency` that is too low does real harm, and one that is too
 high matters only when the workers are overloaded. Set it to at least
@@ -494,24 +562,24 @@ of the edge and of the workers:
 
 | Streams held | 1,000 | 5,000 | 10,000 | 20,000 | 40,000 |
 | --- | --- | --- | --- | --- | --- |
-| How late events arrived, median, ms | 1.2 | 0.7 | 0.7 | 0.7 | 0.8 |
-| How late events arrived, 99th percentile, ms | 3.2 | 1.7 | 1.7 | 1.8 | 2.0 |
-| CPU of the edge and the workers, cores | 0.28 | 0.30 | 0.48 | 0.77 | 1.33 |
-| Edge's memory | 87 MB | 302 MB | 575 MB | 1,118 MB | 2,202 MB |
-| Memory of the 4 workers | 149 MB | 270 MB | 429 MB | 754 MB | 1,404 MB |
+| How late events arrived, median, ms | 0.8 | 0.7 | 0.7 | 0.7 | 0.8 |
+| How late events arrived, 99th percentile, ms | 2.2 | 2.0 | 1.6 | 1.9 | 2.1 |
+| CPU of the edge and the workers, cores | 0.08 | 0.29 | 0.53 | 0.82 | 1.36 |
+| Edge's memory | 66 MB | 210 MB | 393 MB | 755 MB | 1,473 MB |
+| Memory of the 4 workers | 149 MB | 268 MB | 428 MB | 752 MB | 1,400 MB |
 | Edge's open files | 2,015 | 10,015 | 20,015 | 40,015 | 80,015 |
 | Open files of the 4 workers | 1,080 | 5,080 | 10,080 | 20,080 | 40,080 |
 
 What the measurement shows:
 
-- **Each stream cost about 56 KB of memory in the edge and 32 KB in
+- **Each stream cost about 37 KB of memory in the edge and 32 KB in
   its worker.** It also took two open files in the edge, one for the
   connection from the client and one for the link to the worker, and
   one in the worker.
 
 - **The event loops were never the limit.** At 40,000 streams, 10,000
-  on each worker, 99 events in 100 arrived within 2 ms of when they
-  were due. With an event every 10 seconds instead of every second, the
+  on each worker, 99 events in 100 arrived within about 2 ms of when
+  they were due. With an event every 10 seconds instead of every second, the
   same 40,000 streams used a quarter of a core.
 
 - **The first limit Muru itself sets is the edge's
@@ -529,7 +597,7 @@ What the measurement shows:
 
 So a worker that holds long-lived connections can take a `concurrency`
 in the thousands or tens of thousands. What to size it by is the
-machine's memory, at about 90 KB a connection across the edge and the
+machine's memory, at about 70 KB a connection across the edge and the
 worker.
 
 ## The middle ground
@@ -782,7 +850,7 @@ a worker group of their own.
 | Views that compute, beside connections that must stay on time | WSGI with handoff to ASGI, the connections' paths in a worker group | `handoff = "asgi"` and a `[groups.NAME]` table for those paths |
 | A synchronous application and an async one side by side | Mounts | a `[mounts.NAME]` table for each |
 | Async throughout, many connections that wait | ASGI | `concurrency` for the connections held as well as the requests in flight |
-| Async, with handlers that compute | ASGI with a low `concurrency`, or the computing paths in a worker group | `concurrency` of a few requests for each worker, more `processes` |
+| Async, with handlers that compute | WSGI with handoff to ASGI; or ASGI, with the computing paths in a worker group | `handoff = "asgi"`; or a `[groups.NAME]` table for those paths, and more `processes` ([the options](#asgi-with-handlers-that-compute)) |
 | Async, with a few synchronous views | ASGI | `sync_threads` sized for those views |
 | Async framework, mostly synchronous views | ASGI | `sync_threads` sized as `threads` would be, and `concurrency` near it unless it holds long-lived connections |
 

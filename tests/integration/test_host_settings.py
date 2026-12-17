@@ -64,10 +64,7 @@ def post(daemon: Daemon, path: str, host: str, size: int) -> int:
     connection = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30)
 
     try:
-        connection.request("POST", path, body=b"x" * size, headers={"Host": host})
-        response = connection.getresponse()
-        response.read()
-        return response.status
+        return support.exchange(connection, "POST", path, b"x" * size, {"Host": host}).status
     finally:
         connection.close()
 

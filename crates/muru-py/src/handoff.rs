@@ -266,6 +266,17 @@ impl WsgiToAsgi {
             .getattr(intern!(py, "start_handoff"))?;
         let arguments = PyDict::new(py);
         arguments.set_item(intern!(py, "context"), context)?;
+
+        // Issue 1377: from here the request waits for the event loop to
+        // run its task, as an ASGI request does once its scope is built.
+        // The wait is its `loop` stretch, and the worker counts it as
+        // waiting until the task starts.
+
+        if let Some(timing) = self.shared.request_timing(self.request) {
+            timing.handed_to_loop();
+        }
+
+        channel.get().on_the_loop();
         event_loop.event_loop.bind(py).call_method(
             intern!(py, "call_soon_threadsafe"),
             (start, app, scope, &channel),

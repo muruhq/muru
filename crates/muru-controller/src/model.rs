@@ -1841,9 +1841,11 @@ pub struct ScalingSpec {
     pub max_spare: u32,
     /// Target mode: the percentage of slots to keep busy.
     pub slot_utilization_percent: u32,
-    /// Target mode: scale out while the p95 queue wait is over this.
+    /// Scale out while the p95 of the requests' waits, in the edge's
+    /// queue or for a worker's event loop, is over this, and do not
+    /// scale in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_wait_p95_ms: Option<u64>,
+    pub wait_p95_ms: Option<u64>,
     /// How long a scale-out condition must hold.
     pub scale_out_window_ms: u64,
     /// How long every scale-in condition must hold.
@@ -1880,7 +1882,7 @@ impl Default for ScalingSpec {
             min_spare: 1,
             max_spare: 3,
             slot_utilization_percent: 70,
-            queue_wait_p95_ms: None,
+            wait_p95_ms: None,
             scale_out_window_ms: 5_000,
             scale_in_window_ms: 600_000,
             hold_after_growth_ms: 300_000,
@@ -1904,10 +1906,15 @@ impl ScalingSpec {
     /// The policy as one phrase, for reports: `static`, or the mode with
     /// its bounds and what makes it move.
     pub fn describe(&self) -> String {
+        let wait = match self.wait_p95_ms {
+            Some(ms) => format!(", wait p95 {ms} ms"),
+            None => String::new(),
+        };
+
         match self.mode {
             ScalingMode::Static => "static".to_owned(),
             ScalingMode::Spare => format!(
-                "spare {}-{} workers, {}-{} idle{}",
+                "spare {}-{} workers, {}-{} idle{wait}{}",
                 self.min_workers,
                 self.max_workers,
                 self.min_spare,
@@ -1915,14 +1922,10 @@ impl ScalingSpec {
                 if self.advisory { ", advisory" } else { "" }
             ),
             ScalingMode::Target => format!(
-                "target {}-{} workers, {}% of slots busy{}{}",
+                "target {}-{} workers, {}% of slots busy{wait}{}",
                 self.min_workers,
                 self.max_workers,
                 self.slot_utilization_percent,
-                match self.queue_wait_p95_ms {
-                    Some(ms) => format!(", queue wait p95 {ms} ms"),
-                    None => String::new(),
-                },
                 if self.advisory { ", advisory" } else { "" }
             ),
         }

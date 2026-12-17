@@ -390,12 +390,13 @@ went, in milliseconds to the microsecond. They are the
 | `pickup_ms` | waiting for a thread of the worker to start the request |
 | `gil_ms` | that thread waiting for the GIL |
 | `prepare_ms` | building the environ or scope |
-| `loop_ms` | waiting for the event loop to run the request; ASGI only |
+| `loop_ms` | waiting for the event loop to run the request; ASGI, and a request a WSGI view handed to ASGI |
 | `handler_ms` | in the application, until it produced the response head |
 | `return_ms` | sending the response head back to the edge |
 | `body_ms` | from the response head reaching the edge to the end of the response |
 
-Each is null where it does not apply: `loop_ms` for WSGI, and every
+Each is null where it does not apply: `loop_ms` for a WSGI request
+that was not handed to ASGI, and every
 field from `transit_ms` to `return_ms` for a response Muru made itself
 or a request whose application failed before any response.
 `transit_ms` to `return_ms` add up to `app_ms`, and `queue_ms`,

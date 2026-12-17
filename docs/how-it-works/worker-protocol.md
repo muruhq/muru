@@ -125,9 +125,17 @@ requests at a worker than that, so there is nothing to tune on the
 edge's side. [Mounts](../howto/mounts.md#how-requests-are-counted) says
 how each request is counted.
 
-The edge sends a request to the worker in its group with the most free
-slots. A request that finds every slot of its group taken waits at the
-edge for the first slot to free on any of the group's workers, up to the
+The edge sends a request that runs on a thread to the worker in its
+group with the most free slots. A request that runs on an event loop
+goes to the worker whose loop has the fewest requests, not counting the
+WebSockets and event streams it holds open, and of workers level on
+those, to the one holding the fewest of such connections. So open
+connections spread over the workers, and a worker holding many idle
+ones is not passed over for it. A worker with no free slot is never
+chosen before one that has one.
+
+A request that finds every slot of its group taken waits at the edge
+for the first slot to free on any of the group's workers, up to the
 `queue` timeout, 5 seconds by default, and is then answered 503
 `queue_full`. Requests waiting on a worker are given its slots in the
 order they arrived.

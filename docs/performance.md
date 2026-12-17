@@ -376,6 +376,10 @@ What the measurement shows:
 
 Each figure is the median of three runs of 15 seconds.
 
+For an ASGI application whose handlers compute, [ASGI with handlers that
+compute](wsgi-vs-asgi.md#asgi-with-handlers-that-compute) says what to
+do about it.
+
 ### How the clients connect changes the result
 
 Load generators such as `oha`, `wrk` and `hey` open a fixed number of

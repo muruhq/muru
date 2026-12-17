@@ -124,9 +124,7 @@ def request(
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
 
     try:
-        connection.request(method, path, body=body or None, headers=headers or {})
-        raw = connection.getresponse()
-        return support.Response(raw.status, raw.reason, raw.getheaders(), raw.read())
+        return support.exchange(connection, method, path, body or None, headers)
     finally:
         connection.close()
 

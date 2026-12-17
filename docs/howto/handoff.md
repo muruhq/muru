@@ -321,7 +321,25 @@ WSGI, and its event loop for a handoff to ASGI. Its place on the side it
 came from is free for another request at once. When the side it moves
 to is full, the request goes ahead anyway and takes the next place that
 frees there. A WebSocket handed to ASGI holds its place among the event
-loop's `concurrency` for as long as it is open. A mount's
+loop's `concurrency` for as long as it is open.
+
+`concurrency` does not limit the requests handed to an event loop. A
+view's thread is free as soon as it has handed its request over, so the
+next request takes the thread and can be handed over as well, whatever
+the loop already holds. A worker with `threads = 2` and `concurrency =
+3` whose views hand event streams to ASGI holds as many streams as
+clients open. What limits them is the edge's
+[connection limits](connections.md) and the limit on open files. The
+loop's busy slots count every request it holds, so `muru_slots_busy`
+for the `loop` side passes `muru_slots_total`, and the dashboard shows
+the loop's slots as `8/3`. While a loop holds more than its `concurrency`, requests to
+an ASGI [mount](mounts.md) of the same worker wait at the edge until
+the loop is back under it.
+
+Among workers with a thread free, the edge sends a request for an
+application with `handoff = "asgi"` to one whose event loop has a place
+free before one whose loop is full. No request waits for that: when
+every loop is full, it goes to a worker with a thread free as before. A mount's
 `max_connections`, which counts open WebSockets apart from requests,
 applies only to a socket routed to an ASGI mount by its path. The
 access log marks a request handed across with
