@@ -312,7 +312,7 @@ pub struct RequestRow {
     pub time: String,
     /// The status code.
     pub status: u16,
-    /// The first digit of the status, for colouring.
+    /// The first digit of the status, for coloring.
     pub status_class: u16,
     /// The edge's reason, when it generated the response.
     pub reason: String,
@@ -338,7 +338,7 @@ pub struct RequestRow {
 /// Produces the data for one rendering.
 pub type Source = Arc<dyn Fn() -> Data + Send + Sync>;
 
-/// One request's record, with its panels drawn and sanitised (section
+/// One request's record, with its panels drawn and sanitized (section
 /// 11.7), for the request page and its JSON.
 #[derive(Debug, Clone)]
 pub struct RequestView {
@@ -356,14 +356,14 @@ pub struct RequestView {
     pub stylesheet: &'static str,
 }
 
-/// One panel of a request page, already drawn and sanitised.
+/// One panel of a request page, already drawn and sanitized.
 #[derive(Debug, Clone)]
 pub struct PanelView {
     /// The panel's name, for its element's id.
     pub name: String,
     /// The panel's title.
     pub title: String,
-    /// The panel's HTML, which the sanitiser has passed.
+    /// The panel's HTML, which the sanitizer has passed.
     pub html: String,
 }
 
@@ -688,7 +688,7 @@ pub struct NodeRequestRow {
     pub time: String,
     /// The status code.
     pub status: u16,
-    /// The first digit of the status, for colouring.
+    /// The first digit of the status, for coloring.
     pub status_class: u16,
     /// The edge's reason, when it generated the response.
     pub reason: String,

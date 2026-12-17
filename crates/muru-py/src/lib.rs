@@ -453,7 +453,7 @@ fn set_title(title: &str, short: &str) {
     muru_common::title::set(title, short);
 }
 
-/// Module initialisation for `muru._native`.
+/// Module initialization for `muru._native`.
 #[pymodule(gil_used = false)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;

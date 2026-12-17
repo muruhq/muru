@@ -5,11 +5,11 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
-One repository holds a Cargo workspace, the Python package, the dashboard, tests, documentation and packaging. Work proceeded in phases through the first stage of development, each with a usable result and explicit exit criteria (section 14.5); since then it is organised as major goals delivered in steps, and smaller features, tracked as GitHub issues. This spec is the source of truth; deviations found during implementation are recorded as architecture decision records in docs/project/adr (section 18.5) and folded back into the spec.
+One repository holds a Cargo workspace, the Python package, the dashboard, tests, documentation and packaging. Work proceeded in phases through the first stage of development, each with a usable result and explicit exit criteria (section 14.5); since then it is organized as major goals delivered in steps, and smaller features, tracked as GitHub issues. This spec is the source of truth; deviations found during implementation are recorded as architecture decision records in docs/project/adr (section 18.5) and folded back into the spec.
 
 ## 14.1 Repository layout
 
@@ -102,9 +102,9 @@ macOS is supported for development and for trying the operational model, not for
 
 Unaffected: tokio uses kqueue instead of epoll, descriptor passing with SCM_RIGHTS works between local processes, sendfile is available, and free-threaded Python builds work.
 
-**macOS behaviours the implementation must handle**
+**macOS behaviors the implementation must handle**
 
-- **Fork safety in system frameworks.** After fork, macOS terminates a child process that uses Objective-C runtime code which may have been initialising in another thread at the time of the fork. Python applications reach this through system APIs, most commonly the proxy lookup used by urllib and libraries built on it. It is a known cause of crashed workers in other pre-forking servers on macOS, and preload makes it more likely. Mitigations: the import check of section 6.2 falls back to per-worker imports when an import started threads, which covers the common cases; muructl run sets no_proxy for workers unless the user has set proxy variables; when a worker dies with this macOS error, the host reports it clearly and points to the documented workaround (OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES), which Muru never sets silently.
+- **Fork safety in system frameworks.** After fork, macOS terminates a child process that uses Objective-C runtime code which may have been initializing in another thread at the time of the fork. Python applications reach this through system APIs, most commonly the proxy lookup used by urllib and libraries built on it. It is a known cause of crashed workers in other pre-forking servers on macOS, and preload makes it more likely. Mitigations: the import check of section 6.2 falls back to per-worker imports when an import started threads, which covers the common cases; muructl run sets no_proxy for workers unless the user has set proxy variables; when a worker dies with this macOS error, the host reports it clearly and points to the documented workaround (OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES), which Muru never sets silently.
 - **Unix socket path length.** macOS allows 104 bytes for socket paths and its default temporary directories are long. Run directories default to a short location (for example /tmp/muru-UID), and socket creation fails with a message naming the path and limit rather than a raw system error.
 - **Descriptor limits.** The default soft limit is often 256. muructl raises its soft limit to the hard limit at start-up, passes the raised limit to hosts, and warns when the result is too low for the configured connections and workers.
 - **Firewall prompts.** Listening on non-loopback addresses can trigger the macOS application firewall prompt. Development mode binds to loopback by default, which avoids it.
@@ -126,6 +126,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 **Writing style, for every file in the repository**
 
 - Do not use em dashes in any file. Rephrase with commas, parentheses, colons or separate sentences.
+- Use US English spelling, in names and in text: metrics, events, settings, identifiers, file names, comments, messages and documentation alike. The one exception is "cancelled" and "cancelling", which keep the spelling of Python's `CancelledError` and gRPC's `CANCELLED`. A name another project defines keeps that project's spelling.
 - In bulleted lists where items run to more than one line, put a blank line between the bullets, in docstrings, Markdown files, code comments and any other prose. This is about the raw file being readable. Be consistent within a list: if one item needs the spacing, space every item in it.
 
 **Python code** (the muru package, tests, fixtures, scripts)
@@ -143,7 +144,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 **Git and review**
 
 - Commit messages never include a co-authored-by trailer or any other agent attribution.
-- An agent never commits on its own initiative. It finishes the piece of work, summarises it and waits to be told to commit. Permission to commit covers only the work it was given for and does not carry forward to later steps of a multi-step plan, each of which needs its own review and instruction. Uncommitted changes are how review happens, so committing early makes review harder.
+- An agent never commits on its own initiative. It finishes the piece of work, summarizes it and waits to be told to commit. Permission to commit covers only the work it was given for and does not carry forward to later steps of a multi-step plan, each of which needs its own review and instruction. Uncommitted changes are how review happens, so committing early makes review harder.
 - Work happens on feature branches merged into develop, and releases are made from main through a release pull request from develop (section 17.4). After merging a feature branch into develop and pushing, the work is not treated as landed until the GitHub Actions run for the pushed merge has passed (checked with gh run list --branch develop and gh run watch). Only then is the change reported as on the remote and the feature branch deleted. If CI fails, the feature branch is kept, the failure is reported, and the agent waits for instructions.
 - Feature branches are squash-merged into develop, so each change lands as one commit, and release pull requests from develop into main use a normal merge commit, so main keeps the full history of each release. Rebase merges are never used, and pushed branches are never rebased or force-pushed.
 
@@ -154,7 +155,7 @@ The repository's AGENTS.md (with CLAUDE.md pointing to it) carries the following
 - Add a changelog fragment for user-visible changes, and keep generated references (CLI, configuration, API) up to date by running their generators.
 - Use scratch/ for temporary working files, such as reference material given to an agent or plans an agent is asked to write. It exists in the repository but its contents are not part of it: scratch/.gitignore ignores everything except itself. Its contents come and go, so never reference scratch/ files by name from code or documentation that will be committed.
 
-**Enforcement.** The rules that can be checked mechanically are checked in CI and in a pre-commit configuration: a lint step rejects em dash characters (U+2014) in tracked text files, ruff and mypy enforce Python typing and docstring rules for the public API, clippy's missing_docs and undocumented_unsafe_blocks lints cover Rust, and a commit message check rejects co-authored-by and similar attribution trailers. Layout rules such as code paragraphs and bullet spacing are left to review.
+**Enforcement.** The rules that can be checked mechanically are checked in CI and in a pre-commit configuration: a lint step rejects em dash characters (U+2014) in tracked text files, another rejects UK spellings in names and text (the word list is codespell's, and names are split into their words first), ruff and mypy enforce Python typing and docstring rules for the public API, clippy's missing_docs and undocumented_unsafe_blocks lints cover Rust, and a commit message check rejects co-authored-by and similar attribution trailers. Layout rules such as code paragraphs and bullet spacing are left to review.
 
 ## 14.5 Phases
 

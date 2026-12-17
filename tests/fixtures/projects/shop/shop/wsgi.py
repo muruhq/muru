@@ -26,7 +26,7 @@ def redirecting(
     params = dict(part.split("=", 1) for part in query.split("&") if "=" in part)
 
     if name == "download":
-        # An authorised download: the edge serves the protected file with
+        # An authorized download: the edge serves the protected file with
         # the disposition and cache headers this response names.
 
         file = params.get("file", "fox.txt")
@@ -122,7 +122,7 @@ def redirecting(
 
     # Section 4.16: authentication handlers. The session cookie decides:
     # ok allows with headers for the target, expired redirects to the
-    # login page, banned is forbidden, nothing is unauthorised; one
+    # login page, banned is forbidden, nothing is unauthorized; one
     # handler fails and one is too slow.
 
     if name == "auth-check":

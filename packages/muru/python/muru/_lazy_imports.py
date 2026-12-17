@@ -16,8 +16,8 @@ environment.
   table in ``pyproject.toml``, in the directory the host runs in), before
   anything of the application is imported: the shim when deferring, and
   the profile recorder for the report. Below Python 3.15 the shim
-  honours each module's ``__lazy_modules__`` as well as the
-  configuration's ``lazy_modules``; from 3.15 the interpreter honours
+  honors each module's ``__lazy_modules__`` as well as the
+  configuration's ``lazy_modules``; from 3.15 the interpreter honors
   ``__lazy_modules__`` itself, and unwrapt installs its shim only when
   ``lazy_modules`` has entries. Deferral stays installed through the
   fork, and each deferred module loads in a worker on first use.
@@ -30,7 +30,7 @@ environment.
   ``pre_fork``, carry no target.
 
 - ``load_finished`` stops the recorder, on every outcome, labels the
-  report and has ``muru._import_report`` analyse it, keeping the result
+  report and has ``muru._import_report`` analyze it, keeping the result
   for the host to send to the controller; and when the host forks it
   writes one line to the release's log naming the deferred imports
   already used before the fork, which under preload save nothing.
@@ -263,7 +263,7 @@ def worker_answer() -> dict[str, Any]:
 
 
 def _record(context: Any, outcome: str) -> None:
-    # The recorder's report, labelled with what it is of, and Muru's
+    # The recorder's report, labeled with what it is of, and Muru's
     # analysis of it.
 
     global _payload
@@ -299,7 +299,7 @@ def _record(context: Any, outcome: str) -> None:
         )
 
     report.labels.update(labels)
-    _payload = _import_report.analyse(
+    _payload = _import_report.analyze(
         report,
         outcome=outcome,
         workers=_workers,

@@ -415,7 +415,7 @@ impl Runs {
     /// run's own file again by name (issue 698), as a release's relays do
     /// after a rotation or `muructl logs reopen`. Gives, for each relay,
     /// what changes once it reports that it has: the relay is connected
-    /// to first and signalled once it answers, so its report is not
+    /// to first and signaled once it answers, so its report is not
     /// missed, and the connection is given up after `REOPEN_WAIT`.
     pub fn reopen(&self) -> Vec<tokio::sync::watch::Receiver<u64>> {
         let watched = self.0.watched.lock().expect("runs poisoned");
@@ -436,11 +436,11 @@ impl Runs {
             answers.push(answer);
 
             tokio::spawn(async move {
-                let mut signalled = false;
+                let mut signaled = false;
 
                 let reports = crate::relay::watch_reports(&control, |report| match report {
-                    crate::relay::Report::Status(_) if !signalled => {
-                        signalled = true;
+                    crate::relay::Report::Status(_) if !signaled => {
+                        signaled = true;
 
                         if still_running(pid, start) {
                             signal_process(pid, libc::SIGUSR1);

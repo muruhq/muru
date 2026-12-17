@@ -5,11 +5,11 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
-User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, organised by the Diátaxis model (tutorials, how-to guides, reference, and explanation, which the site calls How Muru works). Reference pages are generated from the same definitions the code uses, so they cannot drift from the implementation.
+User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, organized by the Diátaxis model (tutorials, how-to guides, reference, and explanation, which the site calls How Muru works). Reference pages are generated from the same definitions the code uses, so they cannot drift from the implementation.
 
 ## 18.1 Tooling
 
@@ -23,7 +23,7 @@ User documentation is a Sphinx site hosted on Read the Docs at docs.muruhq.dev, 
 | Part | Pages |
 | --- | --- |
 | Tutorials | Install muructl. Run your first WSGI app. Run an ASGI app with WebSockets. Deploy with the daemon and roll back. Your first canary |
-| How-to guides | Django, Flask, FastAPI and Starlette. Migrating from mod_wsgi, gunicorn and uvicorn. Running under systemd. Virtual hosts and TLS. Behind a load balancer or CDN (trusted proxies). Worker groups and mounts. Uploads and authorised downloads (internal redirects), including recipes for Django, Flask and Starlette upload adapters. Custom error pages and maintenance mode. Scaling, schedules and memory limits. Timeouts. Logging and log rotation. Containers and images. uv and Python versions. Event webhooks and OpenTelemetry. Configuration in version control (export and apply). Database migrations during overlapping releases. Upgrading Muru |
+| How-to guides | Django, Flask, FastAPI and Starlette. Migrating from mod_wsgi, gunicorn and uvicorn. Running under systemd. Virtual hosts and TLS. Behind a load balancer or CDN (trusted proxies). Worker groups and mounts. Uploads and authorized downloads (internal redirects), including recipes for Django, Flask and Starlette upload adapters. Custom error pages and maintenance mode. Scaling, schedules and memory limits. Timeouts. Logging and log rotation. Containers and images. uv and Python versions. Event webhooks and OpenTelemetry. Configuration in version control (export and apply). Database migrations during overlapping releases. Upgrading Muru |
 | Reference | CLI (generated from clap). Configuration (generated from the muru-config schema, with the JSON Schema download). Admin API (generated from the .proto files, with the JSON gateway paths). Python API (autodoc). WSGI environ keys and ASGI scope extensions. Environment variables. Event types. Metrics. Error statuses and reasons. Supported platforms and Python versions |
 | How Muru works | An introduction: the parts, the path a request takes, the ways of running them, releases and the kinds of configuration. Process models, threads and the GIL. Preload and fork safety. Three kinds of configuration. Releases and traffic policies. How scaling decides. The worker protocol. Security model |
 | Project | Changelog. Contributing (building, testing, docs). Release process. Security policy. About the project and its creator, including the statement on AI use (section 18.6). Design specification (one page per major section). Architecture decision records. Roadmap. This part appears last in the navigation and is aimed at contributors (section 18.5) |
@@ -64,7 +64,7 @@ docs/project/
     ...
 ```
 
-**The specification as a living document.** The copy in the repository is the source of truth for intended design and changes through pull requests like code; its history is the git history, so it carries no version number of its own. It is one page per major section, with the appendices under their own directory. docs/project/design/index.md explains how it is maintained. Each design page carries a short banner saying it describes intended design for contributors, and that the user documentation is authoritative for released behaviour.
+**The specification as a living document.** The copy in the repository is the source of truth for intended design and changes through pull requests like code; its history is the git history, so it carries no version number of its own. It is one page per major section, with the appendices under their own directory. docs/project/design/index.md explains how it is maintained. Each design page carries a short banner saying it describes intended design for contributors, and that the user documentation is authoritative for released behavior.
 
 **Decision records.** ADRs use the MADR format, are numbered sequentially, and each has a status (proposed, accepted, deprecated, or superseded by a later ADR) and a date. They are short: context, decision, alternatives considered, consequences. The initial set is seeded from the decisions in section 19.1, so the reasoning behind choices such as the gRPC worker link, separate edge processes, WSGI first, version-specific wheels and the htmx dashboard is recorded from the start. When implementation shows that the specification needs to change, the change is made in the same pull request as a new ADR explaining why, and the ADR index is regenerated by the docs build.
 
@@ -75,7 +75,7 @@ docs/project/
 **Contribution model.** Pull requests are limited to collaborators, using GitHub's repository setting that restricts pull request creation to collaborators. If that setting is unavailable for the repository, a workflow closes pull requests from non-collaborators with a polite comment pointing to the issue process. Everyone else contributes by describing requirements, not by sending code:
 
 1. Search existing issues and discussions first.
-2. Open a feature request describing the problem, the use case and the desired behaviour. Implementation suggestions are welcome but not required, and a requirement is more useful than a patch.
+2. Open a feature request describing the problem, the use case and the desired behavior. Implementation suggestions are welcome but not required, and a requirement is more useful than a patch.
 3. The maintainer discusses it in the issue, decides whether and how it fits the design, and records significant design decisions as ADRs (section 18.5).
 4. Accepted work is implemented by the maintainer, with AI assistance, and the person who raised it is credited in the changelog and asked to test it.
 
@@ -85,8 +85,8 @@ Bug reports follow the same path. Questions and open-ended ideas go to GitHub Di
 
 | Template | Fields |
 | --- | --- |
-| bug_report.yml | Summary; Muru version (muructl --version); Python version and build (regular or free-threaded); operating system and architecture; how Muru runs (muructl run, user daemon, system daemon, muructl serve), as muructl debug report names it; interface (WSGI or ASGI) and framework; configuration excerpt with secrets removed; steps to reproduce; expected and actual behaviour; diagnostics from muructl debug report --format markdown, in a field that shows what is pasted as Markdown; confirmation that existing issues were searched |
-| feature_request.yml | Problem or use case; desired behaviour stated as a requirement; current workaround; alternatives considered; who is affected and at what scale; related specification section if known; willingness to test |
+| bug_report.yml | Summary; Muru version (muructl --version); Python version and build (regular or free-threaded); operating system and architecture; how Muru runs (muructl run, user daemon, system daemon, muructl serve), as muructl debug report names it; interface (WSGI or ASGI) and framework; configuration excerpt with secrets removed; steps to reproduce; expected and actual behavior; diagnostics from muructl debug report --format markdown, in a field that shows what is pasted as Markdown; confirmation that existing issues were searched |
+| feature_request.yml | Problem or use case; desired behavior stated as a requirement; current workaround; alternatives considered; who is affected and at what scale; related specification section if known; willingness to test |
 | documentation.yml | Page or URL; what is wrong, missing or unclear; suggested correction |
 | config.yml | Blank issues disabled. Contact links to GitHub Discussions for questions, the security advisory form, and the documentation |
 

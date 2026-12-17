@@ -269,7 +269,7 @@ def uneven_visits(capacity: float, loads: tuple[float, ...]) -> Callable[[Runnin
             1,
             visit=VISIT,
             mix="uneven",
-            utilisation=load,
+            utilization=load,
             load="visits",
         )
         for load in loads

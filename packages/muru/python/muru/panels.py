@@ -135,7 +135,7 @@ class Span:
 
     Times are milliseconds on the record's clock, as a handle's ``now()``
     gives them. ``failed`` marks an operation that failed, which the
-    toolbar draws so it stands out from its category's colour.
+    toolbar draws so it stands out from its category's color.
 
     A span is a period, from ``start`` for ``duration``, or an event: a
     moment, given as ``at`` in place of the start and the duration. A
@@ -361,7 +361,7 @@ class ValuesPanel(Panel):
 class TextPanel(Panel):
     """A panel of text, plain or markdown, which the edge draws.
 
-    Plain text keeps its line breaks. Markdown is drawn as HTML, sanitised
+    Plain text keeps its line breaks. Markdown is drawn as HTML, sanitized
     as every panel is, and its links may go to outside addresses, which
     open in a new tab.
     """

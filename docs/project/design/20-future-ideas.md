@@ -5,7 +5,7 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
@@ -42,7 +42,7 @@ Learning daily and weekly patterns from history and proposing or applying schedu
 
 ## 20.7 Shared memory on the worker link
 
-The link's frames are plain bytes, so a transport other than a Unix socket could carry them. Two forms have been considered and deferred: a memfd for individual large in-memory response bodies, passed like a FILE frame and sent by the edge from the shared pages, which saves one copy per byte and pays off only above a few hundred kilobytes; and a shared-memory ring per connection with futex or eventfd signalling in place of the socket altogether, which saves the kernel copies and syscalls per frame but needs its own flow control, dead-peer detection and a second signalling design on macOS. Neither is justified by the phase 0 numbers, where the link's cost per byte sits below any realistic network link. The frame format must stay transport-neutral so either can be tried later.
+The link's frames are plain bytes, so a transport other than a Unix socket could carry them. Two forms have been considered and deferred: a memfd for individual large in-memory response bodies, passed like a FILE frame and sent by the edge from the shared pages, which saves one copy per byte and pays off only above a few hundred kilobytes; and a shared-memory ring per connection with futex or eventfd signaling in place of the socket altogether, which saves the kernel copies and syscalls per frame but needs its own flow control, dead-peer detection and a second signaling design on macOS. Neither is justified by the phase 0 numbers, where the link's cost per byte sits below any realistic network link. The frame format must stay transport-neutral so either can be tried later.
 
 ## 20.8 Raw streams after Upgrade or CONNECT
 
@@ -82,7 +82,7 @@ Serving the ASGI HTTP trailers extension on ordinary responses: `http.response.s
 
 ## 20.14 Access log format templates
 
-A format for the access log written as a template of named fields, for an analyser or a pipeline that reads neither JSON nor the combined format (section 11.2). It needs a syntax for the fields, escaping rules for each value, and a decision on whether `muructl logs --access` can still read what it writes; the two named formats cover Muru's own tools and the common analysers meanwhile.
+A format for the access log written as a template of named fields, for an analyzer or a pipeline that reads neither JSON nor the combined format (section 11.2). It needs a syntax for the fields, escaping rules for each value, and a decision on whether `muructl logs --access` can still read what it writes; the two named formats cover Muru's own tools and the common analyzers meanwhile.
 
 ## 20.15 Values from outside in applied files
 
@@ -90,7 +90,7 @@ Applied files are applied as written (section 10.3, ADR 0079). Ideas for a value
 
 ## 20.16 Release variants
 
-Some differences cannot be applied after the fork, because they need a differently initialised interpreter: a free-threaded build, another Python version or another environment. A release has one interpreter and one environment (section 7.1), so today such a difference is another release or another application (section 6.11). Release variants would put several in one release: each variant its own host, with its own interpreter, environment build, environment variables and preload, and its own worker groups, with the release's top-level settings describing an implicit default variant so that a release without variants is unchanged. Their purpose is to serve a release's CPU-heavy paths on a free-threaded build and the rest on a regular one while traffic, readiness, canaries and rollback still treat the release as one unit, so a page and the API calls it makes always come from the same code version. Issue 1071 keeps the idea.
+Some differences cannot be applied after the fork, because they need a differently initialized interpreter: a free-threaded build, another Python version or another environment. A release has one interpreter and one environment (section 7.1), so today such a difference is another release or another application (section 6.11). Release variants would put several in one release: each variant its own host, with its own interpreter, environment build, environment variables and preload, and its own worker groups, with the release's top-level settings describing an implicit default variant so that a release without variants is unchanged. Their purpose is to serve a release's CPU-heavy paths on a free-threaded build and the rest on a regular one while traffic, readiness, canaries and rollback still treat the release as one unit, so a page and the API calls it makes always come from the same code version. Issue 1071 keeps the idea.
 
 ```
 release shop@r42

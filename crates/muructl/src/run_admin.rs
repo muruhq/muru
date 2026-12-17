@@ -521,7 +521,7 @@ impl RunProcesses {
     }
 
     /// The edge's samples, with the CPU the workers use counted in the
-    /// groups' utilisation, as the daemon gives them.
+    /// groups' utilization, as the daemon gives them.
     pub fn edge_samples(
         &self,
         access_log: &AccessLog,

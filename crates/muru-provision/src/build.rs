@@ -1,5 +1,5 @@
 //! Environment builds (design specification section 8.2): `uv sync
-//! --frozen` in the development flavour or the deployment flavour, run
+//! --frozen` in the development flavor or the deployment flavor, run
 //! for `muructl build`, `muructl run` and the daemon's Building state
 //! alike, with the output streamed to whoever asked.
 
@@ -24,7 +24,7 @@ pub struct Build {
     pub project: PathBuf,
     /// `--python`, a path or request, when one was given.
     pub python: Option<String>,
-    /// The deployment flavour: no dev group, no source builds, bytecode
+    /// The deployment flavor: no dev group, no source builds, bytecode
     /// compiled, the project non-editable outside the source.
     pub deployment: bool,
     /// Dependencies only, before the source is copied in (an image's
@@ -32,13 +32,13 @@ pub struct Build {
     pub deps_only: bool,
     /// Where the environment goes; the project's `.venv` when none.
     pub target: Option<PathBuf>,
-    /// Extras to install, deployment flavour.
+    /// Extras to install, deployment flavor.
     pub extras: Vec<String>,
-    /// Dependency groups beyond the defaults, deployment flavour.
+    /// Dependency groups beyond the defaults, deployment flavor.
     pub groups: Vec<String>,
-    /// Whether sdists may be built, deployment flavour.
+    /// Whether sdists may be built, deployment flavor.
     pub source_builds: bool,
-    /// Whether bytecode is compiled, deployment flavour.
+    /// Whether bytecode is compiled, deployment flavor.
     pub compile_bytecode: bool,
 }
 
@@ -710,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn the_two_flavours_spell_their_uv_commands() {
+    fn the_two_flavors_spell_their_uv_commands() {
         let development = Build {
             project: PathBuf::from("/srv/shop"),
             python: Some("3.13".to_owned()),
@@ -726,7 +726,7 @@ mod tests {
         assert_eq!(
             development.describe(),
             "uv sync --frozen --python 3.13",
-            "the development flavour is what the developer would type"
+            "the development flavor is what the developer would type"
         );
 
         let deployment = Build {

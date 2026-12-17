@@ -31,6 +31,14 @@ and are repeated here so that an agent needs nothing else to start work.
   or separate sentences. CI rejects the em dash character (U+2014) in tracked
   text files.
 
+- Use US English spelling, in names and in text: metrics, events, settings,
+  identifiers, file names, comments, messages and documentation alike. The
+  one exception is "cancelled" and "cancelling", which keep the spelling of
+  Python's `CancelledError` and gRPC's `CANCELLED`. A name another project
+  defines keeps that project's spelling. `scripts/check-us-spelling.py`
+  checks every file, splitting names into their words first, and runs from
+  `just lint`, the pre-commit hook and CI.
+
 - In bulleted lists where items run to more than one line, put a blank line
   between the bullets, in docstrings, Markdown files, code comments and any
   other prose. This is about the raw file being readable. Be consistent
@@ -208,7 +216,7 @@ with `--fix`; the formatters keep what it inserts.
   attribution. A commit message hook, installed by `just bootstrap`, rejects
   them.
 
-- Never commit on your own initiative. Finish the piece of work, summarise it
+- Never commit on your own initiative. Finish the piece of work, summarize it
   and wait to be told to commit. Permission to commit covers only the work it
   was given for and does not carry forward to later steps of a multi-step
   plan, each of which needs its own review and instruction. Uncommitted
@@ -295,7 +303,7 @@ with `--fix`; the formatters keep what it inserts.
 
 - Keep the issues true to the work, since they are how the maintainer
   decides what comes next. Each step of a major goal is a parent issue
-  labelled `tracking`, with the step's issues as its sub-issues; add an
+  labeled `tracking`, with the step's issues as its sub-issues; add an
   issue that belongs to a step as a sub-issue of it. When work changes
   an issue's scope or what blocks it, update the issue in the same step.
 
@@ -348,7 +356,7 @@ with `--fix`; the formatters keep what it inserts.
 
 Tests that need something unusual carry a pytest marker and are skipped by
 default: `requires_docker`, `requires_network`, `requires_root`,
-`requires_linux` and `slow`. Linux-only behaviour (cgroups, subreaper,
+`requires_linux` and `slow`. Linux-only behavior (cgroups, subreaper,
 O_TMPFILE uploads, USS and PSS, several edge processes, inotify, systemd,
 container releases) is tested in CI on every pull request and in the Linux
 virtual machine (`just vm-up`, `just vm-test`), so it need not pass locally

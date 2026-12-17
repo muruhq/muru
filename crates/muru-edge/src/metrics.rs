@@ -340,7 +340,7 @@ pub const FAMILIES: &[Family] = &[
         modes: Modes::All,
     },
     Family {
-        name: "muru_capacity_utilisation",
+        name: "muru_capacity_utilization",
         kind: Kind::Gauge,
         help: "The share of a group in use: its busy slots over its slots, of the busier side, or the share of a core each worker with an event loop uses, whichever is larger, averaged over the last 30 seconds.",
         modes: Modes::All,
@@ -1802,24 +1802,24 @@ impl Connects {
     }
 }
 
-/// How many seconds of samples `muru_capacity_utilisation` averages.
-const UTILISATION_WINDOW: usize = 30;
+/// How many seconds of samples `muru_capacity_utilization` averages.
+const UTILIZATION_WINDOW: usize = 30;
 
 /// Section 11.1: each group's busy slots over its slots, sampled every
-/// second and averaged over the last `UTILISATION_WINDOW`, a saturation
+/// second and averaged over the last `UTILIZATION_WINDOW`, a saturation
 /// signal for an autoscaler that the moment of a scrape cannot give: an
 /// I/O-bound application waiting on its database shows little CPU while
 /// its slots are full. A group whose workers have threads and an event
 /// loop is sampled on each side and reported as its busier side, the
 /// one that runs out first. One edge runs in a process, so one record
 /// serves.
-pub static UTILISATION: Utilisation = Utilisation {
+pub static UTILIZATION: Utilization = Utilization {
     windows: Mutex::new(BTreeMap::new()),
 };
 
 /// The recent busy and total slots of each group, on its threads and on
 /// its event loop.
-pub struct Utilisation {
+pub struct Utilization {
     windows: Mutex<BTreeMap<GroupKey, Vec<Sides>>>,
 }
 
@@ -1830,11 +1830,11 @@ type Sides = [(usize, usize); 2];
 /// A group by its application, release and name.
 type GroupKey = (String, String, String);
 
-impl Utilisation {
+impl Utilization {
     /// Take one second's sample of every group the routing has, and
     /// forget the groups it no longer has.
     pub fn sample(&self, routing: &Routing) {
-        let mut windows = self.windows.lock().expect("utilisation poisoned");
+        let mut windows = self.windows.lock().expect("utilization poisoned");
         let mut seen = BTreeMap::new();
 
         for pools in routing.app_pools() {
@@ -1857,7 +1857,7 @@ impl Utilisation {
                 let key = (app.to_owned(), release.to_owned(), group.clone());
                 let mut window = windows.remove(&key).unwrap_or_default();
 
-                if window.len() == UTILISATION_WINDOW {
+                if window.len() == UTILIZATION_WINDOW {
                     window.remove(0);
                 }
 
@@ -1869,9 +1869,9 @@ impl Utilisation {
         *windows = seen;
     }
 
-    /// `muru_capacity_utilisation` for every group sampled.
+    /// `muru_capacity_utilization` for every group sampled.
     pub fn samples(&self) -> Vec<Sample> {
-        let windows = self.windows.lock().expect("utilisation poisoned");
+        let windows = self.windows.lock().expect("utilization poisoned");
 
         windows
             .iter()
@@ -1890,7 +1890,7 @@ impl Utilisation {
                 };
 
                 Sample::new(
-                    "muru_capacity_utilisation",
+                    "muru_capacity_utilization",
                     &[
                         ("app", app.as_str()),
                         ("release", release.as_str()),
@@ -1906,7 +1906,7 @@ impl Utilisation {
 /// Gauges from the worker pools of the routing tables in force: slots
 /// and queue depth per group, and the snapshot version.
 pub fn pool_samples(routing: &Routing) -> Vec<Sample> {
-    let mut samples = UTILISATION.samples();
+    let mut samples = UTILIZATION.samples();
     samples.extend(crate::health::HEALTH.samples());
     samples.extend(CONNECTS.samples());
 
@@ -2595,7 +2595,7 @@ mod tests {
     }
 
     /// What a request waited in all: for a worker, for a thread, and
-    /// for the GIL and the event loop as its worker totalled them where
+    /// for the GIL and the event loop as its worker totaled them where
     /// it said, the phases of those names otherwise. A request that
     /// waited for nothing is observed as zero, and one the edge
     /// answered is not observed.

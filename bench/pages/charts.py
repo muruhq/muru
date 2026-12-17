@@ -22,7 +22,7 @@ from typing import Any
 INK, MUTED, GRID, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
 FONT = 'font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif"'
 
-# A server keeps its colour on every chart.
+# A server keeps its color on every chart.
 
 COLOR = {
     "muru-wsgi": "#257de0",
@@ -38,7 +38,7 @@ MURU = "daemon"
 MODES = ("run", "serve", "daemon")
 
 # The nginx arrangements, in the order the page lists them, each with the
-# colour it has on the proxy charts.
+# color it has on the proxy charts.
 
 FRONTS = {
     "": ("No proxy", "#257de0"),
@@ -115,7 +115,7 @@ def line_panel(
     high: float,
     xlabel: str,
 ) -> list[str]:
-    """Lines over categories on a log scale, every point labelled: (colour, values) each."""
+    """Lines over categories on a log scale, every point labeled: (color, values) each."""
 
     def sy(value: float) -> float:
         span = math.log10(high) - math.log10(low)
@@ -174,7 +174,7 @@ def bar_panel(
     high: float,
     heading: str,
 ) -> list[str]:
-    """Grouped bars from zero, a bar a colour in each group, every bar labelled."""
+    """Grouped bars from zero, a bar a color in each group, every bar labeled."""
 
     def sy(value: float) -> float:
         return y0 + height - value / high * height
@@ -294,7 +294,7 @@ def modes(hello: Cells, share: Cells) -> None:
             b2b, idle, peak = (
                 pick(hello, variant=key, load=load) for load in ("back to back", "idle", "peak")
             )
-            empty = pick(share, variant=key, cpu_ms=0, utilisation=0.5)
+            empty = pick(share, variant=key, cpu_ms=0, utilization=0.5)
             print(
                 f"{key} | {b2b['mean_ms']:.3f} | {idle['mean_ms']:.2f} | {peak['rps']:.0f} | "
                 f"{b2b['cpu_ms_per_request']:.3f}, {peak['cpu_ms_per_request']:.3f} | "
@@ -309,7 +309,7 @@ def modes(hello: Cells, share: Cells) -> None:
 
             for mode in MODES:
                 key = f"muru-{interface}" + ("" if mode == "run" else f"-{mode}")
-                cell = pick(share, variant=key, cpu_ms=ms, utilisation=0.5)
+                cell = pick(share, variant=key, cpu_ms=ms, utilization=0.5)
                 shown.append(f"{own(cell):.3f}")
 
             print(interface, ms, ", ".join(shown))
@@ -325,7 +325,7 @@ def share(cells: Cells, out: Path) -> None:
     for interface in ("wsgi", "asgi"):
         for load in (0.5, 0.75, 0.9, 1.0):
             for ms in cpus:
-                cell = pick(cells, interface=interface, cpu_ms=ms, utilisation=load)
+                cell = pick(cells, interface=interface, cpu_ms=ms, utilization=load)
                 waits = cell["muru"]["wait"]
                 name = "p50_ms" if load == 1.0 else "p95_ms"
                 print(
@@ -339,7 +339,7 @@ def share(cells: Cells, out: Path) -> None:
         # Only the half-capacity cells are drawn: nearer capacity the
         # figures swing from cell to cell, and the page says so.
 
-        half = [pick(cells, interface=interface, cpu_ms=ms, utilisation=0.5) for ms in cpus]
+        half = [pick(cells, interface=interface, cpu_ms=ms, utilization=0.5) for ms in cpus]
         series.append((COLOR[f"muru-{interface}"], [100 * own(c) / c["mean_ms"] for c in half]))
 
     body = legend(20, 70, ["WSGI", "ASGI"], [COLOR["muru-wsgi"], COLOR["muru-asgi"]])
@@ -375,7 +375,7 @@ def uneven(cells: Cells, out: Path) -> None:
     for position, (interface, members) in enumerate(groups.items()):
         values = [
             [
-                pick(cells, variant=m, mix="uneven", utilisation=load, visit=2)["p90_ms"]
+                pick(cells, variant=m, mix="uneven", utilization=load, visit=2)["p90_ms"]
                 for m in members
             ]
             for load in (0.5, 0.75)
@@ -394,12 +394,12 @@ def uneven(cells: Cells, out: Path) -> None:
 
         for mix in ("even", "uneven"):
             for load in (0.5, 0.75):
-                row = [pick(cells, variant=m, mix=mix, utilisation=load, visit=2) for m in members]
+                row = [pick(cells, variant=m, mix=mix, utilization=load, visit=2) for m in members]
                 print(mix, load, interface, round(row[0]["rate"]), shown_with_runs(row))
 
         for visit in (1, 2, 6, 0):
             row = [
-                pick(cells, variant=m, mix="uneven", utilisation=0.75, visit=visit) for m in members
+                pick(cells, variant=m, mix="uneven", utilization=0.75, visit=visit) for m in members
             ]
             print("requests a visit", visit or "kept open", interface, shown_with_runs(row))
 
@@ -409,7 +409,7 @@ def uneven(cells: Cells, out: Path) -> None:
 
     values = [
         [
-            pick(cells, variant=key, mix="uneven", utilisation=0.75, visit=visit)["p90_ms"]
+            pick(cells, variant=key, mix="uneven", utilization=0.75, visit=visit)["p90_ms"]
             for visit in (2, 0)
         ]
         for key in SERVERS
@@ -447,7 +447,7 @@ def pool(cells: Cells, out: Path) -> None:
     print("POOL mix load rate | p50 / p90 / p95 for " + ", ".join(keys))
 
     for position, (mix, heading) in enumerate(headings.items()):
-        rows = [[pick(cells, variant=k, mix=mix, utilisation=load) for k in keys] for load in loads]
+        rows = [[pick(cells, variant=k, mix=mix, utilization=load) for k in keys] for load in loads]
         values = [[c["p90_ms"] for c in row] for row in rows]
         labels = [f"{round(load * 100)}% load" for load in loads]
         body += bar_panel(62, 112 + position * 250, 860, 170, labels, colors, values, 200, heading)
@@ -461,7 +461,7 @@ def pool(cells: Cells, out: Path) -> None:
     title = "90th percentile response time for a blocking handler on a pool of threads, ms"
     subtitle = (
         "4 processes of 8 threads each, every server at the same request rates;"
-        f" bars over 200 ms are cut off and labelled. {NOTE}"
+        f" bars over 200 ms are cut off and labeled. {NOTE}"
     )
     (out / "sync-pool-p90.svg").write_text(document(960, 580, title, subtitle, body))
 
@@ -473,7 +473,7 @@ def accept(cells: Cells) -> None:
 
     for mix in ("even", "uneven"):
         for load in (0.5, 0.75, 0.9):
-            row = [c for c in cells if c["mix"] == mix and c["utilisation"] == load]
+            row = [c for c in cells if c["mix"] == mix and c["utilization"] == load]
             shown = [f"{c['label']} {c['p90_ms']:.0f} {c['connections_per_process']}" for c in row]
             print(mix, load, " | ".join(shown))
 
@@ -505,7 +505,7 @@ def proxy(
             print(f"{title} | " + " | ".join(f"{value:.3f}" for value in row))
 
     def visited(front: str, key: str, share: float) -> dict[str, Any]:
-        return pick(sent[front], variant=key, mix="uneven", utilisation=share, visit=2)
+        return pick(sent[front], variant=key, mix="uneven", utilization=share, visit=2)
 
     for share in (0.5, 0.75):
         print(f"PROXY uneven {share} p50/p90/p99 cpu runs' p90")
@@ -529,7 +529,7 @@ def proxy(
     values = [[visited(front, key, 0.5)["p90_ms"] for front in FRONTS] for key in SERVERS]
     body += bar_panel(62, 130, 860, 200, groups, colors, values, 100, "Milliseconds")
     title = "90th percentile response time when 2 requests in 100 are slow, with and without nginx"
-    subtitle = f"At 50% load; bars over 100 ms are cut off at the top and labelled. {NOTE}"
+    subtitle = f"At 50% load; bars over 100 ms are cut off at the top and labeled. {NOTE}"
     (out / "proxy-uneven-p90.svg").write_text(document(960, 375, title, subtitle, body))
 
 
@@ -587,7 +587,7 @@ def tls(plain: Cells, plain_behind: Cells, alone: Cells, behind: Cells, out: Pat
                 for key in keys
                 for c in cells
                 if c["variant"] == f"{key}+tls"
-                and c.get("utilisation") == load
+                and c.get("utilization") == load
                 and c["visit"] == visit
             ]
 
@@ -654,7 +654,7 @@ def idle(cells: Cells) -> None:
 
 
 # The ways of serving CPU views beside long-lived streams, each with the
-# colour it has on the mixed charts.
+# color it has on the mixed charts.
 
 ARRANGED = {
     "muru-wsgi-handoff": ("Muru WSGI, streams handed to ASGI", "#257de0"),
@@ -678,8 +678,8 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
         row = []
 
         for key in keys:
-            alone = pick(load, variant=key, held=0, utilisation=share)
-            beside = pick(load, variant=key, held=2000, utilisation=share)
+            alone = pick(load, variant=key, held=0, utilization=share)
+            beside = pick(load, variant=key, held=2000, utilization=share)
             row.append(
                 f"{alone['p50_ms']:.1f}/{alone['p90_ms']:.0f}/{alone['p99_ms']:.0f}"
                 f" -> {beside['p50_ms']:.1f}/{beside['p90_ms']:.0f}/{beside['p99_ms']:.0f}"
@@ -691,7 +691,7 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     print("MIXED stream lateness p50 / p99 ms with 2000 streams | " + ", ".join(keys))
 
     for share in loads:
-        found = [pick(load, variant=key, held=2000, utilisation=share)["lateness"] for key in keys]
+        found = [pick(load, variant=key, held=2000, utilization=share)["lateness"] for key in keys]
         print(
             f"{share:.0%} | "
             + " | ".join(f"{seen['p50_ms']:.1f} / {seen['p99_ms']:.1f}" for seen in found)
@@ -699,7 +699,7 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
 
     values = [
         [
-            pick(load, variant=key, held=2000, utilisation=share)["lateness"]["p99_ms"]
+            pick(load, variant=key, held=2000, utilization=share)["lateness"]["p99_ms"]
             for key in keys
         ]
         for share in loads
@@ -739,13 +739,13 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     print("MIXED concurrency: rps served of sent, p50 / p90 / p99, queue p95, loop p95")
 
     for mix in ("even", "uneven"):
-        top = pick(concurrency, part="concurrency", mix=mix, utilisation=1.0)
+        top = pick(concurrency, part="concurrency", mix=mix, utilization=1.0)
         print(f"{mix} capacity {top['rps']:.0f}")
 
         for share in (0.5, 0.9, 1.2):
             for setting in settings:
                 cell = pick(
-                    concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilisation=share
+                    concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilization=share
                 )
                 phases = cell["muru"]
                 print(
@@ -758,8 +758,8 @@ def mixed(load: Cells, limit: Cells, concurrency: Cells, capacity: Cells, out: P
     values = [
         [
             100
-            * pick(concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilisation=0.9)["rps"]
-            / pick(concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilisation=0.9)[
+            * pick(concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilization=0.9)["rps"]
+            / pick(concurrency, variant=f"muru-asgi-io-c{setting}", mix=mix, utilization=0.9)[
                 "rate"
             ]
             for mix in ("even", "uneven")

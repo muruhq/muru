@@ -34,8 +34,8 @@ def application(environ, start_response):
 
 
 def test_a_panel_added_in_the_worker_is_in_the_record_and_drawn(tmp_path: Path) -> None:
-    (tmp_path / "panelled.py").write_text(APP)
-    (tmp_path / "pyproject.toml").write_text("[tool.muru]\nentrypoint = 'panelled:application'\n")
+    (tmp_path / "paneled.py").write_text(APP)
+    (tmp_path / "pyproject.toml").write_text("[tool.muru]\nentrypoint = 'paneled:application'\n")
     server = support.start(None, chdir=tmp_path, workers=1, args=["--toolbar"])
 
     try:

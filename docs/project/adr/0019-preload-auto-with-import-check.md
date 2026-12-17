@@ -43,7 +43,7 @@ development, that failure could only be discovered on deployment.
 - An automatic mode: preload, check what the import left behind, and fall
   back to per-worker imports when anything would be shared or lost across
   fork, with explicit true and false settings for people who want to force
-  either behaviour.
+  either behavior.
 
 ## Decision outcome
 
@@ -60,7 +60,7 @@ preload = false skips the check.
 ### Consequences
 
 - Good: safe by default for the applications most at risk; the benefits of
-  preload for the majority that are fork-safe; the same behaviour and the
+  preload for the majority that are fork-safe; the same behavior and the
   same warning in development and production; a clear path (fix the import
   or use post_fork, then set preload = true) to the fast model.
 

@@ -3,8 +3,8 @@
 Each area has a path prefix and the cases under it. Responses carry exact
 values so the tests compare rather than search, and many end with ``;end``
 so a trailing newline in user data cannot be lost. The cases follow the
-mod_wsgi integration tests for the same areas, which cover behaviour the
-specification leaves to the server as much as behaviour it requires.
+mod_wsgi integration tests for the same areas, which cover behavior the
+specification leaves to the server as much as behavior it requires.
 """
 
 from __future__ import annotations

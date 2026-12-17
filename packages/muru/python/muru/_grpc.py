@@ -279,12 +279,12 @@ class Call:
             await self.finish(grpc.StatusCode.UNIMPLEMENTED, f"Method not found: {self.path}")
             return
 
-        behaviour = method_behaviour(handler)
+        behavior = method_behavior(handler)
         pump = asyncio.ensure_future(self.pump())
 
         try:
-            if inspect.iscoroutinefunction(behaviour) or inspect.isasyncgenfunction(behaviour):
-                self.handler_task = asyncio.ensure_future(self.invoke(handler, behaviour))
+            if inspect.iscoroutinefunction(behavior) or inspect.isasyncgenfunction(behavior):
+                self.handler_task = asyncio.ensure_future(self.invoke(handler, behavior))
 
                 try:
                     await self.handler_task
@@ -295,7 +295,7 @@ class Call:
                     if not self.cancelled:
                         raise
             else:
-                await self.loop.run_in_executor(executor, self.invoke_sync, handler, behaviour)
+                await self.loop.run_in_executor(executor, self.invoke_sync, handler, behavior)
 
             await self.finish(*self.outcome())
         finally:
@@ -493,7 +493,7 @@ class Call:
 
     # Running the handler.
 
-    async def invoke(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+    async def invoke(self, handler: Any, behavior: Callable[..., Any]) -> None:
         """Run an asynchronous handler on the loop, inside the call's boundary."""
 
         cancelled: asyncio.CancelledError | None = None
@@ -502,7 +502,7 @@ class Call:
         try:
             with traced.block:
                 try:
-                    await self.handle(handler, behaviour)
+                    await self.handle(handler, behavior)
                 except Aborted:
                     pass
                 except asyncio.CancelledError as error:
@@ -525,7 +525,7 @@ class Call:
         if cancelled is not None:
             raise cancelled
 
-    async def handle(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+    async def handle(self, handler: Any, behavior: Callable[..., Any]) -> None:
         """Read the requests, run an asynchronous handler and write its responses."""
 
         context = AioServicerContext(self, handler)
@@ -535,7 +535,7 @@ class Call:
         else:
             request = await self.unary_request(handler)
 
-        result = behaviour(request, context)
+        result = behavior(request, context)
 
         if not handler.response_streaming:
             await self.respond(handler, await result)
@@ -547,7 +547,7 @@ class Call:
 
             await result
 
-    def invoke_sync(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+    def invoke_sync(self, handler: Any, behavior: Callable[..., Any]) -> None:
         """Run a synchronous handler, on one of the mount's threads.
 
         The call's boundary is opened on that thread, since the executor
@@ -559,7 +559,7 @@ class Call:
         try:
             with traced.block:
                 try:
-                    self.handle_sync(handler, behaviour)
+                    self.handle_sync(handler, behavior)
                 except Aborted:
                     pass
                 except BaseException:
@@ -570,7 +570,7 @@ class Call:
         except Exception as error:
             self.failed(error)
 
-    def handle_sync(self, handler: Any, behaviour: Callable[..., Any]) -> None:
+    def handle_sync(self, handler: Any, behavior: Callable[..., Any]) -> None:
         """Read the requests, run a synchronous handler and write its responses."""
 
         context = ServicerContext(self, handler)
@@ -580,7 +580,7 @@ class Call:
         else:
             request = self.wait(self.unary_request(handler))
 
-        result = behaviour(request, context)
+        result = behavior(request, context)
 
         if not handler.response_streaming:
             self.wait(self.respond(handler, result))
@@ -792,22 +792,22 @@ class AioServicerContext(Context):
         self._call.callbacks.append(lambda: callback(self))
 
 
-def method_behaviour(handler: Any) -> Callable[..., Any]:
+def method_behavior(handler: Any) -> Callable[..., Any]:
     """Return the function that implements a method handler's kind of call."""
 
     if handler.request_streaming and handler.response_streaming:
-        behaviour = handler.stream_stream
+        behavior = handler.stream_stream
     elif handler.request_streaming:
-        behaviour = handler.stream_unary
+        behavior = handler.stream_unary
     elif handler.response_streaming:
-        behaviour = handler.unary_stream
+        behavior = handler.unary_stream
     else:
-        behaviour = handler.unary_unary
+        behavior = handler.unary_unary
 
-    if behaviour is None:
+    if behavior is None:
         raise RuntimeError("the method handler has no function for its kind of call")
 
-    return behaviour  # type: ignore[no-any-return]
+    return behavior  # type: ignore[no-any-return]
 
 
 def status(code: Any) -> grpc.StatusCode:

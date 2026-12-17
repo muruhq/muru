@@ -1,6 +1,6 @@
 //! What the diagnostic commands collect (design specification sections
 //! 11.7 and 18.6): the facts about an installation that `muructl debug
-//! report` summarises and `muructl debug bundle` archives.
+//! report` summarizes and `muructl debug bundle` archives.
 //!
 //! The collection is shared so that the two commands, and whatever else
 //! comes to write the same archive, describe an installation in the same
@@ -285,7 +285,7 @@ const FAILURE_EVENTS: [&str; 27] = [
     "service.not_ready",
     "service.crash_looping",
     "service.gave_up",
-    "service.daemonised",
+    "service.daemonized",
     "service.killed",
     "edge.failed",
     "preload.fell_back",

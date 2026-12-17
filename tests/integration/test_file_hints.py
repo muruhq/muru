@@ -8,7 +8,7 @@ exactly that range with the status and headers the application chose
 while the application thread is free. By path: an `X-Muru-Sendfile`
 header, or the second header a mount's `sendfile_header` names, makes the
 edge serve a file inside the mount's `sendfile_roots` with static-file
-behaviour, from an application, a trusted upstream or a managed server.
+behavior, from an application, a trusted upstream or a managed server.
 """
 
 from __future__ import annotations
@@ -337,7 +337,7 @@ def test_paths_outside_the_roots_are_refused_and_missing_files_are_404(
     assert development.get(f"/sendfile-path?path={files / 'nested'}").status == 404, "a directory"
 
 
-def test_a_second_header_is_honoured_only_where_the_mount_names_it(
+def test_a_second_header_is_honored_only_where_the_mount_names_it(
     development: support.Server,
 ) -> None:
     served = development.get("/compat/small.txt")

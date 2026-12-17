@@ -3,7 +3,7 @@
 // its record, a "This page" tab with every request the page made, and a
 // "History" tab with the run's recent document requests. It
 // reads and changes nothing, and runs no panel's script: the panels' HTML
-// comes from the edge, already sanitised, and what the script draws
+// comes from the edge, already sanitized, and what the script draws
 // itself goes on the page only as text.
 
 (() => {
@@ -353,7 +353,7 @@
   };
 
   // Another request's record, opened in the toolbar at one of its
-  // panels: labelled by its ID until its record says what it was.
+  // panels: labeled by its ID until its record says what it was.
 
   const open = (requestId, name) => {
     if (!targets.has(requestId)) {
@@ -663,7 +663,7 @@
     const ordered = [...rows.values()].sort((one, other) => one.entry.startTime - other.entry.startTime);
     const total = Math.max(1, ...ordered.map((row) => row.entry.responseEnd || performance.now()));
 
-    // Connections are labelled in the order the page's requests first
+    // Connections are labeled in the order the page's requests first
     // used them.
 
     const labels = new Map();

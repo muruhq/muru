@@ -1,4 +1,4 @@
-"""Flask and Django fixtures through muructl run: each framework's own behaviour over HTTP."""
+"""Flask and Django fixtures through muructl run: each framework's own behavior over HTTP."""
 
 from __future__ import annotations
 

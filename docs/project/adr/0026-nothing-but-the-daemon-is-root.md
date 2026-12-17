@@ -109,7 +109,7 @@ it hides from the operator what runs as whom.
 
 - The daemon itself keeps root and all of its capabilities for now;
   dropping those it does not need (binding low ports, changing user and
-  group, giving files away, signalling) is the next step on the same
+  group, giving files away, signaling) is the next step on the same
   path, listed in the roadmap.
 
 ## More information

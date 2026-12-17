@@ -48,7 +48,7 @@ tracked in issue 962.
 - Only the daemon sees two releases, the traffic between them and the
   node's budget.
 
-- The defaults are the behaviour before the change: one replacement at a
+- The defaults are the behavior before the change: one replacement at a
   time, started before the old worker stops.
 
 - A node at its budget stays within it, and a host with nothing spare
@@ -119,7 +119,7 @@ The decisions, numbered as in issue 962:
    ready worker in each group, so a one-worker application runs two for
    the length of the rollout, as an ordinary canary does (issue 321).
 
-10. **Small totals** round in the baseline's favour: the candidate's
+10. **Small totals** round in the baseline's favor: the candidate's
     first worker is one over the total until its share earns a whole
     worker (issue 321).
 

@@ -5,7 +5,7 @@
 //! The command lays its settings in layers, the project's `[tool.muru]`
 //! table, its serve table, the file `--config` names (ADR 0108), one
 //! environment variable per flag and the flags, and then serves through
-//! the same code as `muructl run`, with the production behaviours on and
+//! the same code as `muructl run`, with the production behaviors on and
 //! the container's own: one run directory, no installs, the admin port
 //! and one output stream.
 
@@ -1758,7 +1758,7 @@ fn prepare(
     mode.spool_quota = quota;
     mode.start_lines.extend(note);
 
-    // muructl run's arguments: production behaviours on, nothing built,
+    // muructl run's arguments: production behaviors on, nothing built,
     // no dashboard, no reload.
 
     let mut argv: Vec<String> = vec!["muructl".to_owned()];

@@ -62,7 +62,7 @@
     },
     "Build": {
       "additionalProperties": false,
-      "description": "The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavour, which development ignores.",
+      "description": "The `[tool.muru.build]` table: when and how the release's environment is built from the lock. `when` is read by `muructl run` and the daemon alike; the rest describes the deployment flavor, which development ignores.",
       "properties": {
         "compile_bytecode": {
           "default": true,
@@ -1016,7 +1016,7 @@
           "type": "string"
         },
         "sendfile_header": {
-          "description": "A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
+          "description": "A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile`.",
           "type": "string",
           "x-default": "the release's"
         },
@@ -2786,7 +2786,7 @@
       "description": "How the default group is scaled; static when absent."
     },
     "sendfile_header": {
-      "description": "A second response header honoured as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one.",
+      "description": "A second response header honored as `X-Muru-Sendfile` is, such as `X-Sendfile` for the frameworks that send that one.",
       "type": "string"
     },
     "sendfile_roots": {

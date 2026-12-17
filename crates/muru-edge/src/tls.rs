@@ -162,7 +162,7 @@ impl Certificates {
             let mut addresses = Vec::new();
 
             for name in &host.names {
-                let name = crate::routing::normalise(name);
+                let name = crate::routing::normalize(name);
 
                 if let Some(address) = address_of(&name) {
                     addresses.push(address);
@@ -256,7 +256,7 @@ fn choose(
 ) -> Option<usize> {
     let answers = |index: &usize| table.entries[*index].answers_on(listener);
 
-    match server_name.map(crate::routing::normalise) {
+    match server_name.map(crate::routing::normalize) {
         Some(name) => {
             if let Some(index) = table.exact.get(&name).copied().filter(answers) {
                 return Some(index);

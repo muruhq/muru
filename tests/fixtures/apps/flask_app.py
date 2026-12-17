@@ -1,4 +1,4 @@
-"""A small Flask application, for running Flask's behaviour through Muru."""
+"""A small Flask application, for running Flask's behavior through Muru."""
 
 from __future__ import annotations
 

@@ -24,7 +24,7 @@ can be told apart:
 
 ```
 muru.worker[0]: Traceback (most recent call last):
-muru.worker[1].stdout: starting import of catalogue
+muru.worker[1].stdout: starting import of catalog
 muru.worker[reports/0]: report for 2026-11-02 written
 ```
 
@@ -246,7 +246,7 @@ logger, because it disabled the logger, set a level above `ERROR` on
 it or on the root logger, or gave it only handlers that take no
 `ERROR`, the traceback is written to standard error instead, after a
 `muru:` line saying what raised it. A filter that drops the record is
-honoured.
+honored.
 
 A hook that fails a worker's start, `post_fork` or `on_ready` (and
 `on_load`, `pre_fork` or a factory when each worker imports the
@@ -513,9 +513,9 @@ records as written). `--lines N` changes how many lines come first and
 ```
 $ muructl logs shop --follow
 2026-11-02T05:42:22.840Z muru.host[4242]: release ready: 2 workers listening
-2026-11-02T05:42:23.102Z muru.worker[0].stdout: shop: served /catalogue
+2026-11-02T05:42:23.102Z muru.worker[0].stdout: shop: served /catalog
 $ muructl logs --access --lines 1
-2026-11-02T05:42:23.101Z 200 GET /catalogue 118B 1.2ms release=shop@r1 host=127.0.0.1 queue=0.1ms app=0.9ms worker=1 id=01M5P6WZBK740HFT2N80MAV4YV
+2026-11-02T05:42:23.101Z 200 GET /catalog 118B 1.2ms release=shop@r1 host=127.0.0.1 queue=0.1ms app=0.9ms worker=1 id=01M5P6WZBK740HFT2N80MAV4YV
 ```
 
 `--no-timestamps` leaves the times off. The same command against a
@@ -600,7 +600,7 @@ the new choice.
 ### The format, and a file for a host
 
 The daemon's access log is JSON lines, which `muructl logs --access` and
-the dashboard read. A log analyser that reads the combined log format of
+the dashboard read. A log analyzer that reads the combined log format of
 Apache and nginx is given it with `access_log_format`, for the node or
 for one virtual host, and a virtual host's records go to a file of their
 own with `access_log_file`:
@@ -628,7 +628,7 @@ Here the shop's requests are written to `shop.log` in the log directory,
 one line each:
 
 ```
-203.0.113.9 - - [02/Nov/2026:05:42:22 +0000] "GET /catalogue HTTP/1.1" 200 118 "https://shop.example.com/" "Mozilla/5.0"
+203.0.113.9 - - [02/Nov/2026:05:42:22 +0000] "GET /catalog HTTP/1.1" 200 118 "https://shop.example.com/" "Mozilla/5.0"
 ```
 
 The blog's are written to `blog.log` as JSON, and every other request to

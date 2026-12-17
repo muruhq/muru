@@ -56,7 +56,7 @@ and length.
 
 A response with an `X-Muru-Sendfile` header naming an absolute path has
 its body replaced by that file, sent by the edge with static-file
-behaviour: `Content-Length`, `ETag`, `Last-Modified`, `Accept-Ranges`,
+behavior: `Content-Length`, `ETag`, `Last-Modified`, `Accept-Ranges`,
 conditional requests answered 304, `Range` requests answered 206 (416
 past the end), `HEAD` answered with the headers alone, and
 `Content-Type` from the file's name. The response's own status and
@@ -177,7 +177,7 @@ release's roots, and its mounts', are taken from its `source` too.
 
 Frameworks and middleware that already speak another server's header
 keep working: `sendfile_header = 'X-Sendfile'` on a release or a mount
-honours that header exactly as `X-Muru-Sendfile`, and removes it from
+honors that header exactly as `X-Muru-Sendfile`, and removes it from
 the response. Without the key, `X-Sendfile` is an ordinary header that
 reaches the client. `muructl deploy --sendfile-header NAME` sets it from
 the command line.

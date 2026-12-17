@@ -1453,9 +1453,9 @@ mod tests {
             "place archive refers to itself: archive -> reports -> archive"
         );
 
-        let misspelt = declared(&[("archive", "'reprots:a'"), ("reports", "'var/reports'")]);
+        let misspelled = declared(&[("archive", "'reprots:a'"), ("reports", "'var/reports'")]);
         assert_eq!(
-            resolve(&misspelt, &none, &[]).unwrap_err(),
+            resolve(&misspelled, &none, &[]).unwrap_err(),
             "place archive: place \"reprots\" is not declared; did you mean \"reports\"?"
         );
 

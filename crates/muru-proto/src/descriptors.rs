@@ -98,7 +98,7 @@ impl AsyncRead for FdReader {
 }
 
 /// One recvmsg on `socket` into the `len` bytes at `buffer`, which need
-/// not be initialised, pushing the descriptors that arrive onto
+/// not be initialized, pushing the descriptors that arrive onto
 /// `received`.
 fn recv_message(
     socket: RawFd,

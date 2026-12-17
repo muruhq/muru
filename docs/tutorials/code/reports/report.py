@@ -7,7 +7,7 @@ def fetch_rows(months):
     return range(8_000_000 * months)
 
 
-def summarise(rows):
+def summarize(rows):
     total = 0
 
     for row in rows:
@@ -18,7 +18,7 @@ def summarise(rows):
 
 def build_report(months):
     rows = fetch_rows(months)
-    return f"{months} months: {summarise(rows)}\n"
+    return f"{months} months: {summarize(rows)}\n"
 
 
 def application(environ, start_response):

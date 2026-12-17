@@ -16,7 +16,7 @@ spare mode read its workers as idle, target mode read none of its slots
 as busy, and only a `wait_p95` caught the requests waiting at the edge,
 which were otherwise answered 503 at their queue timeout (issue 1384).
 
-`muru_capacity_utilisation`, which the Kubernetes guide gives an external
+`muru_capacity_utilization`, which the Kubernetes guide gives an external
 autoscaler, has the opposite fault. It reads slots alone, so a group
 whose loops compute without pause reads as nearly idle (issue 1381).
 
@@ -54,7 +54,7 @@ whose loops compute without pause reads as nearly idle (issue 1381).
   rest would have nine tenths of their slots taken by what was held over
   the scale-in window.
 
-- **`muru_capacity_utilisation` is the larger of the slots taken and the
+- **`muru_capacity_utilization` is the larger of the slots taken and the
   share of a core used,** both averaged over 30 seconds, for a group with
   an event loop. The edge samples the slots, and the controller, which has
   the workers' reports, raises the figure. The daemon, `muructl serve` and
@@ -77,7 +77,7 @@ core as the measure of a loop in both modes.
   than their work needs. A higher `concurrency` answers that, since the
   connections cost memory and few other resources.
 
-- Bad: nine tenths is a judgement. Connections that arrive faster than the
+- Bad: nine tenths is a judgment. Connections that arrive faster than the
   last tenth lasts while a worker starts still wait at the edge.
 
 - Bad: as in ADR 0146, the CPU is the whole process's, so a free-threaded

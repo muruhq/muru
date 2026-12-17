@@ -44,7 +44,7 @@ them.
 - Good: a bounded wheel and CI matrix; Linux-only mechanisms can be used
   without fallbacks in production.
 
-- Bad: macOS behaviour differs in ways that must be documented and tested
+- Bad: macOS behavior differs in ways that must be documented and tested
   (case-insensitive file systems, socket path length, fork safety); Windows
   users are excluded.
 

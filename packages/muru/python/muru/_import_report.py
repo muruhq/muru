@@ -42,7 +42,7 @@ import sys
 from collections.abc import Callable, Container, Iterable
 from typing import Any
 
-__all__ = ["DEFER_MIN_MS", "DEFER_SHOWN", "REWRITE_MIN_MS", "analyse"]
+__all__ = ["DEFER_MIN_MS", "DEFER_SHOWN", "REWRITE_MIN_MS", "analyze"]
 
 DEFER_MIN_MS = 1.0
 """The least a candidate must save for the analysis to advise deferring it."""
@@ -72,7 +72,7 @@ PAYLOAD_VERSION = 1
 """The version of the document the analysis builds."""
 
 
-def analyse(
+def analyze(
     report: Any,
     *,
     outcome: str,

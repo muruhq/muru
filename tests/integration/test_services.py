@@ -418,7 +418,7 @@ def test_a_service_that_keeps_exiting_backs_off_and_gives_up(
     # left running is stopped.
 
     wait_for(lambda: services(daemon)["background"]["state"] == "failed")
-    assert events(daemon, "service.daemonised")[0].startswith(
+    assert events(daemon, "service.daemonized")[0].startswith(
         "instance 0 put itself in the background"
     )
     assert services(daemon)["background"]["restarts"] == 0

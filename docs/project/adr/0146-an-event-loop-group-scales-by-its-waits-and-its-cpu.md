@@ -124,7 +124,7 @@ target mode and open connections left out of the busy slots.
   others are read as they were before it took any of the load, so a group
   that grows fast can go a worker over, and drains it later.
 
-- Bad: the tenth of a worker of slack is a judgement, not a
+- Bad: the tenth of a worker of slack is a judgment, not a
   measurement. A group of one whose loop uses over a tenth of a core
   grows to two.
 

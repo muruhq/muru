@@ -68,7 +68,7 @@ def serve(
     interface. sendfile is each mount's path hint settings as (mount,
     roots, second header, owned roots) tuples, the default mount's named
     "": the absolute directories a hinted file is opened beneath, a
-    header honoured as X-Muru-Sendfile is, and the roots Muru provides
+    header honored as X-Muru-Sendfile is, and the roots Muru provides
     that must be owned by a user, by path with the uid; a mount without
     roots refuses every path hint.
     """

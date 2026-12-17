@@ -63,8 +63,8 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
 
     assert daemon.request("/early").status == 503
     assert daemon.deploy("shop", SHOP) == "muru: release shop@r1 is ready and serving"
-    assert daemon.request("/catalogue").status == 200
-    assert daemon.request("/catalogue").status == 200
+    assert daemon.request("/catalog").status == 200
+    assert daemon.request("/catalog").status == 200
 
     text = daemon.muructl("metrics").stdout
     assert text.startswith("# HELP muru_requests_total "), text
@@ -120,7 +120,7 @@ def test_requests_are_counted_and_served_to_a_scraper(scraped: tuple[Daemon, int
     connection = http.client.HTTPConnection("127.0.0.1", daemon.port, timeout=30)
 
     try:
-        connection.request("POST", "/catalogue", body=b"twelve bytes")
+        connection.request("POST", "/catalog", body=b"twelve bytes")
         connection.getresponse().read()
     finally:
         connection.close()

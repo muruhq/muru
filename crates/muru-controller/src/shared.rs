@@ -9,7 +9,7 @@
 /// `total`, when the candidate takes `percent` of the traffic.
 ///
 /// The candidate has its share of the total rounded down and the
-/// baseline the rest, so a small total rounds in the baseline's favour.
+/// baseline the rest, so a small total rounds in the baseline's favor.
 /// Each side with a share of the traffic keeps one worker, which puts
 /// the candidate's first worker one over the total until its share
 /// earns a whole one, and runs two workers for a total of one. A side
@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_total_is_shared_by_the_candidates_share_rounded_in_the_baselines_favour() {
+    fn a_total_is_shared_by_the_candidates_share_rounded_in_the_baselines_favor() {
         // A total of four at steps that are whole workers.
 
         assert_eq!(sizes(4, 25), (3, 1));

@@ -63,7 +63,7 @@ pub fn is_defined(name: &str) -> bool {
         || [false, true]
             .map(muru_controller::locations::caller_config_area)
             .iter()
-            .any(|area| muru_controller::catalogue::find(area, name).is_some())
+            .any(|area| muru_controller::catalog::find(area, name).is_some())
 }
 
 /// `MURU_INSTANCE` as it is set, whatever it names.
@@ -488,13 +488,13 @@ fn is_remote(name: Option<&str>) -> bool {
         [false, true]
             .map(muru_controller::locations::caller_config_area)
             .iter()
-            .find_map(|area| muru_controller::catalogue::find(area, name))
+            .find_map(|area| muru_controller::catalog::find(area, name))
             .is_some_and(|definition| !definition.is_local())
     })
 }
 
 /// The endpoint of the instance `name` names: the default daemons by
-/// their locations, a named instance from the catalogue of definitions
+/// their locations, a named instance from the catalog of definitions
 /// and then its live registry entry. A remote definition would give its
 /// endpoint here, with nothing else changing.
 pub fn resolve_name(name: &str, system: bool) -> anyhow::Result<client::Endpoint> {
@@ -510,12 +510,12 @@ pub fn resolve_name(name: &str, system: bool) -> anyhow::Result<client::Endpoint
     let areas = [false, true].map(muru_controller::locations::caller_config_area);
     let defined = areas
         .iter()
-        .find_map(|area| muru_controller::catalogue::find(area, name));
+        .find_map(|area| muru_controller::catalog::find(area, name));
 
     let Some(definition) = defined else {
         let none_defined = areas
             .iter()
-            .all(|area| muru_controller::catalogue::read(area).0.is_empty());
+            .all(|area| muru_controller::catalog::read(area).0.is_empty());
 
         if none_defined {
             anyhow::bail!(
@@ -5455,7 +5455,7 @@ pub struct ReleaseArgs {
     #[arg(long = "sendfile-root", value_name = "DIR")]
     pub(crate) sendfile_roots: Vec<String>,
 
-    /// A second response header honoured as X-Muru-Sendfile is, such as
+    /// A second response header honored as X-Muru-Sendfile is, such as
     /// X-Sendfile.
     #[arg(long, value_name = "NAME")]
     pub(crate) sendfile_header: Option<String>,
@@ -14120,7 +14120,7 @@ async fn run_own(
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
-    let (signalled, signals) = tokio::sync::mpsc::unbounded_channel();
+    let (signaled, signals) = tokio::sync::mpsc::unbounded_channel();
 
     tokio::spawn(async move {
         loop {
@@ -14130,7 +14130,7 @@ async fn run_own(
                 _ = hangup.recv() => libc::SIGHUP,
             };
 
-            if signalled.send(signal).is_err() {
+            if signaled.send(signal).is_err() {
                 return;
             }
         }
@@ -17410,7 +17410,7 @@ tls = { ca = "ca.pem" }
             std::sync::Arc::new(muru_controller::commands::Unrecorded),
         )
         .expect("started");
-        let (_signalled, signals) = tokio::sync::mpsc::unbounded_channel();
+        let (_signaled, signals) = tokio::sync::mpsc::unbounded_channel();
 
         // The first line cannot be written, as to a pipe nothing reads.
 

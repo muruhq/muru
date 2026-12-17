@@ -33,7 +33,7 @@ class Product:
         self.price = number * 7 % 100
 
 
-def catalogue() -> dict[int, Product]:
+def catalog() -> dict[int, Product]:
     return {number: Product(number) for number in range(1000)}
 
 
@@ -43,7 +43,7 @@ DOCUMENT = {
         for number in range(400)
     ]
 }
-SHARED = catalogue()
+SHARED = catalog()
 COUNTS: dict[int, int] = {}
 LOCK = threading.Lock()
 LOCAL = threading.local()
@@ -83,10 +83,10 @@ def read(products: dict[int, Product]) -> int:
 
 
 def own() -> int:
-    """Read a catalogue that this thread made and no other uses."""
+    """Read a catalog that this thread made and no other uses."""
 
     if not hasattr(LOCAL, "products"):
-        LOCAL.products = catalogue()
+        LOCAL.products = catalog()
 
     return read(LOCAL.products)
 

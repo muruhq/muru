@@ -3,7 +3,7 @@
 //!
 //! The registry records presence and nothing else: an entry exists
 //! because a local process is alive and holds its lock. The instances a
-//! user knows by name are a separate catalogue of definitions (section
+//! user knows by name are a separate catalog of definitions (section
 //! 13.8, named instances), which `muructl instance list` merges with this.
 //!
 //! There is no shared index. Each instance owns one directory,

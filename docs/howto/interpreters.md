@@ -190,7 +190,7 @@ muructl build --deployment --deps-only         # dependencies only, before the s
 muructl build --deployment --target /app/.venv --runtime-dir /opt/muru
 ```
 
-The deployment flavour leaves the dev group out, refuses to build sdists
+The deployment flavor leaves the dev group out, refuses to build sdists
 unless `source_builds = true`, compiles bytecode, and installs the extras
 and groups the `[tool.muru.build]` table names.
 

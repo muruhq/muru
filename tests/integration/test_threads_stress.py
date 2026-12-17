@@ -73,7 +73,7 @@ def test_thread_locals_belong_to_their_threads(server: support.Server) -> None:
 
 def test_threads_run_in_parallel(server: support.Server) -> None:
     # 64 requests of 0.1 s on 32 threads take about 0.2 s in parallel and
-    # 6.4 s if the threads serialised; the bound leaves room for slow CI.
+    # 6.4 s if the threads serialized; the bound leaves room for slow CI.
 
     started = time.monotonic()
 

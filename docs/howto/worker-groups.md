@@ -215,7 +215,7 @@ processes = 2
 The default mount, which is the release's entrypoint and carries its
 hooks, is always served. The host still imports every mount before the
 fork, so a broken entrypoint fails the release early as before and the
-preload stays shared; a worker of the group realises, starts the
+preload stays shared; a worker of the group realizes, starts the
 lifespan of, and declares to the edge only its own mounts. With
 per-worker imports, a worker imports only its own.
 

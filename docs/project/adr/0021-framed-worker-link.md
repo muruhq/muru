@@ -26,7 +26,7 @@ per pooled connection. Specification section 5 describes the result.
 - One protocol for WSGI, ASGI and WebSockets, with the edge acting on
   declared capabilities rather than worker kinds.
 
-- No HTTP re-serialisation and no request smuggling surface on the hop.
+- No HTTP re-serialization and no request smuggling surface on the hop.
 
 ## Considered options
 
@@ -39,7 +39,7 @@ per pooled connection. Specification section 5 describes the result.
   connection, a pool of persistent connections per worker bounded by the
   worker's declared slots.
 
-- A shared-memory transport (memfd ring buffers with futex signalling),
+- A shared-memory transport (memfd ring buffers with futex signaling),
   considered and deferred to section 20.7.
 
 ## Decision outcome

@@ -10,7 +10,7 @@ pub mod app_settings;
 pub mod budget;
 pub mod cache;
 pub mod caps;
-pub mod catalogue;
+pub mod catalog;
 pub mod certs;
 pub mod cgroup;
 pub mod client;

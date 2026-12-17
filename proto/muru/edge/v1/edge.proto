@@ -256,13 +256,13 @@ message Upstream {
   string tls_ca_pem = 5;                // the certificates trusted; the public roots when empty
   string tls_server_name = 6;           // the name checked and sent as SNI; the address's host when empty
   bool tls_insecure = 7;                // the certificate is not checked
-  bool trust_muru_headers = 8;          // X-Muru-Redirect from the upstream is honoured
+  bool trust_muru_headers = 8;          // X-Muru-Redirect from the upstream is honored
   uint64 connect_timeout_ms = 9;        // 5000 when 0
   UpstreamProbe probe = 10;             // active health checks; none when absent
   uint32 eject_after = 11;              // failed requests in a row before an address is set aside; never when 0
   uint64 eject_for_ms = 12;             // how long it is set aside; 30000 when 0
   repeated string sendfile_roots = 13;  // section 4.9: directories an X-Muru-Sendfile path must lie in, when trusted
-  string sendfile_header = 14;          // a second header honoured as X-Muru-Sendfile is, such as X-Sendfile; none when empty
+  string sendfile_header = 14;          // a second header honored as X-Muru-Sendfile is, such as X-Sendfile; none when empty
   bool detour = 15;                     // section 4.21: a detour's run, reached over h2c for gRPC and http1 otherwise, whatever protocol says
   repeated string starting = 16;        // section 9.9: addresses still starting, out of service but never ejected for it, until the daemon finds them ready
   repeated string down = 17;            // section 9.9: those of the starting addresses whose instance exited and will not be started again; with every address down a request is answered at once
@@ -359,7 +359,7 @@ message Proxy {
 // A virtual host (section 4.3).
 message Host {
   string name = 1;
-  repeated string names = 2;            // exact names and *.wildcards, normalised
+  repeated string names = 2;            // exact names and *.wildcards, normalized
   repeated string listeners = 3;        // listener addresses it answers on; all when empty
   string certificate_pem = 4;           // the chain, when the host has TLS
   string key_pem = 5;
@@ -471,7 +471,7 @@ message AppWorkers {
   repeated Mount mounts = 4;            // named mounts of the release (section 6.7)
   string release = 5;                   // the release, for the access log and traffic policies
   bool serving = 6;                     // the application's serving release, which takes what no policy assigns
-  bool accel_redirect = 7;              // the default mount honours X-Accel-Redirect (section 4.10)
+  bool accel_redirect = 7;              // the default mount honors X-Accel-Redirect (section 4.10)
   bool cgi_local_redirect = 8;          // the default mount treats a 200 with a local Location and no body as a redirect
   repeated ErrorPage error_pages = 9;   // section 4.12: the release's pages, the application level
   ErrorOverride error_override = 10;

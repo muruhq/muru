@@ -60,7 +60,7 @@ combine terms.
 **Signals are named after Muru's metrics**, without the `muru_` prefix
 and the Prometheus suffixes, taking the same labels: `request_rate`,
 `request_share`, `error_rate`, `latency`, `queue_depth`,
-`capacity_utilisation`, `upstream_healthy`, and from the daemon's own
+`capacity_utilization`, `upstream_healthy`, and from the daemon's own
 state `scaling_at_max`, `scaling_denied` and `node_memory_available`. A
 request signal's `app`, `release` and `group` say which requests are
 counted and its other labels pick some out, a share being those picked
@@ -107,4 +107,4 @@ are missing.
   one; issues 545 and 321, later users.
 
 - Prometheus alerting rules, the Kubernetes HorizontalPodAutoscaler's
-  stabilisation and KEDA's activation thresholds, compared in issue 123.
+  stabilization and KEDA's activation thresholds, compared in issue 123.

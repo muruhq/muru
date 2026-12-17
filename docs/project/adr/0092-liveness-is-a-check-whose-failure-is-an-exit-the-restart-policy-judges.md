@@ -73,7 +73,7 @@ that instance is coming.
 
 - Bad: a liveness failure after a long healthy run still counts as a
   quick exit, so the first wait after it is `delay` and a second failure
-  soon after doubles it. That is the wanted behaviour for a process that
+  soon after doubles it. That is the wanted behavior for a process that
   keeps hanging, and a surprise for one that hung once.
 
 - Bad: a managed server's check is HTTP only. A server whose health is

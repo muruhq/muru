@@ -296,13 +296,26 @@ scale_out_window = '1s'
         assert grown >= 2, shown() + daemon.log()[-3000:]
 
         # Issue 1381: an autoscaler outside Muru reads the same from the
-        # group's utilisation, which counts the core as well as the slots:
-        # the 45 of them held are under a twentieth.
+        # group's utilization, which counts the core as well as the slots:
+        # the 45 of them held are under a twentieth. Both are averaged over
+        # 30 seconds, and the group may grow on the first reading of the
+        # computing, so the average is given that long to catch up (issue
+        # 1387).
 
-        metrics = daemon.muructl("metrics").stdout
-        gauge = re.search(r"^muru_capacity_utilisation\{.*\} (\S+)$", metrics, re.MULTILINE)
-        assert gauge is not None, metrics
-        assert float(gauge[1]) > 0.1, gauge[0]
+        def utilization() -> str:
+            metrics = daemon.muructl("metrics").stdout
+            gauge = re.search(r"^muru_capacity_utilization\{.*\} (\S+)$", metrics, re.MULTILINE)
+            assert gauge is not None, metrics
+            return gauge[0]
+
+        deadline = time.monotonic() + 40
+        gauge = utilization()
+
+        while float(gauge.split()[-1]) <= 0.1 and time.monotonic() < deadline:
+            time.sleep(1)
+            gauge = utilization()
+
+        assert float(gauge.split()[-1]) > 0.1, gauge
     finally:
         stopping.set()
 

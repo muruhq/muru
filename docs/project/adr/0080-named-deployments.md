@@ -25,7 +25,7 @@ applied, pruned and removed without regard to the rest.
 
 - Nobody's objects are removed by someone else's apply.
 
-- One operator runs the node. The division organises it and is not a
+- One operator runs the node. The division organizes it and is not a
   boundary of permission.
 
 ## Considered options

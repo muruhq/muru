@@ -7,7 +7,7 @@ date: 2026-10-25
 
 ## Context and problem statement
 
-Section 4.13 says that requests to HTTP upstreams are strictly normalised:
+Section 4.13 says that requests to HTTP upstreams are strictly normalized:
 a message carrying both Content-Length and Transfer-Encoding, an invalid
 Content-Length or obsolete line folding is rejected, and bodies are always
 re-framed by the edge. The point is request smuggling: an upstream must
@@ -27,7 +27,7 @@ reading or to find a way to refuse the message.
   the rejection in the specification is for.
 
 - The edge should not carry its own HTTP/1.1 parser beside hyper's for
-  one check, and hyper's behaviour here is the standard one.
+  one check, and hyper's behavior here is the standard one.
 
 - A client that sends both headers is almost always a broken or hostile
   one; what it gets back matters less than what the upstream gets.

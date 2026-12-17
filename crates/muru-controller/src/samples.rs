@@ -230,7 +230,7 @@ pub fn scaler_samples(app: &str, release: &str, group: &GroupScaling, now: Insta
     samples
 }
 
-/// Raise a release's `muru_capacity_utilisation` to the share of a core
+/// Raise a release's `muru_capacity_utilization` to the share of a core
 /// its workers use, where that is the larger (issue 1381). The edge
 /// counts slots, and an event loop has so many that requests which
 /// compute fill its core long before them; how much CPU the workers use
@@ -238,7 +238,7 @@ pub fn scaler_samples(app: &str, release: &str, group: &GroupScaling, now: Insta
 /// target mode scales on, so an autoscaler outside Muru reads the same.
 pub fn count_cores(samples: &mut [Sample], app: &str, release: &str, groups: &[GroupScaling]) {
     for sample in samples {
-        if sample.name != "muru_capacity_utilisation" {
+        if sample.name != "muru_capacity_utilization" {
             continue;
         }
 
@@ -521,7 +521,7 @@ mod tests {
 
         let gauge = |release: &str, group: &str, value: f64| {
             Sample::new(
-                "muru_capacity_utilisation",
+                "muru_capacity_utilization",
                 &[("app", "shop"), ("release", release), ("group", group)],
                 value,
             )

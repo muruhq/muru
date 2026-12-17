@@ -39,10 +39,10 @@ upstream = 'reports'
 | `protocol` | `http1` | `http1`, `h2c` (HTTP/2 in the clear, by prior knowledge) or `h2` (HTTP/2 over TLS) |
 | `tls` | none | connect with TLS; `h2` implies it. `ca` is a PEM file of the certificates trusted (the public roots without it), `server_name` the name checked and sent as SNI (the address's host without it), and `verify = false` skips the check |
 | `health` | none | probes and ejection, below |
-| `trust_muru_headers` | `false` | honour `X-Muru-Redirect` from the upstream, as from an application; its `X-Muru-*` response headers are otherwise removed |
+| `trust_muru_headers` | `false` | honor `X-Muru-Redirect` from the upstream, as from an application; its `X-Muru-*` response headers are otherwise removed |
 | `connect_timeout` | `5s` | how long a connection may take to open |
 
-The request reaches the upstream re-serialised: the client's headers,
+The request reaches the upstream re-serialized: the client's headers,
 less hop-by-hop ones, names with underscores and `X-Muru-*` headers, with
 `Host` as the client sent it, `X-Forwarded-For`, `X-Forwarded-Proto`,
 `X-Forwarded-Host`, `X-Real-IP` and `X-Request-ID` added. The body

@@ -193,14 +193,14 @@ def test_an_instrumentation_callback_that_raises_fails_the_check(tmp_path: Path)
     )
     (directory / "pyproject.toml").write_text(
         "[tool.muru]\nentrypoint = 'app:application'\n"
-        "[[tool.muru.instrumentation]]\nmodule = 'faulty_tool'\nsettings = { colour = 1 }\n"
+        "[[tool.muru.instrumentation]]\nmodule = 'faulty_tool'\nsettings = { color = 1 }\n"
     )
     completed = check(str(directory))
 
     assert completed.returncode != 0, completed.stdout + completed.stderr
     assert (
         "muru: check: error: the configure callback of instrumentation module faulty_tool "
-        "failed: ValueError: no such setting: colour"
+        "failed: ValueError: no such setting: color"
     ) in completed.stdout, completed.stdout
     assert "raise ValueError" in completed.stderr, completed.stderr
 

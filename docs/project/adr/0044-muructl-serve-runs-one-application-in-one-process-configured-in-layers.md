@@ -42,7 +42,7 @@ this record settles.
 - A separate edge process beside the controller, as the daemon runs it.
 
 - One process, as `muructl run` has, with production defaults and
-  container behaviour.
+  container behavior.
 
 For the admin port: closed by default and opened per deployment; open by
 default with everything on it; or open by default with only the probes

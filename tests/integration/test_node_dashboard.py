@@ -87,8 +87,8 @@ def test_pages_show_the_node_its_releases_requests_events_and_logs(
 ) -> None:
     daemon, port = served
     assert daemon.deploy("shop", SHOP) == "muru: release shop@r1 is ready and serving"
-    assert daemon.request("/catalogue").status == 200
-    wait_for(lambda: "shop: served /catalogue" in daemon.muructl("logs", "shop").stdout)
+    assert daemon.request("/catalog").status == 200
+    wait_for(lambda: "shop: served /catalog" in daemon.muructl("logs", "shop").stdout)
 
     status, headers, body = fetch(port, "/")
     assert status == 200
@@ -102,9 +102,9 @@ def test_pages_show_the_node_its_releases_requests_events_and_logs(
     assert "shop@r1" in page and "ready" in page
     assert '<th class="num">Threads</th>' in page and '<td class="num">0/6</td>' in page
     assert '<th class="num">Loop</th>' not in page
-    assert "/catalogue" in page
+    assert "/catalog" in page
     assert "release.ready" in page
-    assert "shop: served /catalogue" in page
+    assert "shop: served /catalog" in page
 
     for path in (
         "/fragment/node/overview",
@@ -133,7 +133,7 @@ def test_pages_show_the_node_its_releases_requests_events_and_logs(
     # The table has what completed between its readings, one a second.
 
     def a_request_is_counted() -> bool:
-        assert daemon.request("/catalogue").status == 200
+        assert daemon.request("/catalog").status == 200
         return "<td>shop@r1 default</td>" in latency()
 
     wait_for(a_request_is_counted)
@@ -194,7 +194,7 @@ def test_the_gateway_serves_the_same_figures_as_json(served: tuple[Daemon, int])
 def test_worker_pages_show_status_stacks_tasks_and_memory(served: tuple[Daemon, int]) -> None:
     daemon, port = served
     assert daemon.deploy("shop", SHOP) == "muru: release shop@r1 is ready and serving"
-    assert daemon.request("/catalogue").status == 200
+    assert daemon.request("/catalog").status == 200
 
     # The daemon page links each running release to its workers, whose
     # page shows what debug status shows and links each worker to its own.
@@ -358,7 +358,7 @@ def test_the_history_grows_and_streams_for_the_charts(served: tuple[Daemon, int]
 
     def recorded() -> bool:
         for _ in range(20):
-            assert daemon.request("/catalogue").status == 200
+            assert daemon.request("/catalog").status == 200
 
         history = fetch_json(port, "/v1/history?range=1h")
         points = history["points"]

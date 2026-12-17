@@ -384,7 +384,7 @@ the edge, where the queue timeout and the error pages answer them:
 
 ```toml
 [condition.db-struggling]
-when = "latency{app='shop',phase='application',quantile='0.95'} > 2 and capacity_utilisation{app='shop'} > 0.9"
+when = "latency{app='shop',phase='application',quantile='0.95'} > 2 and capacity_utilization{app='shop'} > 0.9"
 for = "2m"
 clear_when = "latency{app='shop',phase='application',quantile='0.95'} < 0.5"
 clear_for = "5m"

@@ -1,4 +1,4 @@
-"""A small FastAPI application, for running FastAPI's behaviour through Muru."""
+"""A small FastAPI application, for running FastAPI's behavior through Muru."""
 
 from __future__ import annotations
 

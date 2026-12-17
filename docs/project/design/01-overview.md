@@ -5,7 +5,7 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
@@ -55,4 +55,4 @@ Python web applications are usually deployed in one of two ways. A general web s
 
 ## 1.5 How to read this spec
 
-Sections 2 and 3 describe the overall structure and the objects everything else refers to. Sections 4 to 13 specify behaviour by subsystem. Sections 14 to 18 cover how the project is built, tested, released and documented. Section 19 lists decisions and open questions, and the appendices are reference tables. Configuration examples use TOML. Normative words are used informally: "must" marks behaviour an implementation is required to have, "should" marks a strong default.
+Sections 2 and 3 describe the overall structure and the objects everything else refers to. Sections 4 to 13 specify behavior by subsystem. Sections 14 to 18 cover how the project is built, tested, released and documented. Section 19 lists decisions and open questions, and the appendices are reference tables. Configuration examples use TOML. Normative words are used informally: "must" marks behavior an implementation is required to have, "should" marks a strong default.

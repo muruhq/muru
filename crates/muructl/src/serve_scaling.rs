@@ -295,7 +295,7 @@ impl Scaling {
         ))
     }
 
-    /// The release the samples to read are labelled with from now on: a
+    /// The release the samples to read are labeled with from now on: a
     /// development run's changes with each reload.
     pub fn released(&mut self, release: &str) {
         if self.release != release {

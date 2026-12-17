@@ -898,7 +898,7 @@ def scrape() -> Histograms:
     return found
 
 
-def summarise(before: Histograms, after: Histograms) -> dict[str, dict[str, float]]:
+def summarize(before: Histograms, after: Histograms) -> dict[str, dict[str, float]]:
     """Each histogram's growth between two scrapes: its count, mean and quantiles in ms."""
 
     summary: dict[str, dict[str, float]] = {}
@@ -1116,7 +1116,7 @@ def cell(
         result["while_idle"] = holding
 
     if variant.server == "muru":
-        result["muru"] = summarise(phases_before, scrape())
+        result["muru"] = summarize(phases_before, scrape())
 
     shown = " ".join(
         f"{name[:-3]} {result[name]:.2f}" if result[name] is not None else f"{name[:-3]} -"
@@ -1162,13 +1162,13 @@ def share(logs: Path) -> list[dict[str, Any]]:
         with Running(variant, logs) as server:
             for ms in (0, 1, 5, 20):
                 path = f"/cpu?ms={ms}"
-                capacity = cell(server, path, 32, 0, 10, 2, cpu_ms=ms, utilisation=1.0)
+                capacity = cell(server, path, 32, 0, 10, 2, cpu_ms=ms, utilization=1.0)
                 results.append(capacity)
 
-                for utilisation in (0.5, 0.75, 0.9):
-                    rate = capacity["rps"] * utilisation
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity["rps"] * utilization
                     results.append(
-                        cell(server, path, 256, rate, 10, 3, cpu_ms=ms, utilisation=utilisation)
+                        cell(server, path, 256, rate, 10, 3, cpu_ms=ms, utilization=utilization)
                     )
 
     return results
@@ -1199,8 +1199,8 @@ def visit_loads(
     results = []
 
     for mix in mixes:
-        for utilisation in (0.5, 0.75):
-            rate = rates[server.variant.interface, mix] * utilisation
+        for utilization in (0.5, 0.75):
+            rate = rates[server.variant.interface, mix] * utilization
             results.append(
                 cell(
                     server,
@@ -1211,7 +1211,7 @@ def visit_loads(
                     3,
                     visit=VISIT,
                     mix=mix,
-                    utilisation=utilisation,
+                    utilization=utilization,
                 )
             )
 
@@ -1227,7 +1227,7 @@ def visit_loads(
                 3,
                 visit=visit,
                 mix="uneven",
-                utilisation=0.75,
+                utilization=0.75,
             )
         )
 
@@ -1250,7 +1250,7 @@ def uneven(logs: Path) -> list[dict[str, Any]]:
     for variant in tested:
         with Running(variant, logs) as server:
             for mix, path in MIXES.items():
-                measured = cell(server, path, 32, 0, 10, 2, mix=mix, utilisation=1.0)
+                measured = cell(server, path, 32, 0, 10, 2, mix=mix, utilization=1.0)
                 capacity[variant.interface, mix] = min(
                     measured["rps"], capacity.get((variant.interface, mix), float("inf"))
                 )
@@ -1265,7 +1265,7 @@ def uneven(logs: Path) -> list[dict[str, Any]]:
 
             rate = capacity[variant.interface, "uneven"] * 0.75
             results.append(
-                cell(server, MIXES["uneven"], 256, rate, 15, 3, mix="uneven", utilisation=0.75)
+                cell(server, MIXES["uneven"], 256, rate, 15, 3, mix="uneven", utilization=0.75)
             )
 
     return results
@@ -1286,15 +1286,15 @@ def pool(logs: Path) -> list[dict[str, Any]]:
     results = []
 
     with Running(tested[0], logs) as server:
-        measured = cell(server, POOL_MIXES["even"], 64, 0, 10, 2, mix="even", utilisation=1.0)
+        measured = cell(server, POOL_MIXES["even"], 64, 0, 10, 2, mix="even", utilization=1.0)
         results.append(measured)
         capacity = measured["rps"]
 
     for variant in tested:
         with Running(variant, logs) as server:
             for mix, path in POOL_MIXES.items():
-                for utilisation in (0.5, 0.75, 0.9):
-                    rate = capacity * utilisation
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity * utilization
                     results.append(
                         cell(
                             server,
@@ -1305,7 +1305,7 @@ def pool(logs: Path) -> list[dict[str, Any]]:
                             2,
                             visit=VISIT,
                             mix=mix,
-                            utilisation=utilisation,
+                            utilization=utilization,
                         )
                     )
 
@@ -1323,7 +1323,7 @@ def accept(logs: Path) -> list[dict[str, Any]]:
     """
 
     measured = json.loads((logs / "pool.json").read_text())
-    capacity = next(c["rps"] for c in measured if c["utilisation"] == 1.0)
+    capacity = next(c["rps"] for c in measured if c["utilization"] == 1.0)
     plain = {variant.key: variant for variant in variants(8)}
     gunicorn, uvicorn = plain["gunicorn"], plain["uvicorn"]
     tested = [gunicorn]
@@ -1349,8 +1349,8 @@ def accept(logs: Path) -> list[dict[str, Any]]:
     for variant in tested:
         with Running(variant, logs) as server:
             for mix, path in POOL_MIXES.items():
-                for utilisation in (0.5, 0.75, 0.9):
-                    rate = capacity * utilisation
+                for utilization in (0.5, 0.75, 0.9):
+                    rate = capacity * utilization
                     results.append(
                         cell(
                             server,
@@ -1361,7 +1361,7 @@ def accept(logs: Path) -> list[dict[str, Any]]:
                             2,
                             visit=VISIT,
                             mix=mix,
-                            utilisation=utilisation,
+                            utilization=utilization,
                         )
                     )
 
@@ -1398,7 +1398,7 @@ def rates_measured(logs: Path) -> dict[tuple[str, str], float]:
     rates: dict[tuple[str, str], float] = {}
 
     for result in measured:
-        if result["utilisation"] == 1.0:
+        if result["utilization"] == 1.0:
             key = (result["interface"], result["mix"])
             rates[key] = min(result["rps"], rates.get(key, float("inf")))
 
@@ -1485,7 +1485,7 @@ def idle(logs: Path) -> list[dict[str, Any]]:
                     visit=VISIT,
                     idle=held,
                     mix="uneven",
-                    utilisation=0.5,
+                    utilization=0.5,
                 )
                 results.append(result)
 
@@ -1713,7 +1713,7 @@ def streams_beside(
                 visit=VISIT,
                 part="load",
                 held=held,
-                utilisation=load,
+                utilization=load,
             )
         else:
             time.sleep(seconds)
@@ -1724,7 +1724,7 @@ def streams_beside(
                 "concurrency": server.variant.concurrency,
                 "part": "load",
                 "held": held,
-                "utilisation": 0.0,
+                "utilization": 0.0,
                 "valid": True,
             }
 
@@ -1740,7 +1740,7 @@ def streams_beside(
             result["lateness"] = streams.lateness(start, end)
             late = result["lateness"]
             print(
-                f"    {held} streams at {result['utilisation']:.0%}: {late.get('events')} events,"
+                f"    {held} streams at {result['utilization']:.0%}: {late.get('events')} events,"
                 f" p50 {late.get('p50_ms', 0):.1f} p99 {late.get('p99_ms', 0):.1f} ms;"
                 f" {streams.summary}",
                 flush=True,
@@ -1799,7 +1799,7 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
 
     if {"load", "limit"} & set(parts):
         with Running(tested[0], logs) as server:
-            found = cell(server, MIXES["uneven"], 32, 0, 10, 2, part="capacity", utilisation=1.0)
+            found = cell(server, MIXES["uneven"], 32, 0, 10, 2, part="capacity", utilization=1.0)
             capacity = found["rps"]
             results.append(found)
 
@@ -1878,7 +1878,7 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
         with Running(replace(base, concurrency=1000), logs) as server:
             for mix, path in paths.items():
                 found = cell(
-                    server, path, 1024, 0, 10, 2, part="concurrency", mix=mix, utilisation=1.0
+                    server, path, 1024, 0, 10, 2, part="concurrency", mix=mix, utilization=1.0
                 )
                 rates[mix] = found["rps"]
                 measured.append(found)
@@ -1899,7 +1899,7 @@ def mixed(logs: Path) -> list[dict[str, Any]]:
                                 2,
                                 part="concurrency",
                                 mix=mix,
-                                utilisation=load,
+                                utilization=load,
                             )
                         )
 

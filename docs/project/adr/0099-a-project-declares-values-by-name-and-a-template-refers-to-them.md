@@ -28,7 +28,7 @@ value once, and how does each way Muru runs change it? Sections 8.7.1,
 
 - Each environment changes a value where it already says where the
   project's places are, with the same precedence and the same refusal
-  of a name that is misspelt.
+  of a name that is misspelled.
 
 - A value an environment must supply is refused at start when it is
   not, with a message that says how to supply it.

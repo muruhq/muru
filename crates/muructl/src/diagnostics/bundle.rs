@@ -221,7 +221,7 @@ impl Target {
 }
 
 /// What `installation.json` holds: how Muru runs, where, and its
-/// releases, as the report summarises them and without its placeholders.
+/// releases, as the report summarizes them and without its placeholders.
 #[derive(Serialize)]
 struct Summary<'a> {
     muru: &'static str,

@@ -139,7 +139,7 @@ case "$action" in
         uv run pytest -m requires_root tests/integration
         ;;
     bench)
-        # The extension is built optimised, as a wheel is. With
+        # The extension is built optimized, as a wheel is. With
         # --baseline REV, that revision is built the same way beside this
         # one and measured as muru-baseline.
 
@@ -172,7 +172,7 @@ case "$action" in
     pages | free-threading)
         # The measurements behind the documentation's Performance, WSGI vs
         # ASGI and Free threading pages: Muru and the extension built
-        # optimised, uvicorn with the event loop and parser it is deployed
+        # optimized, uvicorn with the event loop and parser it is deployed
         # with.
         cargo build --release -p muructl
         command -v oha >/dev/null || cargo install oha --locked

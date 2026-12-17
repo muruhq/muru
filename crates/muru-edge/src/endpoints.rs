@@ -1,7 +1,7 @@
 //! Open WebSockets counted by endpoint, for the dashboard and the CLI.
 //!
 //! Paths often carry identifiers (`/ws/chat/8c1f2a…`), so counting by
-//! path would give one row per socket. A path is first normalised, with
+//! path would give one row per socket. A path is first normalized, with
 //! segments that look like identifiers (numbers, UUIDs, ULIDs, long hex
 //! or long tokens of letters and digits) named `{id}`, and the paths are
 //! then put in a tree of segments where a segment with more distinct
@@ -32,7 +32,7 @@ pub fn endpoints<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(String, u
         let mut node = &mut root;
 
         for segment in path.trim_start_matches('/').split('/') {
-            node = node.children.entry(normalise(segment)).or_default();
+            node = node.children.entry(normalize(segment)).or_default();
         }
 
         node.ends += 1;
@@ -162,7 +162,7 @@ impl Node {
 }
 
 /// A segment as counted: `{id}` when it looks like an identifier.
-fn normalise(segment: &str) -> String {
+fn normalize(segment: &str) -> String {
     let digits = segment.bytes().filter(u8::is_ascii_digit).count();
     let letters = segment.bytes().filter(u8::is_ascii_alphabetic).count();
     let token = segment
@@ -195,13 +195,13 @@ mod tests {
 
     #[test]
     fn identifiers_are_named() {
-        assert_eq!(normalise("42"), "{id}");
-        assert_eq!(normalise("8c1f2a3e-1b2c-4d5e-8f90-a1b2c3d4e5f6"), "{id}");
-        assert_eq!(normalise("01J9ZB4X7Q8R2S3T4V5W6X7Y8Z"), "{id}");
-        assert_eq!(normalise("deadbeefdeadbeef"), "{id}");
-        assert_eq!(normalise("chat"), "chat");
-        assert_eq!(normalise("v2"), "v2");
-        assert_eq!(normalise(""), "");
+        assert_eq!(normalize("42"), "{id}");
+        assert_eq!(normalize("8c1f2a3e-1b2c-4d5e-8f90-a1b2c3d4e5f6"), "{id}");
+        assert_eq!(normalize("01J9ZB4X7Q8R2S3T4V5W6X7Y8Z"), "{id}");
+        assert_eq!(normalize("deadbeefdeadbeef"), "{id}");
+        assert_eq!(normalize("chat"), "chat");
+        assert_eq!(normalize("v2"), "v2");
+        assert_eq!(normalize(""), "");
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub enum HostMessage {
     /// and each named group's. Acknowledged by version once the edge
     /// routes by them.
     Workers {
-        /// The announcement's number, which the acknowledgement names.
+        /// The announcement's number, which the acknowledgment names.
         version: u64,
         /// The default group's sockets.
         sockets: Vec<PathBuf>,
@@ -774,7 +774,7 @@ pub struct Announced {
 }
 
 /// The supervisor's side of a host's control connection: what the host
-/// sends arrives on the receiver, and acknowledgements go back.
+/// sends arrives on the receiver, and acknowledgments go back.
 pub struct HostControl {
     outgoing: mpsc::UnboundedSender<String>,
 }
@@ -935,7 +935,7 @@ const CONTROL_RETRY: Duration = Duration::from_secs(1);
 pub enum ControlEvent {
     /// A connection was made; `again` when it replaces one that ended.
     Attached {
-        /// The connection, for acknowledgements and requests.
+        /// The connection, for acknowledgments and requests.
         control: HostControl,
         /// Whether an earlier connection to this host ended.
         again: bool,
@@ -1199,7 +1199,7 @@ pub struct HostSpec {
     /// Section 4.9: the default mount's path hint roots, each absolute,
     /// beneath which its workers open a hinted file.
     pub sendfile_roots: Vec<String>,
-    /// A second header the default mount's workers honour as
+    /// A second header the default mount's workers honor as
     /// X-Muru-Sendfile.
     pub sendfile_header: Option<String>,
     /// The roots Muru provides that must be owned by a user, each with
@@ -1526,7 +1526,7 @@ pub struct HostMount {
     pub handoff: Option<muru_config::Handoff>,
     /// Section 4.9: the mount's path hint roots, each absolute.
     pub sendfile_roots: Vec<String>,
-    /// A second header the mount's workers honour as X-Muru-Sendfile.
+    /// A second header the mount's workers honor as X-Muru-Sendfile.
     pub sendfile_header: Option<String>,
 }
 

@@ -1,6 +1,6 @@
 """muructl serve as a plain process (section 13.9 of the specification).
 
-The behaviour a container sees, the settings in layers, the admin port's
+The behavior a container sees, the settings in layers, the admin port's
 probes and metrics, one output stream, the run directory and the runtime
 library found and never fetched, is tested here without a container
 runtime; running as a container's process 1 is in test_containers.py.
@@ -330,7 +330,7 @@ def test_serves_with_probes_and_metrics_on_the_admin_port(tmp_path: Path) -> Non
         assert "\nmuru_filesystem_size_bytes{" in metrics, metrics
 
         # A request holding one of the worker's four slots shows in the
-        # utilisation, sampled every second.
+        # utilization, sampled every second.
 
         sleeper = threading.Thread(target=serve.get, args=("/sleep?seconds=2.5",))
         sleeper.start()
@@ -338,7 +338,7 @@ def test_serves_with_probes_and_metrics_on_the_admin_port(tmp_path: Path) -> Non
         metrics = serve.admin("/metrics")[1]
         sleeper.join()
         line = next(
-            line for line in metrics.splitlines() if line.startswith("muru_capacity_utilisation{")
+            line for line in metrics.splitlines() if line.startswith("muru_capacity_utilization{")
         )
         assert 'group="default"' in line, line
         assert 0 < float(line.rsplit(" ", 1)[1]) <= 0.25, line
@@ -356,7 +356,7 @@ def test_sigterm_fails_readiness_and_keeps_accepting_for_the_delay(tmp_path: Pat
 
     try:
         assert serve.admin("/readyz") == (200, "ok\n")
-        signalled = time.monotonic()
+        signaled = time.monotonic()
         serve.process.send_signal(signal.SIGTERM)
 
         # Readiness fails at once, while the listener still serves, with
@@ -380,7 +380,7 @@ def test_sigterm_fails_readiness_and_keeps_accepting_for_the_delay(tmp_path: Pat
             connection.close()
 
         assert serve.process.wait(timeout=10) == 0
-        assert 2 <= time.monotonic() - signalled < 6
+        assert 2 <= time.monotonic() - signaled < 6
         assert (
             "stopping: readiness now fails; serving for the shutdown delay of 2s, "
             "then draining for up to 6s" in serve.output()
@@ -1453,8 +1453,8 @@ command = ['/bin/sleep', '600']
         # readiness fails while it is down, and muructl exits with 1.
 
         gone.touch()
-        signalled = run("service", "signal", "sidecar", "TERM")
-        assert signalled.returncode == 0, signalled.stderr
+        signaled = run("service", "signal", "sidecar", "TERM")
+        assert signaled.returncode == 0, signaled.stderr
         assert serve.process.wait(timeout=30) == 1
         serve.wait_for("the required service sidecar has failed")
         assert "service sidecar instance 0 is left failed" in serve.output()

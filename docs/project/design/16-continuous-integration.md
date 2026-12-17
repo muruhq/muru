@@ -5,7 +5,7 @@
 
 This page is part of the Muru design specification and describes intended
 design, for contributors. The user documentation is authoritative for released
-behaviour. See the [specification index](index.md) for status and how the
+behavior. See the [specification index](index.md) for status and how the
 specification is maintained.
 ```
 
@@ -18,8 +18,8 @@ GitHub Actions runs every check on pull requests and main, longer suites nightly
 | ci.yml | pull request, push to main | lint, Rust tests, Python tests, conformance, integration (no Docker), docs build, MSRV check |
 | containers.yml | pull request touching container code, nightly | Docker-based integration scenarios on Linux runners |
 | nightly.yml | schedule (daily), manual | full integration matrix, fault injection, fuzzing (time-boxed per target, crashes uploaded as artifacts and turned into issues), soak (weekly) |
-| bench.yml | manual, nightly on main, pull requests labelled bench | performance scenarios on a dedicated or fixed-size runner, results compared with main |
-| security.yml | pull request, weekly | cargo-deny (licences, advisories, bans), cargo-audit, pip-audit, dependency review, CodeQL for Rust and Python |
+| bench.yml | manual, nightly on main, pull requests labeled bench | performance scenarios on a dedicated or fixed-size runner, results compared with main |
+| security.yml | pull request, weekly | cargo-deny (licenses, advisories, bans), cargo-audit, pip-audit, dependency review, CodeQL for Rust and Python |
 | release.yml | tag `v*.*.*` | build, test and publish (section 17) |
 | docs.yml | pull request | Sphinx build with warnings as errors and link check (Read the Docs builds previews separately) |
 

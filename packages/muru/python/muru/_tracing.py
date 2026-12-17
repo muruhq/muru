@@ -208,7 +208,7 @@ def wrap_application(context: Any, target: Any, application: Any, interface: str
 
     wrapture = _wrapture()
 
-    # The request event is labelled with the entry point's spec, as the
+    # The request event is labeled with the entry point's spec, as the
     # project names it, rather than the application's type.
 
     if interface == "wsgi":

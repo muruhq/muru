@@ -14,7 +14,7 @@ the benchmarks and the upgrade story (specification section 5).
 
 ## Decision drivers
 
-- No HTTP re-serialisation between edge and application, which removes
+- No HTTP re-serialization between edge and application, which removes
   request smuggling and desync risks on this hop.
 
 - Bidirectional streaming with credit-based flow control, cancellation,
@@ -28,7 +28,7 @@ the benchmarks and the upgrade story (specification section 5).
 ## Considered options
 
 - HTTP/1.1 over a Unix socket: simple and universal, but no multiplexing, a
-  re-serialisation risk, and no typed control channel.
+  re-serialization risk, and no typed control channel.
 
 - A custom framed protocol: the smallest overhead, but flow control,
   cancellation, versioning and tooling would all be custom.

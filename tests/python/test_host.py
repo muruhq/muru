@@ -1850,7 +1850,7 @@ def test_a_replacement_nobody_acknowledges_takes_the_path_the_edge_has(
         assert replacement.terminate_at is not None
         assert reached(first, new) and reached(second, new)
 
-        # An acknowledgement that comes after all takes the second name
+        # An acknowledgment that comes after all takes the second name
         # away: the edge has the socket's own.
 
         acknowledge(instance, supervisor)
@@ -2069,7 +2069,7 @@ def test_a_factory_that_raises_in_a_worker_is_named() -> None:
     release.target = create
 
     with pytest.raises(host.FactoryFailed) as excinfo:
-        release.realise()
+        release.realize()
 
     assert host.start_failure(excinfo.value) == (
         "the factory shop.app:create failed: RuntimeError: no database",

@@ -86,7 +86,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     os.environ.setdefault("MURU_STATE_DIR", str(server.short_dir("muru-st-")))
     os.environ["TMPDIR"] = str(server.short_dir("muru-tmp-"))
 
-    # Issue 812: every instance the session starts is labelled, so what
+    # Issue 812: every instance the session starts is labeled, so what
     # it leaves behind is found by the label.
 
     os.environ.setdefault(instances.LABEL_VARIABLE, f"pytest-{os.getpid()}")
@@ -164,11 +164,11 @@ def nothing_left_running(request: pytest.FixtureRequest) -> Iterator[None]:
     """
 
     label = instances.label()
-    before = instances.labelled_ids(label)
+    before = instances.labeled_ids(label)
     known = {id(started) for started in [*daemons.STARTED, *server.STARTED]}
     yield
 
-    new = instances.labelled_ids(label) - before
+    new = instances.labeled_ids(label) - before
 
     for entry in new:
         instances.MADE_BY.setdefault(entry, request.node.nodeid)
@@ -191,7 +191,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     "failed" retention policy, the directories of skipped tests and the
     wider fixtures' directories of the test files that had no failure."""
 
-    # Whatever is still labelled for the session, detached instances
+    # Whatever is still labeled for the session, detached instances
     # left on purpose among them, is stopped and its entries removed.
 
     swept, entries = instances.sweep(instances.label())

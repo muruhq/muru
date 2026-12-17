@@ -800,7 +800,7 @@ class Release:
         """Import the hooks module and the entrypoint, in that order.
 
         A factory with factory_phase ``host`` is called here (section 6.8);
-        one with phase ``worker`` waits for `realise` in each worker. The
+        one with phase ``worker`` waits for `realize` in each worker. The
         instrumentation modules' before_import and after_import bracket
         each import (section 6.15), the factory call inside the
         entrypoint's; `mount` names the mount this is the entry point of.
@@ -880,7 +880,7 @@ class Release:
             process_model=process_model(self.threads, self.resolved),
         )
 
-    def realise(self) -> Any:
+    def realize(self) -> Any:
         """Return the application to serve, calling a per-worker factory now.
 
         An exception the factory raises is raised again as `FactoryFailed`,
@@ -949,7 +949,7 @@ class HeldPipe:
 class Mount:
     """A named mount (section 6.7): a path served by another entrypoint.
 
-    The mount's application is loaded and realised like the release's own,
+    The mount's application is loaded and realized like the release's own,
     without hooks of its own, and shares the worker's loop. It shares the
     worker's threads too, unless it has threads of its own: the threads
     it reserves and the most requests it runs at once. An ASGI mount may
@@ -1084,7 +1084,7 @@ def parse_sendfile(text: str) -> list[tuple[str, list[str], str | None, dict[str
     The argument is a JSON object by mount name, each with `roots`,
     absolute directories, `owned`, the roots Muru provides that must be
     owned by a user, by path with the uid, and `header`, a second header
-    honoured as X-Muru-Sendfile or null.
+    honored as X-Muru-Sendfile or null.
     """
 
     try:
@@ -2244,7 +2244,7 @@ class Host:
             # Section 6.8: a factory is called per worker, after post_fork,
             # and only then is the interface known for certain.
 
-            app = release.realise()
+            app = release.realize()
             context = replace(release.context, worker_id=within, group=group.name)
             set_context(context)
 
@@ -2254,7 +2254,7 @@ class Host:
                     f"serves {release.spec} as {interface_name(release.resolved)}"
                 )
 
-            # Section 6.7: each mount's application is realised like the
+            # Section 6.7: each mount's application is realized like the
             # release's own; section 6.6: one event loop per worker when
             # any of them is ASGI, started after the fork, with lifespan
             # startup for each ASGI application before the worker is ready.
@@ -2262,10 +2262,10 @@ class Host:
             # An ASGI mount's threads are those its handoffs to WSGI run on
             # (section 6.14), declared apart from its limits.
 
-            realised = [
+            realized = [
                 (
                     mount.name,
-                    mount.release.realise(),
+                    mount.release.realize(),
                     mount.release,
                     mount.threads
                     or (
@@ -2288,7 +2288,7 @@ class Host:
             app = instruments.wrap(
                 context, Target("entrypoint", "", release.spec), app, release.resolved or "wsgi"
             )
-            realised = [
+            realized = [
                 (
                     name,
                     instruments.wrap(
@@ -2300,10 +2300,10 @@ class Host:
                     mounted,
                     own,
                 )
-                for name, mounted_app, mounted, own in realised
+                for name, mounted_app, mounted, own in realized
             ]
 
-            for name, _, mounted, _ in realised:
+            for name, _, mounted, _ in realized:
                 if name not in known_mounts and mounted.resolved is not None:
                     log(
                         f"worker {self.worker_name(index)} serves mount {name}: {mounted.spec} as "
@@ -2316,7 +2316,7 @@ class Host:
 
             settled = {
                 name: mounted.resolved
-                for name, _, mounted, _ in realised
+                for name, _, mounted, _ in realized
                 if name not in known_mounts and mounted.resolved is not None
             }
 
@@ -2336,7 +2336,7 @@ class Host:
             handoffs = {mount.name: mount.handoff for mount in mounts}
             check_handoff("the release", self.handoff, release.resolved)
 
-            for name, _, mounted, _ in realised:
+            for name, _, mounted, _ in realized:
                 check_handoff(f"mount {name}", handoffs[name], mounted.resolved)
 
             any_asgi = (
@@ -2344,11 +2344,11 @@ class Host:
                 or self.handoff == "asgi"
                 or any(
                     mounted.resolved in ("asgi", "grpc") or handoffs[name] == "asgi"
-                    for name, _, mounted, _ in realised
+                    for name, _, mounted, _ in realized
                 )
             )
 
-            for name, _, mounted, own in realised:
+            for name, _, mounted, own in realized:
                 if own is not None and mounted.resolved == "asgi" and handoffs[name] != "wsgi":
                     raise ValueError(
                         f"mount {name}: an ASGI mount runs on the event loop and has threads "
@@ -2384,7 +2384,7 @@ class Host:
                 or any(
                     (mounted.resolved not in ("asgi", "grpc") and (own is None or own[0] < own[1]))
                     or (mounted.resolved == "asgi" and handoffs[name] == "wsgi" and own is None)
-                    for name, _, mounted, own in realised
+                    for name, _, mounted, own in realized
                 )
                 else 1
             )
@@ -2421,7 +2421,7 @@ class Host:
                 app = _grpc.Dispatcher(app, group.threads)
                 grpc_runner = _asgi.runner(app, loop, {})
 
-            for name, mounted_app, mounted, own in realised:
+            for name, mounted_app, mounted, own in realized:
                 if loop is not None and mounted.resolved == "grpc":
                     from muru import _grpc
 
@@ -2593,7 +2593,7 @@ class Host:
                     active,
                     loop.loop if loop is not None else None,
                     names,
-                    threads=shared_threads + sum(own[0] for _, _, _, own in realised if own),
+                    threads=shared_threads + sum(own[0] for _, _, _, own in realized if own),
                     concurrency=group.concurrency if loop is not None else 0,
                 ),
                 grpc_methods=grpc_methods,
@@ -3087,7 +3087,7 @@ class Host:
             self.relay.close()
 
     def read_supervisor(self) -> None:
-        """Read the supervisor's acknowledgements and requests."""
+        """Read the supervisor's acknowledgments and requests."""
 
         assert self.supervisor is not None
 

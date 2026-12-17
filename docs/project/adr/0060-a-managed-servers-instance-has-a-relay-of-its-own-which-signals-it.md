@@ -37,7 +37,7 @@ The relays:
 
 - One relay a release, the parent of every instance.
 
-How an instance is signalled:
+How an instance is signaled:
 
 - Directly by the daemon, by the pid and start time the relay recorded.
 
@@ -66,7 +66,7 @@ instance's process group SIGKILL. The relay is the instance's parent and
 does not reap it before it has recorded its end, so until then the pid,
 and the group under it, cannot have passed to another process; the
 daemon checks the relay itself by its pid and start time, as it checks
-any process it adopted. Signalling the instance directly would need the
+any process it adopted. Signaling the instance directly would need the
 same pid and start time check on every signal, and a pid can still be
 given out between the check and the signal. A relay that does not exit
 within 500 ms of SIGUSR2 is killed, and what is left of the instance is

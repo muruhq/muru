@@ -1563,10 +1563,10 @@ pub(crate) struct Return {
     pool: Arc<LinkPool>,
     worker: usize,
     state: Mutex<ReturnState>,
-    /// Signalled when the request direction should stop: the response has
+    /// Signaled when the request direction should stop: the response has
     /// ended, or failed.
     pub(crate) abort: Notify,
-    /// Signalled when the worker has sent CONTINUE: the application is
+    /// Signaled when the worker has sent CONTINUE: the application is
     /// reading the body, so a waiting client may be told to send it.
     proceed: Notify,
     proceeded: AtomicBool,
@@ -1910,7 +1910,7 @@ pub struct Context<'a> {
     /// The error pages and override in force (section 4.12).
     pub errors: errors::Chain,
     /// This hop is a sub-request the edge makes for itself: for an error
-    /// page (section 4.12) or an authorisation decision (section 4.16).
+    /// page (section 4.12) or an authorization decision (section 4.16).
     /// The value is the handler's budget, queueing included; its own
     /// errors are never replaced, and it is logged as a hop of the
     /// request it serves.
@@ -2769,7 +2769,7 @@ async fn handle_inner(
     }
 
     // Sections 4.12 and 4.16: an application asked for an error page or
-    // an authorisation decision gets the handler's budget out of what is
+    // an authorization decision gets the handler's budget out of what is
     // left of the deadline, queueing included.
 
     let (mut deadline, queue_timeout) = if let Some(budget) = context.handler {
@@ -3460,7 +3460,7 @@ async fn handle_inner(
     // response, opened the file beneath its mount's roots and says how
     // that went. An opened file's descriptors follow the head, and the
     // edge serves the file in place of the response's body, with
-    // static-file behaviour.
+    // static-file behavior.
 
     if upgrade.is_none()
         && let Some(hint) = head.path_hint.clone()
@@ -4141,7 +4141,7 @@ impl Failing<'_> {
         let description = if end.error.is_empty() {
             "The worker failed before producing a response.".to_owned()
         } else {
-            capitalise(&end.error)
+            capitalize(&end.error)
         };
 
         // Section 7.6: a request the worker's soft timeout interrupted
@@ -4243,7 +4243,7 @@ pub(crate) fn override_from(
 }
 
 /// Start a sentence with a capital letter and end it with a full stop.
-fn capitalise(sentence: &str) -> String {
+fn capitalize(sentence: &str) -> String {
     let mut out: String = sentence
         .chars()
         .take(1)

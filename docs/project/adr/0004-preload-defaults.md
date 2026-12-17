@@ -32,7 +32,7 @@ its memory copy-on-write, or each worker can import the application itself
 
 Chosen option: on in the daemon, off in development mode, overridable per
 release. The host stays single-threaded before fork, checks for threads
-started at import, honours os.register_at_fork, and follows the
+started at import, honors os.register_at_fork, and follows the
 gc.disable, gc.freeze, gc.enable sequence to keep pages shared.
 
 ### Consequences
@@ -45,7 +45,7 @@ gc.disable, gc.freeze, gc.enable sequence to keep pages shared.
 
 ## More information
 
-Specification sections 6.1, 6.2, 6.3, 13.1 and 14.3 (macOS behaviours).
+Specification sections 6.1, 6.2, 6.3, 13.1 and 14.3 (macOS behaviors).
 
 Superseded by [ADR 0019](0019-preload-auto-with-import-check.md), which
 replaces the fixed defaults with an automatic mode.
