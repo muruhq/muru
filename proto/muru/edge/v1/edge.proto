@@ -13,6 +13,8 @@ syntax = "proto3";
 
 package muru.edge.v1;
 
+import "muru/admin/v1/admin.proto";
+
 service EdgeControl {
   // Replace the routing snapshot. The edge connects to the workers before
   // it answers, and keeps the last good snapshot if that fails.
@@ -30,6 +32,10 @@ service EdgeControl {
   // The requests in flight now, queued or running: counted by worker
   // group, and listed (section 11.7).
   rpc GetRequests(RequestsRequest) returns (Requests);
+  // The requests as they finish, in batches, as the admin API's
+  // WatchRequests gives them out (section 11.12): the daemon passes the
+  // batches on as they are.
+  rpc WatchRequests(muru.admin.v1.WatchRequestsRequest) returns (stream muru.admin.v1.RequestBatch);
   // Stop accepting and exit once the requests in flight have finished.
   rpc Stop(StopRequest) returns (Stopped);
   // Close connections after their response for the delay while still

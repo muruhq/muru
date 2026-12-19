@@ -572,6 +572,13 @@ pub enum Command {
         /// Answered with the edge's report.
         done: oneshot::Sender<anyhow::Result<pb::Requests>>,
     },
+    /// Watch the requests as they finish on the edge (section 11.12).
+    WatchRequests {
+        /// What the watcher asked for, already checked.
+        request: muru_proto::admin::v1::WatchRequestsRequest,
+        /// Where the batches go, until it closes.
+        batches: mpsc::Sender<muru_proto::admin::v1::RequestBatch>,
+    },
     /// Create a release and apply the blue/green strategy.
     Deploy {
         /// The application.
@@ -9465,6 +9472,9 @@ impl Daemon {
             }
             Command::Requests { app, limit, done } => {
                 let _ = done.send(self.edge.requests(&app, limit).await);
+            }
+            Command::WatchRequests { request, batches } => {
+                self.edge.watch_requests(request, batches);
             }
             Command::Dashboard { done } => {
                 let _ = done.send(self.dashboard_data().await);
