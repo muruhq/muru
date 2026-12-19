@@ -17,7 +17,7 @@
 //! name, or show none.
 
 use jiff::civil::{Date, Weekday};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 /// How a theme's styles combine with the page's own stylesheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +172,7 @@ impl Rule {
     /// Whether the rule covers `now`, and if so how many days the match
     /// spans, which decides between occasions of one tier: the shorter
     /// span is the more specific.
-    fn matches(self, now: &Zoned) -> Option<i16> {
+    fn matches(self, now: &ZonedDateTime) -> Option<i16> {
         let today = now.date();
         let year = today.year();
 
@@ -221,7 +221,7 @@ impl Rule {
             }
             Rule::Instant(seconds) => {
                 let instant = Timestamp::from_second(seconds).ok()?;
-                let local = instant.to_zoned(now.time_zone().clone()).date();
+                let local = instant.to_zoned_datetime(now.time_zone().clone()).date();
                 (local == today).then_some(1)
             }
         }
@@ -457,7 +457,7 @@ pub static OCCASIONS: &[Occasion] = &[
 /// The occasion for a moment: of those enabled whose rule covers the
 /// local day and whose zones include the zone, the highest tier, then
 /// the shortest span, then the first in the table.
-pub fn select(now: &Zoned) -> Option<&'static Occasion> {
+pub fn select(now: &ZonedDateTime) -> Option<&'static Occasion> {
     let zone = now.time_zone().iana_name();
     let mut best: Option<(&Occasion, i16)> = None;
 
@@ -526,7 +526,7 @@ impl Setting {
     /// The occasion to show now, if any.
     pub fn theme(self) -> Option<&'static Occasion> {
         match self {
-            Setting::Calendar => select(&Zoned::now()),
+            Setting::Calendar => select(&ZonedDateTime::now()),
             Setting::Off => None,
             Setting::Forced(id) => named(id),
         }
@@ -538,7 +538,7 @@ mod tests {
     use super::*;
     use jiff::civil::date;
 
-    fn at(year: i16, month: i8, day: i8, zone: &str) -> Zoned {
+    fn at(year: i16, month: i8, day: i8, zone: &str) -> ZonedDateTime {
         date(year, month, day)
             .at(12, 0, 0, 0)
             .in_tz(zone)

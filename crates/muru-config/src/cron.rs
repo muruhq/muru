@@ -77,7 +77,7 @@ impl Cron {
     /// takes the later or earlier instant, as Temporal's compatible rule
     /// does.
     pub fn next(&self, after: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
-        let local = after.to_zoned(zone.clone()).datetime();
+        let local = after.to_zoned_datetime(zone.clone()).datetime();
         let floor = local.with().second(0).subsec_nanosecond(0).build().ok()?;
         let mut date = local.date();
 
@@ -109,7 +109,7 @@ impl Cron {
     /// The last occurrence at or before `at`, if there is one within
     /// eight years.
     pub fn previous(&self, at: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
-        let local = at.to_zoned(zone.clone()).datetime();
+        let local = at.to_zoned_datetime(zone.clone()).datetime();
         let mut date = local.date();
 
         for _ in 0..SEARCH_DAYS {
@@ -160,7 +160,7 @@ fn bit(set: u64, value: u32) -> bool {
 
 fn instant(civil: DateTime, zone: &TimeZone) -> Option<Timestamp> {
     civil
-        .to_zoned(zone.clone())
+        .to_zoned_datetime(zone.clone())
         .ok()
         .map(|zoned| zoned.timestamp())
 }
