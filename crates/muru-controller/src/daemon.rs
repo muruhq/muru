@@ -1213,6 +1213,9 @@ pub struct Handle {
     /// The runs the daemon keeps, and the detached ones it watches (issue
     /// 688).
     pub runs: crate::runs::Runs,
+    /// The history the reconciler records every second (section 10.7),
+    /// which the dashboard's charts draw and the API gives out.
+    pub history: Arc<muru_dashboard::History>,
 }
 
 /// Section 13.10: the daemon's processes as ListProcesses answers, which
@@ -3189,6 +3192,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         locations.run.path.join(COMMANDS_DIR),
         settings.keep_command_runs,
     );
+    let history = Arc::new(muru_dashboard::History::new());
     let handle = Handle {
         store: Arc::clone(&store),
         events: events.clone(),
@@ -3196,6 +3200,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         info: Arc::clone(&info),
         underway: underway.clone(),
         runs: runs.clone(),
+        history: Arc::clone(&history),
     };
 
     // Issue 1258: the file systems are checked against the warning
@@ -3230,8 +3235,6 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // The dashboard and gateway (section 10.7), on an internal address,
     // with the history the reconciler records every second for its
     // charts.
-
-    let history = Arc::new(muru_dashboard::History::new());
 
     let pages = match dashboard {
         Some(address) => {

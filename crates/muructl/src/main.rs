@@ -6973,6 +6973,8 @@ async fn run_with(
         let _ = run_processes.diagnosing.set(Arc::clone(diagnosing));
     }
 
+    let history = Arc::new(muru_dashboard::History::new());
+
     {
         let processes = Arc::clone(&run_processes);
         let pools = edge.pools();
@@ -6983,8 +6985,10 @@ async fn run_with(
         let host_link = Arc::clone(&host_link);
         let run_events = Arc::clone(&run_events);
         let subject = format!("{label}@r1");
+        let history = Arc::clone(&history);
 
         tokio::spawn(async move {
+            let mut sampler = muru_dashboard::Sampler::default();
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
 
             loop {
@@ -6993,6 +6997,23 @@ async fn run_with(
                 let samples =
                     muru_edge::metrics::edge_samples(access_log.metrics(), &routing, &connections);
                 processes.observe(&samples);
+
+                // Section 10.7: a point of history a second, from the
+                // same samples with the workers' CPU counted in the
+                // utilization, whether or not a dashboard draws it
+                // (issue 560).
+
+                let mut counted = samples.clone();
+                processes.count_cores(&mut counted);
+                let workers = routing.default_pool().workers().len() as u64;
+                let reading = muru_controller::dashboard::reading(&counted, workers);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs());
+
+                if let Some(point) = sampler.observe(now, reading) {
+                    history.record(point);
+                }
 
                 // Section 13.9: the groups' policies, from the same
                 // samples, with no scale-out while the guard acts.
@@ -7070,6 +7091,7 @@ async fn run_with(
                 processes: Arc::clone(&run_processes),
                 recorder: recorder.clone(),
                 tunnel: tunnel_view.clone(),
+                history: Arc::clone(&history),
             },
         )
         .await
@@ -7210,6 +7232,7 @@ async fn run_with(
             settings: Arc::clone(&settings),
             processes: Arc::clone(&run_processes),
             recorder: recorder.clone(),
+            history: Arc::clone(&history),
             imports: Arc::clone(&import_reports),
             services: Arc::clone(&services),
             places: resolved.places.clone(),

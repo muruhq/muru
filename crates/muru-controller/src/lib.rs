@@ -30,6 +30,7 @@ pub mod events;
 pub mod fdpass;
 pub mod filesystems;
 pub mod guard;
+pub mod history;
 pub mod host;
 pub mod instance;
 pub mod instance_memory;

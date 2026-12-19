@@ -2983,6 +2983,25 @@ impl Admin for Service {
         Ok(Response::new(pb::MetricsText { text }))
     }
 
+    async fn get_history(
+        &self,
+        request: Request<pb::GetHistoryRequest>,
+    ) -> Result<Response<pb::History>, Status> {
+        crate::history::answer(&self.handle.history, &request.into_inner()).map(Response::new)
+    }
+
+    type WatchHistoryStream = crate::history::PointStream;
+
+    async fn watch_history(
+        &self,
+        request: Request<pb::WatchHistoryRequest>,
+    ) -> Result<Response<Self::WatchHistoryStream>, Status> {
+        Ok(Response::new(crate::history::watch(
+            Arc::clone(&self.handle.history),
+            &request.into_inner(),
+        )))
+    }
+
     async fn list_web_sockets(
         &self,
         request: Request<pb::ListWebSocketsRequest>,

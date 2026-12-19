@@ -324,6 +324,9 @@ pub struct RunState {
     /// The request records a development run keeps (section 11.7); none
     /// under `--public` and `muructl serve`.
     pub recorder: Option<Arc<muru_edge::recorder::Recorder>>,
+    /// The history the run records every second (section 10.7), with
+    /// or without a dashboard to draw it.
+    pub history: Arc<muru_dashboard::History>,
     /// The import reports of the last few loads (section 6.18).
     pub imports: Arc<ImportReports>,
     /// The project's services, which the run supervises (section 9.17).
@@ -529,14 +532,18 @@ impl RunProcesses {
         connections: &muru_edge::ConnectionCounts,
     ) -> Vec<muru_edge::metrics::Sample> {
         let mut samples = edge_samples(access_log.metrics(), routing, connections);
+        self.count_cores(&mut samples);
+        samples
+    }
 
+    /// Count the CPU the workers use in the groups' utilization among
+    /// the edge's samples.
+    pub fn count_cores(&self, samples: &mut [muru_edge::metrics::Sample]) {
         if let Some(groups) = self.diagnosing.get() {
             let groups = groups.lock().expect("scaling poisoned");
             let ((app, release), scalers) = groups.scaled();
-            muru_controller::samples::count_cores(&mut samples, app, release, scalers);
+            muru_controller::samples::count_cores(samples, app, release, scalers);
         }
-
-        samples
     }
 
     /// What the workers last reported.
@@ -2363,6 +2370,26 @@ impl Admin for Service {
             )
             .await,
         }))
+    }
+
+    async fn get_history(
+        &self,
+        request: Request<pb::GetHistoryRequest>,
+    ) -> Result<Response<pb::History>, Status> {
+        muru_controller::history::answer(&self.state.history, &request.into_inner())
+            .map(Response::new)
+    }
+
+    type WatchHistoryStream = muru_controller::history::PointStream;
+
+    async fn watch_history(
+        &self,
+        request: Request<pb::WatchHistoryRequest>,
+    ) -> Result<Response<Self::WatchHistoryStream>, Status> {
+        Ok(Response::new(muru_controller::history::watch(
+            Arc::clone(&self.state.history),
+            &request.into_inner(),
+        )))
     }
 
     async fn list_web_sockets(
