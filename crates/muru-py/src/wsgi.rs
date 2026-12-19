@@ -1157,6 +1157,13 @@ pub fn run(
         timing.picked_up(pickup.ready_mono_ns, pickup.waited);
     }
 
+    // Issue 1408: the application thread the request runs on, for its
+    // access record.
+
+    if let (Some(timing), Some(thread)) = (&started.timing, crate::pool::thread_index()) {
+        timing.ran_on(thread);
+    }
+
     if let Some(trace) = &started.trace {
         trace.thread(
             std::thread::current()

@@ -5618,7 +5618,7 @@ pub fn parse_moment(text: &str, timezone: Option<&str>) -> Result<i64, String> {
         .parse()
         .map_err(|_| format!("{text:?} is not a date and time such as 2026-11-02T09:00"))?;
     let zoned = civil
-        .to_zoned(zone)
+        .to_zoned_datetime(zone)
         .map_err(|error| format!("{text:?}: {error}"))?;
     Ok(zoned.timestamp().as_millisecond())
 }

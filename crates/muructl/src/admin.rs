@@ -13643,8 +13643,16 @@ pub async fn command_logs(args: CommandLogsArgs) -> anyhow::Result<()> {
     while let Some(line) = lines.next().await {
         let line = line.map_err(explain)?;
 
+        if line.skipped_bytes > 0 {
+            eprintln!(
+                "{}",
+                muru_controller::logs::skipped_notice(line.skipped_bytes)
+            );
+            continue;
+        }
+
         if args.json {
-            println!("{}", serde_json::to_string(&line)?);
+            println!("{}", log_line_json(&line));
             continue;
         }
 
@@ -14540,6 +14548,24 @@ impl LogsListArgs {
     }
 }
 
+/// A log line as `--json` prints it: its application, release and
+/// text, in that order.
+fn log_line_json(line: &pb::LogLine) -> String {
+    #[derive(serde::Serialize)]
+    struct Shown<'a> {
+        app: &'a str,
+        release: &'a str,
+        line: &'a str,
+    }
+
+    serde_json::to_string(&Shown {
+        app: &line.app,
+        release: &line.release,
+        line: &line.line,
+    })
+    .unwrap_or_default()
+}
+
 /// The lines `muructl logs` prints, from the daemon or from a file.
 type LogLines = std::pin::Pin<Box<dyn tokio_stream::Stream<Item = anyhow::Result<pb::LogLine>>>>;
 
@@ -14561,6 +14587,18 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
     while let Some(line) = lines.next().await {
         let line = line?;
 
+        // Issue 1413: a follower that fell behind what was written was
+        // moved to the file's last lines, which is said beside the
+        // lines and not among them.
+
+        if line.skipped_bytes > 0 {
+            eprintln!(
+                "{}",
+                muru_controller::logs::skipped_notice(line.skipped_bytes)
+            );
+            continue;
+        }
+
         if let Some(names) = &named {
             let of_host = serde_json::from_str::<serde_json::Value>(&line.line)
                 .ok()
@@ -14577,7 +14615,7 @@ pub async fn logs(args: LogsArgs) -> anyhow::Result<()> {
 
         match (args.access, args.json) {
             (true, false) => println!("{}", format_access_line(&line.line, !args.no_timestamps)),
-            (false, true) => println!("{}", serde_json::to_string(&line)?),
+            (false, true) => println!("{}", log_line_json(&line)),
             (true, true) => println!("{}", line.line),
             (false, false) if args.no_timestamps => {
                 println!("{}", muru_common::log::split_time(&line.line).1);
@@ -14770,13 +14808,7 @@ fn file_log_lines(
     }
 
     let lines = muru_controller::logs::tail(path, args.lines as usize, args.follow);
-    let stream = lines.map(move |line| {
-        Ok(pb::LogLine {
-            app: app.clone(),
-            release: release.clone(),
-            line,
-        })
-    });
+    let stream = lines.map(move |line| Ok(line.into_message(&app, &release)));
 
     Ok((Box::pin(stream), named))
 }
@@ -14814,12 +14846,7 @@ async fn own_log_lines(args: &LogsArgs) -> anyhow::Result<LogLines> {
 
             let lines = muru_controller::logs::tail(path, args.lines as usize, args.follow);
 
-            Ok(Box::pin(lines.map(|line| {
-                Ok(pb::LogLine {
-                    line,
-                    ..pb::LogLine::default()
-                })
-            })))
+            Ok(Box::pin(lines.map(|line| Ok(line.into_message("", "")))))
         }
     }
 }

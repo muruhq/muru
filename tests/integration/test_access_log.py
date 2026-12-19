@@ -269,6 +269,28 @@ def test_a_json_line_says_where_the_requests_time_went(tmp_path: Path) -> None:
             assert slept["gil_wait_ms"] >= slept["gil_ms"], slept
         else:
             assert slept["gil_wait_ms"] is None and slept["gil_waits"] is None, slept
+
+        # Issue 1408: the worker's application thread that ran the
+        # request, by its index. Two requests at once are on the
+        # worker's two threads.
+
+        assert slept["thread"] in (0, 1), slept
+        together = [
+            threading.Thread(target=lambda: server.get("/sleep?seconds=0.3")) for _ in range(2)
+        ]
+
+        for thread in together:
+            thread.start()
+
+        for thread in together:
+            thread.join()
+
+        while len(log.read_text().splitlines()) < 4:
+            assert time.monotonic() < deadline, log.read_text()
+            time.sleep(0.05)
+
+        last = [json.loads(line) for line in log.read_text().splitlines()[2:]]
+        assert sorted(record["thread"] for record in last) == [0, 1], last
     finally:
         server.stop()
 
@@ -341,6 +363,11 @@ def test_a_request_that_waited_for_the_event_loop_says_so(tmp_path: Path) -> Non
         record = records[waited.header("x-request-id")]
         assert record["loop_ms"] >= 50, record
         assert record["loop_held_ms"] >= record["loop_ms"], record
+
+        # Issue 1408: it ran on the event loop, and on no application
+        # thread.
+
+        assert record["thread"] is None, record
     finally:
         server.stop()
 

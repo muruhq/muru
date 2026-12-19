@@ -945,6 +945,7 @@ pub(crate) mod tests {
             bytes: 1234,
             received: 0,
             worker: Some(0),
+            thread: None,
             retried: false,
             queue: Duration::from_micros(200),
             application: Duration::from_micros(17_900),

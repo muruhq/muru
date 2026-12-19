@@ -990,14 +990,27 @@ impl<W: Write> Bundle<'_, W> {
             }
         }
 
-        // The charts' history is the dashboard's own, which the daemon's
-        // gives only to a session.
+        // The history of the window (issue 560): its seconds when the
+        // window is within the hour kept at one second, else its
+        // minutes.
 
-        self.archive.missing(
-            &format!("{figures}/history.json"),
-            "the history the dashboard's charts draw is kept in memory, and the admin socket \
-             does not offer it",
-        );
+        let path = format!("{figures}/history.json");
+
+        if self.asks(&path) {
+            let hour = self.window.until_unix_ms - self.window.since_unix_ms <= 3_600_000;
+            let request = pb::GetHistoryRequest {
+                range: if hour { "1h" } else { "24h" }.to_owned(),
+                after_unix_s: self.window.since_unix_ms.saturating_sub(1) / 1000,
+            };
+
+            let asked = match &mut self.installation.live {
+                Some(live) => within(live.client.get_history(request)).await,
+                None => Err(NOTHING_RUNS.to_owned()),
+            };
+
+            self.put(&path, asked)?;
+        }
+
         Ok(())
     }
 

@@ -2250,6 +2250,7 @@ impl Recording {
             bytes: 0,
             received: 0,
             worker: None,
+            thread: None,
             retried: false,
             queue: Duration::ZERO,
             application: Duration::ZERO,
@@ -3381,6 +3382,7 @@ async fn handle_inner(
         // request went, and when it was produced.
 
         recording.record.phases.take_worker(&head, received_mono_ns);
+        recording.record.thread = head.thread;
         recording.head_arrived(
             dispatched.elapsed(),
             Duration::from_secs_f64(head.imports_ms.max(0.0) / 1000.0),

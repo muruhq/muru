@@ -180,6 +180,17 @@ service Admin {
   // Metrics: the node's Prometheus text exposition.
   rpc GetMetrics(GetMetricsRequest) returns (MetricsText);
 
+  // The history of the last hour, a point for each second, or of the
+  // last day, a point for each minute: request rates, times and the
+  // like, as the dashboard's charts draw them. A daemon, a development
+  // run and muructl serve each record it from when they start, and it
+  // is kept in memory only.
+  rpc GetHistory(GetHistoryRequest) returns (History);
+
+  // Each new point of the history as it is recorded, one a second,
+  // after any that are kept and were asked for.
+  rpc WatchHistory(WatchHistoryRequest) returns (stream HistoryPoint);
+
   // The WebSockets open now, counted by endpoint and listed.
   rpc ListWebSockets(ListWebSocketsRequest) returns (WebSocketList);
 
@@ -2156,6 +2167,7 @@ message LogLine {
   string app = 1;
   string release = 2;
   string line = 3;
+  uint64 skipped_bytes = 4;         // not 0 on a message that carries no line: a follower of a file fell behind what was written, and this many bytes of the file were passed over to bring it to the file's last lines
 }
 
 message RunCommandRequest {
@@ -2545,6 +2557,63 @@ message GetMetricsRequest {}
 
 message MetricsText {
   string text = 1;                  // the Prometheus text exposition
+}
+
+message GetHistoryRequest {
+  string range = 1;                 // 1h for the last hour at one second, 24h for the last day at one minute; 1h when empty
+  uint64 after_unix_s = 2;          // only the points later than this second; 0 for every point kept
+}
+
+message History {
+  string range = 1;                 // 1h or 24h, as asked for
+  uint32 step_s = 2;                // seconds between points: 1 or 60
+  repeated HistoryPoint points = 3; // the oldest first; a second or a minute in which nothing was recorded has no point
+}
+
+message WatchHistoryRequest {
+  uint64 after_unix_s = 1;          // the points of the last hour later than this second are sent first, the oldest first; 0 for new points only
+}
+
+// One second of the history, or one minute of it. Rates and means are
+// over the point's period, and the counts are as they stood at its end.
+// In a point for a minute the rates, the utilization and the edge's CPU
+// are the means of its seconds, the means per request weigh each second
+// by its requests, the percentiles are the highest of its seconds, and
+// the counts are the last second's.
+message HistoryPoint {
+  uint64 unix_s = 1;                // the second the point was recorded, or the first second of its minute, Unix time
+  double requests_per_second = 2;   // requests completed
+  double errors_per_second = 3;     // responses with a 5xx status
+  double p50_ms = 4;                // median total time of the requests completed
+  double p95_ms = 5;                // 95th percentile of their total time
+  uint64 in_flight = 6;             // requests not yet answered
+  uint64 workers = 7;               // workers listening
+  uint64 websockets = 8;            // WebSockets open
+  double mean_ms = 9;               // mean total time of the requests completed
+  HistoryPhases phases = 10;        // where that mean went
+  double gil_wait_p95_ms = 11;      // 95th percentile of the requests' waits for the GIL, where their worker measures one
+  double loop_wait_p95_ms = 12;     // 95th percentile of their waits for an event loop, over their whole length
+  double gc_pause_p95_ms = 13;      // 95th percentile of the garbage collection time while a request was in flight
+  double utilization = 14;          // the busiest group's share of its slots in use, 0 to 1
+  double edge_loop_lag_p95_ms = 15; // 95th percentile of how late the edge's heartbeat woke
+  double edge_cpu = 16;             // CPU time of the process the edge runs in per second, as a share of one core
+}
+
+// The mean time in each phase per request completed, milliseconds, in
+// the order a request goes through them. A phase only some requests go
+// through is averaged over all of them, so the phases add up to about
+// the mean total.
+message HistoryPhases {
+  double edge_ms = 1;
+  double queue_ms = 2;              // waiting for a worker, any connect included
+  double transit_ms = 3;
+  double pickup_ms = 4;
+  double gil_ms = 5;
+  double prepare_ms = 6;
+  double loop_ms = 7;
+  double handler_ms = 8;
+  double return_ms = 9;
+  double body_ms = 10;
 }
 
 message ReloadConfigRequest {}

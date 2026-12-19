@@ -838,6 +838,7 @@ Everything is under one directory named as the file is.
 | `live/processes.json` | The processes as `muructl status --processes --json` gives them, narrowed to the target's application when the bundle has one |
 | `figures/metrics.txt` | The [metrics](metrics.md) as a scrape reads them, the garbage collection figures among them |
 | `figures/scaling/APP@RELEASE.json` | Each worker group's scaling, as [`muructl scale status --json`](scaling.md) gives it |
+| `figures/history.json` | The history the dashboard's charts draw, for the window: `range`, `step_s` and `points`, each point the figures of one second when the window is an hour or less (`range` is `1h`) and of one minute when it is longer (`24h`). A point has `unix_s`, `requests_per_second`, `errors_per_second`, `p50_ms`, `p95_ms`, `mean_ms`, `in_flight`, `workers`, `websockets`, `phases` (the mean time per request in each phase, `edge_ms` to `body_ms`), `gil_wait_p95_ms`, `loop_wait_p95_ms`, `gc_pause_p95_ms`, `utilization`, `edge_loop_lag_p95_ms` and `edge_cpu`. The history is kept in memory from when the daemon, the run or `muructl serve` started |
 | `host/host.json` | The machine: the kernel, the CPUs, the load averages, the memory and how much is available, the limit on open files, the room on the file system of each of Muru's directories, and on Linux the limits of the daemon's and the edge's processes and of the container's cgroup |
 | `host/APP@RELEASE/packages.txt` | The distributions installed in the release's environment, each with its version |
 | `host/APP@RELEASE/uv.lock` and the like | The lock files of the release's source that are there: `uv.lock`, `pylock.toml`, `requirements.txt`, `poetry.lock`, `pdm.lock` and `Pipfile.lock` |
@@ -852,8 +853,7 @@ and the events and logs of the node stay.
 The `live/` parts are of each release that has workers. One sample of
 the stacks cannot tell a thread that is stuck from one that is busy, so
 they are taken three times: a thread at the same place in all three is
-waiting there. The history the dashboard's charts draw is not in a
-bundle, and the manifest lists it as not collected.
+waiting there.
 
 An event in `failures/events.jsonl` carries in its sentence what was
 [captured](#automatic-captures) when it happened: where a request was

@@ -1605,9 +1605,10 @@ impl Pool {
 
         for index in 0..threads {
             let receiver = Arc::clone(&receiver);
+            let number = THREADS_STARTED.fetch_add(1, Ordering::Relaxed);
             let handle = std::thread::Builder::new()
                 .name(format!("{name}-{index}"))
-                .spawn(move || thread_main(receiver))?;
+                .spawn(move || thread_main(receiver, number))?;
             handles.push(handle);
         }
 
@@ -1655,7 +1656,8 @@ impl Pool {
 /// One application thread: attach once, then run jobs until the pool
 /// closes, inside `muru._pool.serve_jobs`, so the thread always has a
 /// Python frame that a reader from outside can start from (section 11.7).
-fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>) {
+fn thread_main(receiver: Arc<Mutex<mpsc::Receiver<Job>>>, number: u32) {
+    THREAD.with(|thread| thread.set(Some(number)));
     let name = std::thread::current().name().map(str::to_owned);
 
     if let Some(name) = &name {
@@ -1704,6 +1706,24 @@ thread_local! {
     /// waited for the GIL, for the job's timing (section 5.3) and its
     /// record (section 11.7).
     static PICKUP: Cell<Option<Pickup>> = const { Cell::new(None) };
+}
+
+/// The application threads the worker has started, in all its pools:
+/// each takes the count as its index, so the indexes run from 0 in the
+/// order the threads were started and stay as they are for the life of
+/// the worker, whose pools are of a fixed size.
+static THREADS_STARTED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// This application thread's index among the worker's; none on any
+    /// other thread.
+    static THREAD: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// The calling thread's index among the worker's application threads
+/// (issue 1408); none when it is not one of them.
+pub(crate) fn thread_index() -> Option<u32> {
+    THREAD.with(Cell::get)
 }
 
 /// When the calling application thread took its job, and its wait for

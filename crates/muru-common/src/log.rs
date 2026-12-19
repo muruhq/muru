@@ -256,7 +256,7 @@ pub fn full(time: SystemTime) -> String {
         return "1970-01-01T00:00:00.000Z".to_owned();
     };
     timestamp
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
@@ -271,7 +271,7 @@ pub fn clock(time: SystemTime) -> String {
     };
     let zone = LOCAL.get_or_init(TimeZone::system).clone();
     timestamp
-        .to_zoned(zone)
+        .to_zoned_datetime(zone)
         .strftime("%H:%M:%S%.3f")
         .to_string()
 }
@@ -302,7 +302,7 @@ pub fn split_time(line: &str) -> (Option<&str>, &str) {
 
 /// The time a full-form stamp names, as `split_time` gives it.
 pub fn parse_full(stamp: &str) -> Option<SystemTime> {
-    stamp.parse::<Timestamp>().ok().map(SystemTime::from)
+    SystemTime::try_from(stamp.parse::<Timestamp>().ok()?).ok()
 }
 
 /// Write one line to `stream`: the full time when the stream is stamped,

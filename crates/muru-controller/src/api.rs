@@ -2046,13 +2046,8 @@ impl Admin for Service {
         }
 
         let lines = crate::logs::tail(path, request.lines as usize, request.follow);
-        let stream = tokio_stream::StreamExt::map(lines, move |line| {
-            Ok(pb::LogLine {
-                app: app.clone(),
-                release: release.clone(),
-                line,
-            })
-        });
+        let stream =
+            tokio_stream::StreamExt::map(lines, move |line| Ok(line.into_message(&app, &release)));
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -2277,11 +2272,7 @@ impl Admin for Service {
                             return;
                         };
 
-                        let message = pb::LogLine {
-                            app: app.clone(),
-                            release: release.clone(),
-                            line,
-                        };
+                        let message = line.into_message(&app, &release);
 
                         if sender.send(Ok(message)).await.is_err() {
                             return;
@@ -2981,6 +2972,25 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable(STOPPING))?;
         let text = done_rx.await.map_err(|_| Status::unavailable(STOPPING))?;
         Ok(Response::new(pb::MetricsText { text }))
+    }
+
+    async fn get_history(
+        &self,
+        request: Request<pb::GetHistoryRequest>,
+    ) -> Result<Response<pb::History>, Status> {
+        crate::history::answer(&self.handle.history, &request.into_inner()).map(Response::new)
+    }
+
+    type WatchHistoryStream = crate::history::PointStream;
+
+    async fn watch_history(
+        &self,
+        request: Request<pb::WatchHistoryRequest>,
+    ) -> Result<Response<Self::WatchHistoryStream>, Status> {
+        Ok(Response::new(crate::history::watch(
+            Arc::clone(&self.handle.history),
+            &request.into_inner(),
+        )))
     }
 
     async fn list_web_sockets(

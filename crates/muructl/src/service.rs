@@ -863,7 +863,17 @@ pub async fn logs(
         .into_inner();
 
     while let Some(line) = stream.next().await {
-        let line = line.map_err(explain)?.line;
+        let line = line.map_err(explain)?;
+
+        if line.skipped_bytes > 0 {
+            eprintln!(
+                "{}",
+                muru_controller::logs::skipped_notice(line.skipped_bytes)
+            );
+            continue;
+        }
+
+        let line = line.line;
 
         if json {
             println!("{}", serde_json::json!({ "service": name, "line": line }));

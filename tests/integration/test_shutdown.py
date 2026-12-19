@@ -320,7 +320,15 @@ def test_a_bad_shutdown_table_is_refused_at_start(tmp_path: Path) -> None:
     config.write_text("[[listener]]\naddress = '127.0.0.1:0'\n\n[shutdown]\non_sigterm = 'drain'\n")
     muructl = Path(__file__).resolve().parents[2] / "target" / "debug" / "muructl"
     completed = subprocess.run(
-        [str(muructl), "daemon", "run", "--config", str(config), "--run-dir", "/tmp/x"],
+        [
+            str(muructl),
+            "daemon",
+            "run",
+            "--config",
+            str(config),
+            "--run-dir",
+            str(tmp_path / "run"),
+        ],
         capture_output=True,
         text=True,
         check=False,

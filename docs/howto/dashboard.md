@@ -326,6 +326,13 @@ daemon asks its edge for them), so rates are exact and the percentiles
 come from the request histogram; a day's points fold each minute's
 seconds into mean rates and the worst percentiles.
 
+The history is recorded whether or not a dashboard is served, by the
+daemon, by a development run and by `muructl serve`, and the
+[admin API](admin-api-client.md) gives it out with each value under its
+name: `GetHistory` answers with the points of a range, all of them or
+those after a given second, and `WatchHistory` streams each new point as
+it is recorded.
+
 ### The points of the history
 
 A point of `/v1/history` is an array of 25 values, read by position:
