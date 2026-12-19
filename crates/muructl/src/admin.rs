@@ -4668,6 +4668,36 @@ pub struct RequestsArgs {
     #[arg(long, default_value = "100", value_name = "COUNT")]
     pub limit: u32,
 
+    /// Print each request as it finishes, until interrupted, instead
+    /// of those in flight.
+    #[arg(long, conflicts_with = "list")]
+    pub follow: bool,
+
+    /// With --follow, only the requests of this release.
+    #[arg(long, requires = "follow", value_name = "RELEASE")]
+    pub release: Option<String>,
+
+    /// With --follow, only the requests of this worker group.
+    #[arg(long, requires = "follow", value_name = "GROUP")]
+    pub group: Option<String>,
+
+    /// With --follow, only the requests of this virtual host.
+    #[arg(long, requires = "follow", value_name = "NAME")]
+    pub virtual_host: Option<String>,
+
+    /// With --follow, print one request of every this many.
+    #[arg(long, requires = "follow", value_name = "COUNT")]
+    pub one_in: Option<u32>,
+
+    /// With --follow, print about this many requests a second at most.
+    #[arg(long, requires = "follow", value_name = "COUNT")]
+    pub max_per_second: Option<u32>,
+
+    /// With --follow, what to print of a query string, on top of what
+    /// the access log's setting keeps: mask or drop.
+    #[arg(long, requires = "follow", value_name = "MODE")]
+    pub query: Option<String>,
+
     #[command(flatten)]
     pub socket: SocketArgs,
 
@@ -4675,10 +4705,87 @@ pub struct RequestsArgs {
     pub output: JsonArgs,
 }
 
+/// A finished request as `muructl requests --follow` prints it.
+fn finished_line(request: &pb::FinishedRequest) -> String {
+    let (date, hours, minutes, seconds, millis) = muru_edge::access::civil(
+        std::time::UNIX_EPOCH + Duration::from_millis(request.started_unix_ms),
+    );
+
+    let release = if request.app.is_empty() {
+        "-".to_owned()
+    } else {
+        format!("{}@{}", request.app, request.release)
+    };
+
+    let mut line = format!(
+        "{date}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z {} {} {} {:.1}ms {release}",
+        request.status, request.method, request.target, request.total_ms,
+    );
+
+    if let Some(worker) = request.worker {
+        line += &format!(" worker={worker}");
+    }
+
+    if let Some(end) = &request.websocket {
+        line += &format!(" websocket={}:{}", end.by, end.code);
+    }
+
+    line
+}
+
+/// Print the requests as they finish (section 11.12), until the stream
+/// ends or the command is interrupted. What the stream passed over, and
+/// what sampling left out, is said on standard error.
+async fn follow_requests(args: RequestsArgs) -> anyhow::Result<()> {
+    let mut client = client::connect(&args.socket.endpoint()?).await?;
+    let mut batches = client
+        .watch_requests(pb::WatchRequestsRequest {
+            app: args.app.unwrap_or_default(),
+            release: args.release.unwrap_or_default(),
+            group: args.group.unwrap_or_default(),
+            virtual_host: args.virtual_host.unwrap_or_default(),
+            one_in: args.one_in.unwrap_or_default(),
+            max_per_second: args.max_per_second.unwrap_or_default(),
+            query: args.query.unwrap_or_default(),
+        })
+        .await
+        .map_err(explain)?
+        .into_inner();
+
+    while let Some(batch) = batches.message().await.map_err(explain)? {
+        if batch.missed > 0 {
+            eprintln!(
+                "muructl: {} requests were passed over: the stream fell behind",
+                batch.missed
+            );
+        }
+
+        for request in &batch.requests {
+            if args.output.json {
+                println!("{}", serde_json::to_string(request)?);
+            } else {
+                println!("{}", finished_line(request));
+            }
+        }
+
+        let shown = batch.requests.len() as u64;
+
+        if batch.matched > shown && !args.output.json {
+            eprintln!("muructl: {shown} of {} requests shown", batch.matched);
+        }
+    }
+
+    Ok(())
+}
+
 /// Show the requests in flight now (section 11.7): counted by worker
 /// group, queued for a slot, holding a thread or on an event loop, with
 /// the oldest of each; or listed.
 pub async fn requests(args: RequestsArgs) -> anyhow::Result<()> {
+    if args.follow {
+        return follow_requests(args).await;
+    }
+
     let mut client = client::connect(&args.socket.endpoint()?).await?;
     let list = client
         .list_requests(pb::ListRequestsRequest {

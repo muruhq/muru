@@ -1715,6 +1715,7 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<pb::Event, Status>> + Send>>
 type LogStream = Pin<Box<dyn Stream<Item = Result<pb::LogLine, Status>> + Send>>;
 type CommandStream = Pin<Box<dyn Stream<Item = Result<pb::CommandOutput, Status>> + Send>>;
 type DetourStream = Pin<Box<dyn Stream<Item = Result<pb::DetourMessage, Status>> + Send>>;
+type RequestBatches = Pin<Box<dyn Stream<Item = Result<pb::RequestBatch, Status>> + Send>>;
 
 /// Open a run's access log file again by name, saying so: the writer
 /// thread does it after the lines queued before, which this waits for off
@@ -2379,6 +2380,21 @@ impl Admin for Service {
     ) -> Result<Response<pb::History>, Status> {
         muru_controller::history::answer(&self.state.history, &request.into_inner())
             .map(Response::new)
+    }
+
+    type WatchRequestsStream = RequestBatches;
+
+    async fn watch_requests(
+        &self,
+        request: Request<pb::WatchRequestsRequest>,
+    ) -> Result<Response<Self::WatchRequestsStream>, Status> {
+        use futures::StreamExt as _;
+
+        let watch = muru_edge::finished::Watch::parse(&request.into_inner())
+            .map_err(Status::invalid_argument)?;
+        let batches = muru_edge::finished::watch(&self.state.access_log, watch);
+
+        Ok(Response::new(Box::pin(batches.map(Ok))))
     }
 
     type WatchHistoryStream = muru_controller::history::PointStream;

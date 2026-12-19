@@ -148,6 +148,94 @@ thread waiting at `breakpoint()`, stays with `debug stacks` and
 `debug status`. The command works against the daemon, a development run
 and `muructl serve`, and `--json` gives the same figures.
 
+## Requests as they finish
+
+`muructl requests --follow` prints each request as it finishes, until
+interrupted: the time the request arrived,
+the status, the method and target, the total time, the release and the
+worker that served it.
+
+```console
+$ muructl requests shop --follow
+2026-12-19T09:53:45.118Z 200 GET /books?page=2 12.4ms shop@r7 worker=1
+2026-12-19T09:53:45.301Z 404 GET /favicon.ico 0.3ms shop@r7
+```
+
+A WebSocket has two lines, as it has in [the access
+log](logging.md#the-access-log): one when the application accepts it,
+and one when it closes, which ends with who closed it and the close
+code, as `websocket=client:1000`.
+
+The requests shown do not depend on the access log. A request is
+printed whether or not the access log is on, whatever its mode, format
+and exclusions are.
+
+The application is optional, and these options narrow what is printed:
+
+| Option | Prints |
+| --- | --- |
+| `--release NAME` | Only the requests of this release |
+| `--group NAME` | Only the requests of this worker group |
+| `--virtual-host NAME` | Only the requests of this virtual host |
+| `--one-in N` | One request of every N |
+| `--max-per-second N` | About N requests a second at most, chosen evenly from each quarter of a second |
+| `--query mask` or `--query drop` | Less of each query string than [the access log's setting](logging.md#the-query-string) keeps |
+
+A query string is printed as the access log's setting keeps it, so
+`--query` can hide more and never show more.
+
+With `--json` each request is one JSON object on a line, with the fields
+of the [access log's JSON line](logging.md#the-json-line) under the same
+names, `started_unix_ms` in place of `time`:
+
+```console
+$ muructl requests shop --follow --json --max-per-second 20 | jq -r 'select(.total_ms > 500) | .target'
+```
+
+The command never slows the server down. When it cannot keep up with
+the requests, some are passed over, and a line on standard error says
+how many:
+
+```text
+muructl: 1204 requests were passed over: the stream fell behind
+```
+
+With `--one-in` or `--max-per-second`, and without `--json`, a line on
+standard error says how many requests there were for those shown, as
+`muructl: 5 of 212 requests shown`.
+
+The command works against the daemon, a development run and `muructl
+serve`. A request still in flight is not printed until it finishes;
+[`muructl requests`](#requests-in-flight) without `--follow` shows those.
+
+### The stream in the admin API
+
+The command reads `WatchRequests`, a streaming call of the admin API,
+which a program can call directly with the definitions `muructl proto
+export` writes. Its request, `WatchRequestsRequest`, has `app`,
+`release`, `group`, `virtual_host`, `one_in`, `max_per_second` and
+`query`, as the options above. It answers with a `RequestBatch` about
+every quarter of a second, including one with no requests when none
+finished, so a reader can tell a quiet server from a stream that
+stopped. A batch has:
+
+| Field | Meaning |
+| --- | --- |
+| `requests` | The requests that finished in the interval and were kept, each a `FinishedRequest`, in the order they finished |
+| `matched` | How many requests passed the filters in the interval, before `one_in` and `max_per_second` |
+| `missed` | How many records were passed over, before the filters, because the reader fell behind |
+| `from_unix_ms`, `until_unix_ms` | The interval the batch covers |
+| `one_in`, `max_per_second` | The sampling in force |
+
+To estimate totals from a sampled stream, multiply what is counted from
+a batch's `requests` by `matched` divided by the number of requests in
+the batch.
+
+Under the daemon the stream continues when the edge is replaced or
+restarted, with a gap of up to about a second in which no batch is
+sent. It ends when the daemon itself is replaced by `muructl daemon
+upgrade`, and the reader calls again.
+
 ## Stacks
 
 The Python stack of every thread in every worker, with the request a

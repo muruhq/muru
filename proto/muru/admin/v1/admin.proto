@@ -202,6 +202,15 @@ service Admin {
   // 11.7). The daemon and muructl serve keep none.
   rpc GetRequest(GetRequestRequest) returns (RequestRecord);
 
+  // The requests as they finish, for a live view of traffic: each
+  // request's record with the fields the access log's JSON line has,
+  // whatever the access log's own format, exclusions and files are, in
+  // a batch about four times a second, with filters and sampling. A
+  // reader never holds requests up: what it is too slow to take is
+  // passed over and counted. A daemon, a development run and muructl
+  // serve all answer.
+  rpc WatchRequests(WatchRequestsRequest) returns (stream RequestBatch);
+
   // Re-read the daemon's configuration file for what can change while
   // running.
   rpc ReloadConfig(ReloadConfigRequest) returns (ReloadConfigResponse);
@@ -671,6 +680,93 @@ message OpenWebSocket {
 
 message GetRequestRequest {
   string request_id = 1;
+}
+
+message WatchRequestsRequest {
+  string app = 1;                   // only this application's requests; all when empty
+  string release = 2;               // only this release's; all when empty
+  string group = 3;                 // only this worker group's; all when empty
+  string virtual_host = 4;          // only those this virtual host took, by its name in the configuration; all when empty
+  uint32 one_in = 5;                // send one of every this many of the requests that pass the filters; 0 or 1 for every one
+  uint32 max_per_second = 6;        // send at most this many records a second, chosen evenly among those of each batch's interval; 0 for no limit
+  string query = 7;                 // what the records keep of the query string, mask or drop, on top of what the access log's own setting kept: it can only ask for less; as the access log has it when empty or keep
+}
+
+// The requests that finished in one interval, a quarter of a second
+// unless the stream was held up. A batch is sent for an interval in
+// which nothing finished too, so a reader can tell no traffic from a
+// stream that has stopped.
+message RequestBatch {
+  repeated FinishedRequest requests = 1;  // in the order they finished
+  uint64 matched = 2;               // the requests that finished in the interval and passed the filters; requests holds a sample of them when it is shorter, and a count over it is scaled by matched over its length
+  uint64 missed = 3;                // records passed over because the stream fell behind the requests, before the filters, so how many of them would have passed is not known
+  uint64 from_unix_ms = 4;          // when the interval began
+  uint64 until_unix_ms = 5;         // and when it ended
+  uint32 one_in = 6;                // the sampling in force, as asked for
+  uint32 max_per_second = 7;
+}
+
+// One finished request, with the fields of the access log's JSON line.
+// A time or a count is absent where the line has null. A WebSocket has
+// two: its handshake, and one when it closes, with websocket set.
+message FinishedRequest {
+  uint64 started_unix_ms = 1;       // when the request arrived, or for a WebSocket's close when it closed
+  string request_id = 2;
+  string client = 3;
+  string app = 4;
+  string release = 5;
+  string host = 6;                  // the name the request matched its virtual host with, else the host the client asked for
+  string virtual_host = 7;          // that host's name in the configuration; empty when none took the request
+  string group = 8;
+  string mount = 9;
+  string method = 10;
+  string target = 11;               // the path with what is kept of its query string
+  string version = 12;
+  string listener = 13;
+  uint32 status = 14;
+  string reason = 15;               // why Muru made the response itself; empty for the application's
+  uint64 bytes = 16;                // body bytes sent
+  uint64 received = 17;             // body bytes received
+  optional uint32 worker = 18;      // its index within its group
+  optional uint32 thread = 19;      // the application thread of that worker that ran it, by its index among the worker's
+  bool retried = 20;
+  double queue_ms = 21;
+  double app_ms = 22;
+  double total_ms = 23;             // for a WebSocket's close, how long it was open
+  uint64 snapshot = 24;
+  repeated string redirects = 25;   // internal redirect targets, in order
+  repeated string rewrites = 26;    // the rewrite rules it went through, in order
+  string client_class = 27;
+  FinishedWebSocket websocket = 28; // set on the record of a WebSocket closing
+  string handoff = 29;              // asgi or wsgi when the worker handed it across; empty otherwise
+  string connection = 30;           // the ID of the connection it arrived on
+  uint64 connection_requests = 31;  // its position on that connection, 1 for the first
+  optional double edge_ms = 32;     // the phases, as RequestRecord has them
+  optional double connect_ms = 33;
+  optional double transit_ms = 34;
+  optional double pickup_ms = 35;
+  optional double gil_ms = 36;
+  optional double prepare_ms = 37;
+  optional double loop_ms = 38;
+  optional double handler_ms = 39;
+  optional double return_ms = 40;
+  optional double body_ms = 41;
+  optional double gil_wait_ms = 42; // what the worker measured it waiting for
+  optional uint32 gil_waits = 43;
+  optional double gc_pause_ms = 44;
+  optional double loop_held_ms = 45;
+  optional double read_ms = 46;     // the client's part: the request arriving
+  optional double send_blocked_ms = 47;  // and the client keeping the response from being sent
+}
+
+// How a WebSocket ended.
+message FinishedWebSocket {
+  string by = 1;                    // which side closed first: client, application or edge
+  uint32 code = 2;                  // the close code
+  string close = 3;                 // the outcome: normal, going_away, idle_timeout, drained, abnormal, too_large, protocol_error, server_error or other
+  uint64 received = 4;              // messages from the client
+  uint64 sent = 5;                  // messages to the client
+  uint64 received_bytes = 6;
 }
 
 // What a development run keeps of one request: the

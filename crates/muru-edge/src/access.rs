@@ -1091,7 +1091,14 @@ pub struct AccessLog {
     /// Each record as its JSON line, for a follower such as `muructl
     /// logs --access` under a development run (section 13.1).
     lines: tokio::sync::broadcast::Sender<String>,
+    /// Each record as it is kept, for the watchers of finished requests
+    /// (section 11.12). A watcher that is behind by more than the
+    /// channel holds is told how many it missed.
+    finished: tokio::sync::broadcast::Sender<Arc<Record>>,
 }
+
+/// How many finished requests a watcher of them may be behind.
+pub(crate) const FINISHED_CAPACITY: usize = 8192;
 
 /// How many maps the requests in flight are spread over.
 const LIVE_SHARDS: usize = 16;
@@ -1335,6 +1342,7 @@ impl AccessLog {
                 .collect(),
             next_live: AtomicU64::new(0),
             lines: tokio::sync::broadcast::channel(FOLLOW_CAPACITY).0,
+            finished: tokio::sync::broadcast::channel(FINISHED_CAPACITY).0,
         })
     }
 
@@ -1454,6 +1462,14 @@ impl AccessLog {
             for redirect in &mut record.redirects {
                 *redirect = query.apply(redirect);
             }
+        }
+
+        // Section 11.12: the watchers of finished requests get every
+        // record, whatever the log itself shows; with none, this is one
+        // check and nothing is sent.
+
+        if self.is_watched() {
+            let _ = self.finished.send(Arc::new(record.clone()));
         }
 
         if self.shows(&record) {
@@ -1644,6 +1660,18 @@ impl AccessLog {
     /// Every record from now on as its JSON line, for a follower.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
         self.lines.subscribe()
+    }
+
+    /// Every record from now on as it is kept, a request's when it
+    /// finishes and a WebSocket's second when it closes, with what the access
+    /// log's setting keeps of its query string (section 11.12).
+    pub fn watch(&self) -> tokio::sync::broadcast::Receiver<Arc<Record>> {
+        self.finished.subscribe()
+    }
+
+    /// Whether anyone is watching the finished requests.
+    pub fn is_watched(&self) -> bool {
+        self.finished.receiver_count() > 0
     }
 
     /// The most recent records, oldest first.
@@ -2293,7 +2321,7 @@ fn json_string(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2590,7 +2618,7 @@ mod tests {
         assert_eq!(format_bytes(30 * 1024 * 1024), "30.0MB");
     }
 
-    fn record(app: &str, status: u16, target: &str, total: Duration) -> Record {
+    pub(crate) fn record(app: &str, status: u16, target: &str, total: Duration) -> Record {
         Record {
             started: SystemTime::now(),
             request_id: "id".to_owned(),
