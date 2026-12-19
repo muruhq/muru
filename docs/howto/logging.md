@@ -527,6 +527,18 @@ $ muructl logs --access --lines 1
 2026-11-02T05:42:23.101Z 200 GET /catalog 118B 1.2ms release=shop@r1 host=127.0.0.1 queue=0.1ms app=0.9ms worker=1 id=01M5P6WZBK740HFT2N80MAV4YV
 ```
 
+A follower reads the file as fast as its lines are taken. When lines are
+written faster than they are read, and the follower is more than 16 MiB
+behind the end of the file, it moves ahead to the file's last lines so
+that what it prints is current, and says on standard error how many
+bytes it skipped:
+
+```
+muru: lines were written faster than they were read: 18874368 bytes of the log were skipped to catch up
+```
+
+The file itself holds every line.
+
 `--no-timestamps` leaves the times off. The same command against a
 development run shows the run's lines with their times as well, and
 there the application can be left out, as `muructl logs` alone, since a

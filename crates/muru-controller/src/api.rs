@@ -2046,13 +2046,8 @@ impl Admin for Service {
         }
 
         let lines = crate::logs::tail(path, request.lines as usize, request.follow);
-        let stream = tokio_stream::StreamExt::map(lines, move |line| {
-            Ok(pb::LogLine {
-                app: app.clone(),
-                release: release.clone(),
-                line,
-            })
-        });
+        let stream =
+            tokio_stream::StreamExt::map(lines, move |line| Ok(line.into_message(&app, &release)));
         Ok(Response::new(Box::pin(stream)))
     }
 
@@ -2277,11 +2272,7 @@ impl Admin for Service {
                             return;
                         };
 
-                        let message = pb::LogLine {
-                            app: app.clone(),
-                            release: release.clone(),
-                            line,
-                        };
+                        let message = line.into_message(&app, &release);
 
                         if sender.send(Ok(message)).await.is_err() {
                             return;

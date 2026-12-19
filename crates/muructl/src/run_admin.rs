@@ -1769,6 +1769,7 @@ impl Service {
                     app: app.clone(),
                     release: release.clone(),
                     line,
+                    skipped_bytes: 0,
                 })
             };
 

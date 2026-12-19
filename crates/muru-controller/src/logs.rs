@@ -114,18 +114,95 @@ pub fn missing(path: &Path) -> String {
     format!("no log file at {}", path.display())
 }
 
+/// How much of a followed file is read at a time. A line is sent whole
+/// while what is held of it is shorter than this, and a longer one in
+/// pieces of under twice this size.
+const READ_BYTES: usize = 1024 * 1024;
+
+/// How far behind the end of its file a follower may be. One further
+/// behind is moved ahead to the last `TAIL_BYTES` of the file and told
+/// so (issue 1413): its reader takes lines more slowly than they are
+/// written, and what it would be sent would only grow older.
+const BEHIND_BYTES: u64 = 16 * 1024 * 1024;
+
+/// What a followed log file gives its reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tailed {
+    /// A line of the file, without its newline.
+    Line(String),
+    /// The reader fell behind, and this many bytes of the file were
+    /// passed over to bring it to the file's last lines.
+    Skipped(u64),
+}
+
+impl Tailed {
+    /// This as the admin API's log line, of an application and a
+    /// release.
+    pub fn into_message(self, app: &str, release: &str) -> muru_proto::admin::v1::LogLine {
+        let (line, skipped_bytes) = match self {
+            Self::Line(line) => (line, 0),
+            Self::Skipped(bytes) => (String::new(), bytes),
+        };
+
+        muru_proto::admin::v1::LogLine {
+            app: app.to_owned(),
+            release: release.to_owned(),
+            line,
+            skipped_bytes,
+        }
+    }
+}
+
+/// What a reader of followed lines is shown in place of the lines a
+/// follower passed over.
+pub fn skipped_notice(bytes: u64) -> String {
+    format!(
+        "muru: lines were written faster than they were read: {bytes} bytes of the log were \
+         skipped to catch up"
+    )
+}
+
+/// How a file is followed: `READ_BYTES` and `BEHIND_BYTES`, and how much
+/// of the file's end a follower moved ahead starts from, which the tests
+/// make small.
+#[derive(Debug, Clone, Copy)]
+struct Following {
+    read: usize,
+    behind: u64,
+    resume: u64,
+}
+
+impl Default for Following {
+    fn default() -> Self {
+        Self {
+            read: READ_BYTES,
+            behind: BEHIND_BYTES,
+            resume: TAIL_BYTES,
+        }
+    }
+}
+
 /// The last `lines` lines of a log file, then, with `follow`, every line
 /// appended to it, as a stream. A file renamed away and created again,
 /// which is what an external rotation does, is followed from the start of
-/// the new one, and a missing file is waited for. The stream ends when
-/// the reader drops it, or after the last line when not following.
-pub fn tail(path: PathBuf, lines: usize, follow: bool) -> ReceiverStream<String> {
+/// the new one, and a missing file is waited for. A follower whose reader
+/// falls more than `BEHIND_BYTES` behind the end of the file is moved
+/// ahead to its last lines, and the stream says how much was skipped.
+/// The stream ends when the reader drops it, or after the last line when
+/// not following.
+pub fn tail(path: PathBuf, lines: usize, follow: bool) -> ReceiverStream<Tailed> {
     let (sender, receiver) = mpsc::channel(256);
-    tokio::spawn(tail_into(path, lines, follow, sender));
+    tokio::spawn(tail_into(path, lines, follow, sender, Following::default()));
     ReceiverStream::new(receiver)
 }
 
-async fn tail_into(path: PathBuf, lines: usize, follow: bool, sender: mpsc::Sender<String>) {
+async fn tail_into(
+    path: PathBuf,
+    lines: usize,
+    follow: bool,
+    sender: mpsc::Sender<Tailed>,
+    following: Following,
+) {
     let mut position = 0;
     let mut inode = None;
 
@@ -133,7 +210,7 @@ async fn tail_into(path: PathBuf, lines: usize, follow: bool, sender: mpsc::Send
 
     if let Ok(metadata) = tokio::fs::metadata(&path).await {
         for line in last_lines(&path, lines).await {
-            if sender.send(line).await.is_err() {
+            if sender.send(Tailed::Line(line)).await.is_err() {
                 return;
             }
         }
@@ -146,14 +223,27 @@ async fn tail_into(path: PathBuf, lines: usize, follow: bool, sender: mpsc::Send
         return;
     }
 
-    let mut partial = String::new();
+    // The file is read a piece at a time, so that neither the memory
+    // held nor the work of a poll follows how much was appended (issue
+    // 1413). `partial` is the unfinished line at the end of the last
+    // piece, `resuming` is set while the line a follower was moved into
+    // the middle of is passed over, and `waiting` while there is nothing
+    // further to read until the next poll.
+
+    let mut partial: Vec<u8> = Vec::new();
+    let mut resuming = false;
+    let mut waiting = true;
 
     loop {
-        tokio::time::sleep(POLL).await;
+        if waiting {
+            tokio::time::sleep(POLL).await;
+        }
 
         if sender.is_closed() {
             return;
         }
+
+        waiting = true;
 
         let Ok(metadata) = tokio::fs::metadata(&path).await else {
             continue;
@@ -166,27 +256,79 @@ async fn tail_into(path: PathBuf, lines: usize, follow: bool, sender: mpsc::Send
             position = 0;
             inode = Some(metadata.ino());
             partial.clear();
+            resuming = false;
         }
 
-        if metadata.len() == position {
+        let behind = metadata.len() - position;
+
+        if behind == 0 {
             continue;
         }
 
-        let Ok((text, read)) = read_from(&path, position).await else {
+        // A follower too far behind starts again near the end, in the
+        // middle of a line, whose rest is passed over.
+
+        if behind > following.behind {
+            let resume = metadata.len().saturating_sub(following.resume);
+            let skipped = resume - position + partial.len() as u64;
+            position = resume;
+            partial.clear();
+            resuming = true;
+
+            if sender.send(Tailed::Skipped(skipped)).await.is_err() {
+                return;
+            }
+        }
+
+        let wanted = (metadata.len() - position).min(following.read as u64) as usize;
+
+        let Ok(piece) = read_piece(&path, position, wanted).await else {
             continue;
         };
-        position += read;
-        partial.push_str(&text);
 
-        while let Some(end) = partial.find('\n') {
-            let line = partial[..end].to_owned();
-            partial.replace_range(..=end, "");
+        if piece.is_empty() {
+            continue;
+        }
 
-            if sender.send(line).await.is_err() {
+        position += piece.len() as u64;
+        waiting = position >= metadata.len();
+
+        // One pass over the piece: each finished line is sent, and what
+        // follows the last newline is kept for the next piece.
+
+        for part in piece.split_inclusive(|byte| *byte == b'\n') {
+            let finished = part.last() == Some(&b'\n');
+
+            if resuming {
+                resuming = !finished;
+                continue;
+            }
+
+            partial.extend_from_slice(part);
+
+            if finished {
+                partial.pop();
+            } else if partial.len() < following.read {
+                continue;
+            }
+
+            let line = String::from_utf8_lossy(&partial).into_owned();
+            partial.clear();
+
+            if sender.send(Tailed::Line(line)).await.is_err() {
                 return;
             }
         }
     }
+}
+
+/// Up to `wanted` bytes of a file from `position`.
+async fn read_piece(path: &Path, position: u64, wanted: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(SeekFrom::Start(position)).await?;
+    let mut bytes = Vec::with_capacity(wanted);
+    file.take(wanted as u64).read_to_end(&mut bytes).await?;
+    Ok(bytes)
 }
 
 /// The last `lines` lines of a file, oldest first, from its last
@@ -280,7 +422,107 @@ async fn read_from(path: &Path, position: u64) -> std::io::Result<(String, u64)>
 
 #[cfg(test)]
 mod tests {
-    use super::failure_line;
+    use std::io::Write as _;
+
+    use super::{Following, Tailed, failure_line, tail_into};
+
+    /// Issue 1413: a followed file's lines arrive whole and in order
+    /// however they fall across the pieces it is read in, a line longer
+    /// than a piece in pieces.
+    #[tokio::test]
+    async fn a_followed_file_is_split_into_lines_across_the_pieces_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("followed.log");
+        std::fs::write(&path, "before\n").unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(256);
+        let following = Following {
+            read: 8,
+            behind: 1 << 20,
+            resume: 0,
+        };
+        tokio::spawn(tail_into(path.clone(), 1, true, sender, following));
+        assert_eq!(receiver.recv().await, Some(Tailed::Line("before".into())));
+
+        // A line in two writes, short lines, an empty line, and a line
+        // of twenty bytes, which is sent in two once what is held of it
+        // reaches a piece's eight.
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"one t").unwrap();
+        tokio::time::sleep(super::POLL * 2).await;
+        file.write_all("wo\n\u{e9}t\u{e9}\n\n0123456789abcdefghij\nlast\n".as_bytes())
+            .unwrap();
+
+        let mut lines = Vec::new();
+
+        while lines.last().map(String::as_str) != Some("last") {
+            match receiver.recv().await.unwrap() {
+                Tailed::Line(line) => lines.push(line),
+                Tailed::Skipped(bytes) => panic!("skipped {bytes} bytes"),
+            }
+        }
+
+        assert_eq!(
+            lines,
+            [
+                "one two",
+                "\u{e9}t\u{e9}",
+                "",
+                "0123456789abcd",
+                "efghij",
+                "last"
+            ]
+        );
+    }
+
+    /// Issue 1413: a follower too far behind the end of its file is told
+    /// how much was skipped, and goes on from whole lines near the end.
+    #[tokio::test]
+    async fn a_follower_too_far_behind_is_moved_to_the_end_and_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fast.log");
+        std::fs::write(&path, "start\n").unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let following = Following {
+            read: 64,
+            behind: 1_000,
+            resume: 25,
+        };
+        tokio::spawn(tail_into(path.clone(), 1, true, sender, following));
+        assert_eq!(receiver.recv().await, Some(Tailed::Line("start".into())));
+
+        // A thousand lines of ten bytes between two polls, which is ten
+        // times what the follower may be behind. It is moved to the last
+        // 25 bytes, in the middle of the line before the last two, and
+        // passes over the rest of that line.
+
+        let written: String = (0..1_000)
+            .map(|number| format!("line {number:04}\n"))
+            .collect();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(written.as_bytes()).unwrap();
+
+        let mut seen = Vec::new();
+
+        for _ in 0..3 {
+            seen.push(receiver.recv().await.unwrap());
+        }
+
+        assert_eq!(
+            seen,
+            [
+                Tailed::Skipped(9_975),
+                Tailed::Line("line 0998".into()),
+                Tailed::Line("line 0999".into())
+            ]
+        );
+    }
 
     #[test]
     fn a_failed_start_is_explained_by_the_line_that_says_why() {

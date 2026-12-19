@@ -2167,6 +2167,7 @@ message LogLine {
   string app = 1;
   string release = 2;
   string line = 3;
+  uint64 skipped_bytes = 4;         // not 0 on a message that carries no line: a follower of a file fell behind what was written, and this many bytes of the file were passed over to bring it to the file's last lines
 }
 
 message RunCommandRequest {
