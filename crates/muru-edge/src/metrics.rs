@@ -2396,6 +2396,7 @@ mod tests {
             bytes: 10,
             received: 0,
             worker,
+            thread: None,
             retried: false,
             queue: Duration::from_millis(1),
             application: Duration::from_millis(total_ms / 2),

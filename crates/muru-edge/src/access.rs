@@ -796,6 +796,10 @@ pub struct Record {
     pub received: u64,
     /// The index of the worker that served the request, if one did.
     pub worker: Option<usize>,
+    /// The application thread of that worker that ran the request, by
+    /// its index among the worker's (issue 1408); none for a request no
+    /// worker served or one that ran on an event loop alone.
+    pub thread: Option<u32>,
     /// Section 4.8: the request was sent again to another worker after
     /// the first closed its connection before reading it.
     pub retried: bool,
@@ -2110,6 +2114,17 @@ pub fn json_line(record: &Record) -> String {
         );
     }
 
+    // Issue 1408: the worker's application thread that ran the request,
+    // null where none did.
+
+    if line.ends_with('}') {
+        line.pop();
+        let thread = record
+            .thread
+            .map_or_else(|| "null".to_owned(), |thread| thread.to_string());
+        let _ = write!(line, ",\"thread\":{thread}}}");
+    }
+
     // Issue 1294: how long the request spent opening a connection to
     // its worker, on a record of one that did.
 
@@ -2366,7 +2381,7 @@ mod tests {
                 ",\"edge_ms\":null,\"transit_ms\":null,\"pickup_ms\":null,\"gil_ms\":null,\
                  \"prepare_ms\":null,\"loop_ms\":null,\"handler_ms\":null,\"return_ms\":null,\
                  \"body_ms\":null,\"gil_wait_ms\":null,\"gil_waits\":null,\"gc_pause_ms\":null,\
-                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null}\n"
+                 \"loop_held_ms\":null,\"read_ms\":null,\"send_blocked_ms\":null,\"thread\":null}\n"
             ),
             "{line}"
         );
@@ -2399,13 +2414,17 @@ mod tests {
             read: Some(Duration::from_millis(210)),
             send_blocked: None,
         };
+
+        // Issue 1408: it ran on the worker's fourth application thread.
+
+        served.thread = Some(3);
         let line = json_line(&served);
         assert!(
             line.ends_with(
                 ",\"edge_ms\":0.009,\"transit_ms\":0.021,\"pickup_ms\":0.035,\"gil_ms\":4.100,\
                  \"prepare_ms\":0.012,\"loop_ms\":null,\"handler_ms\":20.000,\"return_ms\":0.030,\
                  \"body_ms\":0.250,\"gil_wait_ms\":4.300,\"gil_waits\":3,\"gc_pause_ms\":0.000,\
-                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null}\n"
+                 \"loop_held_ms\":null,\"read_ms\":210.000,\"send_blocked_ms\":null,\"thread\":3}\n"
             ),
             "{line}"
         );
@@ -2594,6 +2613,7 @@ mod tests {
             bytes: 0,
             received: 0,
             worker: Some(0),
+            thread: None,
             retried: false,
             queue: Duration::ZERO,
             application: Duration::ZERO,

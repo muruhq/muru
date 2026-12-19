@@ -226,6 +226,7 @@ message ResponseHead {
   optional uint64 loop_us = 12;     // ASGI: from the task being scheduled to it running on the event loop
   optional uint64 handler_us = 13;  // the application, until it produced the response head
   uint64 head_sent_mono_ns = 14;    // the worker's reading of CLOCK_MONOTONIC, in nanoseconds, when the head was produced; 0 when it gives none
+  optional uint32 thread = 15;      // the application thread that ran the request, by its index among the worker's, numbered from 0 as the worker starts them; absent for a request that ran on the event loop alone
 }
 
 // Payload of an END frame: the end of a body in one direction.

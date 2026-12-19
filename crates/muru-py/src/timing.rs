@@ -63,7 +63,14 @@ pub struct Timing {
     /// The time the worker had spent collecting garbage when the request
     /// started, in nanoseconds.
     gc_before: u64,
+    /// The application thread that ran the request, by its index among
+    /// the worker's (issue 1408); `NO_THREAD` until one has.
+    thread: AtomicU32,
 }
+
+/// What `Timing::thread` holds when no application thread ran the
+/// request.
+const NO_THREAD: u32 = u32::MAX;
 
 /// The time the worker has spent collecting garbage, in nanoseconds.
 fn gc_nanos() -> u64 {
@@ -93,7 +100,16 @@ impl Timing {
             gil_waits: AtomicU32::new(0),
             loop_wait: AtomicU64::new(0),
             gc_before: gc_nanos(),
+            thread: AtomicU32::new(NO_THREAD),
         }
+    }
+
+    /// The application thread with this index among the worker's runs
+    /// the request's application code. The first to do so stays.
+    pub fn ran_on(&self, thread: u32) {
+        let _ =
+            self.thread
+                .compare_exchange(NO_THREAD, thread, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Take a mark once: the first reading stays.
@@ -260,6 +276,7 @@ impl Timing {
                 .map(|(began, produced)| micros(began, produced)),
         };
         head.head_sent_mono_ns = produced.unwrap_or(0);
+        head.thread = Some(self.thread.load(Ordering::Relaxed)).filter(|at| *at != NO_THREAD);
     }
 }
 
@@ -405,5 +422,17 @@ mod tests {
         assert_eq!(head.pickup_us, None);
         assert_eq!(head.handler_us, None);
         assert_eq!(head.head_sent_mono_ns, 0);
+        assert_eq!(head.thread, None);
+    }
+
+    /// Issue 1408: the head names the application thread that ran the
+    /// request, the first when it was handed to another.
+    #[test]
+    fn a_head_names_the_first_application_thread_that_ran_the_request() {
+        let timing = Timing::decoded_at(0, 1_000);
+        timing.ran_on(0);
+        timing.ran_on(3);
+
+        assert_eq!(filled(&timing).thread, Some(0));
     }
 }

@@ -361,7 +361,7 @@ A JSON line has these fields:
  "edge_ms": 0.011, "transit_ms": 0.024, "pickup_ms": 0.031, "gil_ms": 0.002,
  "prepare_ms": 0.014, "loop_ms": null, "handler_ms": 0.212, "return_ms": 0.027,
  "body_ms": 0.180, "gil_wait_ms": 0.002, "gil_waits": 1, "gc_pause_ms": 0.000,
- "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null}
+ "loop_held_ms": null, "read_ms": 0.041, "send_blocked_ms": null, "thread": 1}
 ```
 
 `reason` is empty for responses the application produced and names the
@@ -424,6 +424,15 @@ HTTP/2 and for one pipelined behind another. `send_blocked_ms` is how
 long the client kept the edge from sending the response, added up
 between the pieces of its body, and is part of `body_ms`; it is null
 for a response sent in one piece and for one no worker served.
+
+`thread` is the application thread of the worker that ran the request,
+beside `worker`, the worker itself. A worker numbers its application
+threads from 0 as it starts them, those reserved for a
+[mount](mounts.md) among them, and a thread keeps its number for as long
+as the worker lives. A WSGI request has the thread that ran it, and so
+has a request an ASGI application [handed](handoff.md) to WSGI. It is
+null for a request that ran on a worker's event loop alone, as an ASGI
+request does, and for a response Muru made itself.
 
 `connect_ms`, present only on the line of a request that opened a
 connection to its worker rather than using one kept open, is how long
