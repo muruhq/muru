@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use hyper_util::rt::TokioIo;
 use muru_config::listen::Address;
+use muru_proto::admin::v1 as admin;
 use muru_proto::edge::v1 as pb;
 use muru_proto::edge::v1::edge_control_client::EdgeControlClient;
 use tokio::process::{Child, Command};
@@ -388,6 +389,56 @@ impl EdgeProcess {
                 }
 
                 tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+    }
+
+    /// Section 11.12: send the batches of a watch of finished requests
+    /// to `batches`, from whichever edge serves, until the receiver
+    /// closes. Nothing is sent while an edge is being replaced, and the
+    /// requests that finish on the edge that leaves after the stream to
+    /// it ends are in no batch.
+    pub fn watch_requests(
+        &self,
+        request: admin::WatchRequestsRequest,
+        batches: mpsc::Sender<admin::RequestBatch>,
+    ) {
+        let current = Arc::clone(&self.control_now);
+
+        tokio::spawn(async move {
+            while !batches.is_closed() {
+                let control = current.lock().expect("control poisoned").clone();
+
+                if let Ok(mut client) = connect(&control).await
+                    && let Ok(response) = client.watch_requests(request.clone()).await
+                {
+                    let mut stream = response.into_inner();
+
+                    // A watcher that does not read holds up this task
+                    // and no more: the edge's stream is then not read,
+                    // the edge passes over what the stream has no room
+                    // for, and its next batch says how many.
+
+                    loop {
+                        let batch = tokio::select! {
+                            () = batches.closed() => return,
+                            batch = stream.message() => batch,
+                        };
+
+                        let Ok(Some(batch)) = batch else {
+                            break;
+                        };
+
+                        if batches.send(batch).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    () = batches.closed() => return,
+                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
         });
     }

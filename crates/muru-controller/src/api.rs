@@ -427,6 +427,7 @@ type EventStream = Pin<Box<dyn Stream<Item = Result<pb::Event, Status>> + Send>>
 type LogStream = Pin<Box<dyn Stream<Item = Result<pb::LogLine, Status>> + Send>>;
 type CommandStream = Pin<Box<dyn Stream<Item = Result<pb::CommandOutput, Status>> + Send>>;
 type DetourStream = Pin<Box<dyn Stream<Item = Result<pb::DetourMessage, Status>> + Send>>;
+type RequestBatches = Pin<Box<dyn Stream<Item = Result<pb::RequestBatch, Status>> + Send>>;
 
 /// Held by a detour's stream: when the stream is dropped, because its run
 /// went away or the daemon ended it, the daemon is told, and a detour it
@@ -3075,6 +3076,32 @@ impl Admin for Service {
             .map_err(|_| Status::unavailable(STOPPING))?
             .map_err(|error| Status::unavailable(error.to_string()))?;
         Ok(Response::new(muru_edge::requests::admin_list(report)))
+    }
+
+    type WatchRequestsStream = RequestBatches;
+
+    async fn watch_requests(
+        &self,
+        request: Request<pb::WatchRequestsRequest>,
+    ) -> Result<Response<Self::WatchRequestsStream>, Status> {
+        let request = request.into_inner();
+
+        // The edge would refuse it too, but only once it is asked, and
+        // the daemon asks it again after each replacement.
+
+        muru_edge::finished::Watch::parse(&request).map_err(Status::invalid_argument)?;
+        let (batches, received) = tokio::sync::mpsc::channel(4);
+        self.handle
+            .commands
+            .send(Command::WatchRequests { request, batches })
+            .await
+            .map_err(|_| Status::unavailable(STOPPING))?;
+
+        let stream = futures::stream::unfold(received, |mut received| async move {
+            received.recv().await.map(|batch| (Ok(batch), received))
+        });
+
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn reload_config(

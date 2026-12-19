@@ -40,6 +40,7 @@ pub mod detour;
 pub mod development;
 pub mod endpoints;
 pub mod errors;
+pub mod finished;
 pub mod grpc;
 pub mod headers;
 pub mod health;
