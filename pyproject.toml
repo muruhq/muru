@@ -65,11 +65,12 @@ docs = [
 package = false
 default-groups = ["dev", "docs", "fixtures", "grpc"]
 
-# The docs are built on a current interpreter. soupsieve, which furo brings
-# in, is past CVE-2026-126190 only from 4.0, which needs Python 3.11.5, so
-# the docs group is not resolved for anything older (#653).
+# The docs are built on a current interpreter. docutils is past
+# CVE-2026-144963 and CVE-2026-144966 only from 0.23.1, and the first
+# Sphinx that takes it is 9.2, which needs Python 3.13, so the docs group
+# is not resolved for anything older.
 [tool.uv.dependency-groups]
-docs = { requires-python = ">=3.11.5" }
+docs = { requires-python = ">=3.13" }
 
 [tool.ruff]
 line-length = 100
