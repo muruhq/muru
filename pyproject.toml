@@ -52,25 +52,22 @@ bench = [
     "gunicorn>=23.0",
     "uvicorn>=0.34",
 ]
+# The docs are built on a current interpreter. docutils is past
+# CVE-2026-144963 and CVE-2026-144966 only from 0.23.1, and the first Sphinx
+# that takes it is 9.2, which needs Python 3.13. The markers leave the group
+# empty on anything older, where uv run still has to resolve it (#1432).
 docs = [
-    "furo>=2024.8.6",
-    "myst-parser>=4.0",
-    "sphinx>=8.1",
-    "sphinx-copybutton>=0.5",
-    "sphinx-design>=0.6",
-    "sphinxcontrib-mermaid>=1.0",
+    "furo>=2024.8.6; python_version >= '3.13'",
+    "myst-parser>=4.0; python_version >= '3.13'",
+    "sphinx>=8.1; python_version >= '3.13'",
+    "sphinx-copybutton>=0.5; python_version >= '3.13'",
+    "sphinx-design>=0.6; python_version >= '3.13'",
+    "sphinxcontrib-mermaid>=1.0; python_version >= '3.13'",
 ]
 
 [tool.uv]
 package = false
 default-groups = ["dev", "docs", "fixtures", "grpc"]
-
-# The docs are built on a current interpreter. docutils is past
-# CVE-2026-144963 and CVE-2026-144966 only from 0.23.1, and the first
-# Sphinx that takes it is 9.2, which needs Python 3.13, so the docs group
-# is not resolved for anything older.
-[tool.uv.dependency-groups]
-docs = { requires-python = ">=3.13" }
 
 [tool.ruff]
 line-length = 100

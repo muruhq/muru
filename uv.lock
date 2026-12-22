@@ -1318,9 +1318,6 @@ grpc = [
     { name = "grpcio-tools" },
 ]
 
-[package.group-requires-python]
-docs = ">=3.13"
-
 [package.metadata]
 
 [package.metadata.requires-dev]
